@@ -33,7 +33,11 @@ def render_admin_approval_request(
     user: User, approve_url: str, reject_url: str, config: ParbakedConfig
 ) -> EmailMessage:
     if config.admin_email is None:
-        raise RuntimeError("admin_email not configured — cannot send approval request.")
+        raise RuntimeError(
+            "Cannot render admin approval email: PARBAKED_ADMIN_EMAIL is unset. "
+            "Either set it, or stop calling this template directly — the router "
+            "only invokes it when admin_email is set."
+        )
     subject = f"[{config.app_name}] New signup: {user.name} ({user.email})"
     body = (
         f"A new user just signed up for {config.app_name}.\n\n"

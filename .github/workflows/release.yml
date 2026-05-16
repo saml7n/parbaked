@@ -1,0 +1,66 @@
+name: release
+
+# Triggered by pushing a tag like v0.4.0. Builds wheel + sdist, publishes to
+# PyPI via OIDC trusted publishing (no API token needed), and creates a GitHub
+# release with auto-generated notes.
+#
+# ONE-TIME SETUP (per project, not per release):
+# 1. Create a PyPI account: https://pypi.org/account/register/
+# 2. Add a pending publisher: https://pypi.org/manage/account/publishing/
+#    - PyPI project name:    parbaked
+#    - Owner:                saml7n
+#    - Repository name:      parbaked
+#    - Workflow filename:    release.yml
+#    - Environment name:     pypi
+# 3. In the GitHub repo: Settings → Environments → create "pypi" environment
+#    (no secrets needed — OIDC handles auth)
+# After that, releases are just: git tag v0.X.Y && git push --tags
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write   # creating GitHub releases
+  id-token: write   # OIDC for PyPI trusted publishing
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/parbaked
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Verify tag matches pyproject.toml version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          version="$(grep -E '^version = ' pyproject.toml | head -1 | sed -E 's/version = "(.*)"/\1/')"
+          if [ "$tag" != "$version" ]; then
+            echo "✗ tag $tag != pyproject.toml version $version"
+            exit 1
+          fi
+          echo "✓ tag $tag matches pyproject.toml"
+
+      - name: Build wheel + sdist
+        run: |
+          uv venv
+          uv pip install build
+          uv run python -m build
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

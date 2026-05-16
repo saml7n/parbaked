@@ -100,7 +100,11 @@ def new(
 
     # Walk the templates, rendering and renaming as we go.
     rename_map = {".tpl": ""}  # strip .tpl suffix
-    renamed_files = {"gitignore.tpl": ".gitignore", "pyproject.toml.tpl": "pyproject.toml"}
+    renamed_files = {
+        "gitignore.tpl": ".gitignore",
+        "pyproject.toml.tpl": "pyproject.toml",
+        "fly.toml.tpl": "fly.toml",
+    }
 
     for src_path in src.rglob("*"):
         if src_path.is_dir():
