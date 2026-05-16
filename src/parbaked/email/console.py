@@ -21,14 +21,17 @@ class ConsoleEmail:
     def send(self, message: EmailMessage) -> None:
         self.sent.append(message)
         stream = self._buffer if self._buffer is not None else sys.stdout
-        stream.write(
-            "\n"
-            "─" * 60 + "\n"
-            f"To:      {message.to}\n"
-            f"Subject: {message.subject}\n"
-            "─" * 60 + "\n"
-            f"{message.body}\n"
-            "─" * 60 + "\n\n"
-        )
+        divider = "─" * 60
+        parts = [
+            "",
+            divider,
+            f"To:      {message.to}",
+            f"Subject: {message.subject}",
+            divider,
+            message.body.rstrip(),
+            divider,
+            "",
+        ]
+        stream.write("\n".join(parts) + "\n")
         if hasattr(stream, "flush"):
             stream.flush()
