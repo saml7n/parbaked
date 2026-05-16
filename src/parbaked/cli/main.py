@@ -1,12 +1,18 @@
 """parbaked CLI.
 
-v1 ships a single command: ``parbaked init`` drops a ``.env.example`` and prints
-the integration snippet you paste into your FastAPI app. Deploy scaffolding
-(``Dockerfile``, ``fly.toml``, ngrok config) lands in v2.
+Commands:
+
+- ``parbaked new <name>`` — scaffold a complete runnable PoC (FastAPI +
+  Jinja templates + Parbaked, ready for ``make dev``).
+- ``parbaked init`` — drop a ``.env.example`` and print the integration snippet
+  for an *existing* FastAPI project.
+- ``parbaked version`` — print the installed version.
 """
 
 from __future__ import annotations
 
+import shutil
+from importlib import resources
 from pathlib import Path
 
 import typer
@@ -21,71 +27,115 @@ app = typer.Typer(
 )
 
 
-_ENV_EXAMPLE = """\
-# parbaked configuration — env vars are prefixed PARBAKED_
-
-# --- branding ---
-PARBAKED_APP_NAME="My App"
-PARBAKED_APP_URL=http://localhost:8000
-
-# --- secrets (generate with: python -c 'import secrets; print(secrets.token_urlsafe(32))') ---
-PARBAKED_JWT_SECRET=
-PARBAKED_APPROVAL_TOKEN_SECRET=
-
-# --- admin (where signup-approval emails go) ---
-PARBAKED_ADMIN_EMAIL=you@example.com
-
-# --- email transport ---
-# Use "console" in development to print emails to stdout instead of sending.
-PARBAKED_EMAIL_TRANSPORT=console
-# PARBAKED_SMTP_HOST=
-# PARBAKED_SMTP_PORT=587
-# PARBAKED_SMTP_USER=
-# PARBAKED_SMTP_PASSWORD=
-# PARBAKED_SMTP_FROM=
-
-# --- rate limits (slowapi syntax: "<count>/<period>") ---
-PARBAKED_RATELIMIT_SIGNUP=5/minute
-PARBAKED_RATELIMIT_LOGIN=10/minute
-PARBAKED_RATELIMIT_GLOBAL=100/minute
-"""
-
 _INTEGRATION_SNIPPET = """\
-# main.py — wire parbaked into your FastAPI app
+# main.py — drop this into your FastAPI app
 
 from fastapi import FastAPI
-from sqlmodel import Session, SQLModel, create_engine
+from parbaked import Parbaked
 
-from parbaked import ParbakedConfig
-from parbaked.auth import build_auth_router, make_current_user
-from parbaked.email import ConsoleEmail, SMTPEmail
-from parbaked.ratelimit import install_rate_limiting
-
-config = ParbakedConfig()  # reads PARBAKED_* env vars / .env
-
-# 1. Your DB. parbaked creates the `users` table for you.
-engine = create_engine("sqlite:///app.db")
-SQLModel.metadata.create_all(engine)
-
-def get_session():
-    with Session(engine) as session:
-        yield session
-
-# 2. Pick an email transport.
-email = ConsoleEmail() if config.email_transport == "console" else SMTPEmail(config)
-
-# 3. Build the app.
 app = FastAPI()
-limiter = install_rate_limiting(app, config)
-app.include_router(build_auth_router(config, get_session, email, limiter=limiter))
+parbaked = Parbaked(app)  # ← that's literally it for dev
 
-# 4. Use the dependency to protect your routes.
-current_user = make_current_user(config, get_session)
-
+# Protect your own routes
 @app.get("/profile")
-def profile(user = Depends(current_user)):
+def profile(user = Depends(parbaked.current_user)):
     return {"email": user.email}
 """
+
+
+def _starter_templates_dir() -> Path:
+    """Return the directory containing starter templates (packaged data)."""
+    # importlib.resources.files gives a Traversable, but for shutil we need a real Path.
+    pkg = resources.files("parbaked.cli.templates")
+    return Path(str(pkg / "starter"))
+
+
+def _render_template(content: str, app_name: str) -> str:
+    return content.replace("{{APP_NAME}}", app_name)
+
+
+def _validate_app_name(name: str) -> None:
+    if not name:
+        raise typer.BadParameter("Project name required")
+    if "/" in name or "\\" in name or name.startswith("."):
+        raise typer.BadParameter("Project name must be a single directory name")
+
+
+@app.command()
+def new(
+    name: str = typer.Argument(..., help="Project name (becomes the directory)"),
+    parent: Path = typer.Option(
+        Path("."), "--parent", "-p", help="Parent directory for the new project"
+    ),
+    force: bool = typer.Option(
+        False, "--force", "-f", help="Overwrite an existing directory of the same name"
+    ),
+) -> None:
+    """Scaffold a complete runnable PoC under PARENT/NAME.
+
+    Creates a FastAPI app with parbaked already wired up, Jinja signup/login/dashboard
+    templates, a Makefile, and pyproject.toml. After running:
+
+        cd NAME && make dev
+
+    you'll have a working signup + admin approval flow at http://localhost:8000.
+    """
+    _validate_app_name(name)
+    target = (parent / name).resolve()
+    if target.exists() and not force:
+        typer.echo(f"✗ {target} already exists. Use --force to overwrite.", err=True)
+        raise typer.Exit(1)
+
+    src = _starter_templates_dir()
+    if not src.exists():
+        typer.echo(
+            f"✗ Starter templates not found at {src}. parbaked install is broken?",
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    if target.exists():
+        shutil.rmtree(target)
+    target.mkdir(parents=True)
+
+    # Walk the templates, rendering and renaming as we go.
+    rename_map = {".tpl": ""}  # strip .tpl suffix
+    renamed_files = {"gitignore.tpl": ".gitignore", "pyproject.toml.tpl": "pyproject.toml"}
+
+    for src_path in src.rglob("*"):
+        if src_path.is_dir():
+            continue
+        rel = src_path.relative_to(src)
+
+        # Explicit renames first
+        if rel.name in renamed_files:
+            out_rel = rel.parent / renamed_files[rel.name]
+        else:
+            # Generic .tpl stripping
+            out_name = rel.name
+            for old, new in rename_map.items():
+                if out_name.endswith(old):
+                    out_name = out_name[: -len(old)] + new
+            out_rel = rel.parent / out_name
+
+        out_path = target / out_rel
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+
+        content = src_path.read_text()
+        rendered = _render_template(content, name)
+        out_path.write_text(rendered)
+
+    typer.echo(f"✓ created {target}")
+    typer.echo("")
+    typer.echo("Next:")
+    typer.echo(f"  cd {name}")
+    typer.echo("  make dev")
+    typer.echo("")
+    typer.echo("Then open http://localhost:8000 to sign up.")
+    typer.echo(
+        "The terminal banner will show your admin password — use it at"
+        " /auth/admin to approve yourself."
+    )
 
 
 @app.command()
@@ -93,25 +143,24 @@ def init(
     target: Path = typer.Argument(Path("."), help="Project directory to scaffold into"),
     force: bool = typer.Option(False, "--force", "-f", help="Overwrite existing files"),
 ) -> None:
-    """Drop a .env.example into TARGET and print the integration snippet."""
+    """Print the 5-line integration snippet for an existing FastAPI app.
+
+    For a brand-new project, use ``parbaked new <name>`` instead — it scaffolds
+    a complete runnable app rather than just a snippet.
+    """
     target = target.resolve()
     if not target.exists():
         typer.echo(f"✗ {target} does not exist", err=True)
         raise typer.Exit(1)
 
-    env_path = target / ".env.example"
-    if env_path.exists() and not force:
-        typer.echo(f"✗ {env_path} already exists. Use --force to overwrite.", err=True)
-        raise typer.Exit(1)
-
-    env_path.write_text(_ENV_EXAMPLE)
-    typer.echo(f"✓ wrote {env_path}")
-
-    typer.echo("")
     typer.echo("─" * 60)
-    typer.echo("Paste this into your FastAPI app (e.g. server/app/main.py):")
+    typer.echo("Drop this into your FastAPI app:")
     typer.echo("─" * 60)
     typer.echo(_INTEGRATION_SNIPPET)
+    typer.echo("")
+    typer.echo("On first run, parbaked auto-generates secrets and writes")
+    typer.echo(".parbaked.json — add it to your .gitignore. The terminal banner")
+    typer.echo("will show your admin password and dashboard URL.")
 
 
 @app.command()

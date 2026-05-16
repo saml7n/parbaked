@@ -1,28 +1,145 @@
 # parbaked
 
-A par-baked starter for FastAPI proof-of-concept apps. Signup-with-admin-approval auth, rate limiting, and (in v2) deploy scaffolding for fly.io / cloudflared / Docker.
+**A par-baked starter for FastAPI PoCs.** Signup with admin approval, rate limiting, and an admin dashboard — set up in one line.
 
-> **Status: 0.1 — alpha.** API is settling. Pin to a minor version.
+> If you ship PoCs on fly.io, two things eventually bite you: anyone on the internet can spin up accounts in a loop (and run up your bill), and you write the same auth boilerplate every time. parbaked is the slice between "I have an idea" and "this is safe to put online."
 
-## Why
+## 30-second quickstart
 
-If you ship PoCs on fly.io, two things will eventually bite you:
+```bash
+uvx parbaked new myapp
+cd myapp
+make dev
+```
 
-1. **You expose a signup form to the open internet.** Anyone can spin up accounts in a loop. Even if your app does nothing expensive on signup, the traffic plus auto-scaling can rack up a bill.
-2. **You write the same auth code every time.** Email + password + JWT + "make sure only people I trust get in" — copied from your last project.
+Open `http://localhost:8000`, sign up. Open `http://localhost:8000/auth/admin` and log in as `admin` with the password printed in your terminal. Approve yourself. Log in. Done.
 
-parbaked is the slice between "I have an idea" and "this is safe to put online." Signup goes into a `pending` state. You get an email with **approve** and **reject** buttons. Only approved accounts can log in. Rate limits stop the obvious attacks. JWT for sessions. That's it for v1.
+You now have a working PoC with:
 
-## What you get
+- Signup + login + JWT sessions
+- Admin-approval gate (nobody gets in until you click approve)
+- Built-in admin dashboard with pending/active/rejected queues
+- Per-IP rate limiting (5/min signup, 10/min login by default)
+- SQLite DB and secrets auto-created on first run
 
-- `POST /auth/signup` — creates a `pending` user, emails you with magic-link approve/reject buttons
-- `POST /auth/login` — only works for `active` accounts; returns a JWT
-- `GET /auth/approve/{token}` / `GET /auth/reject/{token}` — HMAC-signed magic links from your admin email
-- `GET /auth/me` — returns the current user from a JWT
-- `make_current_user(config, get_session)` — FastAPI dependency for your own protected routes
-- Pluggable email transports (`ConsoleEmail` for dev, `SMTPEmail` for prod)
-- Rate limiting wired in (slowapi) with sane defaults: 5/min signup, 10/min login per IP
-- React/TypeScript components for the signup + login flows (`SignupForm`, `LoginForm`, `PendingScreen`) — drop in as source
+## Add to an existing FastAPI app
+
+```python
+from fastapi import FastAPI
+from parbaked import Parbaked
+
+app = FastAPI()
+parbaked = Parbaked(app)   # ← that's the whole setup
+```
+
+That gives you `/auth/signup`, `/auth/login`, `/auth/me`, `/auth/admin`, and approval magic links. On first boot you'll see:
+
+```
+╔════════════════════════════════════════════════════════════════╗
+║  parbaked v0.2.0 is running                                    ║
+╠════════════════════════════════════════════════════════════════╣
+║  Sign up at:   http://localhost:8000/auth/signup               ║
+║  Admin panel:  http://localhost:8000/auth/admin                ║
+║  Admin user:   admin                                           ║
+║  Admin pass:   z703EwDKmEKL9S6SaO39uuRq                        ║
+║  Email out:    Console (printed below)                         ║
+║  Database:     sqlite:///./parbaked.db                         ║
+║                                                                ║
+║  ⚠ Auto-generated secrets stored in .parbaked.json             ║
+║    Add it to .gitignore. For prod, set env vars instead.       ║
+╚════════════════════════════════════════════════════════════════╝
+```
+
+Protect your own routes:
+
+```python
+from fastapi import Depends
+
+@app.get("/profile")
+def profile(user = Depends(parbaked.current_user)):
+    return {"email": user.email, "name": user.name}
+```
+
+## Why an approval gate?
+
+Without one:
+
+- Anyone on the internet can sign up to your PoC
+- Even with rate limits, sustained traffic can autoscale you onto a bill
+- You can't show it to a friend without also showing it to bots
+
+With one:
+
+- Pending accounts can't log in. Period.
+- You see every signup. Click approve in your inbox or in the dashboard.
+- Bots can fill the database with junk, but they can't *do* anything — and rate limits cap the junk.
+
+The approval flow uses **HMAC-signed magic links** (no DB state) AND a **built-in web dashboard** (HTTP-basic-auth gated). Use whichever you prefer — email's nicer for low volume, the dashboard's nicer when you want to see the queue.
+
+## Configuration
+
+Everything has sensible defaults. Override via env vars (prefix `PARBAKED_`) or by passing args to `Parbaked()`:
+
+| Env var | Default | What it does |
+|---|---|---|
+| `JWT_SECRET` | *(auto-generated)* | Session token signing key |
+| `APPROVAL_TOKEN_SECRET` | *(auto-generated)* | Magic-link signing key |
+| `ADMIN_PASSWORD` | *(auto-generated)* | Dashboard login password (user is always `admin`) |
+| `ADMIN_EMAIL` | unset | Where signup-approval emails go (dashboard works without this) |
+| `APP_NAME` | `"My App"` | Used in email subjects |
+| `APP_URL` | `http://localhost:8000` | Public URL for magic links |
+| `EMAIL_TRANSPORT` | `console` | `console` (dev) or `smtp` |
+| `SMTP_HOST` / `_PORT` / `_USER` / `_PASSWORD` / `_FROM` | — | SMTP credentials if transport is `smtp` |
+| `RATELIMIT_SIGNUP` | `5/minute` | Per-IP signup limit |
+| `RATELIMIT_LOGIN` | `10/minute` | Per-IP login limit |
+| `DATABASE_URL` | `sqlite:///./parbaked.db` | Standard SQLAlchemy URL |
+
+Auto-generated secrets get persisted to `.parbaked.json` (chmod 600). In production, set them as env vars instead.
+
+## Security posture
+
+What protects you from a bill:
+
+- **Per-IP rate limits** on signup and login (slowapi)
+- **No email enumeration** — signup with an existing email and login with a wrong password return generic errors
+- **Approval gate** — even if someone gets past the rate limit, they can't do anything until you click approve
+- **bcrypt** for passwords, **HS256 JWT** for sessions, **audience-scoped JWT** for magic links so a session token can never be replayed as approval (and vice versa)
+
+What's on the roadmap (and isn't here yet):
+
+- **v0.3** — Deploy scaffolding: opinionated `Dockerfile`, `fly.toml` with `auto_stop_machines = "stop"` + hard max-machines cap, `make tunnel` recipe using `cloudflared tunnel --url http://localhost:8000` (no auth needed; ephemeral trycloudflare.com URL).
+- **v0.4** — Pluggable CAPTCHA on signup (Cloudflare Turnstile / hCaptcha).
+- **v0.5** — Resend / SendGrid / SES email transports.
+
+## React/TypeScript components
+
+Drop-in components for if you're building a React frontend. They ship as **source** in `src/parbaked/frontend/` — copy them into your `web/src/`:
+
+- `SignupForm.tsx`
+- `LoginForm.tsx`
+- `PendingScreen.tsx`
+
+Tailwind classes, no internal dependencies. See `src/parbaked/frontend/README.md`.
+
+## When you need more control
+
+The one-call `Parbaked(app)` is the simple case. If you want to wire pieces yourself:
+
+```python
+from parbaked import ParbakedConfig
+from parbaked.auth import build_auth_router, make_current_user
+from parbaked.email import ConsoleEmail
+from parbaked.ratelimit import install_rate_limiting
+
+config = ParbakedConfig(jwt_secret="...", admin_email="you@example.com")
+limiter = install_rate_limiting(app, config)
+app.include_router(
+    build_auth_router(config, get_session, ConsoleEmail(), limiter=limiter)
+)
+current_user = make_current_user(config, get_session)
+```
+
+Same building blocks, no smart defaults. Use this when you want a custom email transport, your own admin dashboard, or to wire parbaked into a non-trivial app structure.
 
 ## Install
 
@@ -32,121 +149,20 @@ pip install parbaked
 uv add parbaked
 ```
 
-## Quickstart
+Requires Python 3.11+.
 
-```python
-# main.py
-from fastapi import Depends, FastAPI
-from sqlmodel import Session, SQLModel, create_engine
-
-from parbaked import ParbakedConfig
-from parbaked.auth import build_auth_router, make_current_user
-from parbaked.email import ConsoleEmail
-from parbaked.ratelimit import install_rate_limiting
-
-config = ParbakedConfig()  # reads PARBAKED_* env vars
-
-engine = create_engine("sqlite:///app.db")
-SQLModel.metadata.create_all(engine)
-
-def get_session():
-    with Session(engine) as session:
-        yield session
-
-app = FastAPI()
-limiter = install_rate_limiting(app, config)
-app.include_router(
-    build_auth_router(config, get_session, ConsoleEmail(), limiter=limiter)
-)
-
-# Protect your own routes
-current_user = make_current_user(config, get_session)
-
-@app.get("/profile")
-def profile(user = Depends(current_user)):
-    return {"email": user.email}
-```
-
-Required env vars:
+## Develop / contribute
 
 ```bash
-PARBAKED_JWT_SECRET=...                 # generate: python -c 'import secrets; print(secrets.token_urlsafe(32))'
-PARBAKED_APPROVAL_TOKEN_SECRET=...      # separate secret for magic links
-PARBAKED_ADMIN_EMAIL=you@example.com    # where approval requests are sent
-PARBAKED_APP_URL=https://myapp.fly.dev  # base URL for magic links
-```
-
-Run `parbaked init` in your project directory to drop a `.env.example` with everything you need.
-
-## The approval flow
-
-```
-  ┌────────────┐                ┌──────────────┐                ┌─────────────┐
-  │   user     │  POST signup   │  parbaked    │  email + link  │    admin    │
-  │  (signup)  │ ─────────────► │   (FastAPI)  │ ─────────────► │   (you)     │
-  └────────────┘                └──────────────┘                └──────┬──────┘
-                                       ▲                               │
-                                       │ HMAC-signed magic link        │ clicks
-                                       └───────────────────────────────┘ approve
-                                            user gets welcome email
-                                            account flips to active
-```
-
-Magic links are JWT-encoded with a separate audience (`parbaked-approval`), so a session token can never be replayed as an approval, and vice versa. Tokens expire after 72h by default.
-
-## Security posture (what protects you from a bill)
-
-- **Per-IP rate limits** on signup and login (slowapi). Default: 5/min signup, 10/min login.
-- **No email enumeration**: signup with an existing email and login with the wrong password both return generic errors.
-- **Approval gate**: even if someone gets past the rate limit, they can't *actually* sign in until you click approve.
-- **bcrypt** password hashing, **HS256** JWTs, audience-scoped approval tokens.
-- **Out of scope for v1, on the roadmap**: fly.toml templates with `auto_stop_machines = "stop"`, hard `max-machines` caps, Cloudflare Turnstile / hCaptcha integration on signup.
-
-## Configuration reference
-
-All settings are env vars prefixed `PARBAKED_`. Pydantic-Settings reads `.env` automatically.
-
-| Variable | Default | Description |
-| --- | --- | --- |
-| `APP_NAME` | `"My App"` | Branding in email subjects |
-| `APP_URL` | `http://localhost:8000` | Base URL for magic links |
-| `JWT_SECRET` | *(random per restart)* | **Set this in prod.** HS256 signing key. |
-| `JWT_EXPIRY_DAYS` | `7` | Session token lifetime |
-| `APPROVAL_TOKEN_SECRET` | *(falls back to JWT_SECRET)* | Magic-link signing key |
-| `APPROVAL_TOKEN_EXPIRY_HOURS` | `72` | Magic-link validity |
-| `ADMIN_EMAIL` | *(unset — required for approval emails)* | Where signup notifications go |
-| `EMAIL_TRANSPORT` | `console` | `console` or `smtp` |
-| `SMTP_HOST` / `_PORT` / `_USER` / `_PASSWORD` / `_FROM` | *(none)* | Required when `EMAIL_TRANSPORT=smtp` |
-| `RATELIMIT_SIGNUP` | `5/minute` | Per-IP signup limit |
-| `RATELIMIT_LOGIN` | `10/minute` | Per-IP login limit |
-| `RATELIMIT_GLOBAL` | `100/minute` | Per-IP default for everything |
-
-## React components
-
-```tsx
-import { SignupForm } from "parbaked-frontend/SignupForm";
-// the components ship as source in src/parbaked/frontend/ — copy them into your web/src/
-```
-
-See `src/parbaked/frontend/README.md` for the props.
-
-## Roadmap
-
-- **v0.2** — Deploy scaffolding: `parbaked init --deploy fly` drops a Dockerfile, fly.toml with sane cost caps, a `make tunnel` recipe that runs `cloudflared tunnel --url http://localhost:8000` (no auth needed — ephemeral trycloudflare.com URL), and a Makefile.
-- **v0.3** — Pluggable CAPTCHA on signup (Turnstile, hCaptcha).
-- **v0.4** — Resend / SendGrid / SES transports out of the box.
-- **Maybe** — Pluggable User model so you can extend the SQLModel.
-
-## License
-
-MIT — see [LICENSE](LICENSE).
-
-## Contributing
-
-Issues and PRs welcome. Run the test suite with:
-
-```bash
+git clone https://github.com/saml7n/parbaked
+cd parbaked
 uv venv && source .venv/bin/activate
 uv pip install -e ".[dev]"
 pytest
 ```
+
+Issues and PRs welcome.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% block content %}
+<form id="login" class="max-w-sm mx-auto bg-white p-6 rounded-lg border space-y-4">
+  <h2 class="text-lg font-semibold">Sign in</h2>
+
+  <label class="block">
+    <span class="block text-sm font-medium text-gray-700">Email</span>
+    <input required type="email" name="email" autocomplete="email"
+           class="mt-1 w-full rounded border-gray-300 px-3 py-2 border">
+  </label>
+
+  <label class="block">
+    <span class="block text-sm font-medium text-gray-700">Password</span>
+    <input required type="password" name="password" autocomplete="current-password"
+           class="mt-1 w-full rounded border-gray-300 px-3 py-2 border">
+  </label>
+
+  <p id="error" class="text-sm text-red-600 hidden"></p>
+
+  <button type="submit"
+          class="w-full rounded bg-black text-white py-2 font-medium disabled:opacity-50">
+    Sign in
+  </button>
+</form>
+
+<script>
+const form = document.getElementById('login');
+form.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const data = Object.fromEntries(new FormData(form));
+  const btn = form.querySelector('button');
+  const err = document.getElementById('error');
+  btn.disabled = true;
+  err.classList.add('hidden');
+  try {
+    const res = await fetch('/auth/login', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(data),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      err.textContent = body.detail || `Login failed (${res.status})`;
+      err.classList.remove('hidden');
+    } else {
+      const data = await res.json();
+      localStorage.setItem('parbaked_token', data.token);
+      window.location = '/dashboard';
+    }
+  } finally {
+    btn.disabled = false;
+  }
+});
+</script>
+{% endblock %}
