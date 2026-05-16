@@ -1,0 +1,70 @@
+"""Plain-text email templates for the approval flow.
+
+Templates are plain functions — override one or all by passing your own
+``Templates`` instance into :func:`build_auth_router`.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+from parbaked.auth.models import User
+from parbaked.config import ParbakedConfig
+from parbaked.email.base import EmailMessage
+
+
+def render_admin_approval_request(
+    user: User, approve_url: str, reject_url: str, config: ParbakedConfig
+) -> EmailMessage:
+    if config.admin_email is None:
+        raise RuntimeError("admin_email not configured — cannot send approval request.")
+    subject = f"[{config.app_name}] New signup: {user.name} ({user.email})"
+    body = (
+        f"A new user just signed up for {config.app_name}.\n\n"
+        f"  Name:  {user.name}\n"
+        f"  Email: {user.email}\n\n"
+        "Approve:\n"
+        f"  {approve_url}\n\n"
+        "Reject:\n"
+        f"  {reject_url}\n\n"
+        f"Links expire in {config.approval_token_expiry_hours} hours.\n"
+    )
+    return EmailMessage(to=str(config.admin_email), subject=subject, body=body)
+
+
+def render_user_approved(user: User, login_url: str, config: ParbakedConfig) -> EmailMessage:
+    subject = f"[{config.app_name}] You're in"
+    body = (
+        f"Hi {user.name},\n\n"
+        f"Your {config.app_name} account has been approved. "
+        f"You can sign in at:\n\n  {login_url}\n\n"
+        "— The team\n"
+    )
+    return EmailMessage(to=user.email, subject=subject, body=body)
+
+
+def render_user_rejected(user: User, config: ParbakedConfig) -> EmailMessage:
+    subject = f"[{config.app_name}] About your signup"
+    body = (
+        f"Hi {user.name},\n\n"
+        f"Thanks for your interest in {config.app_name}. "
+        "Unfortunately we weren't able to approve your account at this time.\n\n"
+        "— The team\n"
+    )
+    return EmailMessage(to=user.email, subject=subject, body=body)
+
+
+@dataclass
+class Templates:
+    """Bundle of renderers. Pass a customised instance to override copy."""
+
+    admin_approval_request: Callable[[User, str, str, ParbakedConfig], EmailMessage] = field(
+        default=render_admin_approval_request
+    )
+    user_approved: Callable[[User, str, ParbakedConfig], EmailMessage] = field(
+        default=render_user_approved
+    )
+    user_rejected: Callable[[User, ParbakedConfig], EmailMessage] = field(
+        default=render_user_rejected
+    )

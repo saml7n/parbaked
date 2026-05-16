@@ -1,0 +1,79 @@
+"""Shared fixtures: in-memory SQLite, a fresh FastAPI app per test, a ConsoleEmail buffer."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from io import StringIO
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlmodel import Session, SQLModel, create_engine
+from sqlmodel.pool import StaticPool
+
+from parbaked import ParbakedConfig
+from parbaked.auth import build_auth_router
+from parbaked.email import ConsoleEmail
+from parbaked.ratelimit import install_rate_limiting
+
+
+@pytest.fixture
+def config() -> ParbakedConfig:
+    return ParbakedConfig(
+        app_name="Test",
+        app_url="http://testserver",
+        admin_email="admin@example.com",
+        jwt_secret="test-jwt-secret-at-least-32-bytes-long",
+        approval_token_secret="test-approval-secret-at-least-32-bytes-long",
+        email_transport="console",
+        # Loosen rate limits for most tests; the dedicated rate-limit test
+        # overrides this.
+        ratelimit_signup="1000/minute",
+        ratelimit_login="1000/minute",
+        ratelimit_global="10000/minute",
+    )
+
+
+@pytest.fixture
+def engine():
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    SQLModel.metadata.create_all(engine)
+    return engine
+
+
+@pytest.fixture
+def session_factory(engine):
+    def get_session() -> Iterator[Session]:
+        with Session(engine) as session:
+            yield session
+
+    return get_session
+
+
+@pytest.fixture
+def email_buffer() -> StringIO:
+    return StringIO()
+
+
+@pytest.fixture
+def email(email_buffer: StringIO) -> ConsoleEmail:
+    return ConsoleEmail(buffer=email_buffer)
+
+
+@pytest.fixture
+def app(config: ParbakedConfig, session_factory, email: ConsoleEmail) -> FastAPI:
+    app = FastAPI()
+    limiter = install_rate_limiting(app, config)
+    app.include_router(
+        build_auth_router(config, session_factory, email, limiter=limiter)
+    )
+    return app
+
+
+@pytest.fixture
+def client(app: FastAPI) -> TestClient:
+    return TestClient(app)
