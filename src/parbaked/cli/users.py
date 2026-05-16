@@ -92,7 +92,7 @@ def approve_user(
     typer.echo(f"  ✓ approved {user.email}")
 
     if not no_email:
-        login_url = f"{config.app_url.rstrip('/')}/auth/login"
+        login_url = f"{config.app_url.rstrip('/')}{config.login_path}"
         with contextlib.suppress(Exception):
             transport.send(render_user_approved(user, login_url, config))
             typer.echo(f"  ✓ welcome email sent to {user.email}")

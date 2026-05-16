@@ -25,6 +25,15 @@ class ParbakedConfig(BaseSettings):
         default="http://localhost:8000",
         description="Public base URL — used to build approval magic links",
     )
+    login_path: str = Field(
+        default="/login",
+        description=(
+            "Path on your app where users sign in. Used in welcome emails so "
+            "the 'sign in here' link points at YOUR login page (an HTML form), "
+            "not parbaked's POST-only /auth/login API endpoint. Defaults to "
+            "/login, which matches the parbaked starter template."
+        ),
+    )
 
     # ---- Auth secrets ---------------------------------------------------
     jwt_secret: str = Field(

@@ -191,7 +191,7 @@ def build_admin_router(
             session.add(user)
             session.commit()
             session.refresh(user)
-            login_url = f"{config.app_url.rstrip('/')}/auth/login"
+            login_url = f"{config.app_url.rstrip('/')}{config.login_path}"
             # Email failures shouldn't block an approval — the user is active.
             with contextlib.suppress(Exception):
                 email.send(templates.user_approved(user, login_url, config))

@@ -275,7 +275,7 @@ def build_auth_router(
         session.commit()
         session.refresh(user)
 
-        login_url = f"{config.app_url.rstrip('/')}{prefix}/login"
+        login_url = f"{config.app_url.rstrip('/')}{config.login_path}"
         email.send(templates.user_approved(user, login_url, config))
 
         return _ok_page("Approved", f"{user.email} can now sign in.")

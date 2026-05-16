@@ -133,6 +133,19 @@ def test_approve_link_activates_user_and_emails_them(client, email_buffer) -> No
     assert "You're in" in email_buffer.getvalue()
 
 
+def test_welcome_email_links_to_get_able_login_page(client, email_buffer) -> None:
+    """Regression: welcome email used to link to /auth/login (POST-only) so
+    clicking the link in any mail client returned 405 Method Not Allowed."""
+    _signup_and_verify(client, email_buffer)
+    client.get(_extract_link(email_buffer, "approve"))
+    body = email_buffer.getvalue()
+    # Welcome email body should reference the configurable login page (/login
+    # by default), NOT the parbaked POST endpoint /auth/login.
+    welcome = body.split("You're in", 1)[1]
+    assert "/login\n" in welcome or "/login " in welcome or "/login$" in welcome
+    assert "/auth/login" not in welcome
+
+
 def test_reject_link_blocks_user(client, email_buffer) -> None:
     _signup_and_verify(client, email_buffer)
     reject_url = _extract_link(email_buffer, "reject")
