@@ -34,3 +34,20 @@ def dashboard(request: Request):
     # Server-rendered shell; the page itself checks the JWT against /auth/me
     # and redirects to /login on 401. Protecting the JSON API is what counts.
     return templates.TemplateResponse(request, "dashboard.html", {"app_name": "{{APP_NAME}}"})
+
+
+# ─── write your app here ↓ ────────────────────────────────────────────────────
+#
+# Add your own routes below. Use `Depends(parbaked.current_user)` to require an
+# authenticated active user. For per-user data, define a related SQLModel table
+# keyed on `users.id` (see https://github.com/saml7n/parbaked/tree/main/examples
+# for the per_user_data.py example).
+#
+# Example:
+#
+#     from fastapi import Depends
+#     from parbaked.auth.models import User
+#
+#     @app.get("/me")
+#     def me(user: User = Depends(parbaked.current_user)):
+#         return {"email": user.email}

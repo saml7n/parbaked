@@ -4,9 +4,19 @@
 
 <div id="content" class="hidden max-w-xl mx-auto bg-white p-6 rounded-lg border">
   <h2 class="text-lg font-semibold mb-2">Hello, <span id="name"></span></h2>
-  <p class="text-sm text-gray-600 mb-4">You're signed in as <span id="email"></span>.</p>
+  <p class="text-sm text-gray-600 mb-4">
+    You're signed in as <span id="email"></span>. This is where your app starts —
+    edit <code class="bg-gray-100 px-1 rounded">templates/dashboard.html</code>
+    and <code class="bg-gray-100 px-1 rounded">main.py</code> to build it out.
+  </p>
   <button id="logout" class="px-3 py-1.5 text-sm rounded border">Log out</button>
 </div>
+
+<!-- ─── write your app here ↓ ─────────────────────────────────────────────── -->
+<!-- Replace the placeholder above with your actual UI. Use fetch() against    -->
+<!-- your routes, attaching `Authorization: Bearer ${token}` for protected     -->
+<!-- ones. The token is in localStorage as `parbaked_token`.                   -->
+<!-- ─────────────────────────────────────────────────────────────────────── -->
 
 <script>
 const token = localStorage.getItem('parbaked_token');

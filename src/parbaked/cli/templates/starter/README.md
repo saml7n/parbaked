@@ -48,12 +48,13 @@ The included `fly.toml` is tuned for cost-safety:
 - Hard concurrency cap of 200 requests/machine → a single machine can't get blown up
 - `shared-cpu-1x` / 256MB — fly's cheapest tier
 
-Before going public, set these as fly secrets (or via `make secrets` after editing `.env`):
+Before going public:
 
-- `PARBAKED_JWT_SECRET`
-- `PARBAKED_APPROVAL_TOKEN_SECRET`
-- `PARBAKED_ADMIN_PASSWORD`
-- `PARBAKED_ADMIN_EMAIL`
-- `PARBAKED_APP_URL` (your fly URL, e.g. `https://{{APP_NAME}}.fly.dev`)
-
-For real email delivery, set `PARBAKED_EMAIL_TRANSPORT=smtp` and the `PARBAKED_SMTP_*` vars.
+1. Set the secrets in `.env` (or pass them straight to `fly secrets set`):
+   - `PARBAKED_JWT_SECRET`
+   - `PARBAKED_APPROVAL_TOKEN_SECRET`
+   - `PARBAKED_ADMIN_PASSWORD`
+   - `PARBAKED_ADMIN_EMAIL`
+   - `PARBAKED_APP_URL` (your fly URL, e.g. `https://{{APP_NAME}}.fly.dev`)
+2. Set up real email — `parbaked email setup` walks you through Resend signup. Free for 3,000 emails/month, no card.
+3. `make secrets && make deploy`

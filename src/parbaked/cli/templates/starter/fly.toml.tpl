@@ -27,6 +27,14 @@ primary_region = "lhr"
     hard_limit = 200
     soft_limit = 100
 
+  # Health check — hits parbaked's built-in /health endpoint.
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    timeout = "5s"
+    path = "/health"
+
 [[vm]]
   size = "shared-cpu-1x"
   memory = "256mb"

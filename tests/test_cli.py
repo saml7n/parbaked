@@ -1,0 +1,160 @@
+"""Tests for `parbaked users` and `parbaked admin` CLI subcommands.
+
+Each test cd's into a tmp directory with a fresh DB so commands operate
+against a clean slate.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from io import StringIO
+from pathlib import Path
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from typer.testing import CliRunner
+
+from parbaked import Parbaked
+from parbaked.cli.main import app as cli_app
+from parbaked.email import ConsoleEmail
+
+runner = CliRunner()
+
+
+@pytest.fixture
+def project_dir(tmp_path: Path, monkeypatch) -> Path:
+    """Spin up a tmp project with a parbaked DB and a few seeded users."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'parbaked.db'}")
+    monkeypatch.setenv("PARBAKED_ADMIN_EMAIL", "admin@example.com")
+    monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
+
+    # Boot a Parbaked instance so the schema is created + seed users via the
+    # public API (signup flow).
+    app = FastAPI()
+    pb = Parbaked(
+        app,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'parbaked.db'}",
+        admin_password="testadmin",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    client = TestClient(app)
+    client.post(
+        "/auth/signup",
+        json={"email": "alice@example.com", "name": "Alice", "password": "longenoughpassword"},
+    )
+    client.post(
+        "/auth/signup",
+        json={"email": "bob@example.com", "name": "Bob", "password": "longenoughpassword"},
+    )
+    # alice verifies; bob does not
+    body = pb.email._buffer.getvalue()  # type: ignore[union-attr]
+    # First verify URL in the buffer is alice's (she signed up first)
+    first_verify = re.search(r"http://testserver/auth/verify/\S+", body)
+    assert first_verify is not None
+    # Convert absolute URL to TestClient path
+    path = first_verify.group(0).replace("http://testserver", "")
+    client.get(path)
+
+    return tmp_path
+
+
+# -------------------- users list --------------------
+
+
+def test_users_list_shows_all(project_dir: Path) -> None:
+    result = runner.invoke(cli_app, ["users", "list"])
+    assert result.exit_code == 0, result.output
+    assert "alice@example.com" in result.output
+    assert "bob@example.com" in result.output
+
+
+def test_users_list_marks_verified(project_dir: Path) -> None:
+    result = runner.invoke(cli_app, ["users", "list"])
+    assert result.exit_code == 0
+    # Alice verified (✓), Bob didn't (blank)
+    lines = result.output.splitlines()
+    alice_line = next(line for line in lines if "alice@example.com" in line)
+    bob_line = next(line for line in lines if "bob@example.com" in line)
+    assert alice_line.startswith("✓")
+    assert not bob_line.startswith("✓")
+
+
+# -------------------- users show --------------------
+
+
+def test_users_show_existing(project_dir: Path) -> None:
+    result = runner.invoke(cli_app, ["users", "show", "alice@example.com"])
+    assert result.exit_code == 0
+    assert "alice@example.com" in result.output
+    assert "status:" in result.output
+    assert "verified:" in result.output
+
+
+def test_users_show_missing_user_exits_1(project_dir: Path) -> None:
+    result = runner.invoke(cli_app, ["users", "show", "nobody@example.com"])
+    assert result.exit_code == 1
+
+
+# -------------------- users approve --------------------
+
+
+def test_users_approve_flips_to_active(project_dir: Path) -> None:
+    result = runner.invoke(cli_app, ["users", "approve", "alice@example.com", "--no-email"])
+    assert result.exit_code == 0, result.output
+    assert "approved alice@example.com" in result.output
+
+    show = runner.invoke(cli_app, ["users", "show", "alice@example.com"])
+    assert "status:       active" in show.output
+
+
+def test_users_approve_unverified_also_marks_verified(project_dir: Path) -> None:
+    # Bob is unverified. Approving him should also set email_verified_at.
+    result = runner.invoke(cli_app, ["users", "approve", "bob@example.com", "--no-email"])
+    assert result.exit_code == 0
+
+    show = runner.invoke(cli_app, ["users", "show", "bob@example.com"])
+    assert "status:       active" in show.output
+    assert "(not yet)" not in show.output.split("verified:")[1].split("\n")[0]
+
+
+# -------------------- users reject --------------------
+
+
+def test_users_reject_flips_to_rejected(project_dir: Path) -> None:
+    result = runner.invoke(cli_app, ["users", "reject", "alice@example.com", "--no-email"])
+    assert result.exit_code == 0
+
+    show = runner.invoke(cli_app, ["users", "show", "alice@example.com"])
+    assert "status:       rejected" in show.output
+
+
+# -------------------- admin reset-password --------------------
+
+
+def test_admin_reset_password_writes_new_value(project_dir: Path) -> None:
+    secrets_file = project_dir / ".parbaked.json"
+    old = json.loads(secrets_file.read_text()).get("admin_password")
+
+    result = runner.invoke(cli_app, ["admin", "reset-password"])
+    assert result.exit_code == 0, result.output
+    new = json.loads(secrets_file.read_text())["admin_password"]
+    assert new and new != old
+    # Password should appear in the output (so the user can copy it)
+    assert new in result.output
+
+
+def test_admin_reset_password_preserves_other_secrets(project_dir: Path) -> None:
+    secrets_file = project_dir / ".parbaked.json"
+    before = json.loads(secrets_file.read_text())
+
+    runner.invoke(cli_app, ["admin", "reset-password"])
+    after = json.loads(secrets_file.read_text())
+
+    assert after["jwt_secret"] == before["jwt_secret"]
+    assert after["approval_token_secret"] == before["approval_token_secret"]
+    assert after["admin_password"] != before.get("admin_password")

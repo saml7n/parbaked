@@ -88,8 +88,8 @@ Everything has sensible defaults. Override via env vars (prefix `PARBAKED_`) or 
 | `ADMIN_EMAIL` | unset | Where signup-approval emails go (dashboard works without this) |
 | `APP_NAME` | `"My App"` | Used in email subjects |
 | `APP_URL` | `http://localhost:8000` | Public URL for magic links |
-| `EMAIL_TRANSPORT` | `console` | `console` (dev) or `smtp` |
-| `SMTP_HOST` / `_PORT` / `_USER` / `_PASSWORD` / `_FROM` | — | SMTP credentials if transport is `smtp` |
+| `RESEND_KEY` | — | Set this to send real email via Resend. Unset → emails print to stdout. Get a free key (no card) at <https://resend.com/api-keys> or run `parbaked email setup`. |
+| `MAIL_FROM` | `onboarding@resend.dev` | From address. Default is Resend's sandbox — no DNS setup, but only delivers to the email you signed up with. For real users, verify your domain at resend.com/domains and set this. |
 | `RATELIMIT_SIGNUP` | `5/minute` | Per-IP signup limit |
 | `RATELIMIT_LOGIN` | `10/minute` | Per-IP login limit |
 | `DATABASE_URL` | `sqlite:///./parbaked.db` | Standard SQLAlchemy URL |
@@ -109,7 +109,7 @@ What's on the roadmap (and isn't here yet):
 
 - **v0.3** — Deploy scaffolding: opinionated `Dockerfile`, `fly.toml` with `auto_stop_machines = "stop"` + hard max-machines cap, `make tunnel` recipe using `cloudflared tunnel --url http://localhost:8000` (no auth needed; ephemeral trycloudflare.com URL).
 - **v0.4** — Pluggable CAPTCHA on signup (Cloudflare Turnstile / hCaptcha).
-- **v0.5** — Resend / SendGrid / SES email transports.
+- **v0.5** (this release) — Resend as the opinionated prod email path, `parbaked email setup`/`test` CLI, `/health` endpoint, admin/user CLI commands, "write your app here" starter polish, production-database guidance.
 
 ## React/TypeScript components
 

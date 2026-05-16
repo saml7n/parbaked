@@ -1,21 +1,21 @@
-"""parbaked + Resend (https://resend.com) — the lowest-friction prod email path.
+"""parbaked + Resend — the recommended prod path.
 
-Set up:
+The fastest way:
+    parbaked email setup            # interactive — opens Resend signup, writes .env
 
-1. Sign up at https://resend.com, verify a domain
-2. Grab an API key (re_xxx)
-3. Set the env vars:
-
-    export PARBAKED_EMAIL_TRANSPORT=resend
-    export PARBAKED_RESEND_API_KEY=re_xxx
-    export PARBAKED_SMTP_FROM=hello@your-verified-domain.com
+Or set the env vars manually:
+    export PARBAKED_RESEND_KEY=re_xxx_your_key
     export PARBAKED_ADMIN_EMAIL=you@example.com
     export PARBAKED_APP_URL=https://your-public-url
 
     uv run uvicorn examples.with_resend:app --reload
 
-All parbaked emails (signup verification, admin approval requests, user
-welcome/rejection) now go through Resend's HTTP API.
+That's it. Verification, approval, and welcome emails now go through Resend.
+
+By default emails come from `onboarding@resend.dev` — Resend's sandbox sender.
+It works without any DNS setup, but only delivers to the email address you
+signed up with. For real users, verify your domain at resend.com/domains and
+set PARBAKED_MAIL_FROM=hello@yourdomain.com.
 """
 
 from fastapi import FastAPI
@@ -23,7 +23,7 @@ from fastapi import FastAPI
 from parbaked import Parbaked
 
 app = FastAPI()
-# Parbaked() reads PARBAKED_EMAIL_TRANSPORT=resend and constructs ResendEmail
-# for you. If the API key or FROM address is missing, you get a clear
-# ValueError at startup pointing at the exact missing env var.
+# Parbaked() sees PARBAKED_RESEND_KEY in the environment and switches from
+# ConsoleEmail to ResendEmail automatically. If the key is missing, you get
+# ConsoleEmail (stdout) — handy in dev.
 parbaked = Parbaked(app)

@@ -33,8 +33,6 @@ def post_json(url: str, payload: dict, *, headers: dict[str, str], timeout: floa
             return resp.read()
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode(errors="replace")[:500]
-        raise HTTPEmailError(
-            f"{url} returned {exc.code}: {detail}"
-        ) from exc
+        raise HTTPEmailError(f"{url} returned {exc.code}: {detail}") from exc
     except urllib.error.URLError as exc:
         raise HTTPEmailError(f"{url} unreachable: {exc.reason}") from exc

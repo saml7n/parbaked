@@ -7,8 +7,6 @@ explicit ``ParbakedConfig`` instance into :func:`build_auth_router`.
 
 from __future__ import annotations
 
-from typing import Literal
-
 from pydantic import EmailStr, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -55,26 +53,24 @@ class ParbakedConfig(BaseSettings):
     )
 
     # ---- Email transport -----------------------------------------------
-    email_transport: Literal["console", "smtp", "resend", "sendgrid"] = Field(
-        default="console",
+    # parbaked has one prod email path: Resend. If `resend_api_key` is set,
+    # ResendEmail is used. Otherwise ConsoleEmail (prints to stdout) is used.
+    # For anything else, pass your own EmailTransport into Parbaked(email=...).
+
+    resend_api_key: str = Field(
+        default="",
         description=(
-            "``console`` prints emails to stdout (dev). ``smtp``, ``resend``, "
-            "``sendgrid`` actually send. Each requires its own creds (see below)."
+            "Resend API key (re_xxx). Get one free at https://resend.com/api-keys "
+            "or run `parbaked email setup`. When set, parbaked sends real email."
         ),
     )
-    smtp_host: str = ""
-    smtp_port: int = 587
-    smtp_user: str = ""
-    smtp_password: str = ""
-    smtp_from: str = Field(
+    mail_from: str = Field(
         default="",
-        description="From address for outbound emails. Defaults to ``smtp_user`` if unset.",
-    )
-    smtp_starttls: bool = True
-
-    resend_api_key: str = Field(default="", description="Required when email_transport=resend")
-    sendgrid_api_key: str = Field(
-        default="", description="Required when email_transport=sendgrid"
+        description=(
+            "From address for outbound emails. Defaults to onboarding@resend.dev "
+            "(Resend's sandbox sender — works with no DNS setup). For your own "
+            "domain, verify it at resend.com/domains and set this to hello@yourdomain.com."
+        ),
     )
 
     # ---- Rate limiting --------------------------------------------------
@@ -89,5 +85,6 @@ class ParbakedConfig(BaseSettings):
         """Return the secret used to sign approval tokens (fallback chain)."""
         return self.approval_token_secret or self.jwt_secret
 
-    def effective_smtp_from(self) -> str:
-        return self.smtp_from or self.smtp_user
+    def effective_mail_from(self) -> str:
+        """From address — falls back to Resend's sandbox if unset."""
+        return self.mail_from or "onboarding@resend.dev"

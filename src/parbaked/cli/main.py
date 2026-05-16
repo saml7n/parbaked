@@ -18,6 +18,9 @@ from pathlib import Path
 import typer
 
 from parbaked import __version__
+from parbaked.cli.admin import admin_app
+from parbaked.cli.email import email_app
+from parbaked.cli.users import users_app
 
 app = typer.Typer(
     name="parbaked",
@@ -25,6 +28,9 @@ app = typer.Typer(
     add_completion=False,
     no_args_is_help=True,
 )
+app.add_typer(users_app, name="users", help="Inspect and manage users.")
+app.add_typer(admin_app, name="admin", help="Admin operations.")
+app.add_typer(email_app, name="email", help="Set up real email delivery.")
 
 
 _INTEGRATION_SNIPPET = """\

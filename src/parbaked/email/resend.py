@@ -1,6 +1,14 @@
-"""Resend email transport (resend.com).
+"""Resend email transport — parbaked's one prod transport.
 
-Uses the Resend REST API: https://resend.com/docs/api-reference/emails/send-email
+Resend is the recommended path because:
+- 3,000 emails/month free, no credit card
+- The ``onboarding@resend.dev`` sandbox lets you send mail without setting up
+  any DNS records — perfect for weekend projects
+- One env var (`PARBAKED_RESEND_KEY`) is all parbaked needs
+
+For domain verification + your own from-address, see Resend's docs at
+https://resend.com/docs/dashboard/domains/introduction. Once verified, set
+``PARBAKED_MAIL_FROM=hello@yourdomain.com`` and you're done.
 """
 
 from __future__ import annotations
@@ -14,20 +22,19 @@ class ResendEmail:
     """Sends via Resend's REST API.
 
     Requires:
-    - ``PARBAKED_RESEND_API_KEY`` (their ``re_xxx`` key)
-    - ``PARBAKED_SMTP_FROM`` (a from-address on a domain verified with Resend)
+    - ``PARBAKED_RESEND_KEY`` (the ``re_xxx`` API key from resend.com)
+
+    Optional:
+    - ``PARBAKED_MAIL_FROM`` (defaults to ``onboarding@resend.dev``, Resend's
+      sandbox sender that works without DNS setup)
     """
 
     def __init__(self, config: ParbakedConfig) -> None:
         if not config.resend_api_key:
             raise ValueError(
-                "ResendEmail requires PARBAKED_RESEND_API_KEY. "
-                "Sign up at https://resend.com → API Keys."
-            )
-        if not config.effective_smtp_from():
-            raise ValueError(
-                "ResendEmail requires PARBAKED_SMTP_FROM (a from-address on a "
-                "domain you've verified with Resend)."
+                "ResendEmail requires PARBAKED_RESEND_KEY. "
+                "Get a free key at https://resend.com/api-keys, or run "
+                "`parbaked email setup` for an interactive walkthrough."
             )
         self.config = config
 
@@ -35,7 +42,7 @@ class ResendEmail:
         post_json(
             "https://api.resend.com/emails",
             {
-                "from": self.config.effective_smtp_from(),
+                "from": self.config.effective_mail_from(),
                 "to": [message.to],
                 "subject": message.subject,
                 "text": message.body,

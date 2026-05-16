@@ -29,8 +29,6 @@ from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailTransport
 from parbaked.email.console import ConsoleEmail
 from parbaked.email.resend import ResendEmail
-from parbaked.email.sendgrid import SendGridEmail
-from parbaked.email.smtp import SMTPEmail
 from parbaked.email.templates import Templates
 from parbaked.ratelimit import install_rate_limiting
 
@@ -117,19 +115,15 @@ class Parbaked:
             self.get_session = get_session
 
         # ---- email ------------------------------------------------------
+        # Opinionated: ResendEmail if an API key is configured, else
+        # ConsoleEmail. Anyone wanting a different provider passes their own
+        # EmailTransport in.
         if email is not None:
             self.email = email
+        elif self.config.resend_api_key:
+            self.email = ResendEmail(self.config)
         else:
-            transport = self.config.email_transport
-            if transport == "smtp" and self.config.smtp_host:
-                self.email = SMTPEmail(self.config)
-            elif transport == "resend":
-                self.email = ResendEmail(self.config)
-            elif transport == "sendgrid":
-                self.email = SendGridEmail(self.config)
-            else:
-                # Includes "console", "smtp" without SMTP_HOST (silently falls back).
-                self.email = ConsoleEmail()
+            self.email = ConsoleEmail()
 
         # ---- assemble ---------------------------------------------------
         self.templates = templates or Templates()
@@ -143,7 +137,8 @@ class Parbaked:
     # -- public --------------------------------------------------------
 
     def install(self, app: FastAPI, *, banner: bool = True) -> None:
-        """Wire the auth router, admin dashboard, and rate limiting onto ``app``.
+        """Wire the auth router, admin dashboard, rate limiting, and health
+        endpoint onto ``app``.
 
         Also creates the ``users`` table if it doesn't exist. Idempotent — safe
         to call multiple times.
@@ -172,6 +167,14 @@ class Parbaked:
                 self.templates,
             )
         )
+
+        # Health endpoint for fly.io / Cloudflare / k8s / any uptime probe.
+        # Intentionally simple — just confirms the process is running and the
+        # event loop is responsive. No DB ping (don't want to amplify upstream
+        # outages by failing the health check too).
+        @app.get("/health", include_in_schema=False)
+        async def _health() -> dict[str, str]:
+            return {"status": "ok"}
 
         self._installed = True
         if banner:

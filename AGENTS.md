@@ -73,16 +73,44 @@ All prefixed `PARBAKED_`. Pydantic-Settings reads `.env` automatically.
 | Var | Default | What it does |
 |---|---|---|
 | `PARBAKED_APP_NAME` | `"My App"` | Used in email subjects |
-| `PARBAKED_EMAIL_TRANSPORT` | `console` | One of `console` (dev), `smtp`, `resend`, `sendgrid` |
-| `PARBAKED_SMTP_HOST` / `_PORT` / `_USER` / `_PASSWORD` / `_FROM` | — | Required when `EMAIL_TRANSPORT=smtp` |
-| `PARBAKED_RESEND_API_KEY` + `PARBAKED_SMTP_FROM` | — | Required when `EMAIL_TRANSPORT=resend` |
-| `PARBAKED_SENDGRID_API_KEY` + `PARBAKED_SMTP_FROM` | — | Required when `EMAIL_TRANSPORT=sendgrid` |
+| `PARBAKED_RESEND_KEY` | — | Set this and parbaked sends via Resend. Unset → ConsoleEmail (stdout). Get a free key at <https://resend.com/api-keys> or run `parbaked email setup`. |
+| `PARBAKED_MAIL_FROM` | `onboarding@resend.dev` | From address. The default is Resend's sandbox sender — works without any DNS setup. Set to `hello@yourdomain.com` once you've verified a domain at resend.com/domains. |
 | `PARBAKED_RATELIMIT_SIGNUP` | `5/minute` | Per-IP signup limit (slowapi syntax) |
 | `PARBAKED_RATELIMIT_LOGIN` | `10/minute` | Per-IP login limit |
 | `PARBAKED_RATELIMIT_GLOBAL` | `100/minute` | Per-IP default for everything |
 | `PARBAKED_JWT_EXPIRY_DAYS` | `7` | Session token lifetime |
 | `PARBAKED_APPROVAL_TOKEN_EXPIRY_HOURS` | `72` | Magic-link validity |
 | `DATABASE_URL` | `sqlite:///./parbaked.db` | Standard SQLAlchemy URL |
+
+## Email
+
+parbaked is **opinionated about email**. One prod provider: Resend.
+
+### Dev
+
+No setup. `ConsoleEmail` is the default. Verification, approval, and welcome emails print to stdout. The terminal banner shows where to look. Magic-link URLs are clickable in modern terminals.
+
+### Prod
+
+```bash
+parbaked email setup
+```
+
+Interactive walkthrough — opens Resend's signup, takes the API key, writes `PARBAKED_RESEND_KEY` to `.env`. After that, parbaked sends real email via Resend.
+
+Defaults to sending from `onboarding@resend.dev` (Resend's sandbox sender — works with **zero DNS setup**, but Resend only lets it deliver to the email you signed up with). For real users:
+
+1. Verify your domain in the Resend dashboard (one DNS record, ~2 minutes)
+2. Set `PARBAKED_MAIL_FROM=hello@yourdomain.com`
+3. Done.
+
+### Why Resend and not [your favourite provider]
+
+3,000 emails/month free without a credit card, modern API, and the sandbox sender means a developer can go from `parbaked new` to working signup-with-real-email without owning a domain. For a weekend-project starter, that combination is unbeaten right now.
+
+### Using something else
+
+Implement the `EmailTransport` protocol (one `send(message)` method) and pass it to `Parbaked(email=...)`. The protocol is in `parbaked.email.base`. parbaked doesn't ship per-provider SMTP/SES/SendGrid classes on purpose — one path is the point.
 
 ## Public API surface
 
@@ -94,11 +122,9 @@ This is the **only** thing you should import:
 | `ParbakedConfig` | `parbaked` | Pydantic-Settings config object. Override defaults explicitly. |
 | `User` | `parbaked.auth.models` | The SQLModel User class. Use as a type hint on protected routes. |
 | `UserStatus` | `parbaked.auth.models` | Enum: `pending` / `active` / `rejected`. |
-| `ConsoleEmail` | `parbaked.email` | Dev email transport — prints to stdout. |
-| `SMTPEmail` | `parbaked.email` | SMTP transport. |
-| `ResendEmail` | `parbaked.email` | Resend HTTP-API transport. |
-| `SendGridEmail` | `parbaked.email` | SendGrid HTTP-API transport. |
-| `EmailTransport` | `parbaked.email` | Protocol for plugging in custom transports. |
+| `ConsoleEmail` | `parbaked.email` | Dev — prints to stdout. The default. |
+| `ResendEmail` | `parbaked.email` | Prod — sends via Resend's HTTP API. Auto-selected when `PARBAKED_RESEND_KEY` is set. |
+| `EmailTransport` | `parbaked.email` | Protocol — implement this if you need a different provider. |
 
 Lower-level building blocks (only if you're customising — usually you don't need these):
 
@@ -141,6 +167,34 @@ Lower-level building blocks (only if you're customising — usually you don't ne
 | `400 "Link invalid or expired"` (clicking a magic link) | Token signature didn't match (secret changed?) or it expired | Magic links live for `PARBAKED_APPROVAL_TOKEN_EXPIRY_HOURS` (default 72h). If secrets were regenerated, old links die. The admin dashboard always works as a backup. |
 | `409 "An account with that email is already registered or pending"` (on signup) | Email is taken | Generic message by design — no enumeration leak. If user genuinely forgot they signed up, they need to use forgot-password (roadmap) or the admin needs to delete the row. |
 | `RuntimeError: Cannot sign approval token: set PARBAKED_APPROVAL_TOKEN_SECRET (or PARBAKED_JWT_SECRET as a fallback).` | Both secrets are empty AND auto-generation was bypassed somehow | Set one of them, or use `Parbaked()` (which auto-generates) instead of manual building blocks. |
+
+## Production database
+
+SQLite is great for development and demos. For anything you'd point real users at, you have two options:
+
+**A. Stay on SQLite, but mount a fly volume** (fine for single-region single-machine apps):
+
+```bash
+fly volumes create parbaked_data --size 1
+# add this to fly.toml:
+#   [mounts]
+#     source = "parbaked_data"
+#     destination = "/data"
+# then:
+fly secrets set DATABASE_URL=sqlite:////data/parbaked.db
+```
+
+Without the volume, SQLite lives on the machine's ephemeral disk and **loses data on every machine restart** — which fly.io does aggressively when auto-stop is on.
+
+**B. Switch to Postgres** (Supabase / Neon / fly Postgres / anything that speaks the `postgresql://` URL scheme):
+
+```bash
+fly secrets set DATABASE_URL="postgresql://user:pass@host/db"
+```
+
+That's all — parbaked uses SQLAlchemy via SQLModel, so swapping the URL Just Works. You'll also want to `pip install psycopg2-binary` (or `asyncpg` if you want async).
+
+**Heads up:** parbaked has no schema-migration story yet (issue #10). Your own app's SQLModel tables are safe to evolve, but parbaked itself adding columns in a future release will need a manual `ALTER TABLE` until that ships.
 
 ## What parbaked is and isn't
 

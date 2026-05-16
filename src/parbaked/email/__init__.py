@@ -1,21 +1,22 @@
 """Email transports for parbaked.
 
-Defaults to :class:`ConsoleEmail` (prints to stdout — for dev/tests). For prod,
-choose one of:
+parbaked ships **two** transports:
 
-- :class:`ResendEmail` (HTTP API, dev-friendly)
-- :class:`SendGridEmail` (HTTP API)
-- :class:`SMTPEmail` (SMTP — works with anything, including Resend/SendGrid SMTP)
+- :class:`ConsoleEmail` — dev default. Prints emails to stdout.
+- :class:`ResendEmail` — prod. Resend.com — free up to 3000/month, no credit
+  card, and sends from ``onboarding@resend.dev`` if you don't have your own
+  domain yet.
 
-Implement the :class:`EmailTransport` protocol to plug in anything else.
+Need a different provider? Implement the :class:`EmailTransport` protocol
+yourself and pass it to ``Parbaked(email=...)``. We don't ship per-provider
+classes for SendGrid/SES/Mailgun/etc. on purpose — pick one, opinion-ate hard,
+keep parbaked small.
 """
 
 from parbaked.email._http import HTTPEmailError
 from parbaked.email.base import EmailMessage, EmailTransport
 from parbaked.email.console import ConsoleEmail
 from parbaked.email.resend import ResendEmail
-from parbaked.email.sendgrid import SendGridEmail
-from parbaked.email.smtp import SMTPEmail
 
 __all__ = [
     "ConsoleEmail",
@@ -23,6 +24,4 @@ __all__ = [
     "EmailTransport",
     "HTTPEmailError",
     "ResendEmail",
-    "SMTPEmail",
-    "SendGridEmail",
 ]
