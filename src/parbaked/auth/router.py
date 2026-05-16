@@ -1,4 +1,4 @@
-"""FastAPI router builder: signup, login, approve, reject, me."""
+"""FastAPI router builder: signup, verify, login, approve, reject, me."""
 
 from __future__ import annotations
 
@@ -17,8 +17,11 @@ from parbaked.auth.models import User, UserStatus
 from parbaked.auth.passwords import hash_password, verify_password
 from parbaked.auth.tokens import (
     InvalidApprovalToken,
+    InvalidVerifyToken,
     create_approval_token,
+    create_verify_token,
     verify_approval_token,
+    verify_verify_token,
 )
 from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailTransport
@@ -163,7 +166,37 @@ def build_auth_router(
         session.commit()
         session.refresh(user)
 
-        # Mint approve/reject magic links and notify the admin.
+        # Email the user a verification magic link. The admin doesn't get
+        # notified until the user actually clicks through — that's how we
+        # filter out junk signups before they reach the admin queue.
+        verify_token = create_verify_token(user.id, config)
+        verify_url = f"{config.app_url.rstrip('/')}{prefix}/verify/{verify_token}"
+        email.send(templates.user_verify_email(user, verify_url, config))
+
+        return SignupResponse(user_id=str(user.id), status=user.status)
+
+    # ----- verify email ---------------------------------------------
+    @router.get("/verify/{token}", response_class=HTMLResponse)
+    async def verify(token: str, session: Session = Depends(get_session)) -> HTMLResponse:
+        try:
+            user_id = verify_verify_token(token, config)
+        except InvalidVerifyToken as exc:
+            return _err_page("Link invalid or expired", str(exc), status_code=400)
+
+        user = session.get(User, user_id)
+        if user is None:
+            return _err_page("User no longer exists", "The signup may have been deleted.", 404)
+        if user.email_verified_at is not None:
+            return _ok_page(
+                "Already verified", f"{user.email} is already verified — awaiting approval."
+            )
+
+        user.email_verified_at = datetime.now(UTC)
+        session.add(user)
+        session.commit()
+        session.refresh(user)
+
+        # Now that we've proven the email is real, notify the admin.
         if config.admin_email:
             approve = create_approval_token(user.id, "approve", config)
             reject = create_approval_token(user.id, "reject", config)
@@ -173,7 +206,11 @@ def build_auth_router(
                 templates.admin_approval_request(user, approve_url, reject_url, config)
             )
 
-        return SignupResponse(user_id=str(user.id), status=user.status)
+        return _ok_page(
+            "Email verified",
+            f"Thanks, {user.name}. {user.email} is confirmed — an admin will "
+            "approve your account shortly.",
+        )
 
     # ----- login -----------------------------------------------------
     @router.post("/login", response_model=LoginResponse)
@@ -189,6 +226,11 @@ def build_auth_router(
         if user is None or not verify_password(body.password, user.password_hash):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials"
+            )
+        if user.email_verified_at is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Email not yet verified — check your inbox for the verification link.",
             )
         if user.status == UserStatus.pending:
             raise HTTPException(
@@ -223,8 +265,12 @@ def build_auth_router(
         if user.status == UserStatus.active:
             return _ok_page("Already approved", f"{user.email} is already active.")
 
+        now = datetime.now(UTC)
         user.status = UserStatus.active
-        user.approved_at = datetime.now(UTC)
+        user.approved_at = now
+        # Safety net: an admin clicking approve implicitly attests to the email.
+        if user.email_verified_at is None:
+            user.email_verified_at = now
         session.add(user)
         session.commit()
         session.refresh(user)

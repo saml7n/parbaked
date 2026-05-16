@@ -1,4 +1,4 @@
-"""End-to-end signup → approval → login flow tests."""
+"""End-to-end signup → verify → admin approval → login flow tests."""
 
 from __future__ import annotations
 
@@ -14,31 +14,38 @@ def _signup(client, email: str = "alice@example.com", name: str = "Alice") -> di
     return r.json()
 
 
-def _extract_approval_url(buffer: StringIO, action: str) -> str:
-    """Pull the approve/reject magic link out of the ConsoleEmail capture buffer."""
+def _extract_link(buffer: StringIO, segment: str) -> str:
+    """Pull the magic link for ``segment`` (verify/approve/reject) out of the buffer."""
     body = buffer.getvalue()
-    marker = f"{action}/"
+    marker = f"{segment}/"
     idx = body.find(marker)
-    assert idx >= 0, f"no {action} link in admin email:\n{body}"
-    # Token runs to the next whitespace
+    assert idx >= 0, f"no {segment} link in email buffer:\n{body}"
     start = idx + len(marker)
     end = start
     while end < len(body) and not body[end].isspace():
         end += 1
-    return f"/auth/{action}/{body[start:end]}"
+    return f"/auth/{segment}/{body[start:end]}"
 
 
-# -------------------- signup --------------------
+def _signup_and_verify(client, email_buffer) -> None:
+    """Signup + click verify link. Leaves user in verified+pending state."""
+    _signup(client)
+    client.get(_extract_link(email_buffer, "verify"))
 
 
-def test_signup_creates_pending_user_and_emails_admin(client, email_buffer) -> None:
+# -------------------- signup → verification --------------------
+
+
+def test_signup_emails_user_a_verify_link(client, email_buffer) -> None:
     resp = _signup(client)
     assert resp["status"] == "pending"
-    # Admin got an email with both approve and reject links
     body = email_buffer.getvalue()
-    assert "admin@example.com" in body
-    assert "/auth/approve/" in body
-    assert "/auth/reject/" in body
+    # User got a verification email — NOT the admin.
+    assert "alice@example.com" in body
+    assert "Confirm your email" in body
+    assert "/auth/verify/" in body
+    # Admin did NOT get an email yet (verification hasn't happened).
+    assert "admin@example.com" not in body
 
 
 def test_signup_rejects_duplicate_email(client) -> None:
@@ -58,11 +65,49 @@ def test_signup_rejects_short_password(client) -> None:
     assert r.status_code == 422
 
 
+def test_verify_link_marks_email_verified_and_notifies_admin(client, email_buffer) -> None:
+    _signup(client)
+    verify_url = _extract_link(email_buffer, "verify")
+    r = client.get(verify_url)
+    assert r.status_code == 200
+    assert "Email verified" in r.text
+
+    # After verification the admin is notified.
+    body = email_buffer.getvalue()
+    assert "admin@example.com" in body
+    assert "/auth/approve/" in body
+    assert "/auth/reject/" in body
+
+
+def test_tampered_verify_token_is_rejected(client) -> None:
+    r = client.get("/auth/verify/totally-made-up-token")
+    assert r.status_code == 400
+
+
+def test_verify_is_idempotent(client, email_buffer) -> None:
+    _signup(client)
+    verify_url = _extract_link(email_buffer, "verify")
+    assert client.get(verify_url).status_code == 200
+    second = client.get(verify_url)
+    assert second.status_code == 200
+    assert "Already verified" in second.text
+
+
 # -------------------- approval gating --------------------
 
 
-def test_pending_user_cannot_login(client) -> None:
+def test_unverified_user_cannot_login(client) -> None:
     _signup(client)
+    r = client.post(
+        "/auth/login",
+        json={"email": "alice@example.com", "password": "correcthorsebatterystaple"},
+    )
+    assert r.status_code == 403
+    assert "verif" in r.json()["detail"].lower()
+
+
+def test_verified_but_unapproved_user_cannot_login(client, email_buffer) -> None:
+    _signup_and_verify(client, email_buffer)
     r = client.post(
         "/auth/login",
         json={"email": "alice@example.com", "password": "correcthorsebatterystaple"},
@@ -72,13 +117,12 @@ def test_pending_user_cannot_login(client) -> None:
 
 
 def test_approve_link_activates_user_and_emails_them(client, email_buffer) -> None:
-    _signup(client)
-    approve_url = _extract_approval_url(email_buffer, "approve")
+    _signup_and_verify(client, email_buffer)
+    approve_url = _extract_link(email_buffer, "approve")
     r = client.get(approve_url)
     assert r.status_code == 200
     assert "Approved" in r.text
 
-    # Now the user can log in
     login = client.post(
         "/auth/login",
         json={"email": "alice@example.com", "password": "correcthorsebatterystaple"},
@@ -86,14 +130,12 @@ def test_approve_link_activates_user_and_emails_them(client, email_buffer) -> No
     assert login.status_code == 200, login.text
     assert "token" in login.json()
     assert login.json()["user"]["status"] == "active"
-
-    # Welcome email arrived
     assert "You're in" in email_buffer.getvalue()
 
 
 def test_reject_link_blocks_user(client, email_buffer) -> None:
-    _signup(client)
-    reject_url = _extract_approval_url(email_buffer, "reject")
+    _signup_and_verify(client, email_buffer)
+    reject_url = _extract_link(email_buffer, "reject")
     r = client.get(reject_url)
     assert r.status_code == 200
     assert "Rejected" in r.text
@@ -106,8 +148,8 @@ def test_reject_link_blocks_user(client, email_buffer) -> None:
 
 
 def test_approve_link_is_idempotent(client, email_buffer) -> None:
-    _signup(client)
-    approve_url = _extract_approval_url(email_buffer, "approve")
+    _signup_and_verify(client, email_buffer)
+    approve_url = _extract_link(email_buffer, "approve")
     assert client.get(approve_url).status_code == 200
     second = client.get(approve_url)
     assert second.status_code == 200
@@ -123,9 +165,8 @@ def test_tampered_approval_token_is_rejected(client) -> None:
 
 
 def test_me_returns_user_for_valid_jwt(client, email_buffer) -> None:
-    _signup(client)
-    approve_url = _extract_approval_url(email_buffer, "approve")
-    client.get(approve_url)
+    _signup_and_verify(client, email_buffer)
+    client.get(_extract_link(email_buffer, "approve"))
     login = client.post(
         "/auth/login",
         json={"email": "alice@example.com", "password": "correcthorsebatterystaple"},

@@ -15,7 +15,12 @@ from sqlmodel import Field, SQLModel
 
 
 class UserStatus(StrEnum):
-    """Lifecycle states for a parbaked account."""
+    """Admin-approval state for a parbaked account.
+
+    Independent of email verification: a user has both a ``status`` (this enum)
+    and an ``email_verified`` flag. They can only log in when status==active.
+    The admin only sees the signup *after* the user has verified their email.
+    """
 
     pending = "pending"  # signed up, awaiting admin approval
     active = "active"    # approved, can log in
@@ -34,5 +39,16 @@ class User(SQLModel, table=True):
     name: str = Field(max_length=255)
     password_hash: str
     status: UserStatus = Field(default=UserStatus.pending)
+    email_verified_at: datetime | None = Field(
+        default=None,
+        description=(
+            "When the user proved they own this email (clicked the verification "
+            "link). Until then they're invisible to the admin queue."
+        ),
+    )
     created_at: datetime = Field(default_factory=_utcnow)
     approved_at: datetime | None = None
+
+    @property
+    def email_verified(self) -> bool:
+        return self.email_verified_at is not None

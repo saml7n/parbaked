@@ -14,6 +14,21 @@ from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailMessage
 
 
+def render_user_verify_email(
+    user: User, verify_url: str, config: ParbakedConfig
+) -> EmailMessage:
+    subject = f"[{config.app_name}] Confirm your email"
+    body = (
+        f"Hi {user.name},\n\n"
+        f"Welcome to {config.app_name}! Please confirm your email address by "
+        "clicking the link below:\n\n"
+        f"  {verify_url}\n\n"
+        f"The link expires in {config.approval_token_expiry_hours} hours.\n\n"
+        "If you didn't sign up, you can ignore this email.\n"
+    )
+    return EmailMessage(to=user.email, subject=subject, body=body)
+
+
 def render_admin_approval_request(
     user: User, approve_url: str, reject_url: str, config: ParbakedConfig
 ) -> EmailMessage:
@@ -59,6 +74,9 @@ def render_user_rejected(user: User, config: ParbakedConfig) -> EmailMessage:
 class Templates:
     """Bundle of renderers. Pass a customised instance to override copy."""
 
+    user_verify_email: Callable[[User, str, ParbakedConfig], EmailMessage] = field(
+        default=render_user_verify_email
+    )
     admin_approval_request: Callable[[User, str, str, ParbakedConfig], EmailMessage] = field(
         default=render_admin_approval_request
     )

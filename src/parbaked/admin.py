@@ -69,7 +69,7 @@ _DASHBOARD_HTML = """\
 </head>
 <body>
   <h1>parbaked admin</h1>
-  <p class="sub">{app_name} · {pending_count} pending</p>
+  <p class="sub">{app_name} · {pending_summary}</p>
 
   <h2>Pending</h2>
   {pending_table}
@@ -138,12 +138,21 @@ def build_admin_router(
     @router.get("", response_class=HTMLResponse, dependencies=[Depends(_auth)])
     async def dashboard(session: Session = Depends(get_session)) -> HTMLResponse:
         all_users = list(session.exec(select(User).order_by(User.created_at.desc())).all())
-        pending = [u for u in all_users if u.status == UserStatus.pending]
+        # Unverified signups are deliberately hidden — they haven't proven they
+        # own the email yet, so they're filed under "noise" until then.
+        verified_pending = [
+            u for u in all_users
+            if u.status == UserStatus.pending and u.email_verified_at is not None
+        ]
+        unverified_count = sum(
+            1 for u in all_users
+            if u.status == UserStatus.pending and u.email_verified_at is None
+        )
         active = [u for u in all_users if u.status == UserStatus.active]
         rejected = [u for u in all_users if u.status == UserStatus.rejected]
 
         pending_table = _table(
-            [_render_pending_row(u, actions_prefix) for u in pending],
+            [_render_pending_row(u, actions_prefix) for u in verified_pending],
             ["Name", "Email", "Signed up", ""],
         )
         active_table = _table(
@@ -153,10 +162,13 @@ def build_admin_router(
             [_render_simple_row(u) for u in rejected], ["Name", "Email", "Rejected", "Status"]
         )
 
+        unverified_note = (
+            f" · {unverified_count} unverified (hidden)" if unverified_count else ""
+        )
         return HTMLResponse(
             _DASHBOARD_HTML.format(
                 app_name=config.app_name,
-                pending_count=len(pending),
+                pending_summary=f"{len(verified_pending)} pending{unverified_note}",
                 pending_table=pending_table,
                 active_table=active_table,
                 rejected_table=rejected_table,
@@ -171,8 +183,11 @@ def build_admin_router(
         if user is None:
             raise HTTPException(status_code=404, detail="User not found")
         if user.status != UserStatus.active:
+            now = datetime.now(UTC)
             user.status = UserStatus.active
-            user.approved_at = datetime.now(UTC)
+            user.approved_at = now
+            if user.email_verified_at is None:
+                user.email_verified_at = now
             session.add(user)
             session.commit()
             session.refresh(user)

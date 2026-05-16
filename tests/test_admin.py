@@ -96,7 +96,12 @@ def test_admin_can_reject_pending_user(setup) -> None:
     assert login.status_code == 403
 
 
-def test_admin_dashboard_lists_users_by_status(setup) -> None:
+def test_admin_dashboard_hides_unverified_users(setup) -> None:
+    """Bot signups (unverified) should NOT clutter the admin queue.
+
+    The whole point of the verification step is to keep noise out of the
+    pending list. Unverified users only appear as a count in the header.
+    """
     client, _ = setup
 
     for email in ("a@example.com", "b@example.com", "c@example.com"):
@@ -106,11 +111,11 @@ def test_admin_dashboard_lists_users_by_status(setup) -> None:
         )
 
     page = client.get("/auth/admin", auth=("admin", "testadminpass")).text
-    assert "a@example.com" in page
-    assert "b@example.com" in page
-    assert "c@example.com" in page
-    # All three should currently appear under Pending
     pending_section = page.split("<h2>Pending</h2>")[1].split("<h2>Active</h2>")[0]
-    assert "a@example.com" in pending_section
-    assert "b@example.com" in pending_section
-    assert "c@example.com" in pending_section
+
+    # No unverified user should appear in the Pending table
+    assert "a@example.com" not in pending_section
+    assert "b@example.com" not in pending_section
+    assert "c@example.com" not in pending_section
+    # ...but the header should call out the hidden count
+    assert "3 unverified (hidden)" in page
