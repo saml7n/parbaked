@@ -25,7 +25,7 @@ def _cfg(**over) -> ParbakedConfig:
         "admin_email": "a@example.com",
         "jwt_secret": "x" * 32,
         "approval_token_secret": "x" * 32,
-        "resend_api_key": "re_test_secret",
+        "resend_key": "re_test_secret",
     }
     defaults.update(over)
     return ParbakedConfig(**defaults)
@@ -39,7 +39,7 @@ _MSG = EmailMessage(to="user@example.com", subject="Hi", body="hello there")
 
 def test_resend_requires_api_key() -> None:
     with pytest.raises(ValueError, match="PARBAKED_RESEND_KEY"):
-        ResendEmail(_cfg(resend_api_key=""))
+        ResendEmail(_cfg(resend_key=""))
 
 
 def test_resend_posts_correct_payload() -> None:
@@ -100,7 +100,7 @@ def test_parbaked_picks_console_when_no_key(tmp_path: Path) -> None:
     app = FastAPI()
     pb = Parbaked(
         app,
-        config=_cfg(resend_api_key=""),
+        config=_cfg(resend_key=""),
         database_url=f"sqlite:///{tmp_path / 'test.db'}",
         secrets_file=tmp_path / ".parbaked.json",
         banner=False,

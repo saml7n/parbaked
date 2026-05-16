@@ -53,15 +53,16 @@ class ParbakedConfig(BaseSettings):
     )
 
     # ---- Email transport -----------------------------------------------
-    # parbaked has one prod email path: Resend. If `resend_api_key` is set,
+    # parbaked has one prod email path: Resend. If `resend_key` is set,
     # ResendEmail is used. Otherwise ConsoleEmail (prints to stdout) is used.
     # For anything else, pass your own EmailTransport into Parbaked(email=...).
 
-    resend_api_key: str = Field(
+    resend_key: str = Field(
         default="",
         description=(
-            "Resend API key (re_xxx). Get one free at https://resend.com/api-keys "
-            "or run `parbaked email setup`. When set, parbaked sends real email."
+            "Resend API key (re_xxx). Env var: PARBAKED_RESEND_KEY. Get one free "
+            "at https://resend.com/api-keys or run `parbaked email setup`. When "
+            "set, parbaked sends real email via Resend."
         ),
     )
     mail_from: str = Field(

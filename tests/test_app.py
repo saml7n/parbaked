@@ -84,6 +84,52 @@ def test_signup_works_end_to_end_with_zero_config(
     assert r.json()["status"] == "pending"
 
 
+def test_banner_with_console_email_does_not_crash(
+    secrets_file: Path, db_url: str, capsys
+) -> None:
+    """Regression: _print_banner used to AttributeError when not ConsoleEmail."""
+    app = FastAPI()
+    Parbaked(
+        app,
+        secrets_file=secrets_file,
+        database_url=db_url,
+        email=ConsoleEmail(),
+        banner=True,
+    )
+    out = capsys.readouterr().out
+    assert "parbaked" in out
+    assert "Email out:" in out
+    assert "Console" in out
+
+
+def test_banner_with_resend_email_does_not_crash(
+    secrets_file: Path, db_url: str, capsys
+) -> None:
+    """Regression for v0.5.0: banner crashed when ResendEmail was active because
+    the code still referenced the removed smtp_host field."""
+    from parbaked import ParbakedConfig
+    from parbaked.email import ResendEmail
+
+    config = ParbakedConfig(
+        admin_email="a@example.com",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+        resend_key="re_test_key",
+    )
+    app = FastAPI()
+    Parbaked(
+        app,
+        config=config,
+        secrets_file=secrets_file,
+        database_url=db_url,
+        email=ResendEmail(config),
+        banner=True,
+    )
+    out = capsys.readouterr().out
+    assert "parbaked" in out
+    assert "Resend" in out
+
+
 def test_health_endpoint(secrets_file: Path, db_url: str) -> None:
     app, _ = _build(secrets_file, db_url)
     client = TestClient(app)

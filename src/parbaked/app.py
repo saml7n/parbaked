@@ -120,7 +120,7 @@ class Parbaked:
         # EmailTransport in.
         if email is not None:
             self.email = email
-        elif self.config.resend_api_key:
+        elif self.config.resend_key:
             self.email = ResendEmail(self.config)
         else:
             self.email = ConsoleEmail()
@@ -213,11 +213,12 @@ class Parbaked:
 
         admin_url = f"{self.config.app_url.rstrip('/')}/auth/admin"
         signup_url = f"{self.config.app_url.rstrip('/')}/auth/signup"
-        email_status = (
-            "Console (printed below)"
-            if isinstance(self.email, ConsoleEmail)
-            else f"SMTP via {self.config.smtp_host}"
-        )
+        if isinstance(self.email, ConsoleEmail):
+            email_status = "Console (printed below)"
+        elif isinstance(self.email, ResendEmail):
+            email_status = f"Resend → {self.config.effective_mail_from()}"
+        else:
+            email_status = type(self.email).__name__
 
         width = 64
         title = f"parbaked v{__version__} is running"

@@ -56,6 +56,6 @@ def open_session() -> Iterator[Session]:
 
 def make_email_transport(config: ParbakedConfig) -> EmailTransport:
     """Pick the same transport the app uses — Resend if configured, else console."""
-    if config.resend_api_key:
+    if config.resend_key:
         return ResendEmail(config)
     return ConsoleEmail()

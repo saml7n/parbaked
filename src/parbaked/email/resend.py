@@ -30,7 +30,7 @@ class ResendEmail:
     """
 
     def __init__(self, config: ParbakedConfig) -> None:
-        if not config.resend_api_key:
+        if not config.resend_key:
             raise ValueError(
                 "ResendEmail requires PARBAKED_RESEND_KEY. "
                 "Get a free key at https://resend.com/api-keys, or run "
@@ -47,5 +47,5 @@ class ResendEmail:
                 "subject": message.subject,
                 "text": message.body,
             },
-            headers={"Authorization": f"Bearer {self.config.resend_api_key}"},
+            headers={"Authorization": f"Bearer {self.config.resend_key}"},
         )
