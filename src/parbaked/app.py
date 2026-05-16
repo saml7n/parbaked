@@ -28,6 +28,8 @@ from parbaked.auth.router import build_auth_router
 from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailTransport
 from parbaked.email.console import ConsoleEmail
+from parbaked.email.resend import ResendEmail
+from parbaked.email.sendgrid import SendGridEmail
 from parbaked.email.smtp import SMTPEmail
 from parbaked.email.templates import Templates
 from parbaked.ratelimit import install_rate_limiting
@@ -117,10 +119,17 @@ class Parbaked:
         # ---- email ------------------------------------------------------
         if email is not None:
             self.email = email
-        elif self.config.email_transport == "smtp" and self.config.smtp_host:
-            self.email = SMTPEmail(self.config)
         else:
-            self.email = ConsoleEmail()
+            transport = self.config.email_transport
+            if transport == "smtp" and self.config.smtp_host:
+                self.email = SMTPEmail(self.config)
+            elif transport == "resend":
+                self.email = ResendEmail(self.config)
+            elif transport == "sendgrid":
+                self.email = SendGridEmail(self.config)
+            else:
+                # Includes "console", "smtp" without SMTP_HOST (silently falls back).
+                self.email = ConsoleEmail()
 
         # ---- assemble ---------------------------------------------------
         self.templates = templates or Templates()

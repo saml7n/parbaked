@@ -55,9 +55,12 @@ class ParbakedConfig(BaseSettings):
     )
 
     # ---- Email transport -----------------------------------------------
-    email_transport: Literal["console", "smtp"] = Field(
+    email_transport: Literal["console", "smtp", "resend", "sendgrid"] = Field(
         default="console",
-        description="``console`` prints emails to stdout (dev). ``smtp`` actually sends.",
+        description=(
+            "``console`` prints emails to stdout (dev). ``smtp``, ``resend``, "
+            "``sendgrid`` actually send. Each requires its own creds (see below)."
+        ),
     )
     smtp_host: str = ""
     smtp_port: int = 587
@@ -68,6 +71,11 @@ class ParbakedConfig(BaseSettings):
         description="From address for outbound emails. Defaults to ``smtp_user`` if unset.",
     )
     smtp_starttls: bool = True
+
+    resend_api_key: str = Field(default="", description="Required when email_transport=resend")
+    sendgrid_api_key: str = Field(
+        default="", description="Required when email_transport=sendgrid"
+    )
 
     # ---- Rate limiting --------------------------------------------------
     ratelimit_signup: str = Field(default="5/minute", description="Per-IP limit on /auth/signup")

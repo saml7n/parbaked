@@ -73,8 +73,10 @@ All prefixed `PARBAKED_`. Pydantic-Settings reads `.env` automatically.
 | Var | Default | What it does |
 |---|---|---|
 | `PARBAKED_APP_NAME` | `"My App"` | Used in email subjects |
-| `PARBAKED_EMAIL_TRANSPORT` | `console` | `console` prints emails to stdout. `smtp` actually sends. |
+| `PARBAKED_EMAIL_TRANSPORT` | `console` | One of `console` (dev), `smtp`, `resend`, `sendgrid` |
 | `PARBAKED_SMTP_HOST` / `_PORT` / `_USER` / `_PASSWORD` / `_FROM` | — | Required when `EMAIL_TRANSPORT=smtp` |
+| `PARBAKED_RESEND_API_KEY` + `PARBAKED_SMTP_FROM` | — | Required when `EMAIL_TRANSPORT=resend` |
+| `PARBAKED_SENDGRID_API_KEY` + `PARBAKED_SMTP_FROM` | — | Required when `EMAIL_TRANSPORT=sendgrid` |
 | `PARBAKED_RATELIMIT_SIGNUP` | `5/minute` | Per-IP signup limit (slowapi syntax) |
 | `PARBAKED_RATELIMIT_LOGIN` | `10/minute` | Per-IP login limit |
 | `PARBAKED_RATELIMIT_GLOBAL` | `100/minute` | Per-IP default for everything |
@@ -93,7 +95,9 @@ This is the **only** thing you should import:
 | `User` | `parbaked.auth.models` | The SQLModel User class. Use as a type hint on protected routes. |
 | `UserStatus` | `parbaked.auth.models` | Enum: `pending` / `active` / `rejected`. |
 | `ConsoleEmail` | `parbaked.email` | Dev email transport — prints to stdout. |
-| `SMTPEmail` | `parbaked.email` | Prod email transport. |
+| `SMTPEmail` | `parbaked.email` | SMTP transport. |
+| `ResendEmail` | `parbaked.email` | Resend HTTP-API transport. |
+| `SendGridEmail` | `parbaked.email` | SendGrid HTTP-API transport. |
 | `EmailTransport` | `parbaked.email` | Protocol for plugging in custom transports. |
 
 Lower-level building blocks (only if you're customising — usually you don't need these):
