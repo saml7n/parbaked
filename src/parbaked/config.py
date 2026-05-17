@@ -198,6 +198,20 @@ class ParbakedConfig(BaseSettings):
         ),
     )
 
+    # ---- Routes ---------------------------------------------------------
+    routes_dir: str = Field(
+        default="routes",
+        description=(
+            "Directory walked by ``parbaked.runtime.create_app()`` for "
+            "convention-based route discovery (#45). Every ``.py`` file "
+            "with a module-level ``router: APIRouter`` is mounted; file "
+            "path becomes URL prefix (``routes/api/users.py`` → "
+            "``/api/users``, ``routes/index.py`` → ``/``). Relative paths "
+            "resolve from the current working directory. Env var: "
+            "``PARBAKED_ROUTES_DIR``."
+        ),
+    )
+
     # ---- Logging --------------------------------------------------------
     log_format: str = Field(
         default="text",
