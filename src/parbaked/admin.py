@@ -13,6 +13,7 @@ import contextlib
 import secrets
 from collections.abc import Callable
 from datetime import UTC, datetime
+from html import escape as _esc
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -86,16 +87,20 @@ _DASHBOARD_HTML = """\
 
 
 def _render_pending_row(user: User, prefix: str) -> str:
+    # user.name and user.email are user-controlled at signup — must escape.
+    # prefix and user.id are parbaked-controlled (UUID has a safe alphabet) but
+    # we escape defensively.
+    safe_prefix = _esc(prefix, quote=True)
     return f"""\
       <tr>
-        <td>{user.name}</td>
-        <td>{user.email}</td>
+        <td>{_esc(user.name)}</td>
+        <td>{_esc(user.email)}</td>
         <td>{user.created_at.strftime("%Y-%m-%d %H:%M")}</td>
         <td class="actions">
-          <form method="post" action="{prefix}/{user.id}/approve" style="display: inline">
+          <form method="post" action="{safe_prefix}/{user.id}/approve" style="display: inline">
             <button class="approve" type="submit">Approve</button>
           </form>
-          <form method="post" action="{prefix}/{user.id}/reject" style="display: inline">
+          <form method="post" action="{safe_prefix}/{user.id}/reject" style="display: inline">
             <button class="reject" type="submit">Reject</button>
           </form>
         </td>
@@ -106,8 +111,8 @@ def _render_simple_row(user: User) -> str:
     when = (user.approved_at or user.created_at).strftime("%Y-%m-%d %H:%M")
     return f"""\
       <tr>
-        <td>{user.name}</td>
-        <td>{user.email}</td>
+        <td>{_esc(user.name)}</td>
+        <td>{_esc(user.email)}</td>
         <td>{when}</td>
         <td><span class="badge {user.status.value}">{user.status.value}</span></td>
       </tr>"""
@@ -170,9 +175,9 @@ def build_admin_router(
         )
         return HTMLResponse(
             _DASHBOARD_HTML.format(
-                app_name=config.app_name,
+                app_name=_esc(config.app_name),
                 pending_summary=f"{len(verified_pending)} pending{unverified_note}",
-                pending_table=pending_table,
+                pending_table=pending_table,  # rows already escaped per-cell
                 active_table=active_table,
                 rejected_table=rejected_table,
             )

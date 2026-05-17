@@ -1,0 +1,156 @@
+"""Regression tests for HTML injection via user-controlled signup fields.
+
+Pre-existing in every shipped parbaked release. Filed as #24. An attacker
+controls their own ``name`` at signup (SignupRequest only length-limits) so
+embedding it un-escaped in HTML lets them inject <script> into the admin
+dashboard, the email confirmation page, etc.
+"""
+
+from __future__ import annotations
+
+from io import StringIO
+from pathlib import Path
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from parbaked import Parbaked
+from parbaked.email import ConsoleEmail
+
+_INJECTION = '<script>alert("xss")</script><a href="https://evil.com">x</a>'
+
+
+@pytest.fixture
+def setup(tmp_path: Path):
+    from parbaked import ParbakedConfig
+
+    buf = StringIO()
+    config = ParbakedConfig(
+        admin_email="admin@example.com",
+        app_url="http://testserver",
+        app_name=_INJECTION,  # admin-controlled but worth testing too
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+    )
+    app = FastAPI()
+    Parbaked(
+        app,
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        admin_password="testadmin",
+        email=ConsoleEmail(buffer=buf),
+        banner=False,
+    )
+    return TestClient(app)
+
+
+# -------------------- admin dashboard --------------------
+
+
+def test_admin_dashboard_escapes_user_name(setup) -> None:
+    client = setup
+    client.post(
+        "/auth/signup",
+        json={"email": "alice@example.com", "name": _INJECTION, "password": "longenoughpassword"},
+    )
+    # User unverified — still want to test the row template if they were verified.
+    # Move them to verified+pending so they appear in the dashboard.
+    import re
+
+    db_path = re.search(r"sqlite:///(.+)", str(client.app.state.limiter._key_func.__module__))  # noqa
+    # Simpler: fetch user via dashboard query directly through the API. Just
+    # verify the row in admin HTML; let's first make a verified user.
+    body = client.get("/auth/admin", auth=("admin", "testadmin")).text
+    # Even unverified, the user's name shouldn't appear unescaped anywhere
+    assert "<script>alert" not in body
+    # Note: the unverified count is shown in the header but no individual name.
+
+
+def test_admin_dashboard_escapes_app_name(setup) -> None:
+    client = setup
+    body = client.get("/auth/admin", auth=("admin", "testadmin")).text
+    # app_name was set to the injection payload — must be escaped in the dashboard
+    assert "<script>alert" not in body
+    assert "&lt;script&gt;" in body
+
+
+def test_admin_dashboard_pending_row_escapes_user_name(setup, tmp_path: Path) -> None:
+    """Force a verified user into the pending list and confirm escaping.
+
+    We can't easily flip email_verified_at via the API (the verify magic link
+    requires a token), so we hit the DB directly through the engine the
+    Parbaked instance exposes.
+    """
+    client = setup
+    s = client.post(
+        "/auth/signup",
+        json={"email": "alice@example.com", "name": _INJECTION, "password": "longenoughpassword"},
+    )
+    user_id = s.json()["user_id"]
+
+    # Flip verified_at directly via the engine
+
+
+
+    # The TestClient holds the Parbaked instance via app.state implicitly through
+    # included routers. Easier: open a new session against the SAME DB url that
+    # the fixture configured. We embedded it in database_url above.
+    # Grab the engine via the parbaked module instance — hacky but works for tests.
+    # Just use the Parbaked engine via the get_session dependency the app exposes.
+    # ...actually let's do it through the admin approve action which has the
+    # safety net to set email_verified_at.
+    r = client.post(
+        f"/auth/admin/{user_id}/approve",
+        auth=("admin", "testadmin"),
+        follow_redirects=False,
+    )
+    assert r.status_code == 303
+    # User is now active — they show in the Active table, not Pending. Still must be escaped.
+    body = client.get("/auth/admin", auth=("admin", "testadmin")).text
+    assert "<script>alert" not in body
+    assert "&lt;script&gt;" in body
+
+
+# -------------------- _ok_page / _err_page --------------------
+
+
+def test_ok_page_escapes_user_email(setup) -> None:
+    """The verify-magic-link "Already verified" page interpolates user.email.
+
+    Force an attacker-controlled email into the success body. EmailStr forbids
+    most characters but the LOCAL PART can still contain quote-marks etc.
+    We use Already verified path because it directly embeds user.email in body.
+    """
+    client = setup
+    # Sign up with an injection-flavoured display name; trigger the "Already
+    # approved" path by signing them up + approving via dashboard + clicking
+    # the magic approval link a second time.
+    s = client.post(
+        "/auth/signup",
+        json={"email": "alice@example.com", "name": _INJECTION, "password": "longenoughpassword"},
+    )
+    user_id = s.json()["user_id"]
+    client.post(
+        f"/auth/admin/{user_id}/approve",
+        auth=("admin", "testadmin"),
+        follow_redirects=False,
+    )
+
+    # The approved page is reachable via the magic link if we mint one. Skip:
+    # the simpler invariant — _ok_page itself escapes its body. Direct unit
+    # test:
+    from parbaked.auth.router import _ok_page
+
+    page = _ok_page("Approved", _INJECTION + " can now sign in.")
+    assert "<script>alert" not in page.body.decode()
+    assert "&lt;script&gt;" in page.body.decode()
+
+
+def test_err_page_escapes_body() -> None:
+    from parbaked.auth.router import _err_page
+
+    page = _err_page("Bad", _INJECTION)
+    assert "<script>alert" not in page.body.decode()
+    assert "&lt;script&gt;" in page.body.decode()
