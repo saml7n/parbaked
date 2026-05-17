@@ -196,6 +196,27 @@ That's all — parbaked uses SQLAlchemy via SQLModel, so swapping the URL Just W
 
 **Heads up:** parbaked has no schema-migration story yet (issue #10). Your own app's SQLModel tables are safe to evolve, but parbaked itself adding columns in a future release will need a manual `ALTER TABLE` until that ships.
 
+## Lifecycle hooks
+
+Need to react to signup events — Slack notifications, analytics, custom onboarding emails — without forking parbaked? Pass callbacks:
+
+```python
+def notify_slack(user):
+    requests.post(SLACK_URL, json={"text": f"{user.email} signed up"})
+
+parbaked = Parbaked(
+    app,
+    on_signup=notify_slack,
+    on_verify=lambda u: posthog.identify(u.id),
+    on_approve=lambda u: send_welcome_dm(u),
+    on_reject=lambda u: print(f"rejected {u.email}"),
+)
+```
+
+All four hooks are optional. Each fires **after the DB mutation has been committed**, so any state you read off `user` reflects the new reality. `on_approve` and `on_reject` fire from BOTH the magic-link path AND the admin-dashboard path, so you don't need two branches in your code.
+
+**Exception safety:** if your hook raises, parbaked logs the exception to the `parbaked.hooks` logger at ERROR level and swallows it. The auth flow continues. Faulty hook code can't break signup.
+
 ## What parbaked is and isn't
 
 **Is:**
