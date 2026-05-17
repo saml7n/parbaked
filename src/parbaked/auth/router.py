@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
 
@@ -24,9 +25,20 @@ from parbaked.auth.tokens import (
     verify_verify_token,
 )
 from parbaked.config import ParbakedConfig
-from parbaked.email.base import EmailTransport
+from parbaked.email.base import EmailMessage, EmailTransport
 from parbaked.email.templates import Templates
 from parbaked.hooks import Hooks
+
+logger = logging.getLogger("parbaked.auth")
+
+
+def _safe_send(email: EmailTransport, message: EmailMessage) -> None:
+    """Send an email best-effort. Log failures rather than propagate them so
+    DB state changes (and hook firings) downstream of the send still happen."""
+    try:
+        email.send(message)
+    except Exception:  # noqa: BLE001 — best-effort by design
+        logger.exception("Email send failed; continuing with auth flow.")
 
 # ---------------------------------------------------------------------------
 # Request / response schemas
@@ -174,7 +186,7 @@ def build_auth_router(
         # filter out junk signups before they reach the admin queue.
         verify_token = create_verify_token(user.id, config)
         verify_url = f"{config.app_url.rstrip('/')}{prefix}/verify/{verify_token}"
-        email.send(templates.user_verify_email(user, verify_url, config))
+        _safe_send(email, templates.user_verify_email(user, verify_url, config))
 
         hooks.fire("signup", user)
         return SignupResponse(user_id=str(user.id), status=user.status)
@@ -206,8 +218,9 @@ def build_auth_router(
             reject = create_approval_token(user.id, "reject", config)
             approve_url = f"{config.app_url.rstrip('/')}{prefix}/approve/{approve}"
             reject_url = f"{config.app_url.rstrip('/')}{prefix}/reject/{reject}"
-            email.send(
-                templates.admin_approval_request(user, approve_url, reject_url, config)
+            _safe_send(
+                email,
+                templates.admin_approval_request(user, approve_url, reject_url, config),
             )
 
         hooks.fire("verify", user)
@@ -281,7 +294,7 @@ def build_auth_router(
         session.refresh(user)
 
         login_url = f"{config.app_url.rstrip('/')}{config.login_path}"
-        email.send(templates.user_approved(user, login_url, config))
+        _safe_send(email, templates.user_approved(user, login_url, config))
 
         hooks.fire("approve", user)
         return _ok_page("Approved", f"{user.email} can now sign in.")
@@ -307,7 +320,7 @@ def build_auth_router(
         session.commit()
         session.refresh(user)
 
-        email.send(templates.user_rejected(user, config))
+        _safe_send(email, templates.user_rejected(user, config))
 
         hooks.fire("reject", user)
         return _ok_page("Rejected", f"{user.email} has been rejected and notified.")

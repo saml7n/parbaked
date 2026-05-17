@@ -191,3 +191,50 @@ def test_no_hooks_means_no_calls(tmp_path: Path) -> None:
     assert r.status_code == 201
     # Hooks bundle was created internally but all callbacks are None
     assert pb.hooks.on_signup is None
+
+
+# -------------------- email-failure isolation (Devin Review regression) --------------------
+#
+# Hooks must fire after DB mutation regardless of whether email.send() raised.
+# Caught by Devin Review on #23 — the magic-link path used to skip hooks when
+# email failed; the dashboard path didn't. Now both swallow + log + fire hook.
+
+
+class _ExplodingEmail:
+    """EmailTransport that always raises."""
+
+    def send(self, message):
+        raise RuntimeError("simulated Resend outage")
+
+
+def test_on_signup_fires_even_when_email_send_fails(tmp_path: Path) -> None:
+    from parbaked import ParbakedConfig
+
+    calls: list[User] = []
+    config = ParbakedConfig(
+        admin_email="admin@example.com",
+        app_url="http://testserver",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+    )
+    app = FastAPI()
+    Parbaked(
+        app,
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        admin_password="testadmin",
+        email=_ExplodingEmail(),
+        banner=False,
+        on_signup=lambda u: calls.append(u),
+    )
+    client = TestClient(app)
+    r = client.post(
+        "/auth/signup",
+        json={"email": "x@example.com", "name": "X", "password": "longenoughpassword"},
+    )
+    # Signup still succeeds — the email error is logged, not propagated
+    assert r.status_code == 201
+    # And the hook fired despite the email failure
+    assert len(calls) == 1
+    assert calls[0].email == "x@example.com"
