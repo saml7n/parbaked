@@ -7,6 +7,7 @@ binary is missing, ``--env-file`` plumbed through to ``fly secrets import``.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,6 +15,15 @@ import pytest
 from typer.testing import CliRunner
 
 from parbaked.cli.main import app
+
+# Typer/Rich injects ANSI styling that can split short tokens like "--port"
+# (the two hyphens get coloured separately, putting an escape in the middle).
+# Strip it before substring-asserting against help text.
+_ANSI = re.compile(r"\x1b\[[0-9;]*[mK]")
+
+
+def _plain(text: str) -> str:
+    return _ANSI.sub("", text)
 
 
 @pytest.fixture
@@ -27,16 +37,18 @@ def runner() -> CliRunner:
 def test_top_level_help_lists_new_commands(runner) -> None:
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
+    out = _plain(result.stdout)
     for cmd in ("dev", "tunnel", "deploy", "logs", "secrets"):
-        assert cmd in result.stdout
+        assert cmd in out
 
 
 def test_dev_help_documents_flags(runner) -> None:
     result = runner.invoke(app, ["dev", "--help"])
     assert result.exit_code == 0
-    assert "--port" in result.stdout
-    assert "--host" in result.stdout
-    assert "--app" in result.stdout
+    out = _plain(result.stdout)
+    assert "--port" in out
+    assert "--host" in out
+    assert "--app" in out
 
 
 # -------------------- dev --------------------
