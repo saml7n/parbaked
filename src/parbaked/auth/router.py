@@ -315,7 +315,12 @@ def build_auth_router(
         try:
             user_id = verify_verify_token(token, config)
         except InvalidVerifyToken as exc:
-            return _err_page("Link invalid or expired", str(exc), status_code=400)
+            logger.info("verify rejected: %s", exc)
+            return _err_page(
+                "Link invalid or expired",
+                "Sign up again to receive a fresh verification link.",
+                status_code=400,
+            )
 
         user = session.get(User, user_id)
         if user is None:
@@ -429,7 +434,12 @@ def build_auth_router(
         try:
             user_id, action = verify_approval_token(token, config)
         except InvalidApprovalToken as exc:
-            return _err_page("Link invalid or expired", str(exc), status_code=400)
+            logger.info("approve rejected: %s", exc)
+            return _err_page(
+                "Link invalid or expired",
+                "Use the admin dashboard to approve this signup instead.",
+                status_code=400,
+            )
         if action != "approve":
             return _err_page("Wrong link", "This link doesn't approve.", status_code=400)
 
@@ -456,7 +466,12 @@ def build_auth_router(
         try:
             user_id, action = verify_approval_token(token, config)
         except InvalidApprovalToken as exc:
-            return _err_page("Link invalid or expired", str(exc), status_code=400)
+            logger.info("reject rejected: %s", exc)
+            return _err_page(
+                "Link invalid or expired",
+                "Use the admin dashboard to reject this signup instead.",
+                status_code=400,
+            )
         if action != "reject":
             return _err_page("Wrong link", "This link doesn't reject.", status_code=400)
 
@@ -531,7 +546,12 @@ def build_auth_router(
         try:
             verify_password_reset_token(token, user.password_hash, config)
         except InvalidPasswordResetToken as exc:
-            return _err_page("Link invalid or expired", str(exc), status_code=400)
+            logger.info("password reset rejected: %s", exc)
+            return _err_page(
+                "Link invalid or expired",
+                "Request a new password-reset email and try again.",
+                status_code=400,
+            )
         return HTMLResponse(_render_reset_form(f"{prefix}/reset/{token}", user.email))
 
     # ----- reset submit (POST) --------------------------------------
@@ -552,7 +572,11 @@ def build_auth_router(
                 success=False,
                 extra={"reason": "unknown_user"},
             )
-            return _err_page("Link invalid or expired", "Request a new email.", 400)
+            return _err_page(
+                "Link invalid or expired",
+                "Request a new password-reset email and try again.",
+                400,
+            )
 
         try:
             verify_password_reset_token(token, user.password_hash, config)
@@ -563,9 +587,13 @@ def build_auth_router(
                 email=user.email,
                 ip=ip,
                 success=False,
-                extra={"reason": "invalid_token"},
+                extra={"reason": "invalid_token", "detail": str(exc)},
             )
-            return _err_page("Link invalid or expired", str(exc), 400)
+            return _err_page(
+                "Link invalid or expired",
+                "Request a new password-reset email and try again.",
+                400,
+            )
 
         if password != confirm:
             return HTMLResponse(

@@ -84,6 +84,36 @@ def test_tampered_verify_token_is_rejected(client) -> None:
     assert r.status_code == 400
 
 
+def test_invalid_token_error_pages_do_not_leak_jwt_internals(client) -> None:
+    """Verify / approve / reject / reset all show a user-friendly error body
+    when the magic-link token is bad — not PyJWT's raw exception text
+    ("Not enough segments", "Signature has expired", "Invalid audience", …).
+    A user seeing those strings has no idea what to do.
+    """
+    # PyJWT exception messages we explicitly DO NOT want surfaced.
+    jwt_jargon = (
+        "Not enough segments",
+        "Signature has expired",
+        "Signature verification failed",
+        "Invalid audience",
+        "Invalid header",
+        "audience claim",
+    )
+    for path in (
+        "/auth/verify/not-a-token",
+        "/auth/approve/not-a-token",
+        "/auth/reject/not-a-token",
+        "/auth/reset/not-a-token",
+    ):
+        r = client.get(path)
+        body = r.text
+        assert r.status_code in (400, 404), f"{path} → {r.status_code}"
+        for needle in jwt_jargon:
+            assert needle not in body, f"{path} leaked PyJWT text {needle!r}"
+        # Sanity: the friendly heading is still there.
+        assert "Link invalid or expired" in body, f"{path} missing user heading"
+
+
 def test_verify_is_idempotent(client, email_buffer) -> None:
     _signup(client)
     verify_url = _extract_link(email_buffer, "verify")
