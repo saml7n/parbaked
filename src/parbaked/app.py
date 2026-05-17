@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import secrets as _secrets
 from collections.abc import Callable, Iterator
@@ -102,6 +103,13 @@ class Parbaked:
         )
 
         self._save_secrets(stored)
+
+        # ---- production-mode safety ------------------------------------
+        # When PARBAKED_ENV=production, refuse to boot with auto-generated
+        # secrets and warn loudly about anything else that breaks the single-
+        # instance assumption. Dev mode is unchanged.
+        if self.config.env == "production":
+            self._enforce_production_safety()
 
         # ---- DB ---------------------------------------------------------
         if engine is not None:
@@ -226,6 +234,79 @@ class Parbaked:
             with contextlib.suppress(OSError):
                 os.chmod(self._secrets_file, 0o600)
 
+    _PROD_SECRET_HINTS = {
+        "jwt_secret": "PARBAKED_JWT_SECRET",
+        "approval_token_secret": "PARBAKED_APPROVAL_TOKEN_SECRET",
+        "admin_password": "PARBAKED_ADMIN_PASSWORD",
+    }
+
+    def _enforce_production_safety(self) -> None:
+        """Hard-fail on prod-unsafe boots; warn on prod-suspicious ones.
+
+        Trip-wires:
+        - any required secret was auto-generated → ``RuntimeError`` listing
+          each unset env var with the exact ``openssl rand -hex 32`` command
+        - more than one worker / instance detected → critical log warning
+          (parbaked's in-memory rate limit + per-machine secret cache assume
+          a single instance; the multi-instance failure mode is "users get
+          logged out at random")
+        - ``.parbaked.json`` exists in production → log warning recommending
+          env-var-only secrets, since persisted secrets defeat the point of
+          rotating them via env
+        - ``app_url`` is plain http:// → log warning, the admin session
+          cookie's ``Secure`` flag won't be set so the cookie is exposed
+        """
+        if self._generated:
+            cmds = "\n".join(
+                f"  export {self._PROD_SECRET_HINTS[k]}=$(openssl rand -hex 32)"
+                for k in self._generated if k in self._PROD_SECRET_HINTS
+            )
+            raise RuntimeError(
+                "parbaked refuses to start in production with auto-generated "
+                f"secrets. The following were generated this boot: "
+                f"{', '.join(self._generated)}.\n\n"
+                "Set them explicitly via environment variables (or fly "
+                "secrets / equivalent) so they survive restarts AND match "
+                "across machines:\n\n"
+                f"{cmds}\n\n"
+                "Then redeploy."
+            )
+
+        # Multi-instance detection. We respect WEB_CONCURRENCY (Heroku/fly
+        # convention) and the gunicorn/uvicorn --workers flag echoed into
+        # the same env var. Anything other than 1 (or unset) is suspect.
+        workers = os.environ.get("WEB_CONCURRENCY", "1")
+        try:
+            n_workers = int(workers)
+        except ValueError:
+            n_workers = 1
+        if n_workers > 1:
+            logging.getLogger("parbaked").critical(
+                "parbaked is running in production with WEB_CONCURRENCY=%s. "
+                "parbaked assumes a single instance — the in-memory rate "
+                "limit and the .parbaked.json secret cache won't be shared "
+                "between workers. Either set WEB_CONCURRENCY=1, or run a "
+                "single uvicorn process behind a load balancer.",
+                workers,
+            )
+
+        if self._secrets_file.exists():
+            logging.getLogger("parbaked").warning(
+                "parbaked is running in production but %s exists on disk. "
+                "Prefer env-var-only secrets in production so they can be "
+                "rotated without redeploying a new file.",
+                self._secrets_file,
+            )
+
+        if self.config.app_url.startswith("http://"):
+            logging.getLogger("parbaked").warning(
+                "parbaked is running in production with app_url=%s. The "
+                "admin session cookie's Secure flag won't be set, so the "
+                "cookie can be exfiltrated over a plaintext connection. "
+                "Set PARBAKED_APP_URL to your https:// origin.",
+                self.config.app_url,
+            )
+
     def _print_banner(self) -> None:
         from parbaked import __version__
 
@@ -239,7 +320,10 @@ class Parbaked:
             email_status = type(self.email).__name__
 
         width = 64
+        is_prod = self.config.env == "production"
         title = f"parbaked v{__version__} is running"
+        if is_prod:
+            title += " · production"
         lines = [
             "",
             "╔" + "═" * width + "╗",
@@ -248,12 +332,20 @@ class Parbaked:
             "║  " + f"{'Sign up at:':<14}{signup_url}".ljust(width - 2) + "║",
             "║  " + f"{'Admin panel:':<14}{admin_url}".ljust(width - 2) + "║",
             "║  " + f"{'Admin user:':<14}{'admin'}".ljust(width - 2) + "║",
-            "║  " + f"{'Admin pass:':<14}{self.admin_password}".ljust(width - 2) + "║",
-            "║  " + f"{'Email out:':<14}{email_status}".ljust(width - 2) + "║",
-            "║  " + f"{'Database:':<14}{self.database_url}".ljust(width - 2) + "║",
         ]
+        # In prod the admin password is exactly the env var the operator
+        # set — printing it would just be noise (and a log-leak risk).
+        if not is_prod:
+            lines.append(
+                "║  " + f"{'Admin pass:':<14}{self.admin_password}".ljust(width - 2) + "║"
+            )
+        lines.append("║  " + f"{'Email out:':<14}{email_status}".ljust(width - 2) + "║")
+        lines.append("║  " + f"{'Database:':<14}{self.database_url}".ljust(width - 2) + "║")
 
-        if self._generated:
+        # Dev-mode-only nudge. In prod, _enforce_production_safety has
+        # already raised if any secret was auto-generated, so this branch
+        # never fires there.
+        if self._generated and not is_prod:
             lines.append("║" + " " * width + "║")
             note1 = "⚠ Auto-generated secrets stored in .parbaked.json"
             note2 = "  Add it to .gitignore. For prod, set env vars instead."

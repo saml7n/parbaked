@@ -71,6 +71,7 @@ All prefixed `PARBAKED_`. Pydantic-Settings reads `.env` automatically.
 | `PARBAKED_ADMIN_PASSWORD` | Dashboard login password. Auto-generated; set in prod. |
 | `PARBAKED_ADMIN_EMAIL` | Where signup-approval emails are sent. Dashboard works without this, but no approval emails fire. |
 | `PARBAKED_APP_URL` | Public base URL — used to build magic-link URLs. Defaults to `http://localhost:8000`. |
+| `PARBAKED_ENV` | Set to `production` and parbaked refuses to boot if any required secret was auto-generated, warns if `WEB_CONCURRENCY > 1` (parbaked is single-instance), warns on http:// `app_url`, and suppresses the admin password in the banner. Default `development`. |
 
 **Optional / dev defaults work:**
 

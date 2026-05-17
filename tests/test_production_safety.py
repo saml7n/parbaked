@@ -1,0 +1,215 @@
+"""Production-mode safety guards (#40).
+
+When ``PARBAKED_ENV=production`` the install path should:
+- refuse to boot if any required secret was auto-generated this boot
+- warn loudly when WEB_CONCURRENCY > 1 (parbaked is single-instance)
+- warn when ``.parbaked.json`` exists (env-var-only is the prod hygiene)
+- warn when ``app_url`` is plain http://
+
+Dev mode (the default) should still auto-generate secrets and print the
+banner with the admin password.
+"""
+
+from __future__ import annotations
+
+import logging
+from io import StringIO
+from pathlib import Path
+
+import pytest
+from fastapi import FastAPI
+
+from parbaked import Parbaked, ParbakedConfig
+from parbaked.email import ConsoleEmail
+
+
+def _prod_config(**overrides) -> ParbakedConfig:
+    defaults = {
+        "env": "production",
+        "admin_email": "admin@example.com",
+        "app_url": "https://prod.example.com",
+        "jwt_secret": "x" * 32,
+        "approval_token_secret": "x" * 32,
+    }
+    return ParbakedConfig(**{**defaults, **overrides})
+
+
+def _build(tmp_path: Path, config: ParbakedConfig, **kwargs) -> Parbaked:
+    return Parbaked(
+        FastAPI(),
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        admin_password=kwargs.pop("admin_password", "explicitadminpassword"),
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+        **kwargs,
+    )
+
+
+# -------------------- hard-fail: auto-generated secrets in prod --------------------
+
+
+def test_prod_refuses_when_jwt_secret_auto_generated(tmp_path: Path) -> None:
+    """The whole point of PARBAKED_ENV=production: refuse silent insecurity."""
+    config = _prod_config(jwt_secret="")  # Missing → would be auto-generated
+    with pytest.raises(RuntimeError) as exc:
+        _build(tmp_path, config)
+    msg = str(exc.value)
+    assert "production" in msg.lower()
+    assert "PARBAKED_JWT_SECRET" in msg
+    assert "openssl rand" in msg  # actionable command in the error
+
+
+def test_prod_refuses_when_approval_secret_auto_generated(tmp_path: Path) -> None:
+    config = _prod_config(approval_token_secret="")
+    with pytest.raises(RuntimeError) as exc:
+        _build(tmp_path, config)
+    assert "PARBAKED_APPROVAL_TOKEN_SECRET" in str(exc.value)
+
+
+def test_prod_refuses_when_admin_password_auto_generated(tmp_path: Path) -> None:
+    config = _prod_config()
+    with pytest.raises(RuntimeError) as exc:
+        _build(tmp_path, config, admin_password=None)
+    assert "PARBAKED_ADMIN_PASSWORD" in str(exc.value)
+
+
+def test_prod_lists_every_unset_secret_at_once(tmp_path: Path) -> None:
+    """Operator should learn about all missing secrets in one boot."""
+    config = _prod_config(jwt_secret="", approval_token_secret="")
+    with pytest.raises(RuntimeError) as exc:
+        _build(tmp_path, config, admin_password=None)
+    msg = str(exc.value)
+    assert "PARBAKED_JWT_SECRET" in msg
+    assert "PARBAKED_APPROVAL_TOKEN_SECRET" in msg
+    assert "PARBAKED_ADMIN_PASSWORD" in msg
+
+
+def test_prod_starts_when_all_secrets_explicit(tmp_path: Path) -> None:
+    """Happy path — prod boot with all env-provided secrets succeeds."""
+    config = _prod_config()
+    instance = _build(tmp_path, config)
+    assert instance is not None
+
+
+# -------------------- soft-warn paths --------------------
+
+
+def test_prod_warns_when_workers_gt_1(tmp_path: Path, caplog, monkeypatch) -> None:
+    monkeypatch.setenv("WEB_CONCURRENCY", "4")
+    config = _prod_config()
+    with caplog.at_level(logging.CRITICAL, logger="parbaked"):
+        _build(tmp_path, config)
+    assert any("WEB_CONCURRENCY" in rec.message for rec in caplog.records)
+    assert any("single instance" in rec.message for rec in caplog.records)
+
+
+def test_prod_quiet_when_workers_eq_1(tmp_path: Path, caplog, monkeypatch) -> None:
+    monkeypatch.setenv("WEB_CONCURRENCY", "1")
+    config = _prod_config()
+    with caplog.at_level(logging.CRITICAL, logger="parbaked"):
+        _build(tmp_path, config)
+    assert not any("WEB_CONCURRENCY" in rec.message for rec in caplog.records)
+
+
+def test_prod_warns_when_secrets_file_exists(tmp_path: Path, caplog) -> None:
+    secrets_file = tmp_path / ".parbaked.json"
+    secrets_file.write_text("{}")
+    config = _prod_config()
+    with caplog.at_level(logging.WARNING, logger="parbaked"):
+        Parbaked(
+            FastAPI(),
+            config=config,
+            secrets_file=secrets_file,
+            database_url=f"sqlite:///{tmp_path / 'test.db'}",
+            admin_password="explicitadminpassword",
+            email=ConsoleEmail(buffer=StringIO()),
+            banner=False,
+        )
+    assert any(".parbaked.json" in rec.message for rec in caplog.records)
+
+
+def test_prod_warns_when_app_url_is_http(tmp_path: Path, caplog) -> None:
+    config = _prod_config(app_url="http://insecure.example.com")
+    with caplog.at_level(logging.WARNING, logger="parbaked"):
+        _build(tmp_path, config)
+    assert any(
+        "http" in rec.message.lower() and "secure" in rec.message.lower()
+        for rec in caplog.records
+    )
+
+
+# -------------------- dev mode unchanged --------------------
+
+
+def test_dev_default_auto_generates_secrets(tmp_path: Path) -> None:
+    """Dev mode (the default) must keep its auto-generate behaviour."""
+    config = ParbakedConfig(
+        admin_email="admin@example.com",
+        app_url="http://localhost:8000",
+        # All secrets unset on purpose — dev should auto-generate them
+    )
+    instance = _build(tmp_path, config, admin_password=None)
+    assert instance.config.jwt_secret  # generated
+    assert instance.config.approval_token_secret  # generated
+    assert instance.admin_password  # generated
+
+
+def test_dev_no_warnings_for_http_or_workers(
+    tmp_path: Path, caplog, monkeypatch
+) -> None:
+    """Dev mode is silent about prod-only concerns."""
+    monkeypatch.setenv("WEB_CONCURRENCY", "8")
+    config = ParbakedConfig(
+        admin_email="admin@example.com",
+        app_url="http://localhost:8000",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+    )
+    with caplog.at_level(logging.WARNING, logger="parbaked"):
+        _build(tmp_path, config)
+    assert not any("WEB_CONCURRENCY" in rec.message for rec in caplog.records)
+    assert not any(
+        "http" in rec.message.lower() and "secure" in rec.message.lower()
+        for rec in caplog.records
+    )
+
+
+# -------------------- banner --------------------
+
+
+def test_prod_banner_omits_admin_password(tmp_path: Path, capsys) -> None:
+    config = _prod_config()
+    Parbaked(
+        FastAPI(),
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        admin_password="topsecretprodpass",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=True,
+    )
+    out = capsys.readouterr().out
+    assert "topsecretprodpass" not in out
+    assert "production" in out  # banner labels the mode
+
+
+def test_dev_banner_prints_admin_password(tmp_path: Path, capsys) -> None:
+    config = ParbakedConfig(
+        admin_email="admin@example.com",
+        app_url="http://localhost:8000",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+    )
+    Parbaked(
+        FastAPI(),
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        admin_password="devadminpass",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=True,
+    )
+    out = capsys.readouterr().out
+    assert "devadminpass" in out
