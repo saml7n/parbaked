@@ -214,12 +214,16 @@ class ParbakedConfig(BaseSettings):
 
     # ---- Logging --------------------------------------------------------
     log_format: str = Field(
-        default="text",
+        default="",
         description=(
             "Audit-log format. ``json`` emits one JSON object per line, ready "
             "for shipping to CloudWatch / Datadog / Logflare / fly.io's log "
-            "shipper. Anything else (default ``text``) prints human-readable "
-            "lines for dev terminals. Env var: ``PARBAKED_LOG_FORMAT``."
+            "shipper. ``text`` prints human-readable lines for dev terminals. "
+            "When unset (the default), parbaked picks the right value for "
+            "the environment: ``json`` in production (operators almost "
+            "always have a log shipper expecting structured input), ``text`` "
+            "in development. Set explicitly to override. Env var: "
+            "``PARBAKED_LOG_FORMAT``."
         ),
     )
 
@@ -254,6 +258,18 @@ class ParbakedConfig(BaseSettings):
     def effective_approval_secret(self) -> str:
         """Return the secret used to sign approval tokens (fallback chain)."""
         return self.approval_token_secret or self.jwt_secret
+
+    def effective_log_format(self) -> str:
+        """Resolve ``log_format`` against the env when no explicit value.
+
+        Production deploys almost always sit behind a log shipper that
+        expects structured input — defaulting to ``json`` there saves the
+        operator the "why aren't my logs parsing?" round-trip. Dev keeps
+        ``text`` because that's what humans want to read in a terminal.
+        """
+        if self.log_format:
+            return self.log_format
+        return "json" if self.env == "production" else "text"
 
     def effective_mail_from(self) -> str:
         """From address — falls back to Resend's sandbox if unset."""

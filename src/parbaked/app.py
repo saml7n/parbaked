@@ -85,7 +85,7 @@ class Parbaked:
 
         # ---- logging ---------------------------------------------------
         # Idempotent — calling Parbaked twice doesn't double-install.
-        configure_logging(self.config.log_format)
+        configure_logging(self.config.effective_log_format())
         stored = self._load_secrets()
 
         if not self.config.jwt_secret:
