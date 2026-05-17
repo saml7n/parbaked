@@ -89,19 +89,8 @@ def test_signup_response_email_sent_false_on_transport_failure(
         assert user.status.value == "pending"
 
 
-def test_starter_signup_template_branches_on_email_sent(tmp_path: Path) -> None:
-    """The starter's signup page reads ``email_sent`` from the response
-    and shows different copy on each branch."""
-    from typer.testing import CliRunner
-
-    from parbaked.cli.main import app as cli_app
-
-    runner = CliRunner()
-    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
-    assert result.exit_code == 0, result.output
-    signup = (tmp_path / "myapp" / "templates" / "signup.html").read_text()
-    # Both success panels exist
-    assert 'id="success-sent"' in signup, "missing 'Check your inbox' panel"
-    assert 'id="success-no-email"' in signup, "missing 'no-email' panel"
-    # Script reads the boolean off the JSON response
-    assert "email_sent" in signup
+# The pre-v1.0 starter shipped Jinja signup.html with two success
+# panels gated on ``email_sent``. v1.0 #49 strips the starter to a
+# kernel layout (no user-facing HTML templates) — the boolean is still
+# in the response payload (asserted above) but the UI story is the
+# consumer's, not parbaked's.

@@ -100,9 +100,7 @@ def new(
     rename_map = {".tpl": ""}  # strip .tpl suffix
     renamed_files = {
         "gitignore.tpl": ".gitignore",
-        "dockerignore.tpl": ".dockerignore",
         "pyproject.toml.tpl": "pyproject.toml",
-        "fly.toml.tpl": "fly.toml",
         "parbaked.toml.tpl": "parbaked.toml",
     }
 
@@ -135,11 +133,10 @@ def new(
     typer.echo(f"  cd {name}")
     typer.echo("  parbaked dev")
     typer.echo("")
-    typer.echo("Then open http://localhost:8000 to sign up.")
-    typer.echo(
-        "The terminal banner will show your admin password — use it at"
-        " /auth/admin to approve yourself."
-    )
+    typer.echo("Open http://localhost:8000/auth/admin and sign in as `admin`")
+    typer.echo("with the password from the terminal banner.")
+    typer.echo("")
+    typer.echo("Add routes in routes/. Add SQLModel tables in models.py.")
 
 
 @app.command()
