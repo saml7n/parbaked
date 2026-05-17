@@ -111,6 +111,152 @@ def test_dev_falls_back_to_uv_run_when_uvicorn_not_on_path(runner) -> None:
     assert captured["cmd"][:3] == ["uv", "run", "uvicorn"]
 
 
+# -------------------- dev: PARBAKED_APP_URL auto-sync --------------------
+#
+# `parbaked dev --port N` sets uvicorn's bind port. The boot banner and the
+# magic-link emails come from ``config.app_url`` though — if we don't sync
+# them, the user clicks a link from console output and lands on the wrong
+# port. The fix injects ``PARBAKED_APP_URL=http://localhost:{port}`` into
+# the subprocess env, but only when the user hasn't set ``app_url``
+# themselves (env, .env, or parbaked.toml).
+
+
+def _capture_run(captured: dict):
+    def fake_run(cmd, env=None, check=False, stdin=None):
+        captured["cmd"] = cmd
+        captured["env"] = env
+        class _R:
+            returncode = 0
+        return _R()
+    return fake_run
+
+
+def test_dev_injects_app_url_with_default_port(runner, tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev"])
+    assert result.exit_code == 0
+    assert captured["env"]["PARBAKED_APP_URL"] == "http://localhost:8000"
+
+
+def test_dev_injects_app_url_with_custom_port(runner, tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev", "--port", "8765"])
+    assert result.exit_code == 0
+    assert captured["env"]["PARBAKED_APP_URL"] == "http://localhost:8765"
+
+
+def test_dev_normalises_lan_host_to_localhost(runner, tmp_path, monkeypatch) -> None:
+    # --host 0.0.0.0 binds to all interfaces but the URL the user clicks
+    # has to be localhost (or 127.0.0.1) — 0.0.0.0 isn't routable in a
+    # browser. Make sure we substitute.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev", "--host", "0.0.0.0"])
+    assert result.exit_code == 0
+    assert captured["env"]["PARBAKED_APP_URL"] == "http://localhost:8000"
+
+
+def test_dev_respects_existing_env_var(runner, tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PARBAKED_APP_URL", "https://prod.example.com")
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev", "--port", "9000"])
+    assert result.exit_code == 0
+    # User's value passes through untouched.
+    assert captured["env"]["PARBAKED_APP_URL"] == "https://prod.example.com"
+
+
+def test_dev_respects_dotenv_with_export_prefix(runner, tmp_path, monkeypatch) -> None:
+    # python-dotenv (which pydantic-settings uses) accepts an optional
+    # ``export`` prefix on .env lines. Without stripping it our key match
+    # would fail and we'd silently clobber the user's intended app_url.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
+    (tmp_path / ".env").write_text(
+        "export PARBAKED_APP_URL=https://tunnel.trycloudflare.com\n"
+    )
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev", "--port", "9000"])
+    assert result.exit_code == 0
+    assert "PARBAKED_APP_URL" not in captured["env"]
+
+
+def test_dev_respects_dotenv_file(runner, tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
+    (tmp_path / ".env").write_text(
+        "# comment line\n"
+        "PARBAKED_APP_URL=https://tunnel.trycloudflare.com\n"
+        "PARBAKED_OTHER=ignored\n"
+    )
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev", "--port", "9000"])
+    assert result.exit_code == 0
+    # We did NOT inject — pydantic-settings will load the .env value itself.
+    assert "PARBAKED_APP_URL" not in captured["env"]
+
+
+def test_dev_respects_parbaked_toml(runner, tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
+    (tmp_path / "parbaked.toml").write_text(
+        'app_name = "demo"\n'
+        'app_url = "https://demo.fly.dev"\n'
+    )
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev", "--port", "9000"])
+    assert result.exit_code == 0
+    assert "PARBAKED_APP_URL" not in captured["env"]
+
+
+def test_dev_dotenv_without_app_url_does_not_block_injection(runner, tmp_path, monkeypatch) -> None:
+    # A .env file that doesn't mention PARBAKED_APP_URL should NOT prevent
+    # us injecting — the file-existence check must be key-specific.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
+    (tmp_path / ".env").write_text("PARBAKED_RESEND_KEY=re_xxx\n")
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev", "--port", "9000"])
+    assert result.exit_code == 0
+    assert captured["env"]["PARBAKED_APP_URL"] == "http://localhost:9000"
+
+
+def test_dev_malformed_toml_does_not_crash(runner, tmp_path, monkeypatch) -> None:
+    # A malformed parbaked.toml shouldn't blow up the dev command — treat
+    # it as "no override set" and inject. Pydantic-settings will surface
+    # the real TOML error when it tries to parse it in the subprocess.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
+    (tmp_path / "parbaked.toml").write_text("this is = not valid toml = at all\n")
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev"])
+    assert result.exit_code == 0
+    assert captured["env"]["PARBAKED_APP_URL"] == "http://localhost:8000"
+
+
 # -------------------- tunnel --------------------
 
 
