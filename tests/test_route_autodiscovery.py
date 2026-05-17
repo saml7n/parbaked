@@ -8,13 +8,16 @@ from __future__ import annotations
 
 import os
 import textwrap
+from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlmodel import Session, select
 
 from parbaked import runtime
+from parbaked.auth.models import User, UserStatus
 from parbaked.email import ConsoleEmail
 from tests._admin_helpers import admin_login
 
@@ -249,22 +252,15 @@ def test_current_user_works_in_user_route(tmp_path: Path) -> None:
         json={"email": "alice@example.com", "name": "A", "password": "longpassword1"},
     )
     admin_login(client, "testadminpass")
-    # Approve via dashboard (pull user id out)
-    from sqlmodel import Session, select
-    from parbaked.auth.models import User
-    # Find the active Parbaked engine via runtime
+    # Skip the email-verify + admin-approve flow by flipping the row
+    # directly — the routes-discovery test isn't a re-test of approval.
     pb = runtime._get_active()
     with Session(pb.engine) as s:
-        # Verify the user first (signup → pending verification)
         user = s.exec(select(User).where(User.email == "alice@example.com")).first()
-        from datetime import UTC, datetime
-        from parbaked.auth.models import UserStatus
         user.email_verified_at = datetime.now(UTC)
         user.status = UserStatus.active
         s.add(user)
         s.commit()
-        s.refresh(user)
-        user_id = user.id
 
     login = client.post(
         "/auth/login",
