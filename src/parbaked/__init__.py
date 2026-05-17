@@ -11,10 +11,13 @@ from parbaked.app import Parbaked
 from parbaked.auth.deps import make_current_user
 from parbaked.auth.router import build_auth_router
 from parbaked.config import ParbakedConfig
+from parbaked.runtime import create_app, current_user
 
 __all__ = [
     "Parbaked",
     "ParbakedConfig",
     "build_auth_router",
+    "create_app",
+    "current_user",
     "make_current_user",
 ]
