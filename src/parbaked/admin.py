@@ -11,10 +11,8 @@ UI alongside the magic-link flow.
 
 from __future__ import annotations
 
-import contextlib
 import secrets as _secrets
 from collections.abc import Callable
-from datetime import UTC, datetime
 from html import escape as _esc
 from uuid import UUID
 
@@ -24,6 +22,7 @@ from sqlmodel import Session, select
 
 from parbaked._clientip import client_ip
 from parbaked.auth.models import User, UserStatus
+from parbaked.auth.service import approve_user, reject_user
 from parbaked.auth.tokens import (
     InvalidAdminSession,
     create_admin_session_token,
@@ -381,27 +380,11 @@ def build_admin_router(
         user = session.get(User, user_id)
         if user is None:
             raise HTTPException(status_code=404, detail="User not found")
-        if user.status != UserStatus.active:
-            now = datetime.now(UTC)
-            user.status = UserStatus.active
-            user.approved_at = now
-            if user.email_verified_at is None:
-                user.email_verified_at = now
-            session.add(user)
-            session.commit()
-            session.refresh(user)
-            login_url = f"{config.app_url.rstrip('/')}{config.login_path}"
-            # Email failures shouldn't block an approval — the user is active.
-            with contextlib.suppress(Exception):
-                email.send(templates.user_approved(user, login_url, config))
-            log_event(
-                "approve",
-                user_id=str(user.id),
-                email=user.email,
-                ip=client_ip(request, config),
-                extra={"via": "dashboard"},
-            )
-            hooks.fire("approve", user)
+        approve_user(
+            user, session,
+            config=config, email=email, templates=templates, hooks=hooks,
+            via="dashboard", ip=client_ip(request, config),
+        )
         return RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
 
     @router.post("/{user_id}/reject", dependencies=[Depends(_require_admin)])
@@ -415,24 +398,11 @@ def build_admin_router(
         user = session.get(User, user_id)
         if user is None:
             raise HTTPException(status_code=404, detail="User not found")
-        if user.status != UserStatus.rejected:
-            user.status = UserStatus.rejected
-            # Kill existing sessions immediately — rejection should mean now,
-            # not "as soon as their JWT happens to expire" (#37).
-            user.revoked_at = datetime.now(UTC)
-            session.add(user)
-            session.commit()
-            session.refresh(user)
-            with contextlib.suppress(Exception):
-                email.send(templates.user_rejected(user, config))
-            log_event(
-                "reject",
-                user_id=str(user.id),
-                email=user.email,
-                ip=client_ip(request, config),
-                extra={"via": "dashboard"},
-            )
-            hooks.fire("reject", user)
+        reject_user(
+            user, session,
+            config=config, email=email, templates=templates, hooks=hooks,
+            via="dashboard", ip=client_ip(request, config),
+        )
         return RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
 
     return router

@@ -157,6 +157,32 @@ def test_users_reject_sets_revoked_at_to_kill_existing_sessions(
         assert user.revoked_at is not None
 
 
+def test_users_approve_does_not_claim_email_sent_when_transport_fails(
+    project_dir: Path, monkeypatch
+) -> None:
+    """Caught by Devin Review on PR #58. Old code gated 'email sent' on the
+    send not raising; after the refactor ``safe_send`` swallows the
+    exception, so the CLI needed a recording-transport to stay honest.
+    """
+    # Patch make_email_transport to return one that always raises.
+    class _Boom:
+        def send(self, message):
+            raise RuntimeError("Resend is down")
+
+    import parbaked.cli.users as users_mod
+
+    monkeypatch.setattr(users_mod, "make_email_transport", lambda config: _Boom())
+
+    result = runner.invoke(cli_app, ["users", "approve", "alice@example.com"])
+    assert result.exit_code == 0
+    assert "✓ approved alice@example.com" in result.output
+    # CRUCIAL: must NOT lie about a successful email send
+    assert "welcome email sent" not in result.output
+    # SHOULD report the failure so the operator can find it in the log
+    combined = (result.output + (result.stderr if hasattr(result, 'stderr') else ""))
+    assert "welcome email failed" in combined or "email failed" in combined
+
+
 # -------------------- admin reset-password --------------------
 
 
