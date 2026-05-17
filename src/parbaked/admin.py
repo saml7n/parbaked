@@ -70,18 +70,20 @@ _DASHBOARD_HTML = """\
   .badge.pending {{ background: #fef3c7; color: #92400e; }}
   .badge.active  {{ background: #dcfce7; color: #166534; }}
   .badge.rejected {{ background: #fee2e2; color: #991b1b; }}
+  .signout-form {{ display: inline; }}
+  .signout-button {{ background: none; border: 0; padding: 0; margin: 0;
+           color: #2563eb; cursor: pointer; font-size: inherit;
+           text-decoration: underline; }}
 </style>
 </head>
 <body>
   <h1>parbaked admin</h1>
-  <p class="sub">{app_name} · {pending_summary}
-    · <form method="post" action="{logout_action}" style="display: inline">
-        <input type="hidden" name="_csrf" value="{csrf}">
-        <button type="submit" style="background: none; border: 0; padding: 0;
-                color: #2563eb; cursor: pointer; font-size: inherit;
-                text-decoration: underline;">Sign out</button>
-      </form>
-  </p>
+  <div class="sub">{app_name} · {pending_summary} ·
+    <form method="post" action="{logout_action}" class="signout-form">
+      <input type="hidden" name="_csrf" value="{csrf}">
+      <button type="submit" class="signout-button">Sign out</button>
+    </form>
+  </div>
 
   <h2>Pending</h2>
   {pending_table}

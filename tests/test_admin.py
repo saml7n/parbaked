@@ -94,6 +94,36 @@ def test_dashboard_with_valid_cookie_renders(setup) -> None:
     assert "Pending" in r.text
 
 
+def test_dashboard_sign_out_form_inside_header_container(setup) -> None:
+    """Regression for HTML parse bug: putting a ``<form>`` inside a ``<p>`` makes
+    the parser implicitly close the paragraph at the ``<form>`` start tag. That
+    left a stray "·" at the end of the (now-closed) `<p>` and floated the Sign
+    out button as a block-level sibling on its own line — visible as a
+    layout glitch and an orphaned separator in the rendered dashboard.
+
+    The header container must be a ``<div>`` (or other flow-content element)
+    so the form nests properly and the inline layout works.
+    """
+    client, _ = setup
+    _sign_in(client)
+    body = client.get("/auth/admin").text
+    # Find the .sub container and the first <form> after it. The form must
+    # live INSIDE the container, i.e. its opening tag must appear before the
+    # container's closing tag.
+    sub_open = body.find('class="sub"')
+    assert sub_open >= 0, "missing .sub header container"
+    # Container is a <div>, not a <p>, so <form> is allowed inside.
+    assert body[body.rfind("<", 0, sub_open):sub_open + len('class="sub"')].startswith(
+        "<div"
+    ), "expected the .sub header to be a <div>, not a <p> (forms aren't valid inside <p>)"
+    container_close = body.find("</div>", sub_open)
+    form_open = body.find("<form", sub_open)
+    assert 0 < form_open < container_close, (
+        "Sign-out form must appear inside the .sub container so the inline "
+        "layout works (parser used to auto-close <p> at <form>)"
+    )
+
+
 def test_dashboard_with_forged_cookie_redirects_to_login(setup) -> None:
     client, _ = setup
     client.cookies.set("parbaked_admin_session", "not-a-real-jwt")
