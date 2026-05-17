@@ -58,6 +58,18 @@ signup → unverified (status=pending, email_verified_at=None)
 
 The verification step exists to keep bot signups out of the admin queue. The admin dashboard only shows verified pending users; unverified ones appear as a count in the header (`"N pending · M unverified (hidden)"`).
 
+## Configuration
+
+Settings load with this precedence (highest wins):
+
+1. Explicit kwargs to `Parbaked(...)` / `ParbakedConfig(...)`
+2. `PARBAKED_*` environment variables
+3. `.env` file
+4. `parbaked.toml` at the project root
+5. Hard-coded defaults
+
+`parbaked new` scaffolds a `parbaked.toml` with everything commented out except `app_name`. Use it for non-secret config (app_name, app_url, rate-limit tuning, etc.); keep secrets in env vars or `.env`.
+
 ## Environment variables
 
 All prefixed `PARBAKED_`. Pydantic-Settings reads `.env` automatically.

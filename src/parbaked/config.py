@@ -1,8 +1,16 @@
 """Runtime configuration for parbaked.
 
-All settings are driven by environment variables prefixed with ``PARBAKED_``.
-The consumer can either let parbaked read its own env vars, or pass an
-explicit ``ParbakedConfig`` instance into :func:`build_auth_router`.
+Settings load in this precedence (highest wins):
+
+1. Explicit kwargs to ``ParbakedConfig(...)`` / ``Parbaked(...)``
+2. ``PARBAKED_*`` environment variables
+3. ``.env`` file (via pydantic-settings)
+4. ``parbaked.toml`` at the project root
+5. Hard-coded field defaults
+
+``parbaked.toml`` is the v0.9 single source of truth (#44). Env vars override
+file values so secrets stay out of git in prod. Existing v0.7 projects with no
+``parbaked.toml`` keep working — the loader is fully backwards-compatible.
 """
 
 from __future__ import annotations
@@ -10,7 +18,12 @@ from __future__ import annotations
 from typing import Literal
 
 from pydantic import EmailStr, Field
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import (
+    BaseSettings,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+    TomlConfigSettingsSource,
+)
 
 Environment = Literal["development", "production"]
 
@@ -19,9 +32,29 @@ class ParbakedConfig(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="PARBAKED_",
         env_file=".env",
+        toml_file="parbaked.toml",
         extra="ignore",
         case_sensitive=False,
     )
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        # Tuple order is precedence — earlier wins.
+        # Kwargs > env > .env > parbaked.toml > Docker secrets.
+        return (
+            init_settings,
+            env_settings,
+            dotenv_settings,
+            TomlConfigSettingsSource(settings_cls),
+            file_secret_settings,
+        )
 
     # ---- Environment ----------------------------------------------------
     env: Environment = Field(
