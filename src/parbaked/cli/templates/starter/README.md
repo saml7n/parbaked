@@ -5,7 +5,7 @@ A PoC built with [parbaked](https://github.com/saml7n/parbaked). Signup with adm
 ## Quickstart
 
 ```bash
-make dev
+parbaked dev
 ```
 
 Then:
@@ -20,12 +20,12 @@ Then:
 - **`/signup`** — signup form
 - **`/login`** — login form
 - **`/dashboard`** — protected page, requires a logged-in account
-- **`/auth/admin`** — admin dashboard (basic-auth gated)
+- **`/auth/admin`** — admin dashboard (cookie-gated)
 
 ## Sharing it locally
 
 ```bash
-make tunnel
+parbaked tunnel
 ```
 
 Spins up a `cloudflared` quick tunnel — gives you a public `*.trycloudflare.com` URL with no Cloudflare account needed. Set `PARBAKED_APP_URL` to that URL before signing up so magic links resolve correctly.
@@ -36,11 +36,11 @@ First time:
 
 ```bash
 fly launch --copy-config --no-deploy   # claims the app name from fly.toml
-make secrets                           # pushes your .env to fly secrets
-make deploy
+parbaked secrets                       # pushes your .env to fly secrets
+parbaked deploy
 ```
 
-After that, just `make deploy`. Tail logs with `make logs`.
+After that, just `parbaked deploy`. Tail logs with `parbaked logs`.
 
 The included `fly.toml` is tuned for cost-safety:
 
@@ -57,4 +57,4 @@ Before going public:
    - `PARBAKED_ADMIN_EMAIL`
    - `PARBAKED_APP_URL` (your fly URL, e.g. `https://{{APP_NAME}}.fly.dev`)
 2. Set up real email — `parbaked email setup` walks you through Resend signup. Free for 3,000 emails/month, no card.
-3. `make secrets && make deploy`
+3. `parbaked secrets && parbaked deploy`
