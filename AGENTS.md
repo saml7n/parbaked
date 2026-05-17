@@ -133,6 +133,32 @@ Defaults to sending from `onboarding@resend.dev` (Resend's sandbox sender — wo
 
 Implement the `EmailTransport` protocol (one `send(message)` method) and pass it to `Parbaked(email=...)`. The protocol is in `parbaked.email.base`. parbaked doesn't ship per-provider SMTP/SES/SendGrid classes on purpose — one path is the point.
 
+## Advanced: running under a different ASGI server
+
+`parbaked dev` shells out to `uvicorn parbaked.runtime:create_app --factory`. For Gunicorn / Hypercorn / Granian — or any setup where you want a different runner — create a `wsgi.py`:
+
+```python
+from parbaked.runtime import create_app
+app = create_app()
+```
+
+Then point your server at it:
+
+```bash
+gunicorn -k uvicorn.workers.UvicornWorker wsgi:app --workers 4
+```
+
+Parbaked still owns route discovery, auth, the admin dashboard, and the DB — `create_app()` is the same code path `parbaked dev` invokes, just exposed as a function so you can plug a different server in front. **It is not a path back to library mode.** The kernel is opinionated; if you need to fundamentally restructure it, you're outside parbaked's intended persona.
+
+For monorepo layouts where `parbaked.toml` lives in a subfolder, pass `config_path=`:
+
+```python
+from pathlib import Path
+from parbaked.runtime import create_app
+
+app = create_app(config_path=Path(__file__).parent / "services" / "api")
+```
+
 ## Public API surface
 
 This is the **only** thing you should import:
