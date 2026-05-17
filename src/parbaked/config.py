@@ -83,6 +83,18 @@ class ParbakedConfig(BaseSettings):
         ),
     )
 
+    # ---- Networking / proxy ---------------------------------------------
+    trust_proxy_headers: bool = Field(
+        default=True,
+        description=(
+            "When True (the default), parbaked uses the leftmost entry of "
+            "``X-Forwarded-For`` as the client IP in audit logs. This is "
+            "correct for fly.io, Cloudflare, nginx, and most PoC deploys. "
+            "Set to False if your FastAPI app is exposed directly to the "
+            "public internet — clients can otherwise spoof that header."
+        ),
+    )
+
     # ---- Rate limiting --------------------------------------------------
     ratelimit_signup: str = Field(default="5/minute", description="Per-IP limit on /auth/signup")
     ratelimit_login: str = Field(default="10/minute", description="Per-IP limit on /auth/login")

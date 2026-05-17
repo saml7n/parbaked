@@ -13,6 +13,7 @@ from pydantic import BaseModel, EmailStr, Field
 from slowapi import Limiter
 from sqlmodel import Session, select
 
+from parbaked._clientip import client_ip
 from parbaked.auth.deps import make_current_user
 from parbaked.auth.jwt import create_jwt
 from parbaked.auth.models import User, UserStatus
@@ -179,7 +180,7 @@ def build_auth_router(
     @router.post("/signup", response_model=SignupResponse, status_code=status.HTTP_201_CREATED)
     @_limit(config.ratelimit_signup)
     async def signup(
-        request: Request,  # noqa: ARG001 — needed by slowapi
+        request: Request,
         response: Response,  # noqa: ARG001 — slowapi injects rate-limit headers
         body: SignupRequest,
         session: Session = Depends(get_session),
@@ -209,13 +210,17 @@ def build_auth_router(
         verify_url = f"{config.app_url.rstrip('/')}{prefix}/verify/{verify_token}"
         _safe_send(email, templates.user_verify_email(user, verify_url, config))
 
-        log_event("signup", user_id=str(user.id), email=user.email)
+        log_event("signup", user_id=str(user.id), email=user.email, ip=client_ip(request, config))
         hooks.fire("signup", user)
         return SignupResponse(user_id=str(user.id), status=user.status)
 
     # ----- verify email ---------------------------------------------
     @router.get("/verify/{token}", response_class=HTMLResponse)
-    async def verify(token: str, session: Session = Depends(get_session)) -> HTMLResponse:
+    async def verify(
+        request: Request,
+        token: str,
+        session: Session = Depends(get_session),
+    ) -> HTMLResponse:
         try:
             user_id = verify_verify_token(token, config)
         except InvalidVerifyToken as exc:
@@ -245,7 +250,7 @@ def build_auth_router(
                 templates.admin_approval_request(user, approve_url, reject_url, config),
             )
 
-        log_event("verify", user_id=str(user.id), email=user.email)
+        log_event("verify", user_id=str(user.id), email=user.email, ip=client_ip(request, config))
         hooks.fire("verify", user)
         return _ok_page(
             "Email verified",
@@ -257,17 +262,19 @@ def build_auth_router(
     @router.post("/login", response_model=LoginResponse)
     @_limit(config.ratelimit_login)
     async def login(
-        request: Request,  # noqa: ARG001
+        request: Request,
         response: Response,  # noqa: ARG001
         body: LoginRequest,
         session: Session = Depends(get_session),
     ) -> LoginResponse:
+        ip = client_ip(request, config)
         user = session.exec(select(User).where(User.email == body.email)).first()
         # Same response for "no user" and "wrong password" to avoid enumeration.
         if user is None or not verify_password(body.password, user.password_hash):
             log_event(
                 "login.fail",
                 email=body.email,
+                ip=ip,
                 success=False,
                 extra={"reason": "invalid_credentials"},
             )
@@ -279,6 +286,7 @@ def build_auth_router(
                 "login.fail",
                 user_id=str(user.id),
                 email=user.email,
+                ip=ip,
                 success=False,
                 extra={"reason": "unverified"},
             )
@@ -291,6 +299,7 @@ def build_auth_router(
                 "login.fail",
                 user_id=str(user.id),
                 email=user.email,
+                ip=ip,
                 success=False,
                 extra={"reason": "pending_approval"},
             )
@@ -302,6 +311,7 @@ def build_auth_router(
                 "login.fail",
                 user_id=str(user.id),
                 email=user.email,
+                ip=ip,
                 success=False,
                 extra={"reason": "rejected"},
             )
@@ -310,7 +320,7 @@ def build_auth_router(
             )
 
         token = create_jwt(user.id, user.email, user.name, config)
-        log_event("login.success", user_id=str(user.id), email=user.email)
+        log_event("login.success", user_id=str(user.id), email=user.email, ip=ip)
         return LoginResponse(
             token=token,
             user=UserPublic(
@@ -320,7 +330,11 @@ def build_auth_router(
 
     # ----- approve ---------------------------------------------------
     @router.get("/approve/{token}", response_class=HTMLResponse)
-    async def approve(token: str, session: Session = Depends(get_session)) -> HTMLResponse:
+    async def approve(
+        request: Request,
+        token: str,
+        session: Session = Depends(get_session),
+    ) -> HTMLResponse:
         try:
             user_id, action = verify_approval_token(token, config)
         except InvalidApprovalToken as exc:
@@ -347,13 +361,23 @@ def build_auth_router(
         login_url = f"{config.app_url.rstrip('/')}{config.login_path}"
         _safe_send(email, templates.user_approved(user, login_url, config))
 
-        log_event("approve", user_id=str(user.id), email=user.email, extra={"via": "magic_link"})
+        log_event(
+            "approve",
+            user_id=str(user.id),
+            email=user.email,
+            ip=client_ip(request, config),
+            extra={"via": "magic_link"},
+        )
         hooks.fire("approve", user)
         return _ok_page("Approved", f"{user.email} can now sign in.")
 
     # ----- reject ----------------------------------------------------
     @router.get("/reject/{token}", response_class=HTMLResponse)
-    async def reject(token: str, session: Session = Depends(get_session)) -> HTMLResponse:
+    async def reject(
+        request: Request,
+        token: str,
+        session: Session = Depends(get_session),
+    ) -> HTMLResponse:
         try:
             user_id, action = verify_approval_token(token, config)
         except InvalidApprovalToken as exc:
@@ -374,7 +398,13 @@ def build_auth_router(
 
         _safe_send(email, templates.user_rejected(user, config))
 
-        log_event("reject", user_id=str(user.id), email=user.email, extra={"via": "magic_link"})
+        log_event(
+            "reject",
+            user_id=str(user.id),
+            email=user.email,
+            ip=client_ip(request, config),
+            extra={"via": "magic_link"},
+        )
         hooks.fire("reject", user)
         return _ok_page("Rejected", f"{user.email} has been rejected and notified.")
 

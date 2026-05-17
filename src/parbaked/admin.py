@@ -22,6 +22,7 @@ from fastapi import APIRouter, Cookie, Depends, Form, HTTPException, Request, st
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from sqlmodel import Session, select
 
+from parbaked._clientip import client_ip
 from parbaked.auth.models import User, UserStatus
 from parbaked.auth.tokens import (
     InvalidAdminSession,
@@ -219,12 +220,14 @@ def build_admin_router(
 
     @router.post("/login")
     async def login_submit(
-        request: Request,  # noqa: ARG001 — kept for future CSRF wiring
+        request: Request,
         password: str = Form(...),
     ) -> Response:
+        ip = client_ip(request, config)
         if not _secrets.compare_digest(password, admin_password):
             log_event(
                 "admin.login.fail",
+                ip=ip,
                 success=False,
                 extra={"reason": "bad_password"},
             )
@@ -243,14 +246,14 @@ def build_admin_router(
             samesite="lax",
             path=prefix,  # cookie scoped to the admin tree only
         )
-        log_event("admin.login.success", success=True)
+        log_event("admin.login.success", ip=ip, success=True)
         return response
 
     @router.post("/logout")
-    async def logout() -> Response:
+    async def logout(request: Request) -> Response:
         response = RedirectResponse(url=login_url, status_code=status.HTTP_303_SEE_OTHER)
         response.delete_cookie(key=_COOKIE_NAME, path=prefix)
-        log_event("admin.logout", success=True)
+        log_event("admin.logout", ip=client_ip(request, config), success=True)
         return response
 
     @router.get("", response_class=HTMLResponse, dependencies=[Depends(_require_admin)])
@@ -295,7 +298,9 @@ def build_admin_router(
 
     @router.post("/{user_id}/approve", dependencies=[Depends(_require_admin)])
     async def approve(
-        user_id: UUID, session: Session = Depends(get_session)
+        request: Request,
+        user_id: UUID,
+        session: Session = Depends(get_session),
     ) -> RedirectResponse:
         user = session.get(User, user_id)
         if user is None:
@@ -314,14 +319,20 @@ def build_admin_router(
             with contextlib.suppress(Exception):
                 email.send(templates.user_approved(user, login_url, config))
             log_event(
-                "approve", user_id=str(user.id), email=user.email, extra={"via": "dashboard"}
+                "approve",
+                user_id=str(user.id),
+                email=user.email,
+                ip=client_ip(request, config),
+                extra={"via": "dashboard"},
             )
             hooks.fire("approve", user)
         return RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
 
     @router.post("/{user_id}/reject", dependencies=[Depends(_require_admin)])
     async def reject(
-        user_id: UUID, session: Session = Depends(get_session)
+        request: Request,
+        user_id: UUID,
+        session: Session = Depends(get_session),
     ) -> RedirectResponse:
         user = session.get(User, user_id)
         if user is None:
@@ -334,7 +345,11 @@ def build_admin_router(
             with contextlib.suppress(Exception):
                 email.send(templates.user_rejected(user, config))
             log_event(
-                "reject", user_id=str(user.id), email=user.email, extra={"via": "dashboard"}
+                "reject",
+                user_id=str(user.id),
+                email=user.email,
+                ip=client_ip(request, config),
+                extra={"via": "dashboard"},
             )
             hooks.fire("reject", user)
         return RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
