@@ -29,6 +29,11 @@ clean:
 # Important: once you have the URL, set PARBAKED_APP_URL=<that URL> so magic
 # links resolve correctly. Easiest way: run `make dev` in one terminal and
 # `PARBAKED_APP_URL=<url> make dev` once you know the URL.
+#
+# Heads up: some ISP DNS resolvers block trycloudflare.com hostnames (NXDOMAIN
+# because the names are randomly generated and look "new"). If your tunnel URL
+# doesn't load locally, switch your Mac's DNS to 1.1.1.1 (System Settings →
+# Network → DNS) — that's Cloudflare's resolver and it always works.
 
 tunnel:
 	@command -v cloudflared >/dev/null || { \

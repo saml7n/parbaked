@@ -39,13 +39,16 @@ class ResendEmail:
         self.config = config
 
     def send(self, message: EmailMessage) -> None:
+        payload: dict = {
+            "from": self.config.effective_mail_from(),
+            "to": [message.to],
+            "subject": message.subject,
+            "text": message.body,
+        }
+        if message.html:
+            payload["html"] = message.html
         post_json(
             "https://api.resend.com/emails",
-            {
-                "from": self.config.effective_mail_from(),
-                "to": [message.to],
-                "subject": message.subject,
-                "text": message.body,
-            },
+            payload,
             headers={"Authorization": f"Bearer {self.config.resend_key}"},
         )

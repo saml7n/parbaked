@@ -1,17 +1,68 @@
-"""Plain-text email templates for the approval flow.
+"""Plain-text + HTML email templates for the approval flow.
 
-Templates are plain functions — override one or all by passing your own
-``Templates`` instance into :func:`build_auth_router`.
+Each renderer returns an :class:`EmailMessage` with both ``body`` (text) and
+``html`` set. The HTML version uses inline styles and a single ``<a>`` button
+so it renders in every major email client without external CSS.
+
+To override copy or styling, build a custom :class:`Templates` and pass it to
+:func:`build_auth_router` / :class:`Parbaked`.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from html import escape as _esc
 
 from parbaked.auth.models import User
 from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailMessage
+
+# ---------------------------------------------------------------------------
+# Shared HTML chrome — one place to tweak the look
+# ---------------------------------------------------------------------------
+
+_HTML_SHELL = """\
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title>
+</head>
+<body style="margin:0;padding:0;background:#f6f7f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;color:#1a1a1a;">
+  <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="background:#f6f7f9;">
+    <tr><td align="center" style="padding:32px 16px;">
+      <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="480" style="max-width:480px;background:#ffffff;border-radius:8px;border:1px solid #e5e7eb;">
+        <tr><td style="padding:32px;">
+          <h1 style="margin:0 0 12px 0;font-size:18px;font-weight:600;color:#111;">{heading}</h1>
+          {content}
+        </td></tr>
+      </table>
+      <p style="margin:16px 0 0 0;font-size:12px;color:#9ca3af;">Sent by {app_name}</p>
+    </td></tr>
+  </table>
+</body>
+</html>
+"""
+
+_BUTTON = """\
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:24px 0;">
+  <tr><td>
+    <a href="{url}" style="display:inline-block;padding:10px 20px;background:#111;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:500;font-size:14px;">{label}</a>
+  </td></tr>
+</table>"""
+
+
+def _shell(title: str, heading: str, app_name: str, content: str) -> str:
+    return _HTML_SHELL.format(
+        title=title, heading=heading, app_name=app_name, content=content
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Verify email — sent to user on signup
+# ---------------------------------------------------------------------------
 
 
 def render_user_verify_email(
@@ -26,7 +77,29 @@ def render_user_verify_email(
         f"The link expires in {config.approval_token_expiry_hours} hours.\n\n"
         "If you didn't sign up, you can ignore this email.\n"
     )
-    return EmailMessage(to=user.email, subject=subject, body=body)
+    # HTML escape every interpolated value — user.name/email are user-controlled
+    # (attacker can set them at signup) and app_name is config but could contain
+    # & or <. URLs are constructed from config + base64url tokens (safe alphabet)
+    # but we escape them too as defence-in-depth.
+    html = _shell(
+        title=f"Confirm your email — {_esc(config.app_name)}",
+        heading=f"Welcome to {_esc(config.app_name)}",
+        app_name=_esc(config.app_name),
+        content=(
+            f'<p style="margin:0 0 12px 0;line-height:1.5;color:#374151;">Hi {_esc(user.name)}, please confirm your email address to finish signing up.</p>'
+            + _BUTTON.format(url=_esc(verify_url, quote=True), label="Confirm email")
+            + f'<p style="margin:24px 0 0 0;line-height:1.5;color:#6b7280;font-size:13px;">'
+            f"The link expires in {config.approval_token_expiry_hours} hours. "
+            "If you didn't sign up, you can ignore this email."
+            "</p>"
+        ),
+    )
+    return EmailMessage(to=user.email, subject=subject, body=body, html=html)
+
+
+# ---------------------------------------------------------------------------
+# 2. Admin approval request — sent to admin after user verifies
+# ---------------------------------------------------------------------------
 
 
 def render_admin_approval_request(
@@ -49,7 +122,36 @@ def render_admin_approval_request(
         f"  {reject_url}\n\n"
         f"Links expire in {config.approval_token_expiry_hours} hours.\n"
     )
-    return EmailMessage(to=str(config.admin_email), subject=subject, body=body)
+
+    # Two-button HTML — approve is the primary, reject is a secondary text link
+    # so the admin doesn't fat-finger the wrong one on mobile.
+    # All user-controlled values are HTML-escaped — an attacker can set their
+    # signup `name` / `email` arbitrarily, so embedding either un-escaped would
+    # let them phish the admin (e.g. inject a fake "Approve" link to evil.com).
+    html = _shell(
+        title=f"New signup — {_esc(config.app_name)}",
+        heading=f"New signup: {_esc(user.name)}",
+        app_name=_esc(config.app_name),
+        content=(
+            f'<p style="margin:0 0 4px 0;color:#6b7280;font-size:13px;">Name</p>'
+            f'<p style="margin:0 0 16px 0;line-height:1.5;color:#111;">{_esc(user.name)}</p>'
+            f'<p style="margin:0 0 4px 0;color:#6b7280;font-size:13px;">Email</p>'
+            f'<p style="margin:0 0 16px 0;line-height:1.5;color:#111;">{_esc(user.email)}</p>'
+            + _BUTTON.format(url=_esc(approve_url, quote=True), label="Approve")
+            + f'<p style="margin:8px 0 0 0;font-size:13px;color:#6b7280;">'
+            f'Not them? <a href="{_esc(reject_url, quote=True)}" style="color:#b91c1c;text-decoration:underline;">Reject this signup</a>.'
+            "</p>"
+            f'<p style="margin:24px 0 0 0;line-height:1.5;color:#9ca3af;font-size:12px;">'
+            f"Links expire in {config.approval_token_expiry_hours} hours."
+            "</p>"
+        ),
+    )
+    return EmailMessage(to=str(config.admin_email), subject=subject, body=body, html=html)
+
+
+# ---------------------------------------------------------------------------
+# 3. User approved — sent to user when admin approves
+# ---------------------------------------------------------------------------
 
 
 def render_user_approved(user: User, login_url: str, config: ParbakedConfig) -> EmailMessage:
@@ -60,7 +162,24 @@ def render_user_approved(user: User, login_url: str, config: ParbakedConfig) -> 
         f"You can sign in at:\n\n  {login_url}\n\n"
         "— The team\n"
     )
-    return EmailMessage(to=user.email, subject=subject, body=body)
+    first_name = user.name.split()[0] if user.name.split() else user.name
+    html = _shell(
+        title=f"You're in — {_esc(config.app_name)}",
+        heading=f"You're in, {_esc(first_name)}",
+        app_name=_esc(config.app_name),
+        content=(
+            f'<p style="margin:0 0 12px 0;line-height:1.5;color:#374151;">'
+            f"Your {_esc(config.app_name)} account is active. Sign in below to get started."
+            "</p>"
+            + _BUTTON.format(url=_esc(login_url, quote=True), label="Sign in")
+        ),
+    )
+    return EmailMessage(to=user.email, subject=subject, body=body, html=html)
+
+
+# ---------------------------------------------------------------------------
+# 4. User rejected — sent to user when admin rejects
+# ---------------------------------------------------------------------------
 
 
 def render_user_rejected(user: User, config: ParbakedConfig) -> EmailMessage:
@@ -71,7 +190,23 @@ def render_user_rejected(user: User, config: ParbakedConfig) -> EmailMessage:
         "Unfortunately we weren't able to approve your account at this time.\n\n"
         "— The team\n"
     )
-    return EmailMessage(to=user.email, subject=subject, body=body)
+    html = _shell(
+        title=f"About your signup — {_esc(config.app_name)}",
+        heading="About your signup",
+        app_name=_esc(config.app_name),
+        content=(
+            f'<p style="margin:0 0 12px 0;line-height:1.5;color:#374151;">'
+            f"Hi {_esc(user.name)}, thanks for your interest in {_esc(config.app_name)}. "
+            "Unfortunately we weren't able to approve your account at this time."
+            "</p>"
+        ),
+    )
+    return EmailMessage(to=user.email, subject=subject, body=body, html=html)
+
+
+# ---------------------------------------------------------------------------
+# Templates bundle — override individual renderers if you want custom copy
+# ---------------------------------------------------------------------------
 
 
 @dataclass
