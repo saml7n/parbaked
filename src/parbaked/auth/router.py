@@ -742,6 +742,12 @@ def build_auth_router(
         user.password_hash = hash_password(password)
         user.name = name
         user.is_admin = True
+        # Claiming an admin invite is an implicit approval. Belt-and-braces
+        # with ``invite_admin`` — if either path missed setting status, the
+        # claim itself unblocks login (Devin's second catch on PR #72).
+        user.status = UserStatus.active
+        if user.email_verified_at is None:
+            user.email_verified_at = datetime.now(UTC)
         # Existing JWTs (none on first claim, possibly some on re-invite)
         # are killed immediately — #37 semantics.
         user.revoked_at = datetime.now(UTC)
