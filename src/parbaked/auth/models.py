@@ -68,6 +68,15 @@ class User(SQLModel, table=True):
             "for Google sign-in flows — not email, because emails change."
         ),
     )
+    is_admin: bool = Field(
+        default=False,
+        description=(
+            "Whether this user can access the admin dashboard (#38). "
+            "Admins are just User rows with this flag set — no parallel "
+            "account system. Set via the bootstrap claim flow (first "
+            "admin) or via the invite flow (subsequent admins)."
+        ),
+    )
 
     @property
     def email_verified(self) -> bool:

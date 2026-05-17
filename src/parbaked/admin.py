@@ -83,6 +83,27 @@ _DASHBOARD_HTML = """\
       </form>
   </p>
 
+  <details style="margin: 1rem 0; padding: 0.75rem 1rem; background: #f9fafb;
+                  border: 1px solid #e5e7eb; border-radius: 6px;">
+    <summary style="cursor: pointer; font-weight: 500; color: #374151;">
+      Invite another admin
+    </summary>
+    <form method="post" action="{invite_action}" style="margin-top: 0.75rem;
+                                                         display: flex; gap: 0.5rem;">
+      <input type="hidden" name="_csrf" value="{csrf}">
+      <input type="email" name="email" required placeholder="coworker@example.com"
+             style="flex: 1; padding: 0.4rem 0.6rem; border: 1px solid #d1d5db;
+                    border-radius: 4px; font-size: 0.9rem;">
+      <button type="submit" style="background: #111; color: white; border: 0;
+                                    padding: 0.4rem 1rem; border-radius: 4px;
+                                    font-weight: 500; cursor: pointer;">Send invite</button>
+    </form>
+    <p style="margin: 0.5rem 0 0 0; font-size: 0.8rem; color: #6b7280;">
+      They'll get an email with a one-time link to set their password.
+      The link expires in 24 hours.
+    </p>
+  </details>
+
   <h2>Pending</h2>
   {pending_table}
 
@@ -363,6 +384,7 @@ def build_admin_router(
                 active_table=active_table,
                 rejected_table=rejected_table,
                 logout_action=_esc(f"{prefix}/logout", quote=True),
+                invite_action=_esc(f"{prefix}/invite", quote=True),
                 csrf=_esc(csrf, quote=True),
             )
         )
@@ -402,6 +424,26 @@ def build_admin_router(
             user, session,
             config=config, email=email, templates=templates, hooks=hooks,
             via="dashboard", ip=client_ip(request, config),
+        )
+        return RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
+
+    @router.post("/invite", dependencies=[Depends(_require_admin)])
+    async def invite(
+        request: Request,  # noqa: ARG001 — kept for CSRF + future logging
+        email_addr: str = Form(..., alias="email", min_length=3, max_length=255),
+        csrf_token: str = Form(..., alias="_csrf"),
+        session: Session = Depends(get_session),
+    ) -> RedirectResponse:
+        """Send a one-time admin-invite link to ``email`` (#38)."""
+        from parbaked.auth.service import invite_admin
+
+        _check_csrf(request, csrf_token)
+        invite_admin(
+            email_addr,
+            session,
+            config=config,
+            email=email,
+            templates=templates,
         )
         return RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
 

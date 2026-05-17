@@ -23,12 +23,14 @@ from parbaked.auth.passwords import hash_password, verify_password
 from parbaked.auth.service import approve_user, reject_user
 from parbaked.auth.service import safe_send as _safe_send
 from parbaked.auth.tokens import (
+    InvalidAdminInviteToken,
     InvalidApprovalToken,
     InvalidPasswordResetToken,
     InvalidVerifyToken,
     create_approval_token,
     create_password_reset_token,
     create_verify_token,
+    verify_admin_invite_token,
     verify_approval_token,
     verify_password_reset_token,
     verify_verify_token,
@@ -189,6 +191,87 @@ def _err_page(heading: str, body: str, status_code: int = 400) -> HTMLResponse:
         ),
         status_code=status_code,
     )
+
+
+_ADMIN_CLAIM_FORM_HTML = """\
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Set up admin account</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+          background: #f6f7f9; color: #111; margin: 0; padding: 0;
+          min-height: 100vh; display: flex; align-items: center;
+          justify-content: center; }}
+  .card {{ background: white; padding: 32px; border-radius: 8px;
+           border: 1px solid #e5e7eb; max-width: 360px; width: 100%; }}
+  h1 {{ margin: 0 0 6px 0; font-size: 18px; }}
+  .sub {{ margin: 0 0 24px 0; font-size: 13px; color: #6b7280; }}
+  label {{ display: block; font-size: 13px; margin-bottom: 4px;
+           margin-top: 12px; color: #374151; }}
+  input {{ width: 100%; padding: 10px 12px; border: 1px solid #d1d5db;
+           border-radius: 6px; font-size: 14px; box-sizing: border-box; }}
+  button {{ width: 100%; padding: 10px; background: #111; color: white;
+            border: 0; border-radius: 6px; font-weight: 500;
+            font-size: 14px; cursor: pointer; margin-top: 16px; }}
+  .err {{ color: #b91c1c; font-size: 13px; margin: 8px 0 0 0; }}
+</style>
+</head>
+<body>
+  <form method="post" action="{action}" class="card">
+    <h1>Set up admin account</h1>
+    <p class="sub">Inviting {email}</p>
+    {error_html}
+    <label for="name">Your name</label>
+    <input id="name" name="name" type="text" autofocus required minlength="1">
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" required minlength="8">
+    <label for="confirm">Confirm password</label>
+    <input id="confirm" name="confirm" type="password" required minlength="8">
+    <button type="submit">Activate admin account</button>
+  </form>
+</body>
+</html>
+"""
+
+
+def _render_admin_claim_form(action_url: str, email: str, error: str | None = None) -> str:
+    error_html = f'<p class="err">{_esc(error)}</p>' if error else ""
+    return _ADMIN_CLAIM_FORM_HTML.format(
+        action=_esc(action_url, quote=True),
+        email=_esc(email),
+        error_html=error_html,
+    )
+
+
+def _user_for_admin_invite(token: str, session: Session) -> User | None:
+    """Resolve the invited User from a token without verifying.
+
+    Mirrors :func:`_user_for_reset_token` — peek-only decode to look up
+    the user, then the real verification runs in a second pass against
+    the user's live password_hash.
+    """
+    try:
+        payload = jwt.decode(
+            token,
+            options={
+                "verify_signature": False,
+                "verify_exp": False,
+                "verify_aud": False,
+                "verify_iat": False,
+            },
+        )
+    except jwt.InvalidTokenError:
+        return None
+    subject = payload.get("sub")
+    if not subject:
+        return None
+    try:
+        user_uuid = UUID(subject)
+    except (TypeError, ValueError):
+        return None
+    return session.get(User, user_uuid)
 
 
 def _user_for_reset_token(token: str, session: Session) -> User | None:
@@ -596,6 +679,85 @@ def build_auth_router(
         return _ok_page(
             "Password updated",
             f"{user.email} can now sign in with the new password.",
+        )
+
+    # ----- admin invite claim ---------------------------------------
+    # Invite-only admin onboarding (#38). The invitee receives the token
+    # via email (or, for the Console transport, the CLI prints it). GET
+    # renders a name + password form; POST sets both and marks the user
+    # is_admin=True. The token is bound to the user's current
+    # ``password_hash`` so a re-invite (which clears + re-mints) kills
+    # any prior outstanding invite.
+
+    @router.get("/admin/claim/{token}", response_class=HTMLResponse)
+    async def admin_claim_form(
+        request: Request,  # noqa: ARG001 — symmetry with POST
+        token: str,
+        session: Session = Depends(get_session),
+    ) -> HTMLResponse:
+        user = _user_for_admin_invite(token, session)
+        if user is None:
+            return _err_page("Invite link invalid", "Ask for a fresh invite.", 400)
+        try:
+            verify_admin_invite_token(token, user.password_hash, config)
+        except InvalidAdminInviteToken as exc:
+            return _err_page("Invite link invalid or expired", str(exc), 400)
+        return HTMLResponse(_render_admin_claim_form(f"{prefix}/admin/claim/{token}", user.email))
+
+    @router.post("/admin/claim/{token}", response_class=HTMLResponse)
+    async def admin_claim_submit(
+        request: Request,
+        token: str,
+        password: str = Form(..., min_length=8, max_length=128),
+        confirm: str = Form(..., min_length=8, max_length=128),
+        name: str = Form(..., min_length=1, max_length=255),
+        session: Session = Depends(get_session),
+    ) -> HTMLResponse:
+        ip = client_ip(request, config)
+        user = _user_for_admin_invite(token, session)
+        if user is None:
+            return _err_page("Invite link invalid", "Ask for a fresh invite.", 400)
+        try:
+            verify_admin_invite_token(token, user.password_hash, config)
+        except InvalidAdminInviteToken as exc:
+            log_event(
+                "admin.invite.fail",
+                user_id=str(user.id),
+                email=user.email,
+                ip=ip,
+                success=False,
+                extra={"reason": "invalid_token"},
+            )
+            return _err_page("Invite link invalid or expired", str(exc), 400)
+        if password != confirm:
+            return HTMLResponse(
+                _render_admin_claim_form(
+                    f"{prefix}/admin/claim/{token}",
+                    user.email,
+                    error="Passwords didn't match.",
+                ),
+                status_code=400,
+            )
+
+        user.password_hash = hash_password(password)
+        user.name = name
+        user.is_admin = True
+        # Existing JWTs (none on first claim, possibly some on re-invite)
+        # are killed immediately — #37 semantics.
+        user.revoked_at = datetime.now(UTC)
+        session.add(user)
+        session.commit()
+
+        log_event(
+            "admin.invite.claimed",
+            user_id=str(user.id),
+            email=user.email,
+            ip=ip,
+        )
+        login_url = f"{config.app_url.rstrip('/')}{config.login_path}"
+        return _ok_page(
+            "Admin account ready",
+            f"{user.email} is now an admin. Sign in to {login_url}.",
         )
 
     # ----- me --------------------------------------------------------

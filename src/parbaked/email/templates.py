@@ -217,6 +217,40 @@ def render_password_reset_email(
 
 
 # ---------------------------------------------------------------------------
+# 6. Admin invite — sent in response to /auth/admin/invite or `parbaked admin invite`
+# ---------------------------------------------------------------------------
+
+
+def render_admin_invite(
+    user: User, claim_url: str, config: ParbakedConfig
+) -> EmailMessage:
+    subject = f"[{config.app_name}] You're invited to admin {config.app_name}"
+    body = (
+        f"Hi,\n\n"
+        f"You've been invited to admin {config.app_name}. Click the link "
+        "below to set your password and join:\n\n"
+        f"  {claim_url}\n\n"
+        "This link expires in 24 hours and can only be used once.\n"
+    )
+    html = _shell(
+        title=f"Admin invite — {_esc(config.app_name)}",
+        heading=f"You're invited to admin {_esc(config.app_name)}",
+        app_name=_esc(config.app_name),
+        content=(
+            f'<p style="margin:0 0 12px 0;line-height:1.5;color:#374151;">'
+            f"You've been invited to admin {_esc(config.app_name)}. "
+            "Click the button below to set your password and join."
+            "</p>"
+            + _BUTTON.format(url=_esc(claim_url, quote=True), label="Set up admin account")
+            + '<p style="margin:24px 0 0 0;line-height:1.5;color:#6b7280;font-size:13px;">'
+            "This link expires in 24 hours and can only be used once."
+            "</p>"
+        ),
+    )
+    return EmailMessage(to=user.email, subject=subject, body=body, html=html)
+
+
+# ---------------------------------------------------------------------------
 # 4. User rejected — sent to user when admin rejects
 # ---------------------------------------------------------------------------
 
@@ -266,4 +300,7 @@ class Templates:
     )
     password_reset: Callable[[User, str, ParbakedConfig], EmailMessage] = field(
         default=render_password_reset_email
+    )
+    admin_invite: Callable[[User, str, ParbakedConfig], EmailMessage] = field(
+        default=render_admin_invite
     )

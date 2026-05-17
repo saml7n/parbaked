@@ -28,6 +28,7 @@ _VERIFY_AUDIENCE = "parbaked-verify"
 _ADMIN_SESSION_AUDIENCE = "parbaked-admin-session"
 _PASSWORD_RESET_AUDIENCE = "parbaked-password-reset"
 _GOOGLE_STATE_AUDIENCE = "parbaked-google-state"
+_ADMIN_INVITE_AUDIENCE = "parbaked-admin-invite"
 
 
 class InvalidApprovalToken(Exception):
@@ -248,3 +249,59 @@ def verify_google_state_token(token: str, config: ParbakedConfig) -> None:
         )
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
         raise InvalidGoogleStateToken(str(exc)) from exc
+
+
+class InvalidAdminInviteToken(Exception):
+    """Raised when an admin invite link is forged, expired, or already-used.
+
+    "Already-used" applies because the token is bound to a fingerprint of
+    the target user's current ``password_hash`` (same defence as the
+    password-reset flow #7). Once the invitee sets a password, the hash
+    changes and every outstanding invite link for that account expires.
+    """
+
+
+def create_admin_invite_token(
+    user_id: UUID, password_hash: str, config: ParbakedConfig, ttl_hours: int = 24
+) -> str:
+    """Mint a one-shot admin-invite link.
+
+    Used to onboard a new admin from the dashboard "Invite admin" button
+    or from ``parbaked admin invite <email>``. The token is bound to the
+    invitee's current (probably empty) password_hash via the same
+    fingerprint trick the password-reset flow uses — claiming the invite
+    rotates the hash and invalidates any duplicate outstanding links.
+    """
+    secret = config.effective_approval_secret()
+    if not secret:
+        raise RuntimeError(
+            "Cannot sign admin invite token: set PARBAKED_APPROVAL_TOKEN_SECRET "
+            "(or PARBAKED_JWT_SECRET as a fallback)."
+        )
+    payload = {
+        "sub": str(user_id),
+        "aud": _ADMIN_INVITE_AUDIENCE,
+        "fp": _hash_fingerprint(password_hash),
+        "iat": datetime.now(UTC),
+        "exp": datetime.now(UTC) + timedelta(hours=ttl_hours),
+    }
+    return jwt.encode(payload, secret, algorithm="HS256")
+
+
+def verify_admin_invite_token(
+    token: str, password_hash: str, config: ParbakedConfig
+) -> UUID:
+    """Validate an admin invite against the user's current password_hash."""
+    secret = config.effective_approval_secret()
+    try:
+        payload = jwt.decode(
+            token, secret, algorithms=["HS256"], audience=_ADMIN_INVITE_AUDIENCE
+        )
+    except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
+        raise InvalidAdminInviteToken(str(exc)) from exc
+    if payload.get("fp") != _hash_fingerprint(password_hash):
+        raise InvalidAdminInviteToken("Invite already used or expired.")
+    try:
+        return UUID(payload["sub"])
+    except (KeyError, ValueError) as exc:
+        raise InvalidAdminInviteToken("Missing or malformed subject") from exc
