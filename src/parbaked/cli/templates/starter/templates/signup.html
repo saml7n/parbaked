@@ -30,11 +30,20 @@
   </button>
 </form>
 
-<div id="success" class="hidden max-w-sm mx-auto bg-white p-6 rounded-lg border text-center">
+<div id="success-sent" class="hidden max-w-sm mx-auto bg-white p-6 rounded-lg border text-center">
   <h2 class="text-lg font-semibold mb-2">Check your inbox</h2>
   <p class="text-sm text-gray-600">
     We just sent you a verification link. Click it to confirm your email — once
     you do, an admin will be notified and approve your account.
+  </p>
+</div>
+
+<div id="success-no-email" class="hidden max-w-sm mx-auto bg-white p-6 rounded-lg border text-center">
+  <h2 class="text-lg font-semibold mb-2">Account created</h2>
+  <p class="text-sm text-gray-600">
+    We couldn't send a verification email — the address still needs to be
+    confirmed before you can sign in. Reach out to your administrator and
+    they can verify and approve you from the admin dashboard.
   </p>
 </div>
 
@@ -58,8 +67,14 @@ form.addEventListener('submit', async (e) => {
       err.textContent = body.detail || `Signup failed (${res.status})`;
       err.classList.remove('hidden');
     } else {
+      const body = await res.json().catch(() => ({}));
       form.classList.add('hidden');
-      document.getElementById('success').classList.remove('hidden');
+      // The signup response carries ``email_sent`` since #88 — when the
+      // transport raised (Resend 403, bad key, etc.) we show an honest
+      // "account created, ask your admin" panel instead of the
+      // "check your inbox" copy that would gaslight the user.
+      const panel = body.email_sent === false ? 'success-no-email' : 'success-sent';
+      document.getElementById(panel).classList.remove('hidden');
     }
   } finally {
     btn.disabled = false;
