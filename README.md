@@ -96,6 +96,10 @@ Everything has sensible defaults. Override via env vars (prefix `PARBAKED_`) or 
 
 Auto-generated secrets get persisted to `.parbaked.json` (chmod 600). In production, set them as env vars instead.
 
+## Off-boarding contract
+
+Every byte parbaked owns is in a public, importable format — bcrypt password hashes, RFC 7519 JWTs, a documented SQLite schema, and JSON-per-line audit events. See [`docs/data-format-guarantees.md`](docs/data-format-guarantees.md) for the contract: which columns are stable, what counts as a breaking change, how it all lands in `parbaked eject` archives. If you ever need to leave, you can.
+
 ## Optional: Sign in with Google
 
 parbaked's default path is password + admin approval. No third-party signup needed — that's the point. Google sign-in is **opt-in** and only worth turning on when your users expect to see that button.
