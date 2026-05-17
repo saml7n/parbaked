@@ -54,6 +54,14 @@ class ParbakedConfig(BaseSettings):
         ),
     )
     approval_token_expiry_hours: int = Field(default=72)
+    password_reset_expiry_hours: int = Field(
+        default=1,
+        description=(
+            "How long a password-reset magic link is valid. Short by design — "
+            "reset emails are the highest-value phishing target. One hour is "
+            "long enough for a real user to switch devices and finish the flow."
+        ),
+    )
 
     # ---- Admin ----------------------------------------------------------
     admin_email: EmailStr | None = Field(
@@ -98,6 +106,14 @@ class ParbakedConfig(BaseSettings):
     # ---- Rate limiting --------------------------------------------------
     ratelimit_signup: str = Field(default="5/minute", description="Per-IP limit on /auth/signup")
     ratelimit_login: str = Field(default="10/minute", description="Per-IP limit on /auth/login")
+    ratelimit_password_reset: str = Field(
+        default="3/minute",
+        description=(
+            "Per-IP limit on /auth/forgot-password. Tight by default — the "
+            "endpoint sends real email + always returns 202, so it's a free "
+            "email-flood weapon if left unlimited."
+        ),
+    )
     ratelimit_global: str = Field(
         default="100/minute",
         description="Default per-IP limit applied to all parbaked routes",
