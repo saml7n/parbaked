@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import sys
 from datetime import UTC, datetime
 from typing import Any
@@ -66,8 +65,9 @@ def configure_logging(format: str | None = None, level: int = logging.INFO) -> N
     """Install a handler on the ``parbaked`` logger.
 
     ``format`` may be ``"json"`` for one-JSON-object-per-line or anything else
-    (or ``None``) for plain text. Reads ``PARBAKED_LOG_FORMAT`` env var as a
-    fallback if no argument is passed.
+    (or ``None``) for plain text. The canonical knob is the ``log_format``
+    field on :class:`ParbakedConfig` (env var ``PARBAKED_LOG_FORMAT``);
+    :meth:`Parbaked.__init__` forwards it here.
 
     Idempotent — calling this twice doesn't double-install handlers.
     """
@@ -75,7 +75,7 @@ def configure_logging(format: str | None = None, level: int = logging.INFO) -> N
     if _INSTALLED:
         return
 
-    fmt = (format or os.getenv("PARBAKED_LOG_FORMAT", "")).lower()
+    fmt = (format or "").lower()
     handler = logging.StreamHandler(sys.stdout)
     if fmt == "json":
         handler.setFormatter(_JsonFormatter())

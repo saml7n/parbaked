@@ -78,12 +78,12 @@ class Parbaked:
         self._secrets_file = Path(secrets_file)
         self._generated: list[str] = []  # which secrets we auto-generated this boot
 
-        # ---- logging ---------------------------------------------------
-        # Idempotent — calling Parbaked twice doesn't double-install.
-        configure_logging()
-
         # ---- config -----------------------------------------------------
         self.config = config or ParbakedConfig()
+
+        # ---- logging ---------------------------------------------------
+        # Idempotent — calling Parbaked twice doesn't double-install.
+        configure_logging(self.config.log_format)
         stored = self._load_secrets()
 
         if not self.config.jwt_secret:
