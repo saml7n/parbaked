@@ -183,6 +183,19 @@ class Parbaked:
                 hooks=self.hooks,
             )
         )
+        if self.config.google_enabled:
+            from parbaked.auth.google import build_google_router
+
+            app.include_router(
+                build_google_router(
+                    self.config,
+                    self.get_session,
+                    self.email,
+                    templates=self.templates,
+                    hooks=self.hooks,
+                )
+            )
+
         app.include_router(
             build_admin_router(
                 self.config,

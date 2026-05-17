@@ -1,11 +1,12 @@
 """HMAC-signed magic links.
 
-Four audiences:
+Five audiences:
 
 - ``parbaked-approval`` — admin clicks approve/reject from the signup email
 - ``parbaked-verify`` — user clicks the link confirming they own the address
 - ``parbaked-admin-session`` — cookie issued by the admin login form
 - ``parbaked-password-reset`` — user clicks the reset link from forgot-password
+- ``parbaked-google-state`` — opaque ``state`` round-tripped through Google OAuth
 
 Audience-scoping means a session JWT can never be replayed as a magic link, an
 approval link can never verify an email, and so on.
@@ -26,6 +27,7 @@ _AUDIENCE = "parbaked-approval"
 _VERIFY_AUDIENCE = "parbaked-verify"
 _ADMIN_SESSION_AUDIENCE = "parbaked-admin-session"
 _PASSWORD_RESET_AUDIENCE = "parbaked-password-reset"
+_GOOGLE_STATE_AUDIENCE = "parbaked-google-state"
 
 
 class InvalidApprovalToken(Exception):
@@ -47,6 +49,10 @@ class InvalidPasswordResetToken(Exception):
     ``password_hash`` — once the password changes, every outstanding reset
     link for that account fails validation. (Same defence Django uses.)
     """
+
+
+class InvalidGoogleStateToken(Exception):
+    """Raised when the Google OAuth ``state`` round-trip fails verification."""
 
 
 def create_approval_token(user_id: UUID, action: ApprovalAction, config: ParbakedConfig) -> str:
@@ -209,3 +215,36 @@ def verify_password_reset_token(
         return UUID(payload["sub"])
     except (KeyError, ValueError) as exc:
         raise InvalidPasswordResetToken("Missing or malformed subject") from exc
+
+
+def create_google_state_token(config: ParbakedConfig, ttl_seconds: int = 600) -> str:
+    """Mint an opaque, short-lived ``state`` value for Google OAuth.
+
+    Round-tripped through Google's authorization URL; the callback verifies
+    it to defeat CSRF on the OAuth redirect. 10-minute TTL by default —
+    long enough for a real user to finish the flow, short enough that a
+    leaked state token isn't reusable.
+    """
+    secret = config.effective_approval_secret()
+    if not secret:
+        raise RuntimeError(
+            "Cannot sign Google state token: set PARBAKED_APPROVAL_TOKEN_SECRET "
+            "(or PARBAKED_JWT_SECRET as a fallback)."
+        )
+    payload = {
+        "aud": _GOOGLE_STATE_AUDIENCE,
+        "iat": datetime.now(UTC),
+        "exp": datetime.now(UTC) + timedelta(seconds=ttl_seconds),
+    }
+    return jwt.encode(payload, secret, algorithm="HS256")
+
+
+def verify_google_state_token(token: str, config: ParbakedConfig) -> None:
+    """Validate the ``state`` returned by Google. Raises on any failure."""
+    secret = config.effective_approval_secret()
+    try:
+        jwt.decode(
+            token, secret, algorithms=["HS256"], audience=_GOOGLE_STATE_AUDIENCE
+        )
+    except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
+        raise InvalidGoogleStateToken(str(exc)) from exc

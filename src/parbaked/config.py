@@ -81,6 +81,31 @@ class ParbakedConfig(BaseSettings):
         ),
     )
 
+    # ---- OAuth: Sign in with Google ------------------------------------
+    # One opinionated provider, opt-in. Set both env vars and the starter
+    # login template renders a "Sign in with Google" button. The approval
+    # gate still applies — Google sign-in doesn't bypass admin approval.
+
+    google_client_id: str = Field(
+        default="",
+        description=(
+            "OAuth client ID from https://console.cloud.google.com/. Empty "
+            "= Google sign-in disabled. Env var: PARBAKED_GOOGLE_CLIENT_ID."
+        ),
+    )
+    google_client_secret: str = Field(
+        default="",
+        description=(
+            "OAuth client secret matching ``google_client_id``. Env var: "
+            "PARBAKED_GOOGLE_CLIENT_SECRET. Must be set if client_id is."
+        ),
+    )
+
+    @property
+    def google_enabled(self) -> bool:
+        """True when both Google OAuth env vars are set."""
+        return bool(self.google_client_id and self.google_client_secret)
+
     # ---- Admin ----------------------------------------------------------
     admin_email: EmailStr | None = Field(
         default=None,

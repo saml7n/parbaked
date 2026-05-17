@@ -48,6 +48,16 @@ class User(SQLModel, table=True):
     )
     created_at: datetime = Field(default_factory=_utcnow)
     approved_at: datetime | None = None
+    google_sub: str | None = Field(
+        default=None,
+        unique=True,
+        index=True,
+        description=(
+            "Google's stable user ID (sub claim) for accounts linked to a "
+            "Google identity. NULL for password-only accounts. The join key "
+            "for Google sign-in flows — not email, because emails change."
+        ),
+    )
 
     @property
     def email_verified(self) -> bool:

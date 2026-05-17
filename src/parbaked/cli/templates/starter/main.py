@@ -26,7 +26,14 @@ def signup_page(request: Request):
 
 @app.get("/login", response_class=HTMLResponse)
 def login_page(request: Request):
-    return templates.TemplateResponse(request, "login.html", {"app_name": "{{APP_NAME}}"})
+    return templates.TemplateResponse(
+        request,
+        "login.html",
+        {
+            "app_name": "{{APP_NAME}}",
+            "google_enabled": parbaked.config.google_enabled,
+        },
+    )
 
 
 @app.get("/dashboard", response_class=HTMLResponse)
