@@ -134,23 +134,74 @@ def _discover_routes(app: FastAPI, routes_dir: Path) -> int:
 
 def create_app(
     *,
+    config_path: Path | str | None = None,
     routes_dir: Path | str | None = None,
     config: ParbakedConfig | None = None,
     **parbaked_kwargs: Any,
 ) -> FastAPI:
     """Build a FastAPI app with parbaked wired up + routes auto-discovered.
 
-    ``routes_dir`` defaults to ``config.routes_dir`` (set in parbaked.toml
-    or via ``PARBAKED_ROUTES_DIR``). Extra kwargs are forwarded to
-    :class:`Parbaked` — pass ``email=``, ``database_url=``, hooks, etc.
+    This is the v1.0-stable entry point — the same code path
+    ``parbaked dev`` invokes. Use it from a ``wsgi.py`` / ``asgi.py``
+    when you want to run under a different ASGI server (Gunicorn,
+    Hypercorn, Granian, …)::
+
+        # wsgi.py
+        from parbaked.runtime import create_app
+        app = create_app()
+
+        # then: gunicorn -k uvicorn.workers.UvicornWorker wsgi:app
+
+    Parameters:
+
+    ``config_path``
+        Optional path to a non-default ``parbaked.toml`` location
+        (the directory containing it, or the file itself). Used for
+        monorepo layouts where the parbaked project root isn't the
+        cwd. Ignored when ``config=`` is passed explicitly.
+
+    ``routes_dir``
+        Override the auto-discovery directory. Defaults to
+        ``config.routes_dir`` (set in ``parbaked.toml`` or via
+        ``PARBAKED_ROUTES_DIR``).
+
+    ``config``
+        A pre-built :class:`ParbakedConfig`. Takes precedence over
+        ``config_path``.
+
+    ``**parbaked_kwargs``
+        Forwarded verbatim to :class:`Parbaked` — pass ``email=``,
+        ``database_url=``, hooks, etc.
+
+    Returns a fresh :class:`fastapi.FastAPI` instance. Calling
+    ``create_app()`` twice returns two independent apps (the
+    module-level ``current_user`` dependency tracks the most-recent
+    instance — fine for the production "one process, one app" shape).
     """
     global _active
-    cfg = config or ParbakedConfig()
+
+    if config is None:
+        if config_path is not None:
+            import os
+            prev_cwd = Path.cwd()
+            target = Path(config_path)
+            if target.is_file():
+                target = target.parent
+            try:
+                os.chdir(target)
+                config = ParbakedConfig()
+            finally:
+                os.chdir(prev_cwd)
+        else:
+            config = ParbakedConfig()
+
     app = FastAPI()
-    pb = Parbaked(app, config=cfg, **parbaked_kwargs)
+    pb = Parbaked(app, config=config, **parbaked_kwargs)
     _active = pb
 
-    resolved_routes_dir = Path(routes_dir) if routes_dir is not None else Path(cfg.routes_dir)
+    resolved_routes_dir = (
+        Path(routes_dir) if routes_dir is not None else Path(config.routes_dir)
+    )
     _discover_routes(app, resolved_routes_dir)
     return app
 
