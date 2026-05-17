@@ -28,6 +28,7 @@ from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailMessage, EmailTransport
 from parbaked.email.templates import Templates
 from parbaked.hooks import Hooks
+from parbaked.logging import log_event
 
 logger = logging.getLogger("parbaked.auth")
 
@@ -188,6 +189,7 @@ def build_auth_router(
         verify_url = f"{config.app_url.rstrip('/')}{prefix}/verify/{verify_token}"
         _safe_send(email, templates.user_verify_email(user, verify_url, config))
 
+        log_event("signup", user_id=str(user.id), email=user.email)
         hooks.fire("signup", user)
         return SignupResponse(user_id=str(user.id), status=user.status)
 
@@ -223,6 +225,7 @@ def build_auth_router(
                 templates.admin_approval_request(user, approve_url, reject_url, config),
             )
 
+        log_event("verify", user_id=str(user.id), email=user.email)
         hooks.fire("verify", user)
         return _ok_page(
             "Email verified",
@@ -242,24 +245,52 @@ def build_auth_router(
         user = session.exec(select(User).where(User.email == body.email)).first()
         # Same response for "no user" and "wrong password" to avoid enumeration.
         if user is None or not verify_password(body.password, user.password_hash):
+            log_event(
+                "login.fail",
+                email=body.email,
+                success=False,
+                extra={"reason": "invalid_credentials"},
+            )
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials"
             )
         if user.email_verified_at is None:
+            log_event(
+                "login.fail",
+                user_id=str(user.id),
+                email=user.email,
+                success=False,
+                extra={"reason": "unverified"},
+            )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Email not yet verified — check your inbox for the verification link.",
             )
         if user.status == UserStatus.pending:
+            log_event(
+                "login.fail",
+                user_id=str(user.id),
+                email=user.email,
+                success=False,
+                extra={"reason": "pending_approval"},
+            )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN, detail="Account awaiting approval"
             )
         if user.status == UserStatus.rejected:
+            log_event(
+                "login.fail",
+                user_id=str(user.id),
+                email=user.email,
+                success=False,
+                extra={"reason": "rejected"},
+            )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN, detail="Account not approved"
             )
 
         token = create_jwt(user.id, user.email, user.name, config)
+        log_event("login.success", user_id=str(user.id), email=user.email)
         return LoginResponse(
             token=token,
             user=UserPublic(
@@ -296,6 +327,7 @@ def build_auth_router(
         login_url = f"{config.app_url.rstrip('/')}{config.login_path}"
         _safe_send(email, templates.user_approved(user, login_url, config))
 
+        log_event("approve", user_id=str(user.id), email=user.email, extra={"via": "magic_link"})
         hooks.fire("approve", user)
         return _ok_page("Approved", f"{user.email} can now sign in.")
 
@@ -322,6 +354,7 @@ def build_auth_router(
 
         _safe_send(email, templates.user_rejected(user, config))
 
+        log_event("reject", user_id=str(user.id), email=user.email, extra={"via": "magic_link"})
         hooks.fire("reject", user)
         return _ok_page("Rejected", f"{user.email} has been rejected and notified.")
 

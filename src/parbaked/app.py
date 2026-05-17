@@ -31,6 +31,7 @@ from parbaked.email.console import ConsoleEmail
 from parbaked.email.resend import ResendEmail
 from parbaked.email.templates import Templates
 from parbaked.hooks import Hooks, UserCallback
+from parbaked.logging import configure_logging
 from parbaked.ratelimit import install_rate_limiting
 
 _DEFAULT_SECRETS_PATH = Path(".parbaked.json")
@@ -76,6 +77,10 @@ class Parbaked:
     ) -> None:
         self._secrets_file = Path(secrets_file)
         self._generated: list[str] = []  # which secrets we auto-generated this boot
+
+        # ---- logging ---------------------------------------------------
+        # Idempotent — calling Parbaked twice doesn't double-install.
+        configure_logging()
 
         # ---- config -----------------------------------------------------
         self.config = config or ParbakedConfig()
