@@ -8,8 +8,10 @@ from pathlib import Path
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlmodel import Session, select
 
 from parbaked import Parbaked
+from parbaked.auth.models import User
 from parbaked.email import ConsoleEmail
 from tests._admin_helpers import admin_login, admin_post
 
@@ -212,3 +214,115 @@ def test_admin_dashboard_hides_unverified_users(setup) -> None:
     assert "c@example.com" not in pending_section
     # ...but the header should call out the hidden count
     assert "3 unverified (hidden)" in page
+
+
+# -------------------- restore / suspend via dashboard (#73) --------------------
+
+
+def _make_active_user(client: TestClient, email: str = "u@example.com") -> str:
+    """Signup → admin-approve. Returns the user_id."""
+    signup = client.post(
+        "/auth/signup",
+        json={"email": email, "name": "U", "password": "longenoughpassword"},
+    )
+    user_id = signup.json()["user_id"]
+    admin_post(client, f"/auth/admin/{user_id}/approve")
+    return user_id
+
+
+def test_active_row_renders_suspend_button(setup) -> None:
+    """Active table needs the user.id-bearing form so suspend is one click."""
+    client, _ = setup
+    _sign_in(client)
+    _make_active_user(client)
+    page = client.get("/auth/admin").text
+    active_section = page.split("<h2>Active</h2>")[1].split("<h2>Rejected</h2>")[0]
+    assert "Suspend" in active_section
+    assert "/approve" not in active_section  # only Suspend in active rows
+
+
+def test_rejected_row_renders_restore_button(setup) -> None:
+    client, _ = setup
+    _sign_in(client)
+    user_id = _make_active_user(client)
+    admin_post(client, f"/auth/admin/{user_id}/reject")
+    page = client.get("/auth/admin").text
+    rejected_section = page.split("<h2>Rejected</h2>")[1]
+    assert "Restore" in rejected_section
+    assert "/approve" in rejected_section
+
+
+def test_suspend_flips_active_to_rejected_and_revokes_sessions(setup) -> None:
+    """Suspend = reject = sets revoked_at, kicking outstanding JWTs."""
+    client, _ = setup
+    _sign_in(client)
+    user_id = _make_active_user(client)
+
+    # The user has a live session
+    login = client.post(
+        "/auth/login",
+        json={"email": "u@example.com", "password": "longenoughpassword"},
+    )
+    assert login.status_code == 200
+    token = login.json()["token"]
+    me = client.get("/auth/me", headers={"Authorization": f"Bearer {token}"})
+    assert me.status_code == 200
+
+    r = admin_post(client, f"/auth/admin/{user_id}/reject")
+    assert r.status_code == 303
+
+    # Status flip — login is now refused
+    relogin = client.post(
+        "/auth/login",
+        json={"email": "u@example.com", "password": "longenoughpassword"},
+    )
+    assert relogin.status_code == 403
+    # The pre-suspend JWT is now revoked
+    after = client.get("/auth/me", headers={"Authorization": f"Bearer {token}"})
+    assert after.status_code == 401
+
+
+def test_restore_flips_rejected_back_to_active(setup) -> None:
+    """Restore = approve. The user can log in again with a fresh login."""
+    client, _ = setup
+    _sign_in(client)
+    user_id = _make_active_user(client)
+    admin_post(client, f"/auth/admin/{user_id}/reject")
+    # Confirm we're really rejected first
+    blocked = client.post(
+        "/auth/login",
+        json={"email": "u@example.com", "password": "longenoughpassword"},
+    )
+    assert blocked.status_code == 403
+
+    r = admin_post(client, f"/auth/admin/{user_id}/approve")
+    assert r.status_code == 303
+
+    login = client.post(
+        "/auth/login",
+        json={"email": "u@example.com", "password": "longenoughpassword"},
+    )
+    assert login.status_code == 200
+
+
+def test_restore_does_not_clear_revoked_at(setup) -> None:
+    """Per #73 spec: restoring must NOT un-revoke prior JWTs. revoked_at
+    stays set so pre-suspend tokens still 401 even after restore."""
+    client, pb = setup
+    _sign_in(client)
+    user_id = _make_active_user(client)
+    admin_post(client, f"/auth/admin/{user_id}/reject")
+
+    # Grab revoked_at after reject
+    with Session(pb.engine) as s:
+        u = s.exec(select(User).where(User.email == "u@example.com")).first()
+        revoked_after_reject = u.revoked_at
+    assert revoked_after_reject is not None
+
+    admin_post(client, f"/auth/admin/{user_id}/approve")
+
+    with Session(pb.engine) as s:
+        u = s.exec(select(User).where(User.email == "u@example.com")).first()
+        # revoked_at unchanged — pre-suspend JWTs stay revoked
+        assert u.revoked_at == revoked_after_reject
+        assert u.status.value == "active"

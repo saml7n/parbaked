@@ -204,6 +204,47 @@ def _render_simple_row(user: User) -> str:
       </tr>"""
 
 
+def _render_active_row(user: User, prefix: str, csrf: str) -> str:
+    """Active row with a 'Suspend' button (flips to rejected via the existing
+    reject endpoint — same audit event + ``revoked_at`` write)."""
+    safe_prefix = _esc(prefix, quote=True)
+    safe_csrf = _esc(csrf, quote=True)
+    when = (user.approved_at or user.created_at).strftime("%Y-%m-%d %H:%M")
+    return f"""\
+      <tr>
+        <td>{_esc(user.name)}</td>
+        <td>{_esc(user.email)}</td>
+        <td>{when}</td>
+        <td class="actions">
+          <form method="post" action="{safe_prefix}/{user.id}/reject" style="display: inline">
+            <input type="hidden" name="_csrf" value="{safe_csrf}">
+            <button class="reject" type="submit">Suspend</button>
+          </form>
+        </td>
+      </tr>"""
+
+
+def _render_rejected_row(user: User, prefix: str, csrf: str) -> str:
+    """Rejected row with a 'Restore' button (flips to active via the existing
+    approve endpoint — same audit event, ``revoked_at`` deliberately untouched
+    so any prior-issued JWT still fails the revocation check)."""
+    safe_prefix = _esc(prefix, quote=True)
+    safe_csrf = _esc(csrf, quote=True)
+    when = (user.approved_at or user.created_at).strftime("%Y-%m-%d %H:%M")
+    return f"""\
+      <tr>
+        <td>{_esc(user.name)}</td>
+        <td>{_esc(user.email)}</td>
+        <td>{when}</td>
+        <td class="actions">
+          <form method="post" action="{safe_prefix}/{user.id}/approve" style="display: inline">
+            <input type="hidden" name="_csrf" value="{safe_csrf}">
+            <button class="approve" type="submit">Restore</button>
+          </form>
+        </td>
+      </tr>"""
+
+
 def _table(rows: list[str], headers: list[str]) -> str:
     if not rows:
         return '<p class="empty">None</p>'
@@ -369,10 +410,12 @@ def build_admin_router(
             ["Name", "Email", "Signed up", ""],
         )
         active_table = _table(
-            [_render_simple_row(u) for u in active], ["Name", "Email", "Approved", "Status"]
+            [_render_active_row(u, actions_prefix, csrf) for u in active],
+            ["Name", "Email", "Approved", ""],
         )
         rejected_table = _table(
-            [_render_simple_row(u) for u in rejected], ["Name", "Email", "Rejected", "Status"]
+            [_render_rejected_row(u, actions_prefix, csrf) for u in rejected],
+            ["Name", "Email", "Rejected", ""],
         )
 
         unverified_note = (
