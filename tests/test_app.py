@@ -88,9 +88,16 @@ def test_banner_with_console_email_does_not_crash(
     secrets_file: Path, db_url: str, capsys
 ) -> None:
     """Regression: _print_banner used to AttributeError when not ConsoleEmail."""
+    from parbaked import ParbakedConfig
+
+    # admin_email set → email-enabled mode (#74). Without it the banner
+    # reports ``disabled (dashboard-only)`` — verified separately in
+    # test_no_email_mode.
+    config = ParbakedConfig(admin_email="ops@example.com")
     app = FastAPI()
     Parbaked(
         app,
+        config=config,
         secrets_file=secrets_file,
         database_url=db_url,
         email=ConsoleEmail(),

@@ -139,6 +139,21 @@ class ParbakedConfig(BaseSettings):
         """True when both Google OAuth env vars are set."""
         return bool(self.google_client_id and self.google_client_secret)
 
+    @property
+    def email_enabled(self) -> bool:
+        """Dashboard-only mode detector (#74).
+
+        parbaked operates in no-email mode when neither ``resend_key``
+        nor ``admin_email`` is configured. In that mode the signup
+        flow skips email verification entirely (admin's manual triage
+        is the bot filter), forgot-password returns 202 with a
+        "contact your admin" body, and the boot banner reads
+        ``Email: disabled (dashboard-only)``.
+
+        Setting either flips parbaked back into the full email path.
+        """
+        return bool(self.resend_key) or bool(self.admin_email)
+
     # ---- Admin ----------------------------------------------------------
     admin_email: EmailStr | None = Field(
         default=None,

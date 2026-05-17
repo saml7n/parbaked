@@ -78,7 +78,12 @@ def test_forgot_password_unknown_email_returns_202_silently(setup) -> None:
         "/auth/forgot-password", json={"email": "ghost@example.com"}
     )
     assert r.status_code == 202
-    assert r.json() == {"status": "ok"}
+    # ForgotPasswordResponse carries an ``email_enabled`` flag since
+    # #74; the ``status: "ok"`` field is the original promise. Compare
+    # just the status so later non-breaking additions don't fire here.
+    body = r.json()
+    assert body["status"] == "ok"
+    assert body["email_enabled"] is True  # setup fixture has admin_email set
     # And no email was sent — the buffer should NOT contain a reset link
     assert "auth/reset/" not in buf.getvalue()
 

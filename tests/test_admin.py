@@ -18,9 +18,16 @@ from tests._admin_helpers import admin_login, admin_post
 
 @pytest.fixture
 def setup(tmp_path: Path):
+    from parbaked import ParbakedConfig
+
+    # admin_email present → email-enabled mode (#74). The unverified-hidden
+    # test below depends on the verify step existing; without admin_email
+    # parbaked auto-verifies at signup and the distinction collapses.
+    config = ParbakedConfig(admin_email="admin@example.com")
     app = FastAPI()
     pb = Parbaked(
         app,
+        config=config,
         secrets_file=tmp_path / ".parbaked.json",
         database_url=f"sqlite:///{tmp_path / 'test.db'}",
         admin_password="testadminpass",
