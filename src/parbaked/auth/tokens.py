@@ -22,6 +22,7 @@ from parbaked.config import ParbakedConfig
 ApprovalAction = Literal["approve", "reject"]
 _AUDIENCE = "parbaked-approval"
 _VERIFY_AUDIENCE = "parbaked-verify"
+_ADMIN_SESSION_AUDIENCE = "parbaked-admin-session"
 
 
 class InvalidApprovalToken(Exception):
@@ -30,6 +31,10 @@ class InvalidApprovalToken(Exception):
 
 class InvalidVerifyToken(Exception):
     """Raised when an email-verification link is forged, malformed, or expired."""
+
+
+class InvalidAdminSession(Exception):
+    """Raised when the admin session cookie is forged, malformed, or expired."""
 
 
 def create_approval_token(user_id: UUID, action: ApprovalAction, config: ParbakedConfig) -> str:
@@ -102,3 +107,33 @@ def verify_verify_token(token: str, config: ParbakedConfig) -> UUID:
         return UUID(payload["sub"])
     except (KeyError, ValueError) as exc:
         raise InvalidVerifyToken("Missing or malformed subject") from exc
+
+
+def create_admin_session_token(config: ParbakedConfig, ttl_hours: int = 12) -> str:
+    """Mint a signed cookie value for an authenticated admin session.
+
+    Audience-scoped so it can never be replayed as a verify or approval link.
+    Default 12-hour lifetime — bumps each fresh login.
+    """
+    secret = config.effective_approval_secret()
+    if not secret:
+        raise RuntimeError(
+            "Cannot sign admin session: set PARBAKED_APPROVAL_TOKEN_SECRET "
+            "(or PARBAKED_JWT_SECRET as a fallback)."
+        )
+    payload = {
+        "sub": "admin",
+        "aud": _ADMIN_SESSION_AUDIENCE,
+        "iat": datetime.now(UTC),
+        "exp": datetime.now(UTC) + timedelta(hours=ttl_hours),
+    }
+    return jwt.encode(payload, secret, algorithm="HS256")
+
+
+def verify_admin_session_token(token: str, config: ParbakedConfig) -> None:
+    """Validate a cookie value. Raises InvalidAdminSession if not OK."""
+    secret = config.effective_approval_secret()
+    try:
+        jwt.decode(token, secret, algorithms=["HS256"], audience=_ADMIN_SESSION_AUDIENCE)
+    except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
+        raise InvalidAdminSession(str(exc)) from exc

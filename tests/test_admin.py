@@ -1,4 +1,4 @@
-"""Admin dashboard tests."""
+"""Admin dashboard + login form tests."""
 
 from __future__ import annotations
 
@@ -27,45 +27,125 @@ def setup(tmp_path: Path):
     return TestClient(app), pb
 
 
-def test_admin_dashboard_requires_auth(setup) -> None:
+def _sign_in(client: TestClient, password: str = "testadminpass") -> None:
+    """Convenience: hit the login form so subsequent requests have the cookie."""
+    r = client.post(
+        "/auth/admin/login",
+        data={"password": password},
+        follow_redirects=False,
+    )
+    assert r.status_code == 303
+    # TestClient persists Set-Cookie automatically for subsequent requests
+    assert "parbaked_admin_session" in client.cookies
+
+
+# -------------------- login form --------------------
+
+
+def test_login_form_renders(setup) -> None:
     client, _ = setup
-    r = client.get("/auth/admin")
+    r = client.get("/auth/admin/login")
+    assert r.status_code == 200
+    assert 'name="password"' in r.text
+    assert "<form" in r.text
+    assert "parbaked admin" in r.text
+
+
+def test_login_with_correct_password_sets_cookie_and_redirects(setup) -> None:
+    client, _ = setup
+    r = client.post(
+        "/auth/admin/login",
+        data={"password": "testadminpass"},
+        follow_redirects=False,
+    )
+    assert r.status_code == 303
+    assert r.headers["location"] == "/auth/admin"
+    # Cookie set, HttpOnly
+    set_cookie = r.headers.get("set-cookie", "")
+    assert "parbaked_admin_session=" in set_cookie
+    assert "HttpOnly" in set_cookie
+
+
+def test_login_with_wrong_password_returns_form_with_error(setup) -> None:
+    client, _ = setup
+    r = client.post(
+        "/auth/admin/login",
+        data={"password": "wrong"},
+        follow_redirects=False,
+    )
     assert r.status_code == 401
+    assert "Incorrect password" in r.text
+    # No session cookie issued
+    assert "parbaked_admin_session" not in r.headers.get("set-cookie", "")
 
 
-def test_admin_dashboard_with_correct_creds(setup) -> None:
+def test_logout_clears_cookie(setup) -> None:
     client, _ = setup
-    r = client.get("/auth/admin", auth=("admin", "testadminpass"))
+    _sign_in(client)
+    r = client.post("/auth/admin/logout", follow_redirects=False)
+    assert r.status_code == 303
+    assert r.headers["location"] == "/auth/admin/login"
+
+
+# -------------------- dashboard access control --------------------
+
+
+def test_dashboard_without_cookie_redirects_to_login(setup) -> None:
+    client, _ = setup
+    r = client.get("/auth/admin", follow_redirects=False)
+    assert r.status_code == 303
+    assert r.headers["location"] == "/auth/admin/login"
+
+
+def test_dashboard_with_valid_cookie_renders(setup) -> None:
+    client, _ = setup
+    _sign_in(client)
+    r = client.get("/auth/admin")
     assert r.status_code == 200
     assert "parbaked admin" in r.text
     assert "Pending" in r.text
 
 
-def test_admin_dashboard_wrong_password(setup) -> None:
+def test_dashboard_with_forged_cookie_redirects_to_login(setup) -> None:
     client, _ = setup
-    r = client.get("/auth/admin", auth=("admin", "wrong"))
+    client.cookies.set("parbaked_admin_session", "not-a-real-jwt")
+    r = client.get("/auth/admin", follow_redirects=False)
+    assert r.status_code == 303
+    assert r.headers["location"] == "/auth/admin/login"
+
+
+def test_approve_without_cookie_returns_401(setup) -> None:
+    """POST endpoints don't redirect — they 401 so clients see auth required."""
+    client, _ = setup
+    # Make a user to target
+    signup = client.post(
+        "/auth/signup",
+        json={"email": "u@example.com", "name": "U", "password": "longenoughpassword"},
+    )
+    user_id = signup.json()["user_id"]
+    r = client.post(f"/auth/admin/{user_id}/approve", follow_redirects=False)
     assert r.status_code == 401
+
+
+# -------------------- approve / reject via dashboard --------------------
 
 
 def test_admin_can_approve_pending_user(setup) -> None:
     client, _ = setup
+    _sign_in(client)
 
-    # Create a pending user
     signup = client.post(
         "/auth/signup",
         json={"email": "u@example.com", "name": "U", "password": "longenoughpassword"},
     )
     user_id = signup.json()["user_id"]
 
-    # Approve via admin
     r = client.post(
         f"/auth/admin/{user_id}/approve",
-        auth=("admin", "testadminpass"),
         follow_redirects=False,
     )
     assert r.status_code == 303
 
-    # User can now log in
     login = client.post(
         "/auth/login",
         json={"email": "u@example.com", "password": "longenoughpassword"},
@@ -75,6 +155,7 @@ def test_admin_can_approve_pending_user(setup) -> None:
 
 def test_admin_can_reject_pending_user(setup) -> None:
     client, _ = setup
+    _sign_in(client)
 
     signup = client.post(
         "/auth/signup",
@@ -84,7 +165,6 @@ def test_admin_can_reject_pending_user(setup) -> None:
 
     r = client.post(
         f"/auth/admin/{user_id}/reject",
-        auth=("admin", "testadminpass"),
         follow_redirects=False,
     )
     assert r.status_code == 303
@@ -103,6 +183,7 @@ def test_admin_dashboard_hides_unverified_users(setup) -> None:
     pending list. Unverified users only appear as a count in the header.
     """
     client, _ = setup
+    _sign_in(client)
 
     for email in ("a@example.com", "b@example.com", "c@example.com"):
         client.post(
@@ -110,7 +191,7 @@ def test_admin_dashboard_hides_unverified_users(setup) -> None:
             json={"email": email, "name": email, "password": "longenoughpassword"},
         )
 
-    page = client.get("/auth/admin", auth=("admin", "testadminpass")).text
+    page = client.get("/auth/admin").text
     pending_section = page.split("<h2>Pending</h2>")[1].split("<h2>Active</h2>")[0]
 
     # No unverified user should appear in the Pending table
