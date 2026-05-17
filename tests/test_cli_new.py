@@ -77,6 +77,31 @@ def test_new_rejects_path_traversal_in_name(tmp_path: Path) -> None:
         assert result.exit_code != 0, f"{bad!r} should be rejected"
 
 
+def test_new_base_html_has_hidden_fallback(tmp_path: Path) -> None:
+    """The starter's signup + dashboard templates rely on Tailwind's ``.hidden``
+    utility to keep the post-submit success state and the pre-fetch "Loading…"
+    state out of view until JS swaps them in. Tailwind ships via CDN — if the
+    user is on a flaky network, behind a corporate proxy, or just experiencing
+    FOUC, both states render *visibly stacked* until the CDN script loads.
+
+    The fix is a 1-line inline fallback in base.html. This test prevents
+    accidental removal of that fallback.
+    """
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    base = (tmp_path / "myapp" / "templates" / "base.html").read_text()
+    # Must come before the Tailwind script so it applies before the CDN
+    # fetch resolves. Whitespace insensitive but key tokens are required.
+    assert ".hidden" in base
+    assert "display:none" in base or "display: none" in base
+    tailwind_idx = base.find("cdn.tailwindcss.com")
+    style_idx = base.find(".hidden")
+    assert style_idx < tailwind_idx, (
+        "the inline .hidden fallback must appear BEFORE the Tailwind CDN "
+        "script so it applies during the time before the CDN script loads"
+    )
+
+
 def test_new_refuses_to_overwrite_without_force(tmp_path: Path) -> None:
     target = tmp_path / "myapp"
     target.mkdir()
