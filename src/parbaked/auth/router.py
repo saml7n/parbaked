@@ -90,6 +90,11 @@ class ForgotPasswordRequest(BaseModel):
 
 class ForgotPasswordResponse(BaseModel):
     status: str = "ok"
+    # In dashboard-only mode (#74) the user must ask the app admin for
+    # a reset link out-of-band — parbaked has no way to email them.
+    # The boolean lets the front-end show an honest message instead of
+    # the default "check your inbox" copy.
+    email_enabled: bool = True
 
 
 _RESET_FORM_HTML = """\
@@ -379,25 +384,40 @@ def build_auth_router(
             password_hash=hash_password(body.password),
             status=UserStatus.pending,
         )
+
+        if not config.email_enabled:
+            # Dashboard-only mode (#74). The verify step exists to filter
+            # bot signups out of the admin queue using a possess-the-email
+            # check; without email there's no way to perform that check,
+            # so the admin's manual triage IS the filter. Mark the user
+            # verified at signup time so they show up in the pending
+            # queue immediately.
+            from datetime import UTC, datetime
+            user.email_verified_at = datetime.now(UTC)
+
         session.add(user)
         session.commit()
         session.refresh(user)
 
         # Email the user a verification magic link. The admin doesn't get
         # notified until the user actually clicks through — that's how we
-        # filter out junk signups before they reach the admin queue.
-        verify_token = create_verify_token(user.id, config)
-        verify_url = f"{config.app_url.rstrip('/')}{prefix}/verify/{verify_token}"
-        email_sent = _safe_send(
-            email, templates.user_verify_email(user, verify_url, config)
-        )
+        # filter out junk signups before they reach the admin queue. In
+        # no-email mode we already marked the user verified above and
+        # skip this send entirely.
+        email_sent = False
+        if config.email_enabled:
+            verify_token = create_verify_token(user.id, config)
+            verify_url = f"{config.app_url.rstrip('/')}{prefix}/verify/{verify_token}"
+            email_sent = _safe_send(
+                email, templates.user_verify_email(user, verify_url, config)
+            )
 
         log_event(
             "signup",
             user_id=str(user.id),
             email=user.email,
             ip=client_ip(request, config),
-            extra={"email_sent": email_sent},
+            extra={"email_sent": email_sent, "email_enabled": config.email_enabled},
         )
         hooks.fire("signup", user)
         return SignupResponse(
@@ -603,6 +623,22 @@ def build_auth_router(
         # Always return 202 regardless of whether the email exists, so the
         # endpoint can't be used to discover which addresses are registered.
         ip = client_ip(request, config)
+
+        if not config.email_enabled:
+            # Dashboard-only mode (#74). No transport configured — the
+            # endpoint still returns 202 to preserve the no-enumeration
+            # invariant, but the boolean lets the front-end surface the
+            # "ask your admin for a reset link" message instead of
+            # "check your inbox" gaslighting.
+            log_event(
+                "password_reset.request",
+                email=body.email,
+                ip=ip,
+                success=False,
+                extra={"reason": "no_email_configured"},
+            )
+            return ForgotPasswordResponse(email_enabled=False)
+
         user = session.exec(select(User).where(User.email == body.email)).first()
         if user is None:
             log_event(

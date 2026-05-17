@@ -94,6 +94,40 @@ def approve(
         typer.echo(f"  ⚠ welcome email failed for {user.email} — see log", err=True)
 
 
+@users_app.command("issue-reset")
+def issue_reset(
+    email: str = typer.Argument(..., help="Email of the user needing a reset"),
+) -> None:
+    """Mint a one-shot password-reset link and print it to stdout.
+
+    The intended path for dashboard-only deploys (#74): a user can't
+    reach ``/auth/forgot-password`` because no email transport is
+    configured, so the admin runs this command and shares the URL
+    out-of-band (Slack, in-person, etc).
+
+    Works in email-enabled mode too — useful for "I see in the logs
+    that the reset email bounced; let me hand them a link directly."
+    """
+    from parbaked.auth.tokens import create_password_reset_token
+
+    config = load_config()
+    session = next(open_session())
+    user = _find_user(session, email)
+
+    reset_token = create_password_reset_token(user.id, user.password_hash, config)
+    reset_url = f"{config.app_url.rstrip('/')}/auth/reset/{reset_token}"
+
+    typer.echo(f"One-shot reset link for {user.email}:")
+    typer.echo("")
+    typer.echo(f"    {reset_url}")
+    typer.echo("")
+    typer.echo(
+        f"Valid for {config.password_reset_expiry_hours} hour(s). "
+        "Share it via a channel you trust — anyone who clicks it can set "
+        f"a new password for {user.email}."
+    )
+
+
 @users_app.command("reject")
 def reject(
     email: str = typer.Argument(..., help="Email of the user to reject"),

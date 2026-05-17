@@ -339,7 +339,9 @@ class Parbaked:
 
         admin_url = f"{self.config.app_url.rstrip('/')}/auth/admin"
         signup_url = f"{self.config.app_url.rstrip('/')}/auth/signup"
-        if isinstance(self.email, ConsoleEmail):
+        if not self.config.email_enabled:
+            email_status = "disabled (dashboard-only)"
+        elif isinstance(self.email, ConsoleEmail):
             email_status = "Console (printed below)"
         elif isinstance(self.email, ResendEmail):
             email_status = f"Resend → {self.config.effective_mail_from()}"

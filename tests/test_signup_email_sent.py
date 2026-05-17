@@ -28,9 +28,16 @@ class _FailingTransport(EmailTransport):
 @pytest.fixture
 def app_with_console(tmp_path: Path):
     from io import StringIO as _S
+
+    from parbaked import ParbakedConfig
+    # admin_email present → email-enabled mode (#74). Without it parbaked
+    # auto-verifies on signup and ``email_sent`` is always False — see
+    # tests/test_no_email_mode.py for that branch.
+    config = ParbakedConfig(admin_email="ops@example.com")
     app = FastAPI()
     pb = Parbaked(
         app,
+        config=config,
         secrets_file=tmp_path / ".parbaked.json",
         database_url=f"sqlite:///{tmp_path / 'happy.db'}",
         admin_password="testadmin",
@@ -42,9 +49,12 @@ def app_with_console(tmp_path: Path):
 
 @pytest.fixture
 def app_with_failing_transport(tmp_path: Path):
+    from parbaked import ParbakedConfig
+    config = ParbakedConfig(admin_email="ops@example.com")
     app = FastAPI()
     pb = Parbaked(
         app,
+        config=config,
         secrets_file=tmp_path / ".parbaked.json",
         database_url=f"sqlite:///{tmp_path / 'fail.db'}",
         admin_password="testadmin",
