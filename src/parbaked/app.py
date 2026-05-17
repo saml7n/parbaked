@@ -33,6 +33,7 @@ from parbaked.email.resend import ResendEmail
 from parbaked.email.templates import Templates
 from parbaked.hooks import Hooks, UserCallback
 from parbaked.logging import configure_logging
+from parbaked.migrations import apply_migrations
 from parbaked.ratelimit import install_rate_limiting
 
 _DEFAULT_SECRETS_PATH = Path(".parbaked.json")
@@ -197,7 +198,19 @@ class Parbaked:
         if self._installed:
             return
 
-        SQLModel.metadata.create_all(self.engine)
+        if self.config.auto_migrate:
+            # Brings parbaked's own DB up to the latest schema before any
+            # request lands. Raises if a migration fails — the boot is
+            # aborted rather than serving against a partial schema (#10).
+            apply_migrations(self.engine)
+        else:
+            # Operator opted out; the DB might be stale. Be loud so the
+            # mismatch isn't a silent surprise.
+            SQLModel.metadata.create_all(self.engine)
+            logging.getLogger("parbaked").warning(
+                "auto_migrate=False; schema migrations were NOT applied. "
+                "Run `parbaked admin migrate` to bring the DB up to date."
+            )
 
         limiter = install_rate_limiting(app, self.config)
         app.include_router(

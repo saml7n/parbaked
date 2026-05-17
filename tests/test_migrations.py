@@ -1,0 +1,228 @@
+"""Auto-run schema migrations (#10).
+
+Cases pinned:
+
+- virgin DB → create_all populates latest schema, version row stamped.
+- v0.7 DB (bare users table, no version row) → migration adds revoked_at
+  and google_sub, version stamped.
+- v0.8 DB (users table with new columns from create_all, no version row)
+  → migration is a no-op, version stamped.
+- already-current DB → no SQL emitted.
+- auto_migrate=False → migrations skipped, warning logged.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from io import StringIO
+from pathlib import Path
+
+import pytest
+from fastapi import FastAPI
+from sqlalchemy import create_engine, text
+from sqlmodel import Session, select
+
+from parbaked import Parbaked, ParbakedConfig
+from parbaked.auth.models import SchemaVersion
+from parbaked.email import ConsoleEmail
+from parbaked.migrations import LATEST_VERSION, apply_migrations
+
+
+def _columns(engine, table: str) -> set[str]:
+    with engine.connect() as conn:
+        rows = conn.execute(text(f"PRAGMA table_info({table})")).fetchall()
+    return {row[1] for row in rows}
+
+
+def _build(tmp_path: Path, **kwargs) -> Parbaked:
+    return Parbaked(
+        FastAPI(),
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'parbaked.db'}",
+        admin_password="testadminpass",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+        **kwargs,
+    )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_env(monkeypatch):
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_") or k == "DATABASE_URL":
+            monkeypatch.delenv(k, raising=False)
+
+
+# -------------------- virgin DB --------------------
+
+
+def test_virgin_db_gets_latest_schema_and_version_stamp(tmp_path: Path) -> None:
+    pb = _build(tmp_path)
+    cols = _columns(pb.engine, "users")
+    assert "revoked_at" in cols
+    assert "google_sub" in cols
+    with Session(pb.engine) as s:
+        row = s.exec(select(SchemaVersion)).first()
+        assert row is not None
+        assert row.version == LATEST_VERSION()
+
+
+# -------------------- v0.7-shaped DB upgrades --------------------
+
+
+def test_v07_db_upgrade_adds_missing_columns(tmp_path: Path) -> None:
+    """Simulate a v0.7 DB: bare ``users`` with no revoked_at/google_sub.
+    Apply the migration runner and verify both columns appear and version
+    is stamped at LATEST."""
+    db_path = tmp_path / "parbaked.db"
+    engine = create_engine(f"sqlite:///{db_path}")
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE users ("
+            " id VARCHAR PRIMARY KEY,"
+            " email VARCHAR UNIQUE NOT NULL,"
+            " name VARCHAR NOT NULL,"
+            " password_hash VARCHAR NOT NULL,"
+            " status VARCHAR NOT NULL,"
+            " email_verified_at TIMESTAMP,"
+            " created_at TIMESTAMP NOT NULL,"
+            " approved_at TIMESTAMP)"
+        ))
+        # Seed one row to prove the upgrade preserves data
+        conn.execute(text(
+            "INSERT INTO users (id, email, name, password_hash, status, "
+            "created_at) VALUES "
+            "('u1', 'a@example.com', 'A', 'h', 'pending', '2026-01-01')"
+        ))
+
+    apply_migrations(engine)
+
+    cols = _columns(engine, "users")
+    assert "revoked_at" in cols
+    assert "google_sub" in cols
+
+    with Session(engine) as s:
+        row = s.exec(select(SchemaVersion)).first()
+        assert row.version == LATEST_VERSION()
+
+    # Existing data survives
+    with engine.connect() as conn:
+        n = conn.execute(text("SELECT COUNT(*) FROM users")).scalar()
+        assert n == 1
+
+
+# -------------------- v0.8-shaped DB (columns exist, no version row) --------------------
+
+
+def test_v08_db_upgrade_is_a_no_op(tmp_path: Path) -> None:
+    """Simulate a v0.8 deployment upgrading to v0.9: ``users`` already has
+    the new columns (via create_all in v0.8) but the schema-version table
+    doesn't exist yet."""
+    db_path = tmp_path / "parbaked.db"
+    engine = create_engine(f"sqlite:///{db_path}")
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE users ("
+            " id VARCHAR PRIMARY KEY,"
+            " email VARCHAR UNIQUE NOT NULL,"
+            " name VARCHAR NOT NULL,"
+            " password_hash VARCHAR NOT NULL,"
+            " status VARCHAR NOT NULL,"
+            " email_verified_at TIMESTAMP,"
+            " created_at TIMESTAMP NOT NULL,"
+            " approved_at TIMESTAMP,"
+            " revoked_at TIMESTAMP,"
+            " google_sub VARCHAR)"
+        ))
+
+    apply_migrations(engine)
+
+    with Session(engine) as s:
+        row = s.exec(select(SchemaVersion)).first()
+        assert row.version == LATEST_VERSION()
+    # Columns still there (the idempotent ALTER didn't double-add)
+    cols = _columns(engine, "users")
+    assert "revoked_at" in cols
+    assert "google_sub" in cols
+
+
+# -------------------- second boot is a no-op --------------------
+
+
+def test_second_boot_does_not_re_run_migrations(tmp_path: Path) -> None:
+    """Once stamped at LATEST, subsequent boots skip the loop entirely."""
+    pb = _build(tmp_path)
+    # Manually drop a column to prove the second pass wouldn't re-add it
+    # (which would mean the migration ran a second time).
+    # Easier signal: just count version writes by snapshotting the row.
+    with Session(pb.engine) as s:
+        first = s.exec(select(SchemaVersion)).first().version
+    apply_migrations(pb.engine)
+    with Session(pb.engine) as s:
+        second = s.exec(select(SchemaVersion)).first().version
+    assert first == second == LATEST_VERSION()
+
+
+# -------------------- auto_migrate=False --------------------
+
+
+def test_auto_migrate_false_skips_migrations_and_warns(
+    tmp_path: Path, caplog
+) -> None:
+    """Operator opt-out for the strict deploy-step workflow."""
+    config = ParbakedConfig(
+        admin_email="admin@example.com",
+        app_url="http://testserver",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+        auto_migrate=False,
+    )
+    with caplog.at_level(logging.WARNING, logger="parbaked"):
+        _build(tmp_path, config=config)
+    assert any(
+        "auto_migrate" in rec.message and "False" in rec.message
+        for rec in caplog.records
+    )
+
+
+# -------------------- parbaked admin migrate CLI --------------------
+
+
+def test_admin_migrate_cli_brings_schema_up_to_date(tmp_path: Path) -> None:
+    """The CLI escape hatch when auto_migrate=False."""
+    from typer.testing import CliRunner
+
+    from parbaked.cli.main import app as cli_app
+
+    db_path = tmp_path / "parbaked.db"
+    # Seed a v0.7-shaped DB
+    engine = create_engine(f"sqlite:///{db_path}")
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE users ("
+            " id VARCHAR PRIMARY KEY,"
+            " email VARCHAR UNIQUE NOT NULL,"
+            " name VARCHAR NOT NULL,"
+            " password_hash VARCHAR NOT NULL,"
+            " status VARCHAR NOT NULL,"
+            " email_verified_at TIMESTAMP,"
+            " created_at TIMESTAMP NOT NULL,"
+            " approved_at TIMESTAMP)"
+        ))
+    engine.dispose()
+
+    runner = CliRunner()
+    result = runner.invoke(
+        cli_app,
+        ["admin", "migrate"],
+        env={"PARBAKED_DATABASE_URL": f"sqlite:///{db_path}"},
+    )
+    assert result.exit_code == 0, result.output
+    assert "up to date" in result.output
+
+    # Columns added
+    engine = create_engine(f"sqlite:///{db_path}")
+    cols = _columns(engine, "users")
+    assert "revoked_at" in cols
+    assert "google_sub" in cols

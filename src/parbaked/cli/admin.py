@@ -42,3 +42,28 @@ def reset_password(
     typer.echo("")
     typer.echo(f"Saved to {secrets_file.resolve()}")
     typer.echo("Restart your app (or set PARBAKED_ADMIN_PASSWORD) for the change to take effect.")
+
+
+@admin_app.command("migrate")
+def migrate() -> None:
+    """Run pending schema migrations against parbaked's DB.
+
+    Normally migrations run automatically on boot (#10) — this command
+    is the explicit-step escape hatch for operators who set
+    ``auto_migrate = false`` in parbaked.toml.
+    """
+    from sqlalchemy import create_engine
+
+    from parbaked.config import ParbakedConfig
+    from parbaked.migrations import apply_migrations
+
+    config = ParbakedConfig()
+    engine = create_engine(
+        config.database_url,
+        connect_args={"check_same_thread": False}
+        if config.database_url.startswith("sqlite")
+        else {},
+    )
+    typer.echo(f"Running migrations against {config.database_url}…")
+    apply_migrations(engine)
+    typer.echo("✓ schema is up to date")
