@@ -9,7 +9,7 @@
 ```bash
 uvx parbaked new myapp
 cd myapp
-make dev
+parbaked dev
 ```
 
 Open `http://localhost:8000`, sign up. Open `http://localhost:8000/auth/admin` and log in as `admin` with the password printed in your terminal. Approve yourself. Log in. Done.

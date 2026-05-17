@@ -18,6 +18,7 @@ from pathlib import Path
 import typer
 
 from parbaked import __version__
+from parbaked.cli import ops
 from parbaked.cli.admin import admin_app
 from parbaked.cli.email import email_app
 from parbaked.cli.users import users_app
@@ -31,6 +32,13 @@ app = typer.Typer(
 app.add_typer(users_app, name="users", help="Inspect and manage users.")
 app.add_typer(admin_app, name="admin", help="Admin operations.")
 app.add_typer(email_app, name="email", help="Set up real email delivery.")
+
+# Cross-platform dev / deploy entry points — one path for every platform.
+app.command(name="dev", help="Run the app locally with uvicorn auto-reload.")(ops.dev)
+app.command(name="tunnel", help="Expose localhost via a cloudflared quick tunnel.")(ops.tunnel)
+app.command(name="deploy", help="Run `fly deploy`.")(ops.deploy)
+app.command(name="logs", help="Tail `fly logs`.")(ops.logs)
+app.command(name="secrets", help="Push .env entries to fly secrets.")(ops.secrets)
 
 
 def _starter_templates_dir() -> Path:
@@ -64,9 +72,9 @@ def new(
     """Scaffold a complete runnable PoC under PARENT/NAME.
 
     Creates a FastAPI app with parbaked already wired up, Jinja signup/login/dashboard
-    templates, a Makefile, and pyproject.toml. After running:
+    templates, and pyproject.toml. After running:
 
-        cd NAME && make dev
+        cd NAME && parbaked dev
 
     you'll have a working signup + admin approval flow at http://localhost:8000.
     """
@@ -123,7 +131,7 @@ def new(
     typer.echo("")
     typer.echo("Next:")
     typer.echo(f"  cd {name}")
-    typer.echo("  make dev")
+    typer.echo("  parbaked dev")
     typer.echo("")
     typer.echo("Then open http://localhost:8000 to sign up.")
     typer.echo(
