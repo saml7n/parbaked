@@ -43,7 +43,7 @@ def profile(user: User = Depends(parbaked.current_user)):
     return {"email": user.email, "name": user.name}
 ```
 
-`current_user` returns `401` for missing/invalid tokens, `403` for accounts that aren't `active`.
+`current_user` returns `401` for missing/invalid/**revoked** tokens, `403` for accounts that aren't `active`. A token is revoked when the user's row has a `revoked_at` timestamp ≥ the token's `iat` — set on admin reject and successful password reset, so a stolen JWT can't outlive the security event that should have killed it.
 
 ## Lifecycle of a user
 

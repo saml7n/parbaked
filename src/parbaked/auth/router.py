@@ -488,6 +488,8 @@ def build_auth_router(
             return _ok_page("Already rejected", f"{user.email} was already rejected.")
 
         user.status = UserStatus.rejected
+        # Kill existing sessions on the spot (#37).
+        user.revoked_at = datetime.now(UTC)
         session.add(user)
         session.commit()
         session.refresh(user)
@@ -609,6 +611,10 @@ def build_auth_router(
             )
 
         user.password_hash = hash_password(password)
+        # Forgot-password is the canonical "I think my account is compromised"
+        # signal. Revoke every existing session at the same time we rotate
+        # the password (#37) so the attacker holding a stolen JWT is kicked.
+        user.revoked_at = datetime.now(UTC)
         session.add(user)
         session.commit()
         # Rotating the hash invalidates this token and any other outstanding

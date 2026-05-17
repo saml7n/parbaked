@@ -339,6 +339,9 @@ def build_admin_router(
             raise HTTPException(status_code=404, detail="User not found")
         if user.status != UserStatus.rejected:
             user.status = UserStatus.rejected
+            # Kill existing sessions immediately — rejection should mean now,
+            # not "as soon as their JWT happens to expire" (#37).
+            user.revoked_at = datetime.now(UTC)
             session.add(user)
             session.commit()
             session.refresh(user)
