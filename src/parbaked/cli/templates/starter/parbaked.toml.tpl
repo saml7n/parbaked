@@ -23,6 +23,10 @@ app_name = "{{APP_NAME}}"
 # Where signup-approval emails are sent. Required for the approval flow.
 # admin_email = "you@example.com"
 
+# Where parbaked's own tables live. Separate from any DB the user's app
+# code uses. SQLite-only is the supported path. Default ./parbaked.db.
+# database_url = "sqlite:///./parbaked.db"
+
 # ── Email (Resend) ────────────────────────────────────────────────────────
 # Set the API key via env var: PARBAKED_RESEND_KEY=re_xxx
 # (Don't put real secrets in this file if it's committed to git.)

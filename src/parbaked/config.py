@@ -167,6 +167,23 @@ class ParbakedConfig(BaseSettings):
         ),
     )
 
+    # ---- Database -------------------------------------------------------
+    database_url: str = Field(
+        default="sqlite:///./parbaked.db",
+        description=(
+            "Where parbaked's own tables live (#47). Separate from any DB "
+            "the user's app code uses — parbaked stops mixing its schema "
+            "into the consumer's models. SQLite is the only supported "
+            "engine; technically other SQLAlchemy URLs work but they are "
+            "unsupported (no docs, no test matrix). TOML key: "
+            "``database_url`` (the file is already called parbaked.toml so "
+            "no prefix needed). Env var: ``PARBAKED_DATABASE_URL``. The "
+            "legacy ``DATABASE_URL`` env var (used by v0.7/v0.8) is still "
+            "honoured as a fallback for one release — set this field to "
+            "make the intent explicit."
+        ),
+    )
+
     # ---- Logging --------------------------------------------------------
     log_format: str = Field(
         default="text",
