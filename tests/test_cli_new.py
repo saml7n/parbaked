@@ -1,9 +1,10 @@
-"""Tests for `parbaked new` — project scaffolding.
+"""Tests for `parbaked new` — kernel-style scaffolding (#49, v1.0).
 
-The starter is a packaged directory of `.tpl` files that get renamed and
-``{{APP_NAME}}``-substituted into the user's project. Tests here are
-golden-file style: scaffold a project into a tmp dir, then assert the
-critical files exist with the right names and content shape.
+v1.0 strips the starter to the bare minimum: parbaked.toml + routes/ +
+models.py + pyproject.toml + README. No main.py, no Dockerfile, no
+fly.toml, no Jinja templates. ``parbaked deploy`` (#48) generates the
+Dockerfile/fly.toml on demand. ``parbaked dev`` (#46) runs the kernel
+runtime — no main.py needed.
 """
 
 from __future__ import annotations
@@ -17,57 +18,136 @@ from parbaked.cli.main import app as cli_app
 runner = CliRunner()
 
 
-def test_new_creates_expected_files(tmp_path: Path) -> None:
+def test_new_creates_kernel_layout(tmp_path: Path) -> None:
+    """v1.0 layout: ~7 files, no main.py / Dockerfile / fly.toml."""
     result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
     assert result.exit_code == 0, result.output
     proj = tmp_path / "myapp"
-    # Files that get renamed (.tpl stripped or explicit rename in main.py).
     for name in (
         ".gitignore",
-        ".dockerignore",
         ".env.example",
-        "Dockerfile",
         "README.md",
-        "fly.toml",
-        "main.py",
+        "models.py",
         "parbaked.toml",
         "pyproject.toml",
+        "routes/index.py",
     ):
         assert (proj / name).exists(), f"missing {name}"
-    # The .tpl source files must NOT survive in the output.
-    for tpl in ("gitignore.tpl", "dockerignore.tpl", "fly.toml.tpl"):
+
+
+def test_new_does_not_ship_deprecated_files(tmp_path: Path) -> None:
+    """v1.0 #49 removes the files ``parbaked deploy`` now generates
+    (#48) and the Jinja scaffolding (kernel runtime does signup/login
+    via API; user picks their own UI story)."""
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    proj = tmp_path / "myapp"
+    for unwanted in (
+        "main.py",
+        "Dockerfile",
+        "fly.toml",
+        ".dockerignore",
+        "templates",
+    ):
+        assert not (proj / unwanted).exists(), (
+            f"v1.0 starter shouldn't ship {unwanted}"
+        )
+    # .tpl source files must not survive in the output.
+    for tpl in ("gitignore.tpl", "pyproject.toml.tpl", "parbaked.toml.tpl"):
         assert not (proj / tpl).exists(), f"{tpl} should have been renamed"
 
 
-def test_new_dockerignore_excludes_secrets_and_db(tmp_path: Path) -> None:
-    """The .dockerignore is load-bearing: without it, `COPY . .` in the
-    Dockerfile bakes `.parbaked.json` (JWT signing key) and `parbaked.db`
-    (dev users) into the production image. Both are a real security
-    footgun. Regress-protect the patterns explicitly."""
+def test_new_routes_index_demonstrates_kernel_pattern(tmp_path: Path) -> None:
+    """routes/index.py shows the user-facing pattern: module-level
+    ``router`` + decorated handler. ``parbaked.runtime.create_app``
+    finds it and mounts it at ``/``."""
     result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
     assert result.exit_code == 0, result.output
-    body = (tmp_path / "myapp" / ".dockerignore").read_text()
-    # Secrets / dev state — image leak risk.
-    assert ".parbaked.json" in body
-    assert "*.db" in body
-    assert ".env" in body
-    # Build bloat — adds ~90 MB to the context.
-    assert ".venv/" in body
-    # Python noise.
-    assert "__pycache__/" in body
-    # Don't recursively include Docker's own files.
-    assert "Dockerfile" in body
-    assert ".dockerignore" in body
+    body = (tmp_path / "myapp" / "routes" / "index.py").read_text()
+    assert "router = APIRouter()" in body
+    assert "@router.get" in body
+    # The example mentions current_user so the dev knows where to gate
+    # routes on a signed-in user without grepping the docs.
+    assert "current_user" in body
+
+
+def test_new_models_py_is_empty_with_guidance(tmp_path: Path) -> None:
+    """models.py ships as a docstring-only file. Premature schema is
+    worse than empty — the example in the docstring shows how to wire
+    a side table keyed on ``users.id``."""
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    body = (tmp_path / "myapp" / "models.py").read_text()
+    # No code (just the docstring) — strip whitespace + the docstring
+    # and there's nothing left.
+    import ast
+
+    tree = ast.parse(body)
+    code_nodes = [
+        n for n in tree.body
+        if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant))
+    ]
+    assert code_nodes == [], "models.py should be docstring-only"
+    # The docstring mentions the side-table pattern.
+    assert "users.id" in body
+
+
+def test_new_pyproject_depends_only_on_parbaked(tmp_path: Path) -> None:
+    """Per v1.0 spec: the starter pyproject pulls in just ``parbaked``.
+    uvicorn is now in parbaked's own deps, so it transitively flows in."""
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    body = (tmp_path / "myapp" / "pyproject.toml").read_text()
+    assert 'parbaked>=' in body
+    # The pre-v1.0 deps that have been removed
+    for stale in ("uvicorn", "jinja2", "fastapi"):
+        assert stale not in body.lower(), (
+            f"starter pyproject shouldn't list {stale} directly — comes via parbaked"
+        )
+
+
+def test_new_readme_is_terse(tmp_path: Path) -> None:
+    """v1.0 README is ~10 lines — points at parbaked docs, doesn't
+    duplicate them."""
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    body = (tmp_path / "myapp" / "README.md").read_text()
+    # Sanity: substitution happened
+    assert "myapp" in body
+    assert "{{APP_NAME}}" not in body
+    # Mentions the two main commands
+    assert "parbaked dev" in body
+    assert "parbaked deploy" in body
+    # Points at upstream docs rather than reproducing them
+    assert "github.com/saml7n/parbaked" in body
+    # Terse — keep it under ~30 lines
+    assert body.count("\n") < 30, "README should stay terse"
 
 
 def test_new_substitutes_app_name(tmp_path: Path) -> None:
-    """{{APP_NAME}} placeholder gets replaced in templated files."""
+    """{{APP_NAME}} placeholder gets replaced everywhere it appears."""
     result = runner.invoke(cli_app, ["new", "coolapp", "--parent", str(tmp_path)])
     assert result.exit_code == 0, result.output
-    fly_toml = (tmp_path / "coolapp" / "fly.toml").read_text()
-    assert 'app = "coolapp"' in fly_toml
-    # Placeholder should be fully resolved — no leftover {{...}} markers.
-    assert "{{APP_NAME}}" not in fly_toml
+    proj = tmp_path / "coolapp"
+    parbaked_toml = (proj / "parbaked.toml").read_text()
+    assert 'app_name = "coolapp"' in parbaked_toml
+    # No leftover markers anywhere
+    for name in ("parbaked.toml", "README.md", "pyproject.toml", ".env.example"):
+        assert "{{APP_NAME}}" not in (proj / name).read_text(), (
+            f"unresolved placeholder in {name}"
+        )
+
+
+def test_new_gitignore_excludes_build_dir_and_secrets(tmp_path: Path) -> None:
+    """The .gitignore must exclude the .parbaked/ build cache (#48
+    drops generated Dockerfile + fly.toml there) and the secrets file."""
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    body = (tmp_path / "myapp" / ".gitignore").read_text()
+    assert ".parbaked.json" in body
+    assert ".parbaked/" in body
+    assert "*.db" in body
+    assert ".env" in body
 
 
 def test_new_rejects_path_traversal_in_name(tmp_path: Path) -> None:
@@ -75,92 +155,6 @@ def test_new_rejects_path_traversal_in_name(tmp_path: Path) -> None:
     for bad in ("../escape", "with/slash", "with\\backslash", ".hidden"):
         result = runner.invoke(cli_app, ["new", bad, "--parent", str(tmp_path)])
         assert result.exit_code != 0, f"{bad!r} should be rejected"
-
-
-def test_new_base_html_vendors_css_without_tailwind_cdn(tmp_path: Path) -> None:
-    """v0.9 (#86) replaced ``cdn.tailwindcss.com`` (which printed a loud
-    "should not be used in production" warning on every page load) with a
-    vendored inline ``<style>`` block. Pin that:
-
-    - The Tailwind CDN script is gone (the source of the warning).
-    - An inline ``<style>`` carrying ``.hidden{display:none}`` is present
-      (templates rely on it to hide post-submit success / pre-fetch
-      states; without it both stack visibly).
-    - The utility classes the starter templates use have rules.
-    """
-    import re
-
-    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
-    assert result.exit_code == 0, result.output
-    base = (tmp_path / "myapp" / "templates" / "base.html").read_text()
-
-    assert "cdn.tailwindcss.com" not in base, (
-        "Tailwind CDN script should be gone — vendored CSS lives inline now."
-    )
-    # Inline <style> block carrying .hidden{display:none}
-    style_match = re.search(
-        r"<style[^>]*>(.*?\.hidden\s*\{[^}]*display\s*:\s*none[^}]*\}.*?)</style>",
-        base,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    assert style_match, "expected an inline <style> block with a `.hidden{display:none}` rule"
-    style_body = style_match.group(1)
-    # Sanity check a few of the high-traffic utility classes used by the
-    # starter templates — bare existence is enough; we don't pin colors.
-    for cls in (".flex", ".max-w-sm", ".bg-white", ".text-sm", ".rounded-lg"):
-        assert cls in style_body, f"vendored CSS missing rule for {cls}"
-
-
-def test_new_login_page_has_forgot_password_link(tmp_path: Path) -> None:
-    """Recovery path (#85): the starter login form must link to a
-    forgot-password page, the page must exist, and the route handler
-    must be wired in main.py. parbaked's underlying
-    /auth/forgot-password endpoint already works — this just makes it
-    reachable from the rendered UI."""
-    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
-    assert result.exit_code == 0, result.output
-    proj = tmp_path / "myapp"
-
-    login = (proj / "templates" / "login.html").read_text()
-    assert 'href="/forgot-password"' in login
-
-    forgot = (proj / "templates" / "forgot_password.html")
-    assert forgot.exists(), "missing forgot_password.html"
-    body = forgot.read_text()
-    # The form POSTs to the parbaked endpoint (always returns 202,
-    # mirrors the no-enumeration stance on the page itself).
-    assert "/auth/forgot-password" in body
-    # "Check your inbox"-style success card lives on the same page
-    # (so users see immediate confirmation without a separate route).
-    assert 'id="sent"' in body
-
-    main_py = (proj / "main.py").read_text()
-    assert "/forgot-password" in main_py
-    assert "forgot_password.html" in main_py
-
-
-def test_new_base_html_has_auth_aware_nav(tmp_path: Path) -> None:
-    """The base nav must NOT unconditionally render 'Sign up / Log in'
-    when the user is already signed in (#87). The script picks
-    ``#nav-anon`` vs ``#nav-auth`` off the ``parbaked_token`` localStorage
-    key, and exposes a logout that clears it. Both fragments start
-    hidden so neither flashes before the script runs."""
-    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
-    assert result.exit_code == 0, result.output
-    base = (tmp_path / "myapp" / "templates" / "base.html").read_text()
-    # Both nav fragments exist
-    assert 'id="nav-anon"' in base
-    assert 'id="nav-auth"' in base
-    # Both start hidden so we never flash the wrong state
-    assert 'id="nav-anon" class="hidden' in base
-    assert 'id="nav-auth" class="hidden' in base
-    # The script picks the right one off localStorage
-    assert "parbaked_token" in base
-    # Logout clears the token and reloads (so subsequent pages see anon nav)
-    assert 'id="nav-logout"' in base
-    assert "removeItem('parbaked_token')" in base
-    # /auth/me runs to refresh the display name AND clear stale tokens
-    assert "/auth/me" in base
 
 
 def test_new_refuses_to_overwrite_without_force(tmp_path: Path) -> None:
@@ -181,4 +175,5 @@ def test_new_overwrites_with_force(tmp_path: Path) -> None:
     )
     assert result.exit_code == 0, result.output
     assert not (target / "stale.txt").exists()
-    assert (target / "main.py").exists()
+    # New layout: routes/index.py is the canonical "did the scaffold run?" file
+    assert (target / "routes" / "index.py").exists()
