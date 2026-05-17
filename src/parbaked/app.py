@@ -37,7 +37,6 @@ from parbaked.migrations import apply_migrations
 from parbaked.ratelimit import install_rate_limiting
 
 _DEFAULT_SECRETS_PATH = Path(".parbaked.json")
-_DEFAULT_DATABASE_URL = "sqlite:///./parbaked.db"
 
 
 class Parbaked:

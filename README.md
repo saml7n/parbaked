@@ -92,7 +92,7 @@ Everything has sensible defaults. Override via env vars (prefix `PARBAKED_`) or 
 | `MAIL_FROM` | `onboarding@resend.dev` | From address. Default is Resend's sandbox — no DNS setup, but only delivers to the email you signed up with. For real users, verify your domain at resend.com/domains and set this. |
 | `RATELIMIT_SIGNUP` | `5/minute` | Per-IP signup limit |
 | `RATELIMIT_LOGIN` | `10/minute` | Per-IP login limit |
-| `DATABASE_URL` | `sqlite:///./parbaked.db` | Standard SQLAlchemy URL |
+| `PARBAKED_DATABASE_URL` | `sqlite:///./parbaked.db` | SQLite-only is the supported path. SQLAlchemy URL syntax. |
 
 Auto-generated secrets get persisted to `.parbaked.json` (chmod 600). In production, set them as env vars instead.
 

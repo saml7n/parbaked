@@ -8,7 +8,6 @@ resolves both from the cwd's `.env` / env vars / `.parbaked.json`.
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -42,7 +41,11 @@ def load_config() -> ParbakedConfig:
 
 
 def open_engine() -> Engine:
-    url = os.getenv("DATABASE_URL") or "sqlite:///./parbaked.db"
+    """Same DB resolution as ``Parbaked.__init__`` so CLI commands and the
+    running app always point at the same database. Reads
+    ``config.database_url`` (which loads ``PARBAKED_DATABASE_URL`` /
+    parbaked.toml / .env via pydantic-settings)."""
+    url = load_config().database_url
     connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
     return create_engine(url, connect_args=connect_args)
 

@@ -15,7 +15,7 @@ parbaked = Parbaked(app)   # ← that is the entire setup
 This single line:
 
 - Auto-generates JWT, approval-token, and admin-password secrets on first run, persists them to `.parbaked.json` (chmod 600).
-- Creates the `users` table in a local SQLite DB (`./parbaked.db`) — change with `database_url=...` or `DATABASE_URL` env var.
+- Creates the `users` table in a local SQLite DB (`./parbaked.db`) — change with `database_url=...`, the `PARBAKED_DATABASE_URL` env var, or `database_url = "..."` in `parbaked.toml`.
 - Mounts these routes on `app`:
   - `POST /auth/signup` — creates a `pending` user
   - `GET /auth/verify/{token}` — user confirms their email
@@ -101,7 +101,7 @@ All prefixed `PARBAKED_`. Pydantic-Settings reads `.env` automatically.
 | `PARBAKED_LOG_FORMAT` | — | Set to `json` for one-JSON-object-per-line audit logs (Datadog / CloudWatch / fly.io). Plain text otherwise. |
 | `PARBAKED_GOOGLE_CLIENT_ID` | — | Optional. Set with `PARBAKED_GOOGLE_CLIENT_SECRET` and parbaked exposes `/auth/google/start` + `/auth/google/callback`; the starter login template renders a "Sign in with Google" button. Approval gate still applies. Default flow (password + admin approval) needs no third-party signup — Google is opt-in only. |
 | `PARBAKED_GOOGLE_CLIENT_SECRET` | — | Optional. Matches `PARBAKED_GOOGLE_CLIENT_ID`. |
-| `DATABASE_URL` | `sqlite:///./parbaked.db` | Standard SQLAlchemy URL |
+| `PARBAKED_DATABASE_URL` | `sqlite:///./parbaked.db` | SQLite-only is the supported path. SQLAlchemy URL syntax. |
 
 ## Email
 
@@ -202,7 +202,7 @@ fly volumes create parbaked_data --size 1
 #     source = "parbaked_data"
 #     destination = "/data"
 # then:
-fly secrets set DATABASE_URL=sqlite:////data/parbaked.db
+fly secrets set PARBAKED_DATABASE_URL=sqlite:////data/parbaked.db
 ```
 
 Without the volume, SQLite lives on the machine's ephemeral disk and **loses data on every machine restart** — which fly.io does aggressively when auto-stop is on.
@@ -210,7 +210,7 @@ Without the volume, SQLite lives on the machine's ephemeral disk and **loses dat
 **B. Switch to Postgres** (Supabase / Neon / fly Postgres / anything that speaks the `postgresql://` URL scheme):
 
 ```bash
-fly secrets set DATABASE_URL="postgresql://user:pass@host/db"
+fly secrets set PARBAKED_DATABASE_URL="postgresql://user:pass@host/db"
 ```
 
 That's all — parbaked uses SQLAlchemy via SQLModel, so swapping the URL Just Works. You'll also want to `pip install psycopg2-binary` (or `asyncpg` if you want async).
