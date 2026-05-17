@@ -43,6 +43,13 @@ def dashboard(request: Request):
     return templates.TemplateResponse(request, "dashboard.html", {"app_name": "{{APP_NAME}}"})
 
 
+@app.get("/forgot-password", response_class=HTMLResponse)
+def forgot_password_page(request: Request):
+    return templates.TemplateResponse(
+        request, "forgot_password.html", {"app_name": "{{APP_NAME}}"}
+    )
+
+
 # ─── write your app here ↓ ────────────────────────────────────────────────────
 #
 # Add your own routes below. Use `Depends(parbaked.current_user)` to require an
