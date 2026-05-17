@@ -77,6 +77,23 @@ def _user_set_app_url() -> bool:
     return False
 
 
+def _kernel_mode_signals_present() -> bool:
+    """True iff the cwd looks like a v0.9+ kernel-runtime project.
+
+    Both signals must be present:
+
+    - ``parbaked.toml`` — config exists, so ``ParbakedConfig`` knows where
+      to look
+    - ``routes/`` directory — the user has actually moved to convention-
+      based routing (vs. a v0.7/v0.8 project that has parbaked.toml from
+      ``parbaked new`` but still uses ``main.py`` + ``Parbaked(app)``)
+
+    Requiring both means we never accidentally double-install Parbaked
+    on a legacy project that's mid-migration.
+    """
+    return Path("parbaked.toml").exists() and Path("routes").is_dir()
+
+
 def dev(
     port: int = typer.Option(8000, "--port", "-p", help="Port to bind"),
     host: str = typer.Option(
@@ -84,19 +101,41 @@ def dev(
         "--host",
         help="Host interface (default 127.0.0.1; use 0.0.0.0 for LAN access)",
     ),
-    app: str = typer.Option(
-        "main:app",
+    app: str | None = typer.Option(
+        None,
         "--app",
-        help="ASGI app spec — ``module:variable`` (defaults to ``main:app``)",
+        help=(
+            "ASGI app spec — ``module:variable``. Defaults to "
+            "``parbaked.runtime:create_app`` (kernel mode) when "
+            "``parbaked.toml`` and ``routes/`` are present; otherwise "
+            "falls back to ``main:app`` (legacy library mode)."
+        ),
     ),
     reload: bool = typer.Option(
         True, "--reload/--no-reload", help="Auto-reload on source changes (default on)"
     ),
 ) -> None:
     """Run the app locally with uvicorn auto-reload."""
+    # Mode detection. Explicit --app always wins; otherwise we auto-pick
+    # kernel runtime when the signals are unambiguous.
+    factory = False
+    if app is None:
+        if _kernel_mode_signals_present():
+            app = "parbaked.runtime:create_app"
+            factory = True
+        else:
+            app = "main:app"
+
     cmd = ["uvicorn", app, "--port", str(port), "--host", host]
+    if factory:
+        cmd.append("--factory")
     if reload:
         cmd.append("--reload")
+        if factory:
+            # Default uvicorn reload only watches ``*.py``. Add the TOML
+            # so editing parbaked.toml triggers a restart — the config
+            # change shows up immediately, not "next time you ctrl-c".
+            cmd.extend(["--reload-include", "*.py", "--reload-include", "parbaked.toml"])
     if shutil.which("uvicorn") is None:
         # Almost certainly running under uv — fall back to `uv run uvicorn`.
         if shutil.which("uv") is None:
