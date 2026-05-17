@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 
 from parbaked import Parbaked
 from parbaked.email import ConsoleEmail
+from tests._admin_helpers import admin_post
 
 _INJECTION = '<script>alert("xss")</script><a href="https://evil.com">x</a>'
 
@@ -45,9 +46,8 @@ def setup(tmp_path: Path):
     )
     client = TestClient(app)
     # Cookie-based admin auth: log in once so subsequent requests have the cookie.
-    r = client.post(
-        "/auth/admin/login", data={"password": "testadmin"}, follow_redirects=False
-    )
+    from tests._admin_helpers import admin_login
+    r = admin_login(client)
     assert r.status_code == 303
     return client
 
@@ -107,10 +107,8 @@ def test_admin_dashboard_pending_row_escapes_user_name(setup, tmp_path: Path) ->
     # Just use the Parbaked engine via the get_session dependency the app exposes.
     # ...actually let's do it through the admin approve action which has the
     # safety net to set email_verified_at.
-    r = client.post(
-        f"/auth/admin/{user_id}/approve",
-        follow_redirects=False,
-    )
+    from tests._admin_helpers import admin_post
+    r = admin_post(client, f"/auth/admin/{user_id}/approve")
     assert r.status_code == 303
     # User is now active — they show in the Active table, not Pending. Still must be escaped.
     body = client.get("/auth/admin").text
@@ -137,11 +135,7 @@ def test_ok_page_escapes_user_email(setup) -> None:
         json={"email": "alice@example.com", "name": _INJECTION, "password": "longenoughpassword"},
     )
     user_id = s.json()["user_id"]
-    client.post(
-        f"/auth/admin/{user_id}/approve",
-        auth=("admin", "testadmin"),
-        follow_redirects=False,
-    )
+    admin_post(client, f"/auth/admin/{user_id}/approve")
 
     # The approved page is reachable via the magic link if we mint one. Skip:
     # the simpler invariant — _ok_page itself escapes its body. Direct unit
