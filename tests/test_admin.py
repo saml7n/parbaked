@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from parbaked import Parbaked
 from parbaked.email import ConsoleEmail
+from tests._admin_helpers import admin_login, admin_post
 
 
 @pytest.fixture
@@ -28,14 +29,9 @@ def setup(tmp_path: Path):
 
 
 def _sign_in(client: TestClient, password: str = "testadminpass") -> None:
-    """Convenience: hit the login form so subsequent requests have the cookie."""
-    r = client.post(
-        "/auth/admin/login",
-        data={"password": password},
-        follow_redirects=False,
-    )
+    """Convenience: log in so subsequent requests have the session cookie."""
+    r = admin_login(client, password)
     assert r.status_code == 303
-    # TestClient persists Set-Cookie automatically for subsequent requests
     assert "parbaked_admin_session" in client.cookies
 
 
@@ -53,11 +49,7 @@ def test_login_form_renders(setup) -> None:
 
 def test_login_with_correct_password_sets_cookie_and_redirects(setup) -> None:
     client, _ = setup
-    r = client.post(
-        "/auth/admin/login",
-        data={"password": "testadminpass"},
-        follow_redirects=False,
-    )
+    r = admin_login(client, "testadminpass")
     assert r.status_code == 303
     assert r.headers["location"] == "/auth/admin"
     # Cookie set, HttpOnly
@@ -68,11 +60,7 @@ def test_login_with_correct_password_sets_cookie_and_redirects(setup) -> None:
 
 def test_login_with_wrong_password_returns_form_with_error(setup) -> None:
     client, _ = setup
-    r = client.post(
-        "/auth/admin/login",
-        data={"password": "wrong"},
-        follow_redirects=False,
-    )
+    r = admin_login(client, "wrong")
     assert r.status_code == 401
     assert "Incorrect password" in r.text
     # No session cookie issued
@@ -82,7 +70,7 @@ def test_login_with_wrong_password_returns_form_with_error(setup) -> None:
 def test_logout_clears_cookie(setup) -> None:
     client, _ = setup
     _sign_in(client)
-    r = client.post("/auth/admin/logout", follow_redirects=False)
+    r = admin_post(client, "/auth/admin/logout")
     assert r.status_code == 303
     assert r.headers["location"] == "/auth/admin/login"
 
@@ -140,10 +128,7 @@ def test_admin_can_approve_pending_user(setup) -> None:
     )
     user_id = signup.json()["user_id"]
 
-    r = client.post(
-        f"/auth/admin/{user_id}/approve",
-        follow_redirects=False,
-    )
+    r = admin_post(client, f"/auth/admin/{user_id}/approve")
     assert r.status_code == 303
 
     login = client.post(
@@ -163,10 +148,7 @@ def test_admin_can_reject_pending_user(setup) -> None:
     )
     user_id = signup.json()["user_id"]
 
-    r = client.post(
-        f"/auth/admin/{user_id}/reject",
-        follow_redirects=False,
-    )
+    r = admin_post(client, f"/auth/admin/{user_id}/reject")
     assert r.status_code == 303
 
     login = client.post(

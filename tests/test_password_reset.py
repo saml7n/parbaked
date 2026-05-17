@@ -54,8 +54,9 @@ def _signup_and_approve(client: TestClient, buf: StringIO, email: str, password:
     user_id = r.json()["user_id"]
     verify_url = re.search(r"http://[^/]+/(auth/verify/\S+)", buf.getvalue()).group(1)
     client.get("/" + verify_url)
-    client.post("/auth/admin/login", data={"password": "testadmin"}, follow_redirects=False)
-    client.post(f"/auth/admin/{user_id}/approve", follow_redirects=False)
+    from tests._admin_helpers import admin_login, admin_post
+    admin_login(client)
+    admin_post(client, f"/auth/admin/{user_id}/approve")
     return user_id
 
 

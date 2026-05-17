@@ -36,7 +36,13 @@ from parbaked.hooks import Hooks
 from parbaked.logging import log_event
 
 _COOKIE_NAME = "parbaked_admin_session"
+_CSRF_COOKIE = "parbaked_admin_csrf"
 _COOKIE_TTL_HOURS = 12
+
+
+def _mint_csrf() -> str:
+    """Fresh CSRF token. 32 random bytes is overkill on purpose."""
+    return _secrets.token_urlsafe(32)
 
 
 _DASHBOARD_HTML = """\
@@ -69,7 +75,14 @@ _DASHBOARD_HTML = """\
 </head>
 <body>
   <h1>parbaked admin</h1>
-  <p class="sub">{app_name} · {pending_summary}</p>
+  <p class="sub">{app_name} · {pending_summary}
+    · <form method="post" action="{logout_action}" style="display: inline">
+        <input type="hidden" name="_csrf" value="{csrf}">
+        <button type="submit" style="background: none; border: 0; padding: 0;
+                color: #2563eb; cursor: pointer; font-size: inherit;
+                text-decoration: underline;">Sign out</button>
+      </form>
+  </p>
 
   <h2>Pending</h2>
   {pending_table}
@@ -113,6 +126,7 @@ _LOGIN_FORM_HTML = """\
     <h1>parbaked admin</h1>
     <p class="sub">Sign in to manage signups.</p>
     {error_html}
+    <input type="hidden" name="_csrf" value="{csrf}">
     <label for="password">Admin password</label>
     <input id="password" name="password" type="password" autofocus required>
     <button type="submit">Sign in</button>
@@ -122,18 +136,23 @@ _LOGIN_FORM_HTML = """\
 """
 
 
-def _render_login_form(action_url: str, error: str | None = None) -> str:
+def _render_login_form(action_url: str, csrf: str, error: str | None = None) -> str:
     error_html = (
         f'<p class="err">{_esc(error)}</p>' if error else ""
     )
-    return _LOGIN_FORM_HTML.format(action=_esc(action_url, quote=True), error_html=error_html)
+    return _LOGIN_FORM_HTML.format(
+        action=_esc(action_url, quote=True),
+        csrf=_esc(csrf, quote=True),
+        error_html=error_html,
+    )
 
 
-def _render_pending_row(user: User, prefix: str) -> str:
+def _render_pending_row(user: User, prefix: str, csrf: str) -> str:
     # user.name and user.email are user-controlled at signup — must escape.
     # prefix and user.id are parbaked-controlled (UUID has a safe alphabet) but
     # we escape defensively.
     safe_prefix = _esc(prefix, quote=True)
+    safe_csrf = _esc(csrf, quote=True)
     return f"""\
       <tr>
         <td>{_esc(user.name)}</td>
@@ -141,9 +160,11 @@ def _render_pending_row(user: User, prefix: str) -> str:
         <td>{user.created_at.strftime("%Y-%m-%d %H:%M")}</td>
         <td class="actions">
           <form method="post" action="{safe_prefix}/{user.id}/approve" style="display: inline">
+            <input type="hidden" name="_csrf" value="{safe_csrf}">
             <button class="approve" type="submit">Approve</button>
           </form>
           <form method="post" action="{safe_prefix}/{user.id}/reject" style="display: inline">
+            <input type="hidden" name="_csrf" value="{safe_csrf}">
             <button class="reject" type="submit">Reject</button>
           </form>
         </td>
@@ -188,6 +209,39 @@ def build_admin_router(
     # browsers reject the Set-Cookie on plain http://localhost dev.
     cookie_secure = config.app_url.startswith("https://")
 
+    def _set_csrf_cookie(response: Response, token: str) -> None:
+        """Plant the CSRF cookie on a response. Same lifetime/scope as the
+        session cookie — both expire together so a stale form doesn't carry
+        a token whose session is already gone.
+        """
+        response.set_cookie(
+            key=_CSRF_COOKIE,
+            value=token,
+            max_age=_COOKIE_TTL_HOURS * 3600,
+            httponly=True,  # server-side double-submit; JS never reads it
+            secure=cookie_secure,
+            samesite="lax",
+            path=prefix,
+        )
+
+    def _check_csrf(request: Request, form_csrf: str | None) -> None:
+        """Reject the request if form ``_csrf`` doesn't match the cookie.
+
+        This is the second leg of a double-submit cookie. SameSite=Lax on
+        the session cookie is the first leg; this catches the cases Lax
+        doesn't (older browsers, top-level form navigation, etc.).
+        """
+        cookie = request.cookies.get(_CSRF_COOKIE)
+        if (
+            not cookie
+            or not form_csrf
+            or not _secrets.compare_digest(cookie, form_csrf)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="CSRF token missing or invalid — refresh the page and retry.",
+            )
+
     def _require_admin(
         request: Request,
         session_cookie: str | None = Cookie(default=None, alias=_COOKIE_NAME),
@@ -216,13 +270,18 @@ def build_admin_router(
 
     @router.get("/login", response_class=HTMLResponse)
     async def login_form() -> HTMLResponse:
-        return HTMLResponse(_render_login_form(login_url))
+        csrf = _mint_csrf()
+        response = HTMLResponse(_render_login_form(login_url, csrf))
+        _set_csrf_cookie(response, csrf)
+        return response
 
     @router.post("/login")
     async def login_submit(
         request: Request,
         password: str = Form(...),
+        csrf_token: str = Form(..., alias="_csrf"),
     ) -> Response:
+        _check_csrf(request, csrf_token)
         ip = client_ip(request, config)
         if not _secrets.compare_digest(password, admin_password):
             log_event(
@@ -231,10 +290,15 @@ def build_admin_router(
                 success=False,
                 extra={"reason": "bad_password"},
             )
-            return HTMLResponse(
-                _render_login_form(login_url, error="Incorrect password."),
+            # Re-mint the CSRF token on the error page so the next attempt
+            # has a fresh value (matches the cookie we're about to set).
+            csrf = _mint_csrf()
+            response = HTMLResponse(
+                _render_login_form(login_url, csrf, error="Incorrect password."),
                 status_code=status.HTTP_401_UNAUTHORIZED,
             )
+            _set_csrf_cookie(response, csrf)
+            return response
         token = create_admin_session_token(config, ttl_hours=_COOKIE_TTL_HOURS)
         response = RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
         response.set_cookie(
@@ -250,14 +314,20 @@ def build_admin_router(
         return response
 
     @router.post("/logout")
-    async def logout(request: Request) -> Response:
+    async def logout(
+        request: Request,
+        csrf_token: str = Form(..., alias="_csrf"),
+    ) -> Response:
+        _check_csrf(request, csrf_token)
         response = RedirectResponse(url=login_url, status_code=status.HTTP_303_SEE_OTHER)
         response.delete_cookie(key=_COOKIE_NAME, path=prefix)
+        response.delete_cookie(key=_CSRF_COOKIE, path=prefix)
         log_event("admin.logout", ip=client_ip(request, config), success=True)
         return response
 
     @router.get("", response_class=HTMLResponse, dependencies=[Depends(_require_admin)])
     async def dashboard(session: Session = Depends(get_session)) -> HTMLResponse:
+        csrf = _mint_csrf()
         all_users = list(session.exec(select(User).order_by(User.created_at.desc())).all())
         # Unverified signups are deliberately hidden — they haven't proven they
         # own the email yet, so they're filed under "noise" until then.
@@ -273,7 +343,7 @@ def build_admin_router(
         rejected = [u for u in all_users if u.status == UserStatus.rejected]
 
         pending_table = _table(
-            [_render_pending_row(u, actions_prefix) for u in verified_pending],
+            [_render_pending_row(u, actions_prefix, csrf) for u in verified_pending],
             ["Name", "Email", "Signed up", ""],
         )
         active_table = _table(
@@ -286,22 +356,28 @@ def build_admin_router(
         unverified_note = (
             f" · {unverified_count} unverified (hidden)" if unverified_count else ""
         )
-        return HTMLResponse(
+        response = HTMLResponse(
             _DASHBOARD_HTML.format(
                 app_name=_esc(config.app_name),
                 pending_summary=f"{len(verified_pending)} pending{unverified_note}",
                 pending_table=pending_table,  # rows already escaped per-cell
                 active_table=active_table,
                 rejected_table=rejected_table,
+                logout_action=_esc(f"{prefix}/logout", quote=True),
+                csrf=_esc(csrf, quote=True),
             )
         )
+        _set_csrf_cookie(response, csrf)
+        return response
 
     @router.post("/{user_id}/approve", dependencies=[Depends(_require_admin)])
     async def approve(
         request: Request,
         user_id: UUID,
+        csrf_token: str = Form(..., alias="_csrf"),
         session: Session = Depends(get_session),
     ) -> RedirectResponse:
+        _check_csrf(request, csrf_token)
         user = session.get(User, user_id)
         if user is None:
             raise HTTPException(status_code=404, detail="User not found")
@@ -332,8 +408,10 @@ def build_admin_router(
     async def reject(
         request: Request,
         user_id: UUID,
+        csrf_token: str = Form(..., alias="_csrf"),
         session: Session = Depends(get_session),
     ) -> RedirectResponse:
+        _check_csrf(request, csrf_token)
         user = session.get(User, user_id)
         if user is None:
             raise HTTPException(status_code=404, detail="User not found")
