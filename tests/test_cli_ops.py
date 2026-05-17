@@ -111,6 +111,78 @@ def test_dev_falls_back_to_uv_run_when_uvicorn_not_on_path(runner) -> None:
     assert captured["cmd"][:3] == ["uv", "run", "uvicorn"]
 
 
+# -------------------- dev: kernel-mode autodetect (#46) --------------------
+#
+# In v0.9, ``parbaked dev`` switches to the kernel runtime when the cwd
+# has both ``parbaked.toml`` (config) AND ``routes/`` (the user has moved
+# to convention-based routing). Otherwise it falls back to legacy
+# ``main:app`` so v0.7/v0.8 projects keep working.
+
+
+def test_dev_uses_kernel_runtime_when_signals_present(
+    runner, tmp_path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "demo"\n')
+    (tmp_path / "routes").mkdir()
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev"])
+    assert result.exit_code == 0
+    assert "parbaked.runtime:create_app" in captured["cmd"]
+    assert "--factory" in captured["cmd"]
+    # parbaked.toml must be in reload-include so config edits trigger restarts
+    assert "parbaked.toml" in captured["cmd"]
+
+
+def test_dev_legacy_mode_without_parbaked_toml(
+    runner, tmp_path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "routes").mkdir()  # routes/ alone is not enough
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev"])
+    assert result.exit_code == 0
+    assert "main:app" in captured["cmd"]
+    assert "--factory" not in captured["cmd"]
+
+
+def test_dev_legacy_mode_without_routes_dir(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """parbaked.toml from `parbaked new` alone shouldn't flip a legacy
+    project (main.py + Parbaked(app)) into kernel mode — that would
+    double-install Parbaked."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "demo"\n')
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev"])
+    assert result.exit_code == 0
+    assert "main:app" in captured["cmd"]
+    assert "parbaked.runtime:create_app" not in captured["cmd"]
+
+
+def test_dev_explicit_app_override_wins_over_kernel_signals(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """``--app main:app`` is the explicit escape hatch — never overridden."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text("")
+    (tmp_path / "routes").mkdir()
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev", "--app", "main:app"])
+    assert result.exit_code == 0
+    assert "main:app" in captured["cmd"]
+    assert "--factory" not in captured["cmd"]
+
+
 # -------------------- dev: PARBAKED_APP_URL auto-sync --------------------
 #
 # `parbaked dev --port N` sets uvicorn's bind port. The boot banner and the
