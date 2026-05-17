@@ -41,6 +41,40 @@ app.command(name="logs", help="Tail `fly logs`.")(ops.logs)
 app.command(name="secrets", help="Push .env entries to fly secrets.")(ops.secrets)
 
 
+@app.command(name="eject", help="Export parbaked data + deploy files (off-board).")
+def eject_cmd(
+    output: Path = typer.Option(
+        Path("parbaked-export"),
+        "--output", "-o",
+        help="Directory to write the export into. Overwrites if it exists.",
+    ),
+) -> None:
+    """Produce a self-contained export the operator can take anywhere.
+
+    Writes schema.sql + data/*.csv + Dockerfile + fly.toml + .env.example
+    + MANIFEST.md. The MANIFEST points at the Data Format Guarantees
+    doc — the contract every byte in the export is built against.
+
+    Idempotent — running ``parbaked eject`` again replaces the prior
+    output directory. See #60 for the full design.
+    """
+    from parbaked.cli.eject import eject as _eject
+    from parbaked.config import ParbakedConfig
+
+    if not Path("parbaked.toml").exists():
+        typer.echo(
+            "✗ No parbaked.toml found. parbaked eject must run at the project root.",
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    config = ParbakedConfig()
+    out = _eject(output, config=config)
+    typer.echo(f"✓ exported parbaked data to {out}")
+    typer.echo("")
+    typer.echo("Read MANIFEST.md inside for the file map + format details.")
+
+
 def _starter_templates_dir() -> Path:
     """Return the directory containing starter templates (packaged data)."""
     # importlib.resources.files gives a Traversable, but for shutil we need a real Path.
