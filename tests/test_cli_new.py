@@ -77,6 +77,40 @@ def test_new_rejects_path_traversal_in_name(tmp_path: Path) -> None:
         assert result.exit_code != 0, f"{bad!r} should be rejected"
 
 
+def test_new_base_html_has_hidden_fallback(tmp_path: Path) -> None:
+    """The starter's signup + dashboard templates rely on Tailwind's ``.hidden``
+    utility to keep the post-submit success state and the pre-fetch "Loading…"
+    state out of view until JS swaps them in. Tailwind ships via CDN — if the
+    user is on a flaky network, behind a corporate proxy, or just experiencing
+    FOUC, both states render *visibly stacked* until the CDN script loads.
+
+    The fix is a 1-line inline fallback in base.html. This test prevents
+    accidental removal of that fallback.
+    """
+    import re
+
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    base = (tmp_path / "myapp" / "templates" / "base.html").read_text()
+    # Match the actual <style>…</style> block, not just any `.hidden` mention —
+    # an HTML comment that includes ".hidden" describing the fix would falsely
+    # satisfy a plain substring search.
+    style_match = re.search(
+        r"<style[^>]*>([^<]*\.hidden[^<]*\{[^}]*display\s*:\s*none[^}]*\})",
+        base,
+        flags=re.IGNORECASE,
+    )
+    assert style_match, "expected an inline <style> block with a `.hidden{display:none}` rule"
+    # Must come before the Tailwind script so it applies before the CDN
+    # fetch resolves.
+    tailwind_idx = base.find("cdn.tailwindcss.com")
+    assert tailwind_idx >= 0, "expected the Tailwind CDN script to still be present"
+    assert style_match.start() < tailwind_idx, (
+        "the inline .hidden fallback must appear BEFORE the Tailwind CDN "
+        "script so it applies during the time before the CDN script loads"
+    )
+
+
 def test_new_refuses_to_overwrite_without_force(tmp_path: Path) -> None:
     target = tmp_path / "myapp"
     target.mkdir()

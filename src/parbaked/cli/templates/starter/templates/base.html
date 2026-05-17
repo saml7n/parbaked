@@ -4,6 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{% block title %}{{ app_name }}{% endblock %}</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ctext y='14' font-size='14'%3E%F0%9F%A5%96%3C/text%3E%3C/svg%3E">
+<!-- Fallback for ``class=hidden`` if Tailwind's CDN script is blocked, slow, -->
+<!-- or hits a FOUC. Templates rely on .hidden to hide the post-submit success -->
+<!-- state on signup, and the pre-fetch "Loading…" state on dashboard — without -->
+<!-- this rule both states stack visibly until the CDN script finishes loading. -->
+<style>.hidden{display:none!important}</style>
 <script src="https://cdn.tailwindcss.com"></script>
 </head>
 <body class="bg-gray-50 text-gray-900 min-h-screen flex flex-col">
