@@ -180,13 +180,59 @@ def tunnel(
 
 
 def deploy() -> None:
-    """Run ``fly deploy`` for the current directory."""
+    """Run ``fly deploy``, generating Dockerfile + fly.toml from parbaked.toml.
+
+    v1.0 behaviour (#48): if neither ``Dockerfile`` nor ``fly.toml`` exists at
+    project root, parbaked renders both from templates into ``.parbaked/build/``
+    (driven by ``parbaked.toml``) and points ``fly deploy`` at them. The
+    generated ``fly.toml`` carries the volume mount + env vars for SQLite
+    persistence (#59).
+
+    If you have a hand-written ``Dockerfile`` or ``fly.toml`` at project root
+    (v0.7-era projects, or post-eject custom setups), parbaked defers to your
+    files — never clobbers them.
+    """
     _require(
         "fly",
         "Install flyctl: https://fly.io/docs/flyctl/install/ "
         "(or `brew install flyctl` on macOS).",
     )
-    raise typer.Exit(_run(["fly", "deploy"]))
+
+    from parbaked.cli.deploy_gen import (
+        BUILD_DIR,
+        ensure_volume,
+        generate,
+        user_owns_deploy_files,
+    )
+    from parbaked.config import ParbakedConfig
+
+    if user_owns_deploy_files():
+        typer.echo("Using your Dockerfile / fly.toml at project root.")
+        raise typer.Exit(_run(["fly", "deploy"]))
+
+    if not Path("parbaked.toml").exists():
+        typer.echo(
+            "✗ No parbaked.toml and no Dockerfile/fly.toml found. "
+            "Run `parbaked new <name>` to scaffold a project.",
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    config = ParbakedConfig()
+    dockerfile, fly_toml = generate(BUILD_DIR, config)
+    typer.echo(f"Generated {dockerfile}")
+    typer.echo(f"Generated {fly_toml}")
+
+    # Ensure the SQLite volume exists. Non-fatal if this fails — fly itself
+    # will surface a clearer error when the deploy hits the missing volume.
+    if ensure_volume(config):
+        typer.echo(f"✓ fly volume parbaked_data ({config.fly_region}) ready")
+
+    raise typer.Exit(_run([
+        "fly", "deploy",
+        "--config", str(fly_toml),
+        "--dockerfile", str(dockerfile),
+    ]))
 
 
 def logs() -> None:

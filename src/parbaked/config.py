@@ -239,6 +239,36 @@ class ParbakedConfig(BaseSettings):
         ),
     )
 
+    # ---- fly.io deploy --------------------------------------------------
+    # Used by ``parbaked deploy`` (#48) when generating fly.toml. Only
+    # consulted when no hand-written ``fly.toml`` exists at project root.
+
+    fly_region: str = Field(
+        default="lhr",
+        description=(
+            "fly.io primary region for generated ``fly.toml`` (e.g., "
+            "``lhr``, ``ord``, ``syd``). Only consulted when ``parbaked "
+            "deploy`` generates fly.toml — ignored if you have one at "
+            "project root. Env var: ``PARBAKED_FLY_REGION``."
+        ),
+    )
+    fly_max_machines: int = Field(
+        default=2,
+        description=(
+            "Cost cap: ``max_machines_running`` in generated fly.toml. "
+            "Default 2 — enough to ride out a traffic spike, not enough "
+            "to autoscale your way to a bill. Bump deliberately."
+        ),
+    )
+    fly_memory: str = Field(
+        default="256mb",
+        description=(
+            "VM memory size in generated fly.toml (e.g., ``256mb``, "
+            "``512mb``, ``1gb``). Cheapest fly tier is 256mb — bump only "
+            "if you actually need it."
+        ),
+    )
+
     # ---- Rate limiting --------------------------------------------------
     ratelimit_signup: str = Field(default="5/minute", description="Per-IP limit on /auth/signup")
     ratelimit_login: str = Field(default="10/minute", description="Per-IP limit on /auth/login")
