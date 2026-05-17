@@ -1,0 +1,198 @@
+"""``parbaked deploy`` generates Dockerfile + fly.toml from parbaked.toml (#48).
+
+Pins the templates' shape and the deploy command's wiring: project-root
+user files always win, otherwise parbaked renders into ``.parbaked/build/``
+and points ``fly deploy --config / --dockerfile`` at them. The generated
+fly.toml carries the persistence story (#59) — ``[[mounts]]`` for the
+``parbaked_data`` volume and ``PARBAKED_DATABASE_URL`` set to the mount
+point.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from typer.testing import CliRunner
+
+from parbaked import ParbakedConfig
+from parbaked.cli.deploy_gen import (
+    BUILD_DIR,
+    generate,
+    user_owns_deploy_files,
+)
+from parbaked.cli.main import app as cli_app
+
+
+@pytest.fixture(autouse=True)
+def _isolated_cwd(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+
+
+# -------------------- generate() --------------------
+
+
+def test_generate_writes_dockerfile_and_fly_toml(tmp_path: Path) -> None:
+    cfg = ParbakedConfig(app_name="testapp")
+    dockerfile, fly_toml = generate(tmp_path / "build", cfg)
+    assert dockerfile.exists()
+    assert fly_toml.exists()
+
+
+def test_generated_dockerfile_uses_kernel_runtime() -> None:
+    """The CMD must invoke ``parbaked.runtime:create_app --factory`` so
+    v1.0 kernel projects (no main.py) boot under uvicorn correctly."""
+    cfg = ParbakedConfig(app_name="testapp")
+    dockerfile, _ = generate(Path("build"), cfg)
+    body = dockerfile.read_text()
+    assert "parbaked.runtime:create_app" in body
+    assert "--factory" in body
+    # main:app is the v0.7 library-mode CMD — must NOT be in the v1.0 template
+    assert "main:app" not in body
+
+
+def test_generated_fly_toml_substitutes_app_name() -> None:
+    cfg = ParbakedConfig(app_name="myapp-prod")
+    _, fly_toml = generate(Path("build"), cfg)
+    body = fly_toml.read_text()
+    assert 'app = "myapp-prod"' in body
+
+
+def test_generated_fly_toml_carries_volume_mount() -> None:
+    """v1.0 #59: persistence by default. The ``[[mounts]]`` stanza must
+    appear so SQLite survives machine restarts, and the env var must
+    point the parbaked DB at the mount."""
+    cfg = ParbakedConfig(app_name="myapp")
+    _, fly_toml = generate(Path("build"), cfg)
+    body = fly_toml.read_text()
+    assert "[[mounts]]" in body
+    assert 'source = "parbaked_data"' in body
+    assert 'destination = "/data"' in body
+    # DB lives on the volume in prod
+    assert 'PARBAKED_DATABASE_URL = "sqlite:////data/parbaked.db"' in body
+    assert 'PARBAKED_ENV = "production"' in body
+
+
+def test_generated_fly_toml_uses_config_region_and_caps() -> None:
+    cfg = ParbakedConfig(
+        app_name="myapp",
+        fly_region="ord",
+        fly_max_machines=5,
+        fly_memory="1gb",
+    )
+    _, fly_toml = generate(Path("build"), cfg)
+    body = fly_toml.read_text()
+    assert 'primary_region = "ord"' in body
+    assert "max_machines_running = 5" in body
+    assert 'memory = "1gb"' in body
+
+
+def test_generated_fly_toml_keeps_cost_protection_defaults() -> None:
+    """Regress-protect the cost-cap settings that are the whole reason
+    parbaked exists. Removing any of these silently is a bill footgun."""
+    cfg = ParbakedConfig(app_name="myapp")
+    _, fly_toml = generate(Path("build"), cfg)
+    body = fly_toml.read_text()
+    assert 'auto_stop_machines = "stop"' in body
+    assert "min_machines_running = 0" in body
+    assert "max_machines_running = 2" in body  # default cap
+
+
+def test_generate_overwrites_existing_files_in_build_dir(tmp_path: Path) -> None:
+    """The build dir is parbaked-owned — re-running deploy stomps prior
+    output. (User files at project root take a different path, see
+    ``user_owns_deploy_files``.)"""
+    build = tmp_path / "build"
+    build.mkdir()
+    (build / "Dockerfile").write_text("stale content")
+    cfg = ParbakedConfig(app_name="myapp")
+    dockerfile, _ = generate(build, cfg)
+    assert "stale content" not in dockerfile.read_text()
+
+
+# -------------------- user_owns_deploy_files() --------------------
+
+
+def test_user_owns_returns_false_in_empty_dir(tmp_path: Path) -> None:
+    # tmp_path is already cwd via the isolated_cwd fixture
+    assert user_owns_deploy_files() is False
+
+
+def test_user_owns_returns_true_if_dockerfile_present(tmp_path: Path) -> None:
+    (tmp_path / "Dockerfile").write_text("FROM python:3.12-slim\n")
+    assert user_owns_deploy_files() is True
+
+
+def test_user_owns_returns_true_if_fly_toml_present(tmp_path: Path) -> None:
+    (tmp_path / "fly.toml").write_text("app = 'x'\n")
+    assert user_owns_deploy_files() is True
+
+
+# -------------------- parbaked deploy CLI --------------------
+
+
+def _capture_run(captured: dict):
+    def fake_run(cmd, env=None, check=False, stdin=None, capture_output=False, text=False):
+        captured.setdefault("cmds", []).append(cmd)
+        class _R:
+            returncode = 0
+            stdout = "[]"
+            stderr = ""
+        return _R()
+    return fake_run
+
+
+def test_deploy_uses_user_dockerfile_when_present(tmp_path: Path, monkeypatch) -> None:
+    """Existing v0.7-style projects with a checked-in Dockerfile must not
+    have it clobbered. parbaked falls back to bare ``fly deploy``."""
+    (tmp_path / "Dockerfile").write_text("FROM python:3.12-slim\n")
+    captured: dict = {}
+    runner = CliRunner()
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(cli_app, ["deploy"])
+    assert result.exit_code == 0, result.output
+    cmds = captured["cmds"]
+    assert cmds == [["fly", "deploy"]]
+
+
+def test_deploy_generates_files_when_no_user_dockerfile(
+    tmp_path: Path, monkeypatch
+) -> None:
+    (tmp_path / "parbaked.toml").write_text('app_name = "test-deploy"\n')
+    captured: dict = {}
+    runner = CliRunner()
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
+         patch("parbaked.cli.deploy_gen.subprocess.run", side_effect=_capture_run(captured)), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(cli_app, ["deploy"])
+    assert result.exit_code == 0, result.output
+
+    # Files generated
+    assert (tmp_path / BUILD_DIR / "Dockerfile").exists()
+    assert (tmp_path / BUILD_DIR / "fly.toml").exists()
+
+    # fly deploy invoked with --config + --dockerfile pointing at them
+    deploy_cmd = next(c for c in captured["cmds"] if c[:2] == ["fly", "deploy"])
+    assert "--config" in deploy_cmd
+    assert "--dockerfile" in deploy_cmd
+    config_idx = deploy_cmd.index("--config")
+    dockerfile_idx = deploy_cmd.index("--dockerfile")
+    assert "fly.toml" in deploy_cmd[config_idx + 1]
+    assert "Dockerfile" in deploy_cmd[dockerfile_idx + 1]
+
+
+def test_deploy_errors_without_parbaked_toml_or_dockerfile(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Empty project → clean error pointing at ``parbaked new``."""
+    runner = CliRunner()
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"):
+        result = runner.invoke(cli_app, ["deploy"])
+    assert result.exit_code == 1
+    assert "parbaked new" in result.output

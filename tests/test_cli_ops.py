@@ -378,7 +378,12 @@ def test_tunnel_errors_friendly_when_cloudflared_missing(runner) -> None:
 # -------------------- deploy --------------------
 
 
-def test_deploy_invokes_fly_deploy(runner) -> None:
+def test_deploy_invokes_fly_deploy(runner, tmp_path, monkeypatch) -> None:
+    """Legacy path (v0.7-style project with a checked-in Dockerfile): deploy
+    is a thin pass-through to ``fly deploy``. The v1.0 generate-into-build-dir
+    path lives in ``test_deploy_gen.py``."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "Dockerfile").write_text("FROM python:3.12-slim\n")
     captured: dict = {}
 
     def fake_run(cmd, env=None, check=False, stdin=None):

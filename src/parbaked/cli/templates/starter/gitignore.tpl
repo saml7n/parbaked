@@ -6,6 +6,7 @@ __pycache__/
 
 # parbaked
 .parbaked.json
+.parbaked/
 *.db
 *.sqlite
 
