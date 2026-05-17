@@ -24,6 +24,76 @@ from parbaked.logging import log_event
 logger = logging.getLogger("parbaked.auth")
 
 
+def invite_admin(
+    email_addr: str,
+    session: Session,
+    *,
+    config: ParbakedConfig,
+    email: EmailTransport,
+    templates: Templates,
+    app_url_prefix: str = "/auth",
+) -> tuple[User, str]:
+    """Create-or-upgrade a User and mint an admin invite link (#38).
+
+    Returns (user, claim_url). The caller decides whether to surface
+    the URL (CLI prints it for the Console transport, dashboard relies
+    on the email landing). The invite email is sent best-effort via
+    :func:`safe_send`.
+
+    Idempotent on the email: re-inviting a pending admin re-mints the
+    token and re-sends the email. The bound password_hash fingerprint
+    means the previous outstanding invite stops working.
+    """
+    from sqlmodel import select
+
+    from parbaked.auth.tokens import create_admin_invite_token
+
+    user = session.exec(select(User).where(User.email == email_addr)).first()
+    if user is None:
+        # Placeholder row — invitee fills in the rest at claim time.
+        user = User(
+            email=email_addr,
+            name=email_addr,           # placeholder until they pick one
+            password_hash="",           # empty until claimed
+            status=UserStatus.active,   # admins skip the approval queue
+            is_admin=True,
+            email_verified_at=datetime.now(UTC),  # admin invite implies verified
+        )
+        session.add(user)
+        session.commit()
+        session.refresh(user)
+    else:
+        # Existing User → promote to admin. Even if they had a password,
+        # the invite forces them through a fresh claim so the token is
+        # auditable as "admin onboarding" rather than a silent flip.
+        user.is_admin = True
+        # An admin invite is an implicit approval — make sure the
+        # promotee can actually log in after claiming, regardless of
+        # what status they were in (caught by Devin on PR #72).
+        user.status = UserStatus.active
+        if user.email_verified_at is None:
+            user.email_verified_at = datetime.now(UTC)
+        # Clear password_hash so the fingerprint check in
+        # verify_admin_invite_token starts from a known empty state and
+        # any previous outstanding admin-invite to this email is killed.
+        user.password_hash = ""
+        session.add(user)
+        session.commit()
+        session.refresh(user)
+
+    token = create_admin_invite_token(user.id, user.password_hash, config)
+    claim_url = (
+        f"{config.app_url.rstrip('/')}{app_url_prefix}/admin/claim/{token}"
+    )
+    safe_send(email, templates.admin_invite(user, claim_url, config))
+    log_event(
+        "admin.invite",
+        user_id=str(user.id),
+        email=user.email,
+    )
+    return user, claim_url
+
+
 def safe_send(email: EmailTransport, message: EmailMessage) -> None:
     """Send an email best-effort. Failures are logged but never propagate
     so DB state changes and hook firings downstream of the send still happen.
