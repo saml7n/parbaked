@@ -19,7 +19,8 @@ from pathlib import Path
 import pytest
 from fastapi import FastAPI
 
-from parbaked import Parbaked, ParbakedConfig
+from parbaked import ParbakedConfig
+from parbaked.app import Parbaked
 from parbaked.email import ConsoleEmail
 
 

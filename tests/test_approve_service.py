@@ -17,7 +17,8 @@ from unittest.mock import MagicMock
 import pytest
 from sqlmodel import Session, SQLModel
 
-from parbaked import Parbaked, ParbakedConfig
+from parbaked import ParbakedConfig
+from parbaked.app import Parbaked
 from parbaked.auth.models import User, UserStatus
 from parbaked.auth.service import approve_user, reject_user, safe_send
 from parbaked.email import ConsoleEmail
