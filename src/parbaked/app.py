@@ -120,9 +120,16 @@ class Parbaked:
             # The legacy DATABASE_URL path is back-compat for v0.7/v0.8;
             # v1.0 drops it. We log a one-time hint when it's the active
             # source so operators see the migration prompt.
+            #
+            # ``model_fields_set`` tells us which fields were provided by
+            # SOME source (env, .env, TOML) vs left at default. Without
+            # this, a user explicitly setting ``database_url`` to the
+            # default value would still trigger the legacy fallback —
+            # exactly the schema-mixing footgun this PR removes.
+            db_url_explicitly_set = "database_url" in self.config.model_fields_set
             using_legacy = (
                 database_url is None
-                and self.config.database_url == _DEFAULT_DATABASE_URL
+                and not db_url_explicitly_set
                 and os.getenv("DATABASE_URL")
             )
             if using_legacy:

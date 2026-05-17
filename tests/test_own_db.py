@@ -115,6 +115,28 @@ def test_new_config_overrides_legacy_database_url(
     assert pb.database_url == new
 
 
+def test_explicit_default_value_does_NOT_trigger_legacy_fallback(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Caught by Devin Review on PR #64.
+
+    A user might explicitly set PARBAKED_DATABASE_URL to the same value as
+    the default (``sqlite:///./parbaked.db``) to be explicit about
+    separation from their app's DATABASE_URL. The legacy-fallback check
+    must NOT treat that as "field unset" — otherwise parbaked tables
+    would end up in the user's Postgres prod DB.
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(
+        "DATABASE_URL", "postgresql://user:pass@host/myapp"
+    )  # the user's own DB
+    # Explicitly opt into the default
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", "sqlite:///./parbaked.db")
+    pb = _build(tmp_path)
+    # Must respect the explicit setting, NOT fall back to the user's Postgres
+    assert pb.database_url == "sqlite:///./parbaked.db"
+
+
 # -------------------- isolation from the user's app DB --------------------
 
 
