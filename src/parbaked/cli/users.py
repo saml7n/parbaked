@@ -73,23 +73,25 @@ def approve(
     session = next(open_session())
     user = _find_user(session, email)
 
+    # ``--no-email`` swaps in a do-nothing transport; otherwise we wrap the
+    # real transport so we can tell the operator whether the send actually
+    # landed (``safe_send`` swallows the exception inside ``approve_user``).
+    recorder = _RecordingEmail(_NullEmail() if no_email else transport)
     changed = approve_user(
         user, session,
-        config=config,
-        # ``--no-email`` swaps in a do-nothing transport so the shared service
-        # function doesn't need a "skip email" flag — fewer parameters, one
-        # behavioural switch.
-        email=_NullEmail() if no_email else transport,
-        templates=Templates(),
-        hooks=Hooks(),
-        via="cli",
+        config=config, email=recorder,
+        templates=Templates(), hooks=Hooks(), via="cli",
     )
     if not changed:
         typer.echo(f"  · {user.email} is already active")
         return
     typer.echo(f"  ✓ approved {user.email}")
-    if not no_email:
+    if no_email:
+        return
+    if recorder.sent:
         typer.echo(f"  ✓ welcome email sent to {user.email}")
+    else:
+        typer.echo(f"  ⚠ welcome email failed for {user.email} — see log", err=True)
 
 
 @users_app.command("reject")
@@ -103,20 +105,22 @@ def reject(
     session = next(open_session())
     user = _find_user(session, email)
 
+    recorder = _RecordingEmail(_NullEmail() if no_email else transport)
     changed = reject_user(
         user, session,
-        config=config,
-        email=_NullEmail() if no_email else transport,
-        templates=Templates(),
-        hooks=Hooks(),
-        via="cli",
+        config=config, email=recorder,
+        templates=Templates(), hooks=Hooks(), via="cli",
     )
     if not changed:
         typer.echo(f"  · {user.email} is already rejected")
         return
     typer.echo(f"  ✓ rejected {user.email}")
-    if not no_email:
+    if no_email:
+        return
+    if recorder.sent:
         typer.echo(f"  ✓ rejection email sent to {user.email}")
+    else:
+        typer.echo(f"  ⚠ rejection email failed for {user.email} — see log", err=True)
 
 
 class _NullEmail:
@@ -124,3 +128,18 @@ class _NullEmail:
 
     def send(self, message):  # noqa: ARG002 — protocol stub
         return None
+
+
+class _RecordingEmail:
+    """Wraps a transport; sets ``self.sent`` only if the underlying send
+    succeeded. Lets the CLI report accurately even though ``safe_send`` in
+    ``approve_user`` / ``reject_user`` swallows the exception.
+    """
+
+    def __init__(self, inner) -> None:
+        self.inner = inner
+        self.sent = False
+
+    def send(self, message) -> None:
+        self.inner.send(message)  # may raise → safe_send catches; sent stays False
+        self.sent = True
