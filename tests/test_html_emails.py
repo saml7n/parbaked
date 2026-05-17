@@ -135,3 +135,52 @@ def test_console_email_skips_html_block_when_none() -> None:
     buf = StringIO()
     ConsoleEmail(buffer=buf).send(EmailMessage(to="u@example.com", subject="S", body="text"))
     assert "(html)" not in buf.getvalue()
+
+
+# -------------------- HTML-injection safety (security regression) --------------------
+#
+# An attacker controls their own `name` at signup (via SignupRequest schema —
+# only length-limited, no character whitelist). Pre-escape, an attacker could
+# sign up as `<a href="https://evil.com">Click to approve</a>` and inject a
+# phishing link into the admin's approval email. Caught by Devin Review.
+
+
+_INJECTION = '<script>alert("xss")</script><a href="https://evil.com">x</a>'
+
+
+def test_user_name_is_escaped_in_verify_email_html() -> None:
+    user = _user(name=_INJECTION)
+    msg = render_user_verify_email(user, "https://example.com/v/X", _cfg())
+    assert "<script>" not in msg.html
+    assert "&lt;script&gt;" in msg.html
+    # Plain-text body is fine un-escaped (rendered as text everywhere)
+    assert _INJECTION in msg.body
+
+
+def test_user_name_and_email_escaped_in_admin_email_html() -> None:
+    user = _user(name=_INJECTION, email='"><script>xss</script>@e.com')
+    msg = render_admin_approval_request(
+        user, "https://example.com/a/X", "https://example.com/r/X", _cfg()
+    )
+    assert "<script>" not in msg.html
+    assert "&lt;script&gt;" in msg.html
+    assert 'href="https://evil.com"' not in msg.html
+
+
+def test_user_name_is_escaped_in_approved_email_html() -> None:
+    user = _user(name=_INJECTION)
+    msg = render_user_approved(user, "https://example.com/login", _cfg())
+    assert "<script>" not in msg.html
+
+
+def test_user_name_is_escaped_in_rejected_email_html() -> None:
+    user = _user(name=_INJECTION)
+    msg = render_user_rejected(user, _cfg())
+    assert "<script>" not in msg.html
+
+
+def test_app_name_with_html_entities_is_escaped() -> None:
+    cfg = _cfg(app_name="Foo & Bar <Beta>")
+    msg = render_user_verify_email(_user(), "https://example.com/v/X", cfg)
+    assert "Foo & Bar <Beta>" in msg.body
+    assert "Foo &amp; Bar &lt;Beta&gt;" in msg.html
