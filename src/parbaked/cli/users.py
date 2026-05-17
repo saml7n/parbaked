@@ -114,6 +114,9 @@ def reject_user(
         return
 
     user.status = UserStatus.rejected
+    # Kill existing sessions on the spot — rejection should mean "now",
+    # whether issued from the dashboard, magic link, or this CLI (#37).
+    user.revoked_at = datetime.now(UTC)
     session.add(user)
     session.commit()
     typer.echo(f"  ✓ rejected {user.email}")
