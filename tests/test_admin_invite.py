@@ -99,6 +99,56 @@ def test_invite_admin_promotes_existing_user(setup) -> None:
         assert user.password_hash == ""  # cleared, forces fresh claim
 
 
+def test_invite_admin_unblocks_pending_user_so_they_can_log_in_after_claim(
+    setup,
+) -> None:
+    """Regression for Devin catch on PR #72.
+
+    Inviting a still-pending user to admin should also flip them to
+    active + email_verified, otherwise after they claim the invite
+    they're locked out by ``Account awaiting approval`` at /auth/login.
+    An admin invite is an implicit approval.
+    """
+    from parbaked.auth.service import invite_admin
+    from parbaked.email.templates import Templates
+
+    client, pb, buf = setup
+    # Sign up but don't verify or approve — user is in status=pending
+    client.post(
+        "/auth/signup",
+        json={"email": "pendinguser@example.com", "name": "P", "password": "pw1longenough"},
+    )
+    with Session(pb.engine) as s:
+        invite_admin(
+            "pendinguser@example.com", s,
+            config=pb.config, email=pb.email, templates=Templates(),
+        )
+        user = s.exec(
+            select(User).where(User.email == "pendinguser@example.com")
+        ).first()
+        assert user.status == UserStatus.active
+        assert user.email_verified_at is not None
+
+    # And the claim → login flow really works end-to-end
+    claim_url = _claim_url_from_buf(buf)
+    client.post(
+        claim_url,
+        data={
+            "password": "freshadminpassword2",
+            "confirm": "freshadminpassword2",
+            "name": "Claimed",
+        },
+    )
+    r = client.post(
+        "/auth/login",
+        json={
+            "email": "pendinguser@example.com",
+            "password": "freshadminpassword2",
+        },
+    )
+    assert r.status_code == 200, r.text
+
+
 # -------------------- claim form --------------------
 
 

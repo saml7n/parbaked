@@ -67,6 +67,12 @@ def invite_admin(
         # the invite forces them through a fresh claim so the token is
         # auditable as "admin onboarding" rather than a silent flip.
         user.is_admin = True
+        # An admin invite is an implicit approval — make sure the
+        # promotee can actually log in after claiming, regardless of
+        # what status they were in (caught by Devin on PR #72).
+        user.status = UserStatus.active
+        if user.email_verified_at is None:
+            user.email_verified_at = datetime.now(UTC)
         # Clear password_hash so the fingerprint check in
         # verify_admin_invite_token starts from a known empty state and
         # any previous outstanding admin-invite to this email is killed.
