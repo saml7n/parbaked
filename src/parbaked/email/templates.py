@@ -178,6 +178,45 @@ def render_user_approved(user: User, login_url: str, config: ParbakedConfig) -> 
 
 
 # ---------------------------------------------------------------------------
+# 5. Password reset — sent in response to /auth/forgot-password
+# ---------------------------------------------------------------------------
+
+
+def render_password_reset_email(
+    user: User, reset_url: str, config: ParbakedConfig
+) -> EmailMessage:
+    subject = f"[{config.app_name}] Reset your password"
+    body = (
+        f"Hi {user.name},\n\n"
+        f"Someone requested a password reset for your {config.app_name} account. "
+        "If that was you, click the link below to choose a new password:\n\n"
+        f"  {reset_url}\n\n"
+        f"This link expires in {config.password_reset_expiry_hours} hour(s) and "
+        "can only be used once.\n\n"
+        "If you didn't request this, you can safely ignore this email — your "
+        "password won't change.\n"
+    )
+    html = _shell(
+        title=f"Reset your password — {_esc(config.app_name)}",
+        heading="Reset your password",
+        app_name=_esc(config.app_name),
+        content=(
+            f'<p style="margin:0 0 12px 0;line-height:1.5;color:#374151;">'
+            f"Hi {_esc(user.name)}, someone requested a password reset for your "
+            f"{_esc(config.app_name)} account. Click the button below to choose a new password."
+            "</p>"
+            + _BUTTON.format(url=_esc(reset_url, quote=True), label="Reset password")
+            + f'<p style="margin:24px 0 0 0;line-height:1.5;color:#6b7280;font-size:13px;">'
+            f"This link expires in {config.password_reset_expiry_hours} hour(s) "
+            "and can only be used once. If you didn't request this, you can "
+            "safely ignore this email — your password won't change."
+            "</p>"
+        ),
+    )
+    return EmailMessage(to=user.email, subject=subject, body=body, html=html)
+
+
+# ---------------------------------------------------------------------------
 # 4. User rejected — sent to user when admin rejects
 # ---------------------------------------------------------------------------
 
@@ -224,4 +263,7 @@ class Templates:
     )
     user_rejected: Callable[[User, ParbakedConfig], EmailMessage] = field(
         default=render_user_rejected
+    )
+    password_reset: Callable[[User, str, ParbakedConfig], EmailMessage] = field(
+        default=render_password_reset_email
     )

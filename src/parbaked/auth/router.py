@@ -6,8 +6,10 @@ import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
 from html import escape as _esc
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+import jwt
+from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response, status
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, EmailStr, Field
 from slowapi import Limiter
@@ -20,10 +22,13 @@ from parbaked.auth.models import User, UserStatus
 from parbaked.auth.passwords import hash_password, verify_password
 from parbaked.auth.tokens import (
     InvalidApprovalToken,
+    InvalidPasswordResetToken,
     InvalidVerifyToken,
     create_approval_token,
+    create_password_reset_token,
     create_verify_token,
     verify_approval_token,
+    verify_password_reset_token,
     verify_verify_token,
 )
 from parbaked.config import ParbakedConfig
@@ -74,6 +79,64 @@ class UserPublic(BaseModel):
 class LoginResponse(BaseModel):
     token: str
     user: UserPublic
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: EmailStr
+
+
+class ForgotPasswordResponse(BaseModel):
+    status: str = "ok"
+
+
+_RESET_FORM_HTML = """\
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Reset your password</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+          background: #f6f7f9; color: #111; margin: 0; padding: 0;
+          min-height: 100vh; display: flex; align-items: center;
+          justify-content: center; }}
+  .card {{ background: white; padding: 32px; border-radius: 8px;
+           border: 1px solid #e5e7eb; max-width: 360px; width: 100%; }}
+  h1 {{ margin: 0 0 6px 0; font-size: 18px; }}
+  .sub {{ margin: 0 0 24px 0; font-size: 13px; color: #6b7280; }}
+  label {{ display: block; font-size: 13px; margin-bottom: 4px;
+           margin-top: 12px; color: #374151; }}
+  input {{ width: 100%; padding: 10px 12px; border: 1px solid #d1d5db;
+           border-radius: 6px; font-size: 14px; box-sizing: border-box; }}
+  button {{ width: 100%; padding: 10px; background: #111; color: white;
+            border: 0; border-radius: 6px; font-weight: 500;
+            font-size: 14px; cursor: pointer; margin-top: 16px; }}
+  .err {{ color: #b91c1c; font-size: 13px; margin: 8px 0 0 0; }}
+</style>
+</head>
+<body>
+  <form method="post" action="{action}" class="card">
+    <h1>Choose a new password</h1>
+    <p class="sub">For {email}</p>
+    {error_html}
+    <label for="password">New password</label>
+    <input id="password" name="password" type="password" autofocus required minlength="8">
+    <label for="confirm">Confirm password</label>
+    <input id="confirm" name="confirm" type="password" required minlength="8">
+    <button type="submit">Set new password</button>
+  </form>
+</body>
+</html>
+"""
+
+
+def _render_reset_form(action_url: str, email: str, error: str | None = None) -> str:
+    error_html = f'<p class="err">{_esc(error)}</p>' if error else ""
+    return _RESET_FORM_HTML.format(
+        action=_esc(action_url, quote=True),
+        email=_esc(email),
+        error_html=error_html,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -131,6 +194,39 @@ def _err_page(heading: str, body: str, status_code: int = 400) -> HTMLResponse:
         ),
         status_code=status_code,
     )
+
+
+def _user_for_reset_token(token: str, session: Session) -> User | None:
+    """Resolve the User a reset token claims to be for, *without* verifying.
+
+    Validation happens in a second step against the user's live password_hash
+    (see :func:`verify_password_reset_token`). We peek at the subject claim
+    first to find the user, then verify; if the signature is bad both halves
+    fail.
+    """
+    try:
+        # Peek-only: disable every check. Real verification (signature, exp,
+        # audience, and the per-user fingerprint) runs in the second pass via
+        # verify_password_reset_token.
+        payload = jwt.decode(
+            token,
+            options={
+                "verify_signature": False,
+                "verify_exp": False,
+                "verify_aud": False,
+                "verify_iat": False,
+            },
+        )
+    except jwt.InvalidTokenError:
+        return None
+    subject = payload.get("sub")
+    if not subject:
+        return None
+    try:
+        user_uuid = UUID(subject)
+    except (TypeError, ValueError):
+        return None
+    return session.get(User, user_uuid)
 
 
 # ---------------------------------------------------------------------------
@@ -407,6 +503,127 @@ def build_auth_router(
         )
         hooks.fire("reject", user)
         return _ok_page("Rejected", f"{user.email} has been rejected and notified.")
+
+    # ----- forgot password ------------------------------------------
+    @router.post(
+        "/forgot-password",
+        response_model=ForgotPasswordResponse,
+        status_code=status.HTTP_202_ACCEPTED,
+    )
+    @_limit(config.ratelimit_password_reset)
+    async def forgot_password(
+        request: Request,
+        response: Response,  # noqa: ARG001 — slowapi injects rate-limit headers
+        body: ForgotPasswordRequest,
+        session: Session = Depends(get_session),
+    ) -> ForgotPasswordResponse:
+        # Always return 202 regardless of whether the email exists, so the
+        # endpoint can't be used to discover which addresses are registered.
+        ip = client_ip(request, config)
+        user = session.exec(select(User).where(User.email == body.email)).first()
+        if user is None:
+            log_event(
+                "password_reset.request",
+                email=body.email,
+                ip=ip,
+                success=False,
+                extra={"reason": "unknown_email"},
+            )
+            return ForgotPasswordResponse()
+
+        reset_token = create_password_reset_token(user.id, user.password_hash, config)
+        reset_url = f"{config.app_url.rstrip('/')}{prefix}/reset/{reset_token}"
+        _safe_send(email, templates.password_reset(user, reset_url, config))
+        log_event(
+            "password_reset.request",
+            user_id=str(user.id),
+            email=user.email,
+            ip=ip,
+        )
+        return ForgotPasswordResponse()
+
+    # ----- reset form (GET) -----------------------------------------
+    @router.get("/reset/{token}", response_class=HTMLResponse)
+    async def reset_form(
+        request: Request,  # noqa: ARG001 — kept for symmetry with POST
+        token: str,
+        session: Session = Depends(get_session),
+    ) -> HTMLResponse:
+        # We need the user to validate the token (the fingerprint check needs
+        # their current password_hash). Decode without verification first to
+        # extract the subject, then verify against the live hash.
+        user = _user_for_reset_token(token, session)
+        if user is None:
+            return _err_page(
+                "Link invalid or expired",
+                "Request a new password-reset email and try again.",
+                status_code=400,
+            )
+        try:
+            verify_password_reset_token(token, user.password_hash, config)
+        except InvalidPasswordResetToken as exc:
+            return _err_page("Link invalid or expired", str(exc), status_code=400)
+        return HTMLResponse(_render_reset_form(f"{prefix}/reset/{token}", user.email))
+
+    # ----- reset submit (POST) --------------------------------------
+    @router.post("/reset/{token}", response_class=HTMLResponse)
+    async def reset_submit(
+        request: Request,
+        token: str,
+        password: str = Form(..., min_length=8, max_length=128),
+        confirm: str = Form(..., min_length=8, max_length=128),
+        session: Session = Depends(get_session),
+    ) -> HTMLResponse:
+        ip = client_ip(request, config)
+        user = _user_for_reset_token(token, session)
+        if user is None:
+            log_event(
+                "password_reset.fail",
+                ip=ip,
+                success=False,
+                extra={"reason": "unknown_user"},
+            )
+            return _err_page("Link invalid or expired", "Request a new email.", 400)
+
+        try:
+            verify_password_reset_token(token, user.password_hash, config)
+        except InvalidPasswordResetToken as exc:
+            log_event(
+                "password_reset.fail",
+                user_id=str(user.id),
+                email=user.email,
+                ip=ip,
+                success=False,
+                extra={"reason": "invalid_token"},
+            )
+            return _err_page("Link invalid or expired", str(exc), 400)
+
+        if password != confirm:
+            return HTMLResponse(
+                _render_reset_form(
+                    f"{prefix}/reset/{token}",
+                    user.email,
+                    error="Passwords didn't match.",
+                ),
+                status_code=400,
+            )
+
+        user.password_hash = hash_password(password)
+        session.add(user)
+        session.commit()
+        # Rotating the hash invalidates this token and any other outstanding
+        # reset links for the same user. No state to clean up.
+
+        log_event(
+            "password_reset.success",
+            user_id=str(user.id),
+            email=user.email,
+            ip=ip,
+        )
+        return _ok_page(
+            "Password updated",
+            f"{user.email} can now sign in with the new password.",
+        )
 
     # ----- me --------------------------------------------------------
     @router.get("/me", response_model=UserPublic)
