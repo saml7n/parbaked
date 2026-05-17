@@ -25,6 +25,7 @@ from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailTransport
 from parbaked.email.templates import Templates
 from parbaked.hooks import Hooks
+from parbaked.logging import log_event
 
 _basic = HTTPBasic()
 
@@ -198,6 +199,9 @@ def build_admin_router(
             # Email failures shouldn't block an approval — the user is active.
             with contextlib.suppress(Exception):
                 email.send(templates.user_approved(user, login_url, config))
+            log_event(
+                "approve", user_id=str(user.id), email=user.email, extra={"via": "dashboard"}
+            )
             hooks.fire("approve", user)
         return RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
 
@@ -215,6 +219,9 @@ def build_admin_router(
             session.refresh(user)
             with contextlib.suppress(Exception):
                 email.send(templates.user_rejected(user, config))
+            log_event(
+                "reject", user_id=str(user.id), email=user.email, extra={"via": "dashboard"}
+            )
             hooks.fire("reject", user)
         return RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
 
