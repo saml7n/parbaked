@@ -47,6 +47,7 @@ if (params.get('error')) {
   err.textContent = ({
     'google_cancelled': 'Google sign-in was cancelled.',
     'pending_approval': 'Your account is awaiting admin approval.',
+    'account_rejected': 'Your account was not approved.',
   })[params.get('error')] || params.get('error');
   err.classList.remove('hidden');
 }

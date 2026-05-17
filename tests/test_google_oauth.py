@@ -271,6 +271,38 @@ def test_callback_missing_code_is_400(setup) -> None:
 # -------------------- approval gate still applies --------------------
 
 
+def test_callback_rejected_user_gets_account_rejected_error(setup) -> None:
+    """Rejected users should NOT see the misleading 'pending_approval' message.
+
+    Caught by Devin Review on PR #57. The password login path correctly
+    distinguishes pending vs rejected; Google must too.
+    """
+    from sqlmodel import Session
+
+    client, pb, _ = setup
+    with Session(pb.engine) as s:
+        s.add(User(
+            email="rejected@example.com",
+            name="Reject",
+            password_hash="",
+            status=UserStatus.rejected,
+            google_sub="100000000000000000099",
+        ))
+        s.commit()
+
+    with patch("parbaked.auth.google._http_post_form") as mock_post, \
+         patch("parbaked.auth.google._verify_id_token") as mock_verify:
+        mock_post.return_value = _fake_google_token_response("fake.id.token")
+        mock_verify.return_value = _fake_google_claims(
+            sub="100000000000000000099", email="rejected@example.com"
+        )
+        r = _do_callback(client)
+
+    assert r.status_code == 302
+    assert "account_rejected" in r.headers["location"]
+    assert "pending_approval" not in r.headers["location"]
+
+
 def test_callback_does_not_bypass_approval_gate_for_new_users(setup) -> None:
     """New Google signup → status=pending → redirect to login, NOT token."""
     from sqlmodel import Session, select

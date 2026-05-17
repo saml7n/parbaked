@@ -326,17 +326,23 @@ def build_google_router(
             session.commit()
             session.refresh(user)
 
-        # Approval gate stops the JWT mint for non-active users — they get
-        # redirected to the login page where the existing logic will tell
-        # them their account is pending / rejected.
+        # Approval gate stops the JWT mint for non-active users. Match the
+        # password-login behaviour from auth/router.py:393-416 — surface
+        # pending vs rejected separately so the user gets an accurate
+        # message, not the misleading "awaiting approval" for a rejection.
         if user.status != UserStatus.active:
+            reason = (
+                "account_rejected"
+                if user.status == UserStatus.rejected
+                else "pending_approval"
+            )
             log_event(
-                "google.callback.pending",
+                f"google.callback.{user.status.value}",
                 user_id=str(user.id),
                 email=user.email,
                 ip=ip,
             )
-            return _redirect_to_login(config, error="pending_approval")
+            return _redirect_to_login(config, error=reason)
 
         token = create_jwt(user.id, user.email, user.name, config)
         log_event(
