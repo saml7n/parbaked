@@ -83,6 +83,17 @@ class ParbakedConfig(BaseSettings):
         ),
     )
 
+    # ---- Logging --------------------------------------------------------
+    log_format: str = Field(
+        default="text",
+        description=(
+            "Audit-log format. ``json`` emits one JSON object per line, ready "
+            "for shipping to CloudWatch / Datadog / Logflare / fly.io's log "
+            "shipper. Anything else (default ``text``) prints human-readable "
+            "lines for dev terminals. Env var: ``PARBAKED_LOG_FORMAT``."
+        ),
+    )
+
     # ---- Networking / proxy ---------------------------------------------
     trust_proxy_headers: bool = Field(
         default=True,

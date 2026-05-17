@@ -3,9 +3,9 @@
 Commands:
 
 - ``parbaked new <name>`` — scaffold a complete runnable PoC (FastAPI +
-  Jinja templates + Parbaked, ready for ``make dev``).
-- ``parbaked init`` — drop a ``.env.example`` and print the integration snippet
-  for an *existing* FastAPI project.
+  Jinja templates + Parbaked, ready for ``parbaked dev``).
+- ``parbaked dev`` / ``tunnel`` / ``deploy`` / ``logs`` / ``secrets`` — dev
+  and deploy entry points.
 - ``parbaked version`` — print the installed version.
 """
 
@@ -31,22 +31,6 @@ app = typer.Typer(
 app.add_typer(users_app, name="users", help="Inspect and manage users.")
 app.add_typer(admin_app, name="admin", help="Admin operations.")
 app.add_typer(email_app, name="email", help="Set up real email delivery.")
-
-
-_INTEGRATION_SNIPPET = """\
-# main.py — drop this into your FastAPI app
-
-from fastapi import FastAPI
-from parbaked import Parbaked
-
-app = FastAPI()
-parbaked = Parbaked(app)  # ← that's literally it for dev
-
-# Protect your own routes
-@app.get("/profile")
-def profile(user = Depends(parbaked.current_user)):
-    return {"email": user.email}
-"""
 
 
 def _starter_templates_dir() -> Path:
@@ -146,31 +130,6 @@ def new(
         "The terminal banner will show your admin password — use it at"
         " /auth/admin to approve yourself."
     )
-
-
-@app.command()
-def init(
-    target: Path = typer.Argument(Path("."), help="Project directory to scaffold into"),
-    force: bool = typer.Option(False, "--force", "-f", help="Overwrite existing files"),
-) -> None:
-    """Print the 5-line integration snippet for an existing FastAPI app.
-
-    For a brand-new project, use ``parbaked new <name>`` instead — it scaffolds
-    a complete runnable app rather than just a snippet.
-    """
-    target = target.resolve()
-    if not target.exists():
-        typer.echo(f"✗ {target} does not exist", err=True)
-        raise typer.Exit(1)
-
-    typer.echo("─" * 60)
-    typer.echo("Drop this into your FastAPI app:")
-    typer.echo("─" * 60)
-    typer.echo(_INTEGRATION_SNIPPET)
-    typer.echo("")
-    typer.echo("On first run, parbaked auto-generates secrets and writes")
-    typer.echo(".parbaked.json — add it to your .gitignore. The terminal banner")
-    typer.echo("will show your admin password and dashboard URL.")
 
 
 @app.command()
