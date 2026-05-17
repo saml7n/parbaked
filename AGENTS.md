@@ -25,7 +25,9 @@ This single line:
   - `GET /auth/admin/login` / `POST /auth/admin/login` — admin sign-in form, sets a signed HttpOnly cookie (12h)
   - `GET /auth/admin` — pending/active/rejected dashboard, gated by the admin cookie
   - `POST /auth/admin/logout` — clears the cookie
-- Wires slowapi rate limiting (5/min signup, 10/min login, 100/min global by default).
+  - `POST /auth/forgot-password` — always returns 202 (no email enumeration); emails a magic link if the address is on file
+  - `GET /auth/reset/{token}` / `POST /auth/reset/{token}` — set a new password (token bound to current `password_hash`, so use-once)
+- Wires slowapi rate limiting (5/min signup, 10/min login, 3/min forgot-password, 100/min global by default).
 - Prints a startup banner showing the admin URL + password.
 
 ## Protecting your own routes
