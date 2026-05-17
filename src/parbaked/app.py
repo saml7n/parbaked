@@ -116,34 +116,9 @@ class Parbaked:
         if engine is not None:
             self.engine = engine
         else:
-            # Precedence: explicit kwarg > config.database_url (TOML or
-            # PARBAKED_DATABASE_URL env) > legacy DATABASE_URL > default.
-            # The legacy DATABASE_URL path is back-compat for v0.7/v0.8;
-            # v1.0 drops it. We log a one-time hint when it's the active
-            # source so operators see the migration prompt.
-            #
-            # ``model_fields_set`` tells us which fields were provided by
-            # SOME source (env, .env, TOML) vs left at default. Without
-            # this, a user explicitly setting ``database_url`` to the
-            # default value would still trigger the legacy fallback —
-            # exactly the schema-mixing footgun this PR removes.
-            db_url_explicitly_set = "database_url" in self.config.model_fields_set
-            using_legacy = (
-                database_url is None
-                and not db_url_explicitly_set
-                and os.getenv("DATABASE_URL")
-            )
-            if using_legacy:
-                url = os.getenv("DATABASE_URL")
-                logging.getLogger("parbaked").info(
-                    "Using legacy DATABASE_URL=%s for parbaked tables. v1.0 "
-                    "will drop this fallback — set `database_url` in "
-                    "parbaked.toml (or the PARBAKED_DATABASE_URL env var) "
-                    "to make it explicit.",
-                    url,
-                )
-            else:
-                url = database_url or self.config.database_url
+            # Precedence: explicit kwarg > config.database_url
+            # (TOML / .env / PARBAKED_DATABASE_URL) > built-in default.
+            url = database_url or self.config.database_url
             connect_args = (
                 {"check_same_thread": False} if url.startswith("sqlite") else {}
             )
