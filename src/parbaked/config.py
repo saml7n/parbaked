@@ -7,8 +7,12 @@ explicit ``ParbakedConfig`` instance into :func:`build_auth_router`.
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import EmailStr, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+Environment = Literal["development", "production"]
 
 
 class ParbakedConfig(BaseSettings):
@@ -17,6 +21,20 @@ class ParbakedConfig(BaseSettings):
         env_file=".env",
         extra="ignore",
         case_sensitive=False,
+    )
+
+    # ---- Environment ----------------------------------------------------
+    env: Environment = Field(
+        default="development",
+        description=(
+            "Deployment environment. Defaults to ``development`` — auto-"
+            "generates secrets, prints them in the banner, no extra guard"
+            "rails. Set ``PARBAKED_ENV=production`` and parbaked refuses "
+            "to start if any required secret was auto-generated (rather "
+            "than provided via env), warns loudly if it detects more than "
+            "one worker / instance, and suppresses the admin password in "
+            "the banner."
+        ),
     )
 
     # ---- Branding -------------------------------------------------------
