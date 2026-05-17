@@ -48,7 +48,8 @@ def make_current_user(
         try:
             payload = decode_jwt(creds.credentials, config)
             user_id = UUID(payload["sub"])
-        except (InvalidTokenError, KeyError, ValueError) as exc:
+            issued_at = int(payload["iat"])
+        except (InvalidTokenError, KeyError, ValueError, TypeError) as exc:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token"
             ) from exc
@@ -58,6 +59,23 @@ def make_current_user(
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED, detail="User no longer exists"
             )
+
+        # Token revocation: if the user's ``revoked_at`` is at or after this
+        # token's ``iat``, the token was minted before the revocation event
+        # (admin reject, password reset, future "log out everywhere" button)
+        # and must be refused. SQLite returns naive datetimes — treat any
+        # missing tzinfo as UTC, which is how we always write them.
+        if user.revoked_at is not None:
+            rev = user.revoked_at
+            if rev.tzinfo is None:
+                from datetime import UTC
+                rev = rev.replace(tzinfo=UTC)
+            if rev.timestamp() >= issued_at:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Session was revoked — sign in again.",
+                )
+
         if user.status != UserStatus.active:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN, detail=f"Account is {user.status.value}"
