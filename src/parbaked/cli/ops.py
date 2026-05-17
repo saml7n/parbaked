@@ -77,23 +77,6 @@ def _user_set_app_url() -> bool:
     return False
 
 
-def _kernel_mode_signals_present() -> bool:
-    """True iff the cwd looks like a v0.9+ kernel-runtime project.
-
-    Both signals must be present:
-
-    - ``parbaked.toml`` — config exists, so ``ParbakedConfig`` knows where
-      to look
-    - ``routes/`` directory — the user has actually moved to convention-
-      based routing (vs. a v0.7/v0.8 project that has parbaked.toml from
-      ``parbaked new`` but still uses ``main.py`` + ``Parbaked(app)``)
-
-    Requiring both means we never accidentally double-install Parbaked
-    on a legacy project that's mid-migration.
-    """
-    return Path("parbaked.toml").exists() and Path("routes").is_dir()
-
-
 def dev(
     port: int = typer.Option(8000, "--port", "-p", help="Port to bind"),
     host: str = typer.Option(
@@ -106,9 +89,8 @@ def dev(
         "--app",
         help=(
             "ASGI app spec — ``module:variable``. Defaults to "
-            "``parbaked.runtime:create_app`` (kernel mode) when "
-            "``parbaked.toml`` and ``routes/`` are present; otherwise "
-            "falls back to ``main:app`` (legacy library mode)."
+            "``parbaked.runtime:create_app`` (the kernel runtime). "
+            "Override only for unusual layouts."
         ),
     ),
     reload: bool = typer.Option(
@@ -116,15 +98,20 @@ def dev(
     ),
 ) -> None:
     """Run the app locally with uvicorn auto-reload."""
-    # Mode detection. Explicit --app always wins; otherwise we auto-pick
-    # kernel runtime when the signals are unambiguous.
+    # Kernel runtime is the canonical entry point. An explicit ``--app``
+    # override is the only way to point uvicorn at something else.
     factory = False
     if app is None:
-        if _kernel_mode_signals_present():
-            app = "parbaked.runtime:create_app"
-            factory = True
-        else:
-            app = "main:app"
+        if not Path("parbaked.toml").exists():
+            typer.echo(
+                "✗ No parbaked.toml in this directory.\n"
+                "  Run `parbaked new <name>` to scaffold a project, "
+                "or cd into one.",
+                err=True,
+            )
+            raise typer.Exit(1)
+        app = "parbaked.runtime:create_app"
+        factory = True
 
     cmd = ["uvicorn", app, "--port", str(port), "--host", host]
     if factory:

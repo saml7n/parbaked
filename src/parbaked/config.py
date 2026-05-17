@@ -191,10 +191,7 @@ class ParbakedConfig(BaseSettings):
             "engine; technically other SQLAlchemy URLs work but they are "
             "unsupported (no docs, no test matrix). TOML key: "
             "``database_url`` (the file is already called parbaked.toml so "
-            "no prefix needed). Env var: ``PARBAKED_DATABASE_URL``. The "
-            "legacy ``DATABASE_URL`` env var (used by v0.7/v0.8) is still "
-            "honoured as a fallback for one release — set this field to "
-            "make the intent explicit."
+            "no prefix needed). Env var: ``PARBAKED_DATABASE_URL``."
         ),
     )
 

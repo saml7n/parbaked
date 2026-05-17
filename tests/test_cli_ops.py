@@ -55,6 +55,7 @@ def test_dev_help_documents_flags(runner) -> None:
 
 
 def test_dev_builds_uvicorn_argv(runner) -> None:
+    """Explicit --app pins the ASGI app spec; we just check the argv shape."""
     captured: dict = {}
 
     def fake_which(name: str) -> str | None:
@@ -68,7 +69,9 @@ def test_dev_builds_uvicorn_argv(runner) -> None:
 
     with patch("parbaked.cli.ops.shutil.which", side_effect=fake_which), \
          patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
-        result = runner.invoke(app, ["dev", "--port", "9000", "--host", "0.0.0.0"])
+        result = runner.invoke(
+            app, ["dev", "--app", "main:app", "--port", "9000", "--host", "0.0.0.0"]
+        )
     assert result.exit_code == 0
     assert captured["cmd"][:5] == ["uvicorn", "main:app", "--port", "9000", "--host"]
     assert "0.0.0.0" in captured["cmd"]
@@ -86,7 +89,7 @@ def test_dev_disables_reload_when_no_reload_passed(runner) -> None:
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
          patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
-        result = runner.invoke(app, ["dev", "--no-reload"])
+        result = runner.invoke(app, ["dev", "--app", "main:app", "--no-reload"])
     assert result.exit_code == 0
     assert "--reload" not in captured["cmd"]
 
@@ -106,7 +109,7 @@ def test_dev_falls_back_to_uv_run_when_uvicorn_not_on_path(runner) -> None:
 
     with patch("parbaked.cli.ops.shutil.which", side_effect=fake_which), \
          patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
-        result = runner.invoke(app, ["dev"])
+        result = runner.invoke(app, ["dev", "--app", "main:app"])
     assert result.exit_code == 0
     assert captured["cmd"][:3] == ["uv", "run", "uvicorn"]
 
@@ -123,8 +126,7 @@ def test_dev_uses_kernel_runtime_when_signals_present(
     runner, tmp_path, monkeypatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "parbaked.toml").write_text('app_name = "demo"\n')
-    (tmp_path / "routes").mkdir()
+    _kernel_project(tmp_path)
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
          patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
@@ -136,35 +138,19 @@ def test_dev_uses_kernel_runtime_when_signals_present(
     assert "parbaked.toml" in captured["cmd"]
 
 
-def test_dev_legacy_mode_without_parbaked_toml(
+def test_dev_without_parbaked_toml_errors_with_scaffold_hint(
     runner, tmp_path, monkeypatch
 ) -> None:
+    """No `parbaked.toml` → not a parbaked project → exit 1 with a clear
+    pointer at `parbaked new`. No silent fallback to `main:app`; the
+    kernel runtime is the only runtime."""
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "routes").mkdir()  # routes/ alone is not enough
-    captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+         patch("parbaked.cli.ops.subprocess.run") as run_mock:
         result = runner.invoke(app, ["dev"])
-    assert result.exit_code == 0
-    assert "main:app" in captured["cmd"]
-    assert "--factory" not in captured["cmd"]
-
-
-def test_dev_legacy_mode_without_routes_dir(
-    runner, tmp_path, monkeypatch
-) -> None:
-    """parbaked.toml from `parbaked new` alone shouldn't flip a legacy
-    project (main.py + Parbaked(app)) into kernel mode — that would
-    double-install Parbaked."""
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / "parbaked.toml").write_text('app_name = "demo"\n')
-    captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
-        result = runner.invoke(app, ["dev"])
-    assert result.exit_code == 0
-    assert "main:app" in captured["cmd"]
-    assert "parbaked.runtime:create_app" not in captured["cmd"]
+    assert result.exit_code == 1
+    assert "parbaked new" in result.output
+    assert run_mock.call_count == 0  # never invoked uvicorn
 
 
 def test_dev_explicit_app_override_wins_over_kernel_signals(
@@ -172,8 +158,7 @@ def test_dev_explicit_app_override_wins_over_kernel_signals(
 ) -> None:
     """``--app main:app`` is the explicit escape hatch — never overridden."""
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "parbaked.toml").write_text("")
-    (tmp_path / "routes").mkdir()
+    _kernel_project(tmp_path)
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
          patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
@@ -203,8 +188,23 @@ def _capture_run(captured: dict):
     return fake_run
 
 
+def _kernel_project(tmp_path):
+    """Create the two files `parbaked dev` needs to consider the cwd a project.
+
+    Without these, `parbaked dev` errors with "no parbaked.toml" before it ever
+    builds the uvicorn argv — and we'd be testing the wrong thing in the
+    app_url-injection tests below. Idempotent: leaves an existing
+    parbaked.toml alone so tests with their own config aren't clobbered.
+    """
+    toml = tmp_path / "parbaked.toml"
+    if not toml.exists():
+        toml.write_text('app_name = "demo"\n')
+    (tmp_path / "routes").mkdir(exist_ok=True)
+
+
 def test_dev_injects_app_url_with_default_port(runner, tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
     monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
@@ -216,6 +216,7 @@ def test_dev_injects_app_url_with_default_port(runner, tmp_path, monkeypatch) ->
 
 def test_dev_injects_app_url_with_custom_port(runner, tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
     monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
@@ -230,6 +231,7 @@ def test_dev_normalises_lan_host_to_localhost(runner, tmp_path, monkeypatch) -> 
     # has to be localhost (or 127.0.0.1) — 0.0.0.0 isn't routable in a
     # browser. Make sure we substitute.
     monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
     monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
@@ -241,6 +243,7 @@ def test_dev_normalises_lan_host_to_localhost(runner, tmp_path, monkeypatch) -> 
 
 def test_dev_respects_existing_env_var(runner, tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
     monkeypatch.setenv("PARBAKED_APP_URL", "https://prod.example.com")
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
@@ -256,6 +259,7 @@ def test_dev_respects_dotenv_with_export_prefix(runner, tmp_path, monkeypatch) -
     # ``export`` prefix on .env lines. Without stripping it our key match
     # would fail and we'd silently clobber the user's intended app_url.
     monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
     monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
     (tmp_path / ".env").write_text(
         "export PARBAKED_APP_URL=https://tunnel.trycloudflare.com\n"
@@ -270,6 +274,7 @@ def test_dev_respects_dotenv_with_export_prefix(runner, tmp_path, monkeypatch) -
 
 def test_dev_respects_dotenv_file(runner, tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
     monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
     (tmp_path / ".env").write_text(
         "# comment line\n"
@@ -287,6 +292,7 @@ def test_dev_respects_dotenv_file(runner, tmp_path, monkeypatch) -> None:
 
 def test_dev_respects_parbaked_toml(runner, tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
     monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
     (tmp_path / "parbaked.toml").write_text(
         'app_name = "demo"\n'
@@ -304,6 +310,7 @@ def test_dev_dotenv_without_app_url_does_not_block_injection(runner, tmp_path, m
     # A .env file that doesn't mention PARBAKED_APP_URL should NOT prevent
     # us injecting — the file-existence check must be key-specific.
     monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
     monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
     (tmp_path / ".env").write_text("PARBAKED_RESEND_KEY=re_xxx\n")
     captured: dict = {}
@@ -319,6 +326,7 @@ def test_dev_malformed_toml_does_not_crash(runner, tmp_path, monkeypatch) -> Non
     # it as "no override set" and inject. Pydantic-settings will surface
     # the real TOML error when it tries to parse it in the subprocess.
     monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
     monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
     (tmp_path / "parbaked.toml").write_text("this is = not valid toml = at all\n")
     captured: dict = {}
@@ -383,6 +391,7 @@ def test_deploy_invokes_fly_deploy(runner, tmp_path, monkeypatch) -> None:
     is a thin pass-through to ``fly deploy``. The v1.0 generate-into-build-dir
     path lives in ``test_deploy_gen.py``."""
     monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
     (tmp_path / "Dockerfile").write_text("FROM python:3.12-slim\n")
     captured: dict = {}
 
