@@ -43,7 +43,13 @@ def setup(tmp_path: Path):
         email=ConsoleEmail(buffer=buf),
         banner=False,
     )
-    return TestClient(app)
+    client = TestClient(app)
+    # Cookie-based admin auth: log in once so subsequent requests have the cookie.
+    r = client.post(
+        "/auth/admin/login", data={"password": "testadmin"}, follow_redirects=False
+    )
+    assert r.status_code == 303
+    return client
 
 
 # -------------------- admin dashboard --------------------
@@ -62,7 +68,7 @@ def test_admin_dashboard_escapes_user_name(setup) -> None:
     db_path = re.search(r"sqlite:///(.+)", str(client.app.state.limiter._key_func.__module__))  # noqa
     # Simpler: fetch user via dashboard query directly through the API. Just
     # verify the row in admin HTML; let's first make a verified user.
-    body = client.get("/auth/admin", auth=("admin", "testadmin")).text
+    body = client.get("/auth/admin").text
     # Even unverified, the user's name shouldn't appear unescaped anywhere
     assert "<script>alert" not in body
     # Note: the unverified count is shown in the header but no individual name.
@@ -70,7 +76,7 @@ def test_admin_dashboard_escapes_user_name(setup) -> None:
 
 def test_admin_dashboard_escapes_app_name(setup) -> None:
     client = setup
-    body = client.get("/auth/admin", auth=("admin", "testadmin")).text
+    body = client.get("/auth/admin").text
     # app_name was set to the injection payload — must be escaped in the dashboard
     assert "<script>alert" not in body
     assert "&lt;script&gt;" in body
@@ -103,12 +109,11 @@ def test_admin_dashboard_pending_row_escapes_user_name(setup, tmp_path: Path) ->
     # safety net to set email_verified_at.
     r = client.post(
         f"/auth/admin/{user_id}/approve",
-        auth=("admin", "testadmin"),
         follow_redirects=False,
     )
     assert r.status_code == 303
     # User is now active — they show in the Active table, not Pending. Still must be escaped.
-    body = client.get("/auth/admin", auth=("admin", "testadmin")).text
+    body = client.get("/auth/admin").text
     assert "<script>alert" not in body
     assert "&lt;script&gt;" in body
 

@@ -22,7 +22,9 @@ This single line:
   - `POST /auth/login` — returns a JWT for `active` users
   - `GET /auth/approve/{token}` / `GET /auth/reject/{token}` — admin magic links from the approval email
   - `GET /auth/me` — returns the current authenticated user
-  - `GET /auth/admin` — HTTP-basic-auth-gated dashboard for approvals
+  - `GET /auth/admin/login` / `POST /auth/admin/login` — admin sign-in form, sets a signed HttpOnly cookie (12h)
+  - `GET /auth/admin` — pending/active/rejected dashboard, gated by the admin cookie
+  - `POST /auth/admin/logout` — clears the cookie
 - Wires slowapi rate limiting (5/min signup, 10/min login, 100/min global by default).
 - Prints a startup banner showing the admin URL + password.
 
@@ -150,7 +152,7 @@ Lower-level building blocks (only if you're customising — usually you don't ne
 
 - **DON'T put `.parbaked.json` in git.** It contains your auto-generated secrets. `parbaked new` writes `.gitignore` to exclude it; if you're integrating into an existing project, add it yourself.
 
-- **DON'T expose `/auth/admin` over plain HTTP in production.** The admin password goes over the wire on every request (HTTP basic auth). HTTPS is non-negotiable for that route — fly.io / Cloudflare do this for you.
+- **DON'T expose `/auth/admin` over plain HTTP in production.** The admin password is submitted via a form, sent in the request body. HTTPS is non-negotiable. fly.io / Cloudflare give you this automatically.
 
 - **DON'T set `PARBAKED_EMAIL_TRANSPORT=smtp` without `SMTP_HOST`.** parbaked will raise a clear error at startup, but you can save a round-trip by checking.
 
@@ -162,7 +164,7 @@ Lower-level building blocks (only if you're customising — usually you don't ne
 |---|---|---|
 | `SMTPEmail requires PARBAKED_SMTP_HOST` (at startup) | You set `EMAIL_TRANSPORT=smtp` without `SMTP_HOST` | Set the SMTP_* vars, or unset EMAIL_TRANSPORT (defaults to `console`) |
 | `403 "Email not yet verified — check your inbox for the verification link"` (on login) | User hasn't clicked their verify link | The verify URL is in the email log (console transport) or their inbox (smtp). It's also re-mintable via the admin dashboard if you approve them directly. |
-| `403 "Account awaiting approval"` (on login) | User verified but admin hasn't approved | Visit `/auth/admin` (basic auth: `admin` / password from `.parbaked.json` or `PARBAKED_ADMIN_PASSWORD`), or click the approve link in the admin email. |
+| `403 "Account awaiting approval"` (on login) | User verified but admin hasn't approved | Visit `/auth/admin/login`, sign in with the password from `.parbaked.json` or `PARBAKED_ADMIN_PASSWORD`, then click Approve in the dashboard. Or click the approve link in the admin email. |
 | `403 "Account not approved"` (on login) | Admin clicked reject | This is intentional. To reverse, you currently need to flip the row in the DB. (Admin "un-reject" is on the roadmap.) |
 | `400 "Link invalid or expired"` (clicking a magic link) | Token signature didn't match (secret changed?) or it expired | Magic links live for `PARBAKED_APPROVAL_TOKEN_EXPIRY_HOURS` (default 72h). If secrets were regenerated, old links die. The admin dashboard always works as a backup. |
 | `409 "An account with that email is already registered or pending"` (on signup) | Email is taken | Generic message by design — no enumeration leak. If user genuinely forgot they signed up, they need to use forgot-password (roadmap) or the admin needs to delete the row. |

@@ -97,19 +97,15 @@ def test_login_success_emits_audit_event(setup, caplog) -> None:
     show = client.get(_verify_path(buf))
     assert show.status_code == 200
 
-    # Approve via dashboard
+    # Approve via dashboard — sign in as admin first
+    client.post("/auth/admin/login", data={"password": "testadmin"}, follow_redirects=False)
     body = buf.getvalue()
     user_id_match = re.search(r"/auth/admin/([0-9a-f-]{36})/approve", body)
-    # Fall back: enumerate admin dashboard
     if user_id_match is None:
-        page = client.get("/auth/admin", auth=("admin", "testadmin")).text
+        page = client.get("/auth/admin").text
         user_id_match = re.search(r"/auth/admin/([0-9a-f-]{36})/approve", page)
     user_id = user_id_match.group(1)
-    client.post(
-        f"/auth/admin/{user_id}/approve",
-        auth=("admin", "testadmin"),
-        follow_redirects=False,
-    )
+    client.post(f"/auth/admin/{user_id}/approve", follow_redirects=False)
 
     with caplog.at_level(logging.INFO, logger="parbaked.audit"):
         r = client.post(

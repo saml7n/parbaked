@@ -1,45 +1,41 @@
 """Admin dashboard router.
 
-A single HTML page at ``/auth/admin`` showing pending / active / rejected
-users with approve / reject buttons. Gated by HTTP Basic Auth (username
-``admin``, password from :class:`Parbaked`). Works even with no email
-configured — that's the whole point of having a web UI alongside the
-magic-link flow.
+A login form at ``/auth/admin/login`` issues a signed cookie. The cookie
+gates ``/auth/admin`` (the pending / active / rejected dashboard) and the
+``approve`` / ``reject`` action endpoints. The session lives in an HttpOnly,
+SameSite=Lax cookie; lifetime is 12 hours.
+
+Works even with no email configured — that's the whole point of having a web
+UI alongside the magic-link flow.
 """
 
 from __future__ import annotations
 
 import contextlib
-import secrets
+import secrets as _secrets
 from collections.abc import Callable
 from datetime import UTC, datetime
 from html import escape as _esc
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from fastapi.responses import HTMLResponse, RedirectResponse
-from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from fastapi import APIRouter, Cookie, Depends, Form, HTTPException, Request, status
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from sqlmodel import Session, select
 
 from parbaked.auth.models import User, UserStatus
+from parbaked.auth.tokens import (
+    InvalidAdminSession,
+    create_admin_session_token,
+    verify_admin_session_token,
+)
 from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailTransport
 from parbaked.email.templates import Templates
 from parbaked.hooks import Hooks
 from parbaked.logging import log_event
 
-_basic = HTTPBasic()
-
-
-def _check_admin(creds: HTTPBasicCredentials, admin_password: str) -> None:
-    correct_user = secrets.compare_digest(creds.username, "admin")
-    correct_pass = secrets.compare_digest(creds.password, admin_password)
-    if not (correct_user and correct_pass):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid admin credentials",
-            headers={"WWW-Authenticate": 'Basic realm="parbaked admin"'},
-        )
+_COOKIE_NAME = "parbaked_admin_session"
+_COOKIE_TTL_HOURS = 12
 
 
 _DASHBOARD_HTML = """\
@@ -85,6 +81,51 @@ _DASHBOARD_HTML = """\
 </body>
 </html>
 """
+
+
+_LOGIN_FORM_HTML = """\
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>parbaked admin · sign in</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+          background: #f6f7f9; color: #111; margin: 0; padding: 0;
+          min-height: 100vh; display: flex; align-items: center;
+          justify-content: center; }}
+  .card {{ background: white; padding: 32px; border-radius: 8px;
+           border: 1px solid #e5e7eb; max-width: 360px; width: 100%; }}
+  h1 {{ margin: 0 0 6px 0; font-size: 18px; }}
+  .sub {{ margin: 0 0 24px 0; font-size: 13px; color: #6b7280; }}
+  label {{ display: block; font-size: 13px; margin-bottom: 4px; color: #374151; }}
+  input {{ width: 100%; padding: 10px 12px; border: 1px solid #d1d5db;
+           border-radius: 6px; font-size: 14px; box-sizing: border-box; }}
+  button {{ width: 100%; padding: 10px; background: #111; color: white;
+            border: 0; border-radius: 6px; font-weight: 500;
+            font-size: 14px; cursor: pointer; margin-top: 16px; }}
+  .err {{ color: #b91c1c; font-size: 13px; margin: 8px 0 0 0; }}
+</style>
+</head>
+<body>
+  <form method="post" action="{action}" class="card">
+    <h1>parbaked admin</h1>
+    <p class="sub">Sign in to manage signups.</p>
+    {error_html}
+    <label for="password">Admin password</label>
+    <input id="password" name="password" type="password" autofocus required>
+    <button type="submit">Sign in</button>
+  </form>
+</body>
+</html>
+"""
+
+
+def _render_login_form(action_url: str, error: str | None = None) -> str:
+    error_html = (
+        f'<p class="err">{_esc(error)}</p>' if error else ""
+    )
+    return _LOGIN_FORM_HTML.format(action=_esc(action_url, quote=True), error_html=error_html)
 
 
 def _render_pending_row(user: User, prefix: str) -> str:
@@ -140,11 +181,79 @@ def build_admin_router(
     hooks = hooks or Hooks()
     router = APIRouter(prefix=prefix, tags=["admin"], include_in_schema=False)
     actions_prefix = prefix  # forms POST to /auth/admin/<id>/<action>
+    login_url = f"{prefix}/login"
 
-    def _auth(creds: HTTPBasicCredentials = Depends(_basic)) -> None:
-        _check_admin(creds, admin_password)
+    # Cookies are only marked Secure when the public URL is HTTPS — otherwise
+    # browsers reject the Set-Cookie on plain http://localhost dev.
+    cookie_secure = config.app_url.startswith("https://")
 
-    @router.get("", response_class=HTMLResponse, dependencies=[Depends(_auth)])
+    def _require_admin(
+        request: Request,
+        session_cookie: str | None = Cookie(default=None, alias=_COOKIE_NAME),
+    ) -> None:
+        """Check the admin session cookie. Redirect to login if missing/invalid."""
+        if session_cookie:
+            try:
+                verify_admin_session_token(session_cookie, config)
+                return
+            except InvalidAdminSession:
+                pass
+
+        # No valid cookie. For browser navigation (GET), redirect to login.
+        # For mutating actions (POST), tell the client they need to sign in.
+        if request.method == "GET":
+            raise HTTPException(
+                status_code=status.HTTP_303_SEE_OTHER,
+                headers={"Location": login_url},
+            )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Admin session expired — sign in again.",
+        )
+
+    # ----- login form ------------------------------------------------
+
+    @router.get("/login", response_class=HTMLResponse)
+    async def login_form() -> HTMLResponse:
+        return HTMLResponse(_render_login_form(login_url))
+
+    @router.post("/login")
+    async def login_submit(
+        request: Request,  # noqa: ARG001 — kept for future CSRF wiring
+        password: str = Form(...),
+    ) -> Response:
+        if not _secrets.compare_digest(password, admin_password):
+            log_event(
+                "admin.login.fail",
+                success=False,
+                extra={"reason": "bad_password"},
+            )
+            return HTMLResponse(
+                _render_login_form(login_url, error="Incorrect password."),
+                status_code=status.HTTP_401_UNAUTHORIZED,
+            )
+        token = create_admin_session_token(config, ttl_hours=_COOKIE_TTL_HOURS)
+        response = RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
+        response.set_cookie(
+            key=_COOKIE_NAME,
+            value=token,
+            max_age=_COOKIE_TTL_HOURS * 3600,
+            httponly=True,
+            secure=cookie_secure,
+            samesite="lax",
+            path=prefix,  # cookie scoped to the admin tree only
+        )
+        log_event("admin.login.success", success=True)
+        return response
+
+    @router.post("/logout")
+    async def logout() -> Response:
+        response = RedirectResponse(url=login_url, status_code=status.HTTP_303_SEE_OTHER)
+        response.delete_cookie(key=_COOKIE_NAME, path=prefix)
+        log_event("admin.logout", success=True)
+        return response
+
+    @router.get("", response_class=HTMLResponse, dependencies=[Depends(_require_admin)])
     async def dashboard(session: Session = Depends(get_session)) -> HTMLResponse:
         all_users = list(session.exec(select(User).order_by(User.created_at.desc())).all())
         # Unverified signups are deliberately hidden — they haven't proven they
@@ -184,7 +293,7 @@ def build_admin_router(
             )
         )
 
-    @router.post("/{user_id}/approve", dependencies=[Depends(_auth)])
+    @router.post("/{user_id}/approve", dependencies=[Depends(_require_admin)])
     async def approve(
         user_id: UUID, session: Session = Depends(get_session)
     ) -> RedirectResponse:
@@ -210,7 +319,7 @@ def build_admin_router(
             hooks.fire("approve", user)
         return RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
 
-    @router.post("/{user_id}/reject", dependencies=[Depends(_auth)])
+    @router.post("/{user_id}/reject", dependencies=[Depends(_require_admin)])
     async def reject(
         user_id: UUID, session: Session = Depends(get_session)
     ) -> RedirectResponse:
