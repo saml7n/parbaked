@@ -7,8 +7,10 @@ ship on Windows by default, so we don't use it anywhere — the same
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
+import tomllib
 from pathlib import Path
 
 import typer
@@ -37,6 +39,38 @@ def _run(cmd: list[str], *, env: dict[str, str] | None = None) -> int:
         return 0
 
 
+def _user_set_app_url() -> bool:
+    """True if the user has configured ``app_url`` anywhere parbaked respects.
+
+    We check env, ``.env``, and ``parbaked.toml`` because pydantic-settings
+    will load from all three. If any of them sets ``app_url``, ``parbaked
+    dev`` must not clobber it with its localhost-port default — the user
+    might be pointing at a cloudflared tunnel, a custom hostname, etc.
+    """
+    if "PARBAKED_APP_URL" in os.environ:
+        return True
+    env_file = Path(".env")
+    if env_file.exists():
+        try:
+            for raw in env_file.read_text().splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                key = line.split("=", 1)[0].strip()
+                if key == "PARBAKED_APP_URL":
+                    return True
+        except OSError:
+            pass
+    toml_file = Path("parbaked.toml")
+    if toml_file.exists():
+        try:
+            if "app_url" in tomllib.loads(toml_file.read_text()):
+                return True
+        except (OSError, tomllib.TOMLDecodeError):
+            pass
+    return False
+
+
 def dev(
     port: int = typer.Option(8000, "--port", "-p", help="Port to bind"),
     host: str = typer.Option(
@@ -62,7 +96,17 @@ def dev(
         if shutil.which("uv") is None:
             _require("uvicorn", "Install with: pip install uvicorn (or use uv)")
         cmd = ["uv", "run", *cmd]
-    raise typer.Exit(_run(cmd))
+    # Sync app_url to the bind port so the boot banner + magic-link emails
+    # point at the actual server. Without this, `parbaked dev --port 8765`
+    # would email links pointing at port 8000 (the config default), and the
+    # user clicking them in their terminal hits "site can't be reached."
+    # Only set when the user hasn't configured app_url elsewhere — never
+    # clobber an explicit env / .env / parbaked.toml value.
+    env = os.environ.copy()
+    if not _user_set_app_url():
+        display_host = "localhost" if host in ("127.0.0.1", "0.0.0.0") else host
+        env["PARBAKED_APP_URL"] = f"http://{display_host}:{port}"
+    raise typer.Exit(_run(cmd, env=env))
 
 
 def tunnel(
