@@ -5,7 +5,7 @@ Public API re-exports the most commonly used pieces so consumers can do:
     from parbaked import ParbakedConfig, auth_router, get_current_user
 """
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 from parbaked.app import Parbaked
 from parbaked.auth.deps import make_current_user
