@@ -56,6 +56,12 @@ def _user_set_app_url() -> bool:
                 line = raw.strip()
                 if not line or line.startswith("#"):
                     continue
+                # python-dotenv (which pydantic-settings uses) accepts an
+                # optional ``export`` prefix. Strip it before key-matching,
+                # otherwise an ``export PARBAKED_APP_URL=...`` line would
+                # silently get clobbered by our injected default.
+                if line.startswith("export "):
+                    line = line[len("export "):].lstrip()
                 key = line.split("=", 1)[0].strip()
                 if key == "PARBAKED_APP_URL":
                     return True

@@ -179,6 +179,23 @@ def test_dev_respects_existing_env_var(runner, tmp_path, monkeypatch) -> None:
     assert captured["env"]["PARBAKED_APP_URL"] == "https://prod.example.com"
 
 
+def test_dev_respects_dotenv_with_export_prefix(runner, tmp_path, monkeypatch) -> None:
+    # python-dotenv (which pydantic-settings uses) accepts an optional
+    # ``export`` prefix on .env lines. Without stripping it our key match
+    # would fail and we'd silently clobber the user's intended app_url.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
+    (tmp_path / ".env").write_text(
+        "export PARBAKED_APP_URL=https://tunnel.trycloudflare.com\n"
+    )
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev", "--port", "9000"])
+    assert result.exit_code == 0
+    assert "PARBAKED_APP_URL" not in captured["env"]
+
+
 def test_dev_respects_dotenv_file(runner, tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
