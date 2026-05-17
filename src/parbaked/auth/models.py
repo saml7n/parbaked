@@ -72,3 +72,17 @@ class User(SQLModel, table=True):
     @property
     def email_verified(self) -> bool:
         return self.email_verified_at is not None
+
+
+class SchemaVersion(SQLModel, table=True):
+    """One-row table that records the highest applied migration index (#10).
+
+    Read on every boot by :func:`parbaked.migrations.apply_migrations` —
+    cheap enough that the alternative (storing it in ``.parbaked.json`` or
+    a pragma) wasn't worth the divergence from the rest of the data model.
+    """
+
+    __tablename__ = "_parbaked_schema_version"
+
+    id: int = Field(default=1, primary_key=True)
+    version: int = Field(default=0)

@@ -167,6 +167,20 @@ class ParbakedConfig(BaseSettings):
         ),
     )
 
+    # ---- Migrations -----------------------------------------------------
+    auto_migrate: bool = Field(
+        default=True,
+        description=(
+            "When True (the default), parbaked runs pending schema "
+            "migrations against its own DB on every boot, before serving "
+            "the first request. Failed migrations refuse to boot. Set to "
+            "False to gate migrations behind ``parbaked admin migrate`` "
+            "instead — useful when you want migration changes to be a "
+            "deliberate, separate deploy step. Env var: "
+            "``PARBAKED_AUTO_MIGRATE``."
+        ),
+    )
+
     # ---- Database -------------------------------------------------------
     database_url: str = Field(
         default="sqlite:///./parbaked.db",
