@@ -94,9 +94,16 @@ def invite_admin(
     return user, claim_url
 
 
-def safe_send(email: EmailTransport, message: EmailMessage) -> None:
+def safe_send(email: EmailTransport, message: EmailMessage) -> bool:
     """Send an email best-effort. Failures are logged but never propagate
     so DB state changes and hook firings downstream of the send still happen.
+
+    Returns ``True`` if the transport accepted the message, ``False`` if it
+    raised. Callers that need to surface delivery status to a user-facing
+    response (signup #88 — "Check your inbox" lies if Resend was 403'd by
+    sandbox / rate limit / bad key) can branch on the boolean. Existing
+    callers that ignore it stay correct since the success/no-op path is
+    unchanged.
 
     Unified replacement for the prior ``_safe_send`` (auth router) and inline
     ``contextlib.suppress(Exception)`` (admin) — #36.
@@ -105,6 +112,8 @@ def safe_send(email: EmailTransport, message: EmailMessage) -> None:
         email.send(message)
     except Exception:  # noqa: BLE001 — best-effort by design
         logger.exception("Email send failed; continuing with auth flow.")
+        return False
+    return True
 
 
 def approve_user(

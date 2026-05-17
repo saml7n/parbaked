@@ -59,6 +59,12 @@ class SignupRequest(BaseModel):
 class SignupResponse(BaseModel):
     user_id: str
     status: UserStatus
+    # ``email_sent=False`` means the verification email transport raised
+    # (Resend 403, network error, bad key). The DB row still exists — the
+    # user can be approved manually — but UIs that show "Check your inbox"
+    # should branch on this and surface a "contact your admin" message
+    # instead of gaslighting the user (#88).
+    email_sent: bool = True
 
 
 class LoginRequest(BaseModel):
@@ -382,11 +388,21 @@ def build_auth_router(
         # filter out junk signups before they reach the admin queue.
         verify_token = create_verify_token(user.id, config)
         verify_url = f"{config.app_url.rstrip('/')}{prefix}/verify/{verify_token}"
-        _safe_send(email, templates.user_verify_email(user, verify_url, config))
+        email_sent = _safe_send(
+            email, templates.user_verify_email(user, verify_url, config)
+        )
 
-        log_event("signup", user_id=str(user.id), email=user.email, ip=client_ip(request, config))
+        log_event(
+            "signup",
+            user_id=str(user.id),
+            email=user.email,
+            ip=client_ip(request, config),
+            extra={"email_sent": email_sent},
+        )
         hooks.fire("signup", user)
-        return SignupResponse(user_id=str(user.id), status=user.status)
+        return SignupResponse(
+            user_id=str(user.id), status=user.status, email_sent=email_sent
+        )
 
     # ----- verify email ---------------------------------------------
     @router.get("/verify/{token}", response_class=HTMLResponse)
