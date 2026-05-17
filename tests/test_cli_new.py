@@ -111,6 +111,34 @@ def test_new_base_html_has_hidden_fallback(tmp_path: Path) -> None:
     )
 
 
+def test_new_login_page_has_forgot_password_link(tmp_path: Path) -> None:
+    """Recovery path (#85): the starter login form must link to a
+    forgot-password page, the page must exist, and the route handler
+    must be wired in main.py. parbaked's underlying
+    /auth/forgot-password endpoint already works — this just makes it
+    reachable from the rendered UI."""
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    proj = tmp_path / "myapp"
+
+    login = (proj / "templates" / "login.html").read_text()
+    assert 'href="/forgot-password"' in login
+
+    forgot = (proj / "templates" / "forgot_password.html")
+    assert forgot.exists(), "missing forgot_password.html"
+    body = forgot.read_text()
+    # The form POSTs to the parbaked endpoint (always returns 202,
+    # mirrors the no-enumeration stance on the page itself).
+    assert "/auth/forgot-password" in body
+    # "Check your inbox"-style success card lives on the same page
+    # (so users see immediate confirmation without a separate route).
+    assert 'id="sent"' in body
+
+    main_py = (proj / "main.py").read_text()
+    assert "/forgot-password" in main_py
+    assert "forgot_password.html" in main_py
+
+
 def test_new_base_html_has_auth_aware_nav(tmp_path: Path) -> None:
     """The base nav must NOT unconditionally render 'Sign up / Log in'
     when the user is already signed in (#87). The script picks
