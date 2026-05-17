@@ -24,6 +24,7 @@ from fastapi.testclient import TestClient
 from parbaked import Parbaked, ParbakedConfig
 from parbaked.auth.models import User
 from parbaked.email import ConsoleEmail
+from tests._admin_helpers import admin_login, admin_post
 
 ADMIN_PASSWORD = "testadminpass"
 
@@ -67,10 +68,8 @@ def _signup_and_approve(client: TestClient, buf: StringIO, email: str) -> str:
     user_id = r.json()["user_id"]
     verify_url = "/" + re.search(r"http://[^/]+/(auth/verify/\S+)", buf.getvalue()).group(1)
     client.get(verify_url)
-    client.post(
-        "/auth/admin/login", data={"password": ADMIN_PASSWORD}, follow_redirects=False
-    )
-    client.post(f"/auth/admin/{user_id}/approve", follow_redirects=False)
+    admin_login(client, ADMIN_PASSWORD)
+    admin_post(client, f"/auth/admin/{user_id}/approve")
     return user_id
 
 
@@ -117,7 +116,7 @@ def test_admin_reject_revokes_existing_token(setup) -> None:
     # Sleep 1s so the new revoked_at is strictly > token.iat (both are
     # second-resolution unix timestamps).
     time.sleep(1.1)
-    r = client.post(f"/auth/admin/{user_id}/reject", follow_redirects=False)
+    r = admin_post(client, f"/auth/admin/{user_id}/reject")
     assert r.status_code == 303
 
     # Token is now dead
@@ -215,7 +214,7 @@ def test_revoked_token_returns_401_with_clear_message(setup) -> None:
     user_id = _signup_and_approve(client, buf, "u@example.com")
     token = _login(client, "u@example.com")
     time.sleep(1.1)
-    client.post(f"/auth/admin/{user_id}/reject", follow_redirects=False)
+    admin_post(client, f"/auth/admin/{user_id}/reject")
 
     r = client.get("/protected", headers=_auth(token))
     assert r.status_code == 401
