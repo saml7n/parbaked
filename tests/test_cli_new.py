@@ -111,6 +111,30 @@ def test_new_base_html_has_hidden_fallback(tmp_path: Path) -> None:
     )
 
 
+def test_new_base_html_has_auth_aware_nav(tmp_path: Path) -> None:
+    """The base nav must NOT unconditionally render 'Sign up / Log in'
+    when the user is already signed in (#87). The script picks
+    ``#nav-anon`` vs ``#nav-auth`` off the ``parbaked_token`` localStorage
+    key, and exposes a logout that clears it. Both fragments start
+    hidden so neither flashes before the script runs."""
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    base = (tmp_path / "myapp" / "templates" / "base.html").read_text()
+    # Both nav fragments exist
+    assert 'id="nav-anon"' in base
+    assert 'id="nav-auth"' in base
+    # Both start hidden so we never flash the wrong state
+    assert 'id="nav-anon" class="hidden' in base
+    assert 'id="nav-auth" class="hidden' in base
+    # The script picks the right one off localStorage
+    assert "parbaked_token" in base
+    # Logout clears the token and reloads (so subsequent pages see anon nav)
+    assert 'id="nav-logout"' in base
+    assert "removeItem('parbaked_token')" in base
+    # /auth/me runs to refresh the display name AND clear stale tokens
+    assert "/auth/me" in base
+
+
 def test_new_refuses_to_overwrite_without_force(tmp_path: Path) -> None:
     target = tmp_path / "myapp"
     target.mkdir()

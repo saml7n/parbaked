@@ -17,10 +17,55 @@
     <nav class="max-w-4xl mx-auto px-4 py-3 flex items-center gap-4">
       <a href="/" class="font-semibold">{{ app_name }}</a>
       <div class="flex-1"></div>
-      <a href="/signup" class="text-sm text-gray-600 hover:text-black">Sign up</a>
-      <a href="/login" class="text-sm text-gray-600 hover:text-black">Log in</a>
+      <!-- Two side-by-side fragments. Both start hidden; the inline script
+           below picks one off localStorage *synchronously* so we never
+           flash the wrong state. If JS is disabled the nav stays empty
+           rather than lying about the user's session. -->
+      <div id="nav-anon" class="hidden items-center gap-4">
+        <a href="/signup" class="text-sm text-gray-600 hover:text-black">Sign up</a>
+        <a href="/login" class="text-sm text-gray-600 hover:text-black">Log in</a>
+      </div>
+      <div id="nav-auth" class="hidden items-center gap-4">
+        <a href="/dashboard" id="nav-username" class="text-sm text-gray-600 hover:text-black">Dashboard</a>
+        <button id="nav-logout" class="text-sm text-gray-600 hover:text-black">Sign out</button>
+      </div>
     </nav>
   </header>
+  <script>
+  // Pick anon vs authed nav synchronously off localStorage so we don't
+  // flash the wrong state. /auth/me runs after to fill in the user's
+  // name AND to revoke stale tokens (server says 401 → clear and revert).
+  // The .flex class is added manually because removing .hidden alone
+  // restores the element to its `display: block` default, which would
+  // stack the links vertically.
+  (function () {
+    const anon = document.getElementById('nav-anon');
+    const auth = document.getElementById('nav-auth');
+    const show = (el) => { el.classList.remove('hidden'); el.classList.add('flex'); };
+    const hide = (el) => { el.classList.add('hidden'); el.classList.remove('flex'); };
+    const token = localStorage.getItem('parbaked_token');
+    if (token) {
+      show(auth);
+      fetch('/auth/me', { headers: { Authorization: 'Bearer ' + token } })
+        .then(r => r.ok ? r.json() : null)
+        .then(u => {
+          if (u) {
+            document.getElementById('nav-username').textContent = u.name || u.email;
+          } else {
+            localStorage.removeItem('parbaked_token');
+            hide(auth);
+            show(anon);
+          }
+        });
+      document.getElementById('nav-logout').addEventListener('click', () => {
+        localStorage.removeItem('parbaked_token');
+        window.location = '/';
+      });
+    } else {
+      show(anon);
+    }
+  })();
+  </script>
   <main class="flex-1 max-w-4xl mx-auto px-4 py-12 w-full">
     {% block content %}{% endblock %}
   </main>
