@@ -102,6 +102,7 @@ def new(
         "gitignore.tpl": ".gitignore",
         "pyproject.toml.tpl": "pyproject.toml",
         "fly.toml.tpl": "fly.toml",
+        "parbaked.toml.tpl": "parbaked.toml",
     }
 
     for src_path in src.rglob("*"):
