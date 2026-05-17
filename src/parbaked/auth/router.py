@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
+from html import escape as _esc
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import HTMLResponse
@@ -102,12 +103,31 @@ _PAGE_SHELL = """\
 
 
 def _ok_page(heading: str, body: str) -> HTMLResponse:
-    return HTMLResponse(_PAGE_SHELL.format(title=heading, heading=heading, body=body, cls="ok"))
+    """Render the success confirmation page.
+
+    Both ``heading`` and ``body`` are HTML-escaped here so callers can pass
+    raw user data (user.email, user.name) without thinking about injection.
+    Anyone wanting actual markup must build their own response.
+    """
+    return HTMLResponse(
+        _PAGE_SHELL.format(
+            title=_esc(heading),
+            heading=_esc(heading),
+            body=_esc(body),
+            cls="ok",
+        )
+    )
 
 
 def _err_page(heading: str, body: str, status_code: int = 400) -> HTMLResponse:
+    """Render the error page. Same escaping contract as :func:`_ok_page`."""
     return HTMLResponse(
-        _PAGE_SHELL.format(title=heading, heading=heading, body=body, cls="nope"),
+        _PAGE_SHELL.format(
+            title=_esc(heading),
+            heading=_esc(heading),
+            body=_esc(body),
+            cls="nope",
+        ),
         status_code=status_code,
     )
 
