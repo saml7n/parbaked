@@ -1,0 +1,98 @@
+"""Tests for `parbaked new` — project scaffolding.
+
+The starter is a packaged directory of `.tpl` files that get renamed and
+``{{APP_NAME}}``-substituted into the user's project. Tests here are
+golden-file style: scaffold a project into a tmp dir, then assert the
+critical files exist with the right names and content shape.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from typer.testing import CliRunner
+
+from parbaked.cli.main import app as cli_app
+
+runner = CliRunner()
+
+
+def test_new_creates_expected_files(tmp_path: Path) -> None:
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    proj = tmp_path / "myapp"
+    # Files that get renamed (.tpl stripped or explicit rename in main.py).
+    for name in (
+        ".gitignore",
+        ".dockerignore",
+        ".env.example",
+        "Dockerfile",
+        "README.md",
+        "fly.toml",
+        "main.py",
+        "parbaked.toml",
+        "pyproject.toml",
+    ):
+        assert (proj / name).exists(), f"missing {name}"
+    # The .tpl source files must NOT survive in the output.
+    for tpl in ("gitignore.tpl", "dockerignore.tpl", "fly.toml.tpl"):
+        assert not (proj / tpl).exists(), f"{tpl} should have been renamed"
+
+
+def test_new_dockerignore_excludes_secrets_and_db(tmp_path: Path) -> None:
+    """The .dockerignore is load-bearing: without it, `COPY . .` in the
+    Dockerfile bakes `.parbaked.json` (JWT signing key) and `parbaked.db`
+    (dev users) into the production image. Both are a real security
+    footgun. Regress-protect the patterns explicitly."""
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    body = (tmp_path / "myapp" / ".dockerignore").read_text()
+    # Secrets / dev state — image leak risk.
+    assert ".parbaked.json" in body
+    assert "*.db" in body
+    assert ".env" in body
+    # Build bloat — adds ~90 MB to the context.
+    assert ".venv/" in body
+    # Python noise.
+    assert "__pycache__/" in body
+    # Don't recursively include Docker's own files.
+    assert "Dockerfile" in body
+    assert ".dockerignore" in body
+
+
+def test_new_substitutes_app_name(tmp_path: Path) -> None:
+    """{{APP_NAME}} placeholder gets replaced in templated files."""
+    result = runner.invoke(cli_app, ["new", "coolapp", "--parent", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    fly_toml = (tmp_path / "coolapp" / "fly.toml").read_text()
+    assert 'app = "coolapp"' in fly_toml
+    # Placeholder should be fully resolved — no leftover {{...}} markers.
+    assert "{{APP_NAME}}" not in fly_toml
+
+
+def test_new_rejects_path_traversal_in_name(tmp_path: Path) -> None:
+    """Project names with slashes / dots get rejected up front."""
+    for bad in ("../escape", "with/slash", "with\\backslash", ".hidden"):
+        result = runner.invoke(cli_app, ["new", bad, "--parent", str(tmp_path)])
+        assert result.exit_code != 0, f"{bad!r} should be rejected"
+
+
+def test_new_refuses_to_overwrite_without_force(tmp_path: Path) -> None:
+    target = tmp_path / "myapp"
+    target.mkdir()
+    (target / "important.txt").write_text("don't lose me")
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    assert result.exit_code == 1
+    assert (target / "important.txt").exists()
+
+
+def test_new_overwrites_with_force(tmp_path: Path) -> None:
+    target = tmp_path / "myapp"
+    target.mkdir()
+    (target / "stale.txt").write_text("old")
+    result = runner.invoke(
+        cli_app, ["new", "myapp", "--parent", str(tmp_path), "--force"]
+    )
+    assert result.exit_code == 0, result.output
+    assert not (target / "stale.txt").exists()
+    assert (target / "main.py").exists()

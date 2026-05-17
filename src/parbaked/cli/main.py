@@ -100,6 +100,7 @@ def new(
     rename_map = {".tpl": ""}  # strip .tpl suffix
     renamed_files = {
         "gitignore.tpl": ".gitignore",
+        "dockerignore.tpl": ".dockerignore",
         "pyproject.toml.tpl": "pyproject.toml",
         "fly.toml.tpl": "fly.toml",
         "parbaked.toml.tpl": "parbaked.toml",
