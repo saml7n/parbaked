@@ -13,6 +13,8 @@ from fastapi.testclient import TestClient
 from parbaked import Parbaked
 from parbaked.auth.models import User
 from parbaked.email import ConsoleEmail
+from tests._admin_helpers import admin_login as _sign_in_admin
+from tests._admin_helpers import admin_post
 
 
 class _Recorder:
@@ -108,16 +110,6 @@ def test_on_approve_fires_via_magic_link(setup) -> None:
     assert events == ["signup", "verify", "approve"]
 
 
-def _sign_in_admin(client) -> None:
-    """Helper: sign in via the new cookie-based admin login form."""
-    r = client.post(
-        "/auth/admin/login",
-        data={"password": "testadmin"},
-        follow_redirects=False,
-    )
-    assert r.status_code == 303
-
-
 def test_on_approve_fires_via_dashboard(setup) -> None:
     client, _, rec, _ = setup
     s = client.post(
@@ -126,7 +118,7 @@ def test_on_approve_fires_via_dashboard(setup) -> None:
     )
     user_id = s.json()["user_id"]
     _sign_in_admin(client)
-    client.post(f"/auth/admin/{user_id}/approve", follow_redirects=False)
+    admin_post(client, f"/auth/admin/{user_id}/approve")
     events = [name for name, _ in rec.calls]
     assert events == ["signup", "approve"]
 
@@ -139,7 +131,7 @@ def test_on_reject_fires_via_dashboard(setup) -> None:
     )
     user_id = s.json()["user_id"]
     _sign_in_admin(client)
-    client.post(f"/auth/admin/{user_id}/reject", follow_redirects=False)
+    admin_post(client, f"/auth/admin/{user_id}/reject")
     events = [name for name, _ in rec.calls]
     assert events == ["signup", "reject"]
 

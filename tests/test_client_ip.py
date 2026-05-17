@@ -146,8 +146,9 @@ def test_login_records_xforwardedfor_when_present(setup, caplog) -> None:
     body = buf.getvalue()
     verify_path = "/" + re.search(r"http://[^/]+/(auth/verify/\S+)", body).group(1)
     client.get(verify_path)
-    client.post("/auth/admin/login", data={"password": "testadmin"}, follow_redirects=False)
-    client.post(f"/auth/admin/{user_id}/approve", follow_redirects=False)
+    from tests._admin_helpers import admin_login, admin_post
+    admin_login(client)
+    admin_post(client, f"/auth/admin/{user_id}/approve")
 
     with caplog.at_level(logging.INFO, logger="parbaked.audit"):
         client.post(
@@ -162,12 +163,9 @@ def test_login_records_xforwardedfor_when_present(setup, caplog) -> None:
 
 def test_admin_login_records_client_ip(setup, caplog) -> None:
     client, _ = setup
+    from tests._admin_helpers import admin_login
     with caplog.at_level(logging.INFO, logger="parbaked.audit"):
-        client.post(
-            "/auth/admin/login",
-            data={"password": "testadmin"},
-            follow_redirects=False,
-        )
+        admin_login(client)
     events = _audit_events(caplog)
     ok = next(e for e in events if e["event"] == "admin.login.success")
     assert ok.get("ip") == "testclient"
@@ -175,12 +173,9 @@ def test_admin_login_records_client_ip(setup, caplog) -> None:
 
 def test_admin_login_failure_records_client_ip(setup, caplog) -> None:
     client, _ = setup
+    from tests._admin_helpers import admin_login
     with caplog.at_level(logging.INFO, logger="parbaked.audit"):
-        client.post(
-            "/auth/admin/login",
-            data={"password": "wrong"},
-            follow_redirects=False,
-        )
+        admin_login(client, "wrong")
     events = _audit_events(caplog)
     fail = next(e for e in events if e["event"] == "admin.login.fail")
     assert fail.get("ip") == "testclient"
