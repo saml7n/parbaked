@@ -77,38 +77,38 @@ def test_new_rejects_path_traversal_in_name(tmp_path: Path) -> None:
         assert result.exit_code != 0, f"{bad!r} should be rejected"
 
 
-def test_new_base_html_has_hidden_fallback(tmp_path: Path) -> None:
-    """The starter's signup + dashboard templates rely on Tailwind's ``.hidden``
-    utility to keep the post-submit success state and the pre-fetch "Loading…"
-    state out of view until JS swaps them in. Tailwind ships via CDN — if the
-    user is on a flaky network, behind a corporate proxy, or just experiencing
-    FOUC, both states render *visibly stacked* until the CDN script loads.
+def test_new_base_html_vendors_css_without_tailwind_cdn(tmp_path: Path) -> None:
+    """v0.9 (#86) replaced ``cdn.tailwindcss.com`` (which printed a loud
+    "should not be used in production" warning on every page load) with a
+    vendored inline ``<style>`` block. Pin that:
 
-    The fix is a 1-line inline fallback in base.html. This test prevents
-    accidental removal of that fallback.
+    - The Tailwind CDN script is gone (the source of the warning).
+    - An inline ``<style>`` carrying ``.hidden{display:none}`` is present
+      (templates rely on it to hide post-submit success / pre-fetch
+      states; without it both stack visibly).
+    - The utility classes the starter templates use have rules.
     """
     import re
 
     result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
     assert result.exit_code == 0, result.output
     base = (tmp_path / "myapp" / "templates" / "base.html").read_text()
-    # Match the actual <style>…</style> block, not just any `.hidden` mention —
-    # an HTML comment that includes ".hidden" describing the fix would falsely
-    # satisfy a plain substring search.
+
+    assert "cdn.tailwindcss.com" not in base, (
+        "Tailwind CDN script should be gone — vendored CSS lives inline now."
+    )
+    # Inline <style> block carrying .hidden{display:none}
     style_match = re.search(
-        r"<style[^>]*>([^<]*\.hidden[^<]*\{[^}]*display\s*:\s*none[^}]*\})",
+        r"<style[^>]*>(.*?\.hidden\s*\{[^}]*display\s*:\s*none[^}]*\}.*?)</style>",
         base,
-        flags=re.IGNORECASE,
+        flags=re.IGNORECASE | re.DOTALL,
     )
     assert style_match, "expected an inline <style> block with a `.hidden{display:none}` rule"
-    # Must come before the Tailwind script so it applies before the CDN
-    # fetch resolves.
-    tailwind_idx = base.find("cdn.tailwindcss.com")
-    assert tailwind_idx >= 0, "expected the Tailwind CDN script to still be present"
-    assert style_match.start() < tailwind_idx, (
-        "the inline .hidden fallback must appear BEFORE the Tailwind CDN "
-        "script so it applies during the time before the CDN script loads"
-    )
+    style_body = style_match.group(1)
+    # Sanity check a few of the high-traffic utility classes used by the
+    # starter templates — bare existence is enough; we don't pin colors.
+    for cls in (".flex", ".max-w-sm", ".bg-white", ".text-sm", ".rounded-lg"):
+        assert cls in style_body, f"vendored CSS missing rule for {cls}"
 
 
 def test_new_login_page_has_forgot_password_link(tmp_path: Path) -> None:
