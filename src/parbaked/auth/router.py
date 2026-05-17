@@ -20,6 +20,8 @@ from parbaked.auth.deps import make_current_user
 from parbaked.auth.jwt import create_jwt
 from parbaked.auth.models import User, UserStatus
 from parbaked.auth.passwords import hash_password, verify_password
+from parbaked.auth.service import approve_user, reject_user
+from parbaked.auth.service import safe_send as _safe_send
 from parbaked.auth.tokens import (
     InvalidApprovalToken,
     InvalidPasswordResetToken,
@@ -32,7 +34,7 @@ from parbaked.auth.tokens import (
     verify_verify_token,
 )
 from parbaked.config import ParbakedConfig
-from parbaked.email.base import EmailMessage, EmailTransport
+from parbaked.email.base import EmailTransport
 from parbaked.email.templates import Templates
 from parbaked.hooks import Hooks
 from parbaked.logging import log_event
@@ -40,13 +42,6 @@ from parbaked.logging import log_event
 logger = logging.getLogger("parbaked.auth")
 
 
-def _safe_send(email: EmailTransport, message: EmailMessage) -> None:
-    """Send an email best-effort. Log failures rather than propagate them so
-    DB state changes (and hook firings) downstream of the send still happen."""
-    try:
-        email.send(message)
-    except Exception:  # noqa: BLE001 — best-effort by design
-        logger.exception("Email send failed; continuing with auth flow.")
 
 # ---------------------------------------------------------------------------
 # Request / response schemas
@@ -444,27 +439,11 @@ def build_auth_router(
         if user.status == UserStatus.active:
             return _ok_page("Already approved", f"{user.email} is already active.")
 
-        now = datetime.now(UTC)
-        user.status = UserStatus.active
-        user.approved_at = now
-        # Safety net: an admin clicking approve implicitly attests to the email.
-        if user.email_verified_at is None:
-            user.email_verified_at = now
-        session.add(user)
-        session.commit()
-        session.refresh(user)
-
-        login_url = f"{config.app_url.rstrip('/')}{config.login_path}"
-        _safe_send(email, templates.user_approved(user, login_url, config))
-
-        log_event(
-            "approve",
-            user_id=str(user.id),
-            email=user.email,
-            ip=client_ip(request, config),
-            extra={"via": "magic_link"},
+        approve_user(
+            user, session,
+            config=config, email=email, templates=templates, hooks=hooks,
+            via="magic_link", ip=client_ip(request, config),
         )
-        hooks.fire("approve", user)
         return _ok_page("Approved", f"{user.email} can now sign in.")
 
     # ----- reject ----------------------------------------------------
@@ -487,23 +466,11 @@ def build_auth_router(
         if user.status == UserStatus.rejected:
             return _ok_page("Already rejected", f"{user.email} was already rejected.")
 
-        user.status = UserStatus.rejected
-        # Kill existing sessions on the spot (#37).
-        user.revoked_at = datetime.now(UTC)
-        session.add(user)
-        session.commit()
-        session.refresh(user)
-
-        _safe_send(email, templates.user_rejected(user, config))
-
-        log_event(
-            "reject",
-            user_id=str(user.id),
-            email=user.email,
-            ip=client_ip(request, config),
-            extra={"via": "magic_link"},
+        reject_user(
+            user, session,
+            config=config, email=email, templates=templates, hooks=hooks,
+            via="magic_link", ip=client_ip(request, config),
         )
-        hooks.fire("reject", user)
         return _ok_page("Rejected", f"{user.email} has been rejected and notified.")
 
     # ----- forgot password ------------------------------------------

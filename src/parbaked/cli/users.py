@@ -9,18 +9,14 @@ Useful when:
 
 from __future__ import annotations
 
-import contextlib
-from datetime import UTC, datetime
-
 import typer
 from sqlmodel import select
 
-from parbaked.auth.models import User, UserStatus
+from parbaked.auth.models import User
+from parbaked.auth.service import approve_user, reject_user
 from parbaked.cli._db import load_config, make_email_transport, open_session
-from parbaked.email.templates import (
-    render_user_approved,
-    render_user_rejected,
-)
+from parbaked.email.templates import Templates
+from parbaked.hooks import Hooks
 
 users_app = typer.Typer(help="Inspect and manage users.", no_args_is_help=True)
 
@@ -65,7 +61,7 @@ def show_user(email: str = typer.Argument(..., help="Email of the user to look u
 
 
 @users_app.command("approve")
-def approve_user(
+def approve(
     email: str = typer.Argument(..., help="Email of the user to approve"),
     no_email: bool = typer.Option(
         False, "--no-email", help="Skip the welcome email"
@@ -77,29 +73,27 @@ def approve_user(
     session = next(open_session())
     user = _find_user(session, email)
 
-    if user.status == UserStatus.active:
+    changed = approve_user(
+        user, session,
+        config=config,
+        # ``--no-email`` swaps in a do-nothing transport so the shared service
+        # function doesn't need a "skip email" flag — fewer parameters, one
+        # behavioural switch.
+        email=_NullEmail() if no_email else transport,
+        templates=Templates(),
+        hooks=Hooks(),
+        via="cli",
+    )
+    if not changed:
         typer.echo(f"  · {user.email} is already active")
         return
-
-    now = datetime.now(UTC)
-    user.status = UserStatus.active
-    user.approved_at = now
-    if user.email_verified_at is None:
-        user.email_verified_at = now
-    session.add(user)
-    session.commit()
-
     typer.echo(f"  ✓ approved {user.email}")
-
     if not no_email:
-        login_url = f"{config.app_url.rstrip('/')}{config.login_path}"
-        with contextlib.suppress(Exception):
-            transport.send(render_user_approved(user, login_url, config))
-            typer.echo(f"  ✓ welcome email sent to {user.email}")
+        typer.echo(f"  ✓ welcome email sent to {user.email}")
 
 
 @users_app.command("reject")
-def reject_user(
+def reject(
     email: str = typer.Argument(..., help="Email of the user to reject"),
     no_email: bool = typer.Option(False, "--no-email", help="Skip the rejection email"),
 ) -> None:
@@ -109,19 +103,24 @@ def reject_user(
     session = next(open_session())
     user = _find_user(session, email)
 
-    if user.status == UserStatus.rejected:
+    changed = reject_user(
+        user, session,
+        config=config,
+        email=_NullEmail() if no_email else transport,
+        templates=Templates(),
+        hooks=Hooks(),
+        via="cli",
+    )
+    if not changed:
         typer.echo(f"  · {user.email} is already rejected")
         return
-
-    user.status = UserStatus.rejected
-    # Kill existing sessions on the spot — rejection should mean "now",
-    # whether issued from the dashboard, magic link, or this CLI (#37).
-    user.revoked_at = datetime.now(UTC)
-    session.add(user)
-    session.commit()
     typer.echo(f"  ✓ rejected {user.email}")
-
     if not no_email:
-        with contextlib.suppress(Exception):
-            transport.send(render_user_rejected(user, config))
-            typer.echo(f"  ✓ rejection email sent to {user.email}")
+        typer.echo(f"  ✓ rejection email sent to {user.email}")
+
+
+class _NullEmail:
+    """``--no-email`` plumbing — accepts ``send(...)`` and does nothing."""
+
+    def send(self, message):  # noqa: ARG002 — protocol stub
+        return None
