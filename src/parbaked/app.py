@@ -30,6 +30,7 @@ from parbaked.email.base import EmailTransport
 from parbaked.email.console import ConsoleEmail
 from parbaked.email.resend import ResendEmail
 from parbaked.email.templates import Templates
+from parbaked.hooks import Hooks, UserCallback
 from parbaked.ratelimit import install_rate_limiting
 
 _DEFAULT_SECRETS_PATH = Path(".parbaked.json")
@@ -68,6 +69,10 @@ class Parbaked:
         secrets_file: Path | str = _DEFAULT_SECRETS_PATH,
         admin_password: str | None = None,
         banner: bool = True,
+        on_signup: UserCallback | None = None,
+        on_verify: UserCallback | None = None,
+        on_approve: UserCallback | None = None,
+        on_reject: UserCallback | None = None,
     ) -> None:
         self._secrets_file = Path(secrets_file)
         self._generated: list[str] = []  # which secrets we auto-generated this boot
@@ -127,6 +132,12 @@ class Parbaked:
 
         # ---- assemble ---------------------------------------------------
         self.templates = templates or Templates()
+        self.hooks = Hooks(
+            on_signup=on_signup,
+            on_verify=on_verify,
+            on_approve=on_approve,
+            on_reject=on_reject,
+        )
         self.current_user = make_current_user(self.config, self.get_session)
 
         self._installed: bool = False
@@ -156,6 +167,7 @@ class Parbaked:
                 self.email,
                 limiter=limiter,
                 templates=self.templates,
+                hooks=self.hooks,
             )
         )
         app.include_router(
@@ -165,6 +177,7 @@ class Parbaked:
                 self.admin_password,
                 self.email,
                 self.templates,
+                hooks=self.hooks,
             )
         )
 

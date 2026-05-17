@@ -26,6 +26,7 @@ from parbaked.auth.tokens import (
 from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailTransport
 from parbaked.email.templates import Templates
+from parbaked.hooks import Hooks
 
 # ---------------------------------------------------------------------------
 # Request / response schemas
@@ -110,6 +111,7 @@ def build_auth_router(
     *,
     limiter: Limiter | None = None,
     templates: Templates | None = None,
+    hooks: Hooks | None = None,
     prefix: str = "/auth",
     tags: list[str] | None = None,
 ) -> APIRouter:
@@ -129,6 +131,7 @@ def build_auth_router(
         tags: OpenAPI tags. Default ``["auth"]``.
     """
     templates = templates or Templates()
+    hooks = hooks or Hooks()
     current_user = make_current_user(config, get_session)
     router = APIRouter(prefix=prefix, tags=tags or ["auth"])
 
@@ -173,6 +176,7 @@ def build_auth_router(
         verify_url = f"{config.app_url.rstrip('/')}{prefix}/verify/{verify_token}"
         email.send(templates.user_verify_email(user, verify_url, config))
 
+        hooks.fire("signup", user)
         return SignupResponse(user_id=str(user.id), status=user.status)
 
     # ----- verify email ---------------------------------------------
@@ -206,6 +210,7 @@ def build_auth_router(
                 templates.admin_approval_request(user, approve_url, reject_url, config)
             )
 
+        hooks.fire("verify", user)
         return _ok_page(
             "Email verified",
             f"Thanks, {user.name}. {user.email} is confirmed — an admin will "
@@ -278,6 +283,7 @@ def build_auth_router(
         login_url = f"{config.app_url.rstrip('/')}{config.login_path}"
         email.send(templates.user_approved(user, login_url, config))
 
+        hooks.fire("approve", user)
         return _ok_page("Approved", f"{user.email} can now sign in.")
 
     # ----- reject ----------------------------------------------------
@@ -302,6 +308,8 @@ def build_auth_router(
         session.refresh(user)
 
         email.send(templates.user_rejected(user, config))
+
+        hooks.fire("reject", user)
         return _ok_page("Rejected", f"{user.email} has been rejected and notified.")
 
     # ----- me --------------------------------------------------------

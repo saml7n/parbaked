@@ -24,6 +24,7 @@ from parbaked.auth.models import User, UserStatus
 from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailTransport
 from parbaked.email.templates import Templates
+from parbaked.hooks import Hooks
 
 _basic = HTTPBasic()
 
@@ -127,8 +128,10 @@ def build_admin_router(
     email: EmailTransport,
     templates: Templates,
     *,
+    hooks: Hooks | None = None,
     prefix: str = "/auth/admin",
 ) -> APIRouter:
+    hooks = hooks or Hooks()
     router = APIRouter(prefix=prefix, tags=["admin"], include_in_schema=False)
     actions_prefix = prefix  # forms POST to /auth/admin/<id>/<action>
 
@@ -195,6 +198,7 @@ def build_admin_router(
             # Email failures shouldn't block an approval — the user is active.
             with contextlib.suppress(Exception):
                 email.send(templates.user_approved(user, login_url, config))
+            hooks.fire("approve", user)
         return RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
 
     @router.post("/{user_id}/reject", dependencies=[Depends(_auth)])
@@ -211,6 +215,7 @@ def build_admin_router(
             session.refresh(user)
             with contextlib.suppress(Exception):
                 email.send(templates.user_rejected(user, config))
+            hooks.fire("reject", user)
         return RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
 
     return router
