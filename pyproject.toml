@@ -67,6 +67,11 @@ target-version = "py311"
 select = ["E", "F", "I", "UP", "B", "SIM"]
 extend-safe-fixes = ["UP"]
 
+[tool.ruff.lint.per-file-ignores]
+# HTML email templates contain long inline-styled lines by design — email
+# clients don't render external CSS, so styles can't be hoisted to a stylesheet.
+"src/parbaked/email/templates.py" = ["E501"]
+
 [tool.ruff.lint.flake8-bugbear]
 # These callables in default arguments are the canonical patterns for FastAPI
 # / Typer and are intentional, not a B008 bug.

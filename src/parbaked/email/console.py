@@ -29,9 +29,15 @@ class ConsoleEmail:
             f"Subject: {message.subject}",
             divider,
             message.body.rstrip(),
-            divider,
-            "",
         ]
+        if message.html:
+            parts.extend(
+                [
+                    "─" * 24 + " (html) " + "─" * 28,
+                    message.html.rstrip(),
+                ]
+            )
+        parts.extend([divider, ""])
         stream.write("\n".join(parts) + "\n")
         if hasattr(stream, "flush"):
             stream.flush()
