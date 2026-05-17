@@ -133,6 +133,30 @@ def test_users_reject_flips_to_rejected(project_dir: Path) -> None:
     assert "status:       rejected" in show.output
 
 
+def test_users_reject_sets_revoked_at_to_kill_existing_sessions(
+    project_dir: Path,
+) -> None:
+    """The CLI reject path must set revoked_at, same as the HTTP routes (#37).
+
+    Caught by Devin Review on PR #56 — without this, an admin who SSHs in
+    and runs ``parbaked users reject <email>`` leaves the rejected user's
+    JWT valid for up to 7 days.
+    """
+    from sqlalchemy import create_engine
+    from sqlmodel import Session, select
+
+    from parbaked.auth.models import User
+
+    runner.invoke(cli_app, ["users", "reject", "alice@example.com", "--no-email"])
+
+    db = project_dir / "parbaked.db"
+    engine = create_engine(f"sqlite:///{db}")
+    with Session(engine) as s:
+        user = s.exec(select(User).where(User.email == "alice@example.com")).first()
+        assert user is not None
+        assert user.revoked_at is not None
+
+
 # -------------------- admin reset-password --------------------
 
 

@@ -48,6 +48,16 @@ class User(SQLModel, table=True):
     )
     created_at: datetime = Field(default_factory=_utcnow)
     approved_at: datetime | None = None
+    revoked_at: datetime | None = Field(
+        default=None,
+        description=(
+            "When the user's existing sessions were invalidated. Any JWT "
+            "issued at or before this timestamp is rejected by current_user. "
+            "Set by: admin reject (dashboard + magic-link), password reset "
+            "success. Not the same as ``status == rejected`` — that blocks "
+            "*new* logins; this kills *existing* sessions immediately."
+        ),
+    )
     google_sub: str | None = Field(
         default=None,
         unique=True,
