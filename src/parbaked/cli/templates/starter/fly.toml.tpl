@@ -6,8 +6,8 @@
 #   means a brief traffic spike doesn't trigger autoscale-to-bill
 # - shared-cpu-1x + 256MB: cheapest tier; bump if you actually need it
 #
-# To deploy: `make deploy` (or `fly launch --copy-config --no-deploy` first time to claim the name)
-# To watch logs: `make logs`
+# To deploy: `parbaked deploy` (or `fly launch --copy-config --no-deploy` first time to claim the name)
+# To watch logs: `parbaked logs`
 
 app = "{{APP_NAME}}"
 primary_region = "lhr"
