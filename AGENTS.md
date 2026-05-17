@@ -99,6 +99,8 @@ All prefixed `PARBAKED_`. Pydantic-Settings reads `.env` automatically.
 | `PARBAKED_APPROVAL_TOKEN_EXPIRY_HOURS` | `72` | Magic-link validity |
 | `PARBAKED_TRUST_PROXY_HEADERS` | `true` | When true, audit logs use the leftmost `X-Forwarded-For` entry as the client IP. Correct for fly.io / Cloudflare / nginx. Set `false` if FastAPI is exposed directly to the public internet (clients can spoof the header). |
 | `PARBAKED_LOG_FORMAT` | — | Set to `json` for one-JSON-object-per-line audit logs (Datadog / CloudWatch / fly.io). Plain text otherwise. |
+| `PARBAKED_GOOGLE_CLIENT_ID` | — | Optional. Set with `PARBAKED_GOOGLE_CLIENT_SECRET` and parbaked exposes `/auth/google/start` + `/auth/google/callback`; the starter login template renders a "Sign in with Google" button. Approval gate still applies. Default flow (password + admin approval) needs no third-party signup — Google is opt-in only. |
+| `PARBAKED_GOOGLE_CLIENT_SECRET` | — | Optional. Matches `PARBAKED_GOOGLE_CLIENT_ID`. |
 | `DATABASE_URL` | `sqlite:///./parbaked.db` | Standard SQLAlchemy URL |
 
 ## Email
