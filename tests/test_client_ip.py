@@ -1,0 +1,186 @@
+"""Tests for IP capture in audit log records (#28).
+
+The audit log is the forensic record for parbaked deployments. Without an IP
+on each event, you can't correlate a brute-force login burst, spot one IP
+creating 50 signups, or answer "where did this approval click come from?"
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from io import StringIO
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from parbaked import Parbaked, ParbakedConfig
+from parbaked._clientip import client_ip
+from parbaked.email import ConsoleEmail
+
+# -------------------- _clientip helper --------------------
+
+
+def _fake_request(headers: dict[str, str] | None = None, client_host: str | None = "1.2.3.4"):
+    """Build a duck-typed Request that satisfies the helper's needs."""
+    req = MagicMock()
+    req.headers = headers or {}
+    if client_host is None:
+        req.client = None
+    else:
+        req.client = MagicMock()
+        req.client.host = client_host
+    return req
+
+
+def _config(**kwargs) -> ParbakedConfig:
+    return ParbakedConfig(
+        admin_email="admin@example.com",
+        app_url="http://testserver",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+        **kwargs,
+    )
+
+
+def test_client_ip_prefers_xforwardedfor_when_trust_enabled() -> None:
+    req = _fake_request(headers={"x-forwarded-for": "9.9.9.9, 1.1.1.1"}, client_host="10.0.0.1")
+    assert client_ip(req, _config(trust_proxy_headers=True)) == "9.9.9.9"
+
+
+def test_client_ip_strips_whitespace_from_first_hop() -> None:
+    req = _fake_request(headers={"x-forwarded-for": "  8.8.8.8 , 1.1.1.1"})
+    assert client_ip(req, _config()) == "8.8.8.8"
+
+
+def test_client_ip_falls_back_to_client_host_without_proxy_header() -> None:
+    req = _fake_request(headers={}, client_host="7.7.7.7")
+    assert client_ip(req, _config()) == "7.7.7.7"
+
+
+def test_client_ip_ignores_proxy_header_when_trust_disabled() -> None:
+    req = _fake_request(headers={"x-forwarded-for": "9.9.9.9"}, client_host="2.2.2.2")
+    assert client_ip(req, _config(trust_proxy_headers=False)) == "2.2.2.2"
+
+
+def test_client_ip_returns_none_when_no_client_and_no_header() -> None:
+    req = _fake_request(headers={}, client_host=None)
+    assert client_ip(req, _config()) is None
+
+
+def test_client_ip_skips_empty_first_hop() -> None:
+    """Some proxies stamp a leading empty entry. Don't return ''."""
+    req = _fake_request(headers={"x-forwarded-for": ", 1.1.1.1"}, client_host="5.5.5.5")
+    assert client_ip(req, _config()) == "5.5.5.5"
+
+
+# -------------------- end-to-end via the router --------------------
+
+
+@pytest.fixture
+def setup(tmp_path: Path):
+    buf = StringIO()
+    config = ParbakedConfig(
+        admin_email="admin@example.com",
+        app_url="http://testserver",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+    )
+    app = FastAPI()
+    Parbaked(
+        app,
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        admin_password="testadmin",
+        email=ConsoleEmail(buffer=buf),
+        banner=False,
+    )
+    return TestClient(app), buf
+
+
+def _audit_events(caplog) -> list[dict]:
+    return [
+        {**rec.__dict__, "message": rec.getMessage()}
+        for rec in caplog.records
+        if rec.name == "parbaked.audit"
+    ]
+
+
+def test_signup_records_client_ip(setup, caplog) -> None:
+    client, _ = setup
+    with caplog.at_level(logging.INFO, logger="parbaked.audit"):
+        client.post(
+            "/auth/signup",
+            json={"email": "a@example.com", "name": "A", "password": "longenoughpassword"},
+        )
+    events = _audit_events(caplog)
+    signup = next(e for e in events if e["event"] == "signup")
+    # TestClient sets client.host to "testclient" by default
+    assert signup.get("ip") == "testclient"
+
+
+def test_login_failure_records_client_ip(setup, caplog) -> None:
+    client, _ = setup
+    with caplog.at_level(logging.INFO, logger="parbaked.audit"):
+        client.post(
+            "/auth/login",
+            json={"email": "nobody@example.com", "password": "longenoughpassword"},
+        )
+    events = _audit_events(caplog)
+    fail = next(e for e in events if e["event"] == "login.fail")
+    assert fail.get("ip") == "testclient"
+
+
+def test_login_records_xforwardedfor_when_present(setup, caplog) -> None:
+    client, buf = setup
+    # Create + approve a user so we can hit the success path
+    signup = client.post(
+        "/auth/signup",
+        json={"email": "u@example.com", "name": "U", "password": "longenoughpassword"},
+    )
+    user_id = signup.json()["user_id"]
+    body = buf.getvalue()
+    verify_path = "/" + re.search(r"http://[^/]+/(auth/verify/\S+)", body).group(1)
+    client.get(verify_path)
+    client.post("/auth/admin/login", data={"password": "testadmin"}, follow_redirects=False)
+    client.post(f"/auth/admin/{user_id}/approve", follow_redirects=False)
+
+    with caplog.at_level(logging.INFO, logger="parbaked.audit"):
+        client.post(
+            "/auth/login",
+            json={"email": "u@example.com", "password": "longenoughpassword"},
+            headers={"X-Forwarded-For": "203.0.113.7, 10.0.0.1"},
+        )
+    events = _audit_events(caplog)
+    success = next(e for e in events if e["event"] == "login.success")
+    assert success.get("ip") == "203.0.113.7"
+
+
+def test_admin_login_records_client_ip(setup, caplog) -> None:
+    client, _ = setup
+    with caplog.at_level(logging.INFO, logger="parbaked.audit"):
+        client.post(
+            "/auth/admin/login",
+            data={"password": "testadmin"},
+            follow_redirects=False,
+        )
+    events = _audit_events(caplog)
+    ok = next(e for e in events if e["event"] == "admin.login.success")
+    assert ok.get("ip") == "testclient"
+
+
+def test_admin_login_failure_records_client_ip(setup, caplog) -> None:
+    client, _ = setup
+    with caplog.at_level(logging.INFO, logger="parbaked.audit"):
+        client.post(
+            "/auth/admin/login",
+            data={"password": "wrong"},
+            follow_redirects=False,
+        )
+    events = _audit_events(caplog)
+    fail = next(e for e in events if e["event"] == "admin.login.fail")
+    assert fail.get("ip") == "testclient"

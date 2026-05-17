@@ -82,6 +82,8 @@ All prefixed `PARBAKED_`. Pydantic-Settings reads `.env` automatically.
 | `PARBAKED_RATELIMIT_GLOBAL` | `100/minute` | Per-IP default for everything |
 | `PARBAKED_JWT_EXPIRY_DAYS` | `7` | Session token lifetime |
 | `PARBAKED_APPROVAL_TOKEN_EXPIRY_HOURS` | `72` | Magic-link validity |
+| `PARBAKED_TRUST_PROXY_HEADERS` | `true` | When true, audit logs use the leftmost `X-Forwarded-For` entry as the client IP. Correct for fly.io / Cloudflare / nginx. Set `false` if FastAPI is exposed directly to the public internet (clients can spoof the header). |
+| `PARBAKED_LOG_FORMAT` | — | Set to `json` for one-JSON-object-per-line audit logs (Datadog / CloudWatch / fly.io). Plain text otherwise. |
 | `DATABASE_URL` | `sqlite:///./parbaked.db` | Standard SQLAlchemy URL |
 
 ## Email
