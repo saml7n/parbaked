@@ -20,7 +20,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from parbaked import Parbaked, ParbakedConfig
+from parbaked import ParbakedConfig
+from parbaked.app import Parbaked
 from parbaked.email import ConsoleEmail
 
 

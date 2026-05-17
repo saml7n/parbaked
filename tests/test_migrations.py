@@ -23,7 +23,8 @@ from fastapi import FastAPI
 from sqlalchemy import create_engine, text
 from sqlmodel import Session, select
 
-from parbaked import Parbaked, ParbakedConfig
+from parbaked import ParbakedConfig
+from parbaked.app import Parbaked
 from parbaked.auth.models import SchemaVersion
 from parbaked.email import ConsoleEmail
 from parbaked.migrations import LATEST_VERSION, apply_migrations

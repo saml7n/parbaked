@@ -16,7 +16,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
-from parbaked import Parbaked
+from parbaked.app import Parbaked
 from parbaked.cli.main import app as cli_app
 from parbaked.email import ConsoleEmail
 

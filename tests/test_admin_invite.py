@@ -23,7 +23,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlmodel import Session, select
 
-from parbaked import Parbaked
+from parbaked.app import Parbaked
 from parbaked.auth.models import User, UserStatus
 from parbaked.email import ConsoleEmail
 from tests._admin_helpers import admin_login, admin_post

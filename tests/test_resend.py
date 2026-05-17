@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pytest
 from typer.testing import CliRunner
 
-from parbaked import ParbakedConfig
+from parbaked.app import ParbakedConfig
 from parbaked.cli.main import app as cli_app
 from parbaked.email import HTTPEmailError, ResendEmail
 from parbaked.email.base import EmailMessage
@@ -78,7 +78,7 @@ def test_resend_bubbles_http_errors() -> None:
 def test_parbaked_auto_picks_resend_when_key_set(tmp_path: Path) -> None:
     from fastapi import FastAPI
 
-    from parbaked import Parbaked
+    from parbaked.app import Parbaked
 
     app = FastAPI()
     pb = Parbaked(
@@ -94,7 +94,7 @@ def test_parbaked_auto_picks_resend_when_key_set(tmp_path: Path) -> None:
 def test_parbaked_picks_console_when_no_key(tmp_path: Path) -> None:
     from fastapi import FastAPI
 
-    from parbaked import Parbaked
+    from parbaked.app import Parbaked
     from parbaked.email import ConsoleEmail
 
     app = FastAPI()

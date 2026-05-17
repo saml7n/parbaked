@@ -18,7 +18,8 @@ import pytest
 from fastapi import FastAPI
 from typer.testing import CliRunner
 
-from parbaked import Parbaked, ParbakedConfig
+from parbaked import ParbakedConfig
+from parbaked.app import Parbaked
 from parbaked.cli.eject import eject
 from parbaked.cli.main import app as cli_app
 from parbaked.email import ConsoleEmail

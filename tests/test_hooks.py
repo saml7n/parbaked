@@ -10,7 +10,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from parbaked import Parbaked
+from parbaked.app import Parbaked
 from parbaked.auth.models import User
 from parbaked.email import ConsoleEmail
 from tests._admin_helpers import admin_login as _sign_in_admin
