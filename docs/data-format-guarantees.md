@@ -1,0 +1,123 @@
+# Data Format Guarantees
+
+This page is parbaked's **stability contract**. Every format described here is publicly committed: the schemas land in `parbaked eject` archives, the formats are verifiable with off-the-shelf tools, and breaking changes only happen on major-version bumps with a CHANGELOG migration recipe.
+
+Read this *before* adopting parbaked. The "boring data, sharp tools" pitch is only credible if the data is documented and you can walk away with it.
+
+## TL;DR — what's portable
+
+| Asset | Format | Verifiable with |
+|---|---|---|
+| Password hashes | bcrypt (`$2b$...`) | Any bcrypt-compliant library |
+| Session tokens | RFC 7519 JWT, HS256 | [jwt.io](https://jwt.io/), `pyjwt`, `node-jsonwebtoken`, etc. |
+| Users table | SQLite + documented column schema | `sqlite3` CLI, SQLAlchemy, raw SQL |
+| Audit events | One JSON object per stdout line | `jq`, log shippers, plain `grep` |
+| Schema version | Single-row `_parbaked_schema_version` table | SQL |
+
+## Password hashes
+
+parbaked stores password hashes in `users.password_hash` using **bcrypt** (via the `bcrypt` Python package).
+
+- **Algorithm:** bcrypt, version `2b`.
+- **Cost factor:** 12 (the library default).
+- **Format:** the canonical `$2b$<cost>$<22-char-salt><31-char-hash>` string.
+- **Migration:** any bcrypt-compliant verifier will accept hashes written by parbaked. The format is the same one written by `bcrypt.gensalt()` in every major language.
+
+Reference: [bcrypt spec / OWASP](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#bcrypt).
+
+## Session tokens
+
+Session JWTs are minted by `POST /auth/login` and verified by `parbaked.current_user`.
+
+- **Algorithm:** HS256 (HMAC-SHA256), per [RFC 7519](https://datatracker.ietf.org/doc/html/rfc7519).
+- **Signing key:** `PARBAKED_JWT_SECRET`. Required in production.
+- **Claims:**
+  - `sub` — the user UUID as a string
+  - `iat` — issued-at, epoch seconds (UTC)
+  - `exp` — expiry, epoch seconds (`iat + jwt_expiry_days * 86400`)
+- **No audience claim** — these are session tokens, not magic links. Magic links (verify / approve / reset / admin invite / Google state) use the same HS256 algorithm with distinct `aud` values; see [`parbaked.auth.tokens`](../src/parbaked/auth/tokens.py) for the audience strings.
+
+A `current_user`-protected request rejects a JWT when:
+- the signature fails,
+- `exp` has passed,
+- the user row was deleted,
+- `user.revoked_at` is at or after the JWT's `iat` (the [revocation contract](../src/parbaked/auth/deps.py)),
+- `user.status` isn't `active`.
+
+You can validate any parbaked session JWT externally with the public claim format and the shared secret — there's nothing parbaked-specific in the structure.
+
+## Users table
+
+The `users` table is part of parbaked's public API.
+
+| Column | Type | Stable? | Notes |
+|---|---|---|---|
+| `id` | TEXT (UUID, primary key) | ✓ stable | Used as `users.id` foreign-key target by side-tables. |
+| `email` | TEXT (unique, indexed) | ✓ stable | Case-sensitive at the DB; the auth flow lower-cases on lookup. |
+| `name` | TEXT | ✓ stable | User-provided display name. |
+| `password_hash` | TEXT | ✓ stable | bcrypt; see above. Empty string for password-less accounts (e.g., Google-only). |
+| `status` | TEXT enum | ⚠ evolving values | Current values: `pending`, `active`, `rejected`. May gain values on major-version bumps. |
+| `email_verified_at` | TEXT (ISO 8601, UTC) | ✓ stable | NULL = not yet verified. |
+| `created_at` | TEXT (ISO 8601, UTC) | ✓ stable | |
+| `approved_at` | TEXT (ISO 8601, UTC) | ✓ stable | NULL = never approved. |
+| `revoked_at` | TEXT (ISO 8601, UTC) | ✓ stable | NULL = no revocation event. See the session-token section. |
+| `google_sub` | TEXT (unique, NULL) | ✓ stable | Google's `sub` claim; NULL for password-only accounts. |
+| `is_admin` | INTEGER (0/1) | ✓ stable | Per [#38](https://github.com/saml7n/parbaked/issues/38). |
+
+The DB lives at `database_url` (defaults to `sqlite:///./parbaked.db`; production deploys typically use `/data/parbaked.db` on a fly volume).
+
+**Adding columns** is non-breaking — parbaked uses forward-only migrations (`parbaked.migrations`) so the columns are guaranteed to exist on any DB that's booted under the current parbaked version. **Renaming or removing columns** counts as breaking and requires a major-version bump.
+
+For per-user app data, **do not extend this model**. Define a related SQLModel table keyed on `users.id`:
+
+```python
+from sqlmodel import SQLModel, Field
+from uuid import UUID
+
+class Note(SQLModel, table=True):
+    id: int | None = Field(default=None, primary_key=True)
+    user_id: UUID = Field(foreign_key="users.id")
+    body: str
+```
+
+## Audit events
+
+parbaked emits one audit event per auth-lifecycle action via the `parbaked.audit` logger. There is **no audit-events SQL table** — events go to stdout (or wherever your `logging.Handler` chain points them).
+
+- **Format:** when `log_format = "json"` (default in production), one JSON object per stdout line; when `text`, a human-readable line. Production deploys ship the JSON to CloudWatch / Datadog / Logflare / fly.io's log pipeline.
+- **Fields:** `event`, `success`, optional `user_id`, optional `email`, optional `ip`, plus any per-event `extra` keys.
+- **Events emitted:** `signup`, `verify`, `verify.fail`, `login.success`, `login.fail`, `approve`, `reject`, `password_reset.requested`, `password_reset.success`, `admin.login.success`, `admin.login.fail`, `admin.logout`, plus subsystem-specific events.
+
+Reference: [`parbaked.logging`](../src/parbaked/logging.py).
+
+## Schema version
+
+The `_parbaked_schema_version` table is a single-row marker recording the highest applied migration index. It's read on every boot by `parbaked.migrations.apply_migrations` and lets parbaked know which forward-only migrations to run.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | INTEGER (always 1) | Primary key. |
+| `version` | INTEGER | Highest applied migration index. |
+
+The format is stable across versions — only the value (`version`) changes as parbaked ships new migrations.
+
+## Versioning policy
+
+- **Minor / patch releases:** schemas may gain columns; enum types may gain values; new audit events may appear. **None of these are breaking** — your queries and consumers keep working.
+- **Major releases:** column renames, column removals, breaking enum changes, audit-event renames. The CHANGELOG ships a migration recipe (SQL snippet + plain-English explanation) for every breaking change.
+- **Format guarantees** (bcrypt, JWT HS256, JSON audit shape) **do not change** across releases. If parbaked ever needs to migrate to a different password hash or token algorithm, it'll dual-write during the transition and the contract here will be updated explicitly.
+
+## How `parbaked eject` packages this
+
+`parbaked eject` produces an archive containing:
+
+- The SQLite DB (raw `.db` file — opens in any SQLite tool).
+- A `MANIFEST.md` listing what's inside and pointing back at this page.
+- The generated `Dockerfile` and `fly.toml` (so you can take ownership and stop regenerating).
+- The `parbaked.toml` config snapshot.
+
+See [#60](https://github.com/saml7n/parbaked/issues/60) for the eject command. The point of this page is that you can verify every byte in that archive against the formats above with off-the-shelf tools — no parbaked-specific decoder needed.
+
+---
+
+If you find a mismatch between this page and parbaked's actual behaviour, that's a bug. Open an issue.

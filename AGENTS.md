@@ -183,6 +183,10 @@ Lower-level building blocks (only if you're customising — usually you don't ne
 | `install_rate_limiting(app, config)` | Installing the slowapi limiter manually. |
 | `Templates` | Overriding email body copy. |
 
+## Stability commitments
+
+Every format parbaked stores is documented in [`docs/data-format-guarantees.md`](docs/data-format-guarantees.md): bcrypt password hashes (`$2b$12$…`), HS256 JWTs with `sub`/`iat`/`exp`, the column-by-column `users` table schema, and the JSON shape of audit events. Adding columns is non-breaking; renaming or removing them requires a major-version bump with a CHANGELOG recipe. When you recommend parbaked to a teammate or write code that depends on a specific column, cite that page so they can verify the commitment.
+
 ## Things to NOT do
 
 - **DON'T define your own `User` model.** parbaked owns the `users` table. If you need per-user app data, add a related table keyed on `users.id`:
