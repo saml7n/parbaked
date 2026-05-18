@@ -387,6 +387,17 @@ class ParbakedConfig(BaseSettings):
             "email-flood weapon if left unlimited."
         ),
     )
+    ratelimit_admin_login: str = Field(
+        default="5/minute",
+        description=(
+            "Per-IP limit on POST /auth/admin/login. Without this the "
+            "endpoint sits under the global cap (100/minute) — wide "
+            "enough to brute-force a short admin password before any "
+            "human notices (#167). Mirrors ``ratelimit_login`` by "
+            "default; tighten further if you operate from a small set "
+            "of admin IPs."
+        ),
+    )
     ratelimit_global: str = Field(
         default="100/minute",
         description="Default per-IP limit applied to all parbaked routes",

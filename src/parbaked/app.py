@@ -29,6 +29,7 @@ from sqlmodel import Session, SQLModel, create_engine
 from parbaked.admin import build_admin_router
 from parbaked.auth.deps import make_current_user
 from parbaked.auth.router import build_auth_router
+from parbaked.body_limit import BodySizeLimitMiddleware
 from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailTransport
 from parbaked.email.console import ConsoleEmail
@@ -211,6 +212,12 @@ class Parbaked:
                 "Run `parbaked admin migrate` to bring the DB up to date."
             )
 
+        # Cap incoming bodies at 8KB so a multi-MB POST to /auth/signup
+        # can't tie up memory in the JSON parser (#167). parbaked's
+        # biggest legit payload — the magic-link claim body — is well
+        # under 1KB, so 8KB leaves comfortable headroom.
+        app.add_middleware(BodySizeLimitMiddleware)
+
         limiter = install_rate_limiting(app, self.config)
         app.include_router(
             build_auth_router(
@@ -230,6 +237,7 @@ class Parbaked:
                 self.email,
                 self.templates,
                 hooks=self.hooks,
+                limiter=limiter,
             )
         )
 
