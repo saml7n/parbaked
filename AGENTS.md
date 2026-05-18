@@ -201,6 +201,7 @@ This is the **only** thing you should import:
 |---|---|---|
 | `create_app` | `parbaked` | Build the kernel-runtime FastAPI app. Used by `parbaked dev` and by `wsgi.py` files for swapping ASGI servers. |
 | `current_user` | `parbaked` | FastAPI dependency for the authenticated active user. |
+| `get_session` | `parbaked` | FastAPI dependency yielding a SQLModel `Session` against parbaked's DB. Use in consumer routes that read/write tables. |
 | `ParbakedConfig` | `parbaked` | pydantic-settings config object. Reads `parbaked.toml` + `PARBAKED_*` env vars. |
 | `User` | `parbaked.auth.models` | The SQLModel User class. Use as a type hint on protected routes. |
 | `UserStatus` | `parbaked.auth.models` | Enum: `pending` / `active` / `rejected`. |
