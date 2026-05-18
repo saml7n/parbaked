@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import inspect, text
+from sqlalchemy import text
 
 from parbaked import runtime
 from parbaked.email import ConsoleEmail
@@ -99,7 +99,9 @@ def test_consumer_table_created_by_route_import_via_safety_net(tmp_path: Path) -
         tables = {row[0] for row in conn.execute(text(
             "SELECT name FROM sqlite_master WHERE type='table'"
         ))}
-    assert "thing" in tables, f"safety-net create_all didn't catch route-defined model; tables: {tables}"
+    assert "thing" in tables, (
+        f"safety-net create_all didn't catch route-defined model; tables: {tables}"
+    )
 
 
 def test_no_models_py_is_fine(tmp_path: Path) -> None:

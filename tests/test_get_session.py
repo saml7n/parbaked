@@ -41,7 +41,7 @@ def test_get_session_is_public() -> None:
 def test_get_session_yields_session_against_parbaked_engine(tmp_path: Path) -> None:
     """The dep must yield a Session whose engine is the SAME one parbaked
     uses for ``users`` — otherwise foreign keys fail."""
-    app = runtime.create_app(
+    runtime.create_app(
         secrets_file=tmp_path / ".parbaked.json",
         database_url=f"sqlite:///{tmp_path / 'pb.db'}",
         admin_password="x",
