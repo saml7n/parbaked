@@ -22,7 +22,10 @@ users_app = typer.Typer(help="Inspect and manage users.", no_args_is_help=True)
 
 
 def _find_user(session, email: str) -> User:
-    user = session.exec(select(User).where(User.email == email)).first()
+    # Emails are stored lower-cased at signup (#164) — lower-case the
+    # argument so `parbaked users show Foo@x.com` resolves the same row
+    # the user would log in with.
+    user = session.exec(select(User).where(User.email == email.lower())).first()
     if user is None:
         typer.echo(f"✗ no user with email {email!r}", err=True)
         raise typer.Exit(1)
