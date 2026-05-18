@@ -146,6 +146,64 @@ def test_generated_fly_toml_carries_volume_mount() -> None:
     assert 'PARBAKED_ENV = "production"' in body
 
 
+def test_generated_fly_toml_sets_app_url_to_fly_dev() -> None:
+    """#204: every fly deploy needs ``PARBAKED_APP_URL`` set to the
+    public fly URL — otherwise magic links (signup verify, admin signin,
+    password reset, approval) fall back to ``http://localhost:8000`` and
+    become unusable in production.
+
+    The base URL is derived from the wizard-cached ``fly_app_name`` so
+    it matches the random-suffix slug fly.io actually claimed (#150),
+    not the user-facing ``app_name`` label.
+    """
+    cfg = ParbakedConfig(app_name="myapp")
+    _, fly_toml = generate(Path("build"), cfg)
+    body = fly_toml.read_text()
+    assert 'PARBAKED_APP_URL = "https://myapp.fly.dev"' in body
+
+
+def test_generated_fly_toml_uses_cached_fly_app_name_for_app_url(
+    tmp_path: Path,
+) -> None:
+    """The app URL must use the wizard-cached fly app name (the random-
+    suffix slug from #150), not the raw ``app_name`` from parbaked.toml —
+    otherwise ``https://notepad.fly.dev`` would point at someone else's
+    app after the global-namespace collision.
+    """
+    (tmp_path / ".parbaked").mkdir()
+    (tmp_path / ".parbaked" / "deploy.json").write_text(
+        '{"fly_app_name": "notepad-7k2p9"}\n'
+    )
+    cfg = ParbakedConfig(app_name="notepad")
+    _, fly_toml = generate(tmp_path / "build", cfg)
+    body = fly_toml.read_text()
+    assert 'PARBAKED_APP_URL = "https://notepad-7k2p9.fly.dev"' in body
+    # And not the un-suffixed name
+    assert 'PARBAKED_APP_URL = "https://notepad.fly.dev"' not in body
+
+
+def test_generated_fly_toml_omits_app_url_when_user_set_it_in_toml(
+    tmp_path: Path,
+) -> None:
+    """#204 regression guard: if the user has set ``app_url`` explicitly
+    in ``parbaked.toml`` (custom domain, cloudflared tunnel, etc.), the
+    generated fly.toml must NOT inject ``PARBAKED_APP_URL``. Env vars
+    beat toml values in pydantic-settings, so writing the env var
+    unconditionally would silently clobber the user's choice.
+    """
+    (tmp_path / "parbaked.toml").write_text(
+        'app_name = "myapp"\napp_url = "https://custom.example.com"\n'
+    )
+    cfg = ParbakedConfig(
+        app_name="myapp", app_url="https://custom.example.com"
+    )
+    _, fly_toml = generate(tmp_path / "build", cfg)
+    body = fly_toml.read_text()
+    assert "PARBAKED_APP_URL" not in body
+    # Sanity: the other [env] keys still render
+    assert 'PARBAKED_ENV = "production"' in body
+
+
 def test_generated_fly_toml_trusts_proxy_headers() -> None:
     """#134: ``trust_proxy_headers`` defaults to False (safe-by-default
     for raw-VPS deploys), but fly.io's edge IS a trusted proxy — it strips

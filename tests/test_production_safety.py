@@ -1,7 +1,9 @@
-"""Production-mode safety guards (#40).
+"""Production-mode safety guards (#40, #195).
 
 When ``PARBAKED_ENV=production`` the install path should:
 - refuse to boot if any required secret was auto-generated this boot
+- refuse to boot if any required secret was loaded from ``.parbaked.json``
+  (#195 — persisted dev secrets defeat the rotation story)
 - warn loudly when WEB_CONCURRENCY > 1 (parbaked is single-instance)
 - warn when ``.parbaked.json`` exists (env-var-only is the prod hygiene)
 - warn when ``app_url`` is plain http://
@@ -12,7 +14,9 @@ banner with the admin password.
 
 from __future__ import annotations
 
+import json
 import logging
+import sys
 from io import StringIO
 from pathlib import Path
 
@@ -45,7 +49,7 @@ def _build(tmp_path: Path, config: ParbakedConfig, **kwargs) -> Parbaked:
         secrets_file=tmp_path / ".parbaked.json",
         database_url=f"sqlite:///{tmp_path / 'test.db'}",
         admin_password=kwargs.pop("admin_password", "explicitadminpassword"),
-        email=ConsoleEmail(buffer=StringIO()),
+        email=kwargs.pop("email", ConsoleEmail(buffer=StringIO())),
         banner=False,
         **kwargs,
     )
@@ -94,6 +98,143 @@ def test_prod_starts_when_all_secrets_explicit(tmp_path: Path) -> None:
     """Happy path — prod boot with all env-provided secrets succeeds."""
     config = _prod_config()
     instance = _build(tmp_path, config)
+    assert instance is not None
+
+
+# -------------------- hard-fail: persisted secrets in prod (#195) --------------------
+
+
+def test_prod_refuses_when_jwt_secret_came_from_parbaked_json(tmp_path: Path) -> None:
+    """#195: a persisted .parbaked.json from a prior `parbaked dev` run must
+    not satisfy the prod-mode contract. Without this guard the auto-
+    generation trip-wire never fires (the secret IS set, just from disk),
+    so the container boots with dev-quality credentials.
+    """
+    secrets_file = tmp_path / ".parbaked.json"
+    secrets_file.write_text(
+        json.dumps(
+            {
+                "jwt_secret": "dev-jwt-secret-from-prior-boot-aaaaaaaaaaaaa",
+                "approval_token_secret": "dev-approval-secret-from-prior-bbbbbbb",
+                "admin_password": "dev-admin-password-from-prior-boot-ccccc",
+            }
+        )
+    )
+    # Config has env=production but NO explicit secrets (env vars unset) —
+    # the only place the runtime can find them is .parbaked.json.
+    config = ParbakedConfig(
+        env="production",
+        app_url="https://prod.example.com",
+    )
+    with pytest.raises(RuntimeError) as exc:
+        Parbaked(
+            FastAPI(),
+            config=config,
+            secrets_file=secrets_file,
+            database_url=f"sqlite:///{tmp_path / 'test.db'}",
+            admin_password=None,  # force disk lookup for admin_password too
+            email=ConsoleEmail(buffer=StringIO()),
+            banner=False,
+        )
+    msg = str(exc.value)
+    # The error must call out the persisted-file path so operators know
+    # how to remediate (rm .parbaked.json, set fly secrets).
+    assert ".parbaked.json" in msg
+    assert "production" in msg.lower()
+    # All three secrets came from disk → all three listed.
+    assert "jwt_secret" in msg
+    assert "approval_token_secret" in msg
+    assert "admin_password" in msg
+    # Env var name hint so the fix is one paste away.
+    assert "PARBAKED_JWT_SECRET" in msg
+
+
+def test_prod_refuses_when_only_one_secret_came_from_parbaked_json(
+    tmp_path: Path,
+) -> None:
+    """Even a single persisted secret is a refusal — the contract is
+    env-vars-only, not "mostly env vars".
+    """
+    secrets_file = tmp_path / ".parbaked.json"
+    secrets_file.write_text(
+        json.dumps(
+            {"jwt_secret": "dev-jwt-secret-from-prior-boot-aaaaaaaaaaaaa"}
+        )
+    )
+    # approval_token_secret + admin_password come from env / kwarg.
+    config = ParbakedConfig(
+        env="production",
+        app_url="https://prod.example.com",
+        approval_token_secret="x" * 32,
+    )
+    with pytest.raises(RuntimeError) as exc:
+        Parbaked(
+            FastAPI(),
+            config=config,
+            secrets_file=secrets_file,
+            database_url=f"sqlite:///{tmp_path / 'test.db'}",
+            admin_password="explicitadminpassword",
+            email=ConsoleEmail(buffer=StringIO()),
+            banner=False,
+        )
+    msg = str(exc.value)
+    assert ".parbaked.json" in msg
+    assert "jwt_secret" in msg
+
+
+def test_prod_happy_path_env_vars_no_parbaked_json(tmp_path: Path) -> None:
+    """#195 happy path A: env vars set, no .parbaked.json on disk — boots
+    cleanly. This is the deployed-via-fly-secrets shape we want operators
+    to land on.
+    """
+    secrets_file = tmp_path / ".parbaked.json"
+    assert not secrets_file.exists()
+    config = _prod_config()  # all three secrets set as if via env
+    instance = _build(tmp_path, config)
+    assert instance is not None
+    # And the file was not created behind our back.
+    assert not secrets_file.exists()
+
+
+def test_dev_happy_path_no_env_no_file_auto_generates(tmp_path: Path) -> None:
+    """#195 happy path B: env vars NOT set, no .parbaked.json, dev mode →
+    auto-generate as before, no error.
+    """
+    secrets_file = tmp_path / ".parbaked.json"
+    assert not secrets_file.exists()
+    config = ParbakedConfig(
+        admin_email="admin@example.com",
+        app_url="http://localhost:8000",
+    )
+    instance = _build(tmp_path, config, admin_password=None)
+    assert instance.config.jwt_secret  # auto-generated
+    assert instance.config.approval_token_secret
+    assert instance.admin_password
+    # And the auto-generated values were persisted for the next boot.
+    assert secrets_file.exists()
+
+
+def test_prod_skips_persisted_admin_password_tripwire_in_email_mode(
+    tmp_path: Path,
+) -> None:
+    """Same exemption as the auto-gen case (#130): in email mode the admin
+    password is never read at sign-in, so a persisted one is harmless. Only
+    the secrets the running app actually verifies should hard-fail.
+    """
+    secrets_file = tmp_path / ".parbaked.json"
+    secrets_file.write_text(
+        json.dumps({"admin_password": "dev-admin-password-prior-boot-ccccc"})
+    )
+    config = _prod_config(admin_email="ops@example.com")
+    instance = Parbaked(
+        FastAPI(),
+        config=config,
+        secrets_file=secrets_file,
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        admin_password=None,  # forces disk lookup
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
     assert instance is not None
 
 
@@ -257,8 +398,158 @@ def test_prod_skips_admin_password_tripwire_in_email_mode(tmp_path: Path) -> Non
     generated value is fine; only the secrets the running app actually
     verifies should hard-fail the prod boot.
     """
+    # admin_email in prod requires a real transport (#194), so pass a
+    # stub one in — the focus of this test is the admin_password
+    # trip-wire, not the transport one.
+    from parbaked.email.base import EmailMessage
+
+    class _DummyTransport:
+        def send(self, message: EmailMessage) -> None:
+            return None
+
     config = _prod_config(admin_email="ops@example.com")
     # admin_password=None → would be auto-generated. In no-email mode
     # the trip-wire fires; in email mode it should not.
-    instance = _build(tmp_path, config, admin_password=None)
+    instance = _build(
+        tmp_path, config, admin_password=None, email=_DummyTransport()
+    )
+    assert instance is not None
+
+
+# -------------------- Windows ACL warning (#194) --------------------
+
+
+def test_secrets_file_warns_on_windows(
+    tmp_path: Path, caplog, monkeypatch
+) -> None:
+    """On Windows, ``os.chmod(0o600)`` is a no-op (NTFS doesn't honour
+    POSIX bits) so the cached secrets are readable by every other user
+    on the machine. We don't pull in a pywin32 ACL dependency for this —
+    the env-var path already sidesteps the file. Emit a one-shot warning
+    so the operator knows. (#194)
+    """
+    monkeypatch.setattr(sys, "platform", "win32")
+    config = ParbakedConfig(
+        admin_email="admin@example.com",
+        app_url="http://localhost:8000",
+        # All secrets unset → auto-generated → triggers _save_secrets
+    )
+    with caplog.at_level(logging.WARNING, logger="parbaked"):
+        Parbaked(
+            FastAPI(),
+            config=config,
+            secrets_file=tmp_path / ".parbaked.json",
+            database_url=f"sqlite:///{tmp_path / 'test.db'}",
+            admin_password=None,  # auto-generate → secrets file gets written
+            email=ConsoleEmail(buffer=StringIO()),
+            banner=False,
+        )
+    assert any(
+        "Windows ACLs" in rec.message for rec in caplog.records
+    ), f"expected Windows-ACL warning, got: {[r.message for r in caplog.records]}"
+
+
+def test_secrets_file_no_windows_warning_on_posix(
+    tmp_path: Path, caplog, monkeypatch
+) -> None:
+    """The warning is Windows-specific and should not fire on Linux/macOS,
+    where ``os.chmod(0o600)`` actually restricts the file.
+    """
+    monkeypatch.setattr(sys, "platform", "linux")
+    config = ParbakedConfig(
+        admin_email="admin@example.com",
+        app_url="http://localhost:8000",
+    )
+    with caplog.at_level(logging.WARNING, logger="parbaked"):
+        Parbaked(
+            FastAPI(),
+            config=config,
+            secrets_file=tmp_path / ".parbaked.json",
+            database_url=f"sqlite:///{tmp_path / 'test.db'}",
+            admin_password=None,
+            email=ConsoleEmail(buffer=StringIO()),
+            banner=False,
+        )
+    assert not any("Windows ACLs" in rec.message for rec in caplog.records)
+
+
+# -------------------- prod admin_email without transport (#194) --------------------
+
+
+def test_prod_refuses_admin_email_without_transport(tmp_path: Path) -> None:
+    """If ``admin_email`` is set in production but no real transport is
+    configured, the email path quietly falls back to ``ConsoleEmail`` and
+    magic links get printed to stdout (i.e. fly logs) instead of delivered.
+    Hard-fail so the operator can't ship that. (#194)
+    """
+    config = _prod_config(admin_email="ops@example.com")
+    # No resend_key set → ConsoleEmail would be selected.
+    with pytest.raises(RuntimeError) as exc:
+        Parbaked(
+            FastAPI(),
+            config=config,
+            secrets_file=tmp_path / ".parbaked.json",
+            database_url=f"sqlite:///{tmp_path / 'test.db'}",
+            admin_password="explicitadminpassword",
+            banner=False,
+            # No email= override → falls through to ConsoleEmail.
+        )
+    msg = str(exc.value)
+    assert "admin_email" in msg or "ops@example.com" in msg
+    assert "PARBAKED_RESEND_KEY" in msg
+    assert "production" in msg.lower()
+
+
+def test_prod_accepts_admin_email_with_resend_key(tmp_path: Path) -> None:
+    """Happy path — ``admin_email`` plus a real transport boots fine."""
+    config = _prod_config(
+        admin_email="ops@example.com",
+        resend_key="re_test_dummy_key",
+    )
+    instance = Parbaked(
+        FastAPI(),
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        admin_password="explicitadminpassword",
+        banner=False,
+    )
+    assert instance is not None
+
+
+def test_prod_accepts_admin_email_with_custom_transport(tmp_path: Path) -> None:
+    """If the operator passes their own ``EmailTransport`` (e.g. SES,
+    Postmark), the trip-wire shouldn't fire — we only refuse when the
+    fallback ``ConsoleEmail`` was selected.
+    """
+    from parbaked.email.base import EmailMessage
+
+    class _DummyTransport:
+        def send(self, message: EmailMessage) -> None:
+            return None
+
+    config = _prod_config(admin_email="ops@example.com")
+    instance = Parbaked(
+        FastAPI(),
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        admin_password="explicitadminpassword",
+        email=_DummyTransport(),
+        banner=False,
+    )
+    assert instance is not None
+
+
+def test_dev_allows_admin_email_without_transport(tmp_path: Path) -> None:
+    """Dev mode is unchanged — printing magic links to the terminal IS
+    the dev workflow.
+    """
+    config = ParbakedConfig(
+        admin_email="ops@example.com",
+        app_url="http://localhost:8000",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+    )
+    instance = _build(tmp_path, config)
     assert instance is not None
