@@ -25,7 +25,6 @@ def config() -> ParbakedConfig:
         admin_email="admin@example.com",
         jwt_secret="test-jwt-secret-at-least-32-bytes-long",
         approval_token_secret="test-approval-secret-at-least-32-bytes-long",
-        email_transport="console",
         # Loosen rate limits for most tests; the dedicated rate-limit test
         # overrides this.
         ratelimit_signup="1000/minute",

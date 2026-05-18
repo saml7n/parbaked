@@ -30,7 +30,7 @@ def test_new_creates_kernel_layout(tmp_path: Path) -> None:
         "models.py",
         "parbaked.toml",
         "pyproject.toml",
-        "routes/__init__.py",   # keeps routes/ in the scaffold
+        "routes/_example.py",   # leading _ → discovery skips it; rename to mount
         "web/index.html",        # v1.3 placeholder
     ):
         assert (proj / name).exists(), f"missing {name}"
@@ -99,31 +99,59 @@ def test_new_parbaked_toml_carries_frontend_block(tmp_path: Path) -> None:
     assert "# build_command" in body
 
 
-def test_new_routes_directory_is_empty_for_user_code(tmp_path: Path) -> None:
-    """The starter ships an empty ``routes/`` (just ``__init__.py``).
-    Pre-v1.3 the starter included a ``routes/index.py`` example that
-    served ``/``, but the v1.3 frontend mount (#115/#116) now owns
-    that path — the placeholder ``web/index.html`` is what users see.
-    routes/ stays for the user's own additions. Auto-discovery skips
-    ``__init__.py`` (starts with ``_``)."""
+def test_new_parbaked_toml_is_slim(tmp_path: Path) -> None:
+    """parbaked.toml ships ~10 lines — the pre-v1.3 67-line wall of
+    commented-out config was scannable noise. Agents need a glanceable
+    starting point: the one required key, the optional frontend block,
+    and a link to the full reference. Everything else is in AGENTS.md."""
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install"])
+    assert result.exit_code == 0, result.output
+    body = (tmp_path / "myapp" / "parbaked.toml").read_text()
+    # Under 20 lines — small enough to fit in a single screenful.
+    assert body.count("\n") < 20, (
+        f"parbaked.toml should be terse; got {body.count(chr(10))} lines"
+    )
+    # Required key is present + substituted.
+    assert 'app_name = "myapp"' in body
+    # [frontend] block carries through.
+    assert "[frontend]" in body
+    # Points at upstream docs rather than reproducing every option.
+    assert "AGENTS.md" in body
+
+
+def test_new_routes_directory_ships_example_stub(tmp_path: Path) -> None:
+    """The starter ships ``routes/_example.py`` — leading underscore
+    means route discovery (``runtime.py``) auto-skips it, so it loads
+    as code-but-not-mounted. The user reads it to learn the shape of
+    a route + how to depend on ``current_user``, then renames it
+    (drop the ``_``) to flip it on. ``routes/__init__.py`` is gone —
+    discovery uses ``importlib.util.spec_from_file_location``, not
+    package imports, so an init module serves no purpose."""
     result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install"])
     assert result.exit_code == 0, result.output
     routes_dir = tmp_path / "myapp" / "routes"
     assert routes_dir.is_dir()
-    # Only __init__.py; no example .py files
     files = sorted(p.name for p in routes_dir.iterdir())
-    assert files == ["__init__.py"]
+    assert files == ["_example.py"]
+    # No empty __init__.py
+    assert not (routes_dir / "__init__.py").exists()
+    body = (routes_dir / "_example.py").read_text()
+    # Speaks the parbaked API the user will actually copy
+    assert "from parbaked import current_user" in body
+    assert "router = APIRouter()" in body
+    assert "Depends(current_user)" in body
 
 
 def test_new_models_py_is_empty_with_guidance(tmp_path: Path) -> None:
-    """models.py ships as a docstring-only file. Premature schema is
-    worse than empty — the example in the docstring shows how to wire
-    a side table keyed on ``users.id``."""
+    """models.py ships as a one-line docstring + a commented-out
+    example. Commented code (vs. a docstring example) is faster to
+    copy/paste in any editor: select the lines, hit the uncomment
+    keybind, edit. Premature schema is still worse than empty, so
+    nothing executes at boot."""
     result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install"])
     assert result.exit_code == 0, result.output
     body = (tmp_path / "myapp" / "models.py").read_text()
-    # No code (just the docstring) — strip whitespace + the docstring
-    # and there's nothing left.
+    # No live code — module body parses to docstring only.
     import ast
 
     tree = ast.parse(body)
@@ -131,9 +159,22 @@ def test_new_models_py_is_empty_with_guidance(tmp_path: Path) -> None:
         n for n in tree.body
         if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant))
     ]
-    assert code_nodes == [], "models.py should be docstring-only"
-    # The docstring mentions the side-table pattern.
-    assert "users.id" in body
+    assert code_nodes == [], "models.py should be docstring-only at parse time"
+    # Top-level docstring is the short pointer, not a multi-paragraph essay.
+    assert tree.body, "models.py should have a module docstring"
+    docstring = ast.get_docstring(tree)
+    assert docstring is not None
+    assert "AGENTS.md" in docstring
+    # The example is now in commented code, not the docstring.
+    assert "# class Note(SQLModel, table=True):" in body
+    assert "# from sqlmodel import Field, SQLModel" in body
+    assert 'foreign_key="users.id"' in body
+    # Make sure the previous docstring-only example shape is gone — the
+    # old file embedded the class definition inside a docstring literal,
+    # which is harder to uncomment than commented source lines.
+    assert docstring.count("\n") < 2, (
+        "docstring should be a single-line pointer, not an embedded example"
+    )
 
 
 def test_new_pyproject_pins_parbaked_to_cli_version(tmp_path: Path) -> None:
@@ -226,3 +267,41 @@ def test_new_overwrites_with_force(tmp_path: Path) -> None:
     assert not (target / "stale.txt").exists()
     # v1.3 layout: web/index.html is the user-visible signal "did this scaffold?"
     assert (target / "web" / "index.html").exists()
+
+
+def test_parbaked_new_produces_uv_lock(tmp_path: Path, monkeypatch) -> None:
+    """#158: scaffolded projects must ship with a ``uv.lock`` so the
+    generated Dockerfile's ``uv pip install --frozen`` has something to
+    pin against. ``_bootstrap_project_venv`` runs ``uv sync`` (which
+    writes the lock as a side effect) and falls back to ``uv lock`` if
+    the file is still missing.
+
+    We can't shell out to real ``uv`` from this test (slow, network),
+    so we stub ``subprocess.run`` to record the invocations and write a
+    plausible ``uv.lock`` on the ``uv lock`` call — and then assert the
+    file ends up on disk."""
+    from parbaked.cli import main as cli_main
+
+    calls: list[list[str]] = []
+
+    class _R:
+        returncode = 0
+
+    def fake_run(cmd, cwd=None, check=False, **kwargs):
+        calls.append(list(cmd))
+        # Simulate ``uv lock`` writing the file (and ``uv sync`` *not*
+        # writing it, to force the fallback path — belt-and-braces test).
+        if cmd[:2] == ["uv", "lock"] and cwd is not None:
+            (Path(cwd) / "uv.lock").write_text("# stub lock\n")
+        return _R()
+
+    monkeypatch.setattr(cli_main.shutil, "which", lambda _: "/usr/local/bin/uv")
+    monkeypatch.setattr("subprocess.run", fake_run)
+
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+
+    # Sanity: uv sync was called first.
+    assert calls and calls[0] == ["uv", "sync"]
+    # The lockfile ends up on disk (either via uv sync or the fallback).
+    assert (tmp_path / "myapp" / "uv.lock").exists()

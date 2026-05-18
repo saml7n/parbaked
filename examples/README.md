@@ -14,8 +14,14 @@ cd examples/<name>
 parbaked dev
 ```
 
-(`with_hooks/` and `custom_emails/` add a `wsgi.py`; run those with
-`parbaked dev --app wsgi:app --no-reload`.)
+`with_hooks/` and `custom_emails/` add a `wsgi.py` (parbaked's kernel runtime
+doesn't auto-discover hooks or template overrides — those live on the
+`create_app(...)` call). Run those examples directly via uvicorn:
+
+```bash
+cd examples/with_hooks
+uv run uvicorn wsgi:app --reload
+```
 
 The `pyproject.toml` in each directory pins `parbaked==<version>` so the
 example always matches a specific release. Bump them in lockstep with the

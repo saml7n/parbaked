@@ -21,11 +21,14 @@ on your own.
 
 __version__ = "1.3.0a3"
 
+from parbaked.auth.models import User, UserStatus
 from parbaked.config import ParbakedConfig
 from parbaked.runtime import create_app, current_user, get_session
 
 __all__ = [
     "ParbakedConfig",
+    "User",
+    "UserStatus",
     "create_app",
     "current_user",
     "get_session",

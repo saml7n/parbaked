@@ -41,11 +41,11 @@ def create_jwt(user_id: UUID, email: str, name: str, config: ParbakedConfig) -> 
         "iat": datetime.now(UTC),
         "exp": datetime.now(UTC) + timedelta(days=config.jwt_expiry_days),
     }
-    return jwt.encode(payload, _resolve_secret(config), algorithm=config.jwt_algorithm)
+    return jwt.encode(payload, _resolve_secret(config), algorithm="HS256")
 
 
 def decode_jwt(token: str, config: ParbakedConfig) -> dict:
     try:
-        return jwt.decode(token, _resolve_secret(config), algorithms=[config.jwt_algorithm])
+        return jwt.decode(token, _resolve_secret(config), algorithms=["HS256"])
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
         raise InvalidTokenError(str(exc)) from exc

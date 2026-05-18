@@ -19,10 +19,13 @@ Out of scope deliberately:
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import importlib.util
 import json
+import keyword
 import os
+import shutil
 import subprocess
 import textwrap
 from pathlib import Path
@@ -41,11 +44,30 @@ def _in_parbaked_project() -> bool:
 
 
 def tool_scaffold(name: str, parent: str = ".") -> dict[str, Any]:
-    """``parbaked new`` over RPC. Creates a kernel-style project tree."""
+    """``parbaked new`` over RPC. Creates a kernel-style project tree.
+
+    Reuses ``_validate_app_name`` (#155) so agent-driven scaffolds get
+    the same conservative-safe-everywhere subset as the CLI: lowercase,
+    leading letter, letters/digits/hyphens only, no trailing hyphen.
+    Returns a structured ``{"ok": False, "error": ...}`` on a bad
+    name rather than raising — agents handle JSON, not Python
+    exceptions.
+    """
+    import typer as _typer
+
     from parbaked.cli.main import _render_template, _starter_templates_dir, _validate_app_name
 
-    _validate_app_name(name)
+    try:
+        _validate_app_name(name)
+    except _typer.BadParameter as exc:
+        return {"ok": False, "error": str(exc), "name": name}
     parent_path = Path(parent).expanduser().resolve()
+    cwd = Path.cwd().resolve()
+    if not (parent_path == cwd or parent_path.is_relative_to(cwd)):
+        return {
+            "ok": False,
+            "error": "scaffold parent must be inside the current working directory",
+        }
     target = parent_path / name
     if target.exists():
         return {
@@ -96,7 +118,11 @@ def tool_add_route(
     http_method: str = "get",
 ) -> dict[str, Any]:
     """Create a routes/*.py file from ``path``. The handler body is a
-    placeholder the agent fills in by editing the file."""
+    placeholder the agent fills in by editing the file.
+
+    Supported methods: GET, POST, PUT, PATCH, DELETE (OPTIONS / HEAD are
+    derived automatically by FastAPI).
+    """
     if not _in_parbaked_project():
         return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
     if not path.startswith("/"):
@@ -107,14 +133,29 @@ def tool_add_route(
 
     # /foo/bar → routes/foo/bar.py
     parts = [p for p in path.strip("/").split("/") if p]
+    if any(p == ".." for p in parts):
+        return {
+            "ok": False,
+            "error": "route path must stay inside routes/ (no '..' components)",
+        }
+    routes_dir = Path("routes").resolve()
     if not parts:
         # / → routes/index.py
         rel = Path("routes/index.py")
     else:
         rel = Path("routes") / Path(*parts[:-1]) / f"{parts[-1]}.py"
 
+    # Defence-in-depth: resolve and confirm the target stays inside routes/.
+    # Catches absolute paths, symlinks, and any traversal we missed above.
+    target_abs = (routes_dir.parent / rel).resolve()
+    if not (target_abs == routes_dir or target_abs.is_relative_to(routes_dir)):
+        return {
+            "ok": False,
+            "error": "route path must stay inside routes/",
+        }
+
     if rel.exists():
-        return {"ok": False, "error": f"{rel} already exists"}
+        return {"ok": False, "error": f"a route already exists at {path!r}"}
 
     rel.parent.mkdir(parents=True, exist_ok=True)
 
@@ -158,6 +199,39 @@ def tool_add_route(
     }
 
 
+_SAFE_ANNOTATION_NODES: tuple[type[ast.AST], ...] = (
+    ast.Name,
+    ast.Subscript,
+    ast.Attribute,
+    ast.Constant,
+    ast.BinOp,
+    ast.BitOr,  # the operator inside `X | Y`
+    ast.Tuple,
+    ast.Load,
+)
+
+
+def _is_safe_annotation(value: str) -> bool:
+    """Return True iff ``value`` parses as a pure type annotation.
+
+    Anything that could execute code at import time — function calls,
+    imports, decorators, multi-statement payloads — is rejected. This
+    is the gate that blocks #149's RCE (a field value of ``"str; import
+    os; os.system('...')"`` would otherwise be written verbatim into
+    ``models.py`` and run on next boot).
+    """
+    try:
+        tree = ast.parse(f"x: {value}", mode="exec")
+    except SyntaxError:
+        return False
+    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.AnnAssign):
+        return False
+    annotation = tree.body[0].annotation
+    return all(
+        isinstance(node, _SAFE_ANNOTATION_NODES) for node in ast.walk(annotation)
+    )
+
+
 def tool_add_model(name: str, fields: dict[str, str]) -> dict[str, Any]:
     """Append a SQLModel class to models.py.
 
@@ -168,10 +242,23 @@ def tool_add_model(name: str, fields: dict[str, str]) -> dict[str, Any]:
     """
     if not _in_parbaked_project():
         return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
-    if not name or not name[0].isupper():
-        return {"ok": False, "error": "model name must start with an uppercase letter"}
+    if (
+        not name
+        or not name.isidentifier()
+        or not name[0].isupper()
+        or keyword.iskeyword(name)
+    ):
+        return {
+            "ok": False,
+            "error": (
+                "model name must be a valid Python identifier starting "
+                "with an uppercase letter, and not a reserved keyword"
+            ),
+        }
     if any(not k.isidentifier() for k in fields):
         return {"ok": False, "error": "every field name must be a valid Python identifier"}
+    if any(not _is_safe_annotation(v) for v in fields.values()):
+        return {"ok": False, "error": "invalid field annotation"}
 
     models_py = Path("models.py")
     if not models_py.exists():
@@ -211,13 +298,27 @@ def tool_users_list() -> dict[str, Any]:
     but skips the formatted text — returns the same data raw."""
     if not _in_parbaked_project():
         return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+    from sqlalchemy.exc import OperationalError
     from sqlmodel import select
 
     from parbaked.auth.models import User
     from parbaked.cli._db import open_session
 
     session = next(open_session())
-    rows = session.exec(select(User).order_by(User.created_at.desc())).all()
+    try:
+        rows = session.exec(select(User).order_by(User.created_at.desc())).all()
+    except OperationalError as exc:
+        # Fresh project that's never been booted has no schema yet —
+        # surface a friendly hint instead of a raw SQLAlchemy traceback.
+        if "no such table" in str(exc).lower():
+            return {
+                "ok": False,
+                "error": (
+                    "users table not initialized — run `parbaked dev` once "
+                    "to apply migrations"
+                ),
+            }
+        raise
     return {
         "ok": True,
         "users": [
@@ -331,9 +432,16 @@ def tool_dev(port: int = 8000) -> dict[str, Any]:
     log_path = Path(".parbaked/dev.log")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_file = log_path.open("a")
+    cmd = ["uvicorn", "parbaked.runtime:create_app", "--factory",
+           "--port", str(port), "--host", "127.0.0.1", "--reload"]
+    # Mirror `parbaked dev` (cli/ops.py): prefer `uv run uvicorn` so we
+    # pin to the project pyproject + auto-recover from "no .venv yet"
+    # rather than launching whatever ``uvicorn`` happens to be first on
+    # $PATH.
+    if shutil.which("uv") is not None:
+        cmd = ["uv", "run", *cmd]
     proc = subprocess.Popen(
-        ["uvicorn", "parbaked.runtime:create_app", "--factory",
-         "--port", str(port), "--host", "127.0.0.1", "--reload"],
+        cmd,
         stdout=log_file,
         stderr=subprocess.STDOUT,
         env={**os.environ, "PARBAKED_APP_URL": f"http://localhost:{port}"},

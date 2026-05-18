@@ -2,7 +2,7 @@
 
 Run with:
 
-    parbaked dev --app wsgi:app --no-reload
+    uv run uvicorn wsgi:app --reload
 
 Or, under any production ASGI server:
 

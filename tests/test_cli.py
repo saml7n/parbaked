@@ -208,3 +208,71 @@ def test_admin_reset_password_preserves_other_secrets(project_dir: Path) -> None
     assert after["jwt_secret"] == before["jwt_secret"]
     assert after["approval_token_secret"] == before["approval_token_secret"]
     assert after["admin_password"] != before.get("admin_password")
+
+
+# -------------------- --help surface (doc-vs-reality fixes #148) --------------------
+
+
+def test_top_level_help_uses_new_tagline() -> None:
+    """``parbaked --help`` advertises the actual scope, not a generic blurb."""
+    result = runner.invoke(cli_app, ["--help"])
+    assert result.exit_code == 0
+    assert "Signup + admin approval" in result.output
+    assert "fly.io" in result.output
+    assert "Agent-friendly" in result.output
+
+
+def test_deploy_help_uses_function_docstring() -> None:
+    """``parbaked deploy --help`` picks up the full ops.deploy docstring,
+    not the old one-liner ``help=`` override.
+    """
+    result = runner.invoke(cli_app, ["deploy", "--help"])
+    assert result.exit_code == 0
+    assert "Dockerfile" in result.output
+    assert "fly.toml" in result.output
+
+
+def test_admin_help_lists_what_it_manages() -> None:
+    """``parbaked admin --help`` describes the actual sub-surface."""
+    result = runner.invoke(cli_app, ["admin", "--help"])
+    assert result.exit_code == 0
+    assert "DB migrations" in result.output
+
+
+def test_no_help_output_leaks_github_issue_numbers() -> None:
+    """No ``parbaked <cmd> --help`` text contains a ``#NN`` reference —
+    those are code-comment shorthand, not for end users.
+    """
+    targets = [
+        ["--help"],
+        ["dev", "--help"],
+        ["tunnel", "--help"],
+        ["deploy", "--help"],
+        ["logs", "--help"],
+        ["secrets", "--help"],
+        ["destroy", "--help"],
+        ["eject", "--help"],
+        ["new", "--help"],
+        ["init", "--help"],
+        ["mcp", "--help"],
+        ["version", "--help"],
+        ["users", "--help"],
+        ["users", "list", "--help"],
+        ["users", "show", "--help"],
+        ["users", "approve", "--help"],
+        ["users", "reject", "--help"],
+        ["users", "issue-reset", "--help"],
+        ["admin", "--help"],
+        ["admin", "reset-password", "--help"],
+        ["admin", "invite", "--help"],
+        ["admin", "migrate", "--help"],
+        ["email", "--help"],
+    ]
+    leaks: list[tuple[str, str]] = []
+    for argv in targets:
+        result = runner.invoke(cli_app, argv)
+        # Some --help paths exit 2 (no_args_is_help); we only care about the text.
+        match = re.search(r"#\d+", result.output)
+        if match:
+            leaks.append((" ".join(argv), match.group(0)))
+    assert not leaks, f"Issue refs leaked into --help: {leaks}"

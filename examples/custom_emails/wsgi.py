@@ -2,7 +2,7 @@
 
 Run with:
 
-    parbaked dev --app wsgi:app --no-reload
+    uv run uvicorn wsgi:app --reload
 
 `create_app()` still owns route discovery, models autoload, auth,
 admin, DB, migrations. Passing `templates=` is the documented way to
