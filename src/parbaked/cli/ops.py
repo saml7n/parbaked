@@ -84,45 +84,38 @@ def dev(
         "--host",
         help="Host interface (default 127.0.0.1; use 0.0.0.0 for LAN access)",
     ),
-    app: str | None = typer.Option(
-        None,
-        "--app",
-        help=(
-            "ASGI app spec — ``module:variable``. Defaults to "
-            "``parbaked.runtime:create_app`` (the kernel runtime). "
-            "Override only for unusual layouts."
-        ),
-    ),
     reload: bool = typer.Option(
         True, "--reload/--no-reload", help="Auto-reload on source changes (default on)"
     ),
 ) -> None:
-    """Run the app locally with uvicorn auto-reload."""
-    # Kernel runtime is the canonical entry point. An explicit ``--app``
-    # override is the only way to point uvicorn at something else.
-    factory = False
-    if app is None:
-        if not Path("parbaked.toml").exists():
-            typer.echo(
-                "✗ No parbaked.toml in this directory.\n"
-                "  Run `parbaked new <name>` to scaffold a project, "
-                "or cd into one.",
-                err=True,
-            )
-            raise typer.Exit(1)
-        app = "parbaked.runtime:create_app"
-        factory = True
+    """Run the app locally with uvicorn auto-reload.
 
-    cmd = ["uvicorn", app, "--port", str(port), "--host", host]
-    if factory:
-        cmd.append("--factory")
+    The kernel runtime (``parbaked.runtime:create_app``) is the only
+    supported entry point (#150). The pre-v1.3 ``--app`` override flag
+    has been removed — AGENTS.md is explicit that the kernel runtime
+    is the supported path, and the override turned out to be a
+    vestigial backdoor (its own help text described it as "for unusual
+    layouts"). Devs needing custom ASGI plumbing point their own server
+    at a 2-line ``wsgi.py`` instead — see AGENTS.md "Advanced".
+    """
+    # Kernel runtime is the canonical (and only) entry point.
+    if not Path("parbaked.toml").exists():
+        typer.echo(
+            "✗ No parbaked.toml in this directory.\n"
+            "  Run `parbaked new <name>` to scaffold a project, "
+            "or cd into one.",
+            err=True,
+        )
+        raise typer.Exit(1)
+    app = "parbaked.runtime:create_app"
+
+    cmd = ["uvicorn", app, "--port", str(port), "--host", host, "--factory"]
     if reload:
         cmd.append("--reload")
-        if factory:
-            # Default uvicorn reload only watches ``*.py``. Add the TOML
-            # so editing parbaked.toml triggers a restart — the config
-            # change shows up immediately, not "next time you ctrl-c".
-            cmd.extend(["--reload-include", "*.py", "--reload-include", "parbaked.toml"])
+        # Default uvicorn reload only watches ``*.py``. Add the TOML so
+        # editing parbaked.toml triggers a restart — the config change
+        # shows up immediately, not "next time you ctrl-c".
+        cmd.extend(["--reload-include", "*.py", "--reload-include", "parbaked.toml"])
     # Prefer ``uv run uvicorn`` when uv is on PATH. This pins uvicorn +
     # parbaked to the project's pyproject.toml/.venv rather than whatever
     # ``uvicorn`` happens to be first on $PATH — a half-broken system
