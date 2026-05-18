@@ -9,6 +9,8 @@ the corrected copy so future template tweaks don't regress.
 
 from __future__ import annotations
 
+import re
+from html.parser import HTMLParser
 from pathlib import Path
 
 from typer.testing import CliRunner
@@ -16,6 +18,15 @@ from typer.testing import CliRunner
 from parbaked.cli.main import app as cli_app
 
 runner = CliRunner()
+
+
+def _scaffold(tmp_path: Path) -> str:
+    """Scaffold a starter project and return ``web/index.html`` contents."""
+    result = runner.invoke(
+        cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install"]
+    )
+    assert result.exit_code == 0, result.output
+    return (tmp_path / "myapp" / "web" / "index.html").read_text()
 
 
 def test_pending_state_copy_has_no_dev_jargon(tmp_path: Path) -> None:
@@ -113,3 +124,128 @@ def test_starter_html_has_jwt_localstorage_note(tmp_path: Path) -> None:
     lower = body.lower()
     # One of these terms must appear so the warning isn't a vague aside.
     assert "xss-stealable" in lower or "httponly" in lower, body
+
+
+def test_signup_pending_copy_branches_on_email_sent(tmp_path: Path) -> None:
+    """Post-signup copy must branch on ``SignupResponse.email_sent`` (#88).
+
+    In no-email mode the server returns ``email_sent: false`` because no
+    verification email actually went out. The pre-#241 starter shipped
+    a single "check your inbox" message in both modes — a bald-faced lie
+    for hobbyist deployments that never wired up Resend. Pin the
+    conditional so future template tweaks don't silently regress.
+    """
+    body = _scaffold(tmp_path)
+
+    # The JS must mention ``email_sent`` in a conditional context — i.e.
+    # both the inbox-branch copy AND the admin-approval-branch copy are
+    # present, and the response field name is what selects between them.
+    assert "email_sent" in body, body
+    assert "Check your inbox" in body, body
+    assert "awaiting admin approval" in body, body
+
+
+def test_forgot_password_copy_branches_on_email_enabled(tmp_path: Path) -> None:
+    """Forgot-password success copy must branch on the response's
+    ``email_enabled`` flag (#74).
+
+    Email-mode users see "we've sent you a reset link"; no-email-mode
+    users see "contact your admin". Both keep the anti-enumeration "if
+    your account exists" framing so we never confirm an address.
+    """
+    body = _scaffold(tmp_path)
+
+    assert "email_enabled" in body, body
+    # Anti-enumeration framing appears in both branches.
+    assert body.lower().count("if your account exists") >= 2, body
+    # Email-mode branch.
+    assert "sent you a reset link" in body, body
+    # No-email-mode branch — copy must point the user at the admin
+    # (out-of-band channel) but must NOT leak the CLI command name
+    # (developer-facing, not end-user copy).
+    assert "contact your admin" in body, body
+    assert "parbaked users" not in body, body
+
+
+class _LabelInputCollector(HTMLParser):
+    """Walk the starter HTML to harvest every ``<input>`` ``id`` and
+    every ``<label for=>`` target so we can verify the pairing.
+
+    We use the stdlib HTMLParser instead of a regex so the test can't be
+    fooled by attribute order or whitespace quirks in a future template.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.input_ids: list[str] = []
+        self.label_fors: set[str] = set()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        d = {k: v for k, v in attrs}
+        if tag == "input":
+            input_id = d.get("id")
+            input_type = d.get("type", "text")
+            # Skip hidden inputs — those carry no visible label.
+            if input_id and input_type != "hidden":
+                self.input_ids.append(input_id)
+        elif tag == "label":
+            target = d.get("for")
+            if target:
+                self.label_fors.add(target)
+
+
+def test_starter_html_every_input_has_matching_label_for(tmp_path: Path) -> None:
+    """Every visible ``<input>`` with an ``id`` must have a sibling
+    ``<label for="…">`` pointing at it (#241).
+
+    Tapping a label should focus its input — that's a baseline mobile /
+    a11y expectation. Implicit (wrapping) association breaks in some
+    assistive-tech stacks, so the explicit ``for=`` is the only safe
+    bet. There are five visible inputs today: signup (name, email,
+    password), login (email, password), and forgot-password (email).
+    """
+    body = _scaffold(tmp_path)
+
+    collector = _LabelInputCollector()
+    collector.feed(body)
+
+    # Sanity: we found the inputs we expect. If the starter ever drops
+    # one of these we want a loud failure rather than a vacuously-true
+    # "all inputs have labels (because there are none)" pass.
+    assert len(collector.input_ids) >= 5, collector.input_ids
+
+    missing = [i for i in collector.input_ids if i not in collector.label_fors]
+    assert not missing, (
+        f"Inputs without a matching <label for=>: {missing}. "
+        f"Found label fors: {sorted(collector.label_fors)}"
+    )
+
+
+def test_starter_html_no_orphan_label_for_attrs(tmp_path: Path) -> None:
+    """A ``<label for="…">`` whose target doesn't exist focuses nothing —
+    a silent typo regression we want surfaced.
+    """
+    body = _scaffold(tmp_path)
+
+    collector = _LabelInputCollector()
+    collector.feed(body)
+
+    input_ids = set(collector.input_ids)
+    orphans = [t for t in collector.label_fors if t not in input_ids]
+    # Allow at most none — every label-for target must resolve.
+    assert not orphans, (
+        f"<label for=> attrs with no matching input id: {orphans}. "
+        f"Input ids: {sorted(input_ids)}"
+    )
+
+
+def test_forgot_password_affordance_uses_endpoint(tmp_path: Path) -> None:
+    """Belt-and-braces: the response shape we just pinned is only useful
+    if the JS actually hits the right endpoint. Existing #171 test
+    asserts the URL string is present; this one re-asserts it next to
+    the ``email_enabled`` assertion so a future refactor that drops the
+    fetch can't silently break the mode-aware copy.
+    """
+    body = _scaffold(tmp_path)
+    # /auth/forgot-password is the endpoint; email_enabled is the field.
+    assert re.search(r"fetch\(['\"]/auth/forgot-password['\"]", body), body

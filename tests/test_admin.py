@@ -82,6 +82,35 @@ def test_login_form_renders(setup) -> None:
     assert "parbaked admin" in r.text
 
 
+def test_login_form_label_has_for_attribute(setup) -> None:
+    """The password label must point at the input's id so tapping the
+    label focuses the input on mobile (#241). Implicit association
+    breaks in some assistive-tech stacks, so the explicit for= is the
+    only safe bet.
+    """
+    client, _ = setup
+    r = client.get("/auth/admin/login")
+    assert r.status_code == 200
+    # The input we're labeling: id="password" + name="password".
+    assert 'id="password"' in r.text, r.text
+    # And the label that points at it.
+    assert '<label for="password">' in r.text, r.text
+
+
+def test_email_mode_login_form_label_has_for_attribute(setup_email_mode) -> None:
+    """Same expectation, email-mode variant: the email field's label
+    must carry for="email" (#241). Email mode and password mode share a
+    single ``_LOGIN_FORM_HTML`` template, so this protects against a
+    future refactor that splits them and drops the attribute on one
+    side.
+    """
+    client, _ = setup_email_mode
+    r = client.get("/auth/admin/login")
+    assert r.status_code == 200
+    assert 'id="email"' in r.text, r.text
+    assert '<label for="email">' in r.text, r.text
+
+
 def test_login_with_correct_password_sets_cookie_and_redirects(setup) -> None:
     client, _ = setup
     r = admin_login(client, "testadminpass")
