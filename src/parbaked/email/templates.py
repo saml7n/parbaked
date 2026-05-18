@@ -285,7 +285,7 @@ def render_admin_signin(signin_url: str, config: ParbakedConfig) -> EmailMessage
     body = (
         f"Hi,\n\n"
         f"Click the link below to sign in to the {config.app_name} admin "
-        "dashboard. The link expires in 15 minutes and can only be used once.\n\n"
+        "dashboard. The link expires in 15 minutes.\n\n"
         f"  {signin_url}\n\n"
         "If you didn't request this, you can ignore the email.\n"
     )
@@ -299,7 +299,7 @@ def render_admin_signin(signin_url: str, config: ParbakedConfig) -> EmailMessage
             "</p>"
             + _BUTTON.format(url=_esc(signin_url, quote=True), label="Sign in")
             + '<p style="margin:24px 0 0 0;line-height:1.5;color:#6b7280;font-size:13px;">'
-            "This link expires in 15 minutes and can only be used once. "
+            "This link expires in 15 minutes. "
             "If you didn't request it, you can ignore this email."
             "</p>"
         ),

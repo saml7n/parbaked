@@ -299,9 +299,11 @@ class Parbaked:
         # sign-in — the magic-link to ``admin_email`` is the credential.
         # An auto-generated value is fine; the trip-wire only matters
         # for credentials the running app would actually verify.
+        # Admin mode is gated on admin_email, NOT email_enabled — same
+        # fix as the login form (Devin Review on #180).
         unsafe_generated = [
             k for k in self._generated
-            if not (k == "admin_password" and self.config.email_enabled)
+            if not (k == "admin_password" and bool(self.config.admin_email))
         ]
         if unsafe_generated:
             cmds = "\n".join(
@@ -387,7 +389,10 @@ class Parbaked:
         # printed password. In prod, the password is exactly the env
         # var the operator set — printing it would just be noise (and a
         # log-leak risk), so we suppress that line.
-        if self.config.email_enabled:
+        # Admin mode is gated on admin_email, NOT email_enabled — a project
+        # with resend_key (for user mail) but no admin_email still uses the
+        # password gate. Devin Review on #180.
+        if bool(self.config.admin_email):
             lines.append(
                 "║  " + f"{'Admin email:':<14}{self.config.admin_email}".ljust(width - 2) + "║"
             )

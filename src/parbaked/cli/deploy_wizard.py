@@ -220,14 +220,21 @@ _PROD_SECRETS_EMAIL_MODE = ("jwt_secret", "approval_token_secret")
 
 
 def _select_prod_secrets() -> tuple[str, ...]:
-    """Return the secret keys to push, dropping ``admin_password`` in email mode."""
+    """Return the secret keys to push, dropping ``admin_password`` in email mode.
+
+    Mode gate is exclusively ``admin_email`` — not ``email_enabled``.
+    ``email_enabled`` is True whenever any transport is configured (e.g.
+    a project sets ``resend_key`` for user-verification mail without
+    setting ``admin_email`` — those still use the password gate). Devin
+    Review on #180 caught this.
+    """
     from parbaked.config import ParbakedConfig
 
     try:
         config = ParbakedConfig()
     except Exception:  # noqa: BLE001 — config errors elsewhere will surface louder
         return _PROD_SECRETS_ALL
-    if config.email_enabled:
+    if bool(config.admin_email):
         return _PROD_SECRETS_EMAIL_MODE
     return _PROD_SECRETS_ALL
 

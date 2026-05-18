@@ -379,7 +379,14 @@ def build_admin_router(
     @router.get("/login", response_class=HTMLResponse)
     async def login_form() -> HTMLResponse:
         csrf = _mint_csrf()
-        if config.email_enabled:
+        # Mode gate is exclusively admin_email — NOT email_enabled.
+        # email_enabled is True whenever any transport is configured
+        # (e.g. resend_key for user-verification mail). Using it here
+        # would lock the admin out if resend_key is set without
+        # admin_email: form renders email-mode, no expected address to
+        # match, no magic link ever mailed, password form never shown.
+        # Caught by Devin Review on PR #180.
+        if bool(config.admin_email):
             html = _render_email_login_form(login_url, csrf)
         else:
             html = _render_password_login_form(login_url, csrf)
@@ -397,7 +404,7 @@ def build_admin_router(
         _check_csrf(request, csrf_token)
         ip = client_ip(request, config)
 
-        if config.email_enabled:
+        if bool(config.admin_email):
             # Email-mode sign in (#130). Whoever submits the right
             # admin email gets a magic link mailed to that inbox; the
             # link is the credential. We respond with the same "check
