@@ -79,6 +79,18 @@ def test_generated_fly_toml_carries_volume_mount() -> None:
     assert 'PARBAKED_ENV = "production"' in body
 
 
+def test_generated_fly_toml_trusts_proxy_headers() -> None:
+    """#134: ``trust_proxy_headers`` defaults to False (safe-by-default
+    for raw-VPS deploys), but fly.io's edge IS a trusted proxy — it strips
+    inbound XFF before forwarding. The generated fly.toml must flip the
+    config on so the audit log records real client IPs and (post-#131) the
+    rate limiter buckets per-client rather than per-edge-IP."""
+    cfg = ParbakedConfig(app_name="myapp")
+    _, fly_toml = generate(Path("build"), cfg)
+    body = fly_toml.read_text()
+    assert 'PARBAKED_TRUST_PROXY_HEADERS = "true"' in body
+
+
 def test_generated_fly_toml_uses_config_region_and_caps() -> None:
     cfg = ParbakedConfig(
         app_name="myapp",

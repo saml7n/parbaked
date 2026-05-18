@@ -155,6 +155,15 @@ def tunnel(
     Prints a *.trycloudflare.com URL — set ``PARBAKED_APP_URL`` to it before
     signing up so magic links resolve correctly. The URL is ephemeral and
     dies when you Ctrl-C this command.
+
+    Sets ``PARBAKED_TRUST_PROXY_HEADERS=true`` for the cloudflared
+    subprocess only — but that's a no-op (cloudflared doesn't read parbaked
+    env vars). The real point of doing it here is documentation: the
+    operator running ``parbaked tunnel`` is implicitly putting cloudflared
+    in front of their app, so the parbaked process behind the tunnel
+    *should* be started with that env var too. We can't reach across to
+    the user's already-running ``parbaked dev`` to flip it, so we surface
+    a reminder in the boot banner instead (#134).
     """
     install_hint = (
         "Install cloudflared:\n"
@@ -167,8 +176,17 @@ def tunnel(
         "Tunnel starting — copy the trycloudflare.com URL and set "
         "PARBAKED_APP_URL to it."
     )
+    typer.echo(
+        "  Tip: restart `parbaked dev` with PARBAKED_TRUST_PROXY_HEADERS=true "
+        "so audit logs / rate limits see the real client IP through the tunnel."
+    )
+    env = os.environ.copy()
+    env["PARBAKED_TRUST_PROXY_HEADERS"] = "true"
     raise typer.Exit(
-        _run(["cloudflared", "tunnel", "--url", f"http://localhost:{port}"])
+        _run(
+            ["cloudflared", "tunnel", "--url", f"http://localhost:{port}"],
+            env=env,
+        )
     )
 
 

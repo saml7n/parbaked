@@ -261,13 +261,19 @@ class ParbakedConfig(BaseSettings):
 
     # ---- Networking / proxy ---------------------------------------------
     trust_proxy_headers: bool = Field(
-        default=True,
+        default=False,
         description=(
-            "When True (the default), parbaked uses the leftmost entry of "
-            "``X-Forwarded-For`` as the client IP in audit logs. This is "
-            "correct for fly.io, Cloudflare, nginx, and most PoC deploys. "
-            "Set to False if your FastAPI app is exposed directly to the "
-            "public internet — clients can otherwise spoof that header."
+            "When True, parbaked uses the leftmost entry of "
+            "``X-Forwarded-For`` as the client IP in audit logs AND as the "
+            "rate-limiter bucket key. Defaults to False — safe-by-default "
+            "for apps exposed directly to the public internet, where "
+            "clients can otherwise spoof that header to poison audit logs "
+            "and bypass per-IP rate limits. ``parbaked deploy`` flips this "
+            "on automatically in the generated ``fly.toml`` (fly's edge "
+            "strips inbound XFF), and ``parbaked tunnel`` flips it on for "
+            "the cloudflared session. Set explicitly to True when you've "
+            "put your own proxy (Cloudflare, nginx, etc.) in front that "
+            "strips inbound XFF before forwarding."
         ),
     )
 

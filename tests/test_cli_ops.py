@@ -383,6 +383,33 @@ def test_tunnel_errors_friendly_when_cloudflared_missing(runner) -> None:
     assert "winget" in result.output  # Windows hint
 
 
+def test_tunnel_sets_trust_proxy_headers_env(runner) -> None:
+    """#134: cloudflared is a trusted proxy that strips inbound XFF.
+    ``parbaked tunnel`` flips PARBAKED_TRUST_PROXY_HEADERS=true on the
+    subprocess and surfaces a reminder to the operator to do the same
+    for their ``parbaked dev`` process. Without this, the audit log
+    would record cloudflared's edge IP and (post-#131) every tunnelled
+    request would share one rate-limit bucket."""
+    captured: dict = {}
+
+    def fake_run(cmd, env=None, check=False, stdin=None):
+        captured["cmd"] = cmd
+        captured["env"] = env
+        class _R:
+            returncode = 0
+        return _R()
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(app, ["tunnel"])
+    assert result.exit_code == 0
+    assert captured["env"] is not None
+    assert captured["env"].get("PARBAKED_TRUST_PROXY_HEADERS") == "true"
+    # The reminder must reach the operator — they need to set the env var
+    # on their separately-running parbaked dev process.
+    assert "PARBAKED_TRUST_PROXY_HEADERS" in result.output
+
+
 # -------------------- deploy --------------------
 
 

@@ -54,7 +54,7 @@ def test_client_ip_prefers_xforwardedfor_when_trust_enabled() -> None:
 
 def test_client_ip_strips_whitespace_from_first_hop() -> None:
     req = _fake_request(headers={"x-forwarded-for": "  8.8.8.8 , 1.1.1.1"})
-    assert client_ip(req, _config()) == "8.8.8.8"
+    assert client_ip(req, _config(trust_proxy_headers=True)) == "8.8.8.8"
 
 
 def test_client_ip_falls_back_to_client_host_without_proxy_header() -> None:
@@ -74,8 +74,24 @@ def test_client_ip_returns_none_when_no_client_and_no_header() -> None:
 
 def test_client_ip_skips_empty_first_hop() -> None:
     """Some proxies stamp a leading empty entry. Don't return ''."""
-    req = _fake_request(headers={"x-forwarded-for": ", 1.1.1.1"}, client_host="5.5.5.5")
-    assert client_ip(req, _config()) == "5.5.5.5"
+    req = _fake_request(
+        headers={"x-forwarded-for": ", 1.1.1.1"}, client_host="5.5.5.5"
+    )
+    # Need trust_proxy_headers=True to even consider the header; the bug
+    # being pinned is "don't return an empty leftmost", not "use XFF
+    # regardless of trust".
+    assert client_ip(req, _config(trust_proxy_headers=True)) == "5.5.5.5"
+
+
+def test_trust_proxy_headers_defaults_to_false() -> None:
+    """#134: defaults to safe-for-direct-internet-exposure. Apps deployed
+    behind a known proxy (fly.io, Cloudflare, etc.) flip this on
+    explicitly — ``parbaked deploy`` does it for the generated fly.toml,
+    ``parbaked tunnel`` reminds the operator to do it for cloudflared.
+    Default-True was unsafe: raw uvicorn / VPS / direct-port-expose
+    deploys would have accepted attacker-supplied XFF in the audit log
+    and (post-#131) let attackers spoof the rate-limiter bucket."""
+    assert _config().trust_proxy_headers is False
 
 
 # -------------------- end-to-end via the router --------------------
@@ -84,11 +100,16 @@ def test_client_ip_skips_empty_first_hop() -> None:
 @pytest.fixture
 def setup(tmp_path: Path):
     buf = StringIO()
+    # End-to-end tests simulate the "behind a trusted proxy" scenario, where
+    # X-Forwarded-For should be honoured. Since the default flipped to False
+    # in #134, we have to opt in explicitly. (When the header is absent the
+    # behaviour is identical either way — only one test below sends XFF.)
     config = ParbakedConfig(
         admin_email="admin@example.com",
         app_url="http://testserver",
         jwt_secret="x" * 32,
         approval_token_secret="x" * 32,
+        trust_proxy_headers=True,
     )
     app = FastAPI()
     Parbaked(
