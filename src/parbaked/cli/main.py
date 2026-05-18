@@ -94,8 +94,8 @@ def _bootstrap_project_venv(target: Path) -> None:
     into ``pyproject.toml``).
 
     Also runs ``uv lock`` to materialise ``uv.lock`` next to
-    ``pyproject.toml``. The generated Dockerfile  does
-    ``uv pip install --frozen`` against the lockfile, so projects need
+    ``pyproject.toml``. The generated Dockerfile does
+    ``uv sync --frozen`` against the lockfile, so projects need
     to *ship* with one — otherwise the first ``parbaked deploy`` would
     silently float versions and reintroduce the "deploy broke on a
     Tuesday because a transitive dep cut a release" footgun.

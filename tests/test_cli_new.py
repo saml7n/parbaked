@@ -273,7 +273,7 @@ def test_new_overwrites_with_force(tmp_path: Path) -> None:
 
 def test_parbaked_new_produces_uv_lock(tmp_path: Path, monkeypatch) -> None:
     """#158: scaffolded projects must ship with a ``uv.lock`` so the
-    generated Dockerfile's ``uv pip install --frozen`` has something to
+    generated Dockerfile's ``uv sync --frozen`` has something to
     pin against. ``_bootstrap_project_venv`` runs ``uv sync`` (which
     writes the lock as a side effect) and falls back to ``uv lock`` if
     the file is still missing.

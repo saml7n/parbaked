@@ -83,18 +83,20 @@ COPY {f.source_dir}/ ./
 RUN {f.build_command}
 
 # ── Runtime stage ────────────────────────────────────────────────────────
-FROM ghcr.io/astral-sh/uv:python3.12-slim-bookworm
+FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 
 WORKDIR /app
 
 # The uv base image bundles uv, so no `pip install uv` needed. Copy the
 # manifest + lockfile first as their own layer so editing source files
-# doesn't bust the dep cache. ``uv.lock*`` is a glob so the file is
-# optional (legacy projects without a lockfile still build); ``--frozen``
-# refuses to mutate the lock at build time, pinning the runtime image to
-# whatever versions `parbaked new`/`uv sync` resolved on disk (#158).
+# doesn't bust the dep cache. ``uv sync --frozen`` refuses to mutate
+# uv.lock at build time, pinning the runtime image to whatever versions
+# `parbaked new`/`uv sync` resolved on disk — if pyproject.toml drifts
+# from uv.lock, the build fails loudly instead of silently floating
+# versions (#158). ``uv.lock*`` keeps the COPY glob permissive so the
+# build error fires from `uv sync` (clearer message) rather than COPY.
 COPY pyproject.toml uv.lock* ./
-RUN uv pip install --system --no-cache --frozen .
+RUN uv sync --frozen --no-cache
 
 COPY . .
 
@@ -106,7 +108,9 @@ COPY --from=frontend /build/{f.dist_subpath} ./{f.source_dir}/{f.dist_subpath}
 ENV PORT=8000
 EXPOSE 8000
 
-CMD ["uvicorn", "parbaked.runtime:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+# ``uv sync`` installs into ``.venv`` (no --system flag exists on sync);
+# invoke uvicorn from that venv rather than expecting a system install.
+CMD [".venv/bin/uvicorn", "parbaked.runtime:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
 """
 
 

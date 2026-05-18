@@ -84,14 +84,17 @@ def test_multistage_dockerfile_when_build_command_set(tmp_path: Path) -> None:
     assert "FROM node:20-alpine" in body
     # #158: runtime stage uses the official uv image (bundles uv,
     # smaller than python:3.12-slim + pip install uv) so we can do
-    # ``uv pip install --frozen`` against a copied-in uv.lock.
-    assert "FROM ghcr.io/astral-sh/uv:python3.12-slim-bookworm" in body
+    # ``uv sync --frozen`` against a copied-in uv.lock. #247: tag is
+    # ``python3.12-bookworm-slim`` (variant after distro).
+    assert "FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim" in body
     # The build command is substituted in
     assert "npm ci && npm run build" in body
     # Dist subpath copy lands at source_dir/dist_subpath
     assert "COPY --from=frontend /build/dist ./web/dist" in body
-    # Runtime CMD unchanged
+    # Runtime CMD invokes the kernel runtime through the venv uvicorn
+    # (uv sync installs into .venv, not the system interpreter)
     assert "parbaked.runtime:create_app" in body
+    assert ".venv/bin/uvicorn" in body
 
 
 def test_multistage_honours_custom_build_image_and_dist(tmp_path: Path) -> None:
