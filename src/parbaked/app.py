@@ -171,7 +171,7 @@ class Parbaked:
         elif self.config.resend_key:
             self.email = ResendEmail(self.config)
         else:
-            self.email = ConsoleEmail()
+            self.email = ConsoleEmail(config=self.config)
 
         # ---- production-mode transport check ---------------------------
         # ``email_enabled`` flips True the moment ``admin_email`` is set,

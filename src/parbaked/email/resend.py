@@ -40,7 +40,7 @@ class ResendEmail:
 
     def send(self, message: EmailMessage) -> None:
         payload: dict = {
-            "from": self.config.effective_mail_from(),
+            "from": self.config.effective_mail_from_header(),
             "to": [message.to],
             "subject": message.subject,
             "text": message.body,
