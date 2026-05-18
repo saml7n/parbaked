@@ -133,6 +133,65 @@ def test_schema_sql_is_postgres_compatible(tmp_path: Path) -> None:
     assert "data-format-guarantees.md" in ddl
 
 
+def test_schema_sql_emits_create_type_before_referencing_table(
+    tmp_path: Path,
+) -> None:
+    """Regression for #165 — the ``users.status`` column type is the
+    ``userstatus`` enum, but historically eject compiled the table DDL
+    without first emitting ``CREATE TYPE userstatus AS ENUM (...)``. The
+    resulting schema.sql failed to load into Postgres with
+    ``ERROR: type "userstatus" does not exist``.
+
+    Pin that:
+      1. a ``CREATE TYPE userstatus AS ENUM`` statement is emitted,
+      2. it lists every value of the live ``UserStatus`` enum, and
+      3. it appears *before* the ``CREATE TABLE users`` that uses it.
+    """
+    from parbaked.auth.models import UserStatus
+
+    config = _seed_db(tmp_path)
+    out = eject(tmp_path / "export", config=config)
+    ddl = (out / "schema.sql").read_text()
+
+    # The CREATE TYPE line itself.
+    create_type_match = re.search(
+        r"CREATE TYPE userstatus AS ENUM \(([^)]*)\);", ddl
+    )
+    assert create_type_match, f"missing CREATE TYPE userstatus in:\n{ddl}"
+
+    # Every UserStatus value is present in the enum literal list.
+    enum_body = create_type_match.group(1)
+    for member in UserStatus:
+        assert f"'{member.value}'" in enum_body, (
+            f"missing enum value {member.value!r} in {enum_body!r}"
+        )
+
+    # CREATE TYPE precedes CREATE TABLE users — the whole bug.
+    create_type_idx = ddl.index("CREATE TYPE userstatus")
+    create_table_idx = ddl.index("CREATE TABLE users")
+    assert create_type_idx < create_table_idx, (
+        "CREATE TYPE userstatus must precede CREATE TABLE users; "
+        f"got CREATE TYPE at {create_type_idx} and CREATE TABLE at "
+        f"{create_table_idx}"
+    )
+
+
+def test_schema_sql_is_clean_for_human_consumption(tmp_path: Path) -> None:
+    """The DDL is the user-facing artifact of leaving parbaked. Strip
+    the SQLAlchemy-isms: no tab indentation, no trailing whitespace
+    after column declarations (#165 bonus)."""
+    config = _seed_db(tmp_path)
+    out = eject(tmp_path / "export", config=config)
+    ddl = (out / "schema.sql").read_text()
+
+    # No tabs anywhere in the DDL (SQLAlchemy emits tab-indented columns).
+    assert "\t" not in ddl, "schema.sql should not contain tabs"
+
+    # No trailing whitespace on any column line.
+    for line in ddl.splitlines():
+        assert line == line.rstrip(), f"trailing whitespace on: {line!r}"
+
+
 # -------------------- CSV data --------------------
 
 
