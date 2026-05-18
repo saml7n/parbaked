@@ -226,7 +226,6 @@ def tool_users_list() -> dict[str, Any]:
                 "email": u.email,
                 "name": u.name,
                 "status": u.status.value,
-                "is_admin": u.is_admin,
                 "email_verified": u.email_verified_at is not None,
                 "created_at": u.created_at.isoformat(),
             }

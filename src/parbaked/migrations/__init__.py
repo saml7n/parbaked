@@ -23,9 +23,12 @@ from __future__ import annotations
 
 from parbaked.migrations._001_v08_columns import up as _001
 from parbaked.migrations._002_is_admin import up as _002
+from parbaked.migrations._003_drop_is_admin import up as _003
 from parbaked.migrations._runner import LATEST_VERSION, apply_migrations
 
 # Index in the list = migration version number.
-MIGRATIONS = [_001, _002]
+# _002 (add is_admin) + _003 (drop is_admin) cancel out — kept so DBs
+# upgrading from v1.2 walk both steps and stamp the latest version row.
+MIGRATIONS = [_001, _002, _003]
 
 __all__ = ["MIGRATIONS", "LATEST_VERSION", "apply_migrations"]
