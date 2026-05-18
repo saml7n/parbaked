@@ -47,12 +47,6 @@ def test_starter_html_has_autocomplete_hints(tmp_path: Path) -> None:
     Without these hints password managers silently miss the signup save
     prompt and don't auto-fill on login — a paper cut that makes the
     starter feel broken even though every API contract is fine.
-
-
-def test_starter_html_includes_forgot_password_link(tmp_path: Path) -> None:
-    """A vibe-coder who forgets their password needs a recovery affordance
-    in the starter UI. parbaked's auth router already exposes
-    ``POST /auth/forgot-password`` — the HTML must surface it (#171).
     """
     result = runner.invoke(
         cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install"]
@@ -83,6 +77,17 @@ def test_starter_html_includes_forgot_password_link(tmp_path: Path) -> None:
     assert 'autocomplete="username"' in login, login
     assert 'autocomplete="current-password"' in login, login
 
+
+def test_starter_html_includes_forgot_password_link(tmp_path: Path) -> None:
+    """A vibe-coder who forgets their password needs a recovery affordance
+    in the starter UI. parbaked's auth router already exposes
+    ``POST /auth/forgot-password`` — the HTML must surface it (#171).
+    """
+    result = runner.invoke(
+        cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install"]
+    )
+    assert result.exit_code == 0, result.output
+    body = (tmp_path / "myapp" / "web" / "index.html").read_text()
 
     # Visible "Forgot password?" affordance somewhere in the document.
     lower = body.lower()
