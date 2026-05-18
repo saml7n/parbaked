@@ -61,7 +61,10 @@ The `users` table is part of parbaked's public API.
 | `created_at` | TEXT (ISO 8601, UTC) | ✓ stable | |
 | `approved_at` | TEXT (ISO 8601, UTC) | ✓ stable | NULL = never approved. |
 | `revoked_at` | TEXT (ISO 8601, UTC) | ✓ stable | NULL = no revocation event. See the session-token section. |
-| `is_admin` | INTEGER (0/1) | ✓ stable | Per [#38](https://github.com/saml7n/parbaked/issues/38). |
+
+**Removed in v1.3** (#130, mode-conditional admin auth):
+
+- `is_admin` — never read at sign-in (the invite/claim flow it gated was retired in the same change). Migration 0003 drops the column forward-only; existing rows survive. Operators eject'd before v1.3 keep the column in their export with the value it had at the time. Single-admin-per-deployment is the new contract: the admin is whoever reads `admin_email`, or whoever has `admin_password`. Tracked as a documented exception to the "removing columns counts as breaking" rule because the flag was foundation-only — no application code ever conditioned on it for auth.
 
 The DB lives at `database_url` (defaults to `sqlite:///./parbaked.db`; production deploys typically use `/data/parbaked.db` on a fly volume).
 
