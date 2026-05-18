@@ -217,37 +217,46 @@ def render_password_reset_email(
 
 
 # ---------------------------------------------------------------------------
-# 6. Admin invite — sent in response to /auth/admin/invite or `parbaked admin invite`
+# 6. Admin sign-in — sent in email mode when the admin requests a login link (#130)
 # ---------------------------------------------------------------------------
 
 
-def render_admin_invite(
-    user: User, claim_url: str, config: ParbakedConfig
-) -> EmailMessage:
-    subject = f"[{config.app_name}] You're invited to admin {config.app_name}"
+def render_admin_signin(signin_url: str, config: ParbakedConfig) -> EmailMessage:
+    """Magic sign-in link sent to ``config.admin_email`` in email mode.
+
+    Whoever reads the admin inbox is the admin. The link is short-lived
+    (15 minutes by default) and one-click — landing on the GET route
+    sets the admin session cookie and redirects to the dashboard.
+    """
+    if config.admin_email is None:
+        raise RuntimeError(
+            "Cannot render admin sign-in email: PARBAKED_ADMIN_EMAIL is unset. "
+            "The login form only requests this template when admin_email is set."
+        )
+    subject = f"[{config.app_name}] Sign in to admin"
     body = (
         f"Hi,\n\n"
-        f"You've been invited to admin {config.app_name}. Click the link "
-        "below to set your password and join:\n\n"
-        f"  {claim_url}\n\n"
-        "This link expires in 24 hours and can only be used once.\n"
+        f"Click the link below to sign in to the {config.app_name} admin "
+        "dashboard. The link expires in 15 minutes and can only be used once.\n\n"
+        f"  {signin_url}\n\n"
+        "If you didn't request this, you can ignore the email.\n"
     )
     html = _shell(
-        title=f"Admin invite — {_esc(config.app_name)}",
-        heading=f"You're invited to admin {_esc(config.app_name)}",
+        title=f"Sign in to admin — {_esc(config.app_name)}",
+        heading=f"Sign in to {_esc(config.app_name)} admin",
         app_name=_esc(config.app_name),
         content=(
-            f'<p style="margin:0 0 12px 0;line-height:1.5;color:#374151;">'
-            f"You've been invited to admin {_esc(config.app_name)}. "
-            "Click the button below to set your password and join."
+            '<p style="margin:0 0 12px 0;line-height:1.5;color:#374151;">'
+            "Click the button below to sign in to the admin dashboard."
             "</p>"
-            + _BUTTON.format(url=_esc(claim_url, quote=True), label="Set up admin account")
+            + _BUTTON.format(url=_esc(signin_url, quote=True), label="Sign in")
             + '<p style="margin:24px 0 0 0;line-height:1.5;color:#6b7280;font-size:13px;">'
-            "This link expires in 24 hours and can only be used once."
+            "This link expires in 15 minutes and can only be used once. "
+            "If you didn't request it, you can ignore this email."
             "</p>"
         ),
     )
-    return EmailMessage(to=user.email, subject=subject, body=body, html=html)
+    return EmailMessage(to=str(config.admin_email), subject=subject, body=body, html=html)
 
 
 # ---------------------------------------------------------------------------
@@ -301,6 +310,6 @@ class Templates:
     password_reset: Callable[[User, str, ParbakedConfig], EmailMessage] = field(
         default=render_password_reset_email
     )
-    admin_invite: Callable[[User, str, ParbakedConfig], EmailMessage] = field(
-        default=render_admin_invite
+    admin_signin: Callable[[str, ParbakedConfig], EmailMessage] = field(
+        default=render_admin_signin
     )
