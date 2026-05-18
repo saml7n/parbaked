@@ -154,33 +154,79 @@ def _step_launch(app_name: str) -> None:
     typer.echo(f"✓ fly app `{app_name}` claimed")
 
 
+_PROD_SECRETS = ("jwt_secret", "approval_token_secret", "admin_password")
+
+
 def _step_push_secrets(app_name: str) -> None:
-    """Push every ``PARBAKED_*`` line in ``.env`` to fly secrets.
+    """Push the parbaked secrets to fly so the prod-safety check passes.
 
-    Secrets are required for production-safe boot — without them
-    parbaked's auto-generation lands per-machine, sessions reset on
-    every restart, etc. Skipping is the wrong default in the wizard
-    context (vibe-coder doesn't know this yet); we push proactively.
+    Production-mode safety (#40) refuses to boot when any required
+    secret was auto-generated on the machine. The wizard generates the
+    fly.toml with ``PARBAKED_ENV=production``, so without secrets the
+    deploy crashes on boot — caught on real-fly e2e.
+
+    Sources, in priority order:
+
+    1. ``.env`` at project root — if present, treated as the source of
+       truth and ``fly secrets import``-ed.
+    2. ``.parbaked.json`` from previous local ``parbaked dev`` runs —
+       contains the auto-generated dev secrets. Push those so prod
+       reuses the same values the operator's been using locally.
+    3. Generate fresh values inline if neither exists.
+
+    The PARBAKED_RESEND_KEY / PARBAKED_ADMIN_EMAIL / etc are user-
+    provided; only the auto-generated three (jwt, approval token, admin
+    password) need this autopilot path.
     """
+    import json
+    import secrets as _secrets
+
     env_file = Path(".env")
-    if not env_file.exists():
-        typer.echo("ℹ no .env to push (secrets will be auto-generated on first boot)")
+    if env_file.exists():
+        typer.echo(f"Pushing {env_file} to fly secrets…")
+        try:
+            with env_file.open("rb") as fh:
+                rc = subprocess.run(
+                    ["fly", "secrets", "import", "--app", app_name],
+                    stdin=fh,
+                    check=False,
+                ).returncode
+        except KeyboardInterrupt:
+            rc = 130
+        if rc != 0:
+            typer.echo("⚠ fly secrets import failed — continuing without it.", err=True)
+            return
+        typer.echo("✓ secrets pushed from .env")
         return
 
-    typer.echo(f"Pushing {env_file} to fly secrets…")
-    try:
-        with env_file.open("rb") as fh:
-            rc = subprocess.run(
-                ["fly", "secrets", "import", "--app", app_name],
-                stdin=fh,
-                check=False,
-            ).returncode
-    except KeyboardInterrupt:
-        rc = 130
+    # No .env — reuse / generate the three production-required secrets.
+    pj = Path(".parbaked.json")
+    stored: dict = {}
+    if pj.exists():
+        try:
+            stored = json.loads(pj.read_text())
+        except (OSError, json.JSONDecodeError):
+            stored = {}
+
+    pairs = []
+    for key in _PROD_SECRETS:
+        value = stored.get(key) or _secrets.token_urlsafe(32)
+        env_name = f"PARBAKED_{key.upper()}"
+        pairs.append(f"{env_name}={value}")
+
+    typer.echo("Pushing parbaked secrets to fly secrets…")
+    rc = subprocess.run(
+        ["fly", "secrets", "set", "--app", app_name, *pairs],
+        check=False,
+    ).returncode
     if rc != 0:
-        typer.echo("⚠ fly secrets import failed — continuing without it.", err=True)
+        typer.echo(
+            "⚠ fly secrets set failed — the deploy will fail prod-safety "
+            "boot check. Set manually with `fly secrets set PARBAKED_JWT_SECRET=...`",
+            err=True,
+        )
         return
-    typer.echo("✓ secrets pushed")
+    typer.echo("✓ secrets pushed (jwt_secret, approval_token_secret, admin_password)")
 
 
 def _step_deploy(app_name: str) -> None:
