@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -134,7 +134,16 @@ class EmailSubjects(BaseModel):
 
     Unknown placeholders are left intact rather than crashing, so a typo
     like ``"Hi {weird}"`` renders verbatim instead of breaking the send.
+
+    Unknown *field names* (e.g. ``verify = "..."`` instead of
+    ``user_verify``) are rejected at config-load time rather than silently
+    dropped (#203). The top-level :class:`ParbakedConfig` keeps
+    ``extra="ignore"`` because the env-var namespace is shared with
+    fly/Docker tooling, but this nested block has a fixed schema — an
+    unknown key is unambiguously a typo.
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     user_verify: str | None = None
     user_approved: str | None = None

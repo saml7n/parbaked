@@ -277,3 +277,70 @@ def test_empty_email_subjects_block_keeps_defaults(tmp_path: Path) -> None:
     assert cfg.email.subjects.user_verify is None
     msg = render_user_verify_email(_user(), "https://x/v", cfg)
     assert msg.subject == "[TestApp] Confirm your email"
+
+
+# -------------------- #203: typo'd EmailSubjects keys are rejected --------------------
+
+
+def test_unknown_email_subjects_key_in_toml_raises(tmp_path: Path) -> None:
+    """A typo like ``verify`` (instead of ``user_verify``) in
+    ``[email.subjects]`` must fail config load loudly rather than be
+    silently dropped — closes #203. Before this fix, ``EmailSubjects``
+    inherited ``extra="ignore"`` from the parent model and the override
+    just vanished with no log line."""
+    _write_toml(
+        tmp_path,
+        "\n".join([
+            'app_name = "Acme"',
+            "",
+            "[email.subjects]",
+            'verify = "My custom subject"',
+        ]),
+    )
+    with pytest.raises(Exception) as exc_info:
+        ParbakedConfig()
+    # The offending key name must appear in the error so the operator
+    # knows which line to fix.
+    assert "verify" in str(exc_info.value)
+
+
+def test_correct_email_subjects_key_in_toml_loads(tmp_path: Path) -> None:
+    """Sanity-check the strict-extras switch didn't break the happy path:
+    the canonical ``user_verify`` key still flows through."""
+    _write_toml(
+        tmp_path,
+        "\n".join([
+            'app_name = "Acme"',
+            "",
+            "[email.subjects]",
+            'user_verify = "My custom subject"',
+        ]),
+    )
+    cfg = ParbakedConfig()
+    assert cfg.email.subjects.user_verify == "My custom subject"
+
+
+def test_empty_email_subjects_block_still_loads(tmp_path: Path) -> None:
+    """An empty ``[email.subjects]`` block (header only, no keys) must
+    still load — strict-extras only rejects unknown keys, not the
+    absence of known ones. Defaults stay ``None`` across the board."""
+    _write_toml(tmp_path, "[email.subjects]\n")
+    cfg = ParbakedConfig()
+    assert cfg.email.subjects.user_verify is None
+    assert cfg.email.subjects.user_approved is None
+    assert cfg.email.subjects.user_rejected is None
+    assert cfg.email.subjects.admin_approval_request is None
+    assert cfg.email.subjects.password_reset is None
+    assert cfg.email.subjects.admin_signin is None
+
+
+def test_unknown_email_subjects_env_var_raises(tmp_path: Path, monkeypatch) -> None:
+    """The same DX problem at the env-var layer (#203 bonus): a typo'd
+    ``PARBAKED_EMAIL_SUBJECTS_VRIFY`` must also fail loudly — pydantic-
+    settings rebuilds the nested dict from the env namespace and feeds it
+    through the same ``EmailSubjects`` validator, so ``extra="forbid"``
+    carries through automatically. Pin that behaviour."""
+    monkeypatch.setenv("PARBAKED_EMAIL_SUBJECTS_VRIFY", "My custom subject")
+    with pytest.raises(Exception) as exc_info:
+        ParbakedConfig()
+    assert "vrify" in str(exc_info.value).lower()
