@@ -8,7 +8,10 @@ from pathlib import Path
 
 import typer
 
-admin_app = typer.Typer(help="Admin password / dashboard operations.", no_args_is_help=True)
+admin_app = typer.Typer(
+    help="Manage the admin password, invite admins, run pending DB migrations.",
+    no_args_is_help=True,
+)
 
 
 @admin_app.command("reset-password")
@@ -46,7 +49,7 @@ def reset_password(
 
 @admin_app.command("signin")
 def signin() -> None:
-    """Print a one-time admin sign-in URL (#130 break-glass).
+    """Print a one-time admin sign-in URL — break-glass recovery.
 
     Mints a short-lived ``parbaked-admin-signin`` token using the
     project's local JWT secret and prints the URL. Visiting it sets
@@ -93,8 +96,8 @@ def signin() -> None:
 def migrate() -> None:
     """Run pending schema migrations against parbaked's DB.
 
-    Normally migrations run automatically on boot (#10) — this command
-    is the explicit-step escape hatch for operators who set
+    Normally migrations run automatically on boot — this command is the
+    explicit-step escape hatch for operators who set
     ``auto_migrate = false`` in parbaked.toml.
     """
     from sqlalchemy import create_engine

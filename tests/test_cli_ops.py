@@ -38,8 +38,71 @@ def test_top_level_help_lists_new_commands(runner) -> None:
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
     out = _plain(result.stdout)
-    for cmd in ("dev", "tunnel", "deploy", "logs", "secrets"):
+    # ``secrets`` is now ``push-secrets`` (#150). Old alias is hidden.
+    for cmd in ("dev", "tunnel", "deploy", "logs", "push-secrets"):
         assert cmd in out
+
+
+def test_help_command_order(runner) -> None:
+    """#150: top-level verbs render in user-journey order — ``new``
+    first, then dev / init / deploy / logs / push-secrets / tunnel /
+    destroy / eject / status, then mcp / version. Typer respects
+    definition order for ``@app.command``-registered functions.
+
+    Note: Typer always renders ``app.add_typer(...)`` subcommand groups
+    AFTER plain commands (see typer.main.get_group_from_info — commands
+    are added to the dict before sub-groups). So users / admin / email
+    appear at the bottom of --help regardless of registration order.
+    That's still the right UX — the journey-verb section is what the
+    user scans first.
+
+    We test the ordering relationships rather than an exact list so new
+    additions in the middle don't bring this assertion down."""
+    result = runner.invoke(app, ["--help"])
+    assert result.exit_code == 0
+    out = _plain(result.stdout)
+
+    def idx(cmd: str) -> int:
+        # Find the command at the start of a help line (Typer's command
+        # column is left-aligned after some whitespace). Looking for the
+        # name surrounded by space avoids matching it inside descriptions.
+        m = re.search(rf"^\s*\W?\s+{re.escape(cmd)}\b", out, re.MULTILINE)
+        assert m is not None, f"`{cmd}` missing from --help output:\n{out}"
+        return m.start()
+
+    # Journey order — earlier in the list = earlier index. ``new`` MUST
+    # be first; the other verbs must follow in the documented order.
+    expected = [
+        "new",
+        "dev",
+        "init",
+        "deploy",
+        "logs",
+        "push-secrets",
+        "tunnel",
+        "destroy",
+        "eject",
+        "status",
+        "mcp",
+        "version",
+        # Subcommand groups always come after plain commands in Typer's
+        # output, but their relative order amongst themselves still
+        # matches our registration: users, admin, email.
+        "users",
+        "admin",
+        "email",
+    ]
+    positions = [idx(c) for c in expected]
+    assert positions == sorted(positions), (
+        f"Command order broken — got {expected} at positions {positions}.\n"
+        f"Help output:\n{out}"
+    )
+
+    # ``secrets`` (the deprecated alias) MUST NOT appear in --help. It's
+    # registered with hidden=True so users see the new name only.
+    assert not re.search(r"^\s*\W?\s+secrets\b", out, re.MULTILINE), (
+        "deprecated `secrets` alias should be hidden from --help"
+    )
 
 
 def test_dev_help_documents_flags(runner) -> None:
@@ -48,14 +111,30 @@ def test_dev_help_documents_flags(runner) -> None:
     out = _plain(result.stdout)
     assert "--port" in out
     assert "--host" in out
-    assert "--app" in out
+    # ``--app`` is intentionally absent post-#150 — the kernel runtime is
+    # the only supported path. Devs needing custom ASGI plumbing use a
+    # ``wsgi.py`` + their own server (documented in AGENTS.md "Advanced").
+    assert "--app " not in out
+
+
+def test_dev_app_flag_removed_exits_with_usage_error(runner, tmp_path, monkeypatch) -> None:
+    """#150: ``parbaked dev --app foo`` must fail at argv parsing,
+    not silently get accepted. The kernel-runtime path is unconditional now.
+    """
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    result = runner.invoke(app, ["dev", "--app", "foo"])
+    # Typer surfaces unknown options as exit-code 2 (usage error).
+    assert result.exit_code != 0
 
 
 # -------------------- dev --------------------
 
 
-def test_dev_builds_uvicorn_argv(runner) -> None:
-    """Explicit --app pins the ASGI app spec; we just check the argv shape."""
+def test_dev_builds_uvicorn_argv(runner, tmp_path, monkeypatch) -> None:
+    """The kernel-runtime path is the unconditional path post-#150."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
     captured: dict = {}
 
     def fake_which(name: str) -> str | None:
@@ -70,15 +149,20 @@ def test_dev_builds_uvicorn_argv(runner) -> None:
     with patch("parbaked.cli.ops.shutil.which", side_effect=fake_which), \
          patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
         result = runner.invoke(
-            app, ["dev", "--app", "main:app", "--port", "9000", "--host", "0.0.0.0"]
+            app, ["dev", "--port", "9000", "--host", "0.0.0.0"]
         )
     assert result.exit_code == 0
-    assert captured["cmd"][:5] == ["uvicorn", "main:app", "--port", "9000", "--host"]
+    assert captured["cmd"][:5] == [
+        "uvicorn", "parbaked.runtime:create_app", "--port", "9000", "--host"
+    ]
     assert "0.0.0.0" in captured["cmd"]
+    assert "--factory" in captured["cmd"]
     assert "--reload" in captured["cmd"]
 
 
-def test_dev_disables_reload_when_no_reload_passed(runner) -> None:
+def test_dev_disables_reload_when_no_reload_passed(runner, tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
     captured: dict = {}
 
     def fake_run(cmd, env=None, check=False, stdin=None):
@@ -89,12 +173,14 @@ def test_dev_disables_reload_when_no_reload_passed(runner) -> None:
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
          patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
-        result = runner.invoke(app, ["dev", "--app", "main:app", "--no-reload"])
+        result = runner.invoke(app, ["dev", "--no-reload"])
     assert result.exit_code == 0
     assert "--reload" not in captured["cmd"]
 
 
-def test_dev_falls_back_to_uv_run_when_uvicorn_not_on_path(runner) -> None:
+def test_dev_falls_back_to_uv_run_when_uvicorn_not_on_path(runner, tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
     captured: dict = {}
 
     def fake_which(name: str) -> str | None:
@@ -109,7 +195,7 @@ def test_dev_falls_back_to_uv_run_when_uvicorn_not_on_path(runner) -> None:
 
     with patch("parbaked.cli.ops.shutil.which", side_effect=fake_which), \
          patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
-        result = runner.invoke(app, ["dev", "--app", "main:app"])
+        result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0
     assert captured["cmd"][:3] == ["uv", "run", "uvicorn"]
 
@@ -151,21 +237,6 @@ def test_dev_without_parbaked_toml_errors_with_scaffold_hint(
     assert result.exit_code == 1
     assert "parbaked new" in result.output
     assert run_mock.call_count == 0  # never invoked uvicorn
-
-
-def test_dev_explicit_app_override_wins_over_kernel_signals(
-    runner, tmp_path, monkeypatch
-) -> None:
-    """``--app main:app`` is the explicit escape hatch — never overridden."""
-    monkeypatch.chdir(tmp_path)
-    _kernel_project(tmp_path)
-    captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
-        result = runner.invoke(app, ["dev", "--app", "main:app"])
-    assert result.exit_code == 0
-    assert "main:app" in captured["cmd"]
-    assert "--factory" not in captured["cmd"]
 
 
 # -------------------- dev: PARBAKED_APP_URL auto-sync --------------------
@@ -383,6 +454,33 @@ def test_tunnel_errors_friendly_when_cloudflared_missing(runner) -> None:
     assert "winget" in result.output  # Windows hint
 
 
+def test_tunnel_sets_trust_proxy_headers_env(runner) -> None:
+    """#134: cloudflared is a trusted proxy that strips inbound XFF.
+    ``parbaked tunnel`` flips PARBAKED_TRUST_PROXY_HEADERS=true on the
+    subprocess and surfaces a reminder to the operator to do the same
+    for their ``parbaked dev`` process. Without this, the audit log
+    would record cloudflared's edge IP and (post-#131) every tunnelled
+    request would share one rate-limit bucket."""
+    captured: dict = {}
+
+    def fake_run(cmd, env=None, check=False, stdin=None):
+        captured["cmd"] = cmd
+        captured["env"] = env
+        class _R:
+            returncode = 0
+        return _R()
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(app, ["tunnel"])
+    assert result.exit_code == 0
+    assert captured["env"] is not None
+    assert captured["env"].get("PARBAKED_TRUST_PROXY_HEADERS") == "true"
+    # The reminder must reach the operator — they need to set the env var
+    # on their separately-running parbaked dev process.
+    assert "PARBAKED_TRUST_PROXY_HEADERS" in result.output
+
+
 # -------------------- deploy --------------------
 
 
@@ -416,6 +514,100 @@ def test_deploy_errors_when_fly_missing(runner) -> None:
     assert "fly.io/docs/flyctl/install" in result.output
 
 
+# -------------------- deploy: requires `parbaked init` first (#153) --------------------
+#
+# Persona-bounce: a scaffolded but not-yet-onboarded project that hits
+# ``parbaked deploy`` directly used to fall through to ``fly deploy`` with
+# the raw ``app_name`` from ``parbaked.toml``. fly then errored with
+# "Error: We could not find app 'myapp'" — no mention of parbaked at all,
+# so the user concluded ``parbaked deploy`` was broken and bounced. The
+# precondition surfaces ``parbaked init`` as the right next action.
+
+
+def test_deploy_errors_without_init(runner, tmp_path, monkeypatch) -> None:
+    """Scaffolded project (parbaked.toml present) but no `parbaked init`
+    yet → friendly error pointing at ``parbaked init`` instead of falling
+    through to a cryptic fly error."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    fly_called: dict = {"count": 0}
+
+    def fake_run(cmd, env=None, check=False, stdin=None):
+        if cmd[:1] == ["fly"]:
+            fly_called["count"] += 1
+        class _R:
+            returncode = 0
+        return _R()
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(app, ["deploy"])
+    assert result.exit_code == 1
+    # The error message must point at the right next command — the whole
+    # point of the precondition is replacing fly's "could not find app"
+    # with something that mentions parbaked.
+    assert "parbaked init" in result.output
+    assert "first" in result.output
+    # And we must NOT have invoked fly — the precondition has to fire
+    # *before* deploy_gen.generate / fly deploy.
+    assert fly_called["count"] == 0
+
+
+def test_deploy_works_after_init(runner, tmp_path, monkeypatch) -> None:
+    """After `parbaked init` has cached `fly_app_name` in
+    ``.parbaked/deploy.json``, ``parbaked deploy`` proceeds normally and
+    invokes ``fly deploy``."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    (tmp_path / ".parbaked").mkdir()
+    (tmp_path / ".parbaked" / "deploy.json").write_text(
+        '{"fly_app_name": "myapp-abcde", '
+        '"first_deploy_at": "2026-05-18T00:00:00+00:00"}\n'
+    )
+    captured: list[list[str]] = []
+
+    def fake_run(cmd, *args, **kwargs):
+        captured.append(list(cmd))
+        class _R:
+            returncode = 0
+            stdout = "[]"
+            stderr = ""
+        return _R()
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
+         patch("parbaked.cli.deploy_gen.subprocess.run", side_effect=fake_run), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(app, ["deploy"])
+    assert result.exit_code == 0, result.output
+    deploy_cmds = [c for c in captured if c[:2] == ["fly", "deploy"]]
+    assert len(deploy_cmds) == 1
+
+
+def test_deploy_works_with_user_owned_files(runner, tmp_path, monkeypatch) -> None:
+    """Escape hatch: hand-written project-root Dockerfile + fly.toml means
+    parbaked defers to fly entirely and the onboarding precondition is
+    bypassed — those projects manage fly themselves."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    (tmp_path / "Dockerfile").write_text("FROM python:3.12-slim\n")
+    (tmp_path / "fly.toml").write_text('app = "myapp"\n')
+    captured: list[list[str]] = []
+
+    def fake_run(cmd, env=None, check=False, stdin=None):
+        captured.append(list(cmd))
+        class _R:
+            returncode = 0
+        return _R()
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(app, ["deploy"])
+    assert result.exit_code == 0, result.output
+    assert captured == [["fly", "deploy"]]
+    # Precondition must not have fired — its error includes this phrase.
+    assert "parbaked init" not in result.output
+
+
 # -------------------- logs --------------------
 
 
@@ -435,18 +627,18 @@ def test_logs_invokes_fly_logs(runner) -> None:
     assert captured["cmd"] == ["fly", "logs"]
 
 
-# -------------------- secrets --------------------
+# -------------------- push-secrets (#150 rename of `secrets`) --------------------
 
 
-def test_secrets_errors_when_env_file_missing(runner, tmp_path: Path) -> None:
+def test_push_secrets_errors_when_env_file_missing(runner, tmp_path: Path) -> None:
     nope = tmp_path / "no.env"
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"):
-        result = runner.invoke(app, ["secrets", "--env-file", str(nope)])
+        result = runner.invoke(app, ["push-secrets", "--env-file", str(nope)])
     assert result.exit_code == 1
     assert "not found" in result.output
 
 
-def test_secrets_pipes_env_file_to_fly_secrets_import(runner, tmp_path: Path) -> None:
+def test_push_secrets_pipes_env_file_to_fly_secrets_import(runner, tmp_path: Path) -> None:
     env = tmp_path / ".env"
     env.write_text("PARBAKED_RESEND_KEY=re_xxx\nPARBAKED_ADMIN_PASSWORD=secret\n")
     captured: dict = {}
@@ -460,17 +652,183 @@ def test_secrets_pipes_env_file_to_fly_secrets_import(runner, tmp_path: Path) ->
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
          patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
-        result = runner.invoke(app, ["secrets", "--env-file", str(env)])
+        result = runner.invoke(app, ["push-secrets", "--env-file", str(env)])
     assert result.exit_code == 0
     assert captured["cmd"] == ["fly", "secrets", "import"]
     assert b"PARBAKED_RESEND_KEY=re_xxx" in captured["stdin_bytes"]
     assert b"PARBAKED_ADMIN_PASSWORD=secret" in captured["stdin_bytes"]
 
 
-def test_secrets_errors_when_fly_missing(runner, tmp_path: Path) -> None:
+def test_push_secrets_errors_when_fly_missing(runner, tmp_path: Path) -> None:
     env = tmp_path / ".env"
     env.write_text("X=1\n")
     with patch("parbaked.cli.ops.shutil.which", return_value=None):
-        result = runner.invoke(app, ["secrets", "--env-file", str(env)])
+        result = runner.invoke(app, ["push-secrets", "--env-file", str(env)])
     assert result.exit_code == 1
     assert "fly not found" in result.output
+
+
+def test_push_secrets_help_lists_command(runner) -> None:
+    """The new verb-first command must be discoverable via ``--help``."""
+    result = runner.invoke(app, ["push-secrets", "--help"])
+    assert result.exit_code == 0
+    out = _plain(result.stdout)
+    assert "--env-file" in out
+
+
+def test_secrets_alias_still_works_with_deprecation_notice(
+    runner, tmp_path: Path
+) -> None:
+    """#150: ``parbaked secrets`` is kept as a hidden alias that prints
+    a deprecation notice on stderr and forwards to push-secrets, so any
+    tutorial / script using the old name keeps working for one release.
+    """
+    env = tmp_path / ".env"
+    env.write_text("PARBAKED_RESEND_KEY=re_xxx\n")
+    captured: dict = {}
+
+    def fake_run(cmd, env=None, check=False, stdin=None):
+        captured["cmd"] = cmd
+        class _R:
+            returncode = 0
+        return _R()
+
+    # CliRunner mixes stdout + stderr by default; pass mix_stderr=False
+    # so we can assert the deprecation notice is on stderr specifically.
+    runner_init_argnames = CliRunner.__init__.__code__.co_varnames
+    if "mix_stderr" in runner_init_argnames:
+        sep_runner = CliRunner(mix_stderr=False)
+    else:
+        sep_runner = CliRunner()
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = sep_runner.invoke(app, ["secrets", "--env-file", str(env)])
+
+    # The forward worked (exit 0, fly secrets import got invoked)
+    assert result.exit_code == 0, result.output
+    assert captured["cmd"] == ["fly", "secrets", "import"]
+
+    # The deprecation notice reached the operator. We check both stderr
+    # (preferred path) and the combined output (fallback for runners
+    # that always mix streams) so the test stays robust across Typer
+    # / Click versions.
+    err = getattr(result, "stderr", "") or ""
+    combined = err + result.output
+    assert "deprecated" in combined.lower()
+    assert "push-secrets" in combined
+
+
+# -------------------- status (#150) --------------------
+
+
+def test_status_command_summarises_project(runner, tmp_path, monkeypatch) -> None:
+    """#150: ``parbaked status`` is the one-screen project summary.
+    Covers parbaked version + app_name + app_url + env + database URL,
+    email mode, deploy state, migration status, and local secrets
+    (names only, never values)."""
+    import json
+
+    monkeypatch.chdir(tmp_path)
+    # Clean env so the test doesn't depend on the shell.
+    import os as _os
+
+    for k in list(_os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("PARBAKED_ADMIN_EMAIL", "ops@example.com")
+    monkeypatch.setenv("PARBAKED_APP_URL", "http://localhost:8000")
+
+    # Minimal project layout
+    (tmp_path / "parbaked.toml").write_text(
+        'app_name = "demo"\n'
+        'app_url = "http://localhost:8000"\n'
+    )
+    (tmp_path / ".parbaked.json").write_text(json.dumps({
+        "jwt_secret": "S3CRET-NOT-PRINTED",
+        "approval_token_secret": "S3CRET-NOT-PRINTED-EITHER",
+        "admin_password": "S3CRET-NOT-PRINTED-EITHER-EITHER",
+    }))
+    (tmp_path / ".parbaked").mkdir()
+    (tmp_path / ".parbaked" / "deploy.json").write_text(json.dumps({
+        "fly_app_name": "demo-abc12",
+        "first_deploy_at": "2025-01-01T00:00:00Z",
+    }))
+
+    result = runner.invoke(app, ["status"])
+    assert result.exit_code == 0, result.output
+    out = _plain(result.output)
+
+    # Key fields surface
+    assert "parbaked" in out
+    assert "demo" in out
+    assert "http://localhost:8000" in out
+    # Email mode (console because admin_email set but no resend_key)
+    assert "console" in out.lower() or "ops@example.com" in out
+    # Deploy state
+    assert "demo-abc12" in out
+    assert "fly.dev" in out
+    # Secrets names appear, values DO NOT
+    assert "jwt_secret" in out
+    assert "approval_token_secret" in out
+    assert "admin_password" in out
+    assert "S3CRET-NOT-PRINTED" not in out
+
+
+def test_status_command_errors_outside_project(runner, tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(app, ["status"])
+    assert result.exit_code == 1
+    assert "parbaked.toml" in result.output
+
+
+# -------------------- _validate_app_name (#155) --------------------
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "with space",       # breaks fly + Dockerfile + shell tooling
+        "-leadinghyphen",   # parsed as a flag by cd / git / fly
+        "Has-Dash",         # uppercase letters disallowed
+        "Has.Dot",          # dot disallowed (model names + Docker tags)
+        "trailing-",        # trailing hyphen disallowed
+        "1starts-with-num", # must start with a letter
+        "x",                # too short — regex requires len >= 2
+        "",                 # empty
+        "../escape",        # path traversal
+        "name/slash",       # path separator
+    ],
+)
+def test_validate_app_name_rejects_bad_names(bad: str) -> None:
+    import typer as _typer
+
+    from parbaked.cli.main import _validate_app_name
+
+    with pytest.raises(_typer.BadParameter):
+        _validate_app_name(bad)
+
+
+@pytest.mark.parametrize(
+    "good",
+    ["app", "myapp", "my-app", "abc123", "abc-123-def", "ab"],
+)
+def test_validate_app_name_accepts_good_names(good: str) -> None:
+    from parbaked.cli.main import _validate_app_name
+
+    # Should not raise
+    _validate_app_name(good)
+
+
+def test_validate_app_name_used_by_mcp_scaffold_path(tmp_path, monkeypatch) -> None:
+    """#155: MCP ``tool_scaffold`` must reject the same bad names that
+    the CLI rejects — otherwise an agent can scaffold a project with a
+    name that breaks fly / Docker downstream."""
+    monkeypatch.chdir(tmp_path)
+    from parbaked.mcp import server as mcp
+
+    result = mcp.tool_scaffold("Has-Dash", parent=str(tmp_path))
+    assert result["ok"] is False
+    assert "lowercase" in result["error"].lower() or "hyphen" in result["error"].lower()
+
+    result = mcp.tool_scaffold("-leadinghyphen", parent=str(tmp_path))
+    assert result["ok"] is False

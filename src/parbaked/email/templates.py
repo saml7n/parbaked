@@ -18,6 +18,24 @@ from parbaked.auth.models import User
 from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailMessage
 
+
+class _SafePlaceholders(dict):
+    """``str.format_map`` helper that leaves unknown ``{keys}`` intact (#144).
+
+    Subject overrides ship from ``parbaked.toml`` / env so a typo like
+    ``"Hi {weirdo}"`` shouldn't blow up the entire send. Unknown
+    placeholders re-render as the literal ``{weirdo}`` instead of raising
+    ``KeyError``. Known placeholders behave exactly like ``str.format``.
+    """
+
+    def __missing__(self, key: str) -> str:  # type: ignore[override]
+        return "{" + key + "}"
+
+
+def _apply_subject(template: str, **placeholders: str) -> str:
+    """Render a subject-line template, swallowing unknown placeholders."""
+    return template.format_map(_SafePlaceholders(placeholders))
+
 # ---------------------------------------------------------------------------
 # Shared HTML chrome — one place to tweak the look
 # ---------------------------------------------------------------------------
@@ -68,7 +86,13 @@ def _shell(title: str, heading: str, app_name: str, content: str) -> str:
 def render_user_verify_email(
     user: User, verify_url: str, config: ParbakedConfig
 ) -> EmailMessage:
-    subject = f"[{config.app_name}] Confirm your email"
+    subject_template = (
+        config.email.subjects.user_verify
+        or f"[{config.app_name}] Confirm your email"
+    )
+    subject = _apply_subject(
+        subject_template, app_name=config.app_name, user_name=user.name
+    )
     body = (
         f"Hi {user.name},\n\n"
         f"Welcome to {config.app_name}! Please confirm your email address by "
@@ -111,7 +135,16 @@ def render_admin_approval_request(
             "Either set it, or stop calling this template directly — the router "
             "only invokes it when admin_email is set."
         )
-    subject = f"[{config.app_name}] New signup: {user.name} ({user.email})"
+    subject_template = (
+        config.email.subjects.admin_approval_request
+        or f"[{config.app_name}] New signup: {user.name} ({user.email})"
+    )
+    subject = _apply_subject(
+        subject_template,
+        app_name=config.app_name,
+        user_name=user.name,
+        user_email=user.email,
+    )
     body = (
         f"A new user just signed up for {config.app_name}.\n\n"
         f"  Name:  {user.name}\n"
@@ -155,7 +188,12 @@ def render_admin_approval_request(
 
 
 def render_user_approved(user: User, login_url: str, config: ParbakedConfig) -> EmailMessage:
-    subject = f"[{config.app_name}] You're in"
+    subject_template = (
+        config.email.subjects.user_approved or f"[{config.app_name}] You're in"
+    )
+    subject = _apply_subject(
+        subject_template, app_name=config.app_name, user_name=user.name
+    )
     body = (
         f"Hi {user.name},\n\n"
         f"Your {config.app_name} account has been approved. "
@@ -185,7 +223,13 @@ def render_user_approved(user: User, login_url: str, config: ParbakedConfig) -> 
 def render_password_reset_email(
     user: User, reset_url: str, config: ParbakedConfig
 ) -> EmailMessage:
-    subject = f"[{config.app_name}] Reset your password"
+    subject_template = (
+        config.email.subjects.password_reset
+        or f"[{config.app_name}] Reset your password"
+    )
+    subject = _apply_subject(
+        subject_template, app_name=config.app_name, user_name=user.name
+    )
     body = (
         f"Hi {user.name},\n\n"
         f"Someone requested a password reset for your {config.app_name} account. "
@@ -233,7 +277,11 @@ def render_admin_signin(signin_url: str, config: ParbakedConfig) -> EmailMessage
             "Cannot render admin sign-in email: PARBAKED_ADMIN_EMAIL is unset. "
             "The login form only requests this template when admin_email is set."
         )
-    subject = f"[{config.app_name}] Sign in to admin"
+    subject_template = (
+        config.email.subjects.admin_signin
+        or f"[{config.app_name}] Sign in to admin"
+    )
+    subject = _apply_subject(subject_template, app_name=config.app_name)
     body = (
         f"Hi,\n\n"
         f"Click the link below to sign in to the {config.app_name} admin "
@@ -265,7 +313,13 @@ def render_admin_signin(signin_url: str, config: ParbakedConfig) -> EmailMessage
 
 
 def render_user_rejected(user: User, config: ParbakedConfig) -> EmailMessage:
-    subject = f"[{config.app_name}] About your signup"
+    subject_template = (
+        config.email.subjects.user_rejected
+        or f"[{config.app_name}] About your signup"
+    )
+    subject = _apply_subject(
+        subject_template, app_name=config.app_name, user_name=user.name
+    )
     body = (
         f"Hi {user.name},\n\n"
         f"Thanks for your interest in {config.app_name}. "

@@ -87,6 +87,25 @@ def test_verify_emits_audit_event(setup, caplog) -> None:
     assert "verify" in names
 
 
+def test_verify_failure_emits_audit_event(setup, caplog) -> None:
+    """A bad/expired verify token must emit a `verify.fail` audit event.
+
+    The docs/data-format-guarantees.md page promises consumers can subscribe
+    to `verify.fail` — this regression test ensures we don't break that
+    contract again (#157).
+    """
+    client, _, _ = setup
+    with caplog.at_level(logging.INFO, logger="parbaked.audit"):
+        r = client.get("/auth/verify/not-a-real-token")
+    assert r.status_code == 400
+    events = _events(caplog)
+    fails = [e for e in events if e["event"] == "verify.fail"]
+    assert len(fails) == 1
+    assert fails[0]["success"] is False
+    # Documented schema: event, success, plus per-event extras (reason).
+    assert fails[0]["reason"] == "invalid_token"
+
+
 def test_login_success_emits_audit_event(setup, caplog) -> None:
     client, buf, pb = setup
     client.post(

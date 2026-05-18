@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from html import escape as _esc
 from uuid import UUID
 
+import bcrypt
 import jwt
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response, status
 from fastapi.responses import HTMLResponse
@@ -41,6 +42,14 @@ from parbaked.logging import log_event
 
 logger = logging.getLogger("parbaked.auth")
 
+
+# Pre-computed bcrypt hash used to equalise login response time when an email
+# isn't registered. Without this, the "unknown user" branch returns in <1ms
+# while the "known user, wrong password" branch spends ~100ms in bcrypt — an
+# attacker can probe /auth/login to enumerate which emails have accounts (#133).
+# Generating once at module import keeps the bcrypt cost constant across both
+# paths; doing it per-request would add a second hash and shift the timing back.
+_DUMMY_PASSWORD_HASH = bcrypt.hashpw(b"x", bcrypt.gensalt()).decode()
 
 
 # ---------------------------------------------------------------------------
@@ -352,6 +361,12 @@ def build_auth_router(
             user_id = verify_verify_token(token, config)
         except InvalidVerifyToken as exc:
             logger.info("verify rejected: %s", exc)
+            log_event(
+                "verify.fail",
+                ip=client_ip(request, config),
+                success=False,
+                extra={"reason": "invalid_token", "detail": str(exc)},
+            )
             return _err_page(
                 "Link invalid or expired",
                 "Sign up again to receive a fresh verification link.",
@@ -401,8 +416,13 @@ def build_auth_router(
     ) -> LoginResponse:
         ip = client_ip(request, config)
         user = session.exec(select(User).where(User.email == body.email)).first()
-        # Same response for "no user" and "wrong password" to avoid enumeration.
-        if user is None or not verify_password(body.password, user.password_hash):
+        # Same response for "no user" and "wrong password" to avoid
+        # enumeration. When the email is unknown we still run bcrypt against
+        # a fixed dummy hash so the response time matches the wrong-password
+        # path — otherwise a timing side channel reveals which emails are
+        # registered (#133).
+        if user is None:
+            verify_password(body.password, _DUMMY_PASSWORD_HASH)  # constant-time burn
             log_event(
                 "login.fail",
                 email=body.email,
@@ -413,6 +433,27 @@ def build_auth_router(
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials"
             )
+        if not verify_password(body.password, user.password_hash):
+            log_event(
+                "login.fail",
+                email=body.email,
+                ip=ip,
+                success=False,
+                extra={"reason": "invalid_credentials"},
+            )
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials"
+            )
+        # Account-state branches below run only on a correct-password request,
+        # which means the caller already proved they own the account — so
+        # surfacing "unverified" vs "not active" doesn't help an enumerator.
+        # We keep the "email not verified" message distinct because it is
+        # user-actionable (the verify magic link is the recovery path). We
+        # deliberately collapse `pending` and `rejected` into a single generic
+        # "Account not active" response (#136 option 3): exposing the precise
+        # admin-decision state to the user offers no recovery path and leaks
+        # internal moderation status. Future security passes: this is
+        # intentional, do not split the messages back out.
         if user.email_verified_at is None:
             log_event(
                 "login.fail",
@@ -436,7 +477,7 @@ def build_auth_router(
                 extra={"reason": "pending_approval"},
             )
             raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN, detail="Account awaiting approval"
+                status_code=status.HTTP_403_FORBIDDEN, detail="Account not active"
             )
         if user.status == UserStatus.rejected:
             log_event(
@@ -448,7 +489,7 @@ def build_auth_router(
                 extra={"reason": "rejected"},
             )
             raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN, detail="Account not approved"
+                status_code=status.HTTP_403_FORBIDDEN, detail="Account not active"
             )
 
         token = create_jwt(user.id, user.email, user.name, config)

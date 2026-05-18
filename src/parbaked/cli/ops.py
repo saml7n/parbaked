@@ -84,45 +84,38 @@ def dev(
         "--host",
         help="Host interface (default 127.0.0.1; use 0.0.0.0 for LAN access)",
     ),
-    app: str | None = typer.Option(
-        None,
-        "--app",
-        help=(
-            "ASGI app spec — ``module:variable``. Defaults to "
-            "``parbaked.runtime:create_app`` (the kernel runtime). "
-            "Override only for unusual layouts."
-        ),
-    ),
     reload: bool = typer.Option(
         True, "--reload/--no-reload", help="Auto-reload on source changes (default on)"
     ),
 ) -> None:
-    """Run the app locally with uvicorn auto-reload."""
-    # Kernel runtime is the canonical entry point. An explicit ``--app``
-    # override is the only way to point uvicorn at something else.
-    factory = False
-    if app is None:
-        if not Path("parbaked.toml").exists():
-            typer.echo(
-                "✗ No parbaked.toml in this directory.\n"
-                "  Run `parbaked new <name>` to scaffold a project, "
-                "or cd into one.",
-                err=True,
-            )
-            raise typer.Exit(1)
-        app = "parbaked.runtime:create_app"
-        factory = True
+    """Run the app locally with uvicorn auto-reload.
 
-    cmd = ["uvicorn", app, "--port", str(port), "--host", host]
-    if factory:
-        cmd.append("--factory")
+    The kernel runtime (``parbaked.runtime:create_app``) is the only
+    supported entry point (#150). The pre-v1.3 ``--app`` override flag
+    has been removed — AGENTS.md is explicit that the kernel runtime
+    is the supported path, and the override turned out to be a
+    vestigial backdoor (its own help text described it as "for unusual
+    layouts"). Devs needing custom ASGI plumbing point their own server
+    at a 2-line ``wsgi.py`` instead — see AGENTS.md "Advanced".
+    """
+    # Kernel runtime is the canonical (and only) entry point.
+    if not Path("parbaked.toml").exists():
+        typer.echo(
+            "✗ No parbaked.toml in this directory.\n"
+            "  Run `parbaked new <name>` to scaffold a project, "
+            "or cd into one.",
+            err=True,
+        )
+        raise typer.Exit(1)
+    app = "parbaked.runtime:create_app"
+
+    cmd = ["uvicorn", app, "--port", str(port), "--host", host, "--factory"]
     if reload:
         cmd.append("--reload")
-        if factory:
-            # Default uvicorn reload only watches ``*.py``. Add the TOML
-            # so editing parbaked.toml triggers a restart — the config
-            # change shows up immediately, not "next time you ctrl-c".
-            cmd.extend(["--reload-include", "*.py", "--reload-include", "parbaked.toml"])
+        # Default uvicorn reload only watches ``*.py``. Add the TOML so
+        # editing parbaked.toml triggers a restart — the config change
+        # shows up immediately, not "next time you ctrl-c".
+        cmd.extend(["--reload-include", "*.py", "--reload-include", "parbaked.toml"])
     # Prefer ``uv run uvicorn`` when uv is on PATH. This pins uvicorn +
     # parbaked to the project's pyproject.toml/.venv rather than whatever
     # ``uvicorn`` happens to be first on $PATH — a half-broken system
@@ -155,6 +148,15 @@ def tunnel(
     Prints a *.trycloudflare.com URL — set ``PARBAKED_APP_URL`` to it before
     signing up so magic links resolve correctly. The URL is ephemeral and
     dies when you Ctrl-C this command.
+
+    Sets ``PARBAKED_TRUST_PROXY_HEADERS=true`` for the cloudflared
+    subprocess only — but that's a no-op (cloudflared doesn't read parbaked
+    env vars). The real point of doing it here is documentation: the
+    operator running ``parbaked tunnel`` is implicitly putting cloudflared
+    in front of their app, so the parbaked process behind the tunnel
+    *should* be started with that env var too. We can't reach across to
+    the user's already-running ``parbaked dev`` to flip it, so we surface
+    a reminder in the boot banner instead.
     """
     install_hint = (
         "Install cloudflared:\n"
@@ -167,19 +169,28 @@ def tunnel(
         "Tunnel starting — copy the trycloudflare.com URL and set "
         "PARBAKED_APP_URL to it."
     )
+    typer.echo(
+        "  Tip: restart `parbaked dev` with PARBAKED_TRUST_PROXY_HEADERS=true "
+        "so audit logs / rate limits see the real client IP through the tunnel."
+    )
+    env = os.environ.copy()
+    env["PARBAKED_TRUST_PROXY_HEADERS"] = "true"
     raise typer.Exit(
-        _run(["cloudflared", "tunnel", "--url", f"http://localhost:{port}"])
+        _run(
+            ["cloudflared", "tunnel", "--url", f"http://localhost:{port}"],
+            env=env,
+        )
     )
 
 
 def deploy() -> None:
     """Run ``fly deploy``, generating Dockerfile + fly.toml from parbaked.toml.
 
-    v1.0 behaviour (#48): if neither ``Dockerfile`` nor ``fly.toml`` exists at
+    v1.0 behaviour: if neither ``Dockerfile`` nor ``fly.toml`` exists at
     project root, parbaked renders both from templates into ``.parbaked/build/``
     (driven by ``parbaked.toml``) and points ``fly deploy`` at them. The
     generated ``fly.toml`` carries the volume mount + env vars for SQLite
-    persistence (#59).
+    persistence.
 
     If you have a hand-written ``Dockerfile`` or ``fly.toml`` at project root
     (v0.7-era projects, or post-eject custom setups), parbaked defers to your
@@ -197,6 +208,7 @@ def deploy() -> None:
         generate,
         user_owns_deploy_files,
     )
+    from parbaked.cli.deploy_wizard import already_onboarded
     from parbaked.config import ParbakedConfig
 
     if user_owns_deploy_files():
@@ -207,6 +219,23 @@ def deploy() -> None:
         typer.echo(
             "✗ No parbaked.toml and no Dockerfile/fly.toml found. "
             "Run `parbaked new <name>` to scaffold a project.",
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    # Precondition (#153): generating from parbaked.toml only works after
+    # `parbaked init` has claimed the unique fly app name. Without it,
+    # ``deploy_gen.generate`` falls back to ``config.app_name`` and
+    # ``fly deploy`` errors with a cryptic "could not find app" that
+    # doesn't mention parbaked at all — the dev's first deploy interaction
+    # is a fly error and their conclusion is "parbaked deploy is broken."
+    if not already_onboarded():
+        typer.echo(
+            "✗ This project hasn't been onboarded to fly.io yet.\n\n"
+            "  Run `parbaked init` first — the wizard installs flyctl,\n"
+            "  signs you in, claims a unique fly app name, pushes secrets,\n"
+            "  and runs the first deploy.\n\n"
+            "  After that, `parbaked deploy` is the zero-prompt re-deploy.",
             err=True,
         )
         raise typer.Exit(1)
@@ -275,7 +304,7 @@ def destroy(
         ),
     ),
 ) -> None:
-    """Destroy the fly app for this project (#83, v1.3).
+    """Destroy the fly app for this project.
 
     Closes the lifecycle — ``deploy / logs / secrets / destroy`` all
     via parbaked. No more raw ``flyctl`` for the indie path.

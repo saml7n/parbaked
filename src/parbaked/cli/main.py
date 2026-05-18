@@ -2,15 +2,17 @@
 
 Commands:
 
-- ``parbaked new <name>`` — scaffold a complete runnable PoC (FastAPI +
-  Jinja templates + Parbaked, ready for ``parbaked dev``).
-- ``parbaked dev`` / ``tunnel`` / ``deploy`` / ``logs`` / ``secrets`` — dev
-  and deploy entry points.
+- ``parbaked new <name>`` — scaffold a kernel-runtime PoC (parbaked.toml +
+  routes/ + models.py + vanilla-JS web/index.html, ready for ``parbaked dev``).
+- ``parbaked dev`` / ``tunnel`` / ``deploy`` / ``logs`` /
+  ``push-secrets`` — dev and deploy entry points.
+- ``parbaked status`` — print a one-screen summary of the current project.
 - ``parbaked version`` — print the installed version.
 """
 
 from __future__ import annotations
 
+import re
 import shutil
 from importlib import resources
 from pathlib import Path
@@ -25,55 +27,15 @@ from parbaked.cli.users import users_app
 
 app = typer.Typer(
     name="parbaked",
-    help="A par-baked starter for FastAPI PoC apps.",
+    help="Signup + admin approval + fly.io deploy for indie FastAPI PoCs. Agent-friendly.",
     add_completion=False,
     no_args_is_help=True,
 )
-app.add_typer(users_app, name="users", help="Inspect and manage users.")
-app.add_typer(admin_app, name="admin", help="Admin operations.")
-app.add_typer(email_app, name="email", help="Set up real email delivery.")
-
-# Cross-platform dev / deploy entry points — one path for every platform.
-app.command(name="dev", help="Run the app locally with uvicorn auto-reload.")(ops.dev)
-app.command(name="tunnel", help="Expose localhost via a cloudflared quick tunnel.")(ops.tunnel)
-app.command(name="deploy", help="Run `fly deploy`.")(ops.deploy)
-app.command(name="logs", help="Tail `fly logs`.")(ops.logs)
-app.command(name="secrets", help="Push .env entries to fly secrets.")(ops.secrets)
-app.command(name="destroy", help="Permanently destroy this project's fly.io app.")(ops.destroy)
 
 
-@app.command(name="eject", help="Export parbaked data + deploy files (off-board).")
-def eject_cmd(
-    output: Path = typer.Option(
-        Path("parbaked-export"),
-        "--output", "-o",
-        help="Directory to write the export into. Overwrites if it exists.",
-    ),
-) -> None:
-    """Produce a self-contained export the operator can take anywhere.
-
-    Writes schema.sql + data/*.csv + Dockerfile + fly.toml + .env.example
-    + MANIFEST.md. The MANIFEST points at the Data Format Guarantees
-    doc — the contract every byte in the export is built against.
-
-    Idempotent — running ``parbaked eject`` again replaces the prior
-    output directory. See #60 for the full design.
-    """
-    from parbaked.cli.eject import eject as _eject
-    from parbaked.config import ParbakedConfig
-
-    if not Path("parbaked.toml").exists():
-        typer.echo(
-            "✗ No parbaked.toml found. parbaked eject must run at the project root.",
-            err=True,
-        )
-        raise typer.Exit(1)
-
-    config = ParbakedConfig()
-    out = _eject(output, config=config)
-    typer.echo(f"✓ exported parbaked data to {out}")
-    typer.echo("")
-    typer.echo("Read MANIFEST.md inside for the file map + format details.")
+# --------------------------------------------------------------------- helpers
+# (defined before commands so the decorated functions below can reference them
+# without forward-declaration acrobatics)
 
 
 def _starter_templates_dir() -> Path:
@@ -94,6 +56,13 @@ def _bootstrap_project_venv(target: Path) -> None:
     ``parbaked dev`` is instant and pins exactly the parbaked the CLI
     came from (via the ``parbaked=={{PARBAKED_VERSION}}`` line written
     into ``pyproject.toml``).
+
+    Also runs ``uv lock`` to materialise ``uv.lock`` next to
+    ``pyproject.toml``. The generated Dockerfile  does
+    ``uv pip install --frozen`` against the lockfile, so projects need
+    to *ship* with one — otherwise the first ``parbaked deploy`` would
+    silently float versions and reintroduce the "deploy broke on a
+    Tuesday because a transitive dep cut a release" footgun.
 
     Silent when ``uv`` isn't on PATH — the user clearly installed
     parbaked some other way; we surface a hint they can run later.
@@ -116,14 +85,53 @@ def _bootstrap_project_venv(target: Path) -> None:
             f"run ``uv sync`` manually in {target} before ``parbaked dev``."
         )
         return
+    # Belt-and-braces: ``uv sync`` already writes uv.lock on a fresh
+    # project, but explicit ``uv lock`` makes the contract obvious and
+    # is a no-op when the lock is already in sync. Failure here is
+    # non-fatal — the project still works, just without a pinned lock.
+    if not (target / "uv.lock").exists():
+        _sp.run(["uv", "lock"], cwd=target, check=False)
     typer.echo("✓ dependencies installed")
 
 
+# Conservative-safe-everywhere subset . Names must work as:
+#  - a directory name on every supported FS
+#  - a fly.io app name (lowercase, hyphen-separated, leading letter,
+#    no trailing hyphen — fly's exact rules)
+#  - a shell argument that is NEVER parseable as a flag (no leading "-")
+#  - a Python model name fragment via MCP scaffolds (lowercase tokens)
+#  - a Docker image tag fragment (no dots, no spaces, no uppercase)
+_APP_NAME_RE = re.compile(r"[a-z][a-z0-9-]*[a-z0-9]")
+
+
 def _validate_app_name(name: str) -> None:
+    """Reject names that would break fly / Dockerfile / shell tooling .
+
+    The pre-v1.3 check only blocked path traversal (``..``, ``/``, leading
+    ``.``) which let through names like ``"with space"`` (breaks the
+    Dockerfile + shell tooling) and ``"-leadinghyphen"`` (parsed as a
+    flag by ``cd``, ``git``, ``fly``). We tighten to the
+    conservative-safe-everywhere subset: lowercase, leading letter,
+    letters/digits/hyphens only, no trailing hyphen. Length must be
+    ≥ 2 (the regex requires both a leading letter AND a trailing
+    letter/digit) so single-character names also get rejected — fly
+    refuses them anyway.
+
+    Also re-used by the MCP ``tool_scaffold`` path so the same rules
+    apply whether a human or an agent runs the scaffold.
+    """
     if not name:
         raise typer.BadParameter("Project name required")
-    if "/" in name or "\\" in name or name.startswith("."):
-        raise typer.BadParameter("Project name must be a single directory name")
+    if not _APP_NAME_RE.fullmatch(name):
+        raise typer.BadParameter(
+            "Project name must be lowercase, start with a letter, "
+            "use only letters/digits/hyphens, no trailing hyphen."
+        )
+
+
+# Top-level commands are registered in user-journey order :
+# scaffold → run → onboard → ship → operate → wind down. Typer renders
+# `--help` in definition order, so this order is what users see.
 
 
 @app.command()
@@ -140,8 +148,8 @@ def new(
         "--deploy",
         help=(
             "After scaffolding, walk through the first-run fly.io onboarding "
-            "wizard (#82): install flyctl, sign in, claim the app, push "
-            "secrets, deploy. Use ``parbaked init`` from an existing project."
+            "wizard: install flyctl, sign in, claim the app, push secrets, "
+            "deploy. Use ``parbaked init`` from an existing project."
         ),
     ),
     skip_onboarding: bool = typer.Option(
@@ -165,12 +173,13 @@ def new(
 ) -> None:
     """Scaffold a complete runnable PoC under PARENT/NAME.
 
-    Creates a FastAPI app with parbaked already wired up, Jinja signup/login/dashboard
-    templates, and pyproject.toml. After running:
+    Creates a kernel-runtime project with ``parbaked.toml``, ``routes/``,
+    ``models.py``, a vanilla-JS ``web/index.html`` placeholder, and
+    ``pyproject.toml``. After running:
 
         cd NAME && parbaked dev
 
-    you'll have a working signup + admin approval flow at http://localhost:8000.
+    working signup + admin approval at http://localhost:8000.
     """
     _validate_app_name(name)
     target = (parent / name).resolve()
@@ -253,6 +262,11 @@ def new(
     typer.echo("Ship to fly.io when ready: `parbaked init` walks you through it.")
 
 
+# `dev` runs the kernel runtime via uvicorn. Defined in ops.py so it can
+# share helpers with the other ops commands.
+app.command(name="dev", help="Run the app locally with uvicorn auto-reload.")(ops.dev)
+
+
 @app.command()
 def init(
     open_browser: bool = typer.Option(
@@ -261,7 +275,7 @@ def init(
         help="Open the live URL in the browser once the deploy completes.",
     ),
 ) -> None:
-    """Walk through the first-run fly.io onboarding wizard (#82).
+    """Walk through the first-run fly.io onboarding wizard.
 
     Run this from inside an existing parbaked project that wasn't
     scaffolded with ``parbaked new --deploy``. The wizard detects
@@ -287,9 +301,222 @@ def init(
     run_wizard(candidate, open_browser=open_browser)
 
 
+app.command(name="deploy")(ops.deploy)
+app.command(name="logs", help="Tail `fly logs`.")(ops.logs)
+app.command(
+    name="push-secrets",
+    help="Push .env entries to fly secrets (one-way local → fly).",
+)(ops.secrets)
+
+
+# Deprecation alias for the old `parbaked secrets` name . Kept
+# hidden from --help so tutorials migrate, but still functional for one
+# release so any existing scripts / docs that call ``parbaked secrets``
+# keep working. Emits a deprecation notice on stderr so the user
+# notices the rename.
+@app.command(
+    name="secrets",
+    hidden=True,
+    help="Deprecated alias for `parbaked push-secrets`.",
+)
+def secrets_alias(
+    env_file: Path = typer.Option(
+        Path(".env"), "--env-file", "-e", help="Path to env file (default ./.env)"
+    ),
+) -> None:
+    """Forward to ``parbaked push-secrets`` after printing a deprecation
+    notice on stderr.
+
+    The rename is verb-first : ``push-secrets`` is honest about
+    being one-way local → fly, ``secrets`` reads like a subcommand
+    group (compare ``parbaked users``) that doesn't exist. Kept hidden
+    so the rename actually lands in tab-completion + ``--help``.
+    """
+    typer.echo(
+        "⚠ `parbaked secrets` is deprecated — use `parbaked push-secrets` instead.",
+        err=True,
+    )
+    ops.secrets(env_file=env_file)
+
+
+app.command(name="tunnel", help="Expose localhost via a cloudflared quick tunnel.")(
+    ops.tunnel
+)
+app.command(name="destroy", help="Permanently destroy this project's fly.io app.")(
+    ops.destroy
+)
+
+
+@app.command(name="eject", help="Export parbaked data + deploy files (off-board).")
+def eject_cmd(
+    output: Path = typer.Option(
+        Path("parbaked-export"),
+        "--output", "-o",
+        help="Directory to write the export into. Overwrites if it exists.",
+    ),
+) -> None:
+    """Produce a self-contained export the operator can take anywhere.
+
+    Writes schema.sql + data/*.csv + Dockerfile + fly.toml + .env.example
+    + MANIFEST.md. The MANIFEST points at the Data Format Guarantees
+    doc — the contract every byte in the export is built against.
+
+    Idempotent — running ``parbaked eject`` again replaces the prior
+    output directory.     """
+    from parbaked.cli.eject import eject as _eject
+    from parbaked.config import ParbakedConfig
+
+    if not Path("parbaked.toml").exists():
+        typer.echo(
+            "✗ No parbaked.toml found. parbaked eject must run at the project root.",
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    config = ParbakedConfig()
+    out = _eject(output, config=config)
+    typer.echo(f"✓ exported parbaked data to {out}")
+    typer.echo("")
+    typer.echo("Read MANIFEST.md inside for the file map + format details.")
+
+
+@app.command()
+def status() -> None:
+    """Print a one-screen summary of the current parbaked project .
+
+    Pulls config + deploy state + migration status + secrets presence into
+    a single text screen so the operator can answer "is everything wired
+    up?" without grepping three files. Reuses the same data sources the
+    MCP server's ``email_setup_status`` / ``deploy_status`` tools return,
+    so the human read-out matches what the agent sees.
+
+    Names of secrets in ``.parbaked.json`` are listed, but values are
+    never printed — even partial values give attackers a head start on
+    brute-forcing the rest, and admin tooling that prints secrets is
+    how secrets leak into shell history / screenshots / pair sessions.
+    """
+    import json as _json
+
+    if not Path("parbaked.toml").exists():
+        typer.echo(
+            "✗ No parbaked.toml found. Run `parbaked status` at your project root.",
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    from parbaked.cli._db import load_config
+
+    config = load_config()
+
+    typer.echo(f"parbaked     {__version__}")
+    typer.echo(f"app_name     {config.app_name}")
+    typer.echo(f"app_url      {config.app_url}")
+    typer.echo(f"env          {config.env}")
+    typer.echo(f"database     {config.database_url}")
+    typer.echo("")
+
+    # Email mode — mirrors mcp.tool_email_setup_status.
+    if not config.email_enabled:
+        typer.echo("email        disabled (dashboard-only)")
+    elif config.resend_key:
+        typer.echo("email        resend")
+        typer.echo(f"  from       {config.effective_mail_from()}")
+        typer.echo(f"  admin      {config.admin_email}")
+    else:
+        typer.echo("email        console (stdout)")
+        typer.echo(f"  admin      {config.admin_email}")
+    typer.echo("")
+
+    # Deploy state — mirrors mcp.tool_deploy_status.
+    state_path = Path(".parbaked/deploy.json")
+    if state_path.exists():
+        try:
+            state = _json.loads(state_path.read_text())
+        except (OSError, _json.JSONDecodeError):
+            state = {}
+        fly_app_name = state.get("fly_app_name")
+        if fly_app_name:
+            typer.echo("deploy       onboarded")
+            typer.echo(f"  fly app    {fly_app_name}")
+            typer.echo(f"  url        https://{fly_app_name}.fly.dev")
+            first = state.get("first_deploy_at")
+            if first:
+                typer.echo(f"  first      {first}")
+        else:
+            typer.echo("deploy       not yet (no fly_app_name cached)")
+    else:
+        typer.echo("deploy       not yet (no .parbaked/deploy.json)")
+    typer.echo("")
+
+    # Migration status — read SchemaVersion if the DB exists. Best-effort:
+    # a brand-new project that hasn't booted yet has no DB, and that's
+    # fine — we just say "no DB yet" rather than crashing.
+    try:
+        from parbaked.migrations import LATEST_VERSION
+
+        latest = LATEST_VERSION() if callable(LATEST_VERSION) else LATEST_VERSION
+    except ImportError:
+        latest = None
+    try:
+        from sqlalchemy import inspect as _sa_inspect
+        from sqlmodel import select
+
+        from parbaked.auth.models import SchemaVersion
+        from parbaked.cli._db import open_engine
+
+        engine = open_engine()
+        inspector = _sa_inspect(engine)
+        if inspector.has_table("_parbaked_schema_version"):
+            from sqlmodel import Session
+
+            with Session(engine) as session:
+                row = session.exec(select(SchemaVersion)).first()
+                current = row.version if row else 0
+            if latest is None:
+                typer.echo(f"migrations   applied version {current}")
+            else:
+                typer.echo(
+                    f"migrations   applied {current} / latest {latest}"
+                    + ("  (up to date)" if current == latest else "  (pending)")
+                )
+        else:
+            typer.echo("migrations   no DB yet (run `parbaked dev` once)")
+    except Exception as exc:  # noqa: BLE001 — status must never crash
+        typer.echo(f"migrations   unknown ({exc.__class__.__name__})")
+    typer.echo("")
+
+    # Local secrets — names only, never values .
+    secrets_path = Path(".parbaked.json")
+    if secrets_path.exists():
+        try:
+            stored = _json.loads(secrets_path.read_text())
+        except (OSError, _json.JSONDecodeError):
+            stored = {}
+        names = sorted(stored.keys())
+        if names:
+            typer.echo("secrets      .parbaked.json")
+            for n in names:
+                typer.echo(f"  - {n}")
+        else:
+            typer.echo("secrets      .parbaked.json (empty)")
+    else:
+        typer.echo("secrets      no .parbaked.json")
+
+
+# Subcommand groups: scoped by domain, ordered after the top-level
+# verbs so users see the journey commands first.
+app.add_typer(users_app, name="users", help="Inspect and manage users.")
+app.add_typer(
+    admin_app,
+    name="admin",
+    help="Manage the admin password, invite admins, run pending DB migrations.",
+)
+app.add_typer(email_app, name="email", help="Set up real email delivery.")
+
+
 @app.command()
 def mcp() -> None:
-    """Run the parbaked MCP server (AI tool surface, #81).
+    """Run the parbaked MCP server (AI tool surface).
 
     Speaks the Model Context Protocol over stdio so AI agents (Claude
     Desktop, Cursor, Codex, etc.) can scaffold, develop, and deploy a

@@ -143,7 +143,9 @@ def test_verified_but_unapproved_user_cannot_login(client, email_buffer) -> None
         json={"email": "alice@example.com", "password": "correcthorsebatterystaple"},
     )
     assert r.status_code == 403
-    assert "approval" in r.json()["detail"].lower()
+    # Generic message (option 3 of #136): we intentionally don't reveal that
+    # the account is specifically *pending* admin approval.
+    assert "not active" in r.json()["detail"].lower()
 
 
 def test_approve_link_activates_user_and_emails_them(client, email_buffer) -> None:
@@ -228,3 +230,107 @@ def test_me_rejects_missing_token(client) -> None:
 def test_me_rejects_bad_token(client) -> None:
     r = client.get("/auth/me", headers={"Authorization": "Bearer not-a-jwt"})
     assert r.status_code == 401
+
+
+# -------------------- #136: account-state leak on login --------------------
+
+
+def _force_user_state(engine, email: str, *, verified: bool, status_name: str) -> None:
+    """Flip a user to a specific (verified, status) combo via direct DB update.
+
+    The full happy-path flows are covered elsewhere; here we just want the
+    resulting state so we can probe the login response.
+    """
+    from datetime import UTC, datetime
+
+    from sqlmodel import Session, select
+
+    from parbaked.auth.models import User, UserStatus
+
+    with Session(engine) as s:
+        u = s.exec(select(User).where(User.email == email)).first()
+        assert u is not None, f"user {email!r} not found"
+        u.email_verified_at = datetime.now(UTC) if verified else None
+        u.status = UserStatus(status_name)
+        s.add(u)
+        s.commit()
+
+
+def test_pending_and_rejected_login_return_same_message(client, engine) -> None:
+    """Regression for #136 (option 3): collapse pending + rejected into one
+    generic 403 so the response doesn't leak the admin moderation state. The
+    distinct "email not verified" message is preserved separately because it
+    is user-actionable.
+    """
+    # User A: verified, status=pending (default after verify).
+    _signup(client, email="alice@example.com", name="Alice")
+    _force_user_state(engine, "alice@example.com", verified=True, status_name="pending")
+    pending_login = client.post(
+        "/auth/login",
+        json={"email": "alice@example.com", "password": "correcthorsebatterystaple"},
+    )
+    assert pending_login.status_code == 403
+    pending_detail = pending_login.json()["detail"]
+
+    # User B: verified, status=rejected.
+    _signup(client, email="bob@example.com", name="Bob")
+    _force_user_state(engine, "bob@example.com", verified=True, status_name="rejected")
+    rejected_login = client.post(
+        "/auth/login",
+        json={"email": "bob@example.com", "password": "correcthorsebatterystaple"},
+    )
+    assert rejected_login.status_code == 403
+    rejected_detail = rejected_login.json()["detail"]
+
+    # The whole point of option 3: both branches return the SAME body.
+    assert pending_detail == rejected_detail
+    assert "verif" not in pending_detail.lower()  # not the unverified message
+    assert "pending" not in pending_detail.lower()
+    assert "approval" not in pending_detail.lower()
+    assert "reject" not in pending_detail.lower()
+
+
+def test_unverified_login_message_remains_distinct(client) -> None:
+    """The unverified-email message is intentionally NOT collapsed (#136
+    option 3) because it gives the user an actionable recovery path."""
+    _signup(client)
+    r = client.post(
+        "/auth/login",
+        json={"email": "alice@example.com", "password": "correcthorsebatterystaple"},
+    )
+    assert r.status_code == 403
+    detail = r.json()["detail"].lower()
+    assert "verif" in detail
+    # And it must NOT be the generic "not active" message used for
+    # pending/rejected — collapsing them would erase the magic-link nudge.
+    assert detail != "account not active"
+
+
+def test_unknown_email_login_still_runs_bcrypt(client, monkeypatch) -> None:
+    """Regression for #133: when the email is unregistered we still run a
+    bcrypt verify against a fixed dummy hash so the response time matches the
+    wrong-password branch. Asserting via mock is more reliable than
+    wall-clock latency, which is CI-flaky.
+    """
+    from parbaked.auth import router as auth_router
+
+    calls: list[tuple[str, str]] = []
+    real_verify = auth_router.verify_password
+
+    def spy(password: str, hashed: str) -> bool:
+        calls.append((password, hashed))
+        return real_verify(password, hashed)
+
+    monkeypatch.setattr(auth_router, "verify_password", spy)
+
+    r = client.post(
+        "/auth/login",
+        json={"email": "ghost@example.com", "password": "anylongpassword"},
+    )
+    assert r.status_code == 401
+    # verify_password must have been called once, against the module-level
+    # dummy hash — NOT skipped because the user lookup returned None.
+    assert len(calls) == 1, f"expected exactly one verify_password call, got {calls}"
+    password_arg, hash_arg = calls[0]
+    assert password_arg == "anylongpassword"
+    assert hash_arg == auth_router._DUMMY_PASSWORD_HASH

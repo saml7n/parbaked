@@ -57,6 +57,73 @@ def test_generated_dockerfile_uses_kernel_runtime() -> None:
     assert "main:app" not in body
 
 
+# -------------------- v1.3 #158: reproducible Docker builds --------------------
+
+
+def test_dockerfile_uses_uv_image(tmp_path: Path) -> None:
+    """#158: drop ``python:3.12-slim`` + ``pip install uv`` in favour of
+    the official ``ghcr.io/astral-sh/uv:python3.12-slim-bookworm`` base.
+    Smaller image, uv bundled, one fewer layer."""
+    cfg = ParbakedConfig(app_name="testapp")
+    dockerfile, _ = generate(tmp_path / "build", cfg)
+    body = dockerfile.read_text()
+    assert body.startswith("FROM ghcr.io/astral-sh/uv:python3.12-slim-bookworm")
+    # The old base + the now-redundant `pip install uv` line must be gone.
+    assert "FROM python:3.12-slim" not in body
+    assert "pip install --no-cache-dir uv" not in body
+
+
+def test_dockerfile_copies_lockfile(tmp_path: Path) -> None:
+    """#158: ``uv.lock`` ships into the image alongside ``pyproject.toml``
+    so the build is reproducible. The ``uv.lock*`` glob keeps the file
+    optional (legacy projects without a lock still build)."""
+    cfg = ParbakedConfig(app_name="testapp")
+    dockerfile, _ = generate(tmp_path / "build", cfg)
+    body = dockerfile.read_text()
+    assert "COPY pyproject.toml uv.lock*" in body
+
+
+def test_dockerfile_uses_frozen_install(tmp_path: Path) -> None:
+    """#158: ``--frozen`` refuses to mutate the lock at build time. If
+    pyproject drifts from uv.lock, the build fails loudly instead of
+    silently floating versions and resurrecting the "deploy broke on
+    a Tuesday" footgun."""
+    cfg = ParbakedConfig(app_name="testapp")
+    dockerfile, _ = generate(tmp_path / "build", cfg)
+    body = dockerfile.read_text()
+    # The RUN line that installs deps must carry --frozen.
+    run_lines = [ln for ln in body.splitlines() if ln.startswith("RUN ") and "uv pip install" in ln]
+    assert run_lines, "expected a RUN line invoking `uv pip install`"
+    assert all("--frozen" in ln for ln in run_lines)
+
+
+def test_multistage_dockerfile_uses_uv_image_and_lockfile(tmp_path: Path) -> None:
+    """Same #158 fixes apply to the multi-stage (frontend) Dockerfile —
+    runtime stage uses the uv base image and copies uv.lock for the
+    ``--frozen`` install."""
+    from parbaked.cli.deploy_gen import _render_multistage_dockerfile
+    from parbaked.config import FrontendConfig
+
+    cfg = ParbakedConfig(
+        app_name="testapp",
+        frontend=FrontendConfig(
+            source_dir="web",
+            build_command="npm ci && npm run build",
+            dist_subpath="dist",
+        ),
+    )
+    body = _render_multistage_dockerfile(cfg)
+    # Runtime stage base
+    assert "FROM ghcr.io/astral-sh/uv:python3.12-slim-bookworm" in body
+    # Lockfile + --frozen
+    assert "COPY pyproject.toml uv.lock*" in body
+    run_lines = [ln for ln in body.splitlines() if ln.startswith("RUN ") and "uv pip install" in ln]
+    assert run_lines, "expected a RUN line invoking `uv pip install`"
+    assert all("--frozen" in ln for ln in run_lines)
+    # The old base + `pip install uv` line are gone from the runtime stage
+    assert "pip install --no-cache-dir uv" not in body
+
+
 def test_generated_fly_toml_substitutes_app_name() -> None:
     cfg = ParbakedConfig(app_name="myapp-prod")
     _, fly_toml = generate(Path("build"), cfg)
@@ -77,6 +144,18 @@ def test_generated_fly_toml_carries_volume_mount() -> None:
     # DB lives on the volume in prod
     assert 'PARBAKED_DATABASE_URL = "sqlite:////data/parbaked.db"' in body
     assert 'PARBAKED_ENV = "production"' in body
+
+
+def test_generated_fly_toml_trusts_proxy_headers() -> None:
+    """#134: ``trust_proxy_headers`` defaults to False (safe-by-default
+    for raw-VPS deploys), but fly.io's edge IS a trusted proxy — it strips
+    inbound XFF before forwarding. The generated fly.toml must flip the
+    config on so the audit log records real client IPs and (post-#131) the
+    rate limiter buckets per-client rather than per-edge-IP."""
+    cfg = ParbakedConfig(app_name="myapp")
+    _, fly_toml = generate(Path("build"), cfg)
+    body = fly_toml.read_text()
+    assert 'PARBAKED_TRUST_PROXY_HEADERS = "true"' in body
 
 
 def test_generated_fly_toml_uses_config_region_and_caps() -> None:
@@ -166,6 +245,13 @@ def test_deploy_generates_files_when_no_user_dockerfile(
     tmp_path: Path, monkeypatch
 ) -> None:
     (tmp_path / "parbaked.toml").write_text('app_name = "test-deploy"\n')
+    # Simulate completed `parbaked init`: wizard caches the claimed fly
+    # app name to `.parbaked/deploy.json`. Without it, the deploy
+    # precondition (#153) would short-circuit before generating files.
+    (tmp_path / ".parbaked").mkdir()
+    (tmp_path / ".parbaked" / "deploy.json").write_text(
+        '{"fly_app_name": "test-deploy-abcde"}\n'
+    )
     captured: dict = {}
     runner = CliRunner()
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \

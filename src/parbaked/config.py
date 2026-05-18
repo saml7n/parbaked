@@ -73,10 +73,56 @@ class FrontendConfig(BaseModel):
     )
 
 
+class EmailSubjects(BaseModel):
+    """Per-template subject-line overrides (#144).
+
+    Each field maps to one of the ``render_*`` functions in
+    :mod:`parbaked.email.templates`. ``None`` (the default) keeps the
+    hard-coded subject built into the template; setting a string replaces
+    it. The string supports ``str.format``-style placeholders:
+
+    * ``{app_name}`` — always available.
+    * ``{user_name}`` — where a ``User`` is in scope (every template
+      except ``admin_signin`` exposes this).
+    * ``{user_email}`` — only in ``admin_approval_request``.
+
+    Unknown placeholders are left intact rather than crashing, so a typo
+    like ``"Hi {weird}"`` renders verbatim instead of breaking the send.
+    """
+
+    user_verify: str | None = None
+    user_approved: str | None = None
+    user_rejected: str | None = None
+    admin_approval_request: str | None = None
+    password_reset: str | None = None
+    admin_signin: str | None = None
+
+
+class _EmailConfig(BaseModel):
+    """``[email]`` block in parbaked.toml.
+
+    Currently exposes only :class:`EmailSubjects` under ``[email.subjects]``;
+    grows later for ``[email.bodies]`` once the body-templating story is
+    nailed down (#144).
+    """
+
+    subjects: EmailSubjects = Field(default_factory=EmailSubjects)
+
+
 class ParbakedConfig(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="PARBAKED_",
         env_file=".env",
+        # Nested-block env-var support (#144). Delimiter is a single ``_`` so
+        # ``PARBAKED_EMAIL_SUBJECTS_USER_VERIFY`` flows naturally through to
+        # ``config.email.subjects.user_verify``. ``env_nested_max_split=2``
+        # bounds the split to the two outer levels (``email`` → ``subjects``)
+        # — without it, pydantic-settings would try every underscore split
+        # and never land on a leaf field that itself contains underscores
+        # (e.g. ``user_verify``). It also stops the parser from misreading
+        # legacy flat keys like ``PARBAKED_JWT_SECRET`` as nested.
+        env_nested_delimiter="_",
+        env_nested_max_split=2,
         toml_file="parbaked.toml",
         extra="ignore",
         case_sensitive=False,
@@ -139,7 +185,6 @@ class ParbakedConfig(BaseSettings):
             "If empty, a random key is generated at startup (sessions reset on restart)."
         ),
     )
-    jwt_algorithm: str = Field(default="HS256")
     jwt_expiry_days: int = Field(default=7)
 
     approval_token_secret: str = Field(
@@ -261,13 +306,19 @@ class ParbakedConfig(BaseSettings):
 
     # ---- Networking / proxy ---------------------------------------------
     trust_proxy_headers: bool = Field(
-        default=True,
+        default=False,
         description=(
-            "When True (the default), parbaked uses the leftmost entry of "
-            "``X-Forwarded-For`` as the client IP in audit logs. This is "
-            "correct for fly.io, Cloudflare, nginx, and most PoC deploys. "
-            "Set to False if your FastAPI app is exposed directly to the "
-            "public internet — clients can otherwise spoof that header."
+            "When True, parbaked uses the leftmost entry of "
+            "``X-Forwarded-For`` as the client IP in audit logs AND as the "
+            "rate-limiter bucket key. Defaults to False — safe-by-default "
+            "for apps exposed directly to the public internet, where "
+            "clients can otherwise spoof that header to poison audit logs "
+            "and bypass per-IP rate limits. ``parbaked deploy`` flips this "
+            "on automatically in the generated ``fly.toml`` (fly's edge "
+            "strips inbound XFF), and ``parbaked tunnel`` flips it on for "
+            "the cloudflared session. Set explicitly to True when you've "
+            "put your own proxy (Cloudflare, nginx, etc.) in front that "
+            "strips inbound XFF before forwarding."
         ),
     )
 
@@ -298,6 +349,18 @@ class ParbakedConfig(BaseSettings):
             "VM memory size in generated fly.toml (e.g., ``256mb``, "
             "``512mb``, ``1gb``). Cheapest fly tier is 256mb — bump only "
             "if you actually need it."
+        ),
+    )
+
+    # ---- Email subjects (optional) -------------------------------------
+    email: _EmailConfig = Field(
+        default_factory=_EmailConfig,
+        description=(
+            "``[email]`` block in parbaked.toml (#144). Currently houses "
+            "``[email.subjects]`` for 1-line subject-line overrides per "
+            "template — see :class:`EmailSubjects`. Heavier-weight "
+            "reskinning of bodies still goes through "
+            ":class:`parbaked.email.templates.Templates`."
         ),
     )
 

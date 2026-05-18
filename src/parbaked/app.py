@@ -1,12 +1,15 @@
-"""The :class:`Parbaked` one-call setup class.
+"""Internal :class:`Parbaked` kernel building block.
 
-Goal: ``Parbaked(app)`` should be the *only* line a PoC author has to write to
-get signup-with-approval + rate limiting + an admin dashboard.
+This module defines the :class:`Parbaked` class that wires the auth router,
+admin dashboard, rate limiting, DB engine, email transport, and migrations
+onto a FastAPI app. It is the **internal** assembly used by
+:func:`parbaked.runtime.create_app`; it is *not* the user-facing entry point.
 
-Everything is overridable — pass an explicit ``config``, ``engine``,
-``email``, etc. — but the defaults are tuned so the empty-args form Just Works
-in development. Secrets that aren't set via env vars are generated on first
-boot and persisted to ``.parbaked.json`` (which is gitignored, like ``.env``).
+Users should scaffold a project with ``parbaked new`` and run it with
+``parbaked dev`` (which invokes ``parbaked.runtime:create_app`` as a factory).
+The public API surface — ``create_app``, ``current_user``, ``get_session``,
+``ParbakedConfig``, ``User``, ``UserStatus``, ``ConsoleEmail``, ``ResendEmail``,
+``EmailTransport`` — is documented in ``AGENTS.md`` under "Public API surface".
 """
 
 from __future__ import annotations
@@ -40,22 +43,44 @@ _DEFAULT_SECRETS_PATH = Path(".parbaked.json")
 
 
 class Parbaked:
-    """One-call setup for the parbaked stack.
+    """Internal kernel assembly behind :func:`parbaked.runtime.create_app`.
 
-    Typical usage — zero configuration, everything auto-generated:
+    This class is **not the user-facing entry point.** It is the building
+    block ``create_app()`` uses to wire the auth router, admin dashboard,
+    rate limiting, DB engine, email transport, and migrations onto a
+    FastAPI app. Tests and other framework internals construct it directly;
+    PoC authors should not.
 
+    **Scaffolding a new project**::
+
+        parbaked new myapp
+        cd myapp
+        parbaked dev
+
+    **Custom ASGI entry point** (e.g. gunicorn) — use ``create_app``, not
+    this class::
+
+        # wsgi.py
+        from parbaked.runtime import create_app
+        app = create_app()
+
+    **Framework-internal usage** (tests, ``create_app``, advanced wiring) is
+    the only context where instantiating this class directly is appropriate::
+
+        # internal / framework code — not for end users
         from fastapi import FastAPI
-        from parbaked import Parbaked
+        from parbaked.app import Parbaked
 
         app = FastAPI()
-        parbaked = Parbaked(app)
-
-        @app.get("/profile")
-        def profile(user = Depends(parbaked.current_user)):
-            return {"email": user.email}
+        Parbaked(app)
 
     Every default is overridable via keyword args, env vars (``PARBAKED_*``),
-    or by writing values into ``.parbaked.json`` before first boot.
+    or by writing values into ``.parbaked.json`` before first boot. The
+    public API surface is the eight symbols listed in ``AGENTS.md`` under
+    "Public API surface"; ``Parbaked`` itself is intentionally not among
+    them.
+
+    See ``AGENTS.md`` "Public API surface".
     """
 
     def __init__(

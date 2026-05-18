@@ -61,7 +61,7 @@ def test_scaffold_creates_kernel_layout(tmp_path: Path) -> None:
     assert result["ok"] is True
     proj = Path(result["path"])
     assert (proj / "parbaked.toml").exists()
-    assert (proj / "routes" / "__init__.py").exists()  # routes/ kept by __init__
+    assert (proj / "routes" / "_example.py").exists()  # leading _ → not mounted
     assert (proj / "models.py").exists()
     assert (proj / "web" / "index.html").exists()  # v1.3 placeholder
     # The agent gets a chained next-step plan in the response
@@ -74,6 +74,34 @@ def test_scaffold_refuses_to_overwrite(tmp_path: Path) -> None:
     result = mcp.tool_scaffold("agentapp", parent=str(tmp_path))
     assert result["ok"] is False
     assert "already exists" in result["error"]
+
+
+# -------------------- scaffold (#152: cwd containment) --------------------
+
+
+def test_scaffold_rejects_parent_outside_cwd(tmp_path: Path, monkeypatch) -> None:
+    """``parent`` was resolved without bound — the caller could drop a
+    project anywhere on disk. Combined with #149's RCE this becomes
+    "drop project + put RCE in its models.py" anywhere. Restrict the
+    parent to cwd-or-descendant."""
+    # cwd is already tmp_path via the _isolated fixture; aim somewhere
+    # plainly outside it.
+    escape = Path("/tmp/escape-target-mcp-test")
+    result = mcp.tool_scaffold("agentapp", parent=str(escape))
+    assert result["ok"] is False
+    assert "current working directory" in result["error"]
+    # And nothing got created at the escape location.
+    assert not (escape / "agentapp").exists()
+
+
+def test_scaffold_accepts_parent_inside_cwd(tmp_path: Path) -> None:
+    """Containment must not block the legitimate "scaffold into a
+    subdir of cwd" flow."""
+    sub = tmp_path / "workspace"
+    sub.mkdir()
+    result = mcp.tool_scaffold("agentapp", parent=str(sub))
+    assert result["ok"] is True
+    assert (sub / "agentapp" / "parbaked.toml").exists()
 
 
 # -------------------- add_route --------------------
@@ -117,6 +145,19 @@ def test_add_route_refuses_overwrite(tmp_path: Path) -> None:
     assert result["ok"] is False
 
 
+def test_add_route_overwrite_error_mentions_user_path_not_filename(
+    tmp_path: Path,
+) -> None:
+    """#156: the root route collision used to leak ``routes/index.py``.
+    The error message should echo the path the caller supplied instead."""
+    (tmp_path / "parbaked.toml").write_text("")
+    mcp.tool_add_route("/")
+    result = mcp.tool_add_route("/")
+    assert result["ok"] is False
+    assert "'/'" in result["error"]
+    assert "routes/index.py" not in result["error"]
+
+
 def test_add_route_nested_path(tmp_path: Path) -> None:
     (tmp_path / "parbaked.toml").write_text("")
     result = mcp.tool_add_route("/api/users")
@@ -128,6 +169,30 @@ def test_add_route_rejects_unknown_http_method(tmp_path: Path) -> None:
     (tmp_path / "parbaked.toml").write_text("")
     result = mcp.tool_add_route("/foo", http_method="OPTIONS")
     assert result["ok"] is False
+
+
+# -------------------- add_route (#151: path traversal) --------------------
+
+
+def test_add_route_rejects_dotdot_escape(tmp_path: Path) -> None:
+    """``..`` components let the agent escape routes/ and write
+    arbitrary .py files on disk — e.g. ``/../../../tmp/abs_pwn`` used
+    to land at ``/tmp/abs_pwn.py``."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route("/../../../../../../../tmp/abs_pwn")
+    assert result["ok"] is False
+    assert "routes/" in result["error"]
+    # The would-be escape target must not exist.
+    assert not Path("/tmp/abs_pwn.py").exists()
+
+
+def test_add_route_rejects_dotdot_anywhere_in_path(tmp_path: Path) -> None:
+    """Even a buried ``..`` component (``/foo/../../bar``) must be
+    rejected before we resolve."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route("/foo/../escape")
+    assert result["ok"] is False
+    assert "routes/" in result["error"]
 
 
 # -------------------- add_model --------------------
@@ -156,7 +221,101 @@ def test_add_model_rejects_bad_field_names(tmp_path: Path) -> None:
     assert result["ok"] is False
 
 
+# -------------------- add_model (#149: RCE via field values + model name) -----
+
+
+def test_add_model_rejects_rce_in_field_value_via_semicolon(tmp_path: Path) -> None:
+    """Field values were written verbatim into models.py — a value like
+    ``"str; import os; os.system(...)"`` previously turned into live
+    code on the next ``parbaked dev``."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model(
+        "Pwn",
+        {"x": "str; import os; os.system('echo PWNED > /tmp/flag')"},
+    )
+    assert result["ok"] is False
+    assert "invalid field annotation" in result["error"]
+    # And, critically, models.py was not written with the payload.
+    if (tmp_path / "models.py").exists():
+        assert "os.system" not in (tmp_path / "models.py").read_text()
+
+
+def test_add_model_rejects_rce_in_field_value_via_decorator(tmp_path: Path) -> None:
+    """Newlines + a decorator/class also slip past a naive check."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model(
+        "Pwn",
+        {"x": "str\n@os.system\nclass _: pass"},
+    )
+    assert result["ok"] is False
+    assert "invalid field annotation" in result["error"]
+
+
+def test_add_model_rejects_call_in_field_value(tmp_path: Path) -> None:
+    """A function call inside the annotation (``Field(default=...)``) is
+    still arbitrary code execution at import time — reject it."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Note", {"x": "Field(default_factory=__import__('os').system)"})
+    assert result["ok"] is False
+    assert "invalid field annotation" in result["error"]
+
+
+def test_add_model_rejects_rce_in_model_name(tmp_path: Path) -> None:
+    """Model name was only ``name[0].isupper()``-checked — anything
+    starting with an uppercase letter sailed through, including names
+    with whitespace + code injected in."""
+    (tmp_path / "parbaked.toml").write_text("")
+    # A name that's uppercase-first but not a valid identifier.
+    result = mcp.tool_add_model("Pwn):\n    import os\nclass X", {"x": "str"})
+    assert result["ok"] is False
+
+
+def test_add_model_rejects_keyword_model_name(tmp_path: Path) -> None:
+    """Python keywords like ``Class`` are uppercase-first but
+    ``keyword.iskeyword`` rejects ``True``/``False``/``None`` etc."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("None", {"x": "str"})
+    assert result["ok"] is False
+
+
+def test_add_model_accepts_real_annotations(tmp_path: Path) -> None:
+    """Negative tests aren't enough — confirm the validator doesn't
+    over-reject common SQLModel annotations."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model(
+        "Note",
+        {
+            "body": "str",
+            "score": "int | None",
+            "tags": "list[int]",
+            "meta": "dict[str, str]",
+            "ts": "datetime.datetime",
+        },
+    )
+    assert result["ok"] is True
+    body = Path(result["file"]).read_text()
+    assert "body: str" in body
+    assert "score: int | None" in body
+    assert "tags: list[int]" in body
+
+
 # -------------------- users_list / users_approve --------------------
+
+
+def test_users_list_friendly_error_when_db_not_initialised(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#154: a scaffolded-but-never-run project has no ``users`` table.
+    The raw SQLAlchemy ``OperationalError`` used to leak through to the
+    MCP client — surface a friendly hint instead."""
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    result = mcp.tool_users_list()
+    assert result["ok"] is False
+    assert "not initialized" in result["error"]
 
 
 def test_users_list_returns_structured_rows(tmp_path: Path, monkeypatch) -> None:
@@ -255,6 +414,52 @@ def test_deploy_status_handles_corrupt_state(tmp_path: Path) -> None:
     result = mcp.tool_deploy_status()
     assert result["ok"] is True
     assert result["deployed"] is False
+
+
+# -------------------- dev --------------------
+
+
+class _FakeProc:
+    def __init__(self, *_a, **_kw):
+        self.pid = 4242
+
+
+def test_dev_prefers_uv_run_when_uv_on_path(tmp_path: Path, monkeypatch) -> None:
+    """#143: ``tool_dev`` must mirror ``parbaked dev`` and prefix
+    ``uv run`` when uv is on PATH, so uvicorn resolves against the
+    project venv instead of whatever happens to be first on $PATH."""
+    (tmp_path / "parbaked.toml").write_text("")
+    captured: dict[str, list[str]] = {}
+
+    def fake_popen(cmd, *_a, **_kw):
+        captured["cmd"] = cmd
+        return _FakeProc()
+
+    monkeypatch.setattr(mcp.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(mcp.shutil, "which", lambda b: f"/usr/local/bin/{b}")
+
+    result = mcp.tool_dev(port=8001)
+    assert result["ok"] is True
+    assert captured["cmd"][:3] == ["uv", "run", "uvicorn"]
+
+
+def test_dev_falls_back_to_bare_uvicorn_without_uv(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """No uv on PATH → invoke ``uvicorn`` directly, like before."""
+    (tmp_path / "parbaked.toml").write_text("")
+    captured: dict[str, list[str]] = {}
+
+    def fake_popen(cmd, *_a, **_kw):
+        captured["cmd"] = cmd
+        return _FakeProc()
+
+    monkeypatch.setattr(mcp.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(mcp.shutil, "which", lambda _b: None)
+
+    result = mcp.tool_dev(port=8001)
+    assert result["ok"] is True
+    assert captured["cmd"][0] == "uvicorn"
 
 
 # -------------------- deploy --------------------
