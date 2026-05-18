@@ -37,6 +37,21 @@ def _build(secrets_file: Path, db_url: str, **kwargs) -> tuple[FastAPI, Parbaked
     return app, pb
 
 
+# -------------------- docstring guards --------------------
+
+
+def test_parbaked_class_docstring_doesnt_advertise_library_mode() -> None:
+    """AGENTS.md says ``parbaked new`` / ``create_app`` is the only entry.
+
+    The class docstring must not contradict that by selling ``Parbaked(app)``
+    as the canonical user-facing pattern (issue #137).
+    """
+    doc = Parbaked.__doc__ or ""
+    assert "the only line" not in doc.lower()
+    assert "typical usage" not in doc.lower()
+    assert "internal" in doc.lower()
+
+
 # -------------------- smart defaults --------------------
 
 
