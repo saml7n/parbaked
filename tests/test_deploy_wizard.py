@@ -110,12 +110,12 @@ def test_wizard_happy_path_caches_state(tmp_path: Path, monkeypatch) -> None:
     # subprocess calls in order:
     #   fly auth whoami → 0 (logged in already, skip signup)
     #   fly status --app myapp → 0 (already exists, skip claim)
-    #   fly secrets set → 0 (no .env → push generated secrets)
+    #   fly secrets import (stdin) → 0 (no .env → push generated secrets, #135)
     # Then deploy() runs in _step_deploy via the ops module; we stub it.
     seq = [
         (0, "user@example.com", ""),  # _logged_in: whoami
         (0, "App: myapp", ""),         # _fly_app_exists: status
-        (0, "", ""),                   # _step_push_secrets: fly secrets set
+        (0, "", ""),                   # _step_push_secrets: fly secrets import
     ]
     monkeypatch.setattr(
         deploy_wizard.subprocess, "run", _fake_run_factory(seq)
@@ -142,7 +142,7 @@ def test_wizard_writes_state_before_deploy_step(tmp_path: Path, monkeypatch) -> 
     seq = [
         (0, "user@example.com", ""),  # _logged_in
         (0, "App: notepad-7k2p9", ""),  # _fly_app_exists: already claimed
-        (0, "", ""),                    # secrets set
+        (0, "", ""),                    # secrets import (stdin)
     ]
     monkeypatch.setattr(
         deploy_wizard.subprocess, "run", _fake_run_factory(seq)
@@ -212,7 +212,7 @@ def test_wizard_signs_up_when_not_logged_in(tmp_path: Path, monkeypatch) -> None
         (0, "user@example.com", ""),    # whoami after signup → success
         (1, "", "no such app"),          # status fails → app doesn't exist
         (0, "", ""),                     # fly apps create
-        (0, "", ""),                     # fly secrets set
+        (0, "", ""),                     # fly secrets import (stdin)
     ]
     monkeypatch.setattr(
         deploy_wizard.subprocess, "run", _fake_run_factory(seq)
@@ -302,14 +302,23 @@ def test_wizard_pushes_generated_secrets_when_no_env(
     """Regression for the real-fly e2e bug: skipping secrets when no
     .env exists means production-safety (#40) kills the deploy on boot.
     The wizard must generate-and-push the three required secrets
-    (jwt_secret, approval_token_secret, admin_password) inline."""
+    (jwt_secret, approval_token_secret, admin_password) inline.
+
+    Also pins #135: the push must use ``fly secrets import`` over stdin,
+    NOT ``fly secrets set`` with values on the command line — values on
+    argv leak via /proc/<pid>/cmdline and ``ps``.
+    """
     monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
     (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
 
     calls = []
+    stdin_payloads = []
 
     def fake_run(cmd, *args, **kwargs):
         calls.append(cmd)
+        stdin = kwargs.get("stdin")
+        if stdin is not None and hasattr(stdin, "read"):
+            stdin_payloads.append(stdin.read())
         class _R:
             returncode = 0
             stdout = "user@example.com"
@@ -321,16 +330,41 @@ def test_wizard_pushes_generated_secrets_when_no_env(
     with patch("parbaked.cli.ops.deploy"):
         deploy_wizard.run_wizard("myapp")
 
-    secret_cmds = [c for c in calls if c[:3] == ["fly", "secrets", "set"]]
+    # The no-.env path must use `fly secrets import`, not `fly secrets set`.
+    secret_cmds = [c for c in calls if c[:3] == ["fly", "secrets", "import"]]
     assert secret_cmds, (
-        f"expected `fly secrets set` to run when no .env present; "
+        f"expected `fly secrets import` to run when no .env present; "
         f"got: {[c[:4] for c in calls]}"
     )
-    pushed = " ".join(secret_cmds[0])
-    # All three production-required secrets are pushed
-    assert "PARBAKED_JWT_SECRET=" in pushed
-    assert "PARBAKED_APPROVAL_TOKEN_SECRET=" in pushed
-    assert "PARBAKED_ADMIN_PASSWORD=" in pushed
+    # And `fly secrets set` must NOT be called — that's the argv-leak path.
+    assert not any(c[:3] == ["fly", "secrets", "set"] for c in calls), (
+        f"`fly secrets set` exposes values via /proc/<pid>/cmdline (#135); "
+        f"calls: {[c[:4] for c in calls]}"
+    )
+
+    # The stdin payload carries the KEY=VALUE pairs.
+    assert stdin_payloads, "expected stdin payload to be passed to fly secrets import"
+    payload = b"".join(
+        p if isinstance(p, bytes) else p.encode() for p in stdin_payloads
+    ).decode()
+    assert "PARBAKED_JWT_SECRET=" in payload
+    assert "PARBAKED_APPROVAL_TOKEN_SECRET=" in payload
+    assert "PARBAKED_ADMIN_PASSWORD=" in payload
+
+    # No fly subprocess call may have any secret VALUE in its argv —
+    # the only acceptable token containing `PARBAKED_*_SECRET=` is the
+    # bare env-name with NOTHING after the `=` (which never happens
+    # here anyway; we'd just see no token at all).
+    leak_keys = ("PARBAKED_JWT_SECRET", "PARBAKED_APPROVAL_TOKEN_SECRET",
+                 "PARBAKED_ADMIN_PASSWORD")
+    for cmd in calls:
+        for tok in cmd:
+            for k in leak_keys:
+                if tok.startswith(f"{k}="):
+                    assert tok == f"{k}=", (
+                        f"secret value leaked into argv via `{cmd[:3]}`: "
+                        f"`{tok}` — values must travel over stdin, not argv"
+                    )
 
 
 def test_wizard_reuses_parbaked_json_secrets_when_present(
@@ -339,7 +373,11 @@ def test_wizard_reuses_parbaked_json_secrets_when_present(
     """If the user has been running `parbaked dev` locally,
     .parbaked.json holds the auto-generated dev secrets. The wizard
     should push THOSE so prod reuses the same values rather than
-    minting fresh ones the user has no copy of."""
+    minting fresh ones the user has no copy of.
+
+    Values still travel over stdin (#135), so we read the payload from
+    the captured stdin buffer rather than from argv.
+    """
     import json as _json
     monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
     (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
@@ -350,9 +388,13 @@ def test_wizard_reuses_parbaked_json_secrets_when_present(
     }))
 
     calls = []
+    stdin_payloads = []
 
     def fake_run(cmd, *args, **kwargs):
         calls.append(cmd)
+        stdin = kwargs.get("stdin")
+        if stdin is not None and hasattr(stdin, "read"):
+            stdin_payloads.append(stdin.read())
         class _R:
             returncode = 0
             stdout = "user@example.com"
@@ -363,12 +405,26 @@ def test_wizard_reuses_parbaked_json_secrets_when_present(
     with patch("parbaked.cli.ops.deploy"):
         deploy_wizard.run_wizard("myapp")
 
-    secret_cmds = [c for c in calls if c[:3] == ["fly", "secrets", "set"]]
-    assert secret_cmds
-    pushed = " ".join(secret_cmds[0])
-    assert "PARBAKED_JWT_SECRET=dev-jwt-from-local" in pushed
-    assert "PARBAKED_APPROVAL_TOKEN_SECRET=dev-approval-from-local" in pushed
-    assert "PARBAKED_ADMIN_PASSWORD=dev-admin-from-local" in pushed
+    secret_cmds = [c for c in calls if c[:3] == ["fly", "secrets", "import"]]
+    assert secret_cmds, (
+        f"expected `fly secrets import` to run; got: {[c[:4] for c in calls]}"
+    )
+    assert stdin_payloads
+    payload = b"".join(
+        p if isinstance(p, bytes) else p.encode() for p in stdin_payloads
+    ).decode()
+    assert "PARBAKED_JWT_SECRET=dev-jwt-from-local" in payload
+    assert "PARBAKED_APPROVAL_TOKEN_SECRET=dev-approval-from-local" in payload
+    assert "PARBAKED_ADMIN_PASSWORD=dev-admin-from-local" in payload
+
+    # And the dev-values must NOT appear anywhere on any argv (#135).
+    for cmd in calls:
+        for tok in cmd:
+            assert "dev-jwt-from-local" not in tok, (
+                f"secret value leaked into argv: `{tok}` in `{cmd[:3]}`"
+            )
+            assert "dev-approval-from-local" not in tok
+            assert "dev-admin-from-local" not in tok
 
 
 # -------------------- parbaked new --deploy --------------------
