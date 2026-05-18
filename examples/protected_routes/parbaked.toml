@@ -1,0 +1,3 @@
+# Protected-routes example — public + gated routes side by side.
+
+app_name = "Protected Routes Example"

@@ -1,0 +1,13 @@
+# Hooks example — react to signup events without forking parbaked.
+#
+# Hooks aren't auto-discovered by the kernel runtime (see hooks.py for
+# the trade-off), so this project ships a tiny `wsgi.py` that calls
+# `create_app(on_signup=..., on_verify=..., on_approve=..., on_reject=...)`.
+# Run with:
+#
+#     parbaked dev --app wsgi:app --no-reload
+#
+# (`--no-reload` keeps uvicorn from trying to import the factory twice;
+# with the explicit `wsgi:app` shape we just use a plain ASGI app.)
+
+app_name = "Hooks Example"

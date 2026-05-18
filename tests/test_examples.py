@@ -1,0 +1,165 @@
+"""Smoke tests for ``examples/`` — each subdirectory must be a runnable
+kernel-runtime project, never the deprecated ``Parbaked(app)`` library-mode
+shape (#147).
+
+The tests intentionally don't try to *boot* the examples — that would
+require running migrations / engines under pytest. Instead we assert
+the contract every example has to honour:
+
+* a ``parbaked.toml`` at the root,
+* a ``pyproject.toml`` pinning ``parbaked==<some-version>``,
+* at least one Python file under ``routes/``,
+* every Python file in the example imports cleanly via the same
+  loader the kernel runtime uses (``_load_route_module``),
+* no example source mentions ``Parbaked(app)`` or
+  ``from parbaked import Parbaked`` — those shapes are exactly what
+  AGENTS.md tells agents to stop using.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import re
+import sys
+import tomllib
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from parbaked import __version__
+from parbaked.runtime import _load_route_module
+
+EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples"
+
+EXPECTED_EXAMPLES = {
+    "minimal",
+    "protected_routes",
+    "with_resend",
+    "per_user_data",
+    "with_hooks",
+    "custom_emails",
+}
+
+
+def _iter_example_dirs() -> Iterator[Path]:
+    for child in sorted(EXAMPLES_DIR.iterdir()):
+        if child.is_dir() and (child / "parbaked.toml").exists():
+            yield child
+
+
+EXAMPLE_DIRS = list(_iter_example_dirs())
+
+
+def test_expected_examples_present() -> None:
+    """Catch a delete-by-mistake before the rest of the suite fans out
+    per-example and produces a wall of unrelated failures."""
+    found = {p.name for p in EXAMPLE_DIRS}
+    assert found == EXPECTED_EXAMPLES, (
+        f"examples directory drift — expected {EXPECTED_EXAMPLES}, found {found}"
+    )
+
+
+@pytest.mark.parametrize("example", EXAMPLE_DIRS, ids=lambda p: p.name)
+def test_example_has_required_files(example: Path) -> None:
+    """Every example is a complete kernel-runtime project shape."""
+    assert (example / "parbaked.toml").is_file(), (
+        f"{example.name} is missing parbaked.toml"
+    )
+    assert (example / "pyproject.toml").is_file(), (
+        f"{example.name} is missing pyproject.toml"
+    )
+    routes_dir = example / "routes"
+    assert routes_dir.is_dir(), f"{example.name} is missing routes/"
+    py_files = [
+        p for p in routes_dir.rglob("*.py") if not p.name.startswith("_")
+    ]
+    assert py_files, f"{example.name}/routes/ has no route files"
+
+
+@pytest.mark.parametrize("example", EXAMPLE_DIRS, ids=lambda p: p.name)
+def test_example_pyproject_pins_parbaked(example: Path) -> None:
+    """``pyproject.toml`` MUST pin ``parbaked==<some-version>`` so a
+    user copy-pasting the example always gets a known-good combination.
+
+    We check the *current* ``__version__`` because the policy in
+    ``examples/README.md`` is "bump these in lockstep with the top-level
+    package version" — anything older is a stale example."""
+    pyproject = example / "pyproject.toml"
+    data = tomllib.loads(pyproject.read_text())
+    deps = data.get("project", {}).get("dependencies", [])
+    pinned = [d for d in deps if re.match(r"^parbaked==", d)]
+    assert pinned, (
+        f"{example.name}/pyproject.toml must pin parbaked==<version>, got {deps}"
+    )
+    # Pin must match the live package version — otherwise the example
+    # claims to be for a version that doesn't exist anywhere yet.
+    expected = f"parbaked=={__version__}"
+    assert pinned[0] == expected, (
+        f"{example.name}/pyproject.toml pins {pinned[0]} but parbaked.__version__ "
+        f"is {__version__}. Bump the example in lockstep."
+    )
+
+
+@pytest.mark.parametrize("example", EXAMPLE_DIRS, ids=lambda p: p.name)
+def test_example_routes_import_cleanly(example: Path, tmp_path: Path) -> None:
+    """Run each ``routes/*.py`` through the same loader the kernel
+    runtime uses (``_load_route_module``). If a route file has a syntax
+    error or a missing import, ``parbaked dev`` would also blow up at
+    boot — surfacing the failure here keeps examples honest.
+
+    We cd into the example dir so that intra-example imports
+    (``from models import UserProfile`` etc.) resolve. The kernel
+    runtime adds cwd to sys.path the same way."""
+    routes_dir = example / "routes"
+    prev_cwd = Path.cwd()
+    added_to_path = False
+    try:
+        os.chdir(example)
+        if str(example) not in sys.path:
+            sys.path.insert(0, str(example))
+            added_to_path = True
+
+        for py_file in sorted(routes_dir.rglob("*.py")):
+            if py_file.name.startswith("_"):
+                continue
+            rel = py_file.relative_to(routes_dir)
+            module_name = (
+                f"parbaked_example_{example.name}__"
+                + ".".join(p.replace("-", "_") for p in rel.with_suffix("").parts)
+            )
+            try:
+                _load_route_module(py_file, module_name)
+            except Exception as exc:  # noqa: BLE001
+                pytest.fail(
+                    f"{py_file.relative_to(EXAMPLES_DIR)} failed to import: {exc}"
+                )
+            finally:
+                sys.modules.pop(module_name, None)
+    finally:
+        if added_to_path:
+            with contextlib.suppress(ValueError):
+                sys.path.remove(str(example))
+        os.chdir(prev_cwd)
+
+
+_FORBIDDEN_PATTERNS = (
+    re.compile(r"\bParbaked\s*\(\s*app\b"),
+    re.compile(r"from\s+parbaked\s+import\s+(?:[^\n]*,\s*)?Parbaked\b"),
+)
+
+
+@pytest.mark.parametrize("example", EXAMPLE_DIRS, ids=lambda p: p.name)
+def test_example_does_not_use_deprecated_library_mode(example: Path) -> None:
+    """The whole point of the rewrite — no example may use the v0.7/v0.8
+    ``Parbaked(app)`` library-mode shape AGENTS.md explicitly tells
+    agents to stop using."""
+    for py_file in sorted(example.rglob("*.py")):
+        source = py_file.read_text()
+        for pattern in _FORBIDDEN_PATTERNS:
+            assert not pattern.search(source), (
+                f"{py_file.relative_to(EXAMPLES_DIR)} uses the deprecated "
+                f"library-mode pattern matching {pattern.pattern!r} — "
+                "rewrite as a kernel-runtime project (see AGENTS.md)."
+            )
