@@ -270,15 +270,23 @@ class Parbaked:
         - ``app_url`` is plain http:// → log warning, the admin session
           cookie's ``Secure`` flag won't be set so the cookie is exposed
         """
-        if self._generated:
+        # In email mode (#130) the admin password is never read at
+        # sign-in — the magic-link to ``admin_email`` is the credential.
+        # An auto-generated value is fine; the trip-wire only matters
+        # for credentials the running app would actually verify.
+        unsafe_generated = [
+            k for k in self._generated
+            if not (k == "admin_password" and self.config.email_enabled)
+        ]
+        if unsafe_generated:
             cmds = "\n".join(
                 f"  export {self._PROD_SECRET_HINTS[k]}=$(openssl rand -hex 32)"
-                for k in self._generated if k in self._PROD_SECRET_HINTS
+                for k in unsafe_generated if k in self._PROD_SECRET_HINTS
             )
             raise RuntimeError(
                 "parbaked refuses to start in production with auto-generated "
                 f"secrets. The following were generated this boot: "
-                f"{', '.join(self._generated)}.\n\n"
+                f"{', '.join(unsafe_generated)}.\n\n"
                 "Set them explicitly via environment variables (or fly "
                 "secrets / equivalent) so they survive restarts AND match "
                 "across machines:\n\n"
@@ -348,9 +356,17 @@ class Parbaked:
             "║  " + f"{'Sign up at:':<14}{signup_url}".ljust(width - 2) + "║",
             "║  " + f"{'Admin panel:':<14}{admin_url}".ljust(width - 2) + "║",
         ]
-        # In prod the admin password is exactly the env var the operator
-        # set — printing it would just be noise (and a log-leak risk).
-        if not is_prod:
+        # Per-mode admin badge (#130): in email mode the admin's inbox
+        # IS the badge — print the address so the operator knows where
+        # the sign-in link will go. In no-email mode fall back to the
+        # printed password. In prod, the password is exactly the env
+        # var the operator set — printing it would just be noise (and a
+        # log-leak risk), so we suppress that line.
+        if self.config.email_enabled:
+            lines.append(
+                "║  " + f"{'Admin email:':<14}{self.config.admin_email}".ljust(width - 2) + "║"
+            )
+        elif not is_prod:
             lines.append(
                 "║  " + f"{'Admin pass:':<14}{self.admin_password}".ljust(width - 2) + "║"
             )
