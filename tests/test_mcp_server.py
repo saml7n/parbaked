@@ -437,6 +437,7 @@ def test_dev_prefers_uv_run_when_uv_on_path(tmp_path: Path, monkeypatch) -> None
 
     monkeypatch.setattr(mcp.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(mcp.shutil, "which", lambda b: f"/usr/local/bin/{b}")
+    monkeypatch.setattr(mcp, "_port_in_use", lambda _p: False)
 
     result = mcp.tool_dev(port=8001)
     assert result["ok"] is True
@@ -456,10 +457,44 @@ def test_dev_falls_back_to_bare_uvicorn_without_uv(
 
     monkeypatch.setattr(mcp.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(mcp.shutil, "which", lambda _b: None)
+    monkeypatch.setattr(mcp, "_port_in_use", lambda _p: False)
 
     result = mcp.tool_dev(port=8001)
     assert result["ok"] is True
     assert captured["cmd"][0] == "uvicorn"
+
+
+def test_dev_short_circuits_when_port_already_in_use(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#184: a second ``tool_dev`` call on the same port must NOT spawn a
+    new uvicorn — the previous one is still listening. Return ok-with-note
+    so the agent knows the URL is live but nothing fresh was started."""
+    (tmp_path / "parbaked.toml").write_text("")
+    popen_calls: list[list[str]] = []
+
+    def fake_popen(cmd, *_a, **_kw):
+        popen_calls.append(cmd)
+        return _FakeProc()
+
+    monkeypatch.setattr(mcp.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(mcp.shutil, "which", lambda b: f"/usr/local/bin/{b}")
+
+    # First call: port free → spawn happens.
+    monkeypatch.setattr(mcp, "_port_in_use", lambda _p: False)
+    first = mcp.tool_dev(port=8001)
+    assert first["ok"] is True
+    assert "note" not in first
+    assert len(popen_calls) == 1
+
+    # Second call: port now in use → no spawn, ok-with-note.
+    monkeypatch.setattr(mcp, "_port_in_use", lambda _p: True)
+    second = mcp.tool_dev(port=8001)
+    assert second["ok"] is True
+    assert "already running" in second["note"]
+    assert second["url"] == "http://localhost:8001"
+    assert second["admin_url"] == "http://localhost:8001/auth/admin"
+    assert len(popen_calls) == 1  # critical: NOT respawned
 
 
 # -------------------- deploy --------------------

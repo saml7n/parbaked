@@ -18,6 +18,9 @@ class InvalidTokenError(Exception):
     """Raised when a JWT can't be decoded or is expired."""
 
 
+_EPHEMERAL_SECRET: str | None = None
+
+
 def _resolve_secret(config: ParbakedConfig) -> str:
     """Return the JWT secret, generating an ephemeral one if unset.
 
@@ -25,12 +28,13 @@ def _resolve_secret(config: ParbakedConfig) -> str:
     on every process restart. Callers should set ``PARBAKED_JWT_SECRET`` in
     production.
     """
+    global _EPHEMERAL_SECRET
     if config.jwt_secret:
         return config.jwt_secret
     # In-process fallback so dev works out of the box.
-    if not hasattr(_resolve_secret, "_ephemeral"):
-        _resolve_secret._ephemeral = secrets.token_urlsafe(32)  # type: ignore[attr-defined]
-    return _resolve_secret._ephemeral  # type: ignore[attr-defined]
+    if _EPHEMERAL_SECRET is None:
+        _EPHEMERAL_SECRET = secrets.token_urlsafe(32)
+    return _EPHEMERAL_SECRET
 
 
 def create_jwt(user_id: UUID, config: ParbakedConfig) -> str:

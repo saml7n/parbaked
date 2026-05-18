@@ -64,9 +64,6 @@ def test_admin_dashboard_escapes_user_name(setup) -> None:
     )
     # User unverified — still want to test the row template if they were verified.
     # Move them to verified+pending so they appear in the dashboard.
-    import re
-
-    db_path = re.search(r"sqlite:///(.+)", str(client.app.state.limiter._key_func.__module__))  # noqa
     # Simpler: fetch user via dashboard query directly through the API. Just
     # verify the row in admin HTML; let's first make a verified user.
     body = client.get("/auth/admin").text

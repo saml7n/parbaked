@@ -155,3 +155,26 @@ def test_admin_signin_expired_token_is_rejected() -> None:
     time.sleep(0.01)  # JWT exp resolution is whole seconds; nudge past it
     with pytest.raises(InvalidAdminSigninToken):
         verify_admin_signin_token(token, cfg)
+
+
+def test_resolve_secret_caches_ephemeral_value() -> None:
+    """When no ``jwt_secret`` is configured, ``_resolve_secret`` mints one
+    and reuses it for the lifetime of the process — otherwise every JWT
+    issued in that process would be signed with a fresh key and instantly
+    invalid (#184)."""
+    from parbaked.auth import jwt as jwt_module
+
+    # Reset the module-level cache so the test is independent of order.
+    jwt_module._EPHEMERAL_SECRET = None
+
+    cfg = ParbakedConfig(
+        admin_email="a@example.com",
+        approval_token_secret="approval-test-secret-at-least-32-bytes-long",
+        # Intentionally omit jwt_secret to exercise the ephemeral path.
+    )
+    assert not cfg.jwt_secret
+
+    first = jwt_module._resolve_secret(cfg)
+    second = jwt_module._resolve_secret(cfg)
+    assert first == second
+    assert len(first) > 0
