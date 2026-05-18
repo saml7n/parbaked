@@ -3,8 +3,10 @@
 Cases pinned:
 
 - virgin DB → create_all populates latest schema, version row stamped.
-- v0.7 DB (bare users table, no version row) → migration adds revoked_at
-  and google_sub, version stamped.
+- v0.7 DB (bare users table, no version row) → migration adds revoked_at,
+  version stamped. (The historical migration also added google_sub for
+  the old Google OAuth feature; that's been stripped from the current
+  code path — pre-existing DBs keep the orphaned column.)
 - v0.8 DB (users table with new columns from create_all, no version row)
   → migration is a no-op, version stamped.
 - already-current DB → no SQL emitted.
@@ -62,7 +64,6 @@ def test_virgin_db_gets_latest_schema_and_version_stamp(tmp_path: Path) -> None:
     pb = _build(tmp_path)
     cols = _columns(pb.engine, "users")
     assert "revoked_at" in cols
-    assert "google_sub" in cols
     with Session(pb.engine) as s:
         row = s.exec(select(SchemaVersion)).first()
         assert row is not None
@@ -73,8 +74,8 @@ def test_virgin_db_gets_latest_schema_and_version_stamp(tmp_path: Path) -> None:
 
 
 def test_v07_db_upgrade_adds_missing_columns(tmp_path: Path) -> None:
-    """Simulate a v0.7 DB: bare ``users`` with no revoked_at/google_sub.
-    Apply the migration runner and verify both columns appear and version
+    """Simulate a v0.7 DB: bare ``users`` with no revoked_at.
+    Apply the migration runner and verify the column appears and version
     is stamped at LATEST."""
     db_path = tmp_path / "parbaked.db"
     engine = create_engine(f"sqlite:///{db_path}")
@@ -101,7 +102,6 @@ def test_v07_db_upgrade_adds_missing_columns(tmp_path: Path) -> None:
 
     cols = _columns(engine, "users")
     assert "revoked_at" in cols
-    assert "google_sub" in cols
 
     with Session(engine) as s:
         row = s.exec(select(SchemaVersion)).first()
@@ -133,8 +133,7 @@ def test_v08_db_upgrade_is_a_no_op(tmp_path: Path) -> None:
             " email_verified_at TIMESTAMP,"
             " created_at TIMESTAMP NOT NULL,"
             " approved_at TIMESTAMP,"
-            " revoked_at TIMESTAMP,"
-            " google_sub VARCHAR)"
+            " revoked_at TIMESTAMP)"
         ))
 
     apply_migrations(engine)
@@ -145,7 +144,6 @@ def test_v08_db_upgrade_is_a_no_op(tmp_path: Path) -> None:
     # Columns still there (the idempotent ALTER didn't double-add)
     cols = _columns(engine, "users")
     assert "revoked_at" in cols
-    assert "google_sub" in cols
 
 
 # -------------------- second boot is a no-op --------------------
@@ -226,4 +224,3 @@ def test_admin_migrate_cli_brings_schema_up_to_date(tmp_path: Path) -> None:
     engine = create_engine(f"sqlite:///{db_path}")
     cols = _columns(engine, "users")
     assert "revoked_at" in cols
-    assert "google_sub" in cols

@@ -3,7 +3,15 @@
 Brings a v0.7 ``users`` table up to the v0.8 schema:
 
 - ``revoked_at TIMESTAMP`` (#37)
-- ``google_sub VARCHAR`` (#41) + unique index
+
+Note: this migration previously also added ``google_sub VARCHAR``
+(#41) + a unique index. The Google OAuth feature was removed entirely
+in v1.2; the ``google_sub`` add is no longer applied on fresh DBs.
+v1.1 deployments that already have the column keep it as an orphaned
+unused column — SQLAlchemy + the post-strip model are tolerant. We
+deliberately don't ship a destructive DROP COLUMN migration: the
+forward-only contract says additive changes only between major
+versions, and dropping a column qualifies as breaking.
 
 Idempotent — safe to run against a DB that already has the columns
 (virgin v0.9+ installs, or v0.8 deployments upgrading). We check
@@ -26,13 +34,3 @@ def up(conn: Connection) -> None:
     cols = _existing_columns(conn)
     if "revoked_at" not in cols:
         conn.execute(text("ALTER TABLE users ADD COLUMN revoked_at TIMESTAMP"))
-    if "google_sub" not in cols:
-        conn.execute(text("ALTER TABLE users ADD COLUMN google_sub VARCHAR"))
-        # SQLAlchemy doesn't surface a "CREATE INDEX IF NOT EXISTS"
-        # helper portably; SQLite supports the syntax directly.
-        conn.execute(
-            text(
-                "CREATE UNIQUE INDEX IF NOT EXISTS "
-                "ix_users_google_sub ON users(google_sub)"
-            )
-        )
