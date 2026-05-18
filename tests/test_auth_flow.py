@@ -222,6 +222,38 @@ def test_me_returns_user_for_valid_jwt(client, email_buffer) -> None:
     assert r.json()["email"] == "alice@example.com"
 
 
+def test_login_jwt_omits_email_and_name_yet_me_still_resolves_them(
+    client, email_buffer
+) -> None:
+    """End-to-end pin for #198: the login JWT carries ONLY the documented
+    claim set (``sub``, ``iat``, ``exp``) — no ``email`` or ``name`` —
+    yet ``GET /auth/me`` still returns the user's email and name, proving
+    the user-lookup path works without the JWT smuggling PII."""
+    import jwt as jwt_lib
+
+    _signup_and_verify(client, email_buffer)
+    client.get(_extract_link(email_buffer, "approve"))
+    login = client.post(
+        "/auth/login",
+        json={"email": "alice@example.com", "password": "correcthorsebatterystaple"},
+    ).json()
+    token = login["token"]
+
+    # Decode without verification — we just want to inspect what a third
+    # party would see if they peeked at the bearer token.
+    payload = jwt_lib.decode(token, options={"verify_signature": False})
+    assert set(payload.keys()) == {"sub", "iat", "exp"}, (
+        f"login JWT claim set drifted: {sorted(payload.keys())}"
+    )
+    assert "email" not in payload
+    assert "name" not in payload
+
+    # /auth/me still resolves the profile fields via DB lookup on ``sub``.
+    me = client.get("/auth/me", headers={"Authorization": f"Bearer {token}"}).json()
+    assert me["email"] == "alice@example.com"
+    assert me["name"] == "Alice"
+
+
 def test_me_rejects_missing_token(client) -> None:
     r = client.get("/auth/me")
     assert r.status_code == 401
