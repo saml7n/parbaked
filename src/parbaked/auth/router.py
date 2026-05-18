@@ -171,12 +171,6 @@ _FORBIDDEN_RESPONSE = {
     "description": "Authenticated but the account is not eligible.",
     "model": ErrorResponse,
 }
-_CONFLICT_RESPONSE = {
-    "description": "An account with that email is already registered.",
-    "model": ErrorResponse,
-}
-
-
 _RESET_FORM_HTML = """\
 <!doctype html>
 <html lang="en">
@@ -361,12 +355,14 @@ def build_auth_router(
         return limiter.limit(rule)
 
     # ----- signup ----------------------------------------------------
+    # Signup intentionally does NOT declare a 409 response: the duplicate-
+    # email branch returns the same 201 + SignupResponse shape as a fresh
+    # signup so the API doesn't enumerate existing accounts (#179).
     @router.post(
         "/signup",
         response_model=SignupResponse,
         status_code=status.HTTP_201_CREATED,
         responses={
-            status.HTTP_409_CONFLICT: _CONFLICT_RESPONSE,
             status.HTTP_429_TOO_MANY_REQUESTS: _RATE_LIMIT_RESPONSE,
         },
     )
@@ -388,14 +384,28 @@ def build_auth_router(
         # "foo@x.com".
         email_normalised = body.email.lower()
 
-        # Reject duplicate emails up-front. Generic message to avoid enumeration.
+        # Duplicate-email branch: return the SAME response shape as a fresh
+        # signup so an attacker probing /auth/signup with arbitrary addresses
+        # can't tell which ones already have accounts (#179). We don't re-send
+        # a verify email and don't touch the existing row — legitimate users
+        # who already signed up recover their account via forgot-password.
+        # The "duplicate suppressed" event is recorded in the audit log
+        # (visible to admins) but never echoed in the response body.
         existing = session.exec(
             select(User).where(User.email == email_normalised)
         ).first()
         if existing is not None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="An account with that email is already registered or pending.",
+            log_event(
+                "signup.duplicate_suppressed",
+                user_id=str(existing.id),
+                email=existing.email,
+                ip=client_ip(request, config),
+                extra={"reason": "pre_check"},
+            )
+            return SignupResponse(
+                user_id=str(existing.id),
+                status=existing.status,
+                email_sent=True,
             )
 
         user = User(
@@ -422,14 +432,29 @@ def build_auth_router(
             # Concurrent signup with the same email — the pre-check above
             # is racy under load, but the UNIQUE constraint on users.email
             # is not. Both racing requests pass the SELECT, the slower
-            # INSERT fails here. Convert to the same 409 the pre-check
-            # returns instead of propagating to a 500 (#189). Roll back so
-            # the session is usable for any caller that catches HTTPException.
+            # INSERT fails here. Roll back so the session is usable, then
+            # look up the race winner and return the same non-enumerating
+            # response shape the pre-check path returns (#179, #189). If
+            # the lookup somehow still misses (genuinely unexpected) fall
+            # through and let the original IntegrityError surface.
             session.rollback()
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="An account with that email is already registered or pending.",
-            ) from None
+            winner = session.exec(
+                select(User).where(User.email == email_normalised)
+            ).first()
+            if winner is not None:
+                log_event(
+                    "signup.duplicate_suppressed",
+                    user_id=str(winner.id),
+                    email=winner.email,
+                    ip=client_ip(request, config),
+                    extra={"reason": "race"},
+                )
+                return SignupResponse(
+                    user_id=str(winner.id),
+                    status=winner.status,
+                    email_sent=True,
+                )
+            raise
         session.refresh(user)
 
         # Email the user a verification magic link. The admin doesn't get

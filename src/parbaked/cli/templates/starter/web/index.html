@@ -155,8 +155,10 @@ $('signup-form').addEventListener('submit', async (e) => {
       show('pending');
       return;
     }
-    // 409 (duplicate email) / 400 (validation) are normal app flows —
-    // show inline copy and bail rather than throwing.
+    // 400 / 422 (validation) are normal app flows — show inline copy
+    // and bail rather than throwing. Duplicate emails no longer return
+    // 409 (#179: no enumeration) — they hit the 201 branch above and
+    // see the same "check your inbox" copy as a fresh signup.
     let detail = 'Signup failed';
     try { detail = (await r.json()).detail || detail; } catch (_) { /* non-JSON body */ }
     $('signup-err').textContent = detail;

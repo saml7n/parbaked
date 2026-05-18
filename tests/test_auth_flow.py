@@ -48,18 +48,32 @@ def test_signup_emails_user_a_verify_link(client, email_buffer) -> None:
     assert "admin@example.com" not in body
 
 
-def test_signup_rejects_duplicate_email(client) -> None:
-    _signup(client)
-    r = client.post(
-        "/auth/signup",
-        json={"email": "alice@example.com", "name": "Alice", "password": "anotherlongpassword"},
+def test_signup_with_duplicate_email_returns_same_shape_as_fresh_signup(
+    client, email_buffer, caplog
+) -> None:
+    """#179: signup with an existing email must return the SAME response
+    shape as a fresh signup so the API doesn't leak which addresses already
+    have accounts. We don't re-send a verify email and don't touch the
+    existing row — legitimate duplicate-signers find their account via
+    forgot-password. The duplicate-suppressed event is recorded in the
+    audit log (admin-visible) but never echoed in the response body.
+    """
+    import logging
+
+    caplog.set_level(logging.INFO, logger="parbaked.audit")
+
+    first = _signup(client)
+    # Snapshot the email buffer position + audit-record count so we can
+    # prove the duplicate branch dispatches no new verify email and emits
+    # no new "signup" event.
+    email_len_after_first = len(email_buffer.getvalue())
+    pre_duplicate_records = [
+        rec.event for rec in caplog.records if rec.name == "parbaked.audit"
+    ]
+    assert pre_duplicate_records == ["signup"], (
+        f"unexpected baseline audit state: {pre_duplicate_records}"
     )
-    assert r.status_code == 409
 
-
-def test_signup_rejects_case_variant_of_existing_email(client) -> None:
-    """#164: ``Foo@x.com`` and ``foo@x.com`` are the same account, not two."""
-    _signup(client, email="Alice@Example.com")
     r = client.post(
         "/auth/signup",
         json={
@@ -68,31 +82,96 @@ def test_signup_rejects_case_variant_of_existing_email(client) -> None:
             "password": "anotherlongpassword",
         },
     )
-    assert r.status_code == 409, r.text
+
+    # 1. Same status code + shape as a fresh signup.
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert set(body.keys()) == set(first.keys())
+    # The user_id must match the first signup — the duplicate branch
+    # surfaces the EXISTING row's id, not a freshly minted one.
+    assert body["user_id"] == first["user_id"]
+    assert body["status"] == first["status"]
+
+    # 2. email_sent=True even though no email was actually dispatched.
+    assert body["email_sent"] is True
+
+    # 3. No "already exists" or "duplicate" hint in the response body.
+    text = r.text.lower()
+    assert "already" not in text
+    assert "duplicate" not in text
+    assert "exists" not in text
+
+    # 4. No second verify email was actually sent — buffer is unchanged.
+    assert len(email_buffer.getvalue()) == email_len_after_first
+
+    # 5. No second ``user.signup`` audit event for the duplicate — only
+    # one "signup" event total (from the original) and a separate
+    # admin-visible "signup.duplicate_suppressed" event for the second.
+    post_records = [
+        rec.event for rec in caplog.records if rec.name == "parbaked.audit"
+    ]
+    assert post_records.count("signup") == 1, (
+        f"duplicate signup emitted a second 'signup' event: {post_records}"
+    )
+    new_events = post_records[len(pre_duplicate_records):]
+    assert new_events == ["signup.duplicate_suppressed"], (
+        f"unexpected audit events from duplicate branch: {new_events}"
+    )
 
 
-def test_signup_concurrent_duplicate_returns_409_not_500(
+def test_signup_rejects_case_variant_of_existing_email(client) -> None:
+    """#164 + #179: ``Foo@x.com`` and ``foo@x.com`` are the same account,
+    not two — and the duplicate branch returns the no-enumeration response
+    (same shape as fresh signup), not a 409.
+    """
+    first = _signup(client, email="Alice@Example.com")
+    r = client.post(
+        "/auth/signup",
+        json={
+            "email": "alice@example.com",
+            "name": "Alice",
+            "password": "anotherlongpassword",
+        },
+    )
+    assert r.status_code == 201, r.text
+    body = r.json()
+    # Same row resolved — case-folded lookup matches the original signup.
+    assert body["user_id"] == first["user_id"]
+    assert body["email_sent"] is True
+
+
+def test_signup_concurrent_duplicate_returns_no_enumeration_response(
     client, monkeypatch
 ) -> None:
-    """#189: an IntegrityError at INSERT time (two concurrent signups
-    with the same email both pass the pre-check) converts to 409, not 500.
+    """#179 + #189: an IntegrityError at INSERT time (two concurrent
+    signups with the same email both pass the pre-check) converts to the
+    same no-enumeration 201 + SignupResponse the pre-check path returns —
+    NOT a 500 and NOT a 409 that would leak the duplicate.
 
     The thread-pool race is hard to reproduce on the test fixture's
     StaticPool/single-connection SQLite engine — both threads serialise
-    on the same connection, so the loser's rollback also invalidates the
-    winner's row. Production uses a multi-connection pool where the race
-    is real. Pin the handler's catch-and-convert behaviour by mocking
-    the IntegrityError directly.
+    on the same connection. Production uses a multi-connection pool where
+    the race is real. Pin the handler's catch-and-convert behaviour by
+    pre-seeding the race winner and then mocking commit to raise.
     """
     from sqlalchemy.exc import IntegrityError
     from sqlmodel.orm.session import Session as _SqlmodelSession
 
+    # Pre-seed the race winner so the post-rollback lookup resolves.
+    winner = _signup(client, email="race@example.com", name="Winner")
+
     original_commit = _SqlmodelSession.commit
+    raised = {"count": 0}
 
     def fake_commit(self):
-        raise IntegrityError(
-            "INSERT", {}, Exception("UNIQUE constraint failed: users.email")
-        )
+        # Only the next commit (the racing INSERT) should raise. After
+        # that, restore so the rollback path's own session work succeeds.
+        if raised["count"] == 0:
+            raised["count"] += 1
+            raise IntegrityError(
+                "INSERT", {}, Exception("UNIQUE constraint failed: users.email")
+            )
+        return original_commit(self)
 
     monkeypatch.setattr(_SqlmodelSession, "commit", fake_commit)
 
@@ -104,11 +183,14 @@ def test_signup_concurrent_duplicate_returns_409_not_500(
             "password": "correcthorsebatterystaple",
         },
     )
-    # Restore the original so the rest of the test session is unaffected.
     monkeypatch.setattr(_SqlmodelSession, "commit", original_commit)
 
-    assert r.status_code == 409, r.text
-    assert "already" in r.json()["detail"].lower()
+    assert r.status_code == 201, r.text
+    body = r.json()
+    # The race converter returns the winner's row, not a freshly minted id.
+    assert body["user_id"] == winner["user_id"]
+    assert body["email_sent"] is True
+    assert "already" not in r.text.lower()
 
 
 def test_login_is_case_insensitive(client, email_buffer) -> None:

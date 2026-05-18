@@ -7,7 +7,10 @@ Pins down three deliverables of "API contract polish":
   default "FastAPI" / "0.1.0".
 * Routes that raise :class:`HTTPException` declare their error codes
   via ``responses=`` so OpenAPI consumers can see the contract
-  (signup → 409 / 429, login → 401 / 403 / 429, ``/me`` → 401, etc.).
+  (signup → 429, login → 401 / 403 / 429, ``/me`` → 401, etc.). Signup
+  intentionally does NOT declare 409 — the duplicate-email branch
+  returns the same 201 + SignupResponse shape as a fresh signup (#179)
+  so the API can't be used to enumerate existing accounts.
 * Rate-limited routes return ``X-RateLimit-*`` headers — slowapi's
   ``headers_enabled=True`` is wired in ``install_rate_limiting``.
 
@@ -134,14 +137,17 @@ def test_signup_declares_422(tmp_path: Path) -> None:
     assert "422" in responses
 
 
-def test_signup_declares_409_and_429(tmp_path: Path) -> None:
-    """Signup raises 409 on duplicate email and 429 on rate-limit. Both
-    are documented so OpenAPI consumers know to branch on them."""
+def test_signup_declares_429_not_409(tmp_path: Path) -> None:
+    """Signup declares 429 (rate limit) but NOT 409 — the duplicate-email
+    branch returns the same 201 + SignupResponse as a fresh signup so the
+    endpoint can't be used to enumerate existing accounts (#179). 409
+    would re-introduce the enumeration vector at the OpenAPI contract
+    layer even if it never actually fires."""
     app = _build_app(tmp_path)
     spec = TestClient(app).get("/openapi.json").json()
     responses = spec["paths"]["/auth/signup"]["post"]["responses"]
-    assert "409" in responses
     assert "429" in responses
+    assert "409" not in responses
 
 
 def test_login_declares_401_and_403_and_429(tmp_path: Path) -> None:
@@ -173,9 +179,10 @@ def test_documented_error_responses_use_detail_shape(tmp_path: Path) -> None:
     spec = TestClient(app).get("/openapi.json").json()
 
     # Resolve the $ref the response points at, then assert the schema
-    # has a ``detail`` string field.
-    signup_409 = spec["paths"]["/auth/signup"]["post"]["responses"]["409"]
-    schema_ref = signup_409["content"]["application/json"]["schema"]["$ref"]
+    # has a ``detail`` string field. We pick login's 401 because signup's
+    # 409 was retired in #179 (no-enumeration).
+    login_401 = spec["paths"]["/auth/login"]["post"]["responses"]["401"]
+    schema_ref = login_401["content"]["application/json"]["schema"]["$ref"]
     schema_name = schema_ref.rsplit("/", 1)[-1]
     schema = spec["components"]["schemas"][schema_name]
     assert "detail" in schema["properties"]
