@@ -188,7 +188,9 @@ def test_new_pyproject_pins_parbaked_to_cli_version(tmp_path: Path) -> None:
     result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install"])
     assert result.exit_code == 0, result.output
     body = (tmp_path / "myapp" / "pyproject.toml").read_text()
-    assert f"parbaked=={__version__}" in body, body
+    # #187: starter pins ``parbaked[mcp]`` so ``parbaked mcp`` works
+    # out-of-the-box in a freshly scaffolded project (batteries-included).
+    assert f"parbaked[mcp]=={__version__}" in body, body
     # The pre-v1.0 deps that have been removed
     for stale in ("uvicorn", "jinja2", "fastapi"):
         assert stale not in body.lower(), (

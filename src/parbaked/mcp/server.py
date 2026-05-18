@@ -503,9 +503,23 @@ def build_server():
             "Install with: pip install 'parbaked[mcp]'"
         ) from exc
 
-    # FastMCP signature varies a bit across mcp SDK versions; just the name
-    # is portable. Version is reported separately via the protocol.
-    server = FastMCP("parbaked")
+    from parbaked import __version__
+
+    # FastMCP itself doesn't take ``version`` as a kwarg in current mcp
+    # SDKs — but the low-level Server it wraps (``_mcp_server``) does.
+    # Without this, clients see the mcp SDK's own version on Initialize
+    # responses, not parbaked's. Set it via the wrapped Server so the
+    # protocol surfaces the parbaked release the user installed.
+    try:
+        server = FastMCP("parbaked", version=__version__)  # type: ignore[call-arg]
+    except TypeError:
+        # Current mcp SDK: FastMCP signature doesn't accept ``version``.
+        # Construct normally, then patch the underlying Server.
+        server = FastMCP("parbaked")
+        inner = getattr(server, "_mcp_server", None)
+        if inner is not None:
+            with contextlib.suppress(AttributeError):
+                inner.version = __version__
 
     registrations = [
         ("scaffold", "Scaffold a new parbaked project", tool_scaffold),

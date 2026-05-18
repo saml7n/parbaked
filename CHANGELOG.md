@@ -13,12 +13,20 @@ promises a CHANGELOG migration recipe for every breaking change.
 - `verify.fail` audit event is now actually emitted on bad/expired verify
   tokens (the docs promised it but the code only logged at `logger.info`).
   Closes #157.
+- `parbaked mcp` now prints a friendly install hint and exits 1 when the
+  optional `mcp` extra isn't installed, instead of dumping a raw Python
+  traceback. Closes #187.
+- MCP server now reports the parbaked version (e.g. `1.3.0a3`) on the
+  Initialize handshake, not the underlying mcp SDK's version. Closes #187.
 
 ### Changed
 - `docs/data-format-guarantees.md`: the audit-event list now matches what
   the code emits — `password_reset.requested` corrected to
   `password_reset.request` (the docs had a trailing "d" that never
   shipped) and `password_reset.fail` added. Closes #157.
+- Starter scaffold now pins `parbaked[mcp]==<self-version>` so a freshly
+  scaffolded project can run `parbaked mcp` out-of-the-box without an
+  extra install step. Closes #187.
 
 ## [1.3.0a3] — 2026-05-18
 

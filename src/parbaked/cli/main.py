@@ -528,10 +528,26 @@ def mcp() -> None:
     """
     try:
         from parbaked.mcp.server import run as _run
-    except ImportError as exc:
-        typer.echo(f"✗ {exc}", err=True)
+    except ImportError:
+        typer.echo(
+            "✗ parbaked MCP server requires the optional 'mcp' extra.\n"
+            "  Install with: uv add 'parbaked[mcp]'\n"
+            "  Or, for a tool install: uv tool install 'parbaked[mcp]' --prerelease=allow",
+            err=True,
+        )
         raise typer.Exit(1) from None
-    _run()
+    try:
+        _run()
+    except ImportError:
+        # build_server() raises ImportError when ``mcp`` isn't installed
+        # — same friendly hint as the top-level import failure.
+        typer.echo(
+            "✗ parbaked MCP server requires the optional 'mcp' extra.\n"
+            "  Install with: uv add 'parbaked[mcp]'\n"
+            "  Or, for a tool install: uv tool install 'parbaked[mcp]' --prerelease=allow",
+            err=True,
+        )
+        raise typer.Exit(1) from None
 
 
 @app.command()

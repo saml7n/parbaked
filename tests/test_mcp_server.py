@@ -508,3 +508,87 @@ def test_build_server_errors_cleanly_without_mcp_extra(monkeypatch) -> None:
             sys.modules["mcp.server.fastmcp"] = saved
         else:
             sys.modules.pop("mcp.server.fastmcp", None)
+
+
+# -------------------- #187: MCP starter polish --------------------
+
+
+def test_mcp_cli_friendly_error_when_extra_missing(monkeypatch) -> None:
+    """#187: ``parbaked mcp`` must catch the ``ImportError`` from
+    ``parbaked.mcp.server`` and exit 1 with a friendly install hint —
+    not dump a raw Python traceback.
+
+    The hint must name the exact ``uv add`` command so an agent (or
+    user) following the message can recover in one step."""
+    import sys
+
+    from typer.testing import CliRunner
+
+    from parbaked.cli.main import app as cli_app
+
+    # Simulate ``parbaked.mcp.server`` failing to import — what happens
+    # when the user installed parbaked without the [mcp] extra and the
+    # ``mcp`` SDK isn't on the path. We replace the module with a stub
+    # whose top-level body raises ImportError on access via
+    # ``from parbaked.mcp.server import run``.
+    saved = sys.modules.pop("parbaked.mcp.server", None)
+
+    class _BrokenModule:
+        def __getattr__(self, name):  # any attribute access fails
+            raise ImportError(
+                "No module named 'mcp'  (simulated missing extra)"
+            )
+
+    sys.modules["parbaked.mcp.server"] = _BrokenModule()  # type: ignore[assignment]
+    try:
+        result = CliRunner().invoke(cli_app, ["mcp"])
+    finally:
+        if saved is not None:
+            sys.modules["parbaked.mcp.server"] = saved
+        else:
+            sys.modules.pop("parbaked.mcp.server", None)
+
+    # Exit non-zero, but not from an unhandled exception.
+    assert result.exit_code == 1, (result.exit_code, result.output, result.stderr)
+    # No raw Python traceback leaked to the user.
+    combined = (result.stdout or "") + (result.stderr or "")
+    assert "Traceback" not in combined, combined
+    # Friendly hint with the exact install command(s).
+    assert "parbaked[mcp]" in combined, combined
+    assert "uv add" in combined, combined
+
+
+def test_starter_scaffold_pyproject_includes_mcp_extra(tmp_path: Path) -> None:
+    """#187: A freshly scaffolded project's pyproject.toml must include
+    the ``[mcp]`` extra so ``parbaked mcp`` works out-of-the-box,
+    matching the kernel-runtime "batteries included" promise.
+
+    Without this, ``parbaked mcp`` in a fresh scaffold fails on a
+    missing ``mcp`` SDK and the agent has no way to recover except
+    editing pyproject.toml by hand."""
+    from typer.testing import CliRunner
+
+    from parbaked import __version__
+    from parbaked.cli.main import app as cli_app
+
+    result = CliRunner().invoke(
+        cli_app, ["new", "demoapp", "--parent", str(tmp_path), "--no-install"]
+    )
+    assert result.exit_code == 0, result.output
+    body = (tmp_path / "demoapp" / "pyproject.toml").read_text()
+    assert f"parbaked[mcp]=={__version__}" in body, body
+
+
+def test_mcp_server_reports_parbaked_version() -> None:
+    """#187: An MCP client querying the server's version must see
+    parbaked's version, not the underlying mcp SDK's version. We set
+    it on the wrapped low-level Server so the Initialize handshake
+    surfaces it."""
+    pytest.importorskip("mcp")
+    from parbaked import __version__
+
+    server = mcp.build_server()
+    # FastMCP wraps a lowlevel ``Server``; that's where the protocol
+    # reads ``version`` from when answering Initialize.
+    inner = server._mcp_server
+    assert inner.version == __version__
