@@ -220,7 +220,19 @@ def test_prod_skips_persisted_admin_password_tripwire_in_email_mode(
     """Same exemption as the auto-gen case (#130): in email mode the admin
     password is never read at sign-in, so a persisted one is harmless. Only
     the secrets the running app actually verifies should hard-fail.
+
+    Needs a real (non-Console) transport because #194 added a separate
+    production trip-wire that refuses to boot in email mode with a
+    ``ConsoleEmail`` — magic links would go to stdout (fly logs) rather
+    than the admin inbox. Use a no-op fake transport so the only
+    trip-wire under test is the persisted-secret one.
     """
+    from parbaked.email.base import EmailMessage, EmailTransport
+
+    class _FakeTransport(EmailTransport):
+        def send(self, message: EmailMessage) -> None:
+            pass
+
     secrets_file = tmp_path / ".parbaked.json"
     secrets_file.write_text(
         json.dumps({"admin_password": "dev-admin-password-prior-boot-ccccc"})
@@ -232,7 +244,7 @@ def test_prod_skips_persisted_admin_password_tripwire_in_email_mode(
         secrets_file=secrets_file,
         database_url=f"sqlite:///{tmp_path / 'test.db'}",
         admin_password=None,  # forces disk lookup
-        email=ConsoleEmail(buffer=StringIO()),
+        email=_FakeTransport(),
         banner=False,
     )
     assert instance is not None
