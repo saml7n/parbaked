@@ -26,6 +26,7 @@ import json
 import keyword
 import os
 import shutil
+import socket
 import subprocess
 import textwrap
 from pathlib import Path
@@ -38,6 +39,18 @@ def _have_mcp() -> bool:
 
 def _in_parbaked_project() -> bool:
     return Path("parbaked.toml").exists()
+
+
+def _port_in_use(port: int) -> bool:
+    """Return True iff something is already accepting connections on ``port``.
+
+    Used by :func:`tool_dev` to short-circuit when an agent calls the tool
+    twice in a row — without this, the second Popen succeeds but uvicorn
+    inside it crashes with "address already in use", leaving the agent with
+    a zombie pid and no usable signal (#184).
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        return s.connect_ex(("127.0.0.1", port)) == 0
 
 
 # --------------------------------------------------------------------- tools
@@ -432,6 +445,16 @@ def tool_dev(port: int = 8000) -> dict[str, Any]:
     """
     if not _in_parbaked_project():
         return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+    # Idempotency guard (#184): if something's already listening on this
+    # port, assume it's a previous ``tool_dev`` call's uvicorn and return
+    # the same URLs without spawning a doomed second process.
+    if _port_in_use(port):
+        return {
+            "ok": True,
+            "url": f"http://localhost:{port}",
+            "admin_url": f"http://localhost:{port}/auth/admin",
+            "note": "dev server already running on this port; not respawning",
+        }
     # Use Popen + DEVNULL so the MCP transport isn't blocked by stdout.
     log_path = Path(".parbaked/dev.log")
     log_path.parent.mkdir(parents=True, exist_ok=True)
