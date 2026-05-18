@@ -37,3 +37,42 @@ def test_pending_state_copy_has_no_dev_jargon(tmp_path: Path) -> None:
     assert "/auth/admin" not in pending, pending
     # Positive: we say something meaningful instead.
     assert "pending approval" in pending.lower(), pending
+
+
+def test_starter_html_has_autocomplete_hints(tmp_path: Path) -> None:
+    """Each form input must carry the standard ``autocomplete=`` hint so
+    1Password / Bitwarden / Apple Keychain and the browser's own
+    "save password?" prompt fire reliably (#225).
+
+    Without these hints password managers silently miss the signup save
+    prompt and don't auto-fill on login — a paper cut that makes the
+    starter feel broken even though every API contract is fine.
+    """
+    result = runner.invoke(
+        cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install"]
+    )
+    assert result.exit_code == 0, result.output
+    body = (tmp_path / "myapp" / "web" / "index.html").read_text()
+
+    # Slice out each form block so we can assert the right hint lands on
+    # the right field — a stray `autocomplete="email"` somewhere in the
+    # document shouldn't satisfy the "signup email" assertion.
+    def _form(form_id: str) -> str:
+        start = body.index(f'id="{form_id}"')
+        end = body.index("</form>", start)
+        return body[start:end]
+
+    signup = _form("signup-form")
+    # Name field — "name" is the standard token.
+    assert 'autocomplete="name"' in signup, signup
+    # Email + new-password are the two that password managers absolutely
+    # need to offer "save this credential?".
+    assert 'autocomplete="email"' in signup, signup
+    assert 'autocomplete="new-password"' in signup, signup
+
+    login = _form("login-form")
+    # Login email uses ``autocomplete="username"`` per the WHATWG spec —
+    # even when the field is type="email" — because password managers
+    # key off "username" to bind it to the password field.
+    assert 'autocomplete="username"' in login, login
+    assert 'autocomplete="current-password"' in login, login

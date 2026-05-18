@@ -108,6 +108,92 @@ def test_parbaked_picks_console_when_no_key(tmp_path: Path) -> None:
     assert isinstance(pb.email, ConsoleEmail)
 
 
+def test_resend_active_logs_info_line(tmp_path: Path, caplog) -> None:
+    """When PARBAKED_RESEND_KEY is set, parbaked must emit a one-shot
+    INFO line so operators can ``grep`` for it to confirm the switch
+    took effect (#225).
+
+    The boot banner shows this too, but the banner is visual — a log
+    line is what fly.io / Cloudflare / wherever-the-app-runs surfaces
+    in their log UI when an operator's chasing down "did my key get
+    picked up?".
+    """
+    import logging as _logging
+
+    from fastapi import FastAPI
+
+    from parbaked.app import Parbaked
+    from parbaked.email import ResendEmail
+
+    app = FastAPI()
+    with caplog.at_level(_logging.INFO, logger="parbaked.email"):
+        pb = Parbaked(
+            app,
+            config=_cfg(),  # resend_key set in fixture
+            database_url=f"sqlite:///{tmp_path / 'test.db'}",
+            secrets_file=tmp_path / ".parbaked.json",
+            banner=False,
+        )
+    assert isinstance(pb.email, ResendEmail)
+
+    matching = [
+        rec for rec in caplog.records
+        if rec.name == "parbaked.email"
+        and "Resend transport active" in rec.getMessage()
+    ]
+    assert len(matching) == 1, [r.getMessage() for r in caplog.records]
+    # The from-address makes the line actually useful for debugging —
+    # otherwise an operator can't tell "is mail going from my custom
+    # domain or the sandbox?".
+    assert "onboarding@resend.dev" in matching[0].getMessage()
+
+
+def test_resend_log_line_uses_custom_mail_from(tmp_path: Path, caplog) -> None:
+    """When PARBAKED_MAIL_FROM is set the log line must echo the custom
+    sender — otherwise an operator who's just configured a verified
+    domain still sees "onboarding@resend.dev" in the logs and panics."""
+    import logging as _logging
+
+    from fastapi import FastAPI
+
+    from parbaked.app import Parbaked
+
+    app = FastAPI()
+    with caplog.at_level(_logging.INFO, logger="parbaked.email"):
+        Parbaked(
+            app,
+            config=_cfg(mail_from="hello@mydomain.com"),
+            database_url=f"sqlite:///{tmp_path / 'test.db'}",
+            secrets_file=tmp_path / ".parbaked.json",
+            banner=False,
+        )
+    msgs = [r.getMessage() for r in caplog.records if r.name == "parbaked.email"]
+    assert any("hello@mydomain.com" in m for m in msgs), msgs
+
+
+def test_console_transport_does_not_log_resend_line(tmp_path: Path, caplog) -> None:
+    """Belt-and-braces: the log line is gated on ResendEmail. A
+    ConsoleEmail boot must NOT emit it — otherwise the line stops being
+    a reliable signal that Resend is actually wired up."""
+    import logging as _logging
+
+    from fastapi import FastAPI
+
+    from parbaked.app import Parbaked
+
+    app = FastAPI()
+    with caplog.at_level(_logging.INFO, logger="parbaked.email"):
+        Parbaked(
+            app,
+            config=_cfg(resend_key=""),
+            database_url=f"sqlite:///{tmp_path / 'test.db'}",
+            secrets_file=tmp_path / ".parbaked.json",
+            banner=False,
+        )
+    msgs = [r.getMessage() for r in caplog.records if r.name == "parbaked.email"]
+    assert not any("Resend transport active" in m for m in msgs), msgs
+
+
 # -------------------- `parbaked email setup` CLI --------------------
 
 

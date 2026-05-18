@@ -33,9 +33,9 @@
 <div id="anon">
   <h2>Sign up</h2>
   <form id="signup-form">
-    <label>Name<input name="name" required></label>
-    <label>Email<input name="email" type="email" required></label>
-    <label>Password<input name="password" type="password" minlength="8" required></label>
+    <label>Name<input name="name" autocomplete="name" required></label>
+    <label>Email<input name="email" type="email" autocomplete="email" required></label>
+    <label>Password<input name="password" type="password" autocomplete="new-password" minlength="8" required></label>
     <button type="submit">Create account</button>
   </form>
   <p class="err" id="signup-err"></p>
@@ -44,8 +44,14 @@
 
   <h2>Log in</h2>
   <form id="login-form">
-    <label>Email<input name="email" type="email" required></label>
-    <label>Password<input name="password" type="password" required></label>
+    <!--
+      Login email uses autocomplete="username" per the WHATWG spec, even
+      when the field is type="email" — password managers key off
+      "username" to match a stored credential to the password field
+      below. Using "email" here breaks 1Password / Bitwarden auto-fill.
+    -->
+    <label>Email<input name="email" type="email" autocomplete="username" required></label>
+    <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
     <button type="submit">Sign in</button>
   </form>
   <p class="err" id="login-err"></p>
@@ -102,8 +108,17 @@ $('signup-form').addEventListener('submit', async (e) => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
     });
-    if (r.status === 201) show('pending');
-    else $('signup-err').textContent = (await r.json()).detail || 'Signup failed';
+    if (r.status === 201) {
+      show('pending');
+      return;
+    }
+    // 409 (duplicate email) / 400 (validation) are normal app flows —
+    // show inline copy and bail rather than throwing.
+    let detail = 'Signup failed';
+    try { detail = (await r.json()).detail || detail; } catch (_) { /* non-JSON body */ }
+    $('signup-err').textContent = detail;
+  } catch (_) {
+    $('signup-err').textContent = 'Signup failed';
   } finally {
     btn.disabled = false;
   }
@@ -121,12 +136,21 @@ $('login-form').addEventListener('submit', async (e) => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
     });
-    if (r.ok) {
-      localStorage.setItem('parbaked_token', (await r.json()).token);
-      await refresh();
-    } else {
-      $('login-err').textContent = (await r.json()).detail || 'Login failed';
+    // 401 on a wrong password is a normal app flow, not a network error.
+    // Show the server's message inline; do NOT throw — an unhandled
+    // rejection here would print a red [ERROR] in DevTools console.
+    if (!r.ok) {
+      let detail = 'Login failed';
+      try { detail = (await r.json()).detail || detail; } catch (_) { /* non-JSON body */ }
+      $('login-err').textContent = detail;
+      return;
     }
+    localStorage.setItem('parbaked_token', (await r.json()).token);
+    await refresh();
+  } catch (_) {
+    // Fetch itself failed (network down, CORS, etc.) — surface as inline
+    // copy rather than letting it bubble into the console.
+    $('login-err').textContent = 'Login failed';
   } finally {
     btn.disabled = false;
   }
