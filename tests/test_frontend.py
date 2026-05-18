@@ -15,6 +15,7 @@ Pins:
 
 from __future__ import annotations
 
+import logging
 import os
 import textwrap
 from io import StringIO
@@ -193,6 +194,27 @@ def test_runtime_skips_mount_when_dir_missing(tmp_path: Path) -> None:
     assert client.get("/health").status_code == 200
     # / 404s because the frontend dir wasn't there to mount
     assert client.get("/").status_code == 404
+
+
+def test_frontend_mount_logs_warning_when_index_missing(
+    tmp_path: Path, caplog
+) -> None:
+    """``[frontend] source_dir = "web"`` with an *empty* web/ directory
+    used to mount StaticFiles silently and serve 404s for ``/`` with no
+    diagnostic anywhere — a 20-minute debug rabbit hole. The runtime now
+    warns clearly at boot so the misconfig is visible without ``-v`` (#171).
+    """
+    web = tmp_path / "web"
+    web.mkdir()  # directory exists, but no index.html in it
+    cfg = ParbakedConfig(
+        app_name="x",
+        frontend=FrontendConfig(source_dir=str(web)),
+    )
+    with caplog.at_level(logging.WARNING, logger="parbaked"):
+        _build_app(tmp_path, cfg)
+    msgs = [rec.getMessage() for rec in caplog.records]
+    matches = [m for m in msgs if "index.html" in m or "frontend mount" in m]
+    assert matches, f"expected an index.html / frontend-mount warning, got: {msgs}"
 
 
 def test_auth_routes_take_precedence_over_frontend_mount(tmp_path: Path) -> None:

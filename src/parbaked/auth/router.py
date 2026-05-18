@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response, 
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from slowapi import Limiter
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from parbaked._clientip import client_ip
@@ -376,11 +377,23 @@ def build_auth_router(
         body: SignupRequest,
         session: Session = Depends(get_session),
     ) -> SignupResponse:
+<<<<<<< HEAD
         # bcrypt truncates past 72 bytes — reject before hashing so a
         # long passphrase doesn't silently drop entropy (#167).
         _reject_if_too_long_for_bcrypt(body.password)
+=======
+        # Normalise email at signup so case variants of the same address
+        # ("Foo@x.com" and "foo@x.com") can't both create accounts (#164).
+        # All lookup sites (login, forgot-password, etc.) also lower-case
+        # their query, so a user signing up as "FOO@x.com" can log in with
+        # "foo@x.com".
+        email_normalised = body.email.lower()
+
+>>>>>>> origin/main
         # Reject duplicate emails up-front. Generic message to avoid enumeration.
-        existing = session.exec(select(User).where(User.email == body.email)).first()
+        existing = session.exec(
+            select(User).where(User.email == email_normalised)
+        ).first()
         if existing is not None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -388,7 +401,7 @@ def build_auth_router(
             )
 
         user = User(
-            email=body.email,
+            email=email_normalised,
             name=body.name,
             password_hash=hash_password(body.password),
             status=UserStatus.pending,
@@ -405,7 +418,20 @@ def build_auth_router(
             user.email_verified_at = datetime.now(UTC)
 
         session.add(user)
-        session.commit()
+        try:
+            session.commit()
+        except IntegrityError:
+            # Concurrent signup with the same email — the pre-check above
+            # is racy under load, but the UNIQUE constraint on users.email
+            # is not. Both racing requests pass the SELECT, the slower
+            # INSERT fails here. Convert to the same 409 the pre-check
+            # returns instead of propagating to a 500 (#189). Roll back so
+            # the session is usable for any caller that catches HTTPException.
+            session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account with that email is already registered or pending.",
+            ) from None
         session.refresh(user)
 
         # Email the user a verification magic link. The admin doesn't get
@@ -506,7 +532,12 @@ def build_auth_router(
         session: Session = Depends(get_session),
     ) -> LoginResponse:
         ip = client_ip(request, config)
-        user = session.exec(select(User).where(User.email == body.email)).first()
+        # Lookup is case-insensitive — emails are stored lower-cased at
+        # signup (#164) so "Foo@X.com" and "foo@x.com" resolve to the same
+        # account.
+        user = session.exec(
+            select(User).where(User.email == body.email.lower())
+        ).first()
         # Same response for "no user" and "wrong password" to avoid
         # enumeration. When the email is unknown we still run bcrypt against
         # a fixed dummy hash so the response time matches the wrong-password
@@ -691,7 +722,10 @@ def build_auth_router(
             )
             return ForgotPasswordResponse(email_enabled=False)
 
-        user = session.exec(select(User).where(User.email == body.email)).first()
+        # Case-insensitive lookup — signup stores lower-cased (#164).
+        user = session.exec(
+            select(User).where(User.email == body.email.lower())
+        ).first()
         if user is None:
             log_event(
                 "password_reset.request",

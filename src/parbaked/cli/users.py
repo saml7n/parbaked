@@ -22,7 +22,10 @@ users_app = typer.Typer(help="Inspect and manage users.", no_args_is_help=True)
 
 
 def _find_user(session, email: str) -> User:
-    user = session.exec(select(User).where(User.email == email)).first()
+    # Emails are stored lower-cased at signup (#164) — lower-case the
+    # argument so `parbaked users show Foo@x.com` resolves the same row
+    # the user would log in with.
+    user = session.exec(select(User).where(User.email == email.lower())).first()
     if user is None:
         typer.echo(f"✗ no user with email {email!r}", err=True)
         raise typer.Exit(1)
@@ -121,8 +124,10 @@ def issue_reset(
     typer.echo("")
     typer.echo(f"    {reset_url}")
     typer.echo("")
+    hours = config.password_reset_expiry_hours
+    hour_unit = "hour" if hours == 1 else "hours"
     typer.echo(
-        f"Valid for {config.password_reset_expiry_hours} hour(s). "
+        f"Valid for {hours} {hour_unit}. "
         "Share it via a channel you trust — anyone who clicks it can set "
         f"a new password for {user.email}."
     )

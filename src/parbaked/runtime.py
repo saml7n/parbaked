@@ -122,16 +122,54 @@ def _load_route_module(file_path: Path, module_name: str) -> Any:
     return module
 
 
+def _collides_with_parbaked(path: str, parbaked_paths: set[str]) -> str | None:
+    """Return the offending parbaked path if ``path`` shadows it, else None.
+
+    Two collision shapes (#190):
+      1. Exact match — user route ``/auth/login`` vs parbaked ``/auth/login``.
+      2. Namespace overlap — user route ``/health`` vs parbaked ``/health``,
+         or any user path under ``/auth/`` (parbaked owns the whole subtree).
+
+    The ``/auth/`` namespace is treated as a reserved subtree because
+    parbaked also mounts ``/auth/admin/*`` and may add more routes there
+    in future versions. Dropping a ``routes/auth/anything.py`` is almost
+    certainly a mistake.
+    """
+    if path in parbaked_paths:
+        return path
+    # Subtree check: any parbaked path that starts with /auth/ means the
+    # /auth namespace is reserved. A user path of /auth or /auth/<x>
+    # collides.
+    if path == "/auth" or path.startswith("/auth/"):
+        return "/auth/*"
+    return None
+
+
 def _discover_routes(app: FastAPI, routes_dir: Path) -> int:
     """Walk ``routes_dir``, mount any module-level ``router`` onto ``app``.
 
     Returns the number of routers mounted. Raises ``RuntimeError`` with
     the offending path on the first import failure — partial discovery
     is worse than a clear stop.
+
+    Also raises ``RuntimeError`` if a user route shadows (or is shadowed by)
+    a parbaked-owned path (``/health``, anything under ``/auth/*``). Same
+    loud-error pattern as the import-failure branch: silently overwriting
+    parbaked's ``/auth/login`` (or having yours overwritten) is worse than
+    a clear startup stop (#190).
     """
     if not routes_dir.exists():
         logger.debug("routes_dir %s does not exist — skipping discovery.", routes_dir)
         return 0
+
+    # Snapshot the set of paths parbaked has already mounted on ``app``
+    # so we can detect user routes that collide with them. ``app.routes``
+    # at this point contains everything ``Parbaked(...)`` installed:
+    # /health, /auth/*, /auth/admin/*, plus FastAPI's docs/openapi.
+    parbaked_paths: set[str] = {
+        getattr(r, "path", None) for r in app.routes if getattr(r, "path", None)
+    }
+    parbaked_paths.discard(None)  # type: ignore[arg-type]
 
     count = 0
     for file_path in sorted(routes_dir.rglob("*.py")):
@@ -155,6 +193,32 @@ def _discover_routes(app: FastAPI, routes_dir: Path) -> int:
             )
             continue
         prefix = _path_to_prefix(rel)
+
+        # Compute the full paths this router would mount BEFORE calling
+        # include_router. Each route inside the user's APIRouter has its
+        # own ``.path`` (e.g. ``""`` or ``"/sub"``); the effective path is
+        # ``prefix + route.path``. Checking before include_router keeps the
+        # error message precise and avoids leaving partial state on app.
+        for route in router.routes:
+            sub_path = getattr(route, "path", None)
+            if sub_path is None:
+                continue
+            full_path = prefix + sub_path
+            # FastAPI normalises trailing slashes (``""`` becomes the
+            # prefix itself); collapse to be safe.
+            if full_path.endswith("/") and len(full_path) > 1:
+                full_path = full_path.rstrip("/")
+            if not full_path:
+                full_path = "/"
+            offender = _collides_with_parbaked(full_path, parbaked_paths)
+            if offender is not None:
+                raise RuntimeError(
+                    f"Route file {file_path} mounts {full_path!r}, which "
+                    f"collides with parbaked-owned path {offender!r}. "
+                    f"Rename or move the file — parbaked reserves /health "
+                    f"and the /auth/* namespace."
+                )
+
         app.include_router(router, prefix=prefix)
         count += 1
         logger.info("Mounted %s at %s", file_path, prefix or "/")
@@ -352,11 +416,26 @@ def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
     if config.frontend.build_command:
         serve_root = serve_root / config.frontend.dist_subpath
     if not serve_root.is_dir():
-        logger.debug(
-            "frontend source dir %s does not exist — skipping mount.",
+        logger.warning(
+            "frontend mount: %s does not exist — frontend will not be served. "
+            "Check ``source_dir`` in parbaked.toml, or remove the [frontend] "
+            "block if you don't want a frontend mounted.",
             serve_root,
         )
         return
+    # Directory exists but index.html is missing → StaticFiles would still
+    # mount, but the SPA fallback (html=True) plus the SPAStaticFiles 404
+    # rewrite would just return 404s with no diagnostic. Warn loudly so a
+    # vibe-coder who emptied web/ by accident doesn't burn 20 minutes
+    # chasing a phantom routing bug (#171).
+    if not (serve_root / "index.html").is_file():
+        logger.warning(
+            "frontend mount: %s/index.html not found — frontend will 404. "
+            "Drop an index.html into %s, or remove the [frontend] block "
+            "from parbaked.toml.",
+            serve_root,
+            serve_root,
+        )
 
     class SPAStaticFiles(StaticFiles):
         """``StaticFiles`` with SPA history-routing fallback.

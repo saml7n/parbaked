@@ -196,6 +196,111 @@ def test_missing_import_in_route_file_aborts_with_clear_message(tmp_path: Path) 
     assert "needs_thing.py" in str(exc_info.value)
 
 
+# -------------------- shadow detection (#190) --------------------
+
+
+def test_route_shadowing_health_raises_runtime_error(tmp_path: Path) -> None:
+    """#190: a user route at /health would silently shadow (or be shadowed
+    by) parbaked's own /health probe. parbaked must abort at create_app
+    time with a message that names the offending file.
+    """
+    routes = tmp_path / "routes"
+    _write(
+        routes / "health.py",
+        """
+        from fastapi import APIRouter
+        router = APIRouter()
+        @router.get("")
+        def custom_health():
+            return {"src": "user"}
+        """,
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        _build_app(tmp_path, routes_dir=routes)
+    msg = str(exc_info.value)
+    assert "health.py" in msg
+    assert "/health" in msg
+
+
+def test_route_shadowing_auth_login_raises_runtime_error(tmp_path: Path) -> None:
+    """#190: dropping ``routes/auth/login.py`` either silently overwrites
+    parbaked's /auth/login or gets shadowed by it. Either outcome is
+    confusing — fail loudly instead.
+    """
+    routes = tmp_path / "routes"
+    _write(
+        routes / "auth" / "login.py",
+        """
+        from fastapi import APIRouter
+        router = APIRouter()
+        @router.post("")
+        def custom_login():
+            return {"src": "user"}
+        """,
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        _build_app(tmp_path, routes_dir=routes)
+    msg = str(exc_info.value)
+    assert "login.py" in msg
+    # The /auth/* namespace is reserved — the message should mention it.
+    assert "/auth" in msg
+
+
+def test_route_inside_auth_namespace_raises_even_if_no_direct_collision(
+    tmp_path: Path,
+) -> None:
+    """#190: the entire /auth/* subtree is parbaked's, so ``routes/auth/foo.py``
+    is rejected even if /auth/foo isn't an existing parbaked endpoint —
+    parbaked may add it in a future minor release.
+    """
+    routes = tmp_path / "routes"
+    _write(
+        routes / "auth" / "magic.py",
+        """
+        from fastapi import APIRouter
+        router = APIRouter()
+        @router.get("")
+        def view():
+            return {"src": "user"}
+        """,
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        _build_app(tmp_path, routes_dir=routes)
+    msg = str(exc_info.value)
+    assert "magic.py" in msg
+
+
+def test_routes_outside_reserved_namespace_still_mount(tmp_path: Path) -> None:
+    """Sanity: the collision check must not over-fire on innocent paths."""
+    routes = tmp_path / "routes"
+    _write(
+        routes / "healthcheck.py",  # NOT /health — different word, allowed
+        """
+        from fastapi import APIRouter
+        router = APIRouter()
+        @router.get("")
+        def view():
+            return {"src": "user"}
+        """,
+    )
+    _write(
+        routes / "authors.py",  # NOT under /auth/ subtree
+        """
+        from fastapi import APIRouter
+        router = APIRouter()
+        @router.get("")
+        def view():
+            return {"src": "authors"}
+        """,
+    )
+    app = _build_app(tmp_path, routes_dir=routes)
+    client = TestClient(app)
+    assert client.get("/healthcheck").json() == {"src": "user"}
+    assert client.get("/authors").json() == {"src": "authors"}
+    # parbaked's own /health is still reachable.
+    assert client.get("/health").status_code == 200
+
+
 # -------------------- coexistence with parbaked routes --------------------
 
 

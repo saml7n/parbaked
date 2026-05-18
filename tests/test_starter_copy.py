@@ -37,3 +37,40 @@ def test_pending_state_copy_has_no_dev_jargon(tmp_path: Path) -> None:
     assert "/auth/admin" not in pending, pending
     # Positive: we say something meaningful instead.
     assert "pending approval" in pending.lower(), pending
+
+
+def test_starter_html_includes_forgot_password_link(tmp_path: Path) -> None:
+    """A vibe-coder who forgets their password needs a recovery affordance
+    in the starter UI. parbaked's auth router already exposes
+    ``POST /auth/forgot-password`` — the HTML must surface it (#171).
+    """
+    result = runner.invoke(
+        cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install"]
+    )
+    assert result.exit_code == 0, result.output
+    body = (tmp_path / "myapp" / "web" / "index.html").read_text()
+
+    # Visible "Forgot password?" affordance somewhere in the document.
+    lower = body.lower()
+    assert "forgot password" in lower, body
+
+    # And it has to actually wire up the endpoint, not just say the words.
+    # Either a form action or a fetch() call hitting /auth/forgot-password.
+    assert "/auth/forgot-password" in body, body
+
+
+def test_starter_html_has_jwt_localstorage_note(tmp_path: Path) -> None:
+    """The starter stores the session JWT in ``localStorage`` for vanilla-JS
+    simplicity — but that's XSS-stealable. The HTML must document the
+    trade-off so a vibe-coder making higher-stakes choices later has
+    informed consent (#171).
+    """
+    result = runner.invoke(
+        cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install"]
+    )
+    assert result.exit_code == 0, result.output
+    body = (tmp_path / "myapp" / "web" / "index.html").read_text()
+
+    lower = body.lower()
+    # One of these terms must appear so the warning isn't a vague aside.
+    assert "xss-stealable" in lower or "httponly" in lower, body
