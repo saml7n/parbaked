@@ -19,11 +19,36 @@ from parbaked.auth.jwt import InvalidTokenError, create_jwt, decode_jwt
 from parbaked.auth.passwords import hash_password, verify_password
 
 DOC = Path(__file__).parent.parent / "docs" / "data-format-guarantees.md"
-SRC = Path(__file__).parent.parent / "src" / "parbaked"
+REPO_ROOT = Path(__file__).parent.parent
+SRC = REPO_ROOT / "src" / "parbaked"
 
 
 def test_doc_page_exists() -> None:
     assert DOC.exists(), "docs/data-format-guarantees.md must be present"
+
+
+@pytest.mark.parametrize(
+    "doc_path",
+    [
+        "docs/data-format-guarantees.md",
+        "AGENTS.md",
+        "README.md",
+        "src/parbaked/cli/eject.py",
+        "src/parbaked/auth/tokens.py",
+    ],
+)
+@pytest.mark.parametrize("stale_token", ["admin-invite", "admin_invite"])
+def test_no_stale_admin_invite_references(doc_path: str, stale_token: str) -> None:
+    """The admin-invite/claim flow was retired in #130 (PR #180).
+
+    No live doc or code surface should still mention ``admin-invite`` or
+    ``admin_invite`` — neither as an audience string, an email-subjects
+    key, nor a CLI command. Catches the regression from #207.
+    """
+    body = (REPO_ROOT / doc_path).read_text()
+    assert stale_token not in body, (
+        f"{doc_path} still references {stale_token!r}; admin-invite was retired in #130"
+    )
 
 
 def test_doc_page_covers_required_sections() -> None:

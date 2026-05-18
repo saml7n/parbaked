@@ -365,3 +365,48 @@ def test_restore_does_not_clear_revoked_at(setup) -> None:
         # revoked_at unchanged — pre-suspend JWTs stay revoked
         assert u.revoked_at == revoked_after_reject
         assert u.status.value == "active"
+
+
+def test_rejected_table_shows_rejected_at(setup) -> None:
+    """Rejected table must surface ``revoked_at`` (when reject happened),
+    not ``approved_at`` — the latter is either null (never approved)
+    or stale (approved-then-rejected). Header says "Rejected at" and
+    the cell shows the revoked_at timestamp. See #220.
+    """
+    client, pb = setup
+    _sign_in(client)
+
+    # Sign up then reject directly (no prior approve — so approved_at is null).
+    signup = client.post(
+        "/auth/signup",
+        json={
+            "email": "rejected@example.com",
+            "name": "Rejected User",
+            "password": "longenoughpassword",
+        },
+    )
+    user_id = signup.json()["user_id"]
+    admin_post(client, f"/auth/admin/{user_id}/reject")
+
+    # Grab the actual revoked_at timestamp set by reject_user.
+    with Session(pb.engine) as s:
+        u = s.exec(
+            select(User).where(User.email == "rejected@example.com")
+        ).first()
+        assert u.approved_at is None  # confirm precondition
+        assert u.revoked_at is not None
+        expected_when = u.revoked_at.strftime("%Y-%m-%d %H:%M")
+
+    page = client.get("/auth/admin").text
+    rejected_section = page.split("<h2>Rejected</h2>")[1]
+
+    # Header column for the rejected table is "Rejected at" — NOT
+    # "Approved" (which was the bug: the row renderer cribbed the
+    # active-row template that surfaces approved_at).
+    rejected_table_header = rejected_section.split("<tbody>")[0]
+    assert "Rejected at" in rejected_table_header
+    assert "Approved" not in rejected_table_header
+    # The cell value is the revoked_at timestamp, not blank / not the
+    # created_at fallback.
+    assert expected_when in rejected_section
+    assert "rejected@example.com" in rejected_section
