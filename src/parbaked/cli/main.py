@@ -102,6 +102,25 @@ def new(
     force: bool = typer.Option(
         False, "--force", "-f", help="Overwrite an existing directory of the same name"
     ),
+    deploy: bool = typer.Option(
+        False,
+        "--deploy",
+        help=(
+            "After scaffolding, walk through the first-run fly.io onboarding "
+            "wizard (#82): install flyctl, sign in, claim the app, push "
+            "secrets, deploy. Use ``parbaked init`` from an existing project."
+        ),
+    ),
+    skip_onboarding: bool = typer.Option(
+        False,
+        "--skip-onboarding",
+        help="With ``--deploy``: scaffold only, don't run the wizard.",
+    ),
+    open_browser: bool = typer.Option(
+        False,
+        "--open",
+        help="With ``--deploy``: open the live URL when deploy completes.",
+    ),
 ) -> None:
     """Scaffold a complete runnable PoC under PARENT/NAME.
 
@@ -162,6 +181,22 @@ def new(
         out_path.write_text(rendered)
 
     typer.echo(f"✓ created {target}")
+
+    if deploy and not skip_onboarding:
+        # Hand off to the onboarding wizard from inside the new project
+        # dir so .parbaked/deploy.json + the generated build files land
+        # next to parbaked.toml.
+        import os as _os
+
+        from parbaked.cli.deploy_wizard import run_wizard
+        prev_cwd = Path.cwd()
+        try:
+            _os.chdir(target)
+            run_wizard(name, open_browser=open_browser)
+        finally:
+            _os.chdir(prev_cwd)
+        return
+
     typer.echo("")
     typer.echo("Next:")
     typer.echo(f"  cd {name}")
@@ -171,6 +206,47 @@ def new(
     typer.echo("with the password from the terminal banner.")
     typer.echo("")
     typer.echo("Add routes in routes/. Add SQLModel tables in models.py.")
+    typer.echo("Ship to fly.io when ready: `parbaked init` walks you through it.")
+
+
+@app.command()
+def init(
+    open_browser: bool = typer.Option(
+        False,
+        "--open",
+        help="Open the live URL in the browser once the deploy completes.",
+    ),
+) -> None:
+    """Walk through the first-run fly.io onboarding wizard (#82).
+
+    Run this from inside an existing parbaked project that wasn't
+    scaffolded with ``parbaked new --deploy``. The wizard detects
+    flyctl, drives ``fly auth`` / ``fly launch``, pushes secrets, and
+    deploys. After the first successful run, ``parbaked deploy`` is the
+    one-shot redeploy command — no prompts.
+    """
+    if not Path("parbaked.toml").exists():
+        typer.echo(
+            "✗ No parbaked.toml found. Run `parbaked init` at your project root.",
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    import re
+
+    from parbaked.cli.deploy_wizard import run_wizard
+    from parbaked.config import ParbakedConfig
+
+    config = ParbakedConfig()
+    # fly app names accept lowercase, digits, dashes only. The default
+    # "My App" wouldn't pass — sanitize, and prompt if the result is the
+    # default placeholder ("my-app") so the user picks a real name.
+    candidate = re.sub(r"[^a-z0-9-]+", "-", config.app_name.lower()).strip("-")
+    if not candidate or candidate == "my-app":
+        candidate = typer.prompt(
+            "fly app name (lowercase letters/digits/dashes, globally unique)"
+        )
+    run_wizard(candidate, open_browser=open_browser)
 
 
 @app.command()
