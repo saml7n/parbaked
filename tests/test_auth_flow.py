@@ -65,6 +65,73 @@ def test_signup_rejects_short_password(client) -> None:
     assert r.status_code == 422
 
 
+# -------------------- #191: input-validation polish --------------------
+
+
+def test_signup_rejects_whitespace_only_name(client) -> None:
+    """A signup with name="   " mustn't create an account whose display name
+    is three invisible spaces. The schema-level validator strips and rejects
+    empty so the response is 422, not "account active with blank name"."""
+    r = client.post(
+        "/auth/signup",
+        json={"email": "x@y.z", "name": "   ", "password": "longenough"},
+    )
+    assert r.status_code == 422
+
+
+def test_signup_strips_surrounding_whitespace_from_name(client, engine) -> None:
+    """The validator strips before persisting — a name like " Alice " lands
+    in the DB as "Alice", not the padded version."""
+    r = client.post(
+        "/auth/signup",
+        json={
+            "email": "alice@example.com",
+            "name": "  Alice  ",
+            "password": "correcthorsebatterystaple",
+        },
+    )
+    assert r.status_code == 201, r.text
+
+    from sqlmodel import Session, select
+
+    from parbaked.auth.models import User
+
+    with Session(engine) as s:
+        user = s.exec(select(User).where(User.email == "alice@example.com")).first()
+        assert user is not None
+        assert user.name == "Alice"  # stripped, not "  Alice  "
+
+
+def test_signup_rejects_oversized_email(client) -> None:
+    """RFC 5321 caps the addr-spec at 254 chars. Without the explicit
+    max_length we'd accept multi-KB emails that later choke the DB or
+    downstream send. 255 chars must come back 422."""
+    # 255-char local part keeps the email shape valid for pydantic's EmailStr
+    # while overshooting the cap.
+    local = "a" * (254 - len("@example.com") + 1)
+    oversized = f"{local}@example.com"
+    assert len(oversized) == 255
+    r = client.post(
+        "/auth/signup",
+        json={
+            "email": oversized,
+            "name": "Alice",
+            "password": "correcthorsebatterystaple",
+        },
+    )
+    assert r.status_code == 422
+
+
+def test_forgot_password_rejects_oversized_email(client) -> None:
+    """Same cap on the forgot-password side — otherwise an attacker can sail
+    past the symmetric signup limit and we lose the validation guarantee."""
+    local = "a" * (254 - len("@example.com") + 1)
+    oversized = f"{local}@example.com"
+    assert len(oversized) == 255
+    r = client.post("/auth/forgot-password", json={"email": oversized})
+    assert r.status_code == 422
+
+
 def test_verify_link_marks_email_verified_and_notifies_admin(client, email_buffer) -> None:
     _signup(client)
     verify_url = _extract_link(email_buffer, "verify")
@@ -220,6 +287,38 @@ def test_me_returns_user_for_valid_jwt(client, email_buffer) -> None:
     r = client.get("/auth/me", headers={"Authorization": f"Bearer {login['token']}"})
     assert r.status_code == 200
     assert r.json()["email"] == "alice@example.com"
+
+
+def test_login_jwt_omits_email_and_name_yet_me_still_resolves_them(
+    client, email_buffer
+) -> None:
+    """End-to-end pin for #198: the login JWT carries ONLY the documented
+    claim set (``sub``, ``iat``, ``exp``) — no ``email`` or ``name`` —
+    yet ``GET /auth/me`` still returns the user's email and name, proving
+    the user-lookup path works without the JWT smuggling PII."""
+    import jwt as jwt_lib
+
+    _signup_and_verify(client, email_buffer)
+    client.get(_extract_link(email_buffer, "approve"))
+    login = client.post(
+        "/auth/login",
+        json={"email": "alice@example.com", "password": "correcthorsebatterystaple"},
+    ).json()
+    token = login["token"]
+
+    # Decode without verification — we just want to inspect what a third
+    # party would see if they peeked at the bearer token.
+    payload = jwt_lib.decode(token, options={"verify_signature": False})
+    assert set(payload.keys()) == {"sub", "iat", "exp"}, (
+        f"login JWT claim set drifted: {sorted(payload.keys())}"
+    )
+    assert "email" not in payload
+    assert "name" not in payload
+
+    # /auth/me still resolves the profile fields via DB lookup on ``sub``.
+    me = client.get("/auth/me", headers={"Authorization": f"Bearer {token}"}).json()
+    assert me["email"] == "alice@example.com"
+    assert me["name"] == "Alice"
 
 
 def test_me_rejects_missing_token(client) -> None:

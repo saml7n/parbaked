@@ -31,11 +31,12 @@ Session JWTs are minted by `POST /auth/login` and verified by `parbaked.current_
 
 - **Algorithm:** HS256 (HMAC-SHA256), per [RFC 7519](https://datatracker.ietf.org/doc/html/rfc7519).
 - **Signing key:** `PARBAKED_JWT_SECRET`. Required in production.
-- **Claims:**
+- **Claims** (exhaustive — the token carries these and only these):
   - `sub` — the user UUID as a string
   - `iat` — issued-at, epoch seconds (UTC)
   - `exp` — expiry, epoch seconds (`iat + jwt_expiry_days * 86400`)
 - **No audience claim** — these are session tokens, not magic links. Magic links (verify / approve / reset / admin invite) use the same HS256 algorithm with distinct `aud` values; see [`parbaked.auth.tokens`](../src/parbaked/auth/tokens.py) for the audience strings.
+- **No PII in the token.** Profile fields (email, name, …) are *not* carried in the JWT. Look the user up by `sub` in the local DB, or call `GET /auth/me` with the bearer token.
 
 A `current_user`-protected request rejects a JWT when:
 - the signature fails,

@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import subprocess
+import tomllib
 from importlib import resources
 from pathlib import Path
 
@@ -43,6 +44,24 @@ def _render(content: str, mapping: dict[str, str]) -> str:
     for key, value in mapping.items():
         content = content.replace("{{" + key + "}}", value)
     return content
+
+
+def _toml_has_explicit_app_url() -> bool:
+    """True if ``parbaked.toml`` (cwd) sets ``app_url`` explicitly.
+
+    When the user has set a custom ``app_url`` in their config — pointing
+    at a custom domain, a cloudflared tunnel, etc. — the generated
+    fly.toml must NOT inject a ``PARBAKED_APP_URL`` env var, because env
+    vars beat toml values in pydantic-settings and the user's value
+    would get silently clobbered. (#204)
+    """
+    toml_file = Path("parbaked.toml")
+    if not toml_file.exists():
+        return False
+    try:
+        return "app_url" in tomllib.loads(toml_file.read_text())
+    except (OSError, tomllib.TOMLDecodeError):
+        return False
 
 
 def _render_multistage_dockerfile(config: ParbakedConfig) -> str:
@@ -149,11 +168,27 @@ def generate(target_dir: Path, config: ParbakedConfig) -> tuple[Path, Path]:
     from parbaked.cli.deploy_wizard import load_state
 
     fly_app_name = load_state().get("fly_app_name") or config.app_name
+
+    # #204: PARBAKED_APP_URL must point at the public fly URL or magic
+    # links (signup verify, admin signin, password reset, approval) get
+    # generated with the ``http://localhost:8000`` default and become
+    # unusable in production. We bake ``https://<fly-app>.fly.dev`` into
+    # the generated fly.toml's [env] block — unless the user has set
+    # ``app_url`` explicitly in parbaked.toml, in which case we let their
+    # value win (env vars override toml in pydantic-settings, so writing
+    # the env var unconditionally would silently clobber a custom
+    # hostname).
+    if _toml_has_explicit_app_url():
+        app_url_line = ""
+    else:
+        app_url_line = f'  PARBAKED_APP_URL = "https://{fly_app_name}.fly.dev"\n'
+
     mapping = {
         "APP_NAME": fly_app_name,
         "FLY_REGION": config.fly_region,
         "FLY_MAX_MACHINES": str(config.fly_max_machines),
         "FLY_MEMORY": config.fly_memory,
+        "APP_URL_LINE": app_url_line,
     }
 
     dockerfile_path = target_dir / "Dockerfile"
