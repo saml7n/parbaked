@@ -44,10 +44,23 @@ def _in_parbaked_project() -> bool:
 
 
 def tool_scaffold(name: str, parent: str = ".") -> dict[str, Any]:
-    """``parbaked new`` over RPC. Creates a kernel-style project tree."""
+    """``parbaked new`` over RPC. Creates a kernel-style project tree.
+
+    Reuses ``_validate_app_name`` (#155) so agent-driven scaffolds get
+    the same conservative-safe-everywhere subset as the CLI: lowercase,
+    leading letter, letters/digits/hyphens only, no trailing hyphen.
+    Returns a structured ``{"ok": False, "error": ...}`` on a bad
+    name rather than raising — agents handle JSON, not Python
+    exceptions.
+    """
+    import typer as _typer
+
     from parbaked.cli.main import _render_template, _starter_templates_dir, _validate_app_name
 
-    _validate_app_name(name)
+    try:
+        _validate_app_name(name)
+    except _typer.BadParameter as exc:
+        return {"ok": False, "error": str(exc), "name": name}
     parent_path = Path(parent).expanduser().resolve()
     cwd = Path.cwd().resolve()
     if not (parent_path == cwd or parent_path.is_relative_to(cwd)):
