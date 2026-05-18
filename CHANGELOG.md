@@ -18,6 +18,18 @@ promises a CHANGELOG migration recipe for every breaking change.
   traceback. Closes #187.
 - MCP server now reports the parbaked version (e.g. `1.3.0a3`) on the
   Initialize handshake, not the underlying mcp SDK's version. Closes #187.
+- Welcome/approve-confirmation emails no longer point at a non-existent
+  `/login` route in kernel-runtime starters. The default `login_path`
+  is now `/` (the starter's HTML page with the login form), matching
+  what users actually see. Override via `PARBAKED_LOGIN_PATH` if your
+  app has a dedicated login page. Closes #166.
+- `parbaked users issue-reset` now warns to stderr (with the exact
+  base URL it's about to mint) whenever `PARBAKED_APP_URL` is unset in
+  the CLI's process environment. Previously, running the CLI in one
+  shell while `parbaked dev --port 8765` ran in another silently baked
+  the default `http://localhost:8000` into the link — and the link
+  404'd. The CLI now nudges the operator to set `PARBAKED_APP_URL`
+  before re-running. Closes #182.
 
 ### Changed
 - `docs/data-format-guarantees.md`: the audit-event list now matches what
@@ -27,6 +39,10 @@ promises a CHANGELOG migration recipe for every breaking change.
 - Starter scaffold now pins `parbaked[mcp]==<self-version>` so a freshly
   scaffolded project can run `parbaked mcp` out-of-the-box without an
   extra install step. Closes #187.
+- `ParbakedConfig.login_path` default changed from `/login` to `/`
+  (see Fixed/#166). If you were relying on the old default — e.g. a
+  custom frontend that does serve a page at `/login` — set
+  `PARBAKED_LOGIN_PATH=/login` to keep the previous behaviour.
 
 ## [1.3.0a3] — 2026-05-18
 

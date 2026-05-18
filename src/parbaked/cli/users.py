@@ -108,6 +108,8 @@ def issue_reset(
     Works in email-enabled mode too — useful for "I see in the logs
     that the reset email bounced; let me hand them a link directly."
     """
+    import os
+
     from parbaked.auth.tokens import create_password_reset_token
 
     config = load_config()
@@ -115,7 +117,27 @@ def issue_reset(
     user = _find_user(session, email)
 
     reset_token = create_password_reset_token(user.id, user.password_hash, config)
-    reset_url = f"{config.app_url.rstrip('/')}/auth/reset/{reset_token}"
+    base_url = config.app_url.rstrip("/")
+    reset_url = f"{base_url}/auth/reset/{reset_token}"
+
+    # Issue #182: ``parbaked dev --port N`` sets ``PARBAKED_APP_URL`` on the
+    # uvicorn child process, but this CLI invocation runs in a separate
+    # shell whose env doesn't carry that override. If the operator runs
+    # `parbaked dev --port 8765` in one terminal and `parbaked users
+    # issue-reset` in another, the link printed here points at
+    # ``http://localhost:8000`` (the default) and 404s. We can't sniff the
+    # dev server's port without state files, so we warn loudly with the
+    # exact URL we're about to mint — operator can re-run with the env var
+    # if it's wrong.
+    if "PARBAKED_APP_URL" not in os.environ:
+        typer.secho(
+            f"  ! Generating reset URL for {base_url}. If your dev server is "
+            f"running on a different host/port, set "
+            f"PARBAKED_APP_URL=http://localhost:<port> before this command. "
+            "(Closes #182.)",
+            fg=typer.colors.YELLOW,
+            err=True,
+        )
 
     typer.echo(f"One-shot reset link for {user.email}:")
     typer.echo("")

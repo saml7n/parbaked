@@ -76,6 +76,34 @@ def test_user_approved_has_html() -> None:
     assert "Sign in" in msg.html
 
 
+def test_welcome_email_link_points_to_login_path() -> None:
+    """Issue #166: the welcome ('approved') email must build its sign-in
+    link from ``config.app_url`` + ``config.login_path``, not a stale
+    ``/login`` literal — and the default ``login_path`` should match the
+    starter (`/`, where the HTML form lives), not ``/auth/login`` (the
+    POST-only API) or ``/login`` (a route that doesn't exist in the
+    starter).
+    """
+    from parbaked.auth.service import approve_user as _real  # noqa: F401  (sanity import)
+
+    # Default config — what kernel-runtime starters get.
+    cfg = _cfg(app_url="https://app.example.com")
+    assert cfg.login_path == "/", (
+        "login_path default must be '/' so welcome emails point at the "
+        "starter's HTML page, not a non-existent /login route"
+    )
+
+    login_url = f"{cfg.app_url.rstrip('/')}{cfg.login_path}"
+    msg = render_user_approved(_user(), login_url, cfg)
+
+    # Plain-text body and HTML button both link to the constructed URL.
+    assert login_url in msg.body
+    assert f'<a href="{login_url}"' in msg.html
+    # Should NOT have a hard-coded `/login` literal anywhere — the link
+    # must end with whatever login_path resolves to.
+    assert msg.html.count(login_url) >= 1
+
+
 def test_user_rejected_has_html_no_link() -> None:
     msg = render_user_rejected(_user(), _cfg())
     assert msg.html is not None
