@@ -2,7 +2,7 @@
 
 Stubs every subprocess call to flyctl so the wizard runs hermetically.
 Pins the contract: missing flyctl → clean install hint + exit 1,
-missing auth → opens signup, missing fly app → runs ``fly launch``,
+missing auth → opens signup, missing fly app → ``fly apps create``,
 ``.env`` present → ``fly secrets import``, state cached to
 ``.parbaked/deploy.json`` so subsequent runs short-circuit.
 """
@@ -137,7 +137,7 @@ def test_wizard_signs_up_when_not_logged_in(tmp_path: Path, monkeypatch) -> None
         (0, "", ""),                     # fly auth signup
         (0, "user@example.com", ""),    # whoami after signup → success
         (1, "", "no such app"),          # status fails → app doesn't exist
-        (0, "", ""),                     # fly launch
+        (0, "", ""),                     # fly apps create
     ]
     monkeypatch.setattr(
         deploy_wizard.subprocess, "run", _fake_run_factory(seq)
@@ -147,6 +147,51 @@ def test_wizard_signs_up_when_not_logged_in(tmp_path: Path, monkeypatch) -> None
         deploy_wizard.run_wizard("myapp")
 
     assert deploy_wizard.already_onboarded() is True
+
+
+def test_wizard_claims_app_via_fly_apps_create_not_launch(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Regression for the real-fly e2e bug: ``fly launch`` writes a
+    fresh ``fly.toml`` at project root, which then short-circuits the
+    deploy generator (user_owns_deploy_files returns True). The wizard
+    must use ``fly apps create`` so no filesystem side-effects land
+    outside ``.parbaked/build/``."""
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+
+    calls = []
+
+    def fake_run(cmd, *args, **kwargs):
+        calls.append(cmd)
+        rc = 0
+        if cmd[:2] == ["fly", "status"]:
+            rc = 1  # app doesn't exist → trigger claim step
+        class _R:
+            returncode = rc
+            stdout = "user@example.com"
+            stderr = ""
+        return _R()
+
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
+
+    with patch("parbaked.cli.ops.deploy"):
+        deploy_wizard.run_wizard("myapp")
+
+    fly_cmds = [c for c in calls if c[:1] == ["fly"]]
+    # The claim step must use `fly apps create`, NOT `fly launch`.
+    assert any(c[:3] == ["fly", "apps", "create"] for c in fly_cmds), (
+        f"expected `fly apps create` in fly_cmds, got: {fly_cmds}"
+    )
+    assert not any("launch" in c for c in fly_cmds), (
+        f"`fly launch` writes fly.toml at root — that breaks the deploy "
+        f"generator handoff. Saw: {fly_cmds}"
+    )
+    # And the wizard must NOT have written fly.toml at project root.
+    assert not (tmp_path / "fly.toml").exists(), (
+        "wizard wrote fly.toml at project root — that would short-circuit "
+        "parbaked deploy's own generator"
+    )
 
 
 def test_wizard_pushes_env_when_present(tmp_path: Path, monkeypatch) -> None:
