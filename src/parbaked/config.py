@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -26,6 +26,51 @@ from pydantic_settings import (
 )
 
 Environment = Literal["development", "production"]
+
+
+class FrontendConfig(BaseModel):
+    """``[frontend]`` block in parbaked.toml (#115).
+
+    Absence of the block = backend-only mode (today's behaviour, no
+    changes). When present, the runtime mounts ``source_dir`` (or its
+    ``dist_subpath`` if a build is configured) at ``/`` so the SPA
+    ships from the same origin as the API. parbaked has no opinion on
+    *what* lives in ``source_dir`` — Vite, Next, Astro, vanilla HTML.
+    """
+
+    source_dir: str = Field(
+        default="web",
+        description=(
+            "Project-root-relative path holding the frontend. Defaults "
+            "to ``web``. Mounted at ``/`` by the runtime after all auth + "
+            "user routers, so HTML5 history routing falls back to "
+            "index.html via ``StaticFiles(html=True)``."
+        ),
+    )
+    build_command: str = Field(
+        default="",
+        description=(
+            "Shell command run inside the build stage of the generated "
+            "Dockerfile (e.g. ``npm ci && npm run build``). Empty (the "
+            "default) → static-only: ``source_dir`` is served as-is from "
+            "the runtime image, no Node build stage."
+        ),
+    )
+    dist_subpath: str = Field(
+        default="dist",
+        description=(
+            "Where the build output lands inside ``source_dir`` (e.g., "
+            "Vite → ``dist``, Next static export → ``out``). Ignored when "
+            "``build_command`` is empty."
+        ),
+    )
+    build_image: str = Field(
+        default="node:20-alpine",
+        description=(
+            "Base image for the build stage. Override for bun "
+            "(``oven/bun:1``), pnpm, or a pinned Node version."
+        ),
+    )
 
 
 class ParbakedConfig(BaseSettings):
@@ -253,6 +298,18 @@ class ParbakedConfig(BaseSettings):
             "VM memory size in generated fly.toml (e.g., ``256mb``, "
             "``512mb``, ``1gb``). Cheapest fly tier is 256mb — bump only "
             "if you actually need it."
+        ),
+    )
+
+    # ---- Frontend (optional) -------------------------------------------
+    frontend: FrontendConfig | None = Field(
+        default=None,
+        description=(
+            "Optional ``[frontend]`` block in parbaked.toml (#115). When "
+            "present, the deploy generator emits a multi-stage Dockerfile "
+            "(if ``build_command`` is set) and the runtime mounts the "
+            "frontend at ``/``. Absent = backend-only mode (no behaviour "
+            "change). See :class:`FrontendConfig` for the field shape."
         ),
     )
 

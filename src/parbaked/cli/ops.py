@@ -314,10 +314,12 @@ def destroy(
         )
         raise typer.Exit(1)
 
-    typer.echo(f"This will permanently destroy the fly app `{target}`")
-    typer.echo("(including all machines, volumes, and data). This cannot be undone.")
     typer.echo("")
-    confirmation = typer.prompt(f"Type the app name `{target}` to confirm")
+    typer.echo(f"  ⚠  This will permanently destroy: {target}")
+    typer.echo("     All machines, volumes, secrets, and the app will be gone.")
+    typer.echo("     This cannot be undone. fly does NOT keep backups.")
+    typer.echo("")
+    confirmation = typer.prompt(f"  Type the app name ({target}) to confirm")
     if confirmation.strip() != target:
         typer.echo("✗ Confirmation didn't match. Nothing destroyed.", err=True)
         raise typer.Exit(1)
