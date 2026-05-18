@@ -1,6 +1,6 @@
 [project]
 name = "parbaked"
-version = "1.3.0a3"
+version = "1.3.0a4"
 description = "A par-baked starter for PoC apps: signup-with-approval auth, rate limiting, and deploy scaffolding for fly.io"
 readme = "README.md"
 license = { text = "MIT" }
