@@ -9,6 +9,19 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ## [Unreleased]
 
+### Security
+- `/auth/signup` and `POST /auth/reset/{token}` reject passwords whose
+  UTF-8 encoding exceeds 72 bytes (bcrypt's hard input cap) with HTTP
+  422 instead of silently truncating the tail. Closes part of #167.
+- New `BodySizeLimitMiddleware` caps every incoming request body at 8KB
+  (`Content-Length` based, returns 413). parbaked's biggest legit
+  payload is the magic-link claim body — well under 1KB — so the cap
+  has no impact on real traffic. Closes part of #167.
+- `POST /auth/admin/login` now has its own per-route rate limit
+  (`ratelimit_admin_login`, default `5/minute`) so the global cap
+  (100/minute) can no longer be used to brute-force the admin password.
+  Closes part of #167.
+
 ### Fixed
 - `verify.fail` audit event is now actually emitted on bad/expired verify
   tokens (the docs promised it but the code only logged at `logger.info`).

@@ -53,6 +53,29 @@ logger = logging.getLogger("parbaked.auth")
 _DUMMY_PASSWORD_HASH = bcrypt.hashpw(b"x", bcrypt.gensalt()).decode()
 
 
+# bcrypt silently truncates input past 72 bytes — a user typing a 100-char
+# passphrase would only have the first 72 bytes hashed, so the remaining
+# entropy is wasted and any prefix-match passphrase logs in. We reject up
+# front rather than pre-hashing with SHA-256, because the upper bound is
+# unambiguous and avoids quietly changing the hashing pipeline (#167).
+_BCRYPT_MAX_BYTES = 72
+
+
+def _reject_if_too_long_for_bcrypt(password: str) -> None:
+    """Raise 422 if ``password`` would be truncated by bcrypt.
+
+    The limit is on the UTF-8 byte length, not the character count — a
+    72-character passphrase made of 4-byte emoji would still bust the
+    cap. Mirror bcrypt's own check so the user gets a real error instead
+    of a silently-shortened hash.
+    """
+    if len(password.encode("utf-8")) > _BCRYPT_MAX_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Password is too long (max {_BCRYPT_MAX_BYTES} bytes).",
+        )
+
+
 # ---------------------------------------------------------------------------
 # Request / response schemas
 # ---------------------------------------------------------------------------
@@ -354,6 +377,10 @@ def build_auth_router(
         body: SignupRequest,
         session: Session = Depends(get_session),
     ) -> SignupResponse:
+        # bcrypt truncates past 72 bytes — reject before hashing so a
+        # long passphrase doesn't silently drop entropy (#167).
+        _reject_if_too_long_for_bcrypt(body.password)
+
         # Normalise email at signup so case variants of the same address
         # ("Foo@x.com" and "foo@x.com") can't both create accounts (#164).
         # All lookup sites (login, forgot-password, etc.) also lower-case
@@ -795,6 +822,19 @@ def build_auth_router(
                     error="Passwords didn't match.",
                 ),
                 status_code=400,
+            )
+
+        # bcrypt truncates past 72 bytes — reject in the password-change path
+        # too, otherwise a user resetting from a 100-char password would have
+        # their tail silently dropped (#167). Surface as a 422 in the form.
+        if len(password.encode("utf-8")) > _BCRYPT_MAX_BYTES:
+            return HTMLResponse(
+                _render_reset_form(
+                    f"{prefix}/reset/{token}",
+                    user.email,
+                    error=f"Password is too long (max {_BCRYPT_MAX_BYTES} bytes).",
+                ),
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             )
 
         user.password_hash = hash_password(password)

@@ -31,6 +31,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Cookie, Depends, Form, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from slowapi import Limiter
 from sqlmodel import Session, select
 
 from parbaked._clientip import client_ip
@@ -327,12 +328,20 @@ def build_admin_router(
     templates: Templates,
     *,
     hooks: Hooks | None = None,
+    limiter: Limiter | None = None,
     prefix: str = "/auth/admin",
 ) -> APIRouter:
     hooks = hooks or Hooks()
     router = APIRouter(prefix=prefix, tags=["admin"], include_in_schema=False)
     actions_prefix = prefix  # forms POST to /auth/admin/<id>/<action>
     login_url = f"{prefix}/login"
+
+    # slowapi requires the decorator at definition time, so we resolve to a
+    # no-op when no limiter is provided (tests, framework-internal callers).
+    def _limit(rule: str) -> Callable[[Callable], Callable]:
+        if limiter is None:
+            return lambda f: f
+        return limiter.limit(rule)
 
     # Cookies are only marked Secure when the public URL is HTTPS — otherwise
     # browsers reject the Set-Cookie on plain http://localhost dev.
@@ -436,6 +445,7 @@ def build_admin_router(
         return response
 
     @router.post("/login")
+    @_limit(config.ratelimit_admin_login)
     async def login_submit(
         request: Request,
         csrf_token: str = Form(..., alias="_csrf"),
