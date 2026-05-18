@@ -35,7 +35,7 @@ Session JWTs are minted by `POST /auth/login` and verified by `parbaked.current_
   - `sub` — the user UUID as a string
   - `iat` — issued-at, epoch seconds (UTC)
   - `exp` — expiry, epoch seconds (`iat + jwt_expiry_days * 86400`)
-- **No audience claim** — these are session tokens, not magic links. Magic links (verify / approve / reset / admin invite) use the same HS256 algorithm with distinct `aud` values; see [`parbaked.auth.tokens`](../src/parbaked/auth/tokens.py) for the audience strings.
+- **No audience claim** — these are session tokens, not magic links. Magic links (verify / approve / reset / admin sign-in) use the same HS256 algorithm with distinct `aud` values; see [`parbaked.auth.tokens`](../src/parbaked/auth/tokens.py) for the audience strings.
 
 A `current_user`-protected request rejects a JWT when:
 - the signature fails,
@@ -55,7 +55,7 @@ The `users` table is part of parbaked's public API.
 | `id` | TEXT (UUID, primary key) | ✓ stable | Used as `users.id` foreign-key target by side-tables. |
 | `email` | TEXT (unique, indexed) | ✓ stable | Case-sensitive at the DB; the auth flow lower-cases on lookup. |
 | `name` | TEXT | ✓ stable | User-provided display name. |
-| `password_hash` | TEXT | ✓ stable | bcrypt; see above. Empty string for placeholder accounts created via the admin-invite claim flow. |
+| `password_hash` | TEXT | ✓ stable | bcrypt; see above. May be an empty string on DBs upgraded from v1.2 — placeholder rows from the legacy claim flow retired in #130 are kept verbatim per the additive stability contract. Fresh v1.3+ users always have a real hash. |
 | `status` | TEXT enum | ⚠ evolving values | Current values: `pending`, `active`, `rejected`. May gain values on major-version bumps. |
 | `email_verified_at` | TEXT (ISO 8601, UTC) | ✓ stable | NULL = not yet verified. |
 | `created_at` | TEXT (ISO 8601, UTC) | ✓ stable | |
