@@ -7,12 +7,15 @@
 ## 30-second quickstart
 
 ```bash
-uvx parbaked new myapp
+uv tool install parbaked --prerelease=allow --refresh
+parbaked new myapp
 cd myapp
 parbaked dev
 ```
 
-Open `http://localhost:8000/auth/admin` and log in as `admin` with the password from the terminal banner. The admin dashboard, signup/login REST API, and rate-limit middleware are already wired. Drop more `.py` files in `routes/` and they auto-mount.
+(See [Install](#install) for the rationale behind `--prerelease=allow --refresh` while parbaked is on the 1.3 alpha track.)
+
+`parbaked new` scaffolds the project and runs `uv sync` so the first `parbaked dev` is instant. Open `http://localhost:8000/auth/admin` and paste the password from the terminal banner. The admin dashboard, signup/login REST API, and rate-limit middleware are already wired. Drop more `.py` files in `routes/` and they auto-mount.
 
 You now have a working PoC with:
 
@@ -59,21 +62,30 @@ Restart the dev server (or wait for hot reload) and `GET /notes/` returns your h
 
 ## Shipping to fly.io
 
+First-time setup — one command walks you through installing flyctl (if needed), signing in, claiming the app, pushing secrets, and deploying:
+
+```bash
+parbaked init
+```
+
+`parbaked init` generates a globally-unique fly app name from your `parbaked.toml` (`<app-name>-<5-char-suffix>` — bypasses fly's "name taken" wall on common project names), claims it under your personal org, pushes `.env` / auto-generated secrets via `fly secrets set`, then runs the first deploy. The chosen fly app name + first-deploy timestamp are cached to `.parbaked/deploy.json`, so subsequent redeploys are zero-prompt:
+
 ```bash
 parbaked deploy
 ```
 
-That's it. parbaked generates a `Dockerfile` + `fly.toml` into `.parbaked/build/` from your `parbaked.toml`, creates the SQLite volume if it doesn't exist, and runs `fly deploy`. The generated `fly.toml` ships with cost-protection defaults — `auto_stop_machines = "stop"`, `min_machines_running = 0`, `max_machines_running = 2` — so an idle deploy costs nothing and a traffic spike can't autoscale you into a bill.
+That regenerates `Dockerfile` + `fly.toml` into `.parbaked/build/` from your `parbaked.toml`, creates the SQLite volume if it doesn't exist, and runs `fly deploy` against the cached app. The generated `fly.toml` ships with cost-protection defaults — `auto_stop_machines = "stop"`, `min_machines_running = 0`, `max_machines_running = 2` — so an idle deploy costs nothing and a traffic spike can't autoscale you into a bill.
 
-For first-time setup:
+Other helpers:
 
 ```bash
-fly launch --copy-config --no-deploy   # claims the app name
-parbaked secrets                       # pushes .env to fly secrets
-parbaked deploy
+parbaked logs       # tail fly logs for the cached app
+parbaked secrets    # push .env entries to fly secrets
+parbaked tunnel     # cloudflared quick tunnel for sharing localhost
+parbaked destroy    # permanently destroy the fly app (asks for confirmation)
 ```
 
-Tunnel for local sharing: `parbaked tunnel` spins up a `cloudflared` quick tunnel — a `*.trycloudflare.com` URL with no Cloudflare account needed.
+`parbaked init` is for the first deploy of a given project. After that, `parbaked deploy` is the only one-shot you need; the rest are situational. You shouldn't need to run raw `fly` commands directly — if you do, file an issue.
 
 ## Off-boarding contract
 
@@ -94,7 +106,7 @@ Everything has sensible defaults. Set in `parbaked.toml` (non-secret) or via `PA
 |---|---|---|
 | `PARBAKED_JWT_SECRET` | *(auto-generated)* | Session-token signing key. Required in prod. |
 | `PARBAKED_APPROVAL_TOKEN_SECRET` | *(auto-generated)* | Magic-link signing key. Required in prod. |
-| `PARBAKED_ADMIN_PASSWORD` | *(auto-generated)* | Dashboard login password (user is always `admin`). |
+| `PARBAKED_ADMIN_PASSWORD` | *(auto-generated)* | Dashboard login password (the form asks for a password only). |
 | `PARBAKED_ADMIN_EMAIL` | unset | Where signup-approval emails go (dashboard works without this). |
 | `PARBAKED_APP_NAME` | `"My App"` | Used in email subjects. |
 | `PARBAKED_APP_URL` | `http://localhost:8000` | Public URL for magic links. |
@@ -119,7 +131,7 @@ What protects you from a bill:
 
 ## Running under a different ASGI server
 
-`parbaked dev` shells out to `uvicorn parbaked.runtime:create_app --factory`. For Gunicorn / Hypercorn / Granian, write a 2-line `wsgi.py`:
+`parbaked dev` runs `uv run uvicorn parbaked.runtime:create_app --factory` (pinning uvicorn + parbaked to the project's pyproject.toml / .venv rather than whatever `uvicorn` happens to be first on $PATH). For Gunicorn / Hypercorn / Granian, write a 2-line `wsgi.py`:
 
 ```python
 from parbaked.runtime import create_app
@@ -130,10 +142,20 @@ Then `gunicorn -k uvicorn.workers.UvicornWorker wsgi:app --workers 4`. See [AGEN
 
 ## Install
 
+The CLI is a uv tool (one-shot scaffold/dev/deploy):
+
 ```bash
-pip install parbaked
+uv tool install parbaked --prerelease=allow --refresh
+```
+
+`--prerelease=allow` is required while parbaked is on the **1.3 alpha** track (you'll get `1.3.0a*`). `--refresh` bypasses uv's index cache so you pick up a freshly published version immediately rather than the prior cached one. Once 1.3.0 stable ships, both flags can be dropped.
+
+If you'd rather embed parbaked as a library dependency in an existing project:
+
+```bash
+uv add parbaked --prerelease=allow
 # or
-uv add parbaked
+pip install --pre parbaked
 ```
 
 Requires Python 3.11+.
@@ -143,9 +165,8 @@ Requires Python 3.11+.
 ```bash
 git clone https://github.com/saml7n/parbaked
 cd parbaked
-uv venv && source .venv/bin/activate
-uv pip install -e ".[dev]"
-pytest
+uv sync --extra dev
+uv run pytest
 ```
 
 Issues and PRs welcome.
