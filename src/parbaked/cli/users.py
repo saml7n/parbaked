@@ -108,9 +108,8 @@ def issue_reset(
     Works in email-enabled mode too — useful for "I see in the logs
     that the reset email bounced; let me hand them a link directly."
     """
-    import os
-
     from parbaked.auth.tokens import create_password_reset_token
+    from parbaked.cli.ops import _user_set_app_url
 
     config = load_config()
     session = next(open_session())
@@ -120,21 +119,20 @@ def issue_reset(
     base_url = config.app_url.rstrip("/")
     reset_url = f"{base_url}/auth/reset/{reset_token}"
 
-    # Issue #182: ``parbaked dev --port N`` sets ``PARBAKED_APP_URL`` on the
-    # uvicorn child process, but this CLI invocation runs in a separate
-    # shell whose env doesn't carry that override. If the operator runs
-    # `parbaked dev --port 8765` in one terminal and `parbaked users
-    # issue-reset` in another, the link printed here points at
-    # ``http://localhost:8000`` (the default) and 404s. We can't sniff the
-    # dev server's port without state files, so we warn loudly with the
-    # exact URL we're about to mint — operator can re-run with the env var
-    # if it's wrong.
-    if "PARBAKED_APP_URL" not in os.environ:
+    # ``parbaked dev --port N`` sets ``PARBAKED_APP_URL`` on the uvicorn
+    # child process, but this CLI invocation runs in a separate shell
+    # whose env doesn't carry the override. If the operator runs
+    # ``parbaked dev --port 8765`` in one terminal and ``parbaked users
+    # issue-reset`` in another, the link printed here points at
+    # ``http://localhost:8000`` (the default) and 404s. We can't sniff
+    # the dev server's port, so warn loudly when the operator hasn't
+    # set ``app_url`` anywhere — env, ``.env``, or ``parbaked.toml``
+    # all count (``_user_set_app_url`` checks all three).
+    if not _user_set_app_url():
         typer.secho(
             f"  ! Generating reset URL for {base_url}. If your dev server is "
             f"running on a different host/port, set "
-            f"PARBAKED_APP_URL=http://localhost:<port> before this command. "
-            "(Closes #182.)",
+            f"PARBAKED_APP_URL=http://localhost:<port> before this command.",
             fg=typer.colors.YELLOW,
             err=True,
         )

@@ -269,16 +269,21 @@ def test_users_issue_reset_prints_app_url_warning(
     monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
     # Critical: do NOT set PARBAKED_APP_URL — that's what triggers the warning.
 
-    # Click 8.4 split stderr from stdout by default — ``result.stderr`` has
-    # whatever the command wrote to err=True.
-    runner = CliRunner()
+    # CliRunner's default ``mix_stderr=True`` (Click 8.1.x) folds stderr into
+    # ``result.output`` and raises ValueError on ``result.stderr``. Opt
+    # into separated streams when supported, fall back to combined output
+    # otherwise. Devin Review on PR #234.
+    try:
+        runner = CliRunner(mix_stderr=False)
+    except TypeError:
+        runner = CliRunner()
     result = runner.invoke(cli_app, ["users", "issue-reset", "alice@example.com"])
-    assert result.exit_code == 0, (result.output, result.stderr)
+    combined = result.output + (getattr(result, "stderr", "") or "")
+    assert result.exit_code == 0, combined
 
     # The link still prints to stdout.
     assert "/auth/reset/" in result.output
 
-    # The warning lands on stderr and references both the default URL and
-    # PARBAKED_APP_URL as the override knob.
-    assert "http://localhost:8000" in result.stderr
-    assert "PARBAKED_APP_URL" in result.stderr
+    # The warning references both the default URL and PARBAKED_APP_URL.
+    assert "http://localhost:8000" in combined
+    assert "PARBAKED_APP_URL" in combined
