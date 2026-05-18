@@ -255,3 +255,84 @@ def secrets(
     except KeyboardInterrupt:
         rc = 130
     raise typer.Exit(rc)
+
+
+def destroy(
+    app: str | None = typer.Option(
+        None,
+        "--app",
+        help=(
+            "Override the fly app to destroy. Defaults to the project's "
+            "app — read from ``parbaked.toml`` (or ``.parbaked/deploy.json`` "
+            "if the wizard wrote one). Use for orphan cleanup when the "
+            "project is gone but the fly app is still hanging around."
+        ),
+    ),
+) -> None:
+    """Destroy the fly app for this project (#83, v1.3).
+
+    Closes the lifecycle — ``deploy / logs / secrets / destroy`` all
+    via parbaked. No more raw ``flyctl`` for the indie path.
+
+    Requires you to type the app name to confirm. The type-to-confirm
+    UX matches what ``fly apps destroy --yes`` skips on purpose — this
+    command exists because we want the confirmation, not in spite of it.
+
+    Cleans up ``.parbaked/deploy.json`` after a successful destroy so
+    the next ``parbaked deploy`` re-runs the wizard.
+    """
+    import json as _json
+
+    _require(
+        "fly",
+        "Install flyctl: https://fly.io/docs/flyctl/install/ "
+        "(or `brew install flyctl` on macOS).",
+    )
+
+    target = app
+    if target is None:
+        # Read the project's fly app name from .parbaked/deploy.json
+        # first (the wizard's cache), falling back to parbaked.toml's
+        # app_name field.
+        deploy_state = Path(".parbaked/deploy.json")
+        if deploy_state.exists():
+            try:
+                target = _json.loads(deploy_state.read_text()).get("fly_app_name")
+            except (OSError, _json.JSONDecodeError):
+                target = None
+        if target is None and Path("parbaked.toml").exists():
+            try:
+                target = tomllib.loads(Path("parbaked.toml").read_text()).get("app_name")
+            except (OSError, tomllib.TOMLDecodeError):
+                target = None
+
+    if not target:
+        typer.echo(
+            "✗ Couldn't determine the fly app to destroy. Pass --app NAME, "
+            "or run from a parbaked project directory.",
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    typer.echo(f"This will permanently destroy the fly app `{target}`")
+    typer.echo("(including all machines, volumes, and data). This cannot be undone.")
+    typer.echo("")
+    confirmation = typer.prompt(f"Type the app name `{target}` to confirm")
+    if confirmation.strip() != target:
+        typer.echo("✗ Confirmation didn't match. Nothing destroyed.", err=True)
+        raise typer.Exit(1)
+
+    rc = subprocess.run(
+        ["fly", "apps", "destroy", target, "--yes"],
+        check=False,
+    ).returncode
+    if rc != 0:
+        typer.echo("✗ fly apps destroy failed — see above for fly's output.", err=True)
+        raise typer.Exit(rc)
+
+    # Clear the wizard's onboarding cache so the next `parbaked deploy`
+    # re-runs the wizard (otherwise it'd point at the now-gone app).
+    state_path = Path(".parbaked/deploy.json")
+    if state_path.exists():
+        state_path.unlink()
+    typer.echo(f"✓ destroyed fly app `{target}`")
