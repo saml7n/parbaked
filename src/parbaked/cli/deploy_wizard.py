@@ -99,10 +99,15 @@ def _save_state(data: dict) -> None:
 
 
 def already_onboarded() -> bool:
-    """``True`` if the wizard has run to completion at least once.
+    """``True`` once ``fly_app_name`` has been cached — i.e. the wizard
+    has at least claimed the fly app.
 
-    ``parbaked deploy`` checks this and short-circuits the wizard so the
-    second-and-onwards deploy is zero-prompt.
+    ``parbaked deploy`` checks this and short-circuits the wizard so
+    the second-and-onwards deploy is zero-prompt. If a first wizard
+    run failed at the ``_step_deploy`` step (network blip, fly outage,
+    image build error), ``fly_app_name`` is still cached so the user's
+    retry runs the deploy step directly with the right target — no
+    need to re-claim the app + re-push secrets.
     """
     return bool(_load_state().get("fly_app_name"))
 
@@ -319,6 +324,17 @@ def run_wizard(
     _step_login()
     _step_launch(app_name)
     _step_push_secrets(app_name)
+
+    # Persist ``fly_app_name`` BEFORE the deploy step — ``_step_deploy``
+    # invokes ``parbaked deploy`` → ``deploy_gen.generate()``, which
+    # reads ``load_state().get("fly_app_name")`` to write the right
+    # ``app =`` into the generated fly.toml. Without this, the first
+    # deploy regenerates fly.toml with the *unsuffixed* config app_name
+    # and ``fly deploy`` targets a non-existent app. See PR #127
+    # discussion. ``first_deploy_at`` is set only on success below so
+    # ``already_onboarded()`` doesn't lie about a failed first run.
+    _save_state({"fly_app_name": app_name})
+
     _step_deploy(app_name)
 
     _save_state({

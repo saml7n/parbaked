@@ -130,6 +130,78 @@ def test_wizard_happy_path_caches_state(tmp_path: Path, monkeypatch) -> None:
     assert "first_deploy_at" in state
 
 
+def test_wizard_writes_state_before_deploy_step(tmp_path: Path, monkeypatch) -> None:
+    """First wizard run: ``fly_app_name`` must be visible to
+    ``deploy_gen.generate()`` during ``_step_deploy`` — otherwise the
+    generated fly.toml gets ``app = <unsuffixed-config-name>`` and
+    ``fly deploy`` targets the wrong app. Caught in PR #127 review.
+    """
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "notepad"\n')
+
+    seq = [
+        (0, "user@example.com", ""),  # _logged_in
+        (0, "App: notepad-7k2p9", ""),  # _fly_app_exists: already claimed
+        (0, "", ""),                    # secrets set
+    ]
+    monkeypatch.setattr(
+        deploy_wizard.subprocess, "run", _fake_run_factory(seq)
+    )
+
+    seen_during_deploy: dict = {}
+
+    def fake_deploy():
+        # This runs during _step_deploy. Mimic deploy_gen's behaviour
+        # and read the cached state — if the wizard wrote it BEFORE
+        # calling us, we see the suffixed name.
+        seen_during_deploy["state"] = deploy_wizard.load_state()
+
+    with patch("parbaked.cli.ops.deploy", side_effect=fake_deploy):
+        deploy_wizard.run_wizard("notepad-7k2p9", open_browser=False)
+
+    assert seen_during_deploy["state"].get("fly_app_name") == "notepad-7k2p9", (
+        f"deploy step saw stale state: {seen_during_deploy['state']}"
+    )
+    # And first_deploy_at is set AFTER deploy succeeds — not before.
+    final = json.loads(deploy_wizard.STATE_FILE.read_text())
+    assert final["fly_app_name"] == "notepad-7k2p9"
+    assert "first_deploy_at" in final
+
+
+def test_wizard_keeps_app_name_after_deploy_failure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """If ``_step_deploy`` raises (network/fly outage), the wizard
+    bubbles the error — but ``fly_app_name`` stays in state so a
+    follow-up ``parbaked deploy`` can target the already-claimed app
+    without re-running the full wizard."""
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "notepad"\n')
+
+    seq = [
+        (0, "user@example.com", ""),
+        (0, "App: notepad-7k2p9", ""),
+        (0, "", ""),
+    ]
+    monkeypatch.setattr(
+        deploy_wizard.subprocess, "run", _fake_run_factory(seq)
+    )
+
+    def fake_failing_deploy():
+        raise typer.Exit(1)
+
+    with (
+        patch("parbaked.cli.ops.deploy", side_effect=fake_failing_deploy),
+        pytest.raises(typer.Exit),
+    ):
+        deploy_wizard.run_wizard("notepad-7k2p9", open_browser=False)
+
+    state = json.loads(deploy_wizard.STATE_FILE.read_text())
+    assert state["fly_app_name"] == "notepad-7k2p9"
+    # No timestamp — the deploy didn't actually complete.
+    assert "first_deploy_at" not in state
+
+
 def test_wizard_signs_up_when_not_logged_in(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
     (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
