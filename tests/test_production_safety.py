@@ -1,7 +1,9 @@
-"""Production-mode safety guards (#40).
+"""Production-mode safety guards (#40, #195).
 
 When ``PARBAKED_ENV=production`` the install path should:
 - refuse to boot if any required secret was auto-generated this boot
+- refuse to boot if any required secret was loaded from ``.parbaked.json``
+  (#195 — persisted dev secrets defeat the rotation story)
 - warn loudly when WEB_CONCURRENCY > 1 (parbaked is single-instance)
 - warn when ``.parbaked.json`` exists (env-var-only is the prod hygiene)
 - warn when ``app_url`` is plain http://
@@ -12,6 +14,7 @@ banner with the admin password.
 
 from __future__ import annotations
 
+import json
 import logging
 from io import StringIO
 from pathlib import Path
@@ -94,6 +97,143 @@ def test_prod_starts_when_all_secrets_explicit(tmp_path: Path) -> None:
     """Happy path — prod boot with all env-provided secrets succeeds."""
     config = _prod_config()
     instance = _build(tmp_path, config)
+    assert instance is not None
+
+
+# -------------------- hard-fail: persisted secrets in prod (#195) --------------------
+
+
+def test_prod_refuses_when_jwt_secret_came_from_parbaked_json(tmp_path: Path) -> None:
+    """#195: a persisted .parbaked.json from a prior `parbaked dev` run must
+    not satisfy the prod-mode contract. Without this guard the auto-
+    generation trip-wire never fires (the secret IS set, just from disk),
+    so the container boots with dev-quality credentials.
+    """
+    secrets_file = tmp_path / ".parbaked.json"
+    secrets_file.write_text(
+        json.dumps(
+            {
+                "jwt_secret": "dev-jwt-secret-from-prior-boot-aaaaaaaaaaaaa",
+                "approval_token_secret": "dev-approval-secret-from-prior-bbbbbbb",
+                "admin_password": "dev-admin-password-from-prior-boot-ccccc",
+            }
+        )
+    )
+    # Config has env=production but NO explicit secrets (env vars unset) —
+    # the only place the runtime can find them is .parbaked.json.
+    config = ParbakedConfig(
+        env="production",
+        app_url="https://prod.example.com",
+    )
+    with pytest.raises(RuntimeError) as exc:
+        Parbaked(
+            FastAPI(),
+            config=config,
+            secrets_file=secrets_file,
+            database_url=f"sqlite:///{tmp_path / 'test.db'}",
+            admin_password=None,  # force disk lookup for admin_password too
+            email=ConsoleEmail(buffer=StringIO()),
+            banner=False,
+        )
+    msg = str(exc.value)
+    # The error must call out the persisted-file path so operators know
+    # how to remediate (rm .parbaked.json, set fly secrets).
+    assert ".parbaked.json" in msg
+    assert "production" in msg.lower()
+    # All three secrets came from disk → all three listed.
+    assert "jwt_secret" in msg
+    assert "approval_token_secret" in msg
+    assert "admin_password" in msg
+    # Env var name hint so the fix is one paste away.
+    assert "PARBAKED_JWT_SECRET" in msg
+
+
+def test_prod_refuses_when_only_one_secret_came_from_parbaked_json(
+    tmp_path: Path,
+) -> None:
+    """Even a single persisted secret is a refusal — the contract is
+    env-vars-only, not "mostly env vars".
+    """
+    secrets_file = tmp_path / ".parbaked.json"
+    secrets_file.write_text(
+        json.dumps(
+            {"jwt_secret": "dev-jwt-secret-from-prior-boot-aaaaaaaaaaaaa"}
+        )
+    )
+    # approval_token_secret + admin_password come from env / kwarg.
+    config = ParbakedConfig(
+        env="production",
+        app_url="https://prod.example.com",
+        approval_token_secret="x" * 32,
+    )
+    with pytest.raises(RuntimeError) as exc:
+        Parbaked(
+            FastAPI(),
+            config=config,
+            secrets_file=secrets_file,
+            database_url=f"sqlite:///{tmp_path / 'test.db'}",
+            admin_password="explicitadminpassword",
+            email=ConsoleEmail(buffer=StringIO()),
+            banner=False,
+        )
+    msg = str(exc.value)
+    assert ".parbaked.json" in msg
+    assert "jwt_secret" in msg
+
+
+def test_prod_happy_path_env_vars_no_parbaked_json(tmp_path: Path) -> None:
+    """#195 happy path A: env vars set, no .parbaked.json on disk — boots
+    cleanly. This is the deployed-via-fly-secrets shape we want operators
+    to land on.
+    """
+    secrets_file = tmp_path / ".parbaked.json"
+    assert not secrets_file.exists()
+    config = _prod_config()  # all three secrets set as if via env
+    instance = _build(tmp_path, config)
+    assert instance is not None
+    # And the file was not created behind our back.
+    assert not secrets_file.exists()
+
+
+def test_dev_happy_path_no_env_no_file_auto_generates(tmp_path: Path) -> None:
+    """#195 happy path B: env vars NOT set, no .parbaked.json, dev mode →
+    auto-generate as before, no error.
+    """
+    secrets_file = tmp_path / ".parbaked.json"
+    assert not secrets_file.exists()
+    config = ParbakedConfig(
+        admin_email="admin@example.com",
+        app_url="http://localhost:8000",
+    )
+    instance = _build(tmp_path, config, admin_password=None)
+    assert instance.config.jwt_secret  # auto-generated
+    assert instance.config.approval_token_secret
+    assert instance.admin_password
+    # And the auto-generated values were persisted for the next boot.
+    assert secrets_file.exists()
+
+
+def test_prod_skips_persisted_admin_password_tripwire_in_email_mode(
+    tmp_path: Path,
+) -> None:
+    """Same exemption as the auto-gen case (#130): in email mode the admin
+    password is never read at sign-in, so a persisted one is harmless. Only
+    the secrets the running app actually verifies should hard-fail.
+    """
+    secrets_file = tmp_path / ".parbaked.json"
+    secrets_file.write_text(
+        json.dumps({"admin_password": "dev-admin-password-prior-boot-ccccc"})
+    )
+    config = _prod_config(admin_email="ops@example.com")
+    instance = Parbaked(
+        FastAPI(),
+        config=config,
+        secrets_file=secrets_file,
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        admin_password=None,  # forces disk lookup
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
     assert instance is not None
 
 
