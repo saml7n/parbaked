@@ -55,7 +55,7 @@ def _get_active() -> Parbaked:
     if _active is None:
         raise RuntimeError(
             "parbaked.runtime has no active instance — call create_app() "
-            "before issuing requests (or use Parbaked(app) directly)."
+            "before issuing requests."
         )
     return _active
 
