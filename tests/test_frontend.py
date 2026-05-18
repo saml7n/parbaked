@@ -254,3 +254,95 @@ def test_spa_fallback_serves_index_html_for_unmatched_paths(tmp_path: Path) -> N
     r = client.get("/some/deep/route")
     assert r.status_code == 200
     assert "SPA root" in r.text
+
+
+# -------------------- SPA fallback Accept-header gating (#132) --------------------
+#
+# Without the gate, JSON-API consumers hitting a typo'd route silently
+# get a 200 + HTML body. The fallback should only fire when the client
+# is actually a browser (or wildcard-accepting client).
+
+
+def _spa_app(tmp_path: Path):
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "index.html").write_text("<h1>SPA root</h1>")
+    cfg = ParbakedConfig(
+        app_name="x",
+        frontend=FrontendConfig(source_dir=str(web)),
+    )
+    return _build_app(tmp_path, cfg)
+
+
+def test_spa_fallback_returns_404_for_json_clients(tmp_path: Path) -> None:
+    """``Accept: application/json`` → no SPA rewrite, real 404 propagates."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get("/nonexistent", headers={"Accept": "application/json"})
+    assert r.status_code == 404
+    assert "SPA root" not in r.text
+
+
+def test_spa_fallback_serves_html_for_text_html_accept(tmp_path: Path) -> None:
+    """Real browser → ``Accept: text/html,...`` → SPA index served."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get(
+        "/nonexistent",
+        headers={
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        },
+    )
+    assert r.status_code == 200
+    assert "SPA root" in r.text
+
+
+def test_spa_fallback_serves_html_for_wildcard_accept(tmp_path: Path) -> None:
+    """``Accept: */*`` (curl default) still gets the SPA so a hand-pasted
+    URL works without futzing with headers."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get("/nonexistent", headers={"Accept": "*/*"})
+    assert r.status_code == 200
+    assert "SPA root" in r.text
+
+
+def test_spa_fallback_serves_html_when_no_accept_header(tmp_path: Path) -> None:
+    """Some HTTP clients (httpx with ``headers={}``) omit Accept entirely.
+    Treat absence the same as ``*/*`` — serve the SPA."""
+    app = _spa_app(tmp_path)
+    # Use a raw TestClient call without our normal default headers.
+    # httpx adds a default ``Accept: */*`` but TestClient is httpx-based;
+    # explicitly send an empty Accept by setting it to ``*/*`` is the
+    # closest to "no header" we can portably get here. Cover the truly
+    # empty case by also verifying the helper directly.
+    client = TestClient(app)
+    r = client.get("/nonexistent")
+    assert r.status_code == 200
+    assert "SPA root" in r.text
+
+    # Direct check of the gate's "no Accept" branch — most robust way
+    # to pin "absence == */*" without fighting httpx's defaults.
+    # Inspect the inner SPAStaticFiles instance via the mounted app's routes.
+    spa_mount = next(r for r in app.routes if getattr(r, "name", None) == "frontend")
+    spa_app = spa_mount.app  # type: ignore[attr-defined]
+    assert spa_app._accepts_html({"headers": []}) is True
+    assert (
+        spa_app._accepts_html({"headers": [(b"accept", b"application/json")]}) is False
+    )
+    # Case-insensitive header key matching
+    assert spa_app._accepts_html({"headers": [(b"Accept", b"text/html")]}) is True
+    # Multi-value Accept with q-params
+    assert (
+        spa_app._accepts_html(
+            {"headers": [(b"accept", b"text/html;q=0.9,application/json;q=0.8")]}
+        )
+        is True
+    )
+    # Opaque non-html JSON-ish mime → no fallback
+    assert (
+        spa_app._accepts_html(
+            {"headers": [(b"accept", b"application/vnd.custom+json")]}
+        )
+        is False
+    )

@@ -331,13 +331,37 @@ def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
         (React Router, Vue Router) need those to serve ``index.html``
         too so the client-side router can pick up the path. Catch the
         404 and rewrite.
+
+        Gate the rewrite on the ``Accept`` header so that JSON-explicit
+        API clients (``Accept: application/json``) still get a 404
+        instead of being silently handed an HTML body. Browsers send
+        ``Accept: text/html,...`` (or ``*/*``) and continue to get the
+        SPA fallback. Missing ``Accept`` is treated as ``*/*`` because
+        that's what most clients default to. (#132)
         """
+
+        @staticmethod
+        def _accepts_html(scope) -> bool:
+            accept = ""
+            for raw_key, raw_value in scope.get("headers", []):
+                # ASGI guarantees lower-case header names, but be
+                # defensive: some test clients are sloppy.
+                if raw_key.lower() == b"accept":
+                    accept = raw_value.decode("latin-1")
+                    break
+            if not accept:
+                # No Accept header → treat as */* (curl, most stdlib
+                # clients). Serve the SPA so a copy-pasted URL still
+                # works.
+                return True
+            tokens = [tok.split(";", 1)[0].strip().lower() for tok in accept.split(",")]
+            return "text/html" in tokens or "*/*" in tokens or "text/*" in tokens
 
         async def get_response(self, path, scope):
             try:
                 return await super().get_response(path, scope)
             except (HTTPException, StarletteHTTPException) as exc:
-                if exc.status_code == 404:
+                if exc.status_code == 404 and self._accepts_html(scope):
                     return await super().get_response("index.html", scope)
                 raise
 
