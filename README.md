@@ -106,12 +106,6 @@ Everything has sensible defaults. Set in `parbaked.toml` (non-secret) or via `PA
 
 Auto-generated secrets get persisted to `.parbaked.json` (chmod 600). In production, set them as env vars instead.
 
-## Optional: Sign in with Google
-
-parbaked's default path is password + admin approval. No third-party signup needed. Google sign-in is opt-in and only worth turning on when your users expect to see that button.
-
-Set `PARBAKED_GOOGLE_CLIENT_ID` and `PARBAKED_GOOGLE_CLIENT_SECRET` and parbaked exposes `/auth/google/start` + `/auth/google/callback`. Create the OAuth client in [Google Cloud Console](https://console.cloud.google.com/apis/credentials) with `https://your-app.example.com/auth/google/callback` as an authorized redirect URI. The approval gate still applies — Google-authenticated users land in the same pending queue.
-
 ## Security posture
 
 What protects you from a bill:

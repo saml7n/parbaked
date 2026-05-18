@@ -35,7 +35,7 @@ Session JWTs are minted by `POST /auth/login` and verified by `parbaked.current_
   - `sub` — the user UUID as a string
   - `iat` — issued-at, epoch seconds (UTC)
   - `exp` — expiry, epoch seconds (`iat + jwt_expiry_days * 86400`)
-- **No audience claim** — these are session tokens, not magic links. Magic links (verify / approve / reset / admin invite / Google state) use the same HS256 algorithm with distinct `aud` values; see [`parbaked.auth.tokens`](../src/parbaked/auth/tokens.py) for the audience strings.
+- **No audience claim** — these are session tokens, not magic links. Magic links (verify / approve / reset / admin invite) use the same HS256 algorithm with distinct `aud` values; see [`parbaked.auth.tokens`](../src/parbaked/auth/tokens.py) for the audience strings.
 
 A `current_user`-protected request rejects a JWT when:
 - the signature fails,
@@ -55,13 +55,12 @@ The `users` table is part of parbaked's public API.
 | `id` | TEXT (UUID, primary key) | ✓ stable | Used as `users.id` foreign-key target by side-tables. |
 | `email` | TEXT (unique, indexed) | ✓ stable | Case-sensitive at the DB; the auth flow lower-cases on lookup. |
 | `name` | TEXT | ✓ stable | User-provided display name. |
-| `password_hash` | TEXT | ✓ stable | bcrypt; see above. Empty string for password-less accounts (e.g., Google-only). |
+| `password_hash` | TEXT | ✓ stable | bcrypt; see above. Empty string for placeholder accounts created via the admin-invite claim flow. |
 | `status` | TEXT enum | ⚠ evolving values | Current values: `pending`, `active`, `rejected`. May gain values on major-version bumps. |
 | `email_verified_at` | TEXT (ISO 8601, UTC) | ✓ stable | NULL = not yet verified. |
 | `created_at` | TEXT (ISO 8601, UTC) | ✓ stable | |
 | `approved_at` | TEXT (ISO 8601, UTC) | ✓ stable | NULL = never approved. |
 | `revoked_at` | TEXT (ISO 8601, UTC) | ✓ stable | NULL = no revocation event. See the session-token section. |
-| `google_sub` | TEXT (unique, NULL) | ✓ stable | Google's `sub` claim; NULL for password-only accounts. |
 | `is_admin` | INTEGER (0/1) | ✓ stable | Per [#38](https://github.com/saml7n/parbaked/issues/38). |
 
 The DB lives at `database_url` (defaults to `sqlite:///./parbaked.db`; production deploys typically use `/data/parbaked.db` on a fly volume).

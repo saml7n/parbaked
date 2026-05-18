@@ -70,8 +70,6 @@ The kernel runtime mounts these without you doing anything:
 - `POST /auth/admin/logout` — clears the cookie.
 - `GET /health` — uptime probe.
 
-When `PARBAKED_GOOGLE_CLIENT_ID` + `PARBAKED_GOOGLE_CLIENT_SECRET` are set, `GET /auth/google/start` and `GET /auth/google/callback` also mount. The approval gate still applies.
-
 ## Configuration
 
 `parbaked.toml` at the project root is the unified config surface. Loaded by pydantic-settings with this precedence (highest wins):
@@ -108,8 +106,6 @@ Use `parbaked.toml` for non-secret config (app_name, app_url, rate-limit tuning,
 | `PARBAKED_JWT_EXPIRY_DAYS` | `7` | Session token lifetime. |
 | `PARBAKED_TRUST_PROXY_HEADERS` | `true` | Use leftmost `X-Forwarded-For` as client IP. Correct for fly.io / Cloudflare / nginx. |
 | `PARBAKED_LOG_FORMAT` | auto | `json` in prod, `text` in dev. Override to pin a format. |
-| `PARBAKED_GOOGLE_CLIENT_ID` | — | Opt-in Google OAuth. Pair with `_SECRET`. |
-| `PARBAKED_GOOGLE_CLIENT_SECRET` | — | Matches `_CLIENT_ID`. |
 | `PARBAKED_DATABASE_URL` | `sqlite:///./parbaked.db` | SQLite-only. Standard SQLAlchemy URL. |
 | `PARBAKED_FLY_REGION` | `lhr` | Region for generated fly.toml. |
 | `PARBAKED_FLY_MAX_MACHINES` | `2` | Cost cap in generated fly.toml. |

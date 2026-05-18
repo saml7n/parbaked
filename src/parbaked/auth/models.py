@@ -58,16 +58,6 @@ class User(SQLModel, table=True):
             "*new* logins; this kills *existing* sessions immediately."
         ),
     )
-    google_sub: str | None = Field(
-        default=None,
-        unique=True,
-        index=True,
-        description=(
-            "Google's stable user ID (sub claim) for accounts linked to a "
-            "Google identity. NULL for password-only accounts. The join key "
-            "for Google sign-in flows — not email, because emails change."
-        ),
-    )
     is_admin: bool = Field(
         default=False,
         description=(
