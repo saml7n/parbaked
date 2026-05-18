@@ -17,7 +17,7 @@ projects: scaffold with ``parbaked new`` and let the kernel runtime
 do the wiring.
 """
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 from parbaked.config import ParbakedConfig
 from parbaked.runtime import create_app, current_user
