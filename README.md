@@ -59,21 +59,30 @@ Restart the dev server (or wait for hot reload) and `GET /notes/` returns your h
 
 ## Shipping to fly.io
 
+First-time setup — one command walks you through installing flyctl (if needed), signing in, claiming the app, pushing secrets, and deploying:
+
+```bash
+parbaked init
+```
+
+`parbaked init` generates a globally-unique fly app name from your `parbaked.toml` (`<app-name>-<5-char-suffix>` — bypasses fly's "name taken" wall on common project names), claims it under your personal org, pushes `.env` / auto-generated secrets via `fly secrets set`, then runs the first deploy. The chosen fly app name + first-deploy timestamp are cached to `.parbaked/deploy.json`, so subsequent redeploys are zero-prompt:
+
 ```bash
 parbaked deploy
 ```
 
-That's it. parbaked generates a `Dockerfile` + `fly.toml` into `.parbaked/build/` from your `parbaked.toml`, creates the SQLite volume if it doesn't exist, and runs `fly deploy`. The generated `fly.toml` ships with cost-protection defaults — `auto_stop_machines = "stop"`, `min_machines_running = 0`, `max_machines_running = 2` — so an idle deploy costs nothing and a traffic spike can't autoscale you into a bill.
+That regenerates `Dockerfile` + `fly.toml` into `.parbaked/build/` from your `parbaked.toml`, creates the SQLite volume if it doesn't exist, and runs `fly deploy` against the cached app. The generated `fly.toml` ships with cost-protection defaults — `auto_stop_machines = "stop"`, `min_machines_running = 0`, `max_machines_running = 2` — so an idle deploy costs nothing and a traffic spike can't autoscale you into a bill.
 
-For first-time setup:
+Other helpers:
 
 ```bash
-fly launch --copy-config --no-deploy   # claims the app name
-parbaked secrets                       # pushes .env to fly secrets
-parbaked deploy
+parbaked logs       # tail fly logs for the cached app
+parbaked secrets    # push .env entries to fly secrets
+parbaked tunnel     # cloudflared quick tunnel for sharing localhost
+parbaked destroy    # permanently destroy the fly app (asks for confirmation)
 ```
 
-Tunnel for local sharing: `parbaked tunnel` spins up a `cloudflared` quick tunnel — a `*.trycloudflare.com` URL with no Cloudflare account needed.
+`parbaked init` is for the first deploy of a given project. After that, `parbaked deploy` is the only one-shot you need; the rest are situational. You shouldn't need to run raw `fly` commands directly — if you do, file an issue.
 
 ## Off-boarding contract
 
