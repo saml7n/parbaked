@@ -259,10 +259,15 @@ def _render_active_row(user: User, prefix: str, csrf: str) -> str:
 def _render_rejected_row(user: User, prefix: str, csrf: str) -> str:
     """Rejected row with a 'Restore' button (flips to active via the existing
     approve endpoint — same audit event, ``revoked_at`` deliberately untouched
-    so any prior-issued JWT still fails the revocation check)."""
+    so any prior-issued JWT still fails the revocation check).
+
+    The timestamp column shows ``revoked_at`` (when reject set the
+    revocation) — not ``approved_at``, which would be either null (never
+    approved) or stale (approved-then-rejected). See #220.
+    """
     safe_prefix = _esc(prefix, quote=True)
     safe_csrf = _esc(csrf, quote=True)
-    when = (user.approved_at or user.created_at).strftime("%Y-%m-%d %H:%M")
+    when = (user.revoked_at or user.created_at).strftime("%Y-%m-%d %H:%M")
     return f"""\
       <tr>
         <td>{_esc(user.name)}</td>
@@ -558,7 +563,7 @@ def build_admin_router(
         )
         rejected_table = _table(
             [_render_rejected_row(u, actions_prefix, csrf) for u in rejected],
-            ["Name", "Email", "Rejected", ""],
+            ["Name", "Email", "Rejected at", ""],
         )
 
         unverified_note = (
