@@ -340,11 +340,26 @@ def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
     if config.frontend.build_command:
         serve_root = serve_root / config.frontend.dist_subpath
     if not serve_root.is_dir():
-        logger.debug(
-            "frontend source dir %s does not exist — skipping mount.",
+        logger.warning(
+            "frontend mount: %s does not exist — frontend will not be served. "
+            "Check ``source_dir`` in parbaked.toml, or remove the [frontend] "
+            "block if you don't want a frontend mounted.",
             serve_root,
         )
         return
+    # Directory exists but index.html is missing → StaticFiles would still
+    # mount, but the SPA fallback (html=True) plus the SPAStaticFiles 404
+    # rewrite would just return 404s with no diagnostic. Warn loudly so a
+    # vibe-coder who emptied web/ by accident doesn't burn 20 minutes
+    # chasing a phantom routing bug (#171).
+    if not (serve_root / "index.html").is_file():
+        logger.warning(
+            "frontend mount: %s/index.html not found — frontend will 404. "
+            "Drop an index.html into %s, or remove the [frontend] block "
+            "from parbaked.toml.",
+            serve_root,
+            serve_root,
+        )
 
     class SPAStaticFiles(StaticFiles):
         """``StaticFiles`` with SPA history-routing fallback.
