@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import secrets as _secrets
+import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -170,6 +171,31 @@ class Parbaked:
         else:
             self.email = ConsoleEmail()
 
+        # ---- production-mode transport check ---------------------------
+        # ``email_enabled`` flips True the moment ``admin_email`` is set,
+        # even without ``resend_key``. In that state the signup / approval /
+        # password-reset paths all try to send mail — but the transport is
+        # ``ConsoleEmail``, which prints to stdout. On fly.io that stdout
+        # goes to the log pipeline, not the admin's inbox: silent
+        # misdelivery. Hard-fail the boot so the operator can't ship a
+        # production app that quietly drops admin mail. (#194)
+        if (
+            self.config.env == "production"
+            and self.config.admin_email
+            and isinstance(self.email, ConsoleEmail)
+        ):
+            raise RuntimeError(
+                "parbaked refuses to start in production with "
+                f"admin_email={self.config.admin_email} but no real email "
+                "transport configured. Verify / approval / password-reset "
+                "emails would be printed to stdout (e.g. fly logs) instead "
+                "of delivered.\n\n"
+                "Set PARBAKED_RESEND_KEY to a Resend API key (or pass a "
+                "custom EmailTransport via email=...) before booting.\n\n"
+                "Get a free key at https://resend.com/api-keys, or run "
+                "`parbaked email setup`."
+            )
+
         # ---- assemble ---------------------------------------------------
         self.templates = templates or Templates()
         self.hooks = Hooks(
@@ -272,6 +298,21 @@ class Parbaked:
             self._secrets_file.write_text(json.dumps(data, indent=2) + "\n")
             with contextlib.suppress(OSError):
                 os.chmod(self._secrets_file, 0o600)
+            # POSIX mode bits don't apply on Windows — ``os.chmod`` only
+            # toggles the read-only bit there, leaving the file readable
+            # by any user on the box. Adding a Windows-specific ACL
+            # dependency (pywin32) just to plug this is overkill when
+            # the env-var path already sidesteps the cached file entirely.
+            # Log a one-shot warning so the operator knows. (#194)
+            if sys.platform == "win32":
+                logging.getLogger("parbaked").warning(
+                    "Secrets cached at %s — Windows ACLs are not set, "
+                    "so the file may be readable by other users on this "
+                    "machine. Consider setting PARBAKED_* secrets as env "
+                    "vars and deleting %s.",
+                    self._secrets_file,
+                    self._secrets_file,
+                )
 
     _PROD_SECRET_HINTS = {
         "jwt_secret": "PARBAKED_JWT_SECRET",
