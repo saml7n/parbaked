@@ -71,6 +71,54 @@ def test_signup_rejects_case_variant_of_existing_email(client) -> None:
     assert r.status_code == 409, r.text
 
 
+def test_signup_concurrent_duplicate_returns_409_not_500(app) -> None:
+    """#189: two parallel signups for the same email don't 500.
+
+    Before the fix, the loser of the race tripped the UNIQUE constraint on
+    ``users.email`` and FastAPI propagated SQLAlchemy's ``IntegrityError``
+    as a 500. We now catch it at insert time and convert to a 409 with the
+    same body as the pre-check.
+
+    The TestClient is synchronous so we drive two requests from threads in
+    a ``ThreadPoolExecutor``; the StaticPool engine shares a single SQLite
+    connection across them so the UNIQUE constraint actually fires. One
+    winner (201), one loser (409) — neither 500.
+    """
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from fastapi.testclient import TestClient
+
+    # Two clients, one barrier — both threads stop just before the POST so
+    # they hit the DB as close to simultaneously as the GIL allows.
+    barrier = threading.Barrier(2)
+
+    def go(name: str):
+        # Fresh TestClient per thread: TestClient isn't thread-safe.
+        c = TestClient(app)
+        barrier.wait(timeout=5)
+        return c.post(
+            "/auth/signup",
+            json={
+                "email": "race@example.com",
+                "name": name,
+                "password": "correcthorsebatterystaple",
+            },
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(go, "A")
+        f2 = pool.submit(go, "B")
+        resp1 = f1.result(timeout=10)
+        resp2 = f2.result(timeout=10)
+
+    codes = sorted((resp1.status_code, resp2.status_code))
+    assert codes == [201, 409], (
+        f"expected (201, 409), got {codes}: "
+        f"{resp1.text!r} / {resp2.text!r}"
+    )
+
+
 def test_login_is_case_insensitive(client, email_buffer) -> None:
     """#164: signup with mixed-case email, log in with any casing. Both
     spellings must resolve to the same account.

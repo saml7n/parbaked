@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response, 
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, EmailStr, Field
 from slowapi import Limiter
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from parbaked._clientip import client_ip
@@ -331,7 +332,20 @@ def build_auth_router(
             user.email_verified_at = datetime.now(UTC)
 
         session.add(user)
-        session.commit()
+        try:
+            session.commit()
+        except IntegrityError:
+            # Concurrent signup with the same email — the pre-check above
+            # is racy under load, but the UNIQUE constraint on users.email
+            # is not. Both racing requests pass the SELECT, the slower
+            # INSERT fails here. Convert to the same 409 the pre-check
+            # returns instead of propagating to a 500 (#189). Roll back so
+            # the session is usable for any caller that catches HTTPException.
+            session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An account with that email is already registered or pending.",
+            ) from None
         session.refresh(user)
 
         # Email the user a verification magic link. The admin doesn't get
