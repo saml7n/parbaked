@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from typing import Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import jwt
 
@@ -145,6 +145,10 @@ def create_admin_session_token(config: ParbakedConfig, ttl_hours: int = 12) -> s
 
     Audience-scoped so it can never be replayed as a verify or approval link.
     Default 12-hour lifetime — bumps each fresh login.
+
+    Each token carries a random ``jti`` claim so :func:`POST /auth/admin/logout`
+    can revoke it server-side (see :mod:`parbaked.admin`). Without ``jti``,
+    a captured cookie would remain replayable until ``exp``.
     """
     secret = config.effective_approval_secret()
     if not secret:
@@ -155,17 +159,25 @@ def create_admin_session_token(config: ParbakedConfig, ttl_hours: int = 12) -> s
     payload = {
         "sub": "admin",
         "aud": _ADMIN_SESSION_AUDIENCE,
+        "jti": str(uuid4()),
         "iat": datetime.now(UTC),
         "exp": datetime.now(UTC) + timedelta(hours=ttl_hours),
     }
     return jwt.encode(payload, secret, algorithm="HS256")
 
 
-def verify_admin_session_token(token: str, config: ParbakedConfig) -> None:
-    """Validate a cookie value. Raises InvalidAdminSession if not OK."""
+def verify_admin_session_token(token: str, config: ParbakedConfig) -> dict:
+    """Validate a cookie value. Raises InvalidAdminSession if not OK.
+
+    Returns the decoded payload on success so the caller can inspect the
+    ``jti`` (for the in-memory revocation set #200) and ``exp`` (for
+    TTL-bounded cleanup of that set).
+    """
     secret = config.effective_approval_secret()
     try:
-        jwt.decode(token, secret, algorithms=["HS256"], audience=_ADMIN_SESSION_AUDIENCE)
+        return jwt.decode(
+            token, secret, algorithms=["HS256"], audience=_ADMIN_SESSION_AUDIENCE
+        )
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
         raise InvalidAdminSession(str(exc)) from exc
 
