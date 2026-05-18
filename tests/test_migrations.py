@@ -185,16 +185,15 @@ def test_auto_migrate_false_skips_migrations_and_warns(
     )
 
 
-# -------------------- 0003: drop is_admin (#130) --------------------
+# -------------------- 0002: is_admin orphan column (#130, #157) --------------------
 
 
-def test_v12_db_with_is_admin_column_drops_it_and_preserves_rows(
-    tmp_path: Path,
-) -> None:
-    """Forward-only migration: a v1.2-shaped DB has ``users.is_admin`` from
-    migration 0002. v1.3 drops it (#130). Existing rows must survive the
-    drop verbatim — every other column unchanged.
-    """
+def test_v12_db_keeps_is_admin_as_orphan_column(tmp_path: Path) -> None:
+    """v1.3 orphaned ``is_admin`` rather than dropping it (#130 + #157
+    resolution: forward-only / additive stability contract — dropping
+    would require a major-version bump). A v1.2-shaped DB that already
+    has the column keeps it intact through v1.3 boot. Row values
+    survive verbatim."""
     db_path = tmp_path / "parbaked.db"
     engine = create_engine(f"sqlite:///{db_path}")
     with engine.begin() as conn:
@@ -211,9 +210,6 @@ def test_v12_db_with_is_admin_column_drops_it_and_preserves_rows(
             " revoked_at TIMESTAMP,"
             " is_admin BOOLEAN NOT NULL DEFAULT 0)"
         ))
-        # Seed rows including one with is_admin=1 to prove non-admin data
-        # is preserved (the flag value itself is lost, but every other
-        # column survives).
         conn.execute(text(
             "INSERT INTO users (id, email, name, password_hash, status, "
             "created_at, is_admin) VALUES "
@@ -224,33 +220,41 @@ def test_v12_db_with_is_admin_column_drops_it_and_preserves_rows(
     apply_migrations(engine)
 
     cols = _columns(engine, "users")
-    assert "is_admin" not in cols
-    # All the other columns survived
+    # Orphan: column still present after v1.3 migrations run.
+    assert "is_admin" in cols
     for col in (
         "id", "email", "name", "password_hash", "status",
         "email_verified_at", "created_at", "approved_at", "revoked_at",
     ):
-        assert col in cols, f"column {col} was lost in the drop"
+        assert col in cols, f"column {col} was lost"
 
-    # Both rows preserved with their non-admin column values intact
+    # Row values — including the orphan flag — preserved verbatim.
     with engine.connect() as conn:
         rows = conn.execute(
-            text("SELECT id, email, status FROM users ORDER BY id")
+            text("SELECT id, email, status, is_admin FROM users ORDER BY id")
         ).fetchall()
     assert [tuple(r) for r in rows] == [
-        ("u1", "a@example.com", "active"),
-        ("u2", "b@example.com", "pending"),
+        ("u1", "a@example.com", "active", 1),
+        ("u2", "b@example.com", "pending", 0),
     ]
 
-    # And the version row is at LATEST
     with Session(engine) as s:
         row = s.exec(select(SchemaVersion)).first()
         assert row.version == LATEST_VERSION()
 
 
 def test_fresh_v13_db_has_no_is_admin_column(tmp_path: Path) -> None:
-    """A virgin v1.3 DB: ``create_all`` populates without the column, and
-    the 0003 migration is a PRAGMA-guarded no-op.
+    """A virgin v1.3 DB: ``create_all`` produces a schema without
+    ``is_admin`` (the User model no longer maps it) and the runner's
+    fast-path short-circuits the migration loop. The column is therefore
+    absent on fresh deployments — and present on upgrade-from-v1.2
+    deployments per ``test_v12_db_keeps_is_admin_as_orphan_column`` above.
+
+    Same shape as the v1.1 ``google_sub`` orphan (documented in migration
+    0001): not present on fresh v1.2+ DBs, present on v0.8 DBs that had
+    it before the model dropped the field. The stability contract is
+    about *not removing data from DBs that already have it* — fresh DBs
+    never had the column, so there's nothing to preserve.
     """
     pb = _build(tmp_path)
     cols = _columns(pb.engine, "users")
