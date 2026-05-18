@@ -123,28 +123,33 @@ def _step_login() -> None:
 
 
 def _step_launch(app_name: str) -> None:
-    """Run ``fly launch`` if no fly app of this name exists yet.
+    """Claim the fly app name via ``fly apps create``.
 
-    ``--copy-config`` reuses the generated fly.toml (the user might've
-    cached one via ``parbaked deploy``). ``--no-deploy`` keeps the
-    launch ephemeral — the actual deploy happens at the end of the
-    wizard so we can show the live URL inline.
+    Was previously ``fly launch --copy-config --no-deploy``, but launch
+    writes a fresh ``fly.toml`` at the project root if it doesn't find
+    one to copy. That file then short-circuits ``parbaked deploy``'s
+    own deploy-target generator (``user_owns_deploy_files()`` returns
+    True), and the resulting bare ``fly deploy`` fails because the
+    launch-generated fly.toml has no ``[build]`` section + there's no
+    Dockerfile at root. Caught on real-fly e2e against the user's
+    account.
+
+    ``fly apps create`` just claims the name in the user's personal
+    org and stops there. No filesystem side-effects, no fly.toml
+    generation — leaves the field clear for parbaked's own generator
+    (which writes to ``.parbaked/build/``).
     """
     if _fly_app_exists(app_name):
         typer.echo(f"✓ fly app `{app_name}` already exists")
         return
 
-    typer.echo(f"Creating fly app `{app_name}` (won't deploy yet)…")
-    cmd = [
-        "fly", "launch",
-        "--name", app_name,
-        "--copy-config",
-        "--no-deploy",
-        "--yes",  # accept defaults
-    ]
-    rc = subprocess.run(cmd, check=False).returncode
+    typer.echo(f"Claiming fly app `{app_name}`…")
+    rc = subprocess.run(
+        ["fly", "apps", "create", "--name", app_name],
+        check=False,
+    ).returncode
     if rc != 0:
-        typer.echo("✗ fly launch failed — see above for fly's output.", err=True)
+        typer.echo("✗ fly apps create failed — see above for fly's output.", err=True)
         raise typer.Exit(1)
     typer.echo(f"✓ fly app `{app_name}` claimed")
 
