@@ -1,0 +1,300 @@
+"""First-run fly.io onboarding wizard (#82, v1.1).
+
+Stubs every subprocess call to flyctl so the wizard runs hermetically.
+Pins the contract: missing flyctl → clean install hint + exit 1,
+missing auth → opens signup, missing fly app → runs ``fly launch``,
+``.env`` present → ``fly secrets import``, state cached to
+``.parbaked/deploy.json`` so subsequent runs short-circuit.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+import typer
+from typer.testing import CliRunner
+
+from parbaked.cli import deploy_wizard
+from parbaked.cli.main import app as cli_app
+
+runner = CliRunner()
+
+
+@pytest.fixture(autouse=True)
+def _isolated(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+
+
+# -------------------- install hints --------------------
+
+
+def test_install_hint_picks_brew_on_mac(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert "brew install" in deploy_wizard._install_hint()
+
+
+def test_install_hint_picks_winget_on_windows(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert "winget" in deploy_wizard._install_hint()
+
+
+def test_install_hint_picks_curl_on_linux(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert "fly.io/install.sh" in deploy_wizard._install_hint()
+
+
+# -------------------- state cache --------------------
+
+
+def test_already_onboarded_false_by_default() -> None:
+    assert deploy_wizard.already_onboarded() is False
+
+
+def test_already_onboarded_true_after_save(tmp_path: Path) -> None:
+    deploy_wizard._save_state({"fly_app_name": "myapp", "first_deploy_at": "x"})
+    assert deploy_wizard.already_onboarded() is True
+
+
+def test_already_onboarded_corrupt_state_returns_false(tmp_path: Path) -> None:
+    deploy_wizard.STATE_DIR.mkdir()
+    deploy_wizard.STATE_FILE.write_text("not json")
+    assert deploy_wizard.already_onboarded() is False
+
+
+# -------------------- flyctl missing --------------------
+
+
+def test_missing_flyctl_prints_install_hint_and_exits(monkeypatch) -> None:
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: None)
+    with pytest.raises(typer.Exit) as ei:
+        deploy_wizard._step_install_flyctl()
+    assert ei.value.exit_code == 1
+
+
+# -------------------- run_wizard happy path --------------------
+
+
+def _fake_run_factory(seq):
+    """Return a fake ``subprocess.run`` that consumes from ``seq``.
+
+    Each item is ``(rc, stdout, stderr)``. KeyError on exhaustion makes
+    it loud rather than silently re-using the last value.
+    """
+    iterator = iter(seq)
+
+    def fake_run(cmd, *args, **kwargs):
+        rc, out, err = next(iterator)
+        class _R:
+            returncode = rc
+            stdout = out
+            stderr = err
+        return _R()
+
+    return fake_run
+
+
+def test_wizard_happy_path_caches_state(tmp_path: Path, monkeypatch) -> None:
+    """Everything green → wizard completes → ``.parbaked/deploy.json``
+    has the fly_app_name + first_deploy_at timestamp."""
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+
+    # subprocess calls in order:
+    #   fly auth whoami → 0 (logged in already, skip signup)
+    #   fly status --app myapp → 0 (already exists, skip launch)
+    # Then deploy() runs in _step_deploy via the ops module; we stub it.
+    seq = [
+        (0, "user@example.com", ""),  # _logged_in: whoami
+        (0, "App: myapp", ""),         # _fly_app_exists: status
+    ]
+    monkeypatch.setattr(
+        deploy_wizard.subprocess, "run", _fake_run_factory(seq)
+    )
+
+    with patch("parbaked.cli.ops.deploy") as mock_deploy:
+        mock_deploy.return_value = None
+        deploy_wizard.run_wizard("myapp", open_browser=False)
+
+    state = json.loads(deploy_wizard.STATE_FILE.read_text())
+    assert state["fly_app_name"] == "myapp"
+    assert "first_deploy_at" in state
+
+
+def test_wizard_signs_up_when_not_logged_in(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+
+    seq = [
+        (1, "", "not logged in"),       # whoami fails
+        (0, "", ""),                     # fly auth signup
+        (0, "user@example.com", ""),    # whoami after signup → success
+        (1, "", "no such app"),          # status fails → app doesn't exist
+        (0, "", ""),                     # fly launch
+    ]
+    monkeypatch.setattr(
+        deploy_wizard.subprocess, "run", _fake_run_factory(seq)
+    )
+
+    with patch("parbaked.cli.ops.deploy"):
+        deploy_wizard.run_wizard("myapp")
+
+    assert deploy_wizard.already_onboarded() is True
+
+
+def test_wizard_pushes_env_when_present(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    (tmp_path / ".env").write_text("PARBAKED_JWT_SECRET=x\n")
+
+    calls = []
+
+    def fake_run(cmd, *args, **kwargs):
+        calls.append(cmd)
+        class _R:
+            returncode = 0
+            stdout = "user@example.com"
+            stderr = ""
+        return _R()
+
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
+
+    with patch("parbaked.cli.ops.deploy"):
+        deploy_wizard.run_wizard("myapp")
+
+    secret_cmds = [c for c in calls if "secrets" in c]
+    assert secret_cmds, "expected `fly secrets import` to run with .env present"
+    cmd = secret_cmds[0]
+    assert "import" in cmd
+    assert "--app" in cmd and "myapp" in cmd
+
+
+def test_wizard_skips_secrets_when_no_env(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+
+    calls = []
+
+    def fake_run(cmd, *args, **kwargs):
+        calls.append(cmd)
+        class _R:
+            returncode = 0
+            stdout = "user@example.com"
+            stderr = ""
+        return _R()
+
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
+
+    with patch("parbaked.cli.ops.deploy"):
+        deploy_wizard.run_wizard("myapp")
+
+    secret_cmds = [c for c in calls if "secrets" in c]
+    assert not secret_cmds, "no .env present → must not call fly secrets import"
+
+
+# -------------------- parbaked new --deploy --------------------
+
+
+def test_new_with_deploy_runs_wizard(tmp_path: Path, monkeypatch) -> None:
+    """``--deploy`` triggers the wizard after scaffolding completes."""
+    called = {}
+
+    def fake_run_wizard(app_name, *, open_browser=False):
+        called["app_name"] = app_name
+        called["cwd"] = Path.cwd().name
+        called["open_browser"] = open_browser
+
+    monkeypatch.setattr(
+        "parbaked.cli.deploy_wizard.run_wizard", fake_run_wizard
+    )
+
+    result = runner.invoke(
+        cli_app, ["new", "myapp", "--parent", str(tmp_path), "--deploy"]
+    )
+    assert result.exit_code == 0, result.output
+    assert called["app_name"] == "myapp"
+    # Wizard ran from inside the new project dir so .parbaked/ lands there.
+    assert called["cwd"] == "myapp"
+
+
+def test_new_with_deploy_skip_onboarding_does_not_run_wizard(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``--deploy --skip-onboarding`` scaffolds only — no wizard."""
+    monkeypatch.setattr(
+        "parbaked.cli.deploy_wizard.run_wizard",
+        lambda *a, **kw: pytest.fail("wizard should not have run"),
+    )
+    result = runner.invoke(
+        cli_app,
+        [
+            "new", "myapp",
+            "--parent", str(tmp_path),
+            "--deploy", "--skip-onboarding",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "myapp" / "parbaked.toml").exists()
+
+
+def test_new_without_deploy_does_not_run_wizard(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(
+        "parbaked.cli.deploy_wizard.run_wizard",
+        lambda *a, **kw: pytest.fail("wizard should not have run"),
+    )
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+
+
+# -------------------- parbaked init --------------------
+
+
+def test_init_runs_wizard_from_existing_project(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    called = {}
+
+    def fake_run_wizard(app_name, *, open_browser=False):
+        called["app_name"] = app_name
+
+    monkeypatch.setattr(
+        "parbaked.cli.deploy_wizard.run_wizard", fake_run_wizard
+    )
+    result = runner.invoke(cli_app, ["init"])
+    assert result.exit_code == 0, result.output
+    assert called["app_name"] == "myapp"
+
+
+def test_init_errors_without_parbaked_toml(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(cli_app, ["init"])
+    assert result.exit_code == 1
+    assert "parbaked.toml" in result.output
+
+
+def test_init_prompts_for_app_name_when_default(tmp_path: Path, monkeypatch) -> None:
+    """app_name='My App' (default) doesn't pass fly's lowercase-dashes
+    rule. The CLI must prompt instead of passing the default through."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text("# no app_name set\n")
+    called = {}
+
+    def fake_run_wizard(app_name, *, open_browser=False):
+        called["app_name"] = app_name
+
+    monkeypatch.setattr(
+        "parbaked.cli.deploy_wizard.run_wizard", fake_run_wizard
+    )
+    # Type the fly app name when prompted
+    result = runner.invoke(cli_app, ["init"], input="real-name\n")
+    assert result.exit_code == 0, result.output
+    assert called["app_name"] == "real-name"
