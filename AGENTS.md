@@ -104,7 +104,7 @@ Use `parbaked.toml` for non-secret config (app_name, app_url, rate-limit tuning,
 | `PARBAKED_RATELIMIT_LOGIN` | `10/minute` | Per-IP login limit. |
 | `PARBAKED_RATELIMIT_GLOBAL` | `100/minute` | Per-IP default for everything. |
 | `PARBAKED_JWT_EXPIRY_DAYS` | `7` | Session token lifetime. |
-| `PARBAKED_TRUST_PROXY_HEADERS` | `true` | Use leftmost `X-Forwarded-For` as client IP. Correct for fly.io / Cloudflare / nginx. |
+| `PARBAKED_TRUST_PROXY_HEADERS` | `false` | When `true`, use leftmost `X-Forwarded-For` as client IP and rate-limiter key. `parbaked deploy` sets this in the generated fly.toml; flip on manually when running behind your own proxy (Cloudflare / nginx). Leaving it `false` is safe-by-default for raw-VPS / direct-port exposure. |
 | `PARBAKED_LOG_FORMAT` | auto | `json` in prod, `text` in dev. Override to pin a format. |
 | `PARBAKED_DATABASE_URL` | `sqlite:///./parbaked.db` | SQLite-only. Standard SQLAlchemy URL. |
 | `PARBAKED_FLY_REGION` | `lhr` | Region for generated fly.toml. |

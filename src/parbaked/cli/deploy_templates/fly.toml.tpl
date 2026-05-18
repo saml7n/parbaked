@@ -19,6 +19,12 @@ primary_region = "{{FLY_REGION}}"
 [env]
   PARBAKED_ENV = "production"
   PARBAKED_DATABASE_URL = "sqlite:////data/parbaked.db"
+  # fly.io's edge is a trusted proxy: it strips inbound X-Forwarded-For
+  # before forwarding, so the leftmost value is the real client IP. This
+  # lets the rate limiter bucket per-client (not per-edge-IP) and lets the
+  # audit log record the actual originating IP. The default is False
+  # (safe for raw-uvicorn/VPS deploys); parbaked deploy flips it on here.
+  PARBAKED_TRUST_PROXY_HEADERS = "true"
 
 [[mounts]]
   source = "parbaked_data"
