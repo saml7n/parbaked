@@ -12,7 +12,7 @@ import bcrypt
 import jwt
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response, status
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from slowapi import Limiter
 from sqlmodel import Session, select
 
@@ -81,9 +81,23 @@ def _reject_if_too_long_for_bcrypt(password: str) -> None:
 
 
 class SignupRequest(BaseModel):
-    email: EmailStr
+    # RFC 5321 caps the full email address at 254 chars (#191). Without the
+    # explicit max_length we'd happily accept multi-kilobyte addresses that
+    # later choke on DB inserts or downstream email APIs.
+    email: EmailStr = Field(max_length=254)
     name: str = Field(min_length=1, max_length=255)
     password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("name")
+    @classmethod
+    def _name_not_whitespace(cls, v: str) -> str:
+        # Strip first, then re-check length. A signup with name="   " would
+        # otherwise create an active account whose display name is three
+        # spaces — invisible in the UI and a free phishing footprint (#191).
+        stripped = v.strip()
+        if not stripped:
+            raise ValueError("name must not be empty or whitespace-only")
+        return stripped
 
 
 class SignupResponse(BaseModel):
@@ -115,7 +129,9 @@ class LoginResponse(BaseModel):
 
 
 class ForgotPasswordRequest(BaseModel):
-    email: EmailStr
+    # Mirror the signup-side cap so an attacker can't slip a multi-KB address
+    # past forgot-password to probe rate limits or send-side cost (#191).
+    email: EmailStr = Field(max_length=254)
 
 
 class ForgotPasswordResponse(BaseModel):
@@ -125,6 +141,39 @@ class ForgotPasswordResponse(BaseModel):
     # The boolean lets the front-end show an honest message instead of
     # the default "check your inbox" copy.
     email_enabled: bool = True
+
+
+class ErrorResponse(BaseModel):
+    """OpenAPI shape for FastAPI's :class:`HTTPException` default body (#186).
+
+    Every parbaked auth route that raises ``HTTPException`` returns a
+    body of the form ``{"detail": "..."}`` — this schema documents that
+    so OpenAPI consumers (Stoplight, swagger-codegen, the FastAPI Swagger
+    UI itself) generate accurate clients instead of treating error
+    branches as untyped.
+    """
+
+    detail: str
+
+
+# Re-used in ``responses=`` blocks below. Centralised so the per-route
+# declarations stay terse and the prose lives in one place.
+_RATE_LIMIT_RESPONSE = {
+    "description": "Rate limit exceeded. See the X-RateLimit-* headers.",
+    "model": ErrorResponse,
+}
+_UNAUTHORIZED_RESPONSE = {
+    "description": "Missing or invalid credentials / bearer token.",
+    "model": ErrorResponse,
+}
+_FORBIDDEN_RESPONSE = {
+    "description": "Authenticated but the account is not eligible.",
+    "model": ErrorResponse,
+}
+_CONFLICT_RESPONSE = {
+    "description": "An account with that email is already registered.",
+    "model": ErrorResponse,
+}
 
 
 _RESET_FORM_HTML = """\
@@ -311,7 +360,15 @@ def build_auth_router(
         return limiter.limit(rule)
 
     # ----- signup ----------------------------------------------------
-    @router.post("/signup", response_model=SignupResponse, status_code=status.HTTP_201_CREATED)
+    @router.post(
+        "/signup",
+        response_model=SignupResponse,
+        status_code=status.HTTP_201_CREATED,
+        responses={
+            status.HTTP_409_CONFLICT: _CONFLICT_RESPONSE,
+            status.HTTP_429_TOO_MANY_REQUESTS: _RATE_LIMIT_RESPONSE,
+        },
+    )
     @_limit(config.ratelimit_signup)
     async def signup(
         request: Request,
@@ -432,7 +489,15 @@ def build_auth_router(
         )
 
     # ----- login -----------------------------------------------------
-    @router.post("/login", response_model=LoginResponse)
+    @router.post(
+        "/login",
+        response_model=LoginResponse,
+        responses={
+            status.HTTP_401_UNAUTHORIZED: _UNAUTHORIZED_RESPONSE,
+            status.HTTP_403_FORBIDDEN: _FORBIDDEN_RESPONSE,
+            status.HTTP_429_TOO_MANY_REQUESTS: _RATE_LIMIT_RESPONSE,
+        },
+    )
     @_limit(config.ratelimit_login)
     async def login(
         request: Request,
@@ -518,7 +583,7 @@ def build_auth_router(
                 status_code=status.HTTP_403_FORBIDDEN, detail="Account not active"
             )
 
-        token = create_jwt(user.id, user.email, user.name, config)
+        token = create_jwt(user.id, config)
         log_event("login.success", user_id=str(user.id), email=user.email, ip=ip)
         return LoginResponse(
             token=token,
@@ -596,6 +661,9 @@ def build_auth_router(
         "/forgot-password",
         response_model=ForgotPasswordResponse,
         status_code=status.HTTP_202_ACCEPTED,
+        responses={
+            status.HTTP_429_TOO_MANY_REQUESTS: _RATE_LIMIT_RESPONSE,
+        },
     )
     @_limit(config.ratelimit_password_reset)
     async def forgot_password(
@@ -759,7 +827,13 @@ def build_auth_router(
         )
 
     # ----- me --------------------------------------------------------
-    @router.get("/me", response_model=UserPublic)
+    @router.get(
+        "/me",
+        response_model=UserPublic,
+        responses={
+            status.HTTP_401_UNAUTHORIZED: _UNAUTHORIZED_RESPONSE,
+        },
+    )
     async def me(user: User = Depends(current_user)) -> UserPublic:
         return UserPublic(id=str(user.id), email=user.email, name=user.name, status=user.status)
 

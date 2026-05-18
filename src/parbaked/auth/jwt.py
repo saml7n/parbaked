@@ -33,11 +33,17 @@ def _resolve_secret(config: ParbakedConfig) -> str:
     return _resolve_secret._ephemeral  # type: ignore[attr-defined]
 
 
-def create_jwt(user_id: UUID, email: str, name: str, config: ParbakedConfig) -> str:
+def create_jwt(user_id: UUID, config: ParbakedConfig) -> str:
+    """Mint a session JWT for ``user_id``.
+
+    The claim set is exactly ``{sub, iat, exp}`` — the contract pinned in
+    ``docs/data-format-guarantees.md`` (#198). Profile fields like email
+    and name are intentionally NOT carried in the token; consumers that
+    need them should call ``GET /auth/me`` or look the user up in the DB
+    by ``sub``.
+    """
     payload = {
         "sub": str(user_id),
-        "email": email,
-        "name": name,
         "iat": datetime.now(UTC),
         "exp": datetime.now(UTC) + timedelta(days=config.jwt_expiry_days),
     }

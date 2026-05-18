@@ -15,7 +15,7 @@ file values so secrets stay out of git in prod. Existing v0.7 projects with no
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, EmailStr, Field
 from pydantic_settings import (
@@ -26,6 +26,52 @@ from pydantic_settings import (
 )
 
 Environment = Literal["development", "production"]
+
+
+class _StrictTomlConfigSettingsSource(TomlConfigSettingsSource):
+    """TOML source that rejects unknown top-level keys (#191).
+
+    The model itself stays ``extra="ignore"`` because env vars share the same
+    namespace and operators routinely set ``PARBAKED_*`` env vars that aren't
+    parbaked settings (fly.io sets its own ``PARBAKED_DEPLOY_*`` for example).
+    Forbidding extras at the model level would refuse to boot on any of those.
+
+    A TOML typo is different — the file IS parbaked's config, nothing else
+    writes to it, so an unknown key is unambiguously a bug. We validate
+    ``toml_data`` against the model's declared field names at source-
+    construction time and raise loudly before pydantic ever sees the dict.
+    """
+
+    def __init__(self, settings_cls: type[BaseSettings]) -> None:
+        super().__init__(settings_cls)
+        self._reject_unknown_keys(settings_cls, self.toml_data)
+
+    @staticmethod
+    def _reject_unknown_keys(
+        settings_cls: type[BaseSettings], data: dict[str, Any] | None
+    ) -> None:
+        if not data:
+            return
+        allowed = set(settings_cls.model_fields.keys())
+        unknown = sorted(k for k in data if k not in allowed)
+        if unknown:
+            # Surface a hint about the closest valid key so typos like
+            # ``app_nmae`` → ``app_name`` are one glance away from the fix.
+            import difflib
+
+            hints = []
+            for key in unknown:
+                close = difflib.get_close_matches(key, allowed, n=1, cutoff=0.6)
+                if close:
+                    hints.append(f"{key!r} (did you mean {close[0]!r}?)")
+                else:
+                    hints.append(repr(key))
+            raise ValueError(
+                "parbaked.toml contains unknown key(s): "
+                + ", ".join(hints)
+                + ". Remove or rename — silently ignoring typos means a "
+                "setting you thought you'd configured never takes effect."
+            )
 
 
 class FrontendConfig(BaseModel):
@@ -143,7 +189,7 @@ class ParbakedConfig(BaseSettings):
             init_settings,
             env_settings,
             dotenv_settings,
-            TomlConfigSettingsSource(settings_cls),
+            _StrictTomlConfigSettingsSource(settings_cls),
             file_secret_settings,
         )
 

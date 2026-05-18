@@ -17,8 +17,10 @@ import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 
+from sqlalchemy import Enum as SAEnum
 from sqlalchemy import inspect
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.dialects.postgresql import CreateEnumType
 from sqlalchemy.schema import CreateTable
 from sqlmodel import Session, create_engine, select
 
@@ -37,14 +39,55 @@ DEFAULT_OUTPUT = Path("parbaked-export")
 _EXPORTED_TABLES = [User, SchemaVersion]
 
 
+def _collect_enum_types() -> list[SAEnum]:
+    """Walk the exported tables and return each distinct SQLAlchemy
+    ``Enum`` column type, in declaration order.
+
+    Postgres needs a ``CREATE TYPE ... AS ENUM`` statement *before* any
+    table DDL that references it (#165). SQLAlchemy's CreateTable
+    compiler emits the column-side reference but not the type-side
+    declaration, so eject would otherwise produce a schema.sql that
+    fails to load with ``ERROR: type "..." does not exist``.
+    """
+    seen: set[str] = set()
+    enums: list[SAEnum] = []
+    for model in _EXPORTED_TABLES:
+        for column in model.__table__.columns:
+            col_type = column.type
+            if isinstance(col_type, SAEnum) and col_type.name not in seen:
+                seen.add(col_type.name)
+                enums.append(col_type)
+    return enums
+
+
+def _tidy_ddl(raw: str) -> str:
+    """Clean up SQLAlchemy CreateTable output for human consumption.
+
+    Replaces leading tabs with four-space indents and strips the
+    trailing whitespace SQLAlchemy emits after each column. The DDL
+    is the user-facing artifact of leaving parbaked, so the polish
+    matters (#165 bonus).
+    """
+    lines = []
+    for line in raw.splitlines():
+        line = line.replace("\t", "    ").rstrip()
+        lines.append(line)
+    return "\n".join(lines)
+
+
 def _render_schema_sql() -> str:
     """Return PostgreSQL-compatible DDL for parbaked's tables.
 
     Uses SQLAlchemy's Postgres dialect compiler so the output works
-    against Postgres without translation. SQLite + MySQL accept the
-    same DDL because we stick to portable column types (TEXT,
-    INTEGER, BOOLEAN, TIMESTAMP). UUIDs ship as TEXT — load-time
-    casting is the destination DB's problem, not ours.
+    against Postgres without translation. Enum column types get their
+    ``CREATE TYPE`` statement emitted ahead of the table DDL that
+    references them — without this, the dump fails to load against
+    Postgres (#165).
+
+    SQLite + MySQL accept the table DDL because we stick to portable
+    column types (TEXT, INTEGER, BOOLEAN, TIMESTAMP); they don't
+    support ``CREATE TYPE ... AS ENUM`` and will need that line
+    stripped (or replaced with a CHECK constraint) before loading.
     """
     chunks = []
     chunks.append("-- parbaked schema, PostgreSQL-compatible.")
@@ -54,11 +97,22 @@ def _render_schema_sql() -> str:
         "stability contract."
     )
     chunks.append("")
+
+    # Enum types first — must precede any CREATE TABLE that references them.
+    enum_types = _collect_enum_types()
+    if enum_types:
+        for enum_type in enum_types:
+            ddl = str(
+                CreateEnumType(enum_type).compile(dialect=postgresql.dialect())
+            ).strip()
+            chunks.append(ddl + ";")
+        chunks.append("")
+
     for model in _EXPORTED_TABLES:
         ddl = str(
             CreateTable(model.__table__).compile(dialect=postgresql.dialect())
         ).strip()
-        chunks.append(ddl + ";")
+        chunks.append(_tidy_ddl(ddl) + ";")
         chunks.append("")
     return "\n".join(chunks)
 
