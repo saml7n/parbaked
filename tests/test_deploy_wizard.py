@@ -109,11 +109,13 @@ def test_wizard_happy_path_caches_state(tmp_path: Path, monkeypatch) -> None:
 
     # subprocess calls in order:
     #   fly auth whoami → 0 (logged in already, skip signup)
-    #   fly status --app myapp → 0 (already exists, skip launch)
+    #   fly status --app myapp → 0 (already exists, skip claim)
+    #   fly secrets set → 0 (no .env → push generated secrets)
     # Then deploy() runs in _step_deploy via the ops module; we stub it.
     seq = [
         (0, "user@example.com", ""),  # _logged_in: whoami
         (0, "App: myapp", ""),         # _fly_app_exists: status
+        (0, "", ""),                   # _step_push_secrets: fly secrets set
     ]
     monkeypatch.setattr(
         deploy_wizard.subprocess, "run", _fake_run_factory(seq)
@@ -138,6 +140,7 @@ def test_wizard_signs_up_when_not_logged_in(tmp_path: Path, monkeypatch) -> None
         (0, "user@example.com", ""),    # whoami after signup → success
         (1, "", "no such app"),          # status fails → app doesn't exist
         (0, "", ""),                     # fly apps create
+        (0, "", ""),                     # fly secrets set
     ]
     monkeypatch.setattr(
         deploy_wizard.subprocess, "run", _fake_run_factory(seq)
@@ -221,7 +224,13 @@ def test_wizard_pushes_env_when_present(tmp_path: Path, monkeypatch) -> None:
     assert "--app" in cmd and "myapp" in cmd
 
 
-def test_wizard_skips_secrets_when_no_env(tmp_path: Path, monkeypatch) -> None:
+def test_wizard_pushes_generated_secrets_when_no_env(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Regression for the real-fly e2e bug: skipping secrets when no
+    .env exists means production-safety (#40) kills the deploy on boot.
+    The wizard must generate-and-push the three required secrets
+    (jwt_secret, approval_token_secret, admin_password) inline."""
     monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
     (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
 
@@ -240,8 +249,54 @@ def test_wizard_skips_secrets_when_no_env(tmp_path: Path, monkeypatch) -> None:
     with patch("parbaked.cli.ops.deploy"):
         deploy_wizard.run_wizard("myapp")
 
-    secret_cmds = [c for c in calls if "secrets" in c]
-    assert not secret_cmds, "no .env present → must not call fly secrets import"
+    secret_cmds = [c for c in calls if c[:3] == ["fly", "secrets", "set"]]
+    assert secret_cmds, (
+        f"expected `fly secrets set` to run when no .env present; "
+        f"got: {[c[:4] for c in calls]}"
+    )
+    pushed = " ".join(secret_cmds[0])
+    # All three production-required secrets are pushed
+    assert "PARBAKED_JWT_SECRET=" in pushed
+    assert "PARBAKED_APPROVAL_TOKEN_SECRET=" in pushed
+    assert "PARBAKED_ADMIN_PASSWORD=" in pushed
+
+
+def test_wizard_reuses_parbaked_json_secrets_when_present(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """If the user has been running `parbaked dev` locally,
+    .parbaked.json holds the auto-generated dev secrets. The wizard
+    should push THOSE so prod reuses the same values rather than
+    minting fresh ones the user has no copy of."""
+    import json as _json
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    (tmp_path / ".parbaked.json").write_text(_json.dumps({
+        "jwt_secret": "dev-jwt-from-local",
+        "approval_token_secret": "dev-approval-from-local",
+        "admin_password": "dev-admin-from-local",
+    }))
+
+    calls = []
+
+    def fake_run(cmd, *args, **kwargs):
+        calls.append(cmd)
+        class _R:
+            returncode = 0
+            stdout = "user@example.com"
+            stderr = ""
+        return _R()
+
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
+    with patch("parbaked.cli.ops.deploy"):
+        deploy_wizard.run_wizard("myapp")
+
+    secret_cmds = [c for c in calls if c[:3] == ["fly", "secrets", "set"]]
+    assert secret_cmds
+    pushed = " ".join(secret_cmds[0])
+    assert "PARBAKED_JWT_SECRET=dev-jwt-from-local" in pushed
+    assert "PARBAKED_APPROVAL_TOKEN_SECRET=dev-approval-from-local" in pushed
+    assert "PARBAKED_ADMIN_PASSWORD=dev-admin-from-local" in pushed
 
 
 # -------------------- parbaked new --deploy --------------------
