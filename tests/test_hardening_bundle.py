@@ -204,6 +204,22 @@ def test_body_limit_lets_get_through() -> None:
     assert r.status_code == 200
 
 
+def test_body_limit_rejects_post_without_content_length() -> None:
+    """A POST without ``Content-Length`` (e.g. ``Transfer-Encoding: chunked``)
+    must be rejected with 411 — otherwise an attacker bypasses the 8KB
+    cap entirely. Devin Review on #167 / #210.
+    """
+    import httpx
+    client = _app_with_body_limit()
+    # Build a raw request with no Content-Length. httpx's `content=` accepts
+    # a generator, which signals chunked transfer (no Content-Length).
+    def _gen():
+        yield b'{"hello": "world"}'
+    r = client.post("/echo", content=_gen(), headers={"Content-Type": "application/json"})
+    assert r.status_code == 411, r.text
+    assert "content-length" in r.text.lower()
+
+
 def test_signup_oversize_body_returns_413(tmp_path: Path) -> None:
     """End-to-end via the full Parbaked install — 16KB POST → 413 (#167)."""
     config = ParbakedConfig(

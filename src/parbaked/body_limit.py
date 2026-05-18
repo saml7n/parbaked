@@ -37,10 +37,12 @@ class BodySizeLimitMiddleware(BaseHTTPMiddleware):
 
     Inspects the ``Content-Length`` header on POST / PUT / PATCH and
     returns ``413 Request Entity Too Large`` if it's over the cap.
-    Missing or malformed Content-Length headers are passed through —
-    Starlette / uvicorn refuse to read a body without a declared length
-    or a ``Transfer-Encoding: chunked`` header, so the worst case is a
-    benign 422 from the route handler.
+    A missing ``Content-Length`` on a body-bearing method (POST/PUT/PATCH)
+    is rejected with 411. parbaked serves no streaming endpoints — every
+    legitimate client declares a content length. Without this guard a
+    ``Transfer-Encoding: chunked`` POST would bypass the size limit
+    entirely and Starlette would buffer it fully into memory (Devin
+    Review on #167 / #210).
     """
 
     def __init__(self, app: ASGIApp, max_bytes: int = MAX_BODY_BYTES) -> None:
@@ -50,22 +52,29 @@ class BodySizeLimitMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         if request.method in _BODY_METHODS:
             raw = request.headers.get("content-length")
-            if raw is not None:
-                try:
-                    declared = int(raw)
-                except ValueError:
-                    return JSONResponse(
-                        {"detail": "Invalid Content-Length header."},
-                        status_code=400,
-                    )
-                if declared > self.max_bytes:
-                    return JSONResponse(
-                        {
-                            "detail": (
-                                f"Request body too large "
-                                f"(max {self.max_bytes} bytes)."
-                            )
-                        },
-                        status_code=413,
-                    )
+            if raw is None:
+                # Chunked / streamed body on a body-bearing method:
+                # reject outright (411 Length Required). See class
+                # docstring for the DoS rationale.
+                return JSONResponse(
+                    {"detail": "Content-Length header is required."},
+                    status_code=411,
+                )
+            try:
+                declared = int(raw)
+            except ValueError:
+                return JSONResponse(
+                    {"detail": "Invalid Content-Length header."},
+                    status_code=400,
+                )
+            if declared > self.max_bytes:
+                return JSONResponse(
+                    {
+                        "detail": (
+                            f"Request body too large "
+                            f"(max {self.max_bytes} bytes)."
+                        )
+                    },
+                    status_code=413,
+                )
         return await call_next(request)
