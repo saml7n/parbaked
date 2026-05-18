@@ -347,7 +347,6 @@ class Parbaked:
             "╠" + "═" * width + "╣",
             "║  " + f"{'Sign up at:':<14}{signup_url}".ljust(width - 2) + "║",
             "║  " + f"{'Admin panel:':<14}{admin_url}".ljust(width - 2) + "║",
-            "║  " + f"{'Admin user:':<14}{'admin'}".ljust(width - 2) + "║",
         ]
         # In prod the admin password is exactly the env var the operator
         # set — printing it would just be noise (and a log-leak risk).

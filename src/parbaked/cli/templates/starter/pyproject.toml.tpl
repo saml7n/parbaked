@@ -4,5 +4,5 @@ version = "0.0.1"
 description = "{{APP_NAME}} — built with parbaked"
 requires-python = ">=3.11"
 dependencies = [
-    "parbaked>=0.9",
+    "parbaked=={{PARBAKED_VERSION}}",
 ]

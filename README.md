@@ -130,10 +130,26 @@ Then `gunicorn -k uvicorn.workers.UvicornWorker wsgi:app --workers 4`. See [AGEN
 
 ## Install
 
+The CLI is a uv tool (one-shot scaffold/dev/deploy):
+
 ```bash
-pip install parbaked
+uv tool install parbaked --prerelease=allow --refresh
+```
+
+`--prerelease=allow` is required while parbaked is on the **1.3 alpha** track (you'll get `1.3.0a*`). `--refresh` bypasses uv's index cache so you pick up a freshly published version immediately rather than the prior cached one.
+
+To pin a specific alpha:
+
+```bash
+uv tool install 'parbaked==1.3.0a2' --refresh
+```
+
+If you'd rather embed parbaked as a library dependency in an existing project:
+
+```bash
+uv add 'parbaked==1.3.0a2'
 # or
-uv add parbaked
+pip install 'parbaked==1.3.0a2'
 ```
 
 Requires Python 3.11+.

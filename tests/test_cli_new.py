@@ -20,7 +20,7 @@ runner = CliRunner()
 
 def test_new_creates_kernel_layout(tmp_path: Path) -> None:
     """v1.0 layout: ~7 files, no main.py / Dockerfile / fly.toml."""
-    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install"])
     assert result.exit_code == 0, result.output
     proj = tmp_path / "myapp"
     for name in (
@@ -40,7 +40,7 @@ def test_new_does_not_ship_deprecated_files(tmp_path: Path) -> None:
     """v1.0 #49 removes the files ``parbaked deploy`` now generates
     (#48) and the Jinja scaffolding (kernel runtime does signup/login
     via API; user picks their own UI story)."""
-    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install"])
     assert result.exit_code == 0, result.output
     proj = tmp_path / "myapp"
     for unwanted in (
@@ -62,7 +62,7 @@ def test_new_ships_web_index_html_placeholder(tmp_path: Path) -> None:
     """v1.3 #116: the starter scaffolds a vanilla web/index.html so the
     user has something to log into immediately. ~80 lines, inline CSS+JS,
     no Tailwind / React / build step. Placeholder, intentionally rough."""
-    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install"])
     assert result.exit_code == 0, result.output
     index = tmp_path / "myapp" / "web" / "index.html"
     assert index.exists(), "missing web/index.html"
@@ -90,7 +90,7 @@ def test_new_parbaked_toml_carries_frontend_block(tmp_path: Path) -> None:
     the kernel runtime mounts web/ at /. ``build_command`` stays
     commented for the placeholder; the user uncomments it when they
     swap in a real Vite / Next / Astro build."""
-    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install"])
     assert result.exit_code == 0, result.output
     body = (tmp_path / "myapp" / "parbaked.toml").read_text()
     assert "[frontend]" in body
@@ -106,7 +106,7 @@ def test_new_routes_directory_is_empty_for_user_code(tmp_path: Path) -> None:
     that path — the placeholder ``web/index.html`` is what users see.
     routes/ stays for the user's own additions. Auto-discovery skips
     ``__init__.py`` (starts with ``_``)."""
-    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install"])
     assert result.exit_code == 0, result.output
     routes_dir = tmp_path / "myapp" / "routes"
     assert routes_dir.is_dir()
@@ -119,7 +119,7 @@ def test_new_models_py_is_empty_with_guidance(tmp_path: Path) -> None:
     """models.py ships as a docstring-only file. Premature schema is
     worse than empty — the example in the docstring shows how to wire
     a side table keyed on ``users.id``."""
-    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install"])
     assert result.exit_code == 0, result.output
     body = (tmp_path / "myapp" / "models.py").read_text()
     # No code (just the docstring) — strip whitespace + the docstring
@@ -136,13 +136,18 @@ def test_new_models_py_is_empty_with_guidance(tmp_path: Path) -> None:
     assert "users.id" in body
 
 
-def test_new_pyproject_depends_only_on_parbaked(tmp_path: Path) -> None:
-    """Per v1.0 spec: the starter pyproject pulls in just ``parbaked``.
-    uvicorn is now in parbaked's own deps, so it transitively flows in."""
-    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+def test_new_pyproject_pins_parbaked_to_cli_version(tmp_path: Path) -> None:
+    """The starter pyproject pins ``parbaked==<self-version>`` so the
+    deployed image installs exactly the parbaked the CLI came from.
+    Loose ``>=`` previously meant Docker pulled the latest STABLE
+    (e.g. 1.2.0) while the CLI was on the alpha track — the deployed
+    app crashed on ``cannot import name 'get_session'``."""
+    from parbaked import __version__
+
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install"])
     assert result.exit_code == 0, result.output
     body = (tmp_path / "myapp" / "pyproject.toml").read_text()
-    assert 'parbaked>=' in body
+    assert f"parbaked=={__version__}" in body, body
     # The pre-v1.0 deps that have been removed
     for stale in ("uvicorn", "jinja2", "fastapi"):
         assert stale not in body.lower(), (
@@ -153,7 +158,7 @@ def test_new_pyproject_depends_only_on_parbaked(tmp_path: Path) -> None:
 def test_new_readme_is_terse(tmp_path: Path) -> None:
     """v1.0 README is ~10 lines — points at parbaked docs, doesn't
     duplicate them."""
-    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install"])
     assert result.exit_code == 0, result.output
     body = (tmp_path / "myapp" / "README.md").read_text()
     # Sanity: substitution happened
@@ -185,7 +190,7 @@ def test_new_substitutes_app_name(tmp_path: Path) -> None:
 def test_new_gitignore_excludes_build_dir_and_secrets(tmp_path: Path) -> None:
     """The .gitignore must exclude the .parbaked/ build cache (#48
     drops generated Dockerfile + fly.toml there) and the secrets file."""
-    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install"])
     assert result.exit_code == 0, result.output
     body = (tmp_path / "myapp" / ".gitignore").read_text()
     assert ".parbaked.json" in body
@@ -205,7 +210,7 @@ def test_new_refuses_to_overwrite_without_force(tmp_path: Path) -> None:
     target = tmp_path / "myapp"
     target.mkdir()
     (target / "important.txt").write_text("don't lose me")
-    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install"])
     assert result.exit_code == 1
     assert (target / "important.txt").exists()
 
@@ -215,7 +220,7 @@ def test_new_overwrites_with_force(tmp_path: Path) -> None:
     target.mkdir()
     (target / "stale.txt").write_text("old")
     result = runner.invoke(
-        cli_app, ["new", "myapp", "--parent", str(tmp_path), "--force"]
+        cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install", "--force"]
     )
     assert result.exit_code == 0, result.output
     assert not (target / "stale.txt").exists()

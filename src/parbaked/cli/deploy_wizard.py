@@ -16,7 +16,10 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
+import secrets
 import shutil
+import string
 import subprocess
 import sys
 import webbrowser
@@ -27,6 +30,15 @@ import typer
 
 STATE_DIR = Path(".parbaked")
 STATE_FILE = STATE_DIR / "deploy.json"
+
+# fly app names: lowercase letters, digits, dashes. Suffix length 5 gives
+# ~60 million combinations — comfortably collision-free for the indie
+# tier (single user, a few projects). Re-using the same project name
+# across machines re-rolls the suffix; the state file persists the chosen
+# name on first deploy so subsequent ``parbaked deploy`` runs land on the
+# same fly app.
+_SUFFIX_ALPHABET = string.ascii_lowercase + string.digits
+_SUFFIX_LEN = 5
 
 _INSTALL_HINTS = {
     "darwin": "brew install flyctl",
@@ -93,6 +105,44 @@ def already_onboarded() -> bool:
     second-and-onwards deploy is zero-prompt.
     """
     return bool(_load_state().get("fly_app_name"))
+
+
+def load_state() -> dict:
+    """Public read of ``.parbaked/deploy.json``. Returns ``{}`` if absent.
+
+    Other parts of parbaked (``deploy_gen``, ``destroy``) prefer the cached
+    fly app name from this state over re-deriving from ``parbaked.toml`` —
+    that's how the random-suffix slug survives across redeploys without
+    being re-rolled each time.
+    """
+    return _load_state()
+
+
+def _sanitise_base(base: str) -> str:
+    """Lowercase + dash-collapse a project name into fly's allowed alphabet."""
+    sanitised = re.sub(r"[^a-z0-9-]+", "-", base.lower()).strip("-")
+    return sanitised or "parbaked-app"
+
+
+def pick_fly_app_name(base: str) -> str:
+    """Return the cached fly app name from state, or generate a new one.
+
+    On first call (no state yet) builds ``<sanitised-base>-<5-char-suffix>``.
+    The 5-char random suffix is the parbaked-opinionated answer to fly's
+    *global* app-name uniqueness: common project names (``notepad``,
+    ``todo``, ``tasks``) are nearly always taken on fly's shared
+    namespace, and forcing the user to invent something unique on first
+    deploy is friction we should absorb.
+
+    On second-and-onwards calls (post-deploy state file exists) returns
+    the previously chosen name verbatim so ``parbaked deploy`` redeploys
+    to the same app.
+    """
+    cached = _load_state().get("fly_app_name")
+    if cached:
+        return cached
+    suffix = "".join(secrets.choice(_SUFFIX_ALPHABET) for _ in range(_SUFFIX_LEN))
+    return f"{_sanitise_base(base)}-{suffix}"
 
 
 def _step_install_flyctl() -> None:

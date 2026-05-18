@@ -123,11 +123,17 @@ def dev(
             # so editing parbaked.toml triggers a restart — the config
             # change shows up immediately, not "next time you ctrl-c".
             cmd.extend(["--reload-include", "*.py", "--reload-include", "parbaked.toml"])
-    if shutil.which("uvicorn") is None:
-        # Almost certainly running under uv — fall back to `uv run uvicorn`.
-        if shutil.which("uv") is None:
-            _require("uvicorn", "Install with: pip install uvicorn (or use uv)")
+    # Prefer ``uv run uvicorn`` when uv is on PATH. This pins uvicorn +
+    # parbaked to the project's pyproject.toml/.venv rather than whatever
+    # ``uvicorn`` happens to be first on $PATH — a half-broken system
+    # uvicorn (e.g. missing ``click``) used to trip parbaked dev because
+    # ``shutil.which("uvicorn")`` resolved to it. ``uv run`` auto-syncs
+    # the project venv on first run, so this is also the "post-clone,
+    # haven't run uv sync yet" recovery path.
+    if shutil.which("uv") is not None:
         cmd = ["uv", "run", *cmd]
+    elif shutil.which("uvicorn") is None:
+        _require("uvicorn", "Install with: pip install uvicorn (or use uv)")
     # Sync app_url to the bind port so the boot banner + magic-link emails
     # point at the actual server. Without this, `parbaked dev --port 8765`
     # would email links pointing at port 8000 (the config default), and the

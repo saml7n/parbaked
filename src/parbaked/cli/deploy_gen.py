@@ -103,8 +103,16 @@ def generate(target_dir: Path, config: ParbakedConfig) -> tuple[Path, Path]:
       with a Node build stage feeding the runtime stage.
     """
     target_dir.mkdir(parents=True, exist_ok=True)
+    # Prefer the fly app name cached by the wizard on first init — that's
+    # the random-suffix slug that survived fly's global namespace check.
+    # ``config.app_name`` is the user-facing project label and may collide
+    # globally; reading it here would regenerate fly.toml with the wrong
+    # ``app =`` value on every redeploy.
+    from parbaked.cli.deploy_wizard import load_state
+
+    fly_app_name = load_state().get("fly_app_name") or config.app_name
     mapping = {
-        "APP_NAME": config.app_name,
+        "APP_NAME": fly_app_name,
         "FLY_REGION": config.fly_region,
         "FLY_MAX_MACHINES": str(config.fly_max_machines),
         "FLY_MEMORY": config.fly_memory,

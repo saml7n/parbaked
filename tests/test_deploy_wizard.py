@@ -316,10 +316,15 @@ def test_new_with_deploy_runs_wizard(tmp_path: Path, monkeypatch) -> None:
     )
 
     result = runner.invoke(
-        cli_app, ["new", "myapp", "--parent", str(tmp_path), "--deploy"]
+        cli_app,
+        ["new", "myapp", "--parent", str(tmp_path), "--deploy", "--no-install"],
     )
     assert result.exit_code == 0, result.output
-    assert called["app_name"] == "myapp"
+    # Wizard receives ``<base>-<5char-suffix>`` so fly's global namespace
+    # collisions on common names (myapp / notepad / todo / …) don't
+    # trip the first deploy.
+    assert called["app_name"].startswith("myapp-")
+    assert len(called["app_name"]) == len("myapp-") + 5
     # Wizard ran from inside the new project dir so .parbaked/ lands there.
     assert called["cwd"] == "myapp"
 
@@ -358,7 +363,11 @@ def test_new_without_deploy_does_not_run_wizard(
 # -------------------- parbaked init --------------------
 
 
-def test_init_runs_wizard_from_existing_project(tmp_path: Path, monkeypatch) -> None:
+def test_init_runs_wizard_with_suffixed_app_name(tmp_path: Path, monkeypatch) -> None:
+    """First ``parbaked init`` derives a ``<sanitised-base>-<5char>`` fly
+    app name from ``app_name``. The 5-char suffix is parbaked's
+    opinionated answer to fly's global app-name namespace — common
+    project names are nearly always taken globally."""
     monkeypatch.chdir(tmp_path)
     (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
     called = {}
@@ -371,21 +380,24 @@ def test_init_runs_wizard_from_existing_project(tmp_path: Path, monkeypatch) -> 
     )
     result = runner.invoke(cli_app, ["init"])
     assert result.exit_code == 0, result.output
-    assert called["app_name"] == "myapp"
+    assert called["app_name"].startswith("myapp-")
+    # 5-char suffix from [a-z0-9].
+    suffix = called["app_name"][len("myapp-"):]
+    assert len(suffix) == 5
+    assert suffix.isalnum() and suffix.islower()
 
 
-def test_init_errors_without_parbaked_toml(tmp_path: Path, monkeypatch) -> None:
+def test_init_reuses_cached_app_name_from_state(tmp_path: Path, monkeypatch) -> None:
+    """Second ``parbaked init`` (state file present) re-uses the
+    previously chosen name — re-deploys hit the same fly app."""
     monkeypatch.chdir(tmp_path)
-    result = runner.invoke(cli_app, ["init"])
-    assert result.exit_code == 1
-    assert "parbaked.toml" in result.output
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    state_dir = tmp_path / ".parbaked"
+    state_dir.mkdir()
+    (state_dir / "deploy.json").write_text(
+        '{"fly_app_name": "myapp-abcde", "first_deploy_at": "x"}\n'
+    )
 
-
-def test_init_prompts_for_app_name_when_default(tmp_path: Path, monkeypatch) -> None:
-    """app_name='My App' (default) doesn't pass fly's lowercase-dashes
-    rule. The CLI must prompt instead of passing the default through."""
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / "parbaked.toml").write_text("# no app_name set\n")
     called = {}
 
     def fake_run_wizard(app_name, *, open_browser=False):
@@ -394,7 +406,13 @@ def test_init_prompts_for_app_name_when_default(tmp_path: Path, monkeypatch) -> 
     monkeypatch.setattr(
         "parbaked.cli.deploy_wizard.run_wizard", fake_run_wizard
     )
-    # Type the fly app name when prompted
-    result = runner.invoke(cli_app, ["init"], input="real-name\n")
+    result = runner.invoke(cli_app, ["init"])
     assert result.exit_code == 0, result.output
-    assert called["app_name"] == "real-name"
+    assert called["app_name"] == "myapp-abcde"
+
+
+def test_init_errors_without_parbaked_toml(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(cli_app, ["init"])
+    assert result.exit_code == 1
+    assert "parbaked.toml" in result.output

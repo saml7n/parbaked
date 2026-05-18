@@ -84,7 +84,39 @@ def _starter_templates_dir() -> Path:
 
 
 def _render_template(content: str, app_name: str) -> str:
-    return content.replace("{{APP_NAME}}", app_name)
+    return content.replace("{{APP_NAME}}", app_name).replace(
+        "{{PARBAKED_VERSION}}", __version__
+    )
+
+
+def _bootstrap_project_venv(target: Path) -> None:
+    """Run ``uv sync`` in the freshly-scaffolded project so the first
+    ``parbaked dev`` is instant and pins exactly the parbaked the CLI
+    came from (via the ``parbaked=={{PARBAKED_VERSION}}`` line written
+    into ``pyproject.toml``).
+
+    Silent when ``uv`` isn't on PATH — the user clearly installed
+    parbaked some other way; we surface a hint they can run later.
+    """
+    import subprocess as _sp
+
+    if shutil.which("uv") is None:
+        typer.echo(
+            "ℹ uv not found on PATH — skipping ``uv sync``. "
+            "Run ``uv sync`` (or ``pip install -e .``) "
+            f"in {target} before ``parbaked dev``."
+        )
+        return
+    typer.echo("Installing project dependencies (uv sync)…")
+    rc = _sp.run(["uv", "sync"], cwd=target, check=False).returncode
+    if rc != 0:
+        # Non-fatal — the scaffold is still on disk, the user can rerun.
+        typer.echo(
+            "⚠ uv sync failed. Scaffold is in place; "
+            f"run ``uv sync`` manually in {target} before ``parbaked dev``."
+        )
+        return
+    typer.echo("✓ dependencies installed")
 
 
 def _validate_app_name(name: str) -> None:
@@ -121,6 +153,14 @@ def new(
         False,
         "--open",
         help="With ``--deploy``: open the live URL when deploy completes.",
+    ),
+    no_install: bool = typer.Option(
+        False,
+        "--no-install",
+        help=(
+            "Don't run ``uv sync`` after scaffolding. Useful for offline "
+            "scaffolds or CI scenarios where you'll install separately."
+        ),
     ),
 ) -> None:
     """Scaffold a complete runnable PoC under PARENT/NAME.
@@ -183,17 +223,20 @@ def new(
 
     typer.echo(f"✓ created {target}")
 
+    if not no_install:
+        _bootstrap_project_venv(target)
+
     if deploy and not skip_onboarding:
         # Hand off to the onboarding wizard from inside the new project
         # dir so .parbaked/deploy.json + the generated build files land
         # next to parbaked.toml.
         import os as _os
 
-        from parbaked.cli.deploy_wizard import run_wizard
+        from parbaked.cli.deploy_wizard import pick_fly_app_name, run_wizard
         prev_cwd = Path.cwd()
         try:
             _os.chdir(target)
-            run_wizard(name, open_browser=open_browser)
+            run_wizard(pick_fly_app_name(name), open_browser=open_browser)
         finally:
             _os.chdir(prev_cwd)
         return
@@ -203,7 +246,7 @@ def new(
     typer.echo(f"  cd {name}")
     typer.echo("  parbaked dev")
     typer.echo("")
-    typer.echo("Open http://localhost:8000/auth/admin and sign in as `admin`")
+    typer.echo("Open http://localhost:8000/auth/admin and sign in")
     typer.echo("with the password from the terminal banner.")
     typer.echo("")
     typer.echo("Add routes in routes/. Add SQLModel tables in models.py.")
@@ -233,20 +276,14 @@ def init(
         )
         raise typer.Exit(1)
 
-    import re
-
-    from parbaked.cli.deploy_wizard import run_wizard
+    from parbaked.cli.deploy_wizard import pick_fly_app_name, run_wizard
     from parbaked.config import ParbakedConfig
 
     config = ParbakedConfig()
-    # fly app names accept lowercase, digits, dashes only. The default
-    # "My App" wouldn't pass — sanitize, and prompt if the result is the
-    # default placeholder ("my-app") so the user picks a real name.
-    candidate = re.sub(r"[^a-z0-9-]+", "-", config.app_name.lower()).strip("-")
-    if not candidate or candidate == "my-app":
-        candidate = typer.prompt(
-            "fly app name (lowercase letters/digits/dashes, globally unique)"
-        )
+    # First init: build a globally-unique fly app name from app_name +
+    # 5-char random suffix. Subsequent inits (state file present) re-use
+    # the cached name so the redeploy targets the same app.
+    candidate = pick_fly_app_name(config.app_name)
     run_wizard(candidate, open_browser=open_browser)
 
 
