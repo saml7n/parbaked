@@ -476,6 +476,306 @@ def test_wizard_reuses_parbaked_json_secrets_when_present(
             assert "dev-admin-from-local" not in tok
 
 
+# -------------------- #236: .env top-up --------------------
+
+
+def test_wizard_pushes_missing_parbaked_secrets_when_env_has_only_admin_email(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#236 CRITICAL regression.
+
+    Before the fix: a ``.env`` containing just ``PARBAKED_ADMIN_EMAIL``
+    short-circuited ``_step_push_secrets`` after pushing the email, and
+    the three required secrets (``JWT_SECRET``, ``APPROVAL_TOKEN_SECRET``,
+    ``ADMIN_PASSWORD``) were never set. ``PARBAKED_ENV=production`` is in
+    the generated fly.toml, so the first boot raised:
+
+        RuntimeError: parbaked refuses to start in production with
+        auto-generated secrets.
+
+    After the fix: the wizard parses the .env, identifies which
+    parbaked-required keys are missing, and pushes them in a *second*
+    ``fly secrets import`` call (stdin, never argv — #135). No mutation
+    of the user's .env on disk.
+    """
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    # Exact repro from the bug report: ``echo "PARBAKED_ADMIN_EMAIL=..." > .env``.
+    # ``admin_email`` ends up in config (pydantic-settings reads .env by
+    # default) so the mode-gate selects email-mode → password isn't
+    # required. But JWT + approval-token secrets ARE — and pre-fix they
+    # were silently skipped, which is exactly the boot failure in #236.
+    (tmp_path / ".env").write_text("PARBAKED_ADMIN_EMAIL=admin@x.com\n")
+
+    calls = []
+    stdin_payloads = []
+
+    def fake_run(cmd, *args, **kwargs):
+        calls.append(cmd)
+        stdin = kwargs.get("stdin")
+        if stdin is not None and hasattr(stdin, "read"):
+            stdin_payloads.append(stdin.read())
+        class _R:
+            returncode = 0
+            stdout = "user@example.com"
+            stderr = ""
+        return _R()
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
+
+    with patch("parbaked.cli.ops.deploy"):
+        deploy_wizard.run_wizard("myapp")
+
+    # Exactly TWO secrets imports: one for .env, one for the top-up.
+    secret_cmds = [c for c in calls if c[:3] == ["fly", "secrets", "import"]]
+    assert len(secret_cmds) == 2, (
+        f"expected two `fly secrets import` calls (one for .env, one for "
+        f"missing parbaked-required secrets); got {len(secret_cmds)}: "
+        f"{secret_cmds}"
+    )
+    # The second push carries the parbaked-required secrets on stdin.
+    assert len(stdin_payloads) == 2
+    top_up = stdin_payloads[1]
+    if isinstance(top_up, bytes):
+        top_up = top_up.decode()
+    assert "PARBAKED_JWT_SECRET=" in top_up, (
+        f"top-up payload missing JWT secret; payload was:\n{top_up}"
+    )
+    assert "PARBAKED_APPROVAL_TOKEN_SECRET=" in top_up
+    # Email mode (admin_email is in config via .env) → no admin_password.
+    assert "PARBAKED_ADMIN_PASSWORD" not in top_up
+    # The user's admin email was pushed via the first call, not the top-up.
+    assert "PARBAKED_ADMIN_EMAIL" not in top_up
+    # And `fly secrets set` must never appear (#135 argv-leak path).
+    assert not any(c[:3] == ["fly", "secrets", "set"] for c in calls)
+
+
+def test_wizard_pushes_admin_password_in_top_up_when_no_admin_email(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Password-mode variant of the #236 top-up: when the project has
+    no ``admin_email`` configured anywhere, ``PARBAKED_ADMIN_PASSWORD``
+    is also required and the top-up must include it.
+    """
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    # Some other PARBAKED_* var, but crucially NOT admin_email anywhere.
+    (tmp_path / ".env").write_text("PARBAKED_APP_URL=https://myapp.fly.dev\n")
+
+    stdin_payloads = []
+
+    def fake_run(cmd, *args, **kwargs):
+        stdin = kwargs.get("stdin")
+        if stdin is not None and hasattr(stdin, "read"):
+            stdin_payloads.append(stdin.read())
+        class _R:
+            returncode = 0
+            stdout = "user@example.com"
+            stderr = ""
+        return _R()
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
+
+    with patch("parbaked.cli.ops.deploy"):
+        deploy_wizard.run_wizard("myapp")
+
+    assert len(stdin_payloads) == 2
+    top_up = stdin_payloads[1]
+    if isinstance(top_up, bytes):
+        top_up = top_up.decode()
+    assert "PARBAKED_JWT_SECRET=" in top_up
+    assert "PARBAKED_APPROVAL_TOKEN_SECRET=" in top_up
+    # Password mode (no admin_email in config) → admin_password IS required.
+    assert "PARBAKED_ADMIN_PASSWORD=" in top_up
+
+
+def test_wizard_top_up_skips_admin_password_in_email_mode(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#236 + #130 interplay: email-mode projects only need JWT and
+    approval-token secrets topped up; the admin password is dead weight
+    when ``admin_email`` is configured.
+    """
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    # Email mode: admin_email present in parbaked.toml.
+    (tmp_path / "parbaked.toml").write_text(
+        'app_name = "myapp"\nadmin_email = "ops@example.com"\n'
+    )
+    (tmp_path / ".env").write_text("PARBAKED_ADMIN_EMAIL=ops@example.com\n")
+
+    calls = []
+    stdin_payloads = []
+
+    def fake_run(cmd, *args, **kwargs):
+        calls.append(cmd)
+        stdin = kwargs.get("stdin")
+        if stdin is not None and hasattr(stdin, "read"):
+            stdin_payloads.append(stdin.read())
+        class _R:
+            returncode = 0
+            stdout = "user@example.com"
+            stderr = ""
+        return _R()
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
+
+    with patch("parbaked.cli.ops.deploy"):
+        deploy_wizard.run_wizard("myapp")
+
+    secret_cmds = [c for c in calls if c[:3] == ["fly", "secrets", "import"]]
+    assert len(secret_cmds) == 2, secret_cmds
+    top_up = stdin_payloads[1]
+    if isinstance(top_up, bytes):
+        top_up = top_up.decode()
+    assert "PARBAKED_JWT_SECRET=" in top_up
+    assert "PARBAKED_APPROVAL_TOKEN_SECRET=" in top_up
+    # Email mode: don't push the password.
+    assert "PARBAKED_ADMIN_PASSWORD" not in top_up
+
+
+def test_wizard_doesnt_double_push_when_env_already_has_required_secrets(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """If the .env already carries the parbaked-required secrets there's
+    nothing to top up. The wizard should make exactly ONE
+    ``fly secrets import`` call.
+    """
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    (tmp_path / ".env").write_text(
+        "PARBAKED_JWT_SECRET=jwt-from-env\n"
+        "PARBAKED_APPROVAL_TOKEN_SECRET=approval-from-env\n"
+        "PARBAKED_ADMIN_PASSWORD=password-from-env\n"
+        "PARBAKED_ADMIN_EMAIL=admin@x.com\n"
+    )
+
+    calls = []
+
+    def fake_run(cmd, *args, **kwargs):
+        calls.append(cmd)
+        class _R:
+            returncode = 0
+            stdout = "user@example.com"
+            stderr = ""
+        return _R()
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
+
+    with patch("parbaked.cli.ops.deploy"):
+        deploy_wizard.run_wizard("myapp")
+
+    secret_cmds = [c for c in calls if c[:3] == ["fly", "secrets", "import"]]
+    assert len(secret_cmds) == 1, (
+        f"all required secrets already in .env — expected a single "
+        f"`fly secrets import`; got {len(secret_cmds)}: {secret_cmds}"
+    )
+
+
+def test_wizard_top_up_pulls_from_parbaked_json_when_env_partial(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Top-up should reuse values from ``.parbaked.json`` (the
+    auto-generated dev secrets from local ``parbaked dev`` runs) so
+    prod boots with the same secrets the user has been using locally —
+    matches the no-.env behaviour pinned by
+    ``test_wizard_reuses_parbaked_json_secrets_when_present``.
+    """
+    import json as _json
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    # Use a non-mode-influencing key so we exercise password-mode top-up
+    # (admin_password also pulled from .parbaked.json).
+    (tmp_path / ".env").write_text("PARBAKED_APP_URL=https://myapp.fly.dev\n")
+    (tmp_path / ".parbaked.json").write_text(_json.dumps({
+        "jwt_secret": "dev-jwt-from-local",
+        "approval_token_secret": "dev-approval-from-local",
+        "admin_password": "dev-admin-from-local",
+    }))
+
+    calls = []
+    stdin_payloads = []
+
+    def fake_run(cmd, *args, **kwargs):
+        calls.append(cmd)
+        stdin = kwargs.get("stdin")
+        if stdin is not None and hasattr(stdin, "read"):
+            stdin_payloads.append(stdin.read())
+        class _R:
+            returncode = 0
+            stdout = "user@example.com"
+            stderr = ""
+        return _R()
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
+
+    with patch("parbaked.cli.ops.deploy"):
+        deploy_wizard.run_wizard("myapp")
+
+    assert len(stdin_payloads) == 2
+    top_up = stdin_payloads[1]
+    if isinstance(top_up, bytes):
+        top_up = top_up.decode()
+    assert "PARBAKED_JWT_SECRET=dev-jwt-from-local" in top_up
+    assert "PARBAKED_APPROVAL_TOKEN_SECRET=dev-approval-from-local" in top_up
+    assert "PARBAKED_ADMIN_PASSWORD=dev-admin-from-local" in top_up
+    # And values never leak into argv.
+    for cmd in calls:
+        for tok in cmd:
+            assert "dev-jwt-from-local" not in tok
+            assert "dev-approval-from-local" not in tok
+            assert "dev-admin-from-local" not in tok
+
+
+def test_wizard_does_not_mutate_dotenv_on_disk(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The top-up writes to fly secrets only — never edits the user's
+    ``.env``. A wizard that quietly added generated secrets to .env
+    would risk those values being committed to a public repo.
+    """
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    env_path = tmp_path / ".env"
+    original = "PARBAKED_ADMIN_EMAIL=admin@x.com\n"
+    env_path.write_text(original)
+
+    def fake_run(cmd, *args, **kwargs):
+        # Drain any stdin so the temp file gets cleaned up cleanly.
+        stdin = kwargs.get("stdin")
+        if stdin is not None and hasattr(stdin, "read"):
+            stdin.read()
+        class _R:
+            returncode = 0
+            stdout = "user@example.com"
+            stderr = ""
+        return _R()
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
+
+    with patch("parbaked.cli.ops.deploy"):
+        deploy_wizard.run_wizard("myapp")
+
+    assert env_path.read_text() == original, (
+        ".env on disk was modified by the wizard — must remain "
+        "untouched so users don't accidentally commit generated secrets"
+    )
+
+
+def test_parse_env_keys_handles_comments_blanks_and_exports() -> None:
+    """``_parse_env_keys`` is deliberately lenient — pins the dialect
+    we accept so the missing-key calculation doesn't false-positive on
+    common .env quirks.
+    """
+    payload = (
+        "# a comment\n"
+        "\n"
+        "PARBAKED_JWT_SECRET=value\n"
+        "  PARBAKED_ADMIN_EMAIL  =  ops@x.com  \n"
+        "export PARBAKED_APPROVAL_TOKEN_SECRET=v2\n"
+        "INVALID_NO_EQUALS\n"
+        "=stray-leading-equals\n"
+    )
+    keys = deploy_wizard._parse_env_keys(payload)
+    assert "PARBAKED_JWT_SECRET" in keys
+    assert "PARBAKED_ADMIN_EMAIL" in keys
+    assert "PARBAKED_APPROVAL_TOKEN_SECRET" in keys
+    assert "INVALID_NO_EQUALS" not in keys
+
+
 # -------------------- parbaked new --deploy --------------------
 
 
