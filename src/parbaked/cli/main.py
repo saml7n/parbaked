@@ -39,6 +39,7 @@ app.command(name="tunnel", help="Expose localhost via a cloudflared quick tunnel
 app.command(name="deploy", help="Run `fly deploy`.")(ops.deploy)
 app.command(name="logs", help="Tail `fly logs`.")(ops.logs)
 app.command(name="secrets", help="Push .env entries to fly secrets.")(ops.secrets)
+app.command(name="destroy", help="Permanently destroy this project's fly.io app.")(ops.destroy)
 
 
 @app.command(name="eject", help="Export parbaked data + deploy files (off-board).")
