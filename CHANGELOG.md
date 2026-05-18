@@ -26,8 +26,17 @@ promises a CHANGELOG migration recipe for every breaking change.
   `[frontend] source_dir` exists but contains no `index.html`, so a
   vibe-coder who emptied `web/` by accident sees the misconfig at boot
   instead of chasing a phantom 404. Closes #171.
+- Admin dashboard rejected-users table now shows a `Rejected at` column
+  populated from `revoked_at` (the timestamp `reject` actually sets),
+  instead of `Approved` populated from `approved_at` (which was either
+  null or a stale pre-reject value). Closes #220.
 
 ### Changed
+- `create_app()` disables FastAPI's auto-generated `/docs` (Swagger UI)
+  and `/redoc` endpoints when `env=production`. `/openapi.json` is still
+  reachable in both envs — the OpenAPI contract is the API contract. The
+  HTML explorers leak the full route surface to anonymous viewers, so
+  they're dev-only. Part of #220.
 - `docs/data-format-guarantees.md`: the audit-event list now matches what
   the code emits — `password_reset.requested` corrected to
   `password_reset.request` (the docs had a trailing "d" that never

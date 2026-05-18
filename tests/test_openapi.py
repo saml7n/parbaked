@@ -49,15 +49,26 @@ def _isolated(tmp_path: Path, monkeypatch):
     runtime._reset_for_tests()
 
 
-def _build_app(tmp_path: Path, app_name: str = "Test App"):
+def _build_app(tmp_path: Path, app_name: str = "Test App", env: str = "development"):
     """Build a kernel app the same way ``parbaked dev`` does, but with
-    a known ``app_name`` so we can assert the OpenAPI title."""
+    a known ``app_name`` so we can assert the OpenAPI title.
+
+    ``env`` defaults to development so the existing tests keep their
+    relaxed prod-secret semantics. Tests that need production behaviour
+    (e.g. ``/docs`` disabled) pass ``env="production"``.
+    """
     from parbaked import ParbakedConfig
 
-    config = ParbakedConfig(
+    # Production mode is incompatible with admin_email + ConsoleEmail
+    # (Parbaked refuses to boot to avoid silent admin-mail misdelivery
+    # via stdout — see #194). The openapi/docs tests don't exercise
+    # any email path, so we just drop admin_email when building in
+    # production. ``http://`` app_urls only log a warning in prod, but
+    # https is closer to the production-typical config.
+    config_kwargs: dict = dict(
+        env=env,
         app_name=app_name,
-        app_url="http://testserver",
-        admin_email="admin@example.com",
+        app_url="https://testserver" if env == "production" else "http://testserver",
         jwt_secret="test-jwt-secret-at-least-32-bytes-long",
         approval_token_secret="test-approval-secret-at-least-32-bytes-long",
         # Loose so the rate-limit-headers test still gets headers before
@@ -66,6 +77,9 @@ def _build_app(tmp_path: Path, app_name: str = "Test App"):
         ratelimit_login="100/minute",
         ratelimit_global="10000/minute",
     )
+    if env != "production":
+        config_kwargs["admin_email"] = "admin@example.com"
+    config = ParbakedConfig(**config_kwargs)
     return runtime.create_app(
         config=config,
         secrets_file=tmp_path / ".parbaked.json",
@@ -169,6 +183,31 @@ def test_documented_error_responses_use_detail_shape(tmp_path: Path) -> None:
 
 
 # ----------------------------- rate-limit headers ---------------------------
+
+
+# ----------------------------- /docs gating (#220) ---------------------------
+
+
+def test_docs_endpoints_404_in_production(tmp_path: Path) -> None:
+    """``/docs`` + ``/redoc`` leak the full route surface to anonymous
+    viewers. Disabled in production (#220). Pin so a future refactor
+    doesn't accidentally re-enable them.
+    """
+    app = _build_app(tmp_path, env="production")
+    client = TestClient(app)
+    assert client.get("/docs").status_code == 404
+    assert client.get("/redoc").status_code == 404
+
+
+def test_docs_endpoints_200_in_development(tmp_path: Path) -> None:
+    """The flip side: dev gets both endpoints because the explorer-driven
+    iteration workflow depends on them. Without this, a future change
+    that disables docs unconditionally would silently break the
+    standard `parbaked dev` story."""
+    app = _build_app(tmp_path, env="development")
+    client = TestClient(app)
+    assert client.get("/docs").status_code == 200
+    assert client.get("/redoc").status_code == 200
 
 
 def test_signup_response_has_rate_limit_headers(tmp_path: Path) -> None:

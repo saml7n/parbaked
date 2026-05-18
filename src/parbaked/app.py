@@ -39,6 +39,7 @@ from parbaked.hooks import Hooks, UserCallback
 from parbaked.logging import configure_logging
 from parbaked.migrations import apply_migrations
 from parbaked.ratelimit import install_rate_limiting
+from parbaked.security_headers import add_security_headers
 
 _DEFAULT_SECRETS_PATH = Path(".parbaked.json")
 
@@ -237,6 +238,11 @@ class Parbaked:
                 "auto_migrate=False; schema migrations were NOT applied. "
                 "Run `parbaked admin migrate` to bring the DB up to date."
             )
+
+        # Defence-in-depth response headers for HTML pages (#200). Wired
+        # before the routers so it sits at the bottom of the middleware
+        # stack and stamps every HTML response on the way out.
+        add_security_headers(app)
 
         limiter = install_rate_limiting(app, self.config)
         app.include_router(
