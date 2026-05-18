@@ -174,6 +174,17 @@ class Parbaked:
         else:
             self.email = ConsoleEmail(config=self.config)
 
+        # One-shot greppable INFO line whenever Resend is the active
+        # transport (#225). The boot banner shows this visually too, but
+        # operators verifying a freshly-set ``PARBAKED_RESEND_KEY`` want a
+        # log line they can ``fly logs | grep resend`` against to confirm
+        # the switch actually took effect.
+        if isinstance(self.email, ResendEmail):
+            logging.getLogger("parbaked.email").info(
+                "Resend transport active, sending from %s",
+                self.config.effective_mail_from(),
+            )
+
         # ---- production-mode transport check ---------------------------
         # ``email_enabled`` flips True the moment ``admin_email`` is set,
         # even without ``resend_key``. In that state the signup / approval /
@@ -457,7 +468,13 @@ class Parbaked:
         elif isinstance(self.email, ConsoleEmail):
             email_status = "Console (printed below)"
         elif isinstance(self.email, ResendEmail):
-            email_status = f"Resend → {self.config.effective_mail_from()}"
+            # Flag the sandbox sender explicitly so an operator who left
+            # PARBAKED_MAIL_FROM unset realises mail is going out from
+            # Resend's shared onboarding address (#225). Easy to miss when
+            # the banner just says "Resend → onboarding@resend.dev".
+            mail_from = self.config.effective_mail_from()
+            sandbox_tag = " (sandbox sender)" if not self.config.mail_from else ""
+            email_status = f"Resend → {mail_from}{sandbox_tag}"
         else:
             email_status = type(self.email).__name__
 

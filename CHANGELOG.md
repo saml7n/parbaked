@@ -23,6 +23,15 @@ promises a CHANGELOG migration recipe for every breaking change.
   Closes part of #167.
 
 ### Fixed
+- Starter `web/index.html` signup + login forms now carry the standard
+  `autocomplete=` hints (`name`, `email`, `new-password`, `username`,
+  `current-password`) so 1Password / Bitwarden / Apple Keychain and the
+  browser's own "save password?" prompt fire reliably. Part of #225.
+- Failed signup / login responses (4xx) no longer leave an unhandled
+  promise rejection in the starter SPA — both handlers catch the
+  non-`ok` branch explicitly and surface the server detail inline, so
+  a typo'd password no longer prints a red `[ERROR]` in DevTools.
+  Part of #225.
 - `verify.fail` audit event is now actually emitted on bad/expired verify
   tokens (the docs promised it but the code only logged at `logger.info`).
   Closes #157.
@@ -55,6 +64,19 @@ promises a CHANGELOG migration recipe for every breaking change.
   populated from `revoked_at` (the timestamp `reject` actually sets),
   instead of `Approved` populated from `approved_at` (which was either
   null or a stale pre-reject value). Closes #220.
+
+### Added
+- `parbaked.email` logger now emits a one-shot `INFO` line on boot
+  whenever Resend is the active transport
+  (`Resend transport active, sending from <addr>`). The banner already
+  showed this visually; the log line is what `fly logs | grep resend`
+  hits when an operator's verifying that a freshly-set
+  `PARBAKED_RESEND_KEY` actually took effect. Part of #225.
+- Boot banner's `Email out:` line now flags the sandbox sender
+  explicitly when `PARBAKED_MAIL_FROM` is unset
+  (`Resend → onboarding@resend.dev (sandbox sender)`), so an operator
+  who skipped domain verification realises mail is going from
+  Resend's shared address. Part of #225.
 
 ### Changed
 - `create_app()` disables FastAPI's auto-generated `/docs` (Swagger UI)
