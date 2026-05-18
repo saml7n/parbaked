@@ -7,6 +7,7 @@ fiction without anyone noticing.
 
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from parbaked.auth.jwt import InvalidTokenError, create_jwt, decode_jwt
 from parbaked.auth.passwords import hash_password, verify_password
 
 DOC = Path(__file__).parent.parent / "docs" / "data-format-guarantees.md"
+SRC = Path(__file__).parent.parent / "src" / "parbaked"
 
 
 def test_doc_page_exists() -> None:
@@ -109,6 +111,12 @@ def test_doc_page_references_canonical_specs() -> None:
     "password_reset.request",
     "password_reset.fail",
     "password_reset.success",
+    "admin.login.success",
+    "admin.login.fail",
+    "admin.logout",
+    "admin.signin.request",
+    "admin.signin.success",
+    "admin.signin.fail",
 ])
 def test_doc_lists_documented_audit_events(expected_event: str) -> None:
     """If we add a new audit event we want to remember to document it
@@ -117,6 +125,100 @@ def test_doc_lists_documented_audit_events(expected_event: str) -> None:
     actually emits."""
     body = DOC.read_text()
     assert expected_event in body, f"audit event '{expected_event}' not documented"
+
+
+# ----- audit-event parity (#175) -----------------------------------------
+#
+# The parametrized test above pins specific event names, but it only fails
+# loudly in one direction (a documented event vanishing from the codebase
+# would only be caught by re-running individual emission tests, and an
+# undocumented new event slips through entirely). The two-way parity check
+# below closes that gap so the doc and the source can't drift independently.
+
+_EVENTS_LINE_RE = re.compile(
+    r"^- \*\*Events emitted:\*\*\s*(.+)$", re.MULTILINE
+)
+_BACKTICKED_RE = re.compile(r"`([a-zA-Z0-9_.]+)`")
+
+
+def _documented_audit_events() -> set[str]:
+    """Pull the canonical list off the ``- **Events emitted:**`` line.
+
+    Scoped to that single line (not the whole "Audit events" section)
+    because the section also backticks field names like ``event`` /
+    ``user_id`` / ``log_format`` / ``json`` that aren't event names.
+    Anything that needs to live on this line is, by definition, the
+    contract.
+    """
+    body = DOC.read_text()
+    match = _EVENTS_LINE_RE.search(body)
+    assert match, (
+        "Could not find '- **Events emitted:**' line in "
+        "docs/data-format-guarantees.md — the parity test relies on it"
+    )
+    return set(_BACKTICKED_RE.findall(match.group(1)))
+
+
+def _emitted_audit_events() -> set[str]:
+    """Walk ``src/parbaked/`` and return every literal first-arg string
+    passed to ``log_event(...)``.
+
+    Uses AST so it's resilient to whitespace/multiline formatting (most
+    of the codebase wraps these calls across several lines). Only string
+    literals are collected: f-strings or dynamic event names would slip
+    through silently — currently parbaked doesn't have any, but if that
+    changes the limitation should be revisited (see ``Edge cases`` in
+    issue #175).
+    """
+    names: set[str] = set()
+    for py_file in SRC.rglob("*.py"):
+        # ``src/`` is the source of truth for emission. Tests / examples /
+        # docs explicitly excluded (they may mention event names without
+        # emitting them).
+        tree = ast.parse(py_file.read_text(), filename=str(py_file))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "log_event"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                names.add(node.args[0].value)
+    return names
+
+
+def test_documented_audit_events_match_emitted_events() -> None:
+    """Strict two-way parity between the doc's event list and the
+    ``log_event(...)`` call sites in source (#175).
+
+    Fails with a clear diff in either direction:
+    - ``Events emitted but undocumented`` — new event added to source
+      without updating the stability contract on the doc page.
+    - ``Events documented but never emitted`` — doc lists an event that
+      no source call site actually fires (typo, deleted feature, etc.).
+
+    Catches the class of drift filed as #157 and #175. The test
+    ``test_doc_lists_documented_audit_events`` above remains for clarity
+    on which exact names are part of the contract.
+    """
+    documented = _documented_audit_events()
+    emitted = _emitted_audit_events()
+
+    missing_from_doc = emitted - documented
+    invented_by_doc = documented - emitted
+
+    assert not missing_from_doc, (
+        "Audit events emitted by source but not documented in "
+        f"docs/data-format-guarantees.md: {sorted(missing_from_doc)}. "
+        "Add them to the '- **Events emitted:**' line."
+    )
+    assert not invented_by_doc, (
+        "Audit events documented in docs/data-format-guarantees.md but "
+        f"never emitted by source: {sorted(invented_by_doc)}. "
+        "Either emit them via log_event(...) or remove from the doc."
+    )
 
 
 def test_doc_lists_users_table_columns_we_actually_ship() -> None:
