@@ -51,7 +51,7 @@ def test_session_jwt_cannot_be_replayed_as_approval_token() -> None:
     from parbaked.auth.jwt import create_jwt
 
     cfg = _cfg()
-    session_token = create_jwt(uuid4(), "e@e.e", "n", cfg)
+    session_token = create_jwt(uuid4(), cfg)
     with pytest.raises(InvalidApprovalToken):
         verify_approval_token(session_token, cfg)
 

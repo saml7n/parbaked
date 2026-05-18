@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import secrets as _secrets
+import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -38,6 +39,7 @@ from parbaked.hooks import Hooks, UserCallback
 from parbaked.logging import configure_logging
 from parbaked.migrations import apply_migrations
 from parbaked.ratelimit import install_rate_limiting
+from parbaked.security_headers import add_security_headers
 
 _DEFAULT_SECRETS_PATH = Path(".parbaked.json")
 
@@ -103,6 +105,7 @@ class Parbaked:
     ) -> None:
         self._secrets_file = Path(secrets_file)
         self._generated: list[str] = []  # which secrets we auto-generated this boot
+        self._from_disk: list[str] = []  # which secrets we loaded from .parbaked.json
 
         # ---- config -----------------------------------------------------
         self.config = config or ParbakedConfig()
@@ -170,6 +173,31 @@ class Parbaked:
         else:
             self.email = ConsoleEmail()
 
+        # ---- production-mode transport check ---------------------------
+        # ``email_enabled`` flips True the moment ``admin_email`` is set,
+        # even without ``resend_key``. In that state the signup / approval /
+        # password-reset paths all try to send mail — but the transport is
+        # ``ConsoleEmail``, which prints to stdout. On fly.io that stdout
+        # goes to the log pipeline, not the admin's inbox: silent
+        # misdelivery. Hard-fail the boot so the operator can't ship a
+        # production app that quietly drops admin mail. (#194)
+        if (
+            self.config.env == "production"
+            and self.config.admin_email
+            and isinstance(self.email, ConsoleEmail)
+        ):
+            raise RuntimeError(
+                "parbaked refuses to start in production with "
+                f"admin_email={self.config.admin_email} but no real email "
+                "transport configured. Verify / approval / password-reset "
+                "emails would be printed to stdout (e.g. fly logs) instead "
+                "of delivered.\n\n"
+                "Set PARBAKED_RESEND_KEY to a Resend API key (or pass a "
+                "custom EmailTransport via email=...) before booting.\n\n"
+                "Get a free key at https://resend.com/api-keys, or run "
+                "`parbaked email setup`."
+            )
+
         # ---- assemble ---------------------------------------------------
         self.templates = templates or Templates()
         self.hooks = Hooks(
@@ -211,6 +239,11 @@ class Parbaked:
                 "Run `parbaked admin migrate` to bring the DB up to date."
             )
 
+        # Defence-in-depth response headers for HTML pages (#200). Wired
+        # before the routers so it sits at the bottom of the middleware
+        # stack and stamps every HTML response on the way out.
+        add_security_headers(app)
+
         limiter = install_rate_limiting(app, self.config)
         app.include_router(
             build_auth_router(
@@ -249,6 +282,11 @@ class Parbaked:
 
     def _resolve_secret(self, key: str, stored: dict, length: int = 32) -> str:
         if value := stored.get(key):
+            # Persisted in .parbaked.json from a previous boot. Track so
+            # production-mode safety can refuse: prod secrets must come
+            # from env vars, not from a file that escapes alongside the
+            # build (see #195).
+            self._from_disk.append(key)
             return value
         value = _secrets.token_urlsafe(length)
         stored[key] = value
@@ -272,6 +310,21 @@ class Parbaked:
             self._secrets_file.write_text(json.dumps(data, indent=2) + "\n")
             with contextlib.suppress(OSError):
                 os.chmod(self._secrets_file, 0o600)
+            # POSIX mode bits don't apply on Windows — ``os.chmod`` only
+            # toggles the read-only bit there, leaving the file readable
+            # by any user on the box. Adding a Windows-specific ACL
+            # dependency (pywin32) just to plug this is overkill when
+            # the env-var path already sidesteps the cached file entirely.
+            # Log a one-shot warning so the operator knows. (#194)
+            if sys.platform == "win32":
+                logging.getLogger("parbaked").warning(
+                    "Secrets cached at %s — Windows ACLs are not set, "
+                    "so the file may be readable by other users on this "
+                    "machine. Consider setting PARBAKED_* secrets as env "
+                    "vars and deleting %s.",
+                    self._secrets_file,
+                    self._secrets_file,
+                )
 
     _PROD_SECRET_HINTS = {
         "jwt_secret": "PARBAKED_JWT_SECRET",
@@ -285,6 +338,12 @@ class Parbaked:
         Trip-wires:
         - any required secret was auto-generated → ``RuntimeError`` listing
           each unset env var with the exact ``openssl rand -hex 32`` command
+        - any required secret was loaded from ``.parbaked.json`` →
+          ``RuntimeError`` (#195). Persisted dev secrets defeat the
+          rotation story; in prod the contract is env vars only (fly
+          secrets / equivalent). The starter has no ``.dockerignore``, so
+          a leftover ``.parbaked.json`` ships inside the prod image and
+          silently authenticates prod traffic against dev-quality secrets.
         - more than one worker / instance detected → critical log warning
           (parbaked's in-memory rate limit + per-machine secret cache assume
           a single instance; the multi-instance failure mode is "users get
@@ -301,10 +360,10 @@ class Parbaked:
         # for credentials the running app would actually verify.
         # Admin mode is gated on admin_email, NOT email_enabled — same
         # fix as the login form (Devin Review on #180).
-        unsafe_generated = [
-            k for k in self._generated
-            if not (k == "admin_password" and bool(self.config.admin_email))
-        ]
+        def _is_unsafe(k: str) -> bool:
+            return not (k == "admin_password" and bool(self.config.admin_email))
+
+        unsafe_generated = [k for k in self._generated if _is_unsafe(k)]
         if unsafe_generated:
             cmds = "\n".join(
                 f"  export {self._PROD_SECRET_HINTS[k]}=$(openssl rand -hex 32)"
@@ -319,6 +378,30 @@ class Parbaked:
                 "across machines:\n\n"
                 f"{cmds}\n\n"
                 "Then redeploy."
+            )
+
+        # Persisted dev secrets (#195). A pre-existing .parbaked.json from a
+        # `parbaked dev` run hands the prod boot working secrets — so the
+        # auto-generation trip-wire above never fires, and the container
+        # ends up serving production traffic with dev-quality credentials.
+        # The prod contract is env vars only.
+        unsafe_persisted = [k for k in self._from_disk if _is_unsafe(k)]
+        if unsafe_persisted:
+            envs = ", ".join(
+                self._PROD_SECRET_HINTS[k]
+                for k in unsafe_persisted
+                if k in self._PROD_SECRET_HINTS
+            )
+            raise RuntimeError(
+                "parbaked refuses to start in production with secrets read "
+                f"from {self._secrets_file}. The following were loaded from "
+                f"disk this boot: {', '.join(unsafe_persisted)}.\n\n"
+                "Production deploys must set secrets via env vars (fly "
+                f"secrets / equivalent: {envs}). Persisted dev secrets "
+                "defeat the rotation story and silently authenticate prod "
+                "traffic with dev-quality credentials. Run `parbaked "
+                "secrets` (or `parbaked push-secrets`) and remove "
+                f"{self._secrets_file} before re-deploying."
             )
 
         # Multi-instance detection. We respect WEB_CONCURRENCY (Heroku/fly

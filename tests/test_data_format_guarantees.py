@@ -18,10 +18,35 @@ from parbaked.auth.jwt import InvalidTokenError, create_jwt, decode_jwt
 from parbaked.auth.passwords import hash_password, verify_password
 
 DOC = Path(__file__).parent.parent / "docs" / "data-format-guarantees.md"
+REPO_ROOT = Path(__file__).parent.parent
 
 
 def test_doc_page_exists() -> None:
     assert DOC.exists(), "docs/data-format-guarantees.md must be present"
+
+
+@pytest.mark.parametrize(
+    "doc_path",
+    [
+        "docs/data-format-guarantees.md",
+        "AGENTS.md",
+        "README.md",
+        "src/parbaked/cli/eject.py",
+        "src/parbaked/auth/tokens.py",
+    ],
+)
+@pytest.mark.parametrize("stale_token", ["admin-invite", "admin_invite"])
+def test_no_stale_admin_invite_references(doc_path: str, stale_token: str) -> None:
+    """The admin-invite/claim flow was retired in #130 (PR #180).
+
+    No live doc or code surface should still mention ``admin-invite`` or
+    ``admin_invite`` — neither as an audience string, an email-subjects
+    key, nor a CLI command. Catches the regression from #207.
+    """
+    body = (REPO_ROOT / doc_path).read_text()
+    assert stale_token not in body, (
+        f"{doc_path} still references {stale_token!r}; admin-invite was retired in #130"
+    )
 
 
 def test_doc_page_covers_required_sections() -> None:
@@ -53,18 +78,21 @@ def test_password_hash_matches_documented_format() -> None:
 def test_session_jwt_matches_documented_claims() -> None:
     """Docs commit to RFC 7519 JWT, HS256, with ``sub``/``iat``/``exp``
     claims. Decode-without-verification against a fresh token to pin
-    that promise."""
+    that promise — including the *negative* commitment that no other
+    claims (email, name, audience, …) ride along (#198)."""
     config = ParbakedConfig(jwt_secret="x" * 32)
     from uuid import uuid4
 
     user_id = uuid4()
-    token = create_jwt(user_id=user_id, email="a@b.com", name="A", config=config)
+    token = create_jwt(user_id=user_id, config=config)
 
     # Decode without verification first so we can inspect the raw claims.
     payload = jwt.decode(token, options={"verify_signature": False})
-    assert "sub" in payload
-    assert "iat" in payload
-    assert "exp" in payload
+    # The claim set is EXACTLY what the docs promise — nothing more.
+    assert set(payload.keys()) == {"sub", "iat", "exp"}, (
+        f"session JWT claim set drifted from docs/data-format-guarantees.md: "
+        f"{sorted(payload.keys())}"
+    )
     # sub is the UUID string (docs commitment).
     assert payload["sub"] == str(user_id)
 

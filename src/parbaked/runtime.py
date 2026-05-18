@@ -296,7 +296,33 @@ def create_app(
     # the table never exists. See issue #122.
     _autoload_consumer_models()
 
-    app = FastAPI()
+    # Set OpenAPI title/version/description from config + parbaked version
+    # so ``/openapi.json`` shows the consumer's app_name and the kernel
+    # version rather than FastAPI's default "FastAPI" / "0.1.0" (#186).
+    # Consumers wiring their own FastAPI() can still override at install
+    # time, but the create_app() path — which is what the docs steer
+    # everyone toward — gets a sensible OpenAPI banner for free.
+    #
+    # In production we also disable the auto-generated Swagger UI
+    # (``/docs``) and ReDoc (``/redoc``) endpoints (#220). They leak the
+    # full route surface (including admin routes) to anonymous viewers
+    # — not a hard CVE since the routes are still auth-gated, but a
+    # needless information disclosure. Dev still gets them so the
+    # explorer-driven workflow keeps working. ``/openapi.json`` stays
+    # reachable in both envs: the OpenAPI contract is the API contract,
+    # and existing tests/external clients depend on it.
+    from parbaked import __version__ as _pb_version
+    _is_prod = config.env == "production"
+    app = FastAPI(
+        title=config.app_name,
+        version=_pb_version,
+        description=(
+            f"{config.app_name} — API surface (auth, admin, user routes). "
+            f"Built on parbaked v{_pb_version}."
+        ),
+        docs_url=None if _is_prod else "/docs",
+        redoc_url=None if _is_prod else "/redoc",
+    )
     pb = Parbaked(app, config=config, **parbaked_kwargs)
     _active = pb
 
@@ -321,17 +347,21 @@ def _autoload_consumer_models() -> None:
     """Import ``models`` from cwd if it exists, so consumer SQLModel
     tables register with metadata before Parbaked's create_all runs.
 
-    Silent + best-effort: projects without a ``models.py`` (or with
-    import errors) keep working. Anyone with a model + a real syntax
-    error gets the failure at route-discovery time later, which
-    points at the right file.
+    No ``models.py`` / ``models/`` → silent no-op (truly nothing to
+    say). Otherwise the file exists and we MUST be able to import it,
+    or the consumer will hit ``no such table`` on first query — abort
+    boot with a clear, file-named ``RuntimeError`` instead, matching
+    ``_discover_routes``' contract for broken route files (#181).
     """
     import importlib
     import sys
     from pathlib import Path as _P
 
-    if not _P("models.py").exists() and not _P("models").is_dir():
+    models_file = _P("models.py")
+    models_pkg = _P("models")
+    if not models_file.exists() and not models_pkg.is_dir():
         return
+    offender = models_file if models_file.exists() else models_pkg
     # Make cwd importable in case the consumer's project isn't an
     # installed package.
     cwd = str(_P.cwd())
@@ -345,8 +375,14 @@ def _autoload_consumer_models() -> None:
     sys.modules.pop("models", None)
     try:
         importlib.import_module("models")
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("models autoload skipped: %s", exc)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Failed to import models file {offender}: {exc!r}. "
+            "Fix the import error above — leaving it in place would "
+            "let boot succeed but produce 'no such table' SQL errors "
+            "the first time a route queries a table this file should "
+            "have defined."
+        ) from exc
     finally:
         if added:
             with contextlib.suppress(ValueError):

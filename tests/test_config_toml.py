@@ -150,3 +150,61 @@ def test_dotenv_overrides_toml(tmp_path: Path) -> None:
     (tmp_path / ".env").write_text("PARBAKED_APP_NAME=FromDotenv\n")
     config = ParbakedConfig()
     assert config.app_name == "FromDotenv"
+
+
+# -------------------- #191: TOML typos refuse to boot --------------------
+
+
+def test_unknown_toml_key_raises(tmp_path: Path) -> None:
+    """An unknown top-level key in parbaked.toml fails fast at config
+    construction. Silently ignoring typos like ``app_nmae`` means the user's
+    setting never takes effect and they have no signal — flip the failure mode
+    to loud."""
+    _write_toml(tmp_path, 'app_nmae = "Bad"\n')
+    with pytest.raises(Exception) as exc_info:
+        ParbakedConfig()
+    msg = str(exc_info.value)
+    assert "app_nmae" in msg
+    # Surface a hint to the closest valid field so the fix is obvious.
+    assert "app_name" in msg
+
+
+def test_unknown_toml_key_alongside_valid_keys_still_raises(tmp_path: Path) -> None:
+    """An otherwise-fine TOML with one typo still refuses to boot — we don't
+    want the legitimate settings to mask the unknown key."""
+    _write_toml(
+        tmp_path,
+        'app_name = "Good"\nnot_a_real_setting = "ignored"\n',
+    )
+    with pytest.raises(Exception) as exc_info:
+        ParbakedConfig()
+    assert "not_a_real_setting" in str(exc_info.value)
+
+
+def test_unknown_env_var_is_still_ignored(tmp_path: Path, monkeypatch) -> None:
+    """Env vars share the parbaked namespace with fly/Docker/CI tooling, so
+    forbid-extras must NOT apply to them — only to the TOML source. A stray
+    ``PARBAKED_DEPLOY_BUILD_ID`` mustn't crash boot."""
+    monkeypatch.setenv("PARBAKED_DEPLOY_BUILD_ID", "abc123")
+    config = ParbakedConfig()
+    assert config.app_name == "My App"  # untouched default
+
+
+def test_nested_toml_blocks_still_load(tmp_path: Path) -> None:
+    """Strict mode must not reject the legitimate nested blocks
+    (``[email]``, ``[frontend]``) — these are top-level keys in the model
+    and the data should pass straight through."""
+    _write_toml(
+        tmp_path,
+        '\n'.join([
+            'app_name = "Nested"',
+            '[email.subjects]',
+            'user_verify = "Welcome to {app_name}"',
+            '[frontend]',
+            'source_dir = "web"',
+        ]),
+    )
+    config = ParbakedConfig()
+    assert config.app_name == "Nested"
+    assert config.email.subjects.user_verify == "Welcome to {app_name}"
+    assert config.frontend is not None and config.frontend.source_dir == "web"

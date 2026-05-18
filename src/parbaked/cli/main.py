@@ -12,8 +12,10 @@ Commands:
 
 from __future__ import annotations
 
+import contextlib
 import re
 import shutil
+import sys
 from importlib import resources
 from pathlib import Path
 
@@ -24,6 +26,40 @@ from parbaked.cli import ops
 from parbaked.cli.admin import admin_app
 from parbaked.cli.email import email_app
 from parbaked.cli.users import users_app
+
+
+def _ensure_utf8_stdout() -> None:
+    """Reconfigure stdout/stderr to UTF-8 on legacy Windows consoles.
+
+    The parbaked CLI prints Unicode glyphs (``✓``, ``✗``, ``⚠``, ``→``)
+    throughout its output. On Windows consoles that default to
+    ``cp1252`` these characters cause ``UnicodeEncodeError`` at write
+    time. Calling ``reconfigure(encoding="utf-8", errors="replace")``
+    on Python 3.7+ flips the stream to UTF-8 in place, fixes the crash,
+    and is a no-op on macOS/Linux where stdout is already UTF-8.
+
+    Wrapped in a defensive try/except because ``reconfigure`` is only
+    available on real ``TextIOWrapper`` streams — if stdout has been
+    redirected to e.g. a ``StringIO`` (in tests) the attribute is
+    missing, and we simply leave the stream as-is.
+
+    See issue #192.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        encoding = (getattr(stream, "encoding", None) or "").lower()
+        if encoding.replace("-", "") in {"utf8", ""}:
+            continue
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        # If reconfigure raises (rare — e.g. a detached console), give up
+        # silently rather than crash the CLI before it has even started.
+        with contextlib.suppress(OSError, ValueError):
+            reconfigure(encoding="utf-8", errors="replace")
+
+
+_ensure_utf8_stdout()
+
 
 app = typer.Typer(
     name="parbaked",
@@ -528,10 +564,26 @@ def mcp() -> None:
     """
     try:
         from parbaked.mcp.server import run as _run
-    except ImportError as exc:
-        typer.echo(f"✗ {exc}", err=True)
+    except ImportError:
+        typer.echo(
+            "✗ parbaked MCP server requires the optional 'mcp' extra.\n"
+            "  Install with: uv add 'parbaked[mcp]'\n"
+            "  Or, for a tool install: uv tool install 'parbaked[mcp]' --prerelease=allow",
+            err=True,
+        )
         raise typer.Exit(1) from None
-    _run()
+    try:
+        _run()
+    except ImportError:
+        # build_server() raises ImportError when ``mcp`` isn't installed
+        # — same friendly hint as the top-level import failure.
+        typer.echo(
+            "✗ parbaked MCP server requires the optional 'mcp' extra.\n"
+            "  Install with: uv add 'parbaked[mcp]'\n"
+            "  Or, for a tool install: uv tool install 'parbaked[mcp]' --prerelease=allow",
+            err=True,
+        )
+        raise typer.Exit(1) from None
 
 
 @app.command()
