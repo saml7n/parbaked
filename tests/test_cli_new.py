@@ -267,3 +267,41 @@ def test_new_overwrites_with_force(tmp_path: Path) -> None:
     assert not (target / "stale.txt").exists()
     # v1.3 layout: web/index.html is the user-visible signal "did this scaffold?"
     assert (target / "web" / "index.html").exists()
+
+
+def test_parbaked_new_produces_uv_lock(tmp_path: Path, monkeypatch) -> None:
+    """#158: scaffolded projects must ship with a ``uv.lock`` so the
+    generated Dockerfile's ``uv pip install --frozen`` has something to
+    pin against. ``_bootstrap_project_venv`` runs ``uv sync`` (which
+    writes the lock as a side effect) and falls back to ``uv lock`` if
+    the file is still missing.
+
+    We can't shell out to real ``uv`` from this test (slow, network),
+    so we stub ``subprocess.run`` to record the invocations and write a
+    plausible ``uv.lock`` on the ``uv lock`` call — and then assert the
+    file ends up on disk."""
+    from parbaked.cli import main as cli_main
+
+    calls: list[list[str]] = []
+
+    class _R:
+        returncode = 0
+
+    def fake_run(cmd, cwd=None, check=False, **kwargs):
+        calls.append(list(cmd))
+        # Simulate ``uv lock`` writing the file (and ``uv sync`` *not*
+        # writing it, to force the fallback path — belt-and-braces test).
+        if cmd[:2] == ["uv", "lock"] and cwd is not None:
+            (Path(cwd) / "uv.lock").write_text("# stub lock\n")
+        return _R()
+
+    monkeypatch.setattr(cli_main.shutil, "which", lambda _: "/usr/local/bin/uv")
+    monkeypatch.setattr("subprocess.run", fake_run)
+
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+
+    # Sanity: uv sync was called first.
+    assert calls and calls[0] == ["uv", "sync"]
+    # The lockfile ends up on disk (either via uv sync or the fallback).
+    assert (tmp_path / "myapp" / "uv.lock").exists()

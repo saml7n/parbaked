@@ -64,14 +64,18 @@ COPY {f.source_dir}/ ./
 RUN {f.build_command}
 
 # ── Runtime stage ────────────────────────────────────────────────────────
-FROM python:3.12-slim
+FROM ghcr.io/astral-sh/uv:python3.12-slim-bookworm
 
 WORKDIR /app
 
-# uv installs faster than pip. Single layer so source changes don't
-# bust the dep cache.
-COPY pyproject.toml ./
-RUN pip install --no-cache-dir uv && uv pip install --system --no-cache .
+# The uv base image bundles uv, so no `pip install uv` needed. Copy the
+# manifest + lockfile first as their own layer so editing source files
+# doesn't bust the dep cache. ``uv.lock*`` is a glob so the file is
+# optional (legacy projects without a lockfile still build); ``--frozen``
+# refuses to mutate the lock at build time, pinning the runtime image to
+# whatever versions `parbaked new`/`uv sync` resolved on disk (#158).
+COPY pyproject.toml uv.lock* ./
+RUN uv pip install --system --no-cache --frozen .
 
 COPY . .
 
@@ -156,7 +160,10 @@ def generate(target_dir: Path, config: ParbakedConfig) -> tuple[Path, Path]:
     if config.frontend and config.frontend.build_command:
         dockerfile_path.write_text(_render_multistage_dockerfile(config))
     else:
-        dockerfile_path.write_text(_render(_read_template("Dockerfile.tpl"), mapping))
+        # Backend-only Dockerfile has no ``{{...}}`` substitutions — it's
+        # a literal file shipped under deploy_templates/Dockerfile, so
+        # skip _render and copy the bytes through verbatim (#158).
+        dockerfile_path.write_text(_read_template("Dockerfile"))
 
     fly_toml_path = target_dir / "fly.toml"
     fly_toml_path.write_text(_render(_read_template("fly.toml.tpl"), mapping))

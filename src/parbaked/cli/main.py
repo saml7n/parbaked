@@ -99,6 +99,13 @@ def _bootstrap_project_venv(target: Path) -> None:
     came from (via the ``parbaked=={{PARBAKED_VERSION}}`` line written
     into ``pyproject.toml``).
 
+    Also runs ``uv lock`` to materialise ``uv.lock`` next to
+    ``pyproject.toml``. The generated Dockerfile (#158) does
+    ``uv pip install --frozen`` against the lockfile, so projects need
+    to *ship* with one — otherwise the first ``parbaked deploy`` would
+    silently float versions and reintroduce the "deploy broke on a
+    Tuesday because a transitive dep cut a release" footgun.
+
     Silent when ``uv`` isn't on PATH — the user clearly installed
     parbaked some other way; we surface a hint they can run later.
     """
@@ -120,6 +127,12 @@ def _bootstrap_project_venv(target: Path) -> None:
             f"run ``uv sync`` manually in {target} before ``parbaked dev``."
         )
         return
+    # Belt-and-braces: ``uv sync`` already writes uv.lock on a fresh
+    # project, but explicit ``uv lock`` makes the contract obvious and
+    # is a no-op when the lock is already in sync. Failure here is
+    # non-fatal — the project still works, just without a pinned lock.
+    if not (target / "uv.lock").exists():
+        _sp.run(["uv", "lock"], cwd=target, check=False)
     typer.echo("✓ dependencies installed")
 
 
