@@ -1,6 +1,6 @@
 # parbaked examples
 
-Runnable, version-pinned examples. Each file is a complete FastAPI app — copy, paste, run.
+Runnable examples. Each file is a complete FastAPI app — copy, paste, run.
 
 Run any of them with:
 

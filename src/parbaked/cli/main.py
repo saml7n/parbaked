@@ -2,8 +2,8 @@
 
 Commands:
 
-- ``parbaked new <name>`` — scaffold a complete runnable PoC (FastAPI +
-  Jinja templates + Parbaked, ready for ``parbaked dev``).
+- ``parbaked new <name>`` — scaffold a kernel-runtime PoC (parbaked.toml +
+  routes/ + models.py + vanilla-JS web/index.html, ready for ``parbaked dev``).
 - ``parbaked dev`` / ``tunnel`` / ``deploy`` / ``logs`` / ``secrets`` — dev
   and deploy entry points.
 - ``parbaked version`` — print the installed version.
@@ -25,18 +25,22 @@ from parbaked.cli.users import users_app
 
 app = typer.Typer(
     name="parbaked",
-    help="A par-baked starter for FastAPI PoC apps.",
+    help="Signup + admin approval + fly.io deploy for indie FastAPI PoCs. Agent-friendly.",
     add_completion=False,
     no_args_is_help=True,
 )
 app.add_typer(users_app, name="users", help="Inspect and manage users.")
-app.add_typer(admin_app, name="admin", help="Admin operations.")
+app.add_typer(
+    admin_app,
+    name="admin",
+    help="Manage the admin password, invite admins, run pending DB migrations.",
+)
 app.add_typer(email_app, name="email", help="Set up real email delivery.")
 
 # Cross-platform dev / deploy entry points — one path for every platform.
 app.command(name="dev", help="Run the app locally with uvicorn auto-reload.")(ops.dev)
 app.command(name="tunnel", help="Expose localhost via a cloudflared quick tunnel.")(ops.tunnel)
-app.command(name="deploy", help="Run `fly deploy`.")(ops.deploy)
+app.command(name="deploy")(ops.deploy)
 app.command(name="logs", help="Tail `fly logs`.")(ops.logs)
 app.command(name="secrets", help="Push .env entries to fly secrets.")(ops.secrets)
 app.command(name="destroy", help="Permanently destroy this project's fly.io app.")(ops.destroy)
@@ -57,7 +61,7 @@ def eject_cmd(
     doc — the contract every byte in the export is built against.
 
     Idempotent — running ``parbaked eject`` again replaces the prior
-    output directory. See #60 for the full design.
+    output directory.
     """
     from parbaked.cli.eject import eject as _eject
     from parbaked.config import ParbakedConfig
@@ -140,8 +144,8 @@ def new(
         "--deploy",
         help=(
             "After scaffolding, walk through the first-run fly.io onboarding "
-            "wizard (#82): install flyctl, sign in, claim the app, push "
-            "secrets, deploy. Use ``parbaked init`` from an existing project."
+            "wizard: install flyctl, sign in, claim the app, push secrets, "
+            "deploy. Use ``parbaked init`` from an existing project."
         ),
     ),
     skip_onboarding: bool = typer.Option(
@@ -165,12 +169,13 @@ def new(
 ) -> None:
     """Scaffold a complete runnable PoC under PARENT/NAME.
 
-    Creates a FastAPI app with parbaked already wired up, Jinja signup/login/dashboard
-    templates, and pyproject.toml. After running:
+    Creates a kernel-runtime project with ``parbaked.toml``, ``routes/``,
+    ``models.py``, a vanilla-JS ``web/index.html`` placeholder, and
+    ``pyproject.toml``. After running:
 
         cd NAME && parbaked dev
 
-    you'll have a working signup + admin approval flow at http://localhost:8000.
+    working signup + admin approval at http://localhost:8000.
     """
     _validate_app_name(name)
     target = (parent / name).resolve()
@@ -261,7 +266,7 @@ def init(
         help="Open the live URL in the browser once the deploy completes.",
     ),
 ) -> None:
-    """Walk through the first-run fly.io onboarding wizard (#82).
+    """Walk through the first-run fly.io onboarding wizard.
 
     Run this from inside an existing parbaked project that wasn't
     scaffolded with ``parbaked new --deploy``. The wizard detects
@@ -289,7 +294,7 @@ def init(
 
 @app.command()
 def mcp() -> None:
-    """Run the parbaked MCP server (AI tool surface, #81).
+    """Run the parbaked MCP server (AI tool surface).
 
     Speaks the Model Context Protocol over stdio so AI agents (Claude
     Desktop, Cursor, Codex, etc.) can scaffold, develop, and deploy a
