@@ -145,6 +145,19 @@ def test_add_route_refuses_overwrite(tmp_path: Path) -> None:
     assert result["ok"] is False
 
 
+def test_add_route_overwrite_error_mentions_user_path_not_filename(
+    tmp_path: Path,
+) -> None:
+    """#156: the root route collision used to leak ``routes/index.py``.
+    The error message should echo the path the caller supplied instead."""
+    (tmp_path / "parbaked.toml").write_text("")
+    mcp.tool_add_route("/")
+    result = mcp.tool_add_route("/")
+    assert result["ok"] is False
+    assert "'/'" in result["error"]
+    assert "routes/index.py" not in result["error"]
+
+
 def test_add_route_nested_path(tmp_path: Path) -> None:
     (tmp_path / "parbaked.toml").write_text("")
     result = mcp.tool_add_route("/api/users")
@@ -289,6 +302,22 @@ def test_add_model_accepts_real_annotations(tmp_path: Path) -> None:
 # -------------------- users_list / users_approve --------------------
 
 
+def test_users_list_friendly_error_when_db_not_initialised(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#154: a scaffolded-but-never-run project has no ``users`` table.
+    The raw SQLAlchemy ``OperationalError`` used to leak through to the
+    MCP client — surface a friendly hint instead."""
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    result = mcp.tool_users_list()
+    assert result["ok"] is False
+    assert "not initialized" in result["error"]
+
+
 def test_users_list_returns_structured_rows(tmp_path: Path, monkeypatch) -> None:
     _make_project(tmp_path)
     # Seed a signup via the kernel
@@ -383,6 +412,52 @@ def test_deploy_status_handles_corrupt_state(tmp_path: Path) -> None:
     result = mcp.tool_deploy_status()
     assert result["ok"] is True
     assert result["deployed"] is False
+
+
+# -------------------- dev --------------------
+
+
+class _FakeProc:
+    def __init__(self, *_a, **_kw):
+        self.pid = 4242
+
+
+def test_dev_prefers_uv_run_when_uv_on_path(tmp_path: Path, monkeypatch) -> None:
+    """#143: ``tool_dev`` must mirror ``parbaked dev`` and prefix
+    ``uv run`` when uv is on PATH, so uvicorn resolves against the
+    project venv instead of whatever happens to be first on $PATH."""
+    (tmp_path / "parbaked.toml").write_text("")
+    captured: dict[str, list[str]] = {}
+
+    def fake_popen(cmd, *_a, **_kw):
+        captured["cmd"] = cmd
+        return _FakeProc()
+
+    monkeypatch.setattr(mcp.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(mcp.shutil, "which", lambda b: f"/usr/local/bin/{b}")
+
+    result = mcp.tool_dev(port=8001)
+    assert result["ok"] is True
+    assert captured["cmd"][:3] == ["uv", "run", "uvicorn"]
+
+
+def test_dev_falls_back_to_bare_uvicorn_without_uv(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """No uv on PATH → invoke ``uvicorn`` directly, like before."""
+    (tmp_path / "parbaked.toml").write_text("")
+    captured: dict[str, list[str]] = {}
+
+    def fake_popen(cmd, *_a, **_kw):
+        captured["cmd"] = cmd
+        return _FakeProc()
+
+    monkeypatch.setattr(mcp.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(mcp.shutil, "which", lambda _b: None)
+
+    result = mcp.tool_dev(port=8001)
+    assert result["ok"] is True
+    assert captured["cmd"][0] == "uvicorn"
 
 
 # -------------------- deploy --------------------

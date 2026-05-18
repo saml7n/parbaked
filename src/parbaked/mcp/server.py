@@ -25,6 +25,7 @@ import importlib.util
 import json
 import keyword
 import os
+import shutil
 import subprocess
 import textwrap
 from pathlib import Path
@@ -104,7 +105,11 @@ def tool_add_route(
     http_method: str = "get",
 ) -> dict[str, Any]:
     """Create a routes/*.py file from ``path``. The handler body is a
-    placeholder the agent fills in by editing the file."""
+    placeholder the agent fills in by editing the file.
+
+    Supported methods: GET, POST, PUT, PATCH, DELETE (OPTIONS / HEAD are
+    derived automatically by FastAPI).
+    """
     if not _in_parbaked_project():
         return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
     if not path.startswith("/"):
@@ -137,7 +142,7 @@ def tool_add_route(
         }
 
     if rel.exists():
-        return {"ok": False, "error": f"{rel} already exists"}
+        return {"ok": False, "error": f"a route already exists at {path!r}"}
 
     rel.parent.mkdir(parents=True, exist_ok=True)
 
@@ -280,13 +285,27 @@ def tool_users_list() -> dict[str, Any]:
     but skips the formatted text — returns the same data raw."""
     if not _in_parbaked_project():
         return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+    from sqlalchemy.exc import OperationalError
     from sqlmodel import select
 
     from parbaked.auth.models import User
     from parbaked.cli._db import open_session
 
     session = next(open_session())
-    rows = session.exec(select(User).order_by(User.created_at.desc())).all()
+    try:
+        rows = session.exec(select(User).order_by(User.created_at.desc())).all()
+    except OperationalError as exc:
+        # Fresh project that's never been booted has no schema yet —
+        # surface a friendly hint instead of a raw SQLAlchemy traceback.
+        if "no such table" in str(exc).lower():
+            return {
+                "ok": False,
+                "error": (
+                    "users table not initialized — run `parbaked dev` once "
+                    "to apply migrations"
+                ),
+            }
+        raise
     return {
         "ok": True,
         "users": [
@@ -400,9 +419,16 @@ def tool_dev(port: int = 8000) -> dict[str, Any]:
     log_path = Path(".parbaked/dev.log")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_file = log_path.open("a")
+    cmd = ["uvicorn", "parbaked.runtime:create_app", "--factory",
+           "--port", str(port), "--host", "127.0.0.1", "--reload"]
+    # Mirror `parbaked dev` (cli/ops.py): prefer `uv run uvicorn` so we
+    # pin to the project pyproject + auto-recover from "no .venv yet"
+    # rather than launching whatever ``uvicorn`` happens to be first on
+    # $PATH.
+    if shutil.which("uv") is not None:
+        cmd = ["uv", "run", *cmd]
     proc = subprocess.Popen(
-        ["uvicorn", "parbaked.runtime:create_app", "--factory",
-         "--port", str(port), "--host", "127.0.0.1", "--reload"],
+        cmd,
         stdout=log_file,
         stderr=subprocess.STDOUT,
         env={**os.environ, "PARBAKED_APP_URL": f"http://localhost:{port}"},
