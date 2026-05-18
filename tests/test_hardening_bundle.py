@@ -209,7 +209,6 @@ def test_body_limit_rejects_post_without_content_length() -> None:
     must be rejected with 411 — otherwise an attacker bypasses the 8KB
     cap entirely. Devin Review on #167 / #210.
     """
-    import httpx
     client = _app_with_body_limit()
     # Build a raw request with no Content-Length. httpx's `content=` accepts
     # a generator, which signals chunked transfer (no Content-Length).
