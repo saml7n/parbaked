@@ -53,18 +53,21 @@ def test_password_hash_matches_documented_format() -> None:
 def test_session_jwt_matches_documented_claims() -> None:
     """Docs commit to RFC 7519 JWT, HS256, with ``sub``/``iat``/``exp``
     claims. Decode-without-verification against a fresh token to pin
-    that promise."""
+    that promise — including the *negative* commitment that no other
+    claims (email, name, audience, …) ride along (#198)."""
     config = ParbakedConfig(jwt_secret="x" * 32)
     from uuid import uuid4
 
     user_id = uuid4()
-    token = create_jwt(user_id=user_id, email="a@b.com", name="A", config=config)
+    token = create_jwt(user_id=user_id, config=config)
 
     # Decode without verification first so we can inspect the raw claims.
     payload = jwt.decode(token, options={"verify_signature": False})
-    assert "sub" in payload
-    assert "iat" in payload
-    assert "exp" in payload
+    # The claim set is EXACTLY what the docs promise — nothing more.
+    assert set(payload.keys()) == {"sub", "iat", "exp"}, (
+        f"session JWT claim set drifted from docs/data-format-guarantees.md: "
+        f"{sorted(payload.keys())}"
+    )
     # sub is the UUID string (docs commitment).
     assert payload["sub"] == str(user_id)
 

@@ -557,7 +557,7 @@ def build_auth_router(
                 status_code=status.HTTP_403_FORBIDDEN, detail="Account not active"
             )
 
-        token = create_jwt(user.id, user.email, user.name, config)
+        token = create_jwt(user.id, config)
         log_event("login.success", user_id=str(user.id), email=user.email, ip=ip)
         return LoginResponse(
             token=token,
