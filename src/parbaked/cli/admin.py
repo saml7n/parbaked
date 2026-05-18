@@ -47,43 +47,49 @@ def reset_password(
     typer.echo("Restart your app (or set PARBAKED_ADMIN_PASSWORD) for the change to take effect.")
 
 
-@admin_app.command("invite")
-def invite(
-    email_addr: str = typer.Argument(
-        ..., metavar="EMAIL", help="Email of the new admin to invite"
-    ),
-) -> None:
-    """Send a one-time admin-invite link to EMAIL.
+@admin_app.command("signin")
+def signin() -> None:
+    """Print a one-time admin sign-in URL — break-glass recovery.
 
-    Useful for bootstrapping the first admin without going through the
-    dashboard, or for inviting a co-founder from the terminal. With the
-    ConsoleEmail transport (dev), the claim URL is printed below.
+    Mints a short-lived ``parbaked-admin-signin`` token using the
+    project's local JWT secret and prints the URL. Visiting it sets
+    the admin session cookie and lands on the dashboard.
+
+    Two intended uses:
+
+    - **Local dev** with a real ``admin_email`` set but no Resend
+      transport — the magic link normally prints to stdout, but if
+      you've lost the terminal you can re-mint one here.
+    - **Production recovery** when the admin inbox is unreachable
+      (DNS broke, Resend bouncing, you lost access). Shell into the
+      machine — ``fly ssh console -C "parbaked admin signin"`` —
+      print a URL, click it, you're in. Shell access IS the recovery
+      path; there is no shadow password.
+
+    The token uses the configured secret so it's verifiable by the
+    running app without any additional state.
     """
-    from sqlalchemy import create_engine
-    from sqlmodel import Session
-
-    from parbaked.auth.service import invite_admin
-    from parbaked.cli._db import load_config, make_email_transport
-    from parbaked.email.templates import Templates
+    from parbaked.auth.tokens import create_admin_signin_token
+    from parbaked.cli._db import load_config
 
     config = load_config()
-    transport = make_email_transport(config)
-    engine = create_engine(
-        config.database_url,
-        connect_args={"check_same_thread": False}
-        if config.database_url.startswith("sqlite")
-        else {},
-    )
-    with Session(engine) as session:
-        _, claim_url = invite_admin(
-            email_addr,
-            session,
-            config=config,
-            email=transport,
-            templates=Templates(),
+    if not config.effective_approval_secret():
+        typer.echo(
+            "✗ No JWT / approval-token secret configured. Set "
+            "PARBAKED_JWT_SECRET (or PARBAKED_APPROVAL_TOKEN_SECRET) "
+            "and try again.",
+            err=True,
         )
-    typer.echo(f"✓ admin invite sent to {email_addr}")
-    typer.echo(f"  claim URL: {claim_url}")
+        raise typer.Exit(1)
+
+    token = create_admin_signin_token(config)
+    base = config.app_url.rstrip("/")
+    url = f"{base}/auth/admin/signin/{token}"
+    typer.echo("One-time admin sign-in URL (valid 15 minutes):")
+    typer.echo("")
+    typer.echo(f"    {url}")
+    typer.echo("")
+    typer.echo("Open it in your browser to land directly in the dashboard.")
 
 
 @admin_app.command("migrate")

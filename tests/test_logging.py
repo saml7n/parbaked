@@ -28,7 +28,7 @@ def setup(tmp_path: Path):
         approval_token_secret="x" * 32,
     )
     app = FastAPI()
-    Parbaked(
+    pb = Parbaked(
         app,
         config=config,
         secrets_file=tmp_path / ".parbaked.json",
@@ -37,7 +37,7 @@ def setup(tmp_path: Path):
         email=ConsoleEmail(buffer=buf),
         banner=False,
     )
-    return TestClient(app), buf
+    return TestClient(app), buf, pb
 
 
 def _verify_path(buf: StringIO) -> str:
@@ -60,7 +60,7 @@ def _events(caplog) -> list[dict]:
 
 
 def test_signup_emits_audit_event(setup, caplog) -> None:
-    client, _ = setup
+    client, _, _ = setup
     with caplog.at_level(logging.INFO, logger="parbaked.audit"):
         client.post(
             "/auth/signup",
@@ -75,7 +75,7 @@ def test_signup_emits_audit_event(setup, caplog) -> None:
 
 
 def test_verify_emits_audit_event(setup, caplog) -> None:
-    client, buf = setup
+    client, buf, _ = setup
     client.post(
         "/auth/signup",
         json={"email": "a@example.com", "name": "A", "password": "longenoughpassword"},
@@ -94,7 +94,7 @@ def test_verify_failure_emits_audit_event(setup, caplog) -> None:
     to `verify.fail` — this regression test ensures we don't break that
     contract again (#157).
     """
-    client, _ = setup
+    client, _, _ = setup
     with caplog.at_level(logging.INFO, logger="parbaked.audit"):
         r = client.get("/auth/verify/not-a-real-token")
     assert r.status_code == 400
@@ -107,7 +107,7 @@ def test_verify_failure_emits_audit_event(setup, caplog) -> None:
 
 
 def test_login_success_emits_audit_event(setup, caplog) -> None:
-    client, buf = setup
+    client, buf, pb = setup
     client.post(
         "/auth/signup",
         json={"email": "a@example.com", "name": "A", "password": "longenoughpassword"},
@@ -116,9 +116,11 @@ def test_login_success_emits_audit_event(setup, caplog) -> None:
     show = client.get(_verify_path(buf))
     assert show.status_code == 200
 
-    # Approve via dashboard — sign in as admin first
-    from tests._admin_helpers import admin_login, admin_post
-    admin_login(client)
+    # Approve via dashboard — drop a session cookie directly since
+    # admin_email is set, the login form is the email-mode magic-link form
+    # (#130) and password-login won't work.
+    from tests._admin_helpers import admin_force_session, admin_post
+    admin_force_session(client, pb.config)
     body = buf.getvalue()
     user_id_match = re.search(r"/auth/admin/([0-9a-f-]{36})/approve", body)
     if user_id_match is None:
@@ -138,7 +140,7 @@ def test_login_success_emits_audit_event(setup, caplog) -> None:
 
 
 def test_login_failure_emits_audit_event(setup, caplog) -> None:
-    client, _ = setup
+    client, _, _ = setup
     with caplog.at_level(logging.INFO, logger="parbaked.audit"):
         r = client.post(
             "/auth/login",
@@ -153,7 +155,7 @@ def test_login_failure_emits_audit_event(setup, caplog) -> None:
 
 
 def test_login_unverified_emits_typed_failure(setup, caplog) -> None:
-    client, _ = setup
+    client, _, _ = setup
     client.post(
         "/auth/signup",
         json={"email": "a@example.com", "name": "A", "password": "longenoughpassword"},

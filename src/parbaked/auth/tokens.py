@@ -6,8 +6,8 @@ Five audiences:
 - ``parbaked-verify`` — user clicks the link confirming they own the address
 - ``parbaked-admin-session`` — cookie issued by the admin login form
 - ``parbaked-password-reset`` — user clicks the reset link from forgot-password
-- ``parbaked-admin-invite`` — admin invite claim link (single-use, bound to
-  the invitee's current password_hash)
+- ``parbaked-admin-signin`` — admin clicks the sign-in magic link sent to the
+  configured ``admin_email`` in email mode (#130)
 
 Audience-scoping means a session JWT can never be replayed as a magic link, an
 approval link can never verify an email, and so on.
@@ -28,7 +28,13 @@ _AUDIENCE = "parbaked-approval"
 _VERIFY_AUDIENCE = "parbaked-verify"
 _ADMIN_SESSION_AUDIENCE = "parbaked-admin-session"
 _PASSWORD_RESET_AUDIENCE = "parbaked-password-reset"
-_ADMIN_INVITE_AUDIENCE = "parbaked-admin-invite"
+_ADMIN_SIGNIN_AUDIENCE = "parbaked-admin-signin"
+
+# Admin sign-in magic links are short-lived by design — the admin clicks
+# through within a few minutes, and the shorter the TTL the smaller the
+# window for a stolen-inbox replay attack. 15 minutes matches the GitHub
+# / Vercel / Fly sign-in-link convention.
+_ADMIN_SIGNIN_TTL_MINUTES = 15
 
 
 class InvalidApprovalToken(Exception):
@@ -49,6 +55,16 @@ class InvalidPasswordResetToken(Exception):
     "Already-used" applies because each token is bound to the user's current
     ``password_hash`` — once the password changes, every outstanding reset
     link for that account fails validation. (Same defence Django uses.)
+    """
+
+
+class InvalidAdminSigninToken(Exception):
+    """Raised when an admin sign-in magic link is forged, malformed, or expired.
+
+    Admin sign-in tokens are emitted by ``POST /auth/admin/login`` in email
+    mode (#130). The admin clicks the link from their inbox; the GET route
+    verifies the token, sets the admin session cookie, and redirects to
+    the dashboard.
     """
 
 
@@ -154,6 +170,51 @@ def verify_admin_session_token(token: str, config: ParbakedConfig) -> None:
         raise InvalidAdminSession(str(exc)) from exc
 
 
+def create_admin_signin_token(
+    config: ParbakedConfig, ttl_minutes: int = _ADMIN_SIGNIN_TTL_MINUTES
+) -> str:
+    """Mint a one-shot admin sign-in magic link (#130).
+
+    Sent to ``config.admin_email`` in email mode after the operator submits
+    their address on the admin login form. Clicking the link verifies the
+    token, sets the admin session cookie, and redirects to the dashboard.
+    Short TTL on purpose — see module docstring.
+
+    The token has no ``sub`` claim because there's only one admin in
+    parbaked. The audience alone gates use: anyone reading the admin
+    inbox who clicks the link within the TTL becomes admin.
+    """
+    secret = config.effective_approval_secret()
+    if not secret:
+        raise RuntimeError(
+            "Cannot sign admin signin token: set PARBAKED_APPROVAL_TOKEN_SECRET "
+            "(or PARBAKED_JWT_SECRET as a fallback)."
+        )
+    payload = {
+        "sub": "admin",
+        "aud": _ADMIN_SIGNIN_AUDIENCE,
+        "iat": datetime.now(UTC),
+        "exp": datetime.now(UTC) + timedelta(minutes=ttl_minutes),
+    }
+    return jwt.encode(payload, secret, algorithm="HS256")
+
+
+def verify_admin_signin_token(token: str, config: ParbakedConfig) -> None:
+    """Validate an admin sign-in magic link.
+
+    Raises :class:`InvalidAdminSigninToken` if the signature is bad, the
+    token is expired, or it doesn't carry the admin-signin audience. On
+    success returns ``None`` — the caller mints the session cookie.
+    """
+    secret = config.effective_approval_secret()
+    try:
+        jwt.decode(
+            token, secret, algorithms=["HS256"], audience=_ADMIN_SIGNIN_AUDIENCE
+        )
+    except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
+        raise InvalidAdminSigninToken(str(exc)) from exc
+
+
 def _hash_fingerprint(password_hash: str) -> str:
     """Stable, opaque marker for the user's current credential.
 
@@ -212,59 +273,3 @@ def verify_password_reset_token(
         return UUID(payload["sub"])
     except (KeyError, ValueError) as exc:
         raise InvalidPasswordResetToken("Missing or malformed subject") from exc
-
-
-class InvalidAdminInviteToken(Exception):
-    """Raised when an admin invite link is forged, expired, or already-used.
-
-    "Already-used" applies because the token is bound to a fingerprint of
-    the target user's current ``password_hash`` (same defence as the
-    password-reset flow #7). Once the invitee sets a password, the hash
-    changes and every outstanding invite link for that account expires.
-    """
-
-
-def create_admin_invite_token(
-    user_id: UUID, password_hash: str, config: ParbakedConfig, ttl_hours: int = 24
-) -> str:
-    """Mint a one-shot admin-invite link.
-
-    Used to onboard a new admin from the dashboard "Invite admin" button
-    or from ``parbaked admin invite <email>``. The token is bound to the
-    invitee's current (probably empty) password_hash via the same
-    fingerprint trick the password-reset flow uses — claiming the invite
-    rotates the hash and invalidates any duplicate outstanding links.
-    """
-    secret = config.effective_approval_secret()
-    if not secret:
-        raise RuntimeError(
-            "Cannot sign admin invite token: set PARBAKED_APPROVAL_TOKEN_SECRET "
-            "(or PARBAKED_JWT_SECRET as a fallback)."
-        )
-    payload = {
-        "sub": str(user_id),
-        "aud": _ADMIN_INVITE_AUDIENCE,
-        "fp": _hash_fingerprint(password_hash),
-        "iat": datetime.now(UTC),
-        "exp": datetime.now(UTC) + timedelta(hours=ttl_hours),
-    }
-    return jwt.encode(payload, secret, algorithm="HS256")
-
-
-def verify_admin_invite_token(
-    token: str, password_hash: str, config: ParbakedConfig
-) -> UUID:
-    """Validate an admin invite against the user's current password_hash."""
-    secret = config.effective_approval_secret()
-    try:
-        payload = jwt.decode(
-            token, secret, algorithms=["HS256"], audience=_ADMIN_INVITE_AUDIENCE
-        )
-    except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
-        raise InvalidAdminInviteToken(str(exc)) from exc
-    if payload.get("fp") != _hash_fingerprint(password_hash):
-        raise InvalidAdminInviteToken("Invite already used or expired.")
-    try:
-        return UUID(payload["sub"])
-    except (KeyError, ValueError) as exc:
-        raise InvalidAdminInviteToken("Missing or malformed subject") from exc

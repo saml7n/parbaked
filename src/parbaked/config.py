@@ -83,7 +83,7 @@ class EmailSubjects(BaseModel):
 
     * ``{app_name}`` — always available.
     * ``{user_name}`` — where a ``User`` is in scope (every template
-      except ``admin_invite`` exposes this).
+      except ``admin_signin`` exposes this).
     * ``{user_email}`` — only in ``admin_approval_request``.
 
     Unknown placeholders are left intact rather than crashing, so a typo
@@ -95,7 +95,7 @@ class EmailSubjects(BaseModel):
     user_rejected: str | None = None
     admin_approval_request: str | None = None
     password_reset: str | None = None
-    admin_invite: str | None = None
+    admin_signin: str | None = None
 
 
 class _EmailConfig(BaseModel):

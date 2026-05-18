@@ -17,6 +17,8 @@ parbaked dev
 
 `parbaked new` scaffolds the project and runs `uv sync` so the first `parbaked dev` is instant. Open `http://localhost:8000/auth/admin` and paste the password from the terminal banner. The admin dashboard, signup/login REST API, and rate-limit middleware are already wired. Drop more `.py` files in `routes/` and they auto-mount.
 
+Once you set `PARBAKED_ADMIN_EMAIL`, the admin login form switches to a one-time magic-link flow that mails sign-in links to that inbox — no shared password to remember. See [Admin auth](#admin-auth).
+
 You now have a working PoC with:
 
 - Signup + login + JWT sessions
@@ -110,8 +112,8 @@ Everything has sensible defaults. Set in `parbaked.toml` (non-secret) or via `PA
 |---|---|---|
 | `PARBAKED_JWT_SECRET` | *(auto-generated)* | Session-token signing key. Required in prod. |
 | `PARBAKED_APPROVAL_TOKEN_SECRET` | *(auto-generated)* | Magic-link signing key. Required in prod. |
-| `PARBAKED_ADMIN_PASSWORD` | *(auto-generated)* | Dashboard login password (the form asks for a password only). |
-| `PARBAKED_ADMIN_EMAIL` | unset | Where signup-approval emails go (dashboard works without this). |
+| `PARBAKED_ADMIN_PASSWORD` | *(auto-generated)* | Dashboard login password (no-email mode only — see [Admin auth](#admin-auth)). Ignored when `PARBAKED_ADMIN_EMAIL` is set. |
+| `PARBAKED_ADMIN_EMAIL` | unset | The admin's email address. When set, the admin login form switches to a one-time magic-link flow AND signup-approval emails go to this inbox. |
 | `PARBAKED_APP_NAME` | `"My App"` | Used in email subjects. |
 | `PARBAKED_APP_URL` | `http://localhost:8000` | Public URL for magic links. |
 | `PARBAKED_RESEND_KEY` | — | Set this to send real email via Resend. Unset → emails print to stdout. Get a free key (no card) at <https://resend.com/api-keys> or run `parbaked email setup`. |
@@ -121,6 +123,27 @@ Everything has sensible defaults. Set in `parbaked.toml` (non-secret) or via `PA
 | `PARBAKED_DATABASE_URL` | `sqlite:///./parbaked.db` | SQLite-only. Standard SQLAlchemy URL. |
 
 Auto-generated secrets get persisted to `.parbaked.json` (chmod 600). In production, set them as env vars instead.
+
+## Admin auth
+
+parbaked has one admin. There are two ways to sign them in, picked per-mode (no hybrids):
+
+- **Email mode** (`PARBAKED_ADMIN_EMAIL` is set) — the admin login form asks for the admin email. Submitting the matching address mails a 15-minute magic link to that inbox. Click → admin session cookie set → dashboard. The admin password is unused. Approve / reject buttons in the approval emails still work as before.
+- **No-email mode** (`PARBAKED_ADMIN_EMAIL` is unset) — the form asks for the shared `PARBAKED_ADMIN_PASSWORD` (printed in the boot banner in dev, set as a fly secret in prod). No magic links because there's no transport.
+
+Flipping modes is a single env var: add `PARBAKED_ADMIN_EMAIL` and restart — the login form changes on next boot. No DB migration.
+
+When the admin inbox is unreachable (DNS broke, Resend bouncing, you lost access), shell into the deployment and run `parbaked admin signin`. It prints a one-time signed URL using the local JWT secret:
+
+```bash
+# locally
+parbaked admin signin
+
+# in prod
+fly ssh console -C "parbaked admin signin"
+```
+
+Shell access IS the recovery path; there is no shadow password.
 
 ## Security posture
 

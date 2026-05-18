@@ -20,9 +20,35 @@ from tests._admin_helpers import admin_login, admin_post
 def setup(tmp_path: Path):
     from parbaked import ParbakedConfig
 
-    # admin_email present → email-enabled mode (#74). The unverified-hidden
-    # test below depends on the verify step existing; without admin_email
-    # parbaked auto-verifies at signup and the distinction collapses.
+    # No-email mode (Path A in #130): admin_email unset, login form is the
+    # shared-password form. Most tests in this module exercise the
+    # password-login + dashboard flow. The one test that needs the verify
+    # step (test_admin_dashboard_hides_unverified_users) uses its own
+    # email-mode fixture below.
+    config = ParbakedConfig()
+    app = FastAPI()
+    pb = Parbaked(
+        app,
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        admin_password="testadminpass",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    return TestClient(app), pb
+
+
+@pytest.fixture
+def setup_email_mode(tmp_path: Path):
+    """Email-mode variant of :func:`setup` for tests that need
+    ``email_enabled=True`` (and therefore the verify step to exist).
+    Uses :func:`admin_force_session` to plant the session cookie since
+    the login form in email mode sends a magic link rather than
+    accepting a password.
+    """
+    from parbaked import ParbakedConfig
+
     config = ParbakedConfig(admin_email="admin@example.com")
     app = FastAPI()
     pb = Parbaked(
@@ -197,14 +223,20 @@ def test_admin_can_reject_pending_user(setup) -> None:
     assert login.status_code == 403
 
 
-def test_admin_dashboard_hides_unverified_users(setup) -> None:
+def test_admin_dashboard_hides_unverified_users(setup_email_mode) -> None:
     """Bot signups (unverified) should NOT clutter the admin queue.
 
     The whole point of the verification step is to keep noise out of the
     pending list. Unverified users only appear as a count in the header.
+
+    Uses :func:`setup_email_mode` because the verify step only exists
+    when ``config.email_enabled`` — in no-email mode signups are auto-
+    verified at row insert and the unverified bucket would always be 0.
     """
-    client, _ = setup
-    _sign_in(client)
+    from tests._admin_helpers import admin_force_session
+
+    client, pb = setup_email_mode
+    admin_force_session(client, pb.config)
 
     for email in ("a@example.com", "b@example.com", "c@example.com"):
         client.post(

@@ -33,7 +33,7 @@ from parbaked.auth.models import User, UserStatus
 from parbaked.email import ConsoleEmail
 from parbaked.email.templates import (
     render_admin_approval_request,
-    render_admin_invite,
+    render_admin_signin,
     render_password_reset_email,
     render_user_approved,
     render_user_rejected,
@@ -135,7 +135,7 @@ def test_email_subjects_default_unchanged_when_no_override() -> None:
     assert cfg.email.subjects.user_rejected is None
     assert cfg.email.subjects.admin_approval_request is None
     assert cfg.email.subjects.password_reset is None
-    assert cfg.email.subjects.admin_invite is None
+    assert cfg.email.subjects.admin_signin is None
 
     user = _user()
     assert (
@@ -155,9 +155,14 @@ def test_email_subjects_default_unchanged_when_no_override() -> None:
         render_password_reset_email(user, "https://x/reset", cfg).subject
         == "[TestApp] Reset your password"
     )
+    # admin_signin is admin_email-gated; set it before rendering.
+    cfg_signin = ParbakedConfig(
+        app_name="TestApp",
+        admin_email="admin@example.com",
+    )
     assert (
-        render_admin_invite(user, "https://x/claim", cfg).subject
-        == "[TestApp] You're invited to admin TestApp"
+        render_admin_signin("https://x/signin", cfg_signin).subject
+        == "[TestApp] Sign in to admin"
     )
 
 

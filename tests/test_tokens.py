@@ -59,3 +59,99 @@ def test_session_jwt_cannot_be_replayed_as_approval_token() -> None:
 def test_garbled_token_is_rejected() -> None:
     with pytest.raises(InvalidApprovalToken):
         verify_approval_token("not-a-real-token", _cfg())
+
+
+# -------------------- admin-signin audience (#130) --------------------
+
+
+def test_admin_signin_token_roundtrip() -> None:
+    from parbaked.auth.tokens import (
+        create_admin_signin_token,
+        verify_admin_signin_token,
+    )
+
+    cfg = _cfg()
+    token = create_admin_signin_token(cfg)
+    # No raise = valid
+    verify_admin_signin_token(token, cfg)
+
+
+def test_admin_signin_token_signed_with_other_secret_is_rejected() -> None:
+    from parbaked.auth.tokens import (
+        InvalidAdminSigninToken,
+        create_admin_signin_token,
+        verify_admin_signin_token,
+    )
+
+    cfg1 = _cfg(approval_token_secret="signin-secret-padded-to-32-bytes-aaa")
+    cfg2 = _cfg(approval_token_secret="signin-secret-padded-to-32-bytes-bbb")
+    token = create_admin_signin_token(cfg1)
+    with pytest.raises(InvalidAdminSigninToken):
+        verify_admin_signin_token(token, cfg2)
+
+
+def test_admin_signin_token_cannot_be_replayed_as_approval() -> None:
+    """Audience isolation: a signin token must not pass approval verify."""
+    from parbaked.auth.tokens import create_admin_signin_token
+
+    cfg = _cfg()
+    token = create_admin_signin_token(cfg)
+    with pytest.raises(InvalidApprovalToken):
+        verify_approval_token(token, cfg)
+
+
+def test_approval_token_cannot_be_replayed_as_admin_signin() -> None:
+    from uuid import uuid4
+
+    from parbaked.auth.tokens import (
+        InvalidAdminSigninToken,
+        verify_admin_signin_token,
+    )
+
+    cfg = _cfg()
+    approval = create_approval_token(uuid4(), "approve", cfg)
+    with pytest.raises(InvalidAdminSigninToken):
+        verify_admin_signin_token(approval, cfg)
+
+
+def test_admin_session_cannot_be_replayed_as_admin_signin() -> None:
+    """The cookie-session token shares no audience with the magic
+    sign-in token. Forging one from the other must fail.
+    """
+    from parbaked.auth.tokens import (
+        InvalidAdminSigninToken,
+        create_admin_session_token,
+        verify_admin_signin_token,
+    )
+
+    cfg = _cfg()
+    session = create_admin_session_token(cfg)
+    with pytest.raises(InvalidAdminSigninToken):
+        verify_admin_signin_token(session, cfg)
+
+
+def test_admin_signin_garbled_token_is_rejected() -> None:
+    from parbaked.auth.tokens import (
+        InvalidAdminSigninToken,
+        verify_admin_signin_token,
+    )
+
+    with pytest.raises(InvalidAdminSigninToken):
+        verify_admin_signin_token("garbled.not.a.jwt", _cfg())
+
+
+def test_admin_signin_expired_token_is_rejected() -> None:
+    """0-minute TTL → token is already expired by the time it's signed."""
+    import time
+
+    from parbaked.auth.tokens import (
+        InvalidAdminSigninToken,
+        create_admin_signin_token,
+        verify_admin_signin_token,
+    )
+
+    cfg = _cfg()
+    token = create_admin_signin_token(cfg, ttl_minutes=0)
+    time.sleep(0.01)  # JWT exp resolution is whole seconds; nudge past it
+    with pytest.raises(InvalidAdminSigninToken):
+        verify_admin_signin_token(token, cfg)

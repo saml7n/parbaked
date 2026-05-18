@@ -1,7 +1,19 @@
 """Test helpers for admin endpoints with CSRF.
 
-The admin POSTs (login, logout, approve, reject) require ``_csrf`` since
+Admin POSTs (login, logout, approve, reject) require ``_csrf`` since
 #39. These helpers wrap the GET-then-POST dance so tests stay readable.
+
+Two sign-in helpers, one per #130 mode:
+
+- :func:`admin_login` — POSTs the password to ``/auth/admin/login``.
+  Use when the test runs against a config that's in *no-email mode*
+  (i.e. ``admin_email`` is unset).
+- :func:`admin_force_session` — drops a valid session cookie straight
+  into the client's cookie jar by minting a signed token with the
+  test's secret. Use when the test runs against a config that's in
+  *email mode* but you don't need to exercise the magic-link flow —
+  e.g. you're testing approve/reject side-effects, hook firing, audit
+  events, anything downstream of "the admin is signed in".
 """
 
 from __future__ import annotations
@@ -17,7 +29,11 @@ def _csrf(client: TestClient) -> str:
 
 
 def admin_login(client: TestClient, password: str = "testadmin"):
-    """Log in as the admin. Returns the login POST response.
+    """Log in as the admin via the password form. Returns the POST response.
+
+    Only works in no-email mode (admin_email unset). In email mode the
+    form is a single email field that sends a magic link, so password
+    login is a 422. Use :func:`admin_force_session` instead.
 
     On success the client now has both a valid session cookie and a
     fresh CSRF cookie. Caller can then admin_post() any mutating route.
@@ -29,6 +45,23 @@ def admin_login(client: TestClient, password: str = "testadmin"):
         follow_redirects=False,
     )
     return r
+
+
+def admin_force_session(client: TestClient, config) -> None:
+    """Drop a valid admin session cookie into the client without logging in.
+
+    Mints a signed ``parbaked-admin-session`` JWT using the same secret
+    the running app verifies against, and also plants the CSRF cookie
+    so subsequent admin_post() calls work. Used by tests that need an
+    authenticated admin in #130 email mode (where the password login
+    form is gone) without exercising the magic-link round-trip.
+    """
+    from parbaked.auth.tokens import create_admin_session_token
+
+    token = create_admin_session_token(config)
+    client.cookies.set("parbaked_admin_session", token, path="/auth/admin")
+    # GET the dashboard once so the server plants a fresh CSRF cookie.
+    client.get("/auth/admin")
 
 
 def admin_post(client: TestClient, url: str, data: dict | None = None):

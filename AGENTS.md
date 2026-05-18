@@ -64,11 +64,32 @@ The kernel runtime mounts these without you doing anything:
 - `GET /auth/approve/{token}` / `GET /auth/reject/{token}` — admin magic links from the approval email.
 - `POST /auth/forgot-password` — always 202 (no email enumeration); emails a reset link if the address is on file.
 - `GET /auth/reset/{token}` / `POST /auth/reset/{token}` — set a new password; token bound to current `password_hash` so it's single-use.
-- `GET /auth/admin/login` / `POST /auth/admin/login` — admin sign-in form, sets a signed HttpOnly cookie (12h).
-- `GET /auth/admin` — pending / active / rejected dashboard, gated by the admin cookie. Includes Suspend / Restore buttons + an "Invite another admin" form.
-- `POST /auth/admin/invite` — CSRF-protected; sends an admin-claim magic link.
+- `GET /auth/admin/login` / `POST /auth/admin/login` — admin sign-in form. Per-mode: in **email mode** (`PARBAKED_ADMIN_EMAIL` set) the form asks for the admin email and submitting the matching address sends a 15-minute magic link to that inbox. In **no-email mode** the form asks for the shared `PARBAKED_ADMIN_PASSWORD`. Either way a signed HttpOnly session cookie (12h) is set on success.
+- `GET /auth/admin/signin/{token}` — landing route for the email-mode magic link; verifies the token, sets the session cookie, redirects to `/auth/admin`.
+- `GET /auth/admin` — pending / active / rejected dashboard, gated by the admin cookie. Includes Suspend / Restore buttons.
 - `POST /auth/admin/logout` — clears the cookie.
 - `GET /health` — uptime probe.
+
+## Admin
+
+parbaked has **one admin**. There are two ways to sign them in, picked per-mode (no hybrids):
+
+- **Email mode** — `PARBAKED_ADMIN_EMAIL` is set. The login form asks for the admin email; submitting the matching address mails a 15-minute magic link to that inbox. Clicking the link drops the admin session cookie and lands on the dashboard. **Your inbox is your admin badge.**
+- **No-email mode** — `PARBAKED_ADMIN_EMAIL` is unset. The login form asks for the shared `PARBAKED_ADMIN_PASSWORD` printed in the boot banner. **The printed password is your admin badge.**
+
+Flipping modes is a single env var: add `PARBAKED_ADMIN_EMAIL` and restart, the login form changes on next boot. No DB migration. No state to clean up.
+
+In email mode `PARBAKED_ADMIN_PASSWORD` is unused — the wizard skips it when pushing fly secrets and the production-mode boot check doesn't trip on it.
+
+**Break-glass** when the admin inbox is unreachable: shell into the deployment and run `parbaked admin signin`. It prints a one-time signed URL using the local JWT secret — open it in your browser and you're in. Shell access IS the recovery path; there is no shadow password.
+
+```bash
+# locally
+parbaked admin signin
+
+# in prod
+fly ssh console -C "parbaked admin signin"
+```
 
 ## Configuration
 
@@ -88,8 +109,8 @@ Use `parbaked.toml` for non-secret config (app_name, app_url, rate-limit tuning,
 |---|---|
 | `PARBAKED_JWT_SECRET` | Session-token signing key. Auto-generated in dev; **set explicitly in prod**. |
 | `PARBAKED_APPROVAL_TOKEN_SECRET` | Magic-link signing key. Auto-generated; set in prod. |
-| `PARBAKED_ADMIN_PASSWORD` | Dashboard login password. Auto-generated; set in prod. |
-| `PARBAKED_ADMIN_EMAIL` | Where signup-approval emails are sent. Dashboard works without this. |
+| `PARBAKED_ADMIN_PASSWORD` | Dashboard login password (no-email mode only). Auto-generated; set in prod when no `PARBAKED_ADMIN_EMAIL` is configured. Ignored in email mode. |
+| `PARBAKED_ADMIN_EMAIL` | The admin's email address. When set: signup-approval emails go here AND the admin login form switches to a magic-link flow that sends one-time sign-in links to this inbox. |
 | `PARBAKED_APP_URL` | Public base URL — used to build magic-link URLs. |
 | `PARBAKED_ENV` | Set to `production` and parbaked refuses to boot with auto-generated secrets, warns on `WEB_CONCURRENCY > 1`, suppresses the admin password in the banner. Default `development`. |
 

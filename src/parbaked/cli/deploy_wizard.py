@@ -210,7 +210,33 @@ def _step_launch(app_name: str) -> None:
     typer.echo(f"✓ fly app `{app_name}` claimed")
 
 
-_PROD_SECRETS = ("jwt_secret", "approval_token_secret", "admin_password")
+_PROD_SECRETS_ALL = ("jwt_secret", "approval_token_secret", "admin_password")
+# In email mode (#130) the admin password is dead weight — the sign-in
+# magic link from the admin inbox is the credential. Don't push the
+# auto-generated dev password to fly secrets in that case; an env var
+# whose value is never read just clutters the secrets list and
+# misleads anyone diagnosing later.
+_PROD_SECRETS_EMAIL_MODE = ("jwt_secret", "approval_token_secret")
+
+
+def _select_prod_secrets() -> tuple[str, ...]:
+    """Return the secret keys to push, dropping ``admin_password`` in email mode.
+
+    Mode gate is exclusively ``admin_email`` — not ``email_enabled``.
+    ``email_enabled`` is True whenever any transport is configured (e.g.
+    a project sets ``resend_key`` for user-verification mail without
+    setting ``admin_email`` — those still use the password gate). Devin
+    Review on #180 caught this.
+    """
+    from parbaked.config import ParbakedConfig
+
+    try:
+        config = ParbakedConfig()
+    except Exception:  # noqa: BLE001 — config errors elsewhere will surface louder
+        return _PROD_SECRETS_ALL
+    if bool(config.admin_email):
+        return _PROD_SECRETS_EMAIL_MODE
+    return _PROD_SECRETS_ALL
 
 
 def _step_push_secrets(app_name: str) -> None:
@@ -230,9 +256,10 @@ def _step_push_secrets(app_name: str) -> None:
        reuses the same values the operator's been using locally.
     3. Generate fresh values inline if neither exists.
 
-    The PARBAKED_RESEND_KEY / PARBAKED_ADMIN_EMAIL / etc are user-
-    provided; only the auto-generated three (jwt, approval token, admin
-    password) need this autopilot path.
+    Email mode (``PARBAKED_ADMIN_EMAIL`` set) skips
+    ``PARBAKED_ADMIN_PASSWORD`` entirely — the admin sign-in path uses
+    a magic link to the configured inbox, the shared password is never
+    read at login. See #130.
     """
     import json
     import secrets as _secrets
@@ -255,7 +282,7 @@ def _step_push_secrets(app_name: str) -> None:
         typer.echo("✓ secrets pushed from .env")
         return
 
-    # No .env — reuse / generate the three production-required secrets.
+    # No .env — reuse / generate the production-required secrets.
     pj = Path(".parbaked.json")
     stored: dict = {}
     if pj.exists():
@@ -265,7 +292,7 @@ def _step_push_secrets(app_name: str) -> None:
             stored = {}
 
     pair_tuples: list[tuple[str, str]] = []
-    for key in _PROD_SECRETS:
+    for key in _select_prod_secrets():
         value = stored.get(key) or _secrets.token_urlsafe(32)
         env_name = f"PARBAKED_{key.upper()}"
         pair_tuples.append((env_name, value))
@@ -298,7 +325,7 @@ def _step_push_secrets(app_name: str) -> None:
             err=True,
         )
         return
-    typer.echo("✓ secrets pushed (jwt_secret, approval_token_secret, admin_password)")
+    typer.echo(f"✓ secrets pushed ({', '.join(_select_prod_secrets())})")
 
 
 def _step_deploy(app_name: str) -> None:

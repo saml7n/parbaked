@@ -26,6 +26,13 @@ from parbaked.migrations._002_is_admin import up as _002
 from parbaked.migrations._runner import LATEST_VERSION, apply_migrations
 
 # Index in the list = migration version number.
+#
+# ``is_admin`` (added in _002 for #38) is now an orphan column as of v1.3.
+# The User SQLModel no longer maps it and no code path reads it. We keep
+# _002 in the chain so the column is still added on upgrade — the
+# stability contract in ``docs/data-format-guarantees.md`` is forward-
+# only / additive, and dropping the column would require a major-version
+# bump. Same precedent as the v1.1 ``google_sub`` orphan in _001.
 MIGRATIONS = [_001, _002]
 
 __all__ = ["MIGRATIONS", "LATEST_VERSION", "apply_migrations"]

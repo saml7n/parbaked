@@ -61,7 +61,10 @@ The `users` table is part of parbaked's public API.
 | `created_at` | TEXT (ISO 8601, UTC) | ✓ stable | |
 | `approved_at` | TEXT (ISO 8601, UTC) | ✓ stable | NULL = never approved. |
 | `revoked_at` | TEXT (ISO 8601, UTC) | ✓ stable | NULL = no revocation event. See the session-token section. |
-| `is_admin` | INTEGER (0/1) | ✓ stable | Per [#38](https://github.com/saml7n/parbaked/issues/38). |
+
+**Orphaned in v1.3** (#130, mode-conditional admin auth):
+
+- `is_admin` — kept on DBs that already have it from v1.2 (migration 0002 added it then; v1.3 does not drop it). Fresh v1.3 DBs don't have the column because the User SQLModel no longer maps it and the runner's fresh-DB fast-path skips migration 0002. Never read at sign-in in v1.3 — the invite/claim flow it gated was retired in the same change. Single-admin-per-deployment is the new contract: the admin is whoever reads `admin_email`, or whoever has `admin_password`. The forward-only / additive stability contract is preserved (existing rows keep the column verbatim) — same shape as the v1.1 `google_sub` orphan documented in migration 0001.
 
 The DB lives at `database_url` (defaults to `sqlite:///./parbaked.db`; production deploys typically use `/data/parbaked.db` on a fly volume).
 
