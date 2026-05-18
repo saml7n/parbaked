@@ -257,17 +257,21 @@ def _autoload_consumer_models() -> None:
     """Import ``models`` from cwd if it exists, so consumer SQLModel
     tables register with metadata before Parbaked's create_all runs.
 
-    Silent + best-effort: projects without a ``models.py`` (or with
-    import errors) keep working. Anyone with a model + a real syntax
-    error gets the failure at route-discovery time later, which
-    points at the right file.
+    No ``models.py`` / ``models/`` → silent no-op (truly nothing to
+    say). Otherwise the file exists and we MUST be able to import it,
+    or the consumer will hit ``no such table`` on first query — abort
+    boot with a clear, file-named ``RuntimeError`` instead, matching
+    ``_discover_routes``' contract for broken route files (#181).
     """
     import importlib
     import sys
     from pathlib import Path as _P
 
-    if not _P("models.py").exists() and not _P("models").is_dir():
+    models_file = _P("models.py")
+    models_pkg = _P("models")
+    if not models_file.exists() and not models_pkg.is_dir():
         return
+    offender = models_file if models_file.exists() else models_pkg
     # Make cwd importable in case the consumer's project isn't an
     # installed package.
     cwd = str(_P.cwd())
@@ -281,8 +285,14 @@ def _autoload_consumer_models() -> None:
     sys.modules.pop("models", None)
     try:
         importlib.import_module("models")
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("models autoload skipped: %s", exc)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Failed to import models file {offender}: {exc!r}. "
+            "Fix the import error above — leaving it in place would "
+            "let boot succeed but produce 'no such table' SQL errors "
+            "the first time a route queries a table this file should "
+            "have defined."
+        ) from exc
     finally:
         if added:
             with contextlib.suppress(ValueError):
