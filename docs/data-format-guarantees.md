@@ -85,7 +85,7 @@ parbaked emits one audit event per auth-lifecycle action via the `parbaked.audit
 
 - **Format:** when `log_format = "json"` (default in production), one JSON object per stdout line; when `text`, a human-readable line. Production deploys ship the JSON to CloudWatch / Datadog / Logflare / fly.io's log pipeline.
 - **Fields:** `event`, `success`, optional `user_id`, optional `email`, optional `ip`, plus any per-event `extra` keys.
-- **Events emitted:** `signup`, `verify`, `verify.fail`, `login.success`, `login.fail`, `approve`, `reject`, `password_reset.requested`, `password_reset.success`, `admin.login.success`, `admin.login.fail`, `admin.logout`, plus subsystem-specific events.
+- **Events emitted:** `signup`, `verify`, `verify.fail`, `login.success`, `login.fail`, `approve`, `reject`, `password_reset.request`, `password_reset.fail`, `password_reset.success`, `admin.login.success`, `admin.login.fail`, `admin.logout`, plus subsystem-specific events.
 
 Reference: [`parbaked.logging`](../src/parbaked/logging.py).
 
