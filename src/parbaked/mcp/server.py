@@ -363,7 +363,10 @@ def tool_users_approve(email: str) -> dict[str, Any]:
     )
     return {
         "ok": True,
-        "email": email,
+        # Return the canonical (stored, lower-cased) form, not the caller's
+        # input — downstream consumers want one address per user, not one
+        # per case-variant. Devin Review on PR #215.
+        "email": user.email,
         "status": "active",
         "changed": changed,
     }
