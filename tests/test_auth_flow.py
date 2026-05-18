@@ -65,6 +65,73 @@ def test_signup_rejects_short_password(client) -> None:
     assert r.status_code == 422
 
 
+# -------------------- #191: input-validation polish --------------------
+
+
+def test_signup_rejects_whitespace_only_name(client) -> None:
+    """A signup with name="   " mustn't create an account whose display name
+    is three invisible spaces. The schema-level validator strips and rejects
+    empty so the response is 422, not "account active with blank name"."""
+    r = client.post(
+        "/auth/signup",
+        json={"email": "x@y.z", "name": "   ", "password": "longenough"},
+    )
+    assert r.status_code == 422
+
+
+def test_signup_strips_surrounding_whitespace_from_name(client, engine) -> None:
+    """The validator strips before persisting — a name like " Alice " lands
+    in the DB as "Alice", not the padded version."""
+    r = client.post(
+        "/auth/signup",
+        json={
+            "email": "alice@example.com",
+            "name": "  Alice  ",
+            "password": "correcthorsebatterystaple",
+        },
+    )
+    assert r.status_code == 201, r.text
+
+    from sqlmodel import Session, select
+
+    from parbaked.auth.models import User
+
+    with Session(engine) as s:
+        user = s.exec(select(User).where(User.email == "alice@example.com")).first()
+        assert user is not None
+        assert user.name == "Alice"  # stripped, not "  Alice  "
+
+
+def test_signup_rejects_oversized_email(client) -> None:
+    """RFC 5321 caps the addr-spec at 254 chars. Without the explicit
+    max_length we'd accept multi-KB emails that later choke the DB or
+    downstream send. 255 chars must come back 422."""
+    # 255-char local part keeps the email shape valid for pydantic's EmailStr
+    # while overshooting the cap.
+    local = "a" * (254 - len("@example.com") + 1)
+    oversized = f"{local}@example.com"
+    assert len(oversized) == 255
+    r = client.post(
+        "/auth/signup",
+        json={
+            "email": oversized,
+            "name": "Alice",
+            "password": "correcthorsebatterystaple",
+        },
+    )
+    assert r.status_code == 422
+
+
+def test_forgot_password_rejects_oversized_email(client) -> None:
+    """Same cap on the forgot-password side — otherwise an attacker can sail
+    past the symmetric signup limit and we lose the validation guarantee."""
+    local = "a" * (254 - len("@example.com") + 1)
+    oversized = f"{local}@example.com"
+    assert len(oversized) == 255
+    r = client.post("/auth/forgot-password", json={"email": oversized})
+    assert r.status_code == 422
+
+
 def test_verify_link_marks_email_verified_and_notifies_admin(client, email_buffer) -> None:
     _signup(client)
     verify_url = _extract_link(email_buffer, "verify")

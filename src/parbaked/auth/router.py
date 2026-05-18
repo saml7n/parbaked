@@ -12,7 +12,7 @@ import bcrypt
 import jwt
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response, status
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from slowapi import Limiter
 from sqlmodel import Session, select
 
@@ -58,9 +58,23 @@ _DUMMY_PASSWORD_HASH = bcrypt.hashpw(b"x", bcrypt.gensalt()).decode()
 
 
 class SignupRequest(BaseModel):
-    email: EmailStr
+    # RFC 5321 caps the full email address at 254 chars (#191). Without the
+    # explicit max_length we'd happily accept multi-kilobyte addresses that
+    # later choke on DB inserts or downstream email APIs.
+    email: EmailStr = Field(max_length=254)
     name: str = Field(min_length=1, max_length=255)
     password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("name")
+    @classmethod
+    def _name_not_whitespace(cls, v: str) -> str:
+        # Strip first, then re-check length. A signup with name="   " would
+        # otherwise create an active account whose display name is three
+        # spaces — invisible in the UI and a free phishing footprint (#191).
+        stripped = v.strip()
+        if not stripped:
+            raise ValueError("name must not be empty or whitespace-only")
+        return stripped
 
 
 class SignupResponse(BaseModel):
@@ -92,7 +106,9 @@ class LoginResponse(BaseModel):
 
 
 class ForgotPasswordRequest(BaseModel):
-    email: EmailStr
+    # Mirror the signup-side cap so an attacker can't slip a multi-KB address
+    # past forgot-password to probe rate limits or send-side cost (#191).
+    email: EmailStr = Field(max_length=254)
 
 
 class ForgotPasswordResponse(BaseModel):
