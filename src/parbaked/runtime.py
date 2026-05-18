@@ -238,7 +238,17 @@ def create_app(
     # Consumers wiring their own FastAPI() can still override at install
     # time, but the create_app() path — which is what the docs steer
     # everyone toward — gets a sensible OpenAPI banner for free.
+    #
+    # In production we also disable the auto-generated Swagger UI
+    # (``/docs``) and ReDoc (``/redoc``) endpoints (#220). They leak the
+    # full route surface (including admin routes) to anonymous viewers
+    # — not a hard CVE since the routes are still auth-gated, but a
+    # needless information disclosure. Dev still gets them so the
+    # explorer-driven workflow keeps working. ``/openapi.json`` stays
+    # reachable in both envs: the OpenAPI contract is the API contract,
+    # and existing tests/external clients depend on it.
     from parbaked import __version__ as _pb_version
+    _is_prod = config.env == "production"
     app = FastAPI(
         title=config.app_name,
         version=_pb_version,
@@ -246,6 +256,8 @@ def create_app(
             f"{config.app_name} — API surface (auth, admin, user routes). "
             f"Built on parbaked v{_pb_version}."
         ),
+        docs_url=None if _is_prod else "/docs",
+        redoc_url=None if _is_prod else "/redoc",
     )
     pb = Parbaked(app, config=config, **parbaked_kwargs)
     _active = pb

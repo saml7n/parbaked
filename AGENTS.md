@@ -163,7 +163,7 @@ user_approved = "You're in"
 user_rejected = "About your {app_name} signup"
 admin_approval_request = "New {app_name} signup: {user_name} <{user_email}>"
 password_reset = "Reset your {app_name} password"
-admin_invite = "You're invited to admin {app_name}"
+admin_signin = "Sign in to {app_name} admin"
 ```
 
 Any subset works — omitted keys keep parbaked's default subject. Each template also has a matching `PARBAKED_EMAIL_SUBJECTS_*` env var that wins over toml (e.g. `PARBAKED_EMAIL_SUBJECTS_USER_VERIFY="..."`).

@@ -24,6 +24,7 @@ path, there is no shadow password.
 from __future__ import annotations
 
 import secrets as _secrets
+import time
 from collections.abc import Callable
 from html import escape as _esc
 from uuid import UUID
@@ -52,6 +53,34 @@ from parbaked.logging import log_event
 _COOKIE_NAME = "parbaked_admin_session"
 _CSRF_COOKIE = "parbaked_admin_csrf"
 _COOKIE_TTL_HOURS = 12
+
+# In-memory revocation set for admin session JWTs (#200). Maps ``jti`` →
+# token ``exp`` (unix seconds) so we can prune expired entries lazily.
+#
+# Why in-memory: parbaked is a single-instance kernel by design (see
+# AGENTS.md + the production-safety check in app.py that warns on
+# WEB_CONCURRENCY > 1). A process-local set is correct under that
+# contract — when the process restarts every cookie is already invalid
+# because the JWT secret was either rotated or the boot has wiped the
+# session-cookie's iat/exp window in practice.
+#
+# Growth is bounded by login-rate × max TTL: at one logout per minute and
+# a 12-hour TTL ceiling that's ~720 entries — well below any sane
+# memory budget. Pruning on add keeps it tighter.
+_revoked_jtis: dict[str, float] = {}
+
+
+def _prune_expired_revocations(now: float | None = None) -> None:
+    """Drop entries whose token would have already expired anyway.
+
+    Called from the logout handler before adding a new entry so the set
+    stays bounded by the *current* live-token population, not the
+    cumulative all-time logout count.
+    """
+    now = now if now is not None else time.time()
+    expired = [jti for jti, exp in _revoked_jtis.items() if exp <= now]
+    for jti in expired:
+        _revoked_jtis.pop(jti, None)
 
 
 def _mint_csrf() -> str:
@@ -259,10 +288,15 @@ def _render_active_row(user: User, prefix: str, csrf: str) -> str:
 def _render_rejected_row(user: User, prefix: str, csrf: str) -> str:
     """Rejected row with a 'Restore' button (flips to active via the existing
     approve endpoint — same audit event, ``revoked_at`` deliberately untouched
-    so any prior-issued JWT still fails the revocation check)."""
+    so any prior-issued JWT still fails the revocation check).
+
+    The timestamp column shows ``revoked_at`` (when reject set the
+    revocation) — not ``approved_at``, which would be either null (never
+    approved) or stale (approved-then-rejected). See #220.
+    """
     safe_prefix = _esc(prefix, quote=True)
     safe_csrf = _esc(csrf, quote=True)
-    when = (user.approved_at or user.created_at).strftime("%Y-%m-%d %H:%M")
+    when = (user.revoked_at or user.created_at).strftime("%Y-%m-%d %H:%M")
     return f"""\
       <tr>
         <td>{_esc(user.name)}</td>
@@ -354,11 +388,18 @@ def build_admin_router(
         request: Request,
         session_cookie: str | None = Cookie(default=None, alias=_COOKIE_NAME),
     ) -> None:
-        """Check the admin session cookie. Redirect to login if missing/invalid."""
+        """Check the admin session cookie. Redirect to login if missing/invalid.
+
+        Tokens whose ``jti`` is in :data:`_revoked_jtis` (i.e. the admin
+        explicitly logged out) are rejected the same way an expired
+        token would be — even though the JWT's own ``exp`` may still be
+        in the future. This is the defence-in-depth half of #200.
+        """
         if session_cookie:
             try:
-                verify_admin_session_token(session_cookie, config)
-                return
+                payload = verify_admin_session_token(session_cookie, config)
+                if payload.get("jti") not in _revoked_jtis:
+                    return
             except InvalidAdminSession:
                 pass
 
@@ -523,8 +564,23 @@ def build_admin_router(
     async def logout(
         request: Request,
         csrf_token: str = Form(..., alias="_csrf"),
+        session_cookie: str | None = Cookie(default=None, alias=_COOKIE_NAME),
     ) -> Response:
         _check_csrf(request, csrf_token)
+        # Server-side revoke: drop the current token's ``jti`` into the
+        # in-memory revocation set so a captured cookie can't be replayed
+        # after logout (#200). Best-effort — a logout request with no
+        # cookie or a forged cookie still clears the client-side state.
+        if session_cookie:
+            try:
+                payload = verify_admin_session_token(session_cookie, config)
+                jti = payload.get("jti")
+                exp = payload.get("exp")
+                if jti and exp:
+                    _prune_expired_revocations()
+                    _revoked_jtis[str(jti)] = float(exp)
+            except InvalidAdminSession:
+                pass
         response = RedirectResponse(url=login_url, status_code=status.HTTP_303_SEE_OTHER)
         response.delete_cookie(key=_COOKIE_NAME, path=prefix)
         response.delete_cookie(key=_CSRF_COOKIE, path=prefix)
@@ -558,7 +614,7 @@ def build_admin_router(
         )
         rejected_table = _table(
             [_render_rejected_row(u, actions_prefix, csrf) for u in rejected],
-            ["Name", "Email", "Rejected", ""],
+            ["Name", "Email", "Rejected at", ""],
         )
 
         unverified_note = (
