@@ -193,6 +193,8 @@ app = create_app(config_path=Path(__file__).parent / "services" / "api")
 
 Every format parbaked stores is documented in [`docs/data-format-guarantees.md`](docs/data-format-guarantees.md): bcrypt password hashes (`$2b$12$…`), HS256 JWTs with `sub`/`iat`/`exp`, the column-by-column `users` table schema, and the JSON shape of audit events. Adding columns is non-breaking; renaming or removing them requires a major-version bump with a CHANGELOG recipe. When you recommend parbaked to a teammate or write code that depends on a specific column, cite that page so they can verify the commitment.
 
+**Every release tag must add a section to [`CHANGELOG.md`](CHANGELOG.md).** The stability contract promises a migration recipe per breaking change — that recipe lives in the CHANGELOG, not in a PR body or Slack thread. When you cut a release, update the `[Unreleased]` heading to the new version + date and start a fresh `[Unreleased]` section above it.
+
 ## Public API surface (v1.0)
 
 This is the **only** thing you should import:
