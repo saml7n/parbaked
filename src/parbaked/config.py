@@ -139,7 +139,6 @@ class ParbakedConfig(BaseSettings):
             "If empty, a random key is generated at startup (sessions reset on restart)."
         ),
     )
-    jwt_algorithm: str = Field(default="HS256")
     jwt_expiry_days: int = Field(default=7)
 
     approval_token_secret: str = Field(
