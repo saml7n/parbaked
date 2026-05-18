@@ -19,7 +19,7 @@ shape (routes in ``routes/``, models in ``models.py``, config in
 on your own.
 """
 
-__version__ = "1.3.0a1"
+__version__ = "1.3.0a2"
 
 from parbaked.config import ParbakedConfig
 from parbaked.runtime import create_app, current_user, get_session
