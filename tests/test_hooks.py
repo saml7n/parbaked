@@ -13,8 +13,7 @@ from fastapi.testclient import TestClient
 from parbaked.app import Parbaked
 from parbaked.auth.models import User
 from parbaked.email import ConsoleEmail
-from tests._admin_helpers import admin_login as _sign_in_admin
-from tests._admin_helpers import admin_post
+from tests._admin_helpers import admin_force_session, admin_post
 
 
 class _Recorder:
@@ -111,26 +110,29 @@ def test_on_approve_fires_via_magic_link(setup) -> None:
 
 
 def test_on_approve_fires_via_dashboard(setup) -> None:
-    client, _, rec, _ = setup
+    client, pb, rec, _ = setup
     s = client.post(
         "/auth/signup",
         json={"email": "a@example.com", "name": "A", "password": "longenoughpassword"},
     )
     user_id = s.json()["user_id"]
-    _sign_in_admin(client)
+    # Fixture has admin_email set → email-mode admin auth (#130). The
+    # password login form is gone in that mode, so plant the session
+    # cookie directly to test dashboard side-effects in isolation.
+    admin_force_session(client, pb.config)
     admin_post(client, f"/auth/admin/{user_id}/approve")
     events = [name for name, _ in rec.calls]
     assert events == ["signup", "approve"]
 
 
 def test_on_reject_fires_via_dashboard(setup) -> None:
-    client, _, rec, _ = setup
+    client, pb, rec, _ = setup
     s = client.post(
         "/auth/signup",
         json={"email": "a@example.com", "name": "A", "password": "longenoughpassword"},
     )
     user_id = s.json()["user_id"]
-    _sign_in_admin(client)
+    admin_force_session(client, pb.config)
     admin_post(client, f"/auth/admin/{user_id}/reject")
     events = [name for name, _ in rec.calls]
     assert events == ["signup", "reject"]

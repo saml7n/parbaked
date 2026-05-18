@@ -35,7 +35,7 @@ def setup(tmp_path: Path):
         approval_token_secret="x" * 32,
     )
     app = FastAPI()
-    Parbaked(
+    pb = Parbaked(
         app,
         config=config,
         secrets_file=tmp_path / ".parbaked.json",
@@ -45,10 +45,11 @@ def setup(tmp_path: Path):
         banner=False,
     )
     client = TestClient(app)
-    # Cookie-based admin auth: log in once so subsequent requests have the cookie.
-    from tests._admin_helpers import admin_login
-    r = admin_login(client)
-    assert r.status_code == 303
+    # admin_email is set → email-mode admin auth (#130). Plant the
+    # session cookie directly so the test can hit dashboard pages
+    # without exercising the magic-link round-trip.
+    from tests._admin_helpers import admin_force_session
+    admin_force_session(client, pb.config)
     return client
 
 

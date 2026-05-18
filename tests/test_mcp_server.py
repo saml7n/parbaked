@@ -189,7 +189,9 @@ def test_users_list_returns_structured_rows(tmp_path: Path, monkeypatch) -> None
     assert user["name"] == "Alice"
     assert "id" in user
     assert "created_at" in user
-    assert user["is_admin"] is False
+    # ``is_admin`` was dropped in #130 (mode-conditional admin auth) —
+    # the MCP user row should not carry the field anymore.
+    assert "is_admin" not in user
 
 
 # -------------------- email_setup_status --------------------

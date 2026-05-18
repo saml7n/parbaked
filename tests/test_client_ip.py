@@ -83,9 +83,14 @@ def test_client_ip_skips_empty_first_hop() -> None:
 
 @pytest.fixture
 def setup(tmp_path: Path):
+    """No-email mode fixture (Path A in #130). Most tests in this module
+    exercise the admin *password* login form because that's the path
+    that emits ``admin.login.success`` / ``admin.login.fail`` audit
+    events. Tests that need the verify step opt into the email-mode
+    fixture below.
+    """
     buf = StringIO()
     config = ParbakedConfig(
-        admin_email="admin@example.com",
         app_url="http://testserver",
         jwt_secret="x" * 32,
         approval_token_secret="x" * 32,
@@ -101,6 +106,31 @@ def setup(tmp_path: Path):
         banner=False,
     )
     return TestClient(app), buf
+
+
+@pytest.fixture
+def setup_email_mode(tmp_path: Path):
+    """Email-mode variant — keeps the verify step so tests can chase a
+    full signup → verify → approve cycle.
+    """
+    buf = StringIO()
+    config = ParbakedConfig(
+        admin_email="admin@example.com",
+        app_url="http://testserver",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+    )
+    app = FastAPI()
+    pb = Parbaked(
+        app,
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        admin_password="testadmin",
+        email=ConsoleEmail(buffer=buf),
+        banner=False,
+    )
+    return TestClient(app), buf, pb
 
 
 def _audit_events(caplog) -> list[dict]:
@@ -136,8 +166,8 @@ def test_login_failure_records_client_ip(setup, caplog) -> None:
     assert fail.get("ip") == "testclient"
 
 
-def test_login_records_xforwardedfor_when_present(setup, caplog) -> None:
-    client, buf = setup
+def test_login_records_xforwardedfor_when_present(setup_email_mode, caplog) -> None:
+    client, buf, pb = setup_email_mode
     # Create + approve a user so we can hit the success path
     signup = client.post(
         "/auth/signup",
@@ -147,8 +177,9 @@ def test_login_records_xforwardedfor_when_present(setup, caplog) -> None:
     body = buf.getvalue()
     verify_path = "/" + re.search(r"http://[^/]+/(auth/verify/\S+)", body).group(1)
     client.get(verify_path)
-    from tests._admin_helpers import admin_login, admin_post
-    admin_login(client)
+    from tests._admin_helpers import admin_force_session, admin_post
+    # email-mode admin auth (#130) — drop the cookie in directly.
+    admin_force_session(client, pb.config)
     admin_post(client, f"/auth/admin/{user_id}/approve")
 
     with caplog.at_level(logging.INFO, logger="parbaked.audit"):

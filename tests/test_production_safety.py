@@ -25,9 +25,12 @@ from parbaked.email import ConsoleEmail
 
 
 def _prod_config(**overrides) -> ParbakedConfig:
+    """Default prod config — *no-email mode* by design so the admin
+    password trip-wire is active. Tests that need the email-mode
+    semantics (#130) pass ``admin_email=`` explicitly.
+    """
     defaults = {
         "env": "production",
-        "admin_email": "admin@example.com",
         "app_url": "https://prod.example.com",
         "jwt_secret": "x" * 32,
         "approval_token_secret": "x" * 32,
@@ -197,8 +200,11 @@ def test_prod_banner_omits_admin_password(tmp_path: Path, capsys) -> None:
 
 
 def test_dev_banner_prints_admin_password(tmp_path: Path, capsys) -> None:
+    """In no-email mode (Path A in #130) the banner prints the shared
+    admin password so the operator can paste it into the login form.
+    Email-mode banner is covered by its own test below.
+    """
     config = ParbakedConfig(
-        admin_email="admin@example.com",
         app_url="http://localhost:8000",
         jwt_secret="x" * 32,
         approval_token_secret="x" * 32,
@@ -214,3 +220,45 @@ def test_dev_banner_prints_admin_password(tmp_path: Path, capsys) -> None:
     )
     out = capsys.readouterr().out
     assert "devadminpass" in out
+    assert "Admin pass:" in out
+
+
+def test_dev_banner_prints_admin_email_in_email_mode(tmp_path: Path, capsys) -> None:
+    """Email mode (Path B in #130): banner prints ``Admin email:`` (the
+    address that gets the sign-in magic link) instead of the password,
+    which is no longer read at login.
+    """
+    config = ParbakedConfig(
+        admin_email="ops@example.com",
+        app_url="http://localhost:8000",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+    )
+    Parbaked(
+        FastAPI(),
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        admin_password="ignoredpass",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=True,
+    )
+    out = capsys.readouterr().out
+    assert "Admin email:" in out
+    assert "ops@example.com" in out
+    # The password is dead weight in email mode — not printed.
+    assert "ignoredpass" not in out
+    assert "Admin pass:" not in out
+
+
+def test_prod_skips_admin_password_tripwire_in_email_mode(tmp_path: Path) -> None:
+    """In email mode the admin password is never read at sign-in (#130)
+    — the magic-link to ``admin_email`` is the credential. An auto-
+    generated value is fine; only the secrets the running app actually
+    verifies should hard-fail the prod boot.
+    """
+    config = _prod_config(admin_email="ops@example.com")
+    # admin_password=None → would be auto-generated. In no-email mode
+    # the trip-wire fires; in email mode it should not.
+    instance = _build(tmp_path, config, admin_password=None)
+    assert instance is not None

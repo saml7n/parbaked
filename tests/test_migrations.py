@@ -185,6 +185,78 @@ def test_auto_migrate_false_skips_migrations_and_warns(
     )
 
 
+# -------------------- 0003: drop is_admin (#130) --------------------
+
+
+def test_v12_db_with_is_admin_column_drops_it_and_preserves_rows(
+    tmp_path: Path,
+) -> None:
+    """Forward-only migration: a v1.2-shaped DB has ``users.is_admin`` from
+    migration 0002. v1.3 drops it (#130). Existing rows must survive the
+    drop verbatim — every other column unchanged.
+    """
+    db_path = tmp_path / "parbaked.db"
+    engine = create_engine(f"sqlite:///{db_path}")
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE users ("
+            " id VARCHAR PRIMARY KEY,"
+            " email VARCHAR UNIQUE NOT NULL,"
+            " name VARCHAR NOT NULL,"
+            " password_hash VARCHAR NOT NULL,"
+            " status VARCHAR NOT NULL,"
+            " email_verified_at TIMESTAMP,"
+            " created_at TIMESTAMP NOT NULL,"
+            " approved_at TIMESTAMP,"
+            " revoked_at TIMESTAMP,"
+            " is_admin BOOLEAN NOT NULL DEFAULT 0)"
+        ))
+        # Seed rows including one with is_admin=1 to prove non-admin data
+        # is preserved (the flag value itself is lost, but every other
+        # column survives).
+        conn.execute(text(
+            "INSERT INTO users (id, email, name, password_hash, status, "
+            "created_at, is_admin) VALUES "
+            "('u1', 'a@example.com', 'A', 'h1', 'active', '2026-01-01', 1),"
+            "('u2', 'b@example.com', 'B', 'h2', 'pending', '2026-01-02', 0)"
+        ))
+
+    apply_migrations(engine)
+
+    cols = _columns(engine, "users")
+    assert "is_admin" not in cols
+    # All the other columns survived
+    for col in (
+        "id", "email", "name", "password_hash", "status",
+        "email_verified_at", "created_at", "approved_at", "revoked_at",
+    ):
+        assert col in cols, f"column {col} was lost in the drop"
+
+    # Both rows preserved with their non-admin column values intact
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text("SELECT id, email, status FROM users ORDER BY id")
+        ).fetchall()
+    assert [tuple(r) for r in rows] == [
+        ("u1", "a@example.com", "active"),
+        ("u2", "b@example.com", "pending"),
+    ]
+
+    # And the version row is at LATEST
+    with Session(engine) as s:
+        row = s.exec(select(SchemaVersion)).first()
+        assert row.version == LATEST_VERSION()
+
+
+def test_fresh_v13_db_has_no_is_admin_column(tmp_path: Path) -> None:
+    """A virgin v1.3 DB: ``create_all`` populates without the column, and
+    the 0003 migration is a PRAGMA-guarded no-op.
+    """
+    pb = _build(tmp_path)
+    cols = _columns(pb.engine, "users")
+    assert "is_admin" not in cols
+
+
 # -------------------- parbaked admin migrate CLI --------------------
 
 

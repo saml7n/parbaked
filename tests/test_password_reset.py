@@ -36,7 +36,7 @@ def setup(tmp_path: Path):
         password_reset_expiry_hours=1,
     )
     app = FastAPI()
-    Parbaked(
+    pb = Parbaked(
         app,
         config=config,
         secrets_file=tmp_path / ".parbaked.json",
@@ -45,18 +45,22 @@ def setup(tmp_path: Path):
         email=ConsoleEmail(buffer=buf),
         banner=False,
     )
-    return TestClient(app), buf
+    return TestClient(app), buf, pb
 
 
-def _signup_and_approve(client: TestClient, buf: StringIO, email: str, password: str) -> str:
+def _signup_and_approve(
+    client: TestClient, buf: StringIO, pb, email: str, password: str
+) -> str:
     r = client.post(
         "/auth/signup", json={"email": email, "name": "U", "password": password}
     )
     user_id = r.json()["user_id"]
     verify_url = re.search(r"http://[^/]+/(auth/verify/\S+)", buf.getvalue()).group(1)
     client.get("/" + verify_url)
-    from tests._admin_helpers import admin_login, admin_post
-    admin_login(client)
+    from tests._admin_helpers import admin_force_session, admin_post
+    # admin_email is set → email-mode admin auth (#130). Drop the cookie
+    # straight in rather than exercising the magic-link round-trip.
+    admin_force_session(client, pb.config)
     admin_post(client, f"/auth/admin/{user_id}/approve")
     return user_id
 
@@ -73,7 +77,7 @@ def _reset_url_from_buffer(buf: StringIO) -> str:
 
 def test_forgot_password_unknown_email_returns_202_silently(setup) -> None:
     """No enumeration: response for unknown email looks identical to success."""
-    client, buf = setup
+    client, buf, _ = setup
     r = client.post(
         "/auth/forgot-password", json={"email": "ghost@example.com"}
     )
@@ -89,8 +93,8 @@ def test_forgot_password_unknown_email_returns_202_silently(setup) -> None:
 
 
 def test_forgot_password_known_email_returns_202_and_sends_email(setup) -> None:
-    client, buf = setup
-    _signup_and_approve(client, buf, "u@example.com", "originalpassword")
+    client, buf, pb = setup
+    _signup_and_approve(client, buf, pb, "u@example.com", "originalpassword")
     buf.truncate(0)
     buf.seek(0)
     r = client.post("/auth/forgot-password", json={"email": "u@example.com"})
@@ -103,8 +107,8 @@ def test_forgot_password_known_email_returns_202_and_sends_email(setup) -> None:
 
 
 def test_reset_form_renders_for_valid_token(setup) -> None:
-    client, buf = setup
-    _signup_and_approve(client, buf, "u@example.com", "originalpassword")
+    client, buf, pb = setup
+    _signup_and_approve(client, buf, pb, "u@example.com", "originalpassword")
     buf.truncate(0)
     buf.seek(0)
     client.post("/auth/forgot-password", json={"email": "u@example.com"})
@@ -116,7 +120,7 @@ def test_reset_form_renders_for_valid_token(setup) -> None:
 
 
 def test_reset_form_rejects_bogus_token(setup) -> None:
-    client, _ = setup
+    client, _, _ = setup
     r = client.get("/auth/reset/not.a.real.token")
     assert r.status_code == 400
     assert "Link invalid or expired" in r.text
@@ -126,8 +130,8 @@ def test_reset_form_rejects_bogus_token(setup) -> None:
 
 
 def test_reset_rotates_password_and_invalidates_link(setup) -> None:
-    client, buf = setup
-    _signup_and_approve(client, buf, "u@example.com", "originalpassword")
+    client, buf, pb = setup
+    _signup_and_approve(client, buf, pb, "u@example.com", "originalpassword")
     buf.truncate(0)
     buf.seek(0)
     client.post("/auth/forgot-password", json={"email": "u@example.com"})
@@ -164,8 +168,8 @@ def test_reset_rotates_password_and_invalidates_link(setup) -> None:
 
 
 def test_reset_rejects_mismatched_confirm(setup) -> None:
-    client, buf = setup
-    _signup_and_approve(client, buf, "u@example.com", "originalpassword")
+    client, buf, pb = setup
+    _signup_and_approve(client, buf, pb, "u@example.com", "originalpassword")
     buf.truncate(0)
     buf.seek(0)
     client.post("/auth/forgot-password", json={"email": "u@example.com"})
@@ -176,8 +180,8 @@ def test_reset_rejects_mismatched_confirm(setup) -> None:
 
 
 def test_reset_rejects_short_password(setup) -> None:
-    client, buf = setup
-    _signup_and_approve(client, buf, "u@example.com", "originalpassword")
+    client, buf, pb = setup
+    _signup_and_approve(client, buf, pb, "u@example.com", "originalpassword")
     buf.truncate(0)
     buf.seek(0)
     client.post("/auth/forgot-password", json={"email": "u@example.com"})
@@ -189,8 +193,8 @@ def test_reset_rejects_short_password(setup) -> None:
 
 def test_two_outstanding_reset_links_first_use_invalidates_second(setup) -> None:
     """A user requesting twice should not get two independently-usable links."""
-    client, buf = setup
-    _signup_and_approve(client, buf, "u@example.com", "originalpassword")
+    client, buf, pb = setup
+    _signup_and_approve(client, buf, pb, "u@example.com", "originalpassword")
 
     buf.truncate(0)
     buf.seek(0)
@@ -222,8 +226,8 @@ def _audit_events(caplog) -> list[dict]:
 
 
 def test_password_reset_emits_audit_events_with_ip(setup, caplog) -> None:
-    client, buf = setup
-    _signup_and_approve(client, buf, "u@example.com", "originalpassword")
+    client, buf, pb = setup
+    _signup_and_approve(client, buf, pb, "u@example.com", "originalpassword")
     buf.truncate(0)
     buf.seek(0)
 
@@ -242,7 +246,7 @@ def test_password_reset_emits_audit_events_with_ip(setup, caplog) -> None:
 
 
 def test_forgot_password_unknown_email_audits_with_reason(setup, caplog) -> None:
-    client, _ = setup
+    client, _, _ = setup
     with caplog.at_level(logging.INFO, logger="parbaked.audit"):
         client.post("/auth/forgot-password", json={"email": "ghost@example.com"})
     events = _audit_events(caplog)

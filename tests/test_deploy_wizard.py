@@ -333,6 +333,47 @@ def test_wizard_pushes_generated_secrets_when_no_env(
     assert "PARBAKED_ADMIN_PASSWORD=" in pushed
 
 
+def test_wizard_skips_admin_password_in_email_mode(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#130 acceptance: in email mode the magic link to ``admin_email``
+    is the credential — the shared admin password is never read at
+    login. The wizard must not push ``PARBAKED_ADMIN_PASSWORD`` to fly
+    secrets in that case; pushing a value the app ignores just clutters
+    the secrets list and lies to anyone diagnosing later.
+    """
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    # Email mode: parbaked.toml carries admin_email.
+    (tmp_path / "parbaked.toml").write_text(
+        'app_name = "myapp"\nadmin_email = "ops@example.com"\n'
+    )
+
+    calls = []
+
+    def fake_run(cmd, *args, **kwargs):
+        calls.append(cmd)
+        class _R:
+            returncode = 0
+            stdout = "user@example.com"
+            stderr = ""
+        return _R()
+
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
+    with patch("parbaked.cli.ops.deploy"):
+        deploy_wizard.run_wizard("myapp")
+
+    secret_cmds = [c for c in calls if c[:3] == ["fly", "secrets", "set"]]
+    assert secret_cmds, (
+        f"expected `fly secrets set` to run; got: {[c[:4] for c in calls]}"
+    )
+    pushed = " ".join(secret_cmds[0])
+    # Only the secrets the running app actually verifies.
+    assert "PARBAKED_JWT_SECRET=" in pushed
+    assert "PARBAKED_APPROVAL_TOKEN_SECRET=" in pushed
+    # Admin password is dead weight in email mode — not pushed.
+    assert "PARBAKED_ADMIN_PASSWORD" not in pushed
+
+
 def test_wizard_reuses_parbaked_json_secrets_when_present(
     tmp_path: Path, monkeypatch
 ) -> None:

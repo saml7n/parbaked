@@ -1,0 +1,412 @@
+"""Mode-conditional admin auth (#130, v1.3).
+
+Two sign-in paths, picked per-mode (no hybrids):
+
+- **Path A — no-email mode**: shared-password login form. Tested in
+  ``test_admin.py`` against the no-email fixture; this file covers
+  the inverse (form text + behaviour switch on mode flip).
+- **Path B — email mode**: ``admin_email`` is set, the login form
+  accepts an email field, submitting the matching address mails a
+  one-time magic link, clicking the link drops the admin session
+  cookie and lands on the dashboard.
+
+Break-glass: ``parbaked admin signin`` mints the same audience-scoped
+token from the CLI for cases where the admin inbox is unreachable.
+"""
+
+from __future__ import annotations
+
+import re
+from io import StringIO
+from pathlib import Path
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from parbaked import ParbakedConfig
+from parbaked.app import Parbaked
+from parbaked.email import ConsoleEmail
+
+# -------------------- fixtures --------------------
+
+
+@pytest.fixture
+def email_mode_app(tmp_path: Path):
+    """Email mode (Path B): ``admin_email`` is set, login form sends a
+    magic link. ``admin_password`` is set but should never be read at
+    sign-in.
+    """
+    buf = StringIO()
+    config = ParbakedConfig(
+        admin_email="ops@example.com",
+        app_url="http://testserver",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+    )
+    app = FastAPI()
+    pb = Parbaked(
+        app,
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="should-never-be-read",
+        email=ConsoleEmail(buffer=buf),
+        banner=False,
+    )
+    return TestClient(app), pb, buf
+
+
+@pytest.fixture
+def no_email_mode_app(tmp_path: Path):
+    """No-email mode (Path A): ``admin_email`` unset, login form is the
+    shared-password form.
+    """
+    config = ParbakedConfig(
+        app_url="http://testserver",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+    )
+    app = FastAPI()
+    pb = Parbaked(
+        app,
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="legacypassword",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    return TestClient(app), pb
+
+
+def _csrf(client: TestClient) -> str:
+    return client.cookies["parbaked_admin_csrf"]
+
+
+def _signin_url_from_buf(buf: StringIO) -> str:
+    """Pull the most recent /auth/admin/signin/<token> URL from the buffer."""
+    matches = re.findall(
+        r"http://[^/]+/(auth/admin/signin/[A-Za-z0-9._-]+)", buf.getvalue()
+    )
+    assert matches, f"no admin signin URL in buffer:\n{buf.getvalue()}"
+    return "/" + matches[-1]
+
+
+# -------------------- login form rendering per mode --------------------
+
+
+def test_email_mode_login_form_asks_for_email(email_mode_app) -> None:
+    """Path B: the form has a single ``email`` field, no password input."""
+    client, _, _ = email_mode_app
+    r = client.get("/auth/admin/login")
+    assert r.status_code == 200
+    assert 'name="email"' in r.text
+    assert 'name="password"' not in r.text
+    assert "sign-in link" in r.text.lower()
+
+
+def test_no_email_mode_login_form_asks_for_password(no_email_mode_app) -> None:
+    """Path A: the form has a single ``password`` field, no email input."""
+    client, _ = no_email_mode_app
+    r = client.get("/auth/admin/login")
+    assert r.status_code == 200
+    assert 'name="password"' in r.text
+    # The shared <input name="email"> form is gone in this mode
+    assert 'name="email"' not in r.text
+
+
+# -------------------- email-mode submit → magic link --------------------
+
+
+def test_email_mode_submit_matching_email_sends_magic_link(email_mode_app) -> None:
+    client, _, buf = email_mode_app
+    client.get("/auth/admin/login")  # plant the CSRF cookie
+    r = client.post(
+        "/auth/admin/login",
+        data={"email": "ops@example.com", "_csrf": _csrf(client)},
+        follow_redirects=False,
+    )
+    assert r.status_code == 200
+    assert "sign-in link is on its way" in r.text.lower()
+    # The magic link landed in the ConsoleEmail buffer for the admin's inbox.
+    assert "ops@example.com" in buf.getvalue()
+    assert "/auth/admin/signin/" in buf.getvalue()
+
+
+def test_email_mode_submit_wrong_email_does_not_send(email_mode_app) -> None:
+    """Anti-enumeration: typing the wrong address still shows the same
+    confirmation page, but no magic link is mailed anywhere."""
+    client, _, buf = email_mode_app
+    client.get("/auth/admin/login")
+    r = client.post(
+        "/auth/admin/login",
+        data={"email": "attacker@example.com", "_csrf": _csrf(client)},
+        follow_redirects=False,
+    )
+    # Same UX response so the attacker can't enumerate the configured email
+    assert r.status_code == 200
+    assert "sign-in link is on its way" in r.text.lower()
+    # ...but no actual email was sent.
+    assert "/auth/admin/signin/" not in buf.getvalue()
+
+
+def test_email_mode_submit_matches_case_insensitively(email_mode_app) -> None:
+    client, _, buf = email_mode_app
+    client.get("/auth/admin/login")
+    client.post(
+        "/auth/admin/login",
+        data={"email": "OPS@EXAMPLE.COM", "_csrf": _csrf(client)},
+        follow_redirects=False,
+    )
+    assert "/auth/admin/signin/" in buf.getvalue()
+
+
+# -------------------- /signin/{token} → session cookie + redirect --------------------
+
+
+def test_signin_url_sets_admin_cookie_and_redirects(email_mode_app) -> None:
+    """Path B end-to-end: submit email → click link → land on dashboard."""
+    client, _, buf = email_mode_app
+    client.get("/auth/admin/login")
+    client.post(
+        "/auth/admin/login",
+        data={"email": "ops@example.com", "_csrf": _csrf(client)},
+        follow_redirects=False,
+    )
+    signin_url = _signin_url_from_buf(buf)
+
+    # Use a fresh client so the magic-link click isn't conflated with the
+    # CSRF cookie planted during the form submit. This is how real users
+    # click the link: they open the email on a phone, or after closing the
+    # tab — the signin route must work without any prior cookie state.
+    fresh = TestClient(client.app)
+    r = fresh.get(signin_url, follow_redirects=False)
+    assert r.status_code == 303
+    assert r.headers["location"] == "/auth/admin"
+    assert "parbaked_admin_session" in fresh.cookies
+
+    # And the cookie is valid: the dashboard now renders.
+    dashboard = fresh.get("/auth/admin")
+    assert dashboard.status_code == 200
+    assert "parbaked admin" in dashboard.text
+
+
+def test_signin_url_is_single_audience(email_mode_app) -> None:
+    """A session JWT must not be replayable as a signin link, and vice
+    versa. The two audiences are isolated.
+    """
+    from parbaked.auth.tokens import (
+        InvalidAdminSigninToken,
+        create_admin_session_token,
+        verify_admin_signin_token,
+    )
+
+    _, pb, _ = email_mode_app
+    session_token = create_admin_session_token(pb.config)
+    with pytest.raises(InvalidAdminSigninToken):
+        verify_admin_signin_token(session_token, pb.config)
+
+
+def test_signin_garbled_token_is_rejected_with_400(email_mode_app) -> None:
+    client, _, _ = email_mode_app
+    r = client.get("/auth/admin/signin/not-a-real-token", follow_redirects=False)
+    assert r.status_code == 400
+    assert "parbaked_admin_session" not in client.cookies
+
+
+def test_signin_expired_token_is_rejected(email_mode_app) -> None:
+    """Mint a token then crash forward past its TTL to force expiry."""
+    import time
+
+    from parbaked.auth.tokens import create_admin_signin_token
+
+    client, pb, _ = email_mode_app
+    # 0-minute TTL → expired the instant it's signed (pyjwt's default
+    # leeway is 0 so even a sub-second pause is enough).
+    token = create_admin_signin_token(pb.config, ttl_minutes=0)
+    time.sleep(0.01)
+    r = client.get(f"/auth/admin/signin/{token}", follow_redirects=False)
+    assert r.status_code == 400
+
+
+# -------------------- mode switch mid-project --------------------
+
+
+def test_switching_to_email_mode_flips_login_form_without_db_migration(
+    tmp_path: Path,
+) -> None:
+    """Acceptance criterion (#130): adding ``PARBAKED_ADMIN_EMAIL`` after
+    first boot must change the login form on the next restart, with no
+    DB migration required — both modes read the same User schema.
+    """
+    db_path = tmp_path / "pb.db"
+    secrets_file = tmp_path / ".parbaked.json"
+
+    # First boot: no-email mode, password form.
+    config_a = ParbakedConfig(
+        app_url="http://testserver",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+    )
+    app_a = FastAPI()
+    Parbaked(
+        app_a,
+        config=config_a,
+        secrets_file=secrets_file,
+        database_url=f"sqlite:///{db_path}",
+        admin_password="initialpassword",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    client_a = TestClient(app_a)
+    page_a = client_a.get("/auth/admin/login").text
+    assert 'name="password"' in page_a
+
+    # Second boot, same DB + secrets file, ADMIN_EMAIL added — flips
+    # to email mode. The DB file is unchanged from the previous boot.
+    config_b = ParbakedConfig(
+        admin_email="ops@example.com",
+        app_url="http://testserver",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+    )
+    app_b = FastAPI()
+    Parbaked(
+        app_b,
+        config=config_b,
+        secrets_file=secrets_file,
+        database_url=f"sqlite:///{db_path}",
+        admin_password="initialpassword",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    client_b = TestClient(app_b)
+    page_b = client_b.get("/auth/admin/login").text
+    assert 'name="email"' in page_b
+    assert 'name="password"' not in page_b
+
+
+# -------------------- approval magic links still work --------------------
+
+
+def test_approval_magic_links_are_unchanged_in_email_mode(email_mode_app) -> None:
+    """The approve/reject links sent to the admin's inbox use a different
+    audience (``parbaked-approval``) and must keep working as-is.
+    """
+    client, pb, buf = email_mode_app
+    r = client.post(
+        "/auth/signup",
+        json={
+            "email": "user@example.com",
+            "name": "U",
+            "password": "longenoughpassword",
+        },
+    )
+    user_id = r.json()["user_id"]
+
+    # Click the verify link to surface the user to the admin queue.
+    verify_url = "/" + re.search(
+        r"http://[^/]+/(auth/verify/\S+)", buf.getvalue()
+    ).group(1)
+    client.get(verify_url)
+
+    # The admin now has an approve + reject link in the buffer.
+    approve_match = re.search(
+        r"http://[^/]+/(auth/approve/[A-Za-z0-9._-]+)", buf.getvalue()
+    )
+    assert approve_match is not None
+    approve_url = "/" + approve_match.group(1)
+    r = client.get(approve_url)
+    assert r.status_code == 200
+    assert "Approved" in r.text or "active" in r.text
+
+    # And the user can now log in
+    login = client.post(
+        "/auth/login",
+        json={"email": "user@example.com", "password": "longenoughpassword"},
+    )
+    assert login.status_code == 200, login.text
+    _ = user_id  # silence
+
+
+# -------------------- parbaked admin signin CLI --------------------
+
+
+def test_admin_signin_cli_prints_a_working_url(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """``parbaked admin signin`` mints a token with the project's local
+    secret and prints the URL. Visiting it logs the admin in.
+    """
+    import os
+
+    from typer.testing import CliRunner
+
+    from parbaked.cli.main import app as cli_app
+
+    monkeypatch.chdir(tmp_path)
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+
+    # Boot a real app so the CLI's load_config() picks up the same secrets.
+    config = ParbakedConfig(
+        admin_email="ops@example.com",
+        app_url="http://testserver",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+    )
+    app = FastAPI()
+    Parbaked(
+        app,
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="x",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
+    monkeypatch.setenv("PARBAKED_ADMIN_EMAIL", "ops@example.com")
+
+    runner = CliRunner()
+    result = runner.invoke(cli_app, ["admin", "signin"])
+    assert result.exit_code == 0, result.output
+    url_match = re.search(
+        r"http://[^/]+/auth/admin/signin/[A-Za-z0-9._-]+", result.output
+    )
+    assert url_match is not None, f"no URL printed:\n{result.output}"
+
+    # The URL is signed with the same secret the running app verifies
+    # against, so visiting it works.
+    signin_path = "/" + url_match.group(0).split("://", 1)[1].split("/", 1)[1]
+    client = TestClient(app)
+    r = client.get(signin_path, follow_redirects=False)
+    assert r.status_code == 303
+    assert r.headers["location"] == "/auth/admin"
+
+
+def test_admin_signin_cli_errors_when_no_secret_configured(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Without a secret the CLI can't sign anything — bail with a clear message."""
+    import os
+
+    from typer.testing import CliRunner
+
+    from parbaked.cli.main import app as cli_app
+
+    monkeypatch.chdir(tmp_path)
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+
+    runner = CliRunner()
+    result = runner.invoke(cli_app, ["admin", "signin"])
+    assert result.exit_code == 1
+    assert "secret" in result.output.lower()

@@ -25,7 +25,7 @@ from parbaked import ParbakedConfig
 from parbaked.app import Parbaked
 from parbaked.auth.models import User
 from parbaked.email import ConsoleEmail
-from tests._admin_helpers import admin_login, admin_post
+from tests._admin_helpers import admin_force_session, admin_post
 
 ADMIN_PASSWORD = "testadminpass"
 
@@ -58,7 +58,7 @@ def setup(tmp_path: Path):
     return TestClient(app), pb, buf
 
 
-def _signup_and_approve(client: TestClient, buf: StringIO, email: str) -> str:
+def _signup_and_approve(client: TestClient, pb, buf: StringIO, email: str) -> str:
     """Sign up + verify + admin-approve. Returns the user_id."""
     import re
 
@@ -69,7 +69,9 @@ def _signup_and_approve(client: TestClient, buf: StringIO, email: str) -> str:
     user_id = r.json()["user_id"]
     verify_url = "/" + re.search(r"http://[^/]+/(auth/verify/\S+)", buf.getvalue()).group(1)
     client.get(verify_url)
-    admin_login(client, ADMIN_PASSWORD)
+    # admin_email is set → email-mode admin auth (#130). Plant the session
+    # cookie directly rather than chase the magic-link round-trip.
+    admin_force_session(client, pb.config)
     admin_post(client, f"/auth/admin/{user_id}/approve")
     return user_id
 
@@ -92,8 +94,8 @@ def _auth(token: str) -> dict:
 
 
 def test_non_revoked_user_can_use_token(setup) -> None:
-    client, _, buf = setup
-    _signup_and_approve(client, buf, "u@example.com")
+    client, pb, buf = setup
+    _signup_and_approve(client, pb, buf, "u@example.com")
     token = _login(client, "u@example.com")
     r = client.get("/protected", headers=_auth(token))
     assert r.status_code == 200
@@ -105,8 +107,8 @@ def test_non_revoked_user_can_use_token(setup) -> None:
 
 def test_admin_reject_revokes_existing_token(setup) -> None:
     """The persona: admin rejects user → their valid JWT stops working NOW."""
-    client, _, buf = setup
-    user_id = _signup_and_approve(client, buf, "u@example.com")
+    client, pb, buf = setup
+    user_id = _signup_and_approve(client, pb, buf, "u@example.com")
     token = _login(client, "u@example.com")
 
     # Token works before rejection
@@ -133,7 +135,7 @@ def test_magic_link_reject_revokes_existing_token(setup) -> None:
     from parbaked.auth.tokens import create_approval_token
 
     client, pb, buf = setup
-    user_id = _signup_and_approve(client, buf, "u@example.com")
+    user_id = _signup_and_approve(client, pb, buf, "u@example.com")
     token = _login(client, "u@example.com")
 
     # Mint a reject magic-link manually (avoid scraping email body)
@@ -153,8 +155,8 @@ def test_password_reset_revokes_existing_token(setup) -> None:
     """Forgot-password is "I think I'm compromised" — kick everyone."""
     import re
 
-    client, _, buf = setup
-    _signup_and_approve(client, buf, "u@example.com")
+    client, pb, buf = setup
+    _signup_and_approve(client, pb, buf, "u@example.com")
     token = _login(client, "u@example.com")
     assert client.get("/protected", headers=_auth(token)).status_code == 200
 
@@ -183,8 +185,8 @@ def test_token_issued_after_revocation_is_accepted(setup) -> None:
     """A user who is unrejected (or completes a fresh login after reset)
     gets a token whose iat > revoked_at and that token is good.
     """
-    client, _, buf = setup
-    _signup_and_approve(client, buf, "u@example.com")
+    client, pb, buf = setup
+    _signup_and_approve(client, pb, buf, "u@example.com")
 
     # Force a revoked_at directly in the DB
     from sqlmodel import Session, select
@@ -211,8 +213,8 @@ def test_token_issued_after_revocation_is_accepted(setup) -> None:
 
 
 def test_revoked_token_returns_401_with_clear_message(setup) -> None:
-    client, _, buf = setup
-    user_id = _signup_and_approve(client, buf, "u@example.com")
+    client, pb, buf = setup
+    user_id = _signup_and_approve(client, pb, buf, "u@example.com")
     token = _login(client, "u@example.com")
     time.sleep(1.1)
     admin_post(client, f"/auth/admin/{user_id}/reject")
