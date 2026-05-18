@@ -81,7 +81,10 @@ def test_multistage_dockerfile_when_build_command_set(tmp_path: Path) -> None:
     # Two stages with the right names
     assert "AS frontend" in body
     assert "FROM node:20-alpine" in body
-    assert "FROM python:3.12-slim" in body
+    # #158: runtime stage uses the official uv image (bundles uv,
+    # smaller than python:3.12-slim + pip install uv) so we can do
+    # ``uv pip install --frozen`` against a copied-in uv.lock.
+    assert "FROM ghcr.io/astral-sh/uv:python3.12-slim-bookworm" in body
     # The build command is substituted in
     assert "npm ci && npm run build" in body
     # Dist subpath copy lands at source_dir/dist_subpath
