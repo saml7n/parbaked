@@ -156,7 +156,7 @@ def tunnel(
     in front of their app, so the parbaked process behind the tunnel
     *should* be started with that env var too. We can't reach across to
     the user's already-running ``parbaked dev`` to flip it, so we surface
-    a reminder in the boot banner instead (#134).
+    a reminder in the boot banner instead.
     """
     install_hint = (
         "Install cloudflared:\n"
@@ -186,11 +186,11 @@ def tunnel(
 def deploy() -> None:
     """Run ``fly deploy``, generating Dockerfile + fly.toml from parbaked.toml.
 
-    v1.0 behaviour (#48): if neither ``Dockerfile`` nor ``fly.toml`` exists at
+    v1.0 behaviour: if neither ``Dockerfile`` nor ``fly.toml`` exists at
     project root, parbaked renders both from templates into ``.parbaked/build/``
     (driven by ``parbaked.toml``) and points ``fly deploy`` at them. The
     generated ``fly.toml`` carries the volume mount + env vars for SQLite
-    persistence (#59).
+    persistence.
 
     If you have a hand-written ``Dockerfile`` or ``fly.toml`` at project root
     (v0.7-era projects, or post-eject custom setups), parbaked defers to your
@@ -208,6 +208,7 @@ def deploy() -> None:
         generate,
         user_owns_deploy_files,
     )
+    from parbaked.cli.deploy_wizard import already_onboarded
     from parbaked.config import ParbakedConfig
 
     if user_owns_deploy_files():
@@ -218,6 +219,23 @@ def deploy() -> None:
         typer.echo(
             "✗ No parbaked.toml and no Dockerfile/fly.toml found. "
             "Run `parbaked new <name>` to scaffold a project.",
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    # Precondition (#153): generating from parbaked.toml only works after
+    # `parbaked init` has claimed the unique fly app name. Without it,
+    # ``deploy_gen.generate`` falls back to ``config.app_name`` and
+    # ``fly deploy`` errors with a cryptic "could not find app" that
+    # doesn't mention parbaked at all — the dev's first deploy interaction
+    # is a fly error and their conclusion is "parbaked deploy is broken."
+    if not already_onboarded():
+        typer.echo(
+            "✗ This project hasn't been onboarded to fly.io yet.\n\n"
+            "  Run `parbaked init` first — the wizard installs flyctl,\n"
+            "  signs you in, claims a unique fly app name, pushes secrets,\n"
+            "  and runs the first deploy.\n\n"
+            "  After that, `parbaked deploy` is the zero-prompt re-deploy.",
             err=True,
         )
         raise typer.Exit(1)
@@ -286,7 +304,7 @@ def destroy(
         ),
     ),
 ) -> None:
-    """Destroy the fly app for this project (#83, v1.3).
+    """Destroy the fly app for this project.
 
     Closes the lifecycle — ``deploy / logs / secrets / destroy`` all
     via parbaked. No more raw ``flyctl`` for the indie path.

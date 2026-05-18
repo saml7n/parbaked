@@ -100,7 +100,7 @@ def issue_reset(
 ) -> None:
     """Mint a one-shot password-reset link and print it to stdout.
 
-    The intended path for dashboard-only deploys (#74): a user can't
+    The intended path for dashboard-only deploys: a user can't
     reach ``/auth/forgot-password`` because no email transport is
     configured, so the admin runs this command and shares the URL
     out-of-band (Slack, in-person, etc).

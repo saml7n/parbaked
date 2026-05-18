@@ -131,6 +131,30 @@ Interactive walkthrough — opens Resend's signup, takes the API key, writes `PA
 2. Set `PARBAKED_MAIL_FROM=hello@yourdomain.com`.
 3. Done.
 
+### Subject-line overrides (one-liner copy tweaks)
+
+Want to change a subject string without writing a `Templates(callable=...)` override? Drop an `[email.subjects]` block in `parbaked.toml`:
+
+```toml
+[email.subjects]
+user_verify = "Verify your account at {app_name}"
+user_approved = "You're in"
+user_rejected = "About your {app_name} signup"
+admin_approval_request = "New {app_name} signup: {user_name} <{user_email}>"
+password_reset = "Reset your {app_name} password"
+admin_invite = "You're invited to admin {app_name}"
+```
+
+Any subset works — omitted keys keep parbaked's default subject. Each template also has a matching `PARBAKED_EMAIL_SUBJECTS_*` env var that wins over toml (e.g. `PARBAKED_EMAIL_SUBJECTS_USER_VERIFY="..."`).
+
+Placeholders:
+
+- `{app_name}` — always available.
+- `{user_name}` — every template except where there's no user in scope.
+- `{user_email}` — `admin_approval_request` only (the admin needs to see who signed up).
+
+Unknown placeholders (e.g. a typo like `{weird}`) render verbatim instead of crashing the send. For full body/HTML changes the heavyweight path is still `Templates(callable=...)` passed to `create_app(templates=...)`.
+
 ### Using something else
 
 Implement the `EmailTransport` protocol (one `send(message)` method) and pass it via `create_app(email=...)`. The protocol is in `parbaked.email.base`.
@@ -193,6 +217,8 @@ app = create_app(config_path=Path(__file__).parent / "services" / "api")
 
 Every format parbaked stores is documented in [`docs/data-format-guarantees.md`](docs/data-format-guarantees.md): bcrypt password hashes (`$2b$12$…`), HS256 JWTs with `sub`/`iat`/`exp`, the column-by-column `users` table schema, and the JSON shape of audit events. Adding columns is non-breaking; renaming or removing them requires a major-version bump with a CHANGELOG recipe. When you recommend parbaked to a teammate or write code that depends on a specific column, cite that page so they can verify the commitment.
 
+**Every release tag must add a section to [`CHANGELOG.md`](CHANGELOG.md).** The stability contract promises a migration recipe per breaking change — that recipe lives in the CHANGELOG, not in a PR body or Slack thread. When you cut a release, update the `[Unreleased]` heading to the new version + date and start a fresh `[Unreleased]` section above it.
+
 ## Public API surface (v1.0)
 
 This is the **only** thing you should import:
@@ -203,8 +229,8 @@ This is the **only** thing you should import:
 | `current_user` | `parbaked` | FastAPI dependency for the authenticated active user. |
 | `get_session` | `parbaked` | FastAPI dependency yielding a SQLModel `Session` against parbaked's DB. Use in consumer routes that read/write tables. |
 | `ParbakedConfig` | `parbaked` | pydantic-settings config object. Reads `parbaked.toml` + `PARBAKED_*` env vars. |
-| `User` | `parbaked.auth.models` | The SQLModel User class. Use as a type hint on protected routes. |
-| `UserStatus` | `parbaked.auth.models` | Enum: `pending` / `active` / `rejected`. |
+| `User` | `parbaked` | The SQLModel User class. Use as a type hint on protected routes. |
+| `UserStatus` | `parbaked` | Enum: `pending` / `active` / `rejected`. |
 | `ConsoleEmail` | `parbaked.email` | Dev — prints to stdout. The default. |
 | `ResendEmail` | `parbaked.email` | Prod — Resend HTTP API. Auto-selected when `PARBAKED_RESEND_KEY` is set. |
 | `EmailTransport` | `parbaked.email` | Protocol — implement for a different provider. |

@@ -14,7 +14,7 @@ import jwt
 import pytest
 
 from parbaked import ParbakedConfig
-from parbaked.auth.jwt import create_jwt, decode_jwt
+from parbaked.auth.jwt import InvalidTokenError, create_jwt, decode_jwt
 from parbaked.auth.passwords import hash_password, verify_password
 
 DOC = Path(__file__).parent.parent / "docs" / "data-format-guarantees.md"
@@ -54,7 +54,7 @@ def test_session_jwt_matches_documented_claims() -> None:
     """Docs commit to RFC 7519 JWT, HS256, with ``sub``/``iat``/``exp``
     claims. Decode-without-verification against a fresh token to pin
     that promise."""
-    config = ParbakedConfig(jwt_secret="x" * 32, jwt_algorithm="HS256")
+    config = ParbakedConfig(jwt_secret="x" * 32)
     from uuid import uuid4
 
     user_id = uuid4()
@@ -73,6 +73,20 @@ def test_session_jwt_matches_documented_claims() -> None:
     assert decoded["sub"] == str(user_id)
 
 
+def test_decode_jwt_rejects_none_algorithm() -> None:
+    """The classic JWT "algorithm confusion" attack: an attacker forges a
+    token with ``alg: none`` and an empty signature. ``decode_jwt`` is now
+    pinned to HS256, so such a token MUST be rejected — even though it
+    decodes cleanly when ``algorithms=["none"]`` is asked for. Pins the
+    fix for the footgun the configurable ``jwt_algorithm`` knob enabled."""
+    config = ParbakedConfig(jwt_secret="x" * 32)
+    # PyJWT requires ``algorithm="none"`` and an explicit empty key to mint
+    # an unsigned token. This is the attacker's forgery.
+    forged = jwt.encode({"sub": "attacker"}, "", algorithm="none")
+    with pytest.raises(InvalidTokenError):
+        decode_jwt(forged, config)
+
+
 def test_doc_page_references_canonical_specs() -> None:
     """The page should point readers at the canonical sources so they
     can verify compatibility without trusting parbaked's word."""
@@ -87,10 +101,14 @@ def test_doc_page_references_canonical_specs() -> None:
 @pytest.mark.parametrize("expected_event", [
     "signup",
     "verify",
+    "verify.fail",
     "login.success",
     "login.fail",
     "approve",
     "reject",
+    "password_reset.request",
+    "password_reset.fail",
+    "password_reset.success",
 ])
 def test_doc_lists_documented_audit_events(expected_event: str) -> None:
     """If we add a new audit event we want to remember to document it

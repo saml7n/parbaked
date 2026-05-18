@@ -444,6 +444,12 @@ def build_auth_router(
             user_id = verify_verify_token(token, config)
         except InvalidVerifyToken as exc:
             logger.info("verify rejected: %s", exc)
+            log_event(
+                "verify.fail",
+                ip=client_ip(request, config),
+                success=False,
+                extra={"reason": "invalid_token", "detail": str(exc)},
+            )
             return _err_page(
                 "Link invalid or expired",
                 "Sign up again to receive a fresh verification link.",

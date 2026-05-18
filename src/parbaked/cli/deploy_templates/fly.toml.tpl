@@ -14,8 +14,6 @@
 app = "{{APP_NAME}}"
 primary_region = "{{FLY_REGION}}"
 
-[build]
-
 [env]
   PARBAKED_ENV = "production"
   PARBAKED_DATABASE_URL = "sqlite:////data/parbaked.db"
