@@ -171,7 +171,7 @@ class Parbaked:
         elif self.config.resend_key:
             self.email = ResendEmail(self.config)
         else:
-            self.email = ConsoleEmail()
+            self.email = ConsoleEmail(config=self.config)
 
         # One-shot greppable INFO line whenever Resend is the active
         # transport (#225). The boot banner shows this visually too, but

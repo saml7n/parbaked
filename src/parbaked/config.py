@@ -457,3 +457,14 @@ class ParbakedConfig(BaseSettings):
     def effective_mail_from(self) -> str:
         """From address — falls back to Resend's sandbox if unset."""
         return self.mail_from or "onboarding@resend.dev"
+
+    def effective_mail_from_header(self) -> str:
+        """Full ``From:`` header value — ``"App Name <addr@example.com>"`` (#224).
+
+        Including the display name keeps inboxes from flagging the mail as
+        spam ("from no-name@onboarding.resend.dev"). The app_name comes from
+        config and is rendered verbatim — operators picking a name with weird
+        characters (commas, angle brackets) will produce a malformed header,
+        but that's a config-time problem, not a runtime one.
+        """
+        return f"{self.app_name} <{self.effective_mail_from()}>"

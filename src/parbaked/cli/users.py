@@ -124,8 +124,10 @@ def issue_reset(
     typer.echo("")
     typer.echo(f"    {reset_url}")
     typer.echo("")
+    hours = config.password_reset_expiry_hours
+    hour_unit = "hour" if hours == 1 else "hours"
     typer.echo(
-        f"Valid for {config.password_reset_expiry_hours} hour(s). "
+        f"Valid for {hours} {hour_unit}. "
         "Share it via a channel you trust — anyone who clicks it can set "
         f"a new password for {user.email}."
     )

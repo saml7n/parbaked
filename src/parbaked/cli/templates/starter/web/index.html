@@ -55,6 +55,21 @@
     <button type="submit">Sign in</button>
   </form>
   <p class="err" id="login-err"></p>
+  <p style="font-size: 0.875rem; margin-top: 0.5rem;">
+    <a href="#" id="forgot-link">Forgot password?</a>
+  </p>
+
+  <!-- Inline forgot-password form: revealed when the link above is clicked.
+       POSTs to /auth/forgot-password which mails a reset link. The endpoint
+       always 202s (no enumeration) so the success copy below is unconditional. -->
+  <form id="forgot-form" class="hidden" style="margin-top: 0.5rem;">
+    <label>Email for password reset<input name="email" type="email" required></label>
+    <button type="submit">Send reset link</button>
+  </form>
+  <p class="err" id="forgot-err"></p>
+  <p id="forgot-ok" class="hidden" style="font-size: 0.875rem; color: #555;">
+    If that email is registered, you'll receive a reset link shortly.
+  </p>
 </div>
 
 <!-- Pending: signup succeeded, awaiting admin approval -->
@@ -76,6 +91,10 @@
 </div>
 
 <script>
+// Note: parbaked stores the JWT in localStorage for simplicity — this is
+// XSS-stealable. For higher-stakes PoCs swap to an httponly cookie via a
+// custom routes/auth/login.py. See https://github.com/saml7n/parbaked/issues/171
+// (TODO: replace with the follow-up issue tracking the cookie-session escape hatch).
 const $ = (id) => document.getElementById(id);
 const show = (id) => {
   for (const el of ['anon', 'pending', 'me']) $(el).classList.add('hidden');
@@ -159,6 +178,37 @@ $('login-form').addEventListener('submit', async (e) => {
 $('logout').addEventListener('click', () => {
   localStorage.removeItem('parbaked_token');
   location.reload();
+});
+
+// Forgot-password flow: click reveals the inline form; submit POSTs to
+// /auth/forgot-password. We always show the same "if that email is
+// registered..." copy regardless of response, matching the server's
+// no-enumeration 202.
+$('forgot-link').addEventListener('click', (e) => {
+  e.preventDefault();
+  $('forgot-form').classList.remove('hidden');
+  $('forgot-link').parentElement.classList.add('hidden');
+});
+
+$('forgot-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const btn = e.target.querySelector('button');
+  btn.disabled = true;
+  $('forgot-err').textContent = '';
+  const data = Object.fromEntries(new FormData(e.target));
+  try {
+    await fetch('/auth/forgot-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    });
+    $('forgot-form').classList.add('hidden');
+    $('forgot-ok').classList.remove('hidden');
+  } catch (err) {
+    $('forgot-err').textContent = 'Network error — try again.';
+  } finally {
+    btn.disabled = false;
+  }
 });
 
 refresh();

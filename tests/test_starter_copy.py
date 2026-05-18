@@ -47,6 +47,12 @@ def test_starter_html_has_autocomplete_hints(tmp_path: Path) -> None:
     Without these hints password managers silently miss the signup save
     prompt and don't auto-fill on login — a paper cut that makes the
     starter feel broken even though every API contract is fine.
+
+
+def test_starter_html_includes_forgot_password_link(tmp_path: Path) -> None:
+    """A vibe-coder who forgets their password needs a recovery affordance
+    in the starter UI. parbaked's auth router already exposes
+    ``POST /auth/forgot-password`` — the HTML must surface it (#171).
     """
     result = runner.invoke(
         cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install"]
@@ -76,3 +82,29 @@ def test_starter_html_has_autocomplete_hints(tmp_path: Path) -> None:
     # key off "username" to bind it to the password field.
     assert 'autocomplete="username"' in login, login
     assert 'autocomplete="current-password"' in login, login
+
+
+    # Visible "Forgot password?" affordance somewhere in the document.
+    lower = body.lower()
+    assert "forgot password" in lower, body
+
+    # And it has to actually wire up the endpoint, not just say the words.
+    # Either a form action or a fetch() call hitting /auth/forgot-password.
+    assert "/auth/forgot-password" in body, body
+
+
+def test_starter_html_has_jwt_localstorage_note(tmp_path: Path) -> None:
+    """The starter stores the session JWT in ``localStorage`` for vanilla-JS
+    simplicity — but that's XSS-stealable. The HTML must document the
+    trade-off so a vibe-coder making higher-stakes choices later has
+    informed consent (#171).
+    """
+    result = runner.invoke(
+        cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install"]
+    )
+    assert result.exit_code == 0, result.output
+    body = (tmp_path / "myapp" / "web" / "index.html").read_text()
+
+    lower = body.lower()
+    # One of these terms must appear so the warning isn't a vague aside.
+    assert "xss-stealable" in lower or "httponly" in lower, body
