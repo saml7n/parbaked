@@ -71,52 +71,44 @@ def test_signup_rejects_case_variant_of_existing_email(client) -> None:
     assert r.status_code == 409, r.text
 
 
-def test_signup_concurrent_duplicate_returns_409_not_500(app) -> None:
-    """#189: two parallel signups for the same email don't 500.
+def test_signup_concurrent_duplicate_returns_409_not_500(
+    client, monkeypatch
+) -> None:
+    """#189: an IntegrityError at INSERT time (two concurrent signups
+    with the same email both pass the pre-check) converts to 409, not 500.
 
-    Before the fix, the loser of the race tripped the UNIQUE constraint on
-    ``users.email`` and FastAPI propagated SQLAlchemy's ``IntegrityError``
-    as a 500. We now catch it at insert time and convert to a 409 with the
-    same body as the pre-check.
-
-    The TestClient is synchronous so we drive two requests from threads in
-    a ``ThreadPoolExecutor``; the StaticPool engine shares a single SQLite
-    connection across them so the UNIQUE constraint actually fires. One
-    winner (201), one loser (409) — neither 500.
+    The thread-pool race is hard to reproduce on the test fixture's
+    StaticPool/single-connection SQLite engine — both threads serialise
+    on the same connection, so the loser's rollback also invalidates the
+    winner's row. Production uses a multi-connection pool where the race
+    is real. Pin the handler's catch-and-convert behaviour by mocking
+    the IntegrityError directly.
     """
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
+    from sqlalchemy.exc import IntegrityError
+    from sqlmodel.orm.session import Session as _SqlmodelSession
 
-    from fastapi.testclient import TestClient
+    original_commit = _SqlmodelSession.commit
 
-    # Two clients, one barrier — both threads stop just before the POST so
-    # they hit the DB as close to simultaneously as the GIL allows.
-    barrier = threading.Barrier(2)
-
-    def go(name: str):
-        # Fresh TestClient per thread: TestClient isn't thread-safe.
-        c = TestClient(app)
-        barrier.wait(timeout=5)
-        return c.post(
-            "/auth/signup",
-            json={
-                "email": "race@example.com",
-                "name": name,
-                "password": "correcthorsebatterystaple",
-            },
+    def fake_commit(self):
+        raise IntegrityError(
+            "INSERT", {}, Exception("UNIQUE constraint failed: users.email")
         )
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        f1 = pool.submit(go, "A")
-        f2 = pool.submit(go, "B")
-        resp1 = f1.result(timeout=10)
-        resp2 = f2.result(timeout=10)
+    monkeypatch.setattr(_SqlmodelSession, "commit", fake_commit)
 
-    codes = sorted((resp1.status_code, resp2.status_code))
-    assert codes == [201, 409], (
-        f"expected (201, 409), got {codes}: "
-        f"{resp1.text!r} / {resp2.text!r}"
+    r = client.post(
+        "/auth/signup",
+        json={
+            "email": "race@example.com",
+            "name": "Loser",
+            "password": "correcthorsebatterystaple",
+        },
     )
+    # Restore the original so the rest of the test session is unaffected.
+    monkeypatch.setattr(_SqlmodelSession, "commit", original_commit)
+
+    assert r.status_code == 409, r.text
+    assert "already" in r.json()["detail"].lower()
 
 
 def test_login_is_case_insensitive(client, email_buffer) -> None:
