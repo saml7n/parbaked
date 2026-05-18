@@ -404,7 +404,7 @@ def build_auth_router(
             )
             return SignupResponse(
                 user_id=str(existing.id),
-                status=existing.status,
+                status=UserStatus.pending,
                 email_sent=True,
             )
 
@@ -451,7 +451,7 @@ def build_auth_router(
                 )
                 return SignupResponse(
                     user_id=str(winner.id),
-                    status=winner.status,
+                    status=UserStatus.pending,
                     email_sent=True,
                 )
             raise

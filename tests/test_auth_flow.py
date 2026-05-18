@@ -119,6 +119,49 @@ def test_signup_with_duplicate_email_returns_same_shape_as_fresh_signup(
     )
 
 
+def test_signup_with_duplicate_email_always_returns_pending_status(client, engine) -> None:
+    """#179 (Devin BUG): the duplicate-email branch must return
+    ``status=pending`` regardless of the existing account's real status —
+    otherwise an attacker can probe ``/auth/signup`` and see ``active`` or
+    ``rejected`` for known accounts vs ``pending`` for unknown ones, which
+    is the exact enumeration vector the PR claims to close.
+    """
+    from datetime import UTC, datetime
+
+    from sqlmodel import Session, select
+
+    from parbaked.auth.models import User, UserStatus
+
+    _signup(client, email="active-user@example.com")
+    _signup(client, email="rejected-user@example.com", name="Rejected")
+
+    with Session(engine) as s:
+        active = s.exec(
+            select(User).where(User.email == "active-user@example.com")
+        ).first()
+        active.email_verified_at = datetime.now(UTC)
+        active.status = UserStatus.active
+        s.add(active)
+        rejected = s.exec(
+            select(User).where(User.email == "rejected-user@example.com")
+        ).first()
+        rejected.status = UserStatus.rejected
+        s.add(rejected)
+        s.commit()
+
+    # Re-signup against each — the response must claim ``pending`` so an
+    # attacker can't distinguish active/rejected/unknown accounts.
+    for email in ("active-user@example.com", "rejected-user@example.com", "fresh@example.com"):
+        r = client.post(
+            "/auth/signup",
+            json={"email": email, "name": "X", "password": "correcthorsebatterystaple"},
+        )
+        assert r.status_code == 201, r.text
+        assert r.json()["status"] == "pending", (
+            f"signup against {email} leaked status: {r.json()}"
+        )
+
+
 def test_signup_rejects_case_variant_of_existing_email(client) -> None:
     """#164 + #179: ``Foo@x.com`` and ``foo@x.com`` are the same account,
     not two — and the duplicate branch returns the no-enumeration response
