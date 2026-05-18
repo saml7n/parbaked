@@ -22,6 +22,7 @@ import shutil
 import string
 import subprocess
 import sys
+import tempfile
 import webbrowser
 from datetime import UTC, datetime
 from pathlib import Path
@@ -263,20 +264,36 @@ def _step_push_secrets(app_name: str) -> None:
         except (OSError, json.JSONDecodeError):
             stored = {}
 
-    pairs = []
+    pair_tuples: list[tuple[str, str]] = []
     for key in _PROD_SECRETS:
         value = stored.get(key) or _secrets.token_urlsafe(32)
         env_name = f"PARBAKED_{key.upper()}"
-        pairs.append(f"{env_name}={value}")
+        pair_tuples.append((env_name, value))
 
+    # Pipe via stdin (not argv) so secret VALUES never appear in
+    # /proc/<pid>/cmdline or `ps` output — any process on the host could
+    # otherwise read them during the brief lifetime of the fly CLI (#135).
     typer.echo("Pushing parbaked secrets to fly secrets…")
-    rc = subprocess.run(
-        ["fly", "secrets", "set", "--app", app_name, *pairs],
-        check=False,
-    ).returncode
+    with tempfile.NamedTemporaryFile("w", delete=False) as fh:
+        for env_name, value in pair_tuples:
+            fh.write(f"{env_name}={value}\n")
+        tempfile_path = fh.name
+
+    try:
+        with open(tempfile_path, "rb") as fh:
+            rc = subprocess.run(
+                ["fly", "secrets", "import", "--app", app_name],
+                stdin=fh,
+                check=False,
+            ).returncode
+    except KeyboardInterrupt:
+        rc = 130
+    finally:
+        Path(tempfile_path).unlink(missing_ok=True)
+
     if rc != 0:
         typer.echo(
-            "⚠ fly secrets set failed — the deploy will fail prod-safety "
+            "⚠ fly secrets import failed — the deploy will fail prod-safety "
             "boot check. Set manually with `fly secrets set PARBAKED_JWT_SECRET=...`",
             err=True,
         )
