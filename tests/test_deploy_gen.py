@@ -24,6 +24,7 @@ from parbaked.cli.deploy_gen import (
     user_owns_deploy_files,
 )
 from parbaked.cli.main import app as cli_app
+from parbaked.config import FrontendConfig
 
 
 @pytest.fixture(autouse=True)
@@ -196,3 +197,89 @@ def test_deploy_errors_without_parbaked_toml_or_dockerfile(
         result = runner.invoke(cli_app, ["deploy"])
     assert result.exit_code == 1
     assert "parbaked new" in result.output
+
+
+# -------------------- frontend.source_dir must stay inside project root (#121) --------------------
+
+
+def test_generate_rejects_source_dir_escaping_project_root(tmp_path: Path) -> None:
+    """``source_dir = "../web"`` (the callme/fairshare monorepo shape)
+    can't deploy because Docker can't COPY outside the build context.
+    Fail fast with a clear error rather than render a Dockerfile that
+    breaks at ``docker build`` time."""
+    cfg = ParbakedConfig(
+        app_name="myproj",
+        frontend=FrontendConfig(
+            source_dir="../web",
+            build_command="npm ci && npm run build",
+        ),
+    )
+    with pytest.raises(ValueError) as exc_info:
+        generate(tmp_path / "build", cfg)
+    msg = str(exc_info.value)
+    assert "../web" in msg
+    assert "outside the project root" in msg
+    # Points the user at the supported layout
+    assert "parbaked.toml" in msg
+    assert "repo root" in msg
+
+
+def test_generate_rejects_absolute_source_dir_outside_project_root(
+    tmp_path: Path,
+) -> None:
+    """An absolute path that doesn't sit under cwd is the same failure
+    shape — caught by the same check."""
+    outside = tmp_path.parent / "elsewhere"
+    cfg = ParbakedConfig(
+        app_name="myproj",
+        frontend=FrontendConfig(source_dir=str(outside)),
+    )
+    with pytest.raises(ValueError, match="outside the project root"):
+        generate(tmp_path / "build", cfg)
+
+
+def test_generate_accepts_default_source_dir(tmp_path: Path) -> None:
+    """``source_dir = "web"`` (the default) is inside the project root —
+    must keep working."""
+    cfg = ParbakedConfig(
+        app_name="myproj",
+        frontend=FrontendConfig(source_dir="web"),
+    )
+    dockerfile, _ = generate(tmp_path / "build", cfg)
+    assert dockerfile.exists()
+
+
+def test_generate_accepts_explicit_dot_relative_source_dir(tmp_path: Path) -> None:
+    """``source_dir = "./web"`` resolves to the same thing as ``"web"`` —
+    must be accepted."""
+    cfg = ParbakedConfig(
+        app_name="myproj",
+        frontend=FrontendConfig(source_dir="./web"),
+    )
+    dockerfile, _ = generate(tmp_path / "build", cfg)
+    assert dockerfile.exists()
+
+
+def test_generate_accepts_nested_source_dir(tmp_path: Path) -> None:
+    """``source_dir = "apps/web"`` (frontend nested under the project
+    root) is fine — Docker can COPY it."""
+    cfg = ParbakedConfig(
+        app_name="myproj",
+        frontend=FrontendConfig(source_dir="apps/web"),
+    )
+    dockerfile, _ = generate(tmp_path / "build", cfg)
+    assert dockerfile.exists()
+
+
+def test_generate_accepts_absolute_source_dir_inside_project_root(
+    tmp_path: Path,
+) -> None:
+    """An absolute path that happens to point inside cwd is allowed —
+    same physical location as a relative path."""
+    inside = tmp_path / "web"
+    cfg = ParbakedConfig(
+        app_name="myproj",
+        frontend=FrontendConfig(source_dir=str(inside)),
+    )
+    dockerfile, _ = generate(tmp_path / "build", cfg)
+    assert dockerfile.exists()
