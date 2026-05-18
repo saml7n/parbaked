@@ -215,6 +215,7 @@ def deploy() -> None:
         generate,
         user_owns_deploy_files,
     )
+    from parbaked.cli.deploy_wizard import already_onboarded
     from parbaked.config import ParbakedConfig
 
     if user_owns_deploy_files():
@@ -225,6 +226,23 @@ def deploy() -> None:
         typer.echo(
             "✗ No parbaked.toml and no Dockerfile/fly.toml found. "
             "Run `parbaked new <name>` to scaffold a project.",
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    # Precondition (#153): generating from parbaked.toml only works after
+    # `parbaked init` has claimed the unique fly app name. Without it,
+    # ``deploy_gen.generate`` falls back to ``config.app_name`` and
+    # ``fly deploy`` errors with a cryptic "could not find app" that
+    # doesn't mention parbaked at all — the dev's first deploy interaction
+    # is a fly error and their conclusion is "parbaked deploy is broken."
+    if not already_onboarded():
+        typer.echo(
+            "✗ This project hasn't been onboarded to fly.io yet.\n\n"
+            "  Run `parbaked init` first — the wizard installs flyctl,\n"
+            "  signs you in, claims a unique fly app name, pushes secrets,\n"
+            "  and runs the first deploy.\n\n"
+            "  After that, `parbaked deploy` is the zero-prompt re-deploy.",
             err=True,
         )
         raise typer.Exit(1)

@@ -178,6 +178,13 @@ def test_deploy_generates_files_when_no_user_dockerfile(
     tmp_path: Path, monkeypatch
 ) -> None:
     (tmp_path / "parbaked.toml").write_text('app_name = "test-deploy"\n')
+    # Simulate completed `parbaked init`: wizard caches the claimed fly
+    # app name to `.parbaked/deploy.json`. Without it, the deploy
+    # precondition (#153) would short-circuit before generating files.
+    (tmp_path / ".parbaked").mkdir()
+    (tmp_path / ".parbaked" / "deploy.json").write_text(
+        '{"fly_app_name": "test-deploy-abcde"}\n'
+    )
     captured: dict = {}
     runner = CliRunner()
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
