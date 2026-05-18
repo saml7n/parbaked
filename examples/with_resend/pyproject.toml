@@ -1,0 +1,8 @@
+[project]
+name = "parbaked-example-with-resend"
+version = "0.0.1"
+description = "Resend email transport configured via parbaked.toml."
+requires-python = ">=3.11"
+dependencies = [
+    "parbaked==1.3.0a3",
+]

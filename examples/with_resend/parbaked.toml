@@ -1,0 +1,23 @@
+# Resend example — the recommended prod email path.
+#
+# parbaked picks `ResendEmail` automatically when `resend_key` is set
+# (here, via env or `.env`); otherwise it falls back to ConsoleEmail (stdout).
+#
+# DON'T commit a real API key in this file. Either:
+#
+#   * run `parbaked email setup`, or
+#   * export PARBAKED_RESEND_KEY=re_xxx_your_key in your shell / `.env`.
+#
+# The placeholder below is left commented so the runtime keeps using
+# ConsoleEmail until you flip it on yourself.
+
+app_name = "Resend Example"
+admin_email = "you@example.com"
+
+# Uncomment and replace with your real key (or set PARBAKED_RESEND_KEY in env):
+# resend_key = "re_xxx_replace_me"
+
+# Defaults to onboarding@resend.dev (Resend's sandbox sender — works
+# without DNS setup, but only delivers to your Resend account email).
+# Verify your domain at resend.com/domains then set this:
+# mail_from = "hello@yourdomain.com"

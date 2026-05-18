@@ -1,0 +1,8 @@
+[project]
+name = "parbaked-example-protected-routes"
+version = "0.0.1"
+description = "Public + protected routes with `Depends(current_user)`."
+requires-python = ">=3.11"
+dependencies = [
+    "parbaked==1.3.0a3",
+]

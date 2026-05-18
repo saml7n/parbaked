@@ -1,0 +1,11 @@
+# Custom-emails example — override individual email templates without forking.
+#
+# The runtime picks up routes/ + models.py automatically, but a custom
+# Templates instance has to be passed into `create_app(templates=...)`.
+# This project does that from a tiny `wsgi.py`.
+#
+# Run with:
+#
+#     uv run uvicorn wsgi:app --reload
+
+app_name = "Custom Emails Example"

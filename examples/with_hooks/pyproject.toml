@@ -1,0 +1,8 @@
+[project]
+name = "parbaked-example-with-hooks"
+version = "0.0.1"
+description = "Wire signup/verify/approve/reject hooks via create_app()."
+requires-python = ">=3.11"
+dependencies = [
+    "parbaked==1.3.0a3",
+]

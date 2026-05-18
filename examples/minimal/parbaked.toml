@@ -1,0 +1,7 @@
+# Minimal parbaked project — the smallest possible kernel-runtime app.
+#
+# Loaded by `parbaked dev` (which runs `uvicorn parbaked.runtime:create_app
+# --factory`). Every key is optional — PARBAKED_* env vars override anything
+# here, so secrets stay out of git.
+
+app_name = "Minimal Example"
