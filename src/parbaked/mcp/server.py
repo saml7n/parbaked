@@ -19,9 +19,11 @@ Out of scope deliberately:
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import importlib.util
 import json
+import keyword
 import os
 import subprocess
 import textwrap
@@ -46,6 +48,12 @@ def tool_scaffold(name: str, parent: str = ".") -> dict[str, Any]:
 
     _validate_app_name(name)
     parent_path = Path(parent).expanduser().resolve()
+    cwd = Path.cwd().resolve()
+    if not (parent_path == cwd or parent_path.is_relative_to(cwd)):
+        return {
+            "ok": False,
+            "error": "scaffold parent must be inside the current working directory",
+        }
     target = parent_path / name
     if target.exists():
         return {
@@ -107,11 +115,26 @@ def tool_add_route(
 
     # /foo/bar → routes/foo/bar.py
     parts = [p for p in path.strip("/").split("/") if p]
+    if any(p == ".." for p in parts):
+        return {
+            "ok": False,
+            "error": "route path must stay inside routes/ (no '..' components)",
+        }
+    routes_dir = Path("routes").resolve()
     if not parts:
         # / → routes/index.py
         rel = Path("routes/index.py")
     else:
         rel = Path("routes") / Path(*parts[:-1]) / f"{parts[-1]}.py"
+
+    # Defence-in-depth: resolve and confirm the target stays inside routes/.
+    # Catches absolute paths, symlinks, and any traversal we missed above.
+    target_abs = (routes_dir.parent / rel).resolve()
+    if not (target_abs == routes_dir or target_abs.is_relative_to(routes_dir)):
+        return {
+            "ok": False,
+            "error": "route path must stay inside routes/",
+        }
 
     if rel.exists():
         return {"ok": False, "error": f"{rel} already exists"}
@@ -158,6 +181,39 @@ def tool_add_route(
     }
 
 
+_SAFE_ANNOTATION_NODES: tuple[type[ast.AST], ...] = (
+    ast.Name,
+    ast.Subscript,
+    ast.Attribute,
+    ast.Constant,
+    ast.BinOp,
+    ast.BitOr,  # the operator inside `X | Y`
+    ast.Tuple,
+    ast.Load,
+)
+
+
+def _is_safe_annotation(value: str) -> bool:
+    """Return True iff ``value`` parses as a pure type annotation.
+
+    Anything that could execute code at import time — function calls,
+    imports, decorators, multi-statement payloads — is rejected. This
+    is the gate that blocks #149's RCE (a field value of ``"str; import
+    os; os.system('...')"`` would otherwise be written verbatim into
+    ``models.py`` and run on next boot).
+    """
+    try:
+        tree = ast.parse(f"x: {value}", mode="exec")
+    except SyntaxError:
+        return False
+    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.AnnAssign):
+        return False
+    annotation = tree.body[0].annotation
+    return all(
+        isinstance(node, _SAFE_ANNOTATION_NODES) for node in ast.walk(annotation)
+    )
+
+
 def tool_add_model(name: str, fields: dict[str, str]) -> dict[str, Any]:
     """Append a SQLModel class to models.py.
 
@@ -168,10 +224,23 @@ def tool_add_model(name: str, fields: dict[str, str]) -> dict[str, Any]:
     """
     if not _in_parbaked_project():
         return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
-    if not name or not name[0].isupper():
-        return {"ok": False, "error": "model name must start with an uppercase letter"}
+    if (
+        not name
+        or not name.isidentifier()
+        or not name[0].isupper()
+        or keyword.iskeyword(name)
+    ):
+        return {
+            "ok": False,
+            "error": (
+                "model name must be a valid Python identifier starting "
+                "with an uppercase letter, and not a reserved keyword"
+            ),
+        }
     if any(not k.isidentifier() for k in fields):
         return {"ok": False, "error": "every field name must be a valid Python identifier"}
+    if any(not _is_safe_annotation(v) for v in fields.values()):
+        return {"ok": False, "error": "invalid field annotation"}
 
     models_py = Path("models.py")
     if not models_py.exists():
