@@ -28,6 +28,7 @@ The dependency resolves to the active Parbaked instance set up by
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import logging
 import sys
@@ -70,6 +71,34 @@ async def current_user(
     pb = _get_active()
     with Session(pb.engine) as session:
         return await pb.current_user(creds=creds, session=session)
+
+
+def get_session():
+    """FastAPI dependency that yields a SQLModel ``Session`` against
+    parbaked's database — the same engine ``current_user`` and the auth
+    routes use, so foreign keys to ``users.id`` resolve correctly.
+
+    Use this in consumer routes that read or write tables::
+
+        from sqlmodel import Session, select
+        from parbaked import current_user, get_session
+        from models import Note
+
+        @router.get("")
+        def list_notes(
+            user = Depends(current_user),
+            session: Session = Depends(get_session),
+        ):
+            return session.exec(
+                select(Note).where(Note.user_id == user.id)
+            ).all()
+
+    Late-binds the engine to the active Parbaked instance so route files
+    can import this at module load — before ``create_app()`` has run.
+    """
+    pb = _get_active()
+    with Session(pb.engine) as session:
+        yield session
 
 
 def _path_to_prefix(rel: Path) -> str:
@@ -195,6 +224,14 @@ def create_app(
         else:
             config = ParbakedConfig()
 
+    # Best-effort import of the project's ``models.py`` BEFORE Parbaked
+    # runs ``SQLModel.metadata.create_all``. Without this, any
+    # SQLModel table the consumer defines doesn't get registered with
+    # metadata until ``_discover_routes`` later imports a route file
+    # that imports the model — by which time create_all has run and
+    # the table never exists. See issue #122.
+    _autoload_consumer_models()
+
     app = FastAPI()
     pb = Parbaked(app, config=config, **parbaked_kwargs)
     _active = pb
@@ -203,8 +240,53 @@ def create_app(
         Path(routes_dir) if routes_dir is not None else Path(config.routes_dir)
     )
     _discover_routes(app, resolved_routes_dir)
+
+    # Safety net for #122: re-run create_all after route discovery, so
+    # any tables registered by ``routes/*.py`` imports also exist.
+    # Cheap (no-op if everything's already there). Future: if we ever
+    # rip out create_all in favour of forward-only migrations, this
+    # call must be replaced with the equivalent migration apply.
+    from sqlmodel import SQLModel
+    SQLModel.metadata.create_all(pb.engine)
+
     _mount_frontend(app, config)
     return app
+
+
+def _autoload_consumer_models() -> None:
+    """Import ``models`` from cwd if it exists, so consumer SQLModel
+    tables register with metadata before Parbaked's create_all runs.
+
+    Silent + best-effort: projects without a ``models.py`` (or with
+    import errors) keep working. Anyone with a model + a real syntax
+    error gets the failure at route-discovery time later, which
+    points at the right file.
+    """
+    import importlib
+    import sys
+    from pathlib import Path as _P
+
+    if not _P("models.py").exists() and not _P("models").is_dir():
+        return
+    # Make cwd importable in case the consumer's project isn't an
+    # installed package.
+    cwd = str(_P.cwd())
+    added = False
+    if cwd not in sys.path:
+        sys.path.insert(0, cwd)
+        added = True
+    # Pop any cached models module from a different cwd (test/dev
+    # scenarios that boot multiple parbaked apps in one process).
+    # Production sees this branch on second-and-onwards reloads.
+    sys.modules.pop("models", None)
+    try:
+        importlib.import_module("models")
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("models autoload skipped: %s", exc)
+    finally:
+        if added:
+            with contextlib.suppress(ValueError):
+                sys.path.remove(cwd)
 
 
 def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
