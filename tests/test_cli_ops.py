@@ -443,6 +443,100 @@ def test_deploy_errors_when_fly_missing(runner) -> None:
     assert "fly.io/docs/flyctl/install" in result.output
 
 
+# -------------------- deploy: requires `parbaked init` first (#153) --------------------
+#
+# Persona-bounce: a scaffolded but not-yet-onboarded project that hits
+# ``parbaked deploy`` directly used to fall through to ``fly deploy`` with
+# the raw ``app_name`` from ``parbaked.toml``. fly then errored with
+# "Error: We could not find app 'myapp'" — no mention of parbaked at all,
+# so the user concluded ``parbaked deploy`` was broken and bounced. The
+# precondition surfaces ``parbaked init`` as the right next action.
+
+
+def test_deploy_errors_without_init(runner, tmp_path, monkeypatch) -> None:
+    """Scaffolded project (parbaked.toml present) but no `parbaked init`
+    yet → friendly error pointing at ``parbaked init`` instead of falling
+    through to a cryptic fly error."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    fly_called: dict = {"count": 0}
+
+    def fake_run(cmd, env=None, check=False, stdin=None):
+        if cmd[:1] == ["fly"]:
+            fly_called["count"] += 1
+        class _R:
+            returncode = 0
+        return _R()
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(app, ["deploy"])
+    assert result.exit_code == 1
+    # The error message must point at the right next command — the whole
+    # point of the precondition is replacing fly's "could not find app"
+    # with something that mentions parbaked.
+    assert "parbaked init" in result.output
+    assert "first" in result.output
+    # And we must NOT have invoked fly — the precondition has to fire
+    # *before* deploy_gen.generate / fly deploy.
+    assert fly_called["count"] == 0
+
+
+def test_deploy_works_after_init(runner, tmp_path, monkeypatch) -> None:
+    """After `parbaked init` has cached `fly_app_name` in
+    ``.parbaked/deploy.json``, ``parbaked deploy`` proceeds normally and
+    invokes ``fly deploy``."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    (tmp_path / ".parbaked").mkdir()
+    (tmp_path / ".parbaked" / "deploy.json").write_text(
+        '{"fly_app_name": "myapp-abcde", '
+        '"first_deploy_at": "2026-05-18T00:00:00+00:00"}\n'
+    )
+    captured: list[list[str]] = []
+
+    def fake_run(cmd, *args, **kwargs):
+        captured.append(list(cmd))
+        class _R:
+            returncode = 0
+            stdout = "[]"
+            stderr = ""
+        return _R()
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
+         patch("parbaked.cli.deploy_gen.subprocess.run", side_effect=fake_run), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(app, ["deploy"])
+    assert result.exit_code == 0, result.output
+    deploy_cmds = [c for c in captured if c[:2] == ["fly", "deploy"]]
+    assert len(deploy_cmds) == 1
+
+
+def test_deploy_works_with_user_owned_files(runner, tmp_path, monkeypatch) -> None:
+    """Escape hatch: hand-written project-root Dockerfile + fly.toml means
+    parbaked defers to fly entirely and the onboarding precondition is
+    bypassed — those projects manage fly themselves."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    (tmp_path / "Dockerfile").write_text("FROM python:3.12-slim\n")
+    (tmp_path / "fly.toml").write_text('app = "myapp"\n')
+    captured: list[list[str]] = []
+
+    def fake_run(cmd, env=None, check=False, stdin=None):
+        captured.append(list(cmd))
+        class _R:
+            returncode = 0
+        return _R()
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(app, ["deploy"])
+    assert result.exit_code == 0, result.output
+    assert captured == [["fly", "deploy"]]
+    # Precondition must not have fired — its error includes this phrase.
+    assert "parbaked init" not in result.output
+
+
 # -------------------- logs --------------------
 
 
