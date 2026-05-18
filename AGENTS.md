@@ -131,6 +131,30 @@ Interactive walkthrough — opens Resend's signup, takes the API key, writes `PA
 2. Set `PARBAKED_MAIL_FROM=hello@yourdomain.com`.
 3. Done.
 
+### Subject-line overrides (one-liner copy tweaks)
+
+Want to change a subject string without writing a `Templates(callable=...)` override? Drop an `[email.subjects]` block in `parbaked.toml`:
+
+```toml
+[email.subjects]
+user_verify = "Verify your account at {app_name}"
+user_approved = "You're in"
+user_rejected = "About your {app_name} signup"
+admin_approval_request = "New {app_name} signup: {user_name} <{user_email}>"
+password_reset = "Reset your {app_name} password"
+admin_invite = "You're invited to admin {app_name}"
+```
+
+Any subset works — omitted keys keep parbaked's default subject. Each template also has a matching `PARBAKED_EMAIL_SUBJECTS_*` env var that wins over toml (e.g. `PARBAKED_EMAIL_SUBJECTS_USER_VERIFY="..."`).
+
+Placeholders:
+
+- `{app_name}` — always available.
+- `{user_name}` — every template except where there's no user in scope.
+- `{user_email}` — `admin_approval_request` only (the admin needs to see who signed up).
+
+Unknown placeholders (e.g. a typo like `{weird}`) render verbatim instead of crashing the send. For full body/HTML changes the heavyweight path is still `Templates(callable=...)` passed to `create_app(templates=...)`.
+
 ### Using something else
 
 Implement the `EmailTransport` protocol (one `send(message)` method) and pass it via `create_app(email=...)`. The protocol is in `parbaked.email.base`.
