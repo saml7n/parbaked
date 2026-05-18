@@ -1,0 +1,145 @@
+# Changelog
+
+Follows [Keep a Changelog](https://keepachangelog.com/).
+
+Versions match git tags. Dates are the tag date. Going forward, every
+release tag must add a section here — the
+[stability contract](docs/data-format-guarantees.md#versioning-policy)
+promises a CHANGELOG migration recipe for every breaking change.
+
+## [Unreleased]
+
+### Fixed
+- `verify.fail` audit event is now actually emitted on bad/expired verify
+  tokens (the docs promised it but the code only logged at `logger.info`).
+  Closes #157.
+
+### Changed
+- `docs/data-format-guarantees.md`: the audit-event list now matches what
+  the code emits — `password_reset.requested` corrected to
+  `password_reset.request` (the docs had a trailing "d" that never
+  shipped) and `password_reset.fail` added. Closes #157.
+
+## [1.3.0a3] — 2026-05-18
+
+### Changed
+- Scaffolder pins `parbaked==<self-version>` in the generated project so
+  the Dockerfile installs the same parbaked version that scaffolded it.
+- `parbaked new` runs `uv sync`; `parbaked dev` prefers `uv run uvicorn`.
+- README rewritten around `parbaked init`.
+
+### Fixed
+- Pending-state UI copy (no admin path, no dev-server text leaking into
+  user-facing pages).
+- Random `<base>-<5char>` fly app slug persisted to state — survives
+  redeploys instead of generating a fresh slug each time.
+- `Admin user: admin` dropped from the boot banner.
+
+Ships #127.
+
+## [1.3.0a2] — 2026-05-18
+
+### Added
+- Public `parbaked.get_session` FastAPI dependency — replaces the deep
+  import / build-your-own-engine anti-patterns in consumer apps.
+
+### Fixed
+- Consumer `models.py` tables auto-create on boot (autoload before
+  `create_all`, plus a safety-net `create_all` after route discovery).
+  Closes #122.
+
+### Changed
+- `AGENTS.md` public-API table updated to reflect the new
+  `get_session` export.
+
+Ships #125.
+
+## [1.3.0a1] — 2026-05-18
+
+First v1.3 pre-release. Stable v1.3.0 cuts after the alpha shakes out.
+
+### Added
+- `[frontend]` config block + multi-stage Dockerfile + runtime mount
+  for the SPA assets (#115).
+- Starter ships a `web/index.html` placeholder so a freshly-scaffolded
+  project has a visible frontend out of the box (#116).
+
+### Changed
+- `parbaked destroy` prompt polish (#117). Underlying command shipped
+  in v1.2 via #113.
+
+### Migration from 1.2
+
+Zero-change — absent `[frontend]` block leaves today's backend-only
+behaviour intact. To exercise the new placeholder, add a `[frontend]`
+block to `parbaked.toml` and a `web/` directory.
+
+## [1.2.0] — 2026-05-18
+
+### Removed
+- **Google OAuth removed entirely** — `google_client_id` /
+  `google_client_secret` config fields, the `parbaked.auth.google`
+  module, and the `User.google_sub` column reference (#109). v1.1 DBs
+  keep `google_sub` as an orphaned unused column per the
+  [forward-only schema contract](docs/data-format-guarantees.md);
+  parbaked does not issue destructive `DROP COLUMN` migrations.
+
+### Fixed
+- `parbaked new --deploy` wizard: `fly launch` was writing `fly.toml`
+  at root and short-circuiting parbaked's deploy generator. The wizard
+  now uses `fly apps create` (#110).
+- `parbaked new --deploy` wizard: skipped `fly secrets` when no `.env`
+  existed, which production-safety (#40) then rejected on every fresh
+  deploy. The wizard now generates / reuses parbaked secrets and
+  pushes them via `fly secrets set` (#111).
+
+### Migration from 1.1
+
+- If you have a v1.1 DB with `google_sub` populated, the column stays
+  on the row — parbaked just stops reading it. No data loss; no
+  destructive migration. Drop the column manually if you want
+  (`ALTER TABLE users DROP COLUMN google_sub` on SQLite ≥3.35).
+- Strip `google_client_id` / `google_client_secret` from your
+  `parbaked.toml` — they're no longer valid config keys.
+
+## [1.1.0] — 2026-05-18
+
+### Added
+- **`parbaked new --deploy` onboarding wizard (#105, closes #82)** —
+  collapses the 6-command first-deploy path to a single command.
+- **`parbaked mcp` server (#107, closes #81)** — AI tool surface for
+  Claude / Cursor / Codex. Install with `pip install 'parbaked[mcp]'`.
+
+## [1.0.0] — 2026-05-18
+
+The v1.0 kernel reshape. Library mode gone, kernel runtime the only
+path, persistence on by default, off-boarding contract published.
+
+### Added
+- `create_app()` is now the only public entry point — formalized as
+  the v1.0-stable kernel entry (#50).
+- `parbaked new` scaffolder is kernel-style: no `main.py`, no
+  `Dockerfile`, no Jinja templates in the consumer project (#49).
+- `parbaked deploy` generates `Dockerfile` + `fly.toml` from
+  `parbaked.toml` with a volume mount for SQLite persistence (#48,
+  #59).
+- `parbaked eject` — the off-boarding contract (#60). Produces an
+  archive with the SQLite DB, a `MANIFEST.md`, the generated
+  `Dockerfile` / `fly.toml`, and the `parbaked.toml` snapshot.
+- `docs/data-format-guarantees.md` — the stability commitment (#61).
+- Dashboard-only no-email mode (#74).
+
+### Removed (breaking)
+- `from parbaked import Parbaked` — use `create_app()`.
+- Legacy `DATABASE_URL` env var — `PARBAKED_DATABASE_URL` is the only
+  name.
+- `parbaked dev`'s `main:app` fallback — `parbaked dev` errors when
+  `parbaked.toml` is missing.
+- Consumer-side `main.py` / `Dockerfile` / Jinja templates from
+  `parbaked new`.
+
+### Migration from 0.x
+
+There is no automated migration tool (#53 closed as not-planned — zero
+existing users to bridge). If you were on a 0.x branch, re-scaffold
+with `parbaked new` and copy your custom routes / models across.

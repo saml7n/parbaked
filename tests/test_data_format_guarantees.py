@@ -101,10 +101,14 @@ def test_doc_page_references_canonical_specs() -> None:
 @pytest.mark.parametrize("expected_event", [
     "signup",
     "verify",
+    "verify.fail",
     "login.success",
     "login.fail",
     "approve",
     "reject",
+    "password_reset.request",
+    "password_reset.fail",
+    "password_reset.success",
 ])
 def test_doc_lists_documented_audit_events(expected_event: str) -> None:
     """If we add a new audit event we want to remember to document it

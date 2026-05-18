@@ -100,6 +100,8 @@ Every byte parbaked owns is in a public, importable format:
 
 When you outgrow parbaked, run `parbaked eject`. You get a `parbaked-export/` directory: PostgreSQL-compatible `schema.sql`, CSV data dumps, the generated `Dockerfile` + `fly.toml`, an `.env.example` listing the env-var contract, and a `MANIFEST.md` pointing back at the format docs. No vendor-specific decoders. No lobster trap.
 
+Every release adds a section to [`CHANGELOG.md`](CHANGELOG.md), and breaking changes ship a migration recipe there.
+
 ## Configuration
 
 Everything has sensible defaults. Set in `parbaked.toml` (non-secret) or via `PARBAKED_*` env vars (secrets):
