@@ -377,11 +377,10 @@ def build_auth_router(
         body: SignupRequest,
         session: Session = Depends(get_session),
     ) -> SignupResponse:
-<<<<<<< HEAD
         # bcrypt truncates past 72 bytes — reject before hashing so a
         # long passphrase doesn't silently drop entropy (#167).
         _reject_if_too_long_for_bcrypt(body.password)
-=======
+
         # Normalise email at signup so case variants of the same address
         # ("Foo@x.com" and "foo@x.com") can't both create accounts (#164).
         # All lookup sites (login, forgot-password, etc.) also lower-case
@@ -389,7 +388,6 @@ def build_auth_router(
         # "foo@x.com".
         email_normalised = body.email.lower()
 
->>>>>>> origin/main
         # Reject duplicate emails up-front. Generic message to avoid enumeration.
         existing = session.exec(
             select(User).where(User.email == email_normalised)
