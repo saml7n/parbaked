@@ -250,6 +250,26 @@ def init(
 
 
 @app.command()
+def mcp() -> None:
+    """Run the parbaked MCP server (AI tool surface, #81).
+
+    Speaks the Model Context Protocol over stdio so AI agents (Claude
+    Desktop, Cursor, Codex, etc.) can scaffold, develop, and deploy a
+    parbaked project as tool calls. Requires the ``mcp`` extra::
+
+        pip install 'parbaked[mcp]'
+
+    See AGENTS.md for the Claude Desktop config snippet.
+    """
+    try:
+        from parbaked.mcp.server import run as _run
+    except ImportError as exc:
+        typer.echo(f"✗ {exc}", err=True)
+        raise typer.Exit(1) from None
+    _run()
+
+
+@app.command()
 def version() -> None:
     """Print the installed parbaked version."""
     typer.echo(__version__)
