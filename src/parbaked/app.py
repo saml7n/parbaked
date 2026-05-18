@@ -103,6 +103,7 @@ class Parbaked:
     ) -> None:
         self._secrets_file = Path(secrets_file)
         self._generated: list[str] = []  # which secrets we auto-generated this boot
+        self._from_disk: list[str] = []  # which secrets we loaded from .parbaked.json
 
         # ---- config -----------------------------------------------------
         self.config = config or ParbakedConfig()
@@ -249,6 +250,11 @@ class Parbaked:
 
     def _resolve_secret(self, key: str, stored: dict, length: int = 32) -> str:
         if value := stored.get(key):
+            # Persisted in .parbaked.json from a previous boot. Track so
+            # production-mode safety can refuse: prod secrets must come
+            # from env vars, not from a file that escapes alongside the
+            # build (see #195).
+            self._from_disk.append(key)
             return value
         value = _secrets.token_urlsafe(length)
         stored[key] = value
@@ -285,6 +291,12 @@ class Parbaked:
         Trip-wires:
         - any required secret was auto-generated → ``RuntimeError`` listing
           each unset env var with the exact ``openssl rand -hex 32`` command
+        - any required secret was loaded from ``.parbaked.json`` →
+          ``RuntimeError`` (#195). Persisted dev secrets defeat the
+          rotation story; in prod the contract is env vars only (fly
+          secrets / equivalent). The starter has no ``.dockerignore``, so
+          a leftover ``.parbaked.json`` ships inside the prod image and
+          silently authenticates prod traffic against dev-quality secrets.
         - more than one worker / instance detected → critical log warning
           (parbaked's in-memory rate limit + per-machine secret cache assume
           a single instance; the multi-instance failure mode is "users get
@@ -301,10 +313,10 @@ class Parbaked:
         # for credentials the running app would actually verify.
         # Admin mode is gated on admin_email, NOT email_enabled — same
         # fix as the login form (Devin Review on #180).
-        unsafe_generated = [
-            k for k in self._generated
-            if not (k == "admin_password" and bool(self.config.admin_email))
-        ]
+        def _is_unsafe(k: str) -> bool:
+            return not (k == "admin_password" and bool(self.config.admin_email))
+
+        unsafe_generated = [k for k in self._generated if _is_unsafe(k)]
         if unsafe_generated:
             cmds = "\n".join(
                 f"  export {self._PROD_SECRET_HINTS[k]}=$(openssl rand -hex 32)"
@@ -319,6 +331,30 @@ class Parbaked:
                 "across machines:\n\n"
                 f"{cmds}\n\n"
                 "Then redeploy."
+            )
+
+        # Persisted dev secrets (#195). A pre-existing .parbaked.json from a
+        # `parbaked dev` run hands the prod boot working secrets — so the
+        # auto-generation trip-wire above never fires, and the container
+        # ends up serving production traffic with dev-quality credentials.
+        # The prod contract is env vars only.
+        unsafe_persisted = [k for k in self._from_disk if _is_unsafe(k)]
+        if unsafe_persisted:
+            envs = ", ".join(
+                self._PROD_SECRET_HINTS[k]
+                for k in unsafe_persisted
+                if k in self._PROD_SECRET_HINTS
+            )
+            raise RuntimeError(
+                "parbaked refuses to start in production with secrets read "
+                f"from {self._secrets_file}. The following were loaded from "
+                f"disk this boot: {', '.join(unsafe_persisted)}.\n\n"
+                "Production deploys must set secrets via env vars (fly "
+                f"secrets / equivalent: {envs}). Persisted dev secrets "
+                "defeat the rotation story and silently authenticate prod "
+                "traffic with dev-quality credentials. Run `parbaked "
+                "secrets` (or `parbaked push-secrets`) and remove "
+                f"{self._secrets_file} before re-deploying."
             )
 
         # Multi-instance detection. We respect WEB_CONCURRENCY (Heroku/fly
