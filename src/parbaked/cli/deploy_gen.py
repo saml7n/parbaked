@@ -113,8 +113,7 @@ def _validate_frontend_inside_project_root(config: ParbakedConfig) -> None:
             f"    parbaked.toml         # at the repo root, not in server/\n"
             f"    server/               # backend: routes/, models.py\n"
             f"    web/                  # frontend\n\n"
-            f"Then set [frontend] source_dir = \"web\" (no ../). See "
-            f"issue #121."
+            f"Then set [frontend] source_dir = \"web\" (no ../)."
         )
 
 

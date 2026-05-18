@@ -30,10 +30,12 @@ You now have a working PoC with:
 
 ```
 myapp/
-├── parbaked.toml          # config
+├── parbaked.toml
 ├── routes/
-│   └── index.py           # add more .py files, they auto-mount
-├── models.py              # your SQLModel tables go here
+│   └── __init__.py           # add .py files here, they auto-mount
+├── models.py
+├── web/
+│   └── index.html            # vanilla-JS placeholder — replace freely
 ├── pyproject.toml
 ├── .env.example
 ├── .gitignore

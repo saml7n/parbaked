@@ -8,7 +8,10 @@ from pathlib import Path
 
 import typer
 
-admin_app = typer.Typer(help="Admin password / dashboard operations.", no_args_is_help=True)
+admin_app = typer.Typer(
+    help="Manage the admin password, invite admins, run pending DB migrations.",
+    no_args_is_help=True,
+)
 
 
 @admin_app.command("reset-password")
@@ -50,7 +53,7 @@ def invite(
         ..., metavar="EMAIL", help="Email of the new admin to invite"
     ),
 ) -> None:
-    """Send a one-time admin-invite link to EMAIL (#38).
+    """Send a one-time admin-invite link to EMAIL.
 
     Useful for bootstrapping the first admin without going through the
     dashboard, or for inviting a co-founder from the terminal. With the
@@ -87,8 +90,8 @@ def invite(
 def migrate() -> None:
     """Run pending schema migrations against parbaked's DB.
 
-    Normally migrations run automatically on boot (#10) — this command
-    is the explicit-step escape hatch for operators who set
+    Normally migrations run automatically on boot — this command is the
+    explicit-step escape hatch for operators who set
     ``auto_migrate = false`` in parbaked.toml.
     """
     from sqlalchemy import create_engine
