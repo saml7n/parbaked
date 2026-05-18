@@ -1,0 +1,193 @@
+"""API contract tests for the OpenAPI schema (#186).
+
+Pins down three deliverables of "API contract polish":
+
+* ``/openapi.json`` exposes the consumer's ``app_name`` as ``info.title``
+  and the parbaked package version as ``info.version`` — not FastAPI's
+  default "FastAPI" / "0.1.0".
+* Routes that raise :class:`HTTPException` declare their error codes
+  via ``responses=`` so OpenAPI consumers can see the contract
+  (signup → 409 / 429, login → 401 / 403 / 429, ``/me`` → 401, etc.).
+* Rate-limited routes return ``X-RateLimit-*`` headers — slowapi's
+  ``headers_enabled=True`` is wired in ``install_rate_limiting``.
+
+Sibling test files (``test_create_app_stable.py``, ``test_ratelimit.py``,
+``test_auth_flow.py``) cover behaviour. This one specifically guards the
+on-wire contract that external consumers depend on.
+"""
+
+from __future__ import annotations
+
+import os
+from io import StringIO
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from parbaked import __version__ as parbaked_version
+from parbaked import runtime
+from parbaked.email import ConsoleEmail
+
+# ----------------------------- create_app fixture -----------------------------
+
+
+@pytest.fixture(autouse=True)
+def _isolated(tmp_path: Path, monkeypatch):
+    """Clean cwd + env + module-level active instance per test.
+
+    Mirrors ``test_create_app_stable.py`` so the OpenAPI assertions
+    survive parallel test runs without leaking secrets into another
+    suite's environment.
+    """
+    monkeypatch.chdir(tmp_path)
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_") or k == "DATABASE_URL":
+            monkeypatch.delenv(k, raising=False)
+    runtime._reset_for_tests()
+    yield
+    runtime._reset_for_tests()
+
+
+def _build_app(tmp_path: Path, app_name: str = "Test App"):
+    """Build a kernel app the same way ``parbaked dev`` does, but with
+    a known ``app_name`` so we can assert the OpenAPI title."""
+    from parbaked import ParbakedConfig
+
+    config = ParbakedConfig(
+        app_name=app_name,
+        app_url="http://testserver",
+        admin_email="admin@example.com",
+        jwt_secret="test-jwt-secret-at-least-32-bytes-long",
+        approval_token_secret="test-approval-secret-at-least-32-bytes-long",
+        # Loose so the rate-limit-headers test still gets headers before
+        # tripping the bucket on the first request.
+        ratelimit_signup="100/minute",
+        ratelimit_login="100/minute",
+        ratelimit_global="10000/minute",
+    )
+    return runtime.create_app(
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="testadmin",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+
+
+# ----------------------------- info.title / version --------------------------
+
+
+def test_openapi_info_title_matches_app_name(tmp_path: Path) -> None:
+    """``info.title`` is set from ``config.app_name`` — not "FastAPI"."""
+    app = _build_app(tmp_path, app_name="My PoC")
+    client = TestClient(app)
+    spec = client.get("/openapi.json").json()
+    assert spec["info"]["title"] == "My PoC"
+
+
+def test_openapi_info_version_matches_parbaked_version(tmp_path: Path) -> None:
+    """``info.version`` tracks ``parbaked.__version__`` — not "0.1.0"."""
+    app = _build_app(tmp_path)
+    client = TestClient(app)
+    spec = client.get("/openapi.json").json()
+    assert spec["info"]["version"] == parbaked_version
+
+
+def test_openapi_info_has_description(tmp_path: Path) -> None:
+    """``info.description`` is set (FastAPI leaves it empty by default).
+
+    Light sanity check — the exact copy can drift, but it must reference
+    the consumer's app name so the Swagger UI banner isn't generic.
+    """
+    app = _build_app(tmp_path, app_name="Coolio")
+    spec = TestClient(app).get("/openapi.json").json()
+    desc = spec["info"].get("description", "")
+    assert "Coolio" in desc
+
+
+# ----------------------------- documented error responses --------------------
+
+
+def test_signup_declares_422(tmp_path: Path) -> None:
+    """Signup has a request body — FastAPI auto-declares 422. Pin it so
+    a future refactor doesn't accidentally drop the body validation that
+    powers it."""
+    app = _build_app(tmp_path)
+    spec = TestClient(app).get("/openapi.json").json()
+    responses = spec["paths"]["/auth/signup"]["post"]["responses"]
+    assert "422" in responses
+
+
+def test_signup_declares_409_and_429(tmp_path: Path) -> None:
+    """Signup raises 409 on duplicate email and 429 on rate-limit. Both
+    are documented so OpenAPI consumers know to branch on them."""
+    app = _build_app(tmp_path)
+    spec = TestClient(app).get("/openapi.json").json()
+    responses = spec["paths"]["/auth/signup"]["post"]["responses"]
+    assert "409" in responses
+    assert "429" in responses
+
+
+def test_login_declares_401_and_403_and_429(tmp_path: Path) -> None:
+    """Login can fail with 401 (bad creds), 403 (unverified / inactive)
+    or 429 (rate limit) — all declared in the OpenAPI ``responses``."""
+    app = _build_app(tmp_path)
+    spec = TestClient(app).get("/openapi.json").json()
+    responses = spec["paths"]["/auth/login"]["post"]["responses"]
+    assert "401" in responses
+    assert "403" in responses
+    assert "429" in responses
+
+
+def test_me_declares_401(tmp_path: Path) -> None:
+    """``GET /auth/me`` is auth-gated — declares 401 so generated clients
+    treat the unauth branch as a documented response, not an undefined
+    500-ish blob."""
+    app = _build_app(tmp_path)
+    spec = TestClient(app).get("/openapi.json").json()
+    responses = spec["paths"]["/auth/me"]["get"]["responses"]
+    assert "401" in responses
+
+
+def test_documented_error_responses_use_detail_shape(tmp_path: Path) -> None:
+    """The error body shape is FastAPI's HTTPException default:
+    ``{"detail": "..."}``. Pin that so a future ``ErrorResponse`` rename
+    doesn't silently break downstream client codegen."""
+    app = _build_app(tmp_path)
+    spec = TestClient(app).get("/openapi.json").json()
+
+    # Resolve the $ref the response points at, then assert the schema
+    # has a ``detail`` string field.
+    signup_409 = spec["paths"]["/auth/signup"]["post"]["responses"]["409"]
+    schema_ref = signup_409["content"]["application/json"]["schema"]["$ref"]
+    schema_name = schema_ref.rsplit("/", 1)[-1]
+    schema = spec["components"]["schemas"][schema_name]
+    assert "detail" in schema["properties"]
+    assert schema["properties"]["detail"]["type"] == "string"
+
+
+# ----------------------------- rate-limit headers ---------------------------
+
+
+def test_signup_response_has_rate_limit_headers(tmp_path: Path) -> None:
+    """slowapi emits ``X-RateLimit-Limit`` / ``-Remaining`` / ``-Reset``
+    when ``headers_enabled=True``. The kernel sets that in
+    ``install_rate_limiting`` — verify it actually reaches the wire."""
+    app = _build_app(tmp_path)
+    client = TestClient(app)
+    r = client.post(
+        "/auth/signup",
+        json={
+            "email": "rl@example.com",
+            "name": "RL",
+            "password": "correcthorsebatterystaple",
+        },
+    )
+    assert r.status_code == 201, r.text
+    # slowapi sets these only on rate-limited endpoints; signup is one.
+    header_names = {h.lower() for h in r.headers}
+    assert "x-ratelimit-limit" in header_names
+    assert "x-ratelimit-remaining" in header_names
+    assert "x-ratelimit-reset" in header_names

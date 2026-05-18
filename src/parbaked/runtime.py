@@ -232,7 +232,21 @@ def create_app(
     # the table never exists. See issue #122.
     _autoload_consumer_models()
 
-    app = FastAPI()
+    # Set OpenAPI title/version/description from config + parbaked version
+    # so ``/openapi.json`` shows the consumer's app_name and the kernel
+    # version rather than FastAPI's default "FastAPI" / "0.1.0" (#186).
+    # Consumers wiring their own FastAPI() can still override at install
+    # time, but the create_app() path — which is what the docs steer
+    # everyone toward — gets a sensible OpenAPI banner for free.
+    from parbaked import __version__ as _pb_version
+    app = FastAPI(
+        title=config.app_name,
+        version=_pb_version,
+        description=(
+            f"{config.app_name} — API surface (auth, admin, user routes). "
+            f"Built on parbaked v{_pb_version}."
+        ),
+    )
     pb = Parbaked(app, config=config, **parbaked_kwargs)
     _active = pb
 
