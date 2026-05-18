@@ -203,7 +203,68 @@ def create_app(
         Path(routes_dir) if routes_dir is not None else Path(config.routes_dir)
     )
     _discover_routes(app, resolved_routes_dir)
+    _mount_frontend(app, config)
     return app
+
+
+def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
+    """Mount the user's frontend at ``/`` if a ``[frontend]`` block is
+    configured (#115).
+
+    When ``build_command`` is set, the runtime image holds the build
+    output at ``source_dir/dist_subpath`` (see ``deploy_gen``); we
+    serve that. Otherwise the raw ``source_dir`` is the static root.
+
+    Skipped silently when the directory doesn't exist — that way a
+    dev who hasn't run their frontend build yet can still hit the API
+    while iterating.
+
+    ``html=True`` gives SPA fallback: any unmatched path (that the
+    earlier auth/user routers also didn't claim) serves ``index.html``
+    so HTML5 history routing works for React Router / Vue Router /
+    etc. without server changes.
+    """
+    if not config.frontend or not config.frontend.source_dir:
+        return
+    from fastapi import HTTPException
+    from fastapi.staticfiles import StaticFiles
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+
+    serve_root = Path(config.frontend.source_dir)
+    if config.frontend.build_command:
+        serve_root = serve_root / config.frontend.dist_subpath
+    if not serve_root.is_dir():
+        logger.debug(
+            "frontend source dir %s does not exist — skipping mount.",
+            serve_root,
+        )
+        return
+
+    class SPAStaticFiles(StaticFiles):
+        """``StaticFiles`` with SPA history-routing fallback.
+
+        Starlette's ``html=True`` serves ``index.html`` for directory
+        roots but 404s for arbitrary unmatched paths like
+        ``/dashboard/settings``. SPAs that use HTML5 history routing
+        (React Router, Vue Router) need those to serve ``index.html``
+        too so the client-side router can pick up the path. Catch the
+        404 and rewrite.
+        """
+
+        async def get_response(self, path, scope):
+            try:
+                return await super().get_response(path, scope)
+            except (HTTPException, StarletteHTTPException) as exc:
+                if exc.status_code == 404:
+                    return await super().get_response("index.html", scope)
+                raise
+
+    app.mount(
+        "/",
+        SPAStaticFiles(directory=str(serve_root), html=True),
+        name="frontend",
+    )
+    logger.info("Mounted frontend from %s at /", serve_root)
 
 
 def _reset_for_tests() -> None:

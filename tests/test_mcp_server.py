@@ -61,8 +61,9 @@ def test_scaffold_creates_kernel_layout(tmp_path: Path) -> None:
     assert result["ok"] is True
     proj = Path(result["path"])
     assert (proj / "parbaked.toml").exists()
-    assert (proj / "routes" / "index.py").exists()
+    assert (proj / "routes" / "__init__.py").exists()  # routes/ kept by __init__
     assert (proj / "models.py").exists()
+    assert (proj / "web" / "index.html").exists()  # v1.3 placeholder
     # The agent gets a chained next-step plan in the response
     assert any("parbaked dev" in step for step in result["next"])
 

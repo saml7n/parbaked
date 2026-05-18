@@ -1,0 +1,256 @@
+"""``[frontend]`` config + multi-stage Dockerfile + runtime mount (#115, v1.3).
+
+Pins:
+- Backend-only mode (no ``[frontend]`` block) unchanged from v1.0
+- ``[frontend]`` with no ``build_command`` → backend-only Dockerfile
+  (static files ship via ``COPY . .``)
+- ``[frontend]`` with ``build_command`` → multi-stage Dockerfile with
+  Node build stage feeding the runtime
+- Runtime mounts ``source_dir`` (or ``source_dir/dist_subpath`` if
+  build_command set) at ``/`` with ``html=True`` SPA fallback
+- ``/auth/*`` still routes through parbaked's auth router (frontend
+  mount is registered last)
+- Missing frontend dir → runtime skips silently (dev who hasn't built yet)
+"""
+
+from __future__ import annotations
+
+import os
+import textwrap
+from io import StringIO
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from parbaked import ParbakedConfig, runtime
+from parbaked.cli.deploy_gen import generate
+from parbaked.config import FrontendConfig
+from parbaked.email import ConsoleEmail
+
+
+@pytest.fixture(autouse=True)
+def _isolated(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+    runtime._reset_for_tests()
+    yield
+    runtime._reset_for_tests()
+
+
+# -------------------- Dockerfile selection --------------------
+
+
+def test_backend_only_dockerfile_when_no_frontend_block(tmp_path: Path) -> None:
+    cfg = ParbakedConfig(app_name="x")
+    dockerfile, _ = generate(tmp_path / "build", cfg)
+    body = dockerfile.read_text()
+    # Backend-only template — no frontend stage
+    assert "AS frontend" not in body
+    assert "node:" not in body.lower()
+    # Still the kernel CMD
+    assert "parbaked.runtime:create_app" in body
+
+
+def test_static_only_uses_backend_template(tmp_path: Path) -> None:
+    """[frontend] with empty build_command = static-only. The runtime
+    image gets source_dir via ``COPY . .`` so no Node build needed."""
+    cfg = ParbakedConfig(
+        app_name="x",
+        frontend=FrontendConfig(source_dir="web", build_command=""),
+    )
+    dockerfile, _ = generate(tmp_path / "build", cfg)
+    body = dockerfile.read_text()
+    assert "AS frontend" not in body
+    assert "node:" not in body.lower()
+
+
+def test_multistage_dockerfile_when_build_command_set(tmp_path: Path) -> None:
+    cfg = ParbakedConfig(
+        app_name="x",
+        frontend=FrontendConfig(
+            source_dir="web",
+            build_command="npm ci && npm run build",
+            dist_subpath="dist",
+        ),
+    )
+    dockerfile, _ = generate(tmp_path / "build", cfg)
+    body = dockerfile.read_text()
+    # Two stages with the right names
+    assert "AS frontend" in body
+    assert "FROM node:20-alpine" in body
+    assert "FROM python:3.12-slim" in body
+    # The build command is substituted in
+    assert "npm ci && npm run build" in body
+    # Dist subpath copy lands at source_dir/dist_subpath
+    assert "COPY --from=frontend /build/dist ./web/dist" in body
+    # Runtime CMD unchanged
+    assert "parbaked.runtime:create_app" in body
+
+
+def test_multistage_honours_custom_build_image_and_dist(tmp_path: Path) -> None:
+    """Bun / pnpm / pinned Node versions are config overrides — never
+    parbaked-prescribed. Same for the dist subpath (Next: out, Astro: dist)."""
+    cfg = ParbakedConfig(
+        app_name="x",
+        frontend=FrontendConfig(
+            source_dir="webapp",
+            build_command="bun install && bun run build",
+            dist_subpath="out",
+            build_image="oven/bun:1",
+        ),
+    )
+    dockerfile, _ = generate(tmp_path / "build", cfg)
+    body = dockerfile.read_text()
+    assert "FROM oven/bun:1 AS frontend" in body
+    assert "bun install && bun run build" in body
+    assert "COPY --from=frontend /build/out ./webapp/out" in body
+
+
+# -------------------- runtime mount --------------------
+
+
+def _build_app(tmp_path: Path, config: ParbakedConfig):
+    return runtime.create_app(
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="x",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+
+
+def test_runtime_does_not_mount_when_no_frontend_block(tmp_path: Path) -> None:
+    """Absent block = backend-only mode. No StaticFiles mount, no behaviour change."""
+    cfg = ParbakedConfig(app_name="x")
+    app = _build_app(tmp_path, cfg)
+    client = TestClient(app)
+    # / 404s because no route claims it
+    r = client.get("/")
+    assert r.status_code == 404
+
+
+def test_runtime_serves_static_source_dir(tmp_path: Path) -> None:
+    """``[frontend]`` with no build_command → serve source_dir directly."""
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "index.html").write_text("<h1>placeholder</h1>")
+    (web / "main.js").write_text("console.log('hi');")
+    cfg = ParbakedConfig(
+        app_name="x",
+        frontend=FrontendConfig(source_dir=str(web)),
+    )
+    app = _build_app(tmp_path, cfg)
+    client = TestClient(app)
+    r = client.get("/")
+    assert r.status_code == 200
+    assert "placeholder" in r.text
+    r2 = client.get("/main.js")
+    assert r2.status_code == 200
+    assert "console.log" in r2.text
+
+
+def test_runtime_serves_dist_subpath_when_build_command_set(tmp_path: Path) -> None:
+    web = tmp_path / "web"
+    dist = web / "dist"
+    dist.mkdir(parents=True)
+    (dist / "index.html").write_text("<h1>built</h1>")
+    # Plain source_dir should NOT be served — only the dist subpath
+    (web / "src.tsx").write_text("// raw source, must not ship")
+    cfg = ParbakedConfig(
+        app_name="x",
+        frontend=FrontendConfig(
+            source_dir=str(web),
+            build_command="npm run build",
+            dist_subpath="dist",
+        ),
+    )
+    app = _build_app(tmp_path, cfg)
+    client = TestClient(app)
+    r = client.get("/")
+    assert r.status_code == 200
+    assert "built" in r.text
+
+
+def test_runtime_skips_mount_when_dir_missing(tmp_path: Path) -> None:
+    """Dev who hasn't built yet can still hit the API. No crash."""
+    cfg = ParbakedConfig(
+        app_name="x",
+        frontend=FrontendConfig(
+            source_dir=str(tmp_path / "does-not-exist"),
+            build_command="npm run build",
+        ),
+    )
+    app = _build_app(tmp_path, cfg)
+    client = TestClient(app)
+    # /health is parbaked's, still works
+    assert client.get("/health").status_code == 200
+    # / 404s because the frontend dir wasn't there to mount
+    assert client.get("/").status_code == 404
+
+
+def test_auth_routes_take_precedence_over_frontend_mount(tmp_path: Path) -> None:
+    """Frontend mount is registered LAST, so /auth/admin/login still
+    serves parbaked's login form, not a frontend 404."""
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "index.html").write_text("<h1>SPA</h1>")
+    cfg = ParbakedConfig(
+        app_name="x",
+        frontend=FrontendConfig(source_dir=str(web)),
+    )
+    app = _build_app(tmp_path, cfg)
+    client = TestClient(app)
+    r = client.get("/auth/admin/login")
+    assert r.status_code == 200
+    assert "parbaked admin" in r.text.lower()
+
+
+def test_user_routes_take_precedence_over_frontend_mount(tmp_path: Path) -> None:
+    """``routes/api/users.py`` claims ``/api/users`` before the
+    frontend mount, so the user's API routes win."""
+    routes = tmp_path / "routes"
+    routes.mkdir()
+    (routes / "api").mkdir()
+    (routes / "api" / "things.py").write_text(textwrap.dedent("""
+        from fastapi import APIRouter
+        router = APIRouter()
+        @router.get("")
+        def list_things():
+            return ["a", "b"]
+    """).lstrip())
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "index.html").write_text("<h1>SPA</h1>")
+
+    cfg = ParbakedConfig(
+        app_name="x",
+        routes_dir=str(routes),
+        frontend=FrontendConfig(source_dir=str(web)),
+    )
+    app = _build_app(tmp_path, cfg)
+    client = TestClient(app)
+    r = client.get("/api/things")
+    assert r.status_code == 200
+    assert r.json() == ["a", "b"]
+
+
+def test_spa_fallback_serves_index_html_for_unmatched_paths(tmp_path: Path) -> None:
+    """``html=True`` gives HTML5 history routing fallback so React
+    Router / Vue Router work without server changes."""
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "index.html").write_text("<h1>SPA root</h1>")
+    cfg = ParbakedConfig(
+        app_name="x",
+        frontend=FrontendConfig(source_dir=str(web)),
+    )
+    app = _build_app(tmp_path, cfg)
+    client = TestClient(app)
+    # No file at /some/deep/route — but the SPA fallback serves index.html
+    r = client.get("/some/deep/route")
+    assert r.status_code == 200
+    assert "SPA root" in r.text

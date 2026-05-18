@@ -30,7 +30,8 @@ def test_new_creates_kernel_layout(tmp_path: Path) -> None:
         "models.py",
         "parbaked.toml",
         "pyproject.toml",
-        "routes/index.py",
+        "routes/__init__.py",   # keeps routes/ in the scaffold
+        "web/index.html",        # v1.3 placeholder
     ):
         assert (proj / name).exists(), f"missing {name}"
 
@@ -57,18 +58,61 @@ def test_new_does_not_ship_deprecated_files(tmp_path: Path) -> None:
         assert not (proj / tpl).exists(), f"{tpl} should have been renamed"
 
 
-def test_new_routes_index_demonstrates_kernel_pattern(tmp_path: Path) -> None:
-    """routes/index.py shows the user-facing pattern: module-level
-    ``router`` + decorated handler. ``parbaked.runtime.create_app``
-    finds it and mounts it at ``/``."""
+def test_new_ships_web_index_html_placeholder(tmp_path: Path) -> None:
+    """v1.3 #116: the starter scaffolds a vanilla web/index.html so the
+    user has something to log into immediately. ~80 lines, inline CSS+JS,
+    no Tailwind / React / build step. Placeholder, intentionally rough."""
     result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
     assert result.exit_code == 0, result.output
-    body = (tmp_path / "myapp" / "routes" / "index.py").read_text()
-    assert "router = APIRouter()" in body
-    assert "@router.get" in body
-    # The example mentions current_user so the dev knows where to gate
-    # routes on a signed-in user without grepping the docs.
-    assert "current_user" in body
+    index = tmp_path / "myapp" / "web" / "index.html"
+    assert index.exists(), "missing web/index.html"
+    body = index.read_text()
+    # Lifecycle states the placeholder cycles through
+    assert 'id="anon"' in body
+    assert 'id="pending"' in body
+    assert 'id="me"' in body
+    # The three API endpoints it speaks to
+    assert "/auth/signup" in body
+    assert "/auth/login" in body
+    assert "/auth/me" in body
+    # Stores the JWT under the same key the rest of the kernel uses
+    assert "parbaked_token" in body
+    # No external frontend deps — inline only
+    assert "tailwindcss" not in body
+    assert "<script src=" not in body  # the only <script> is inline
+    # App name substituted in
+    assert "myapp" in body
+    assert "{{APP_NAME}}" not in body
+
+
+def test_new_parbaked_toml_carries_frontend_block(tmp_path: Path) -> None:
+    """The starter's parbaked.toml must include the [frontend] block so
+    the kernel runtime mounts web/ at /. ``build_command`` stays
+    commented for the placeholder; the user uncomments it when they
+    swap in a real Vite / Next / Astro build."""
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    body = (tmp_path / "myapp" / "parbaked.toml").read_text()
+    assert "[frontend]" in body
+    assert 'source_dir = "web"' in body
+    # build_command is commented (no Node build for the placeholder)
+    assert "# build_command" in body
+
+
+def test_new_routes_directory_is_empty_for_user_code(tmp_path: Path) -> None:
+    """The starter ships an empty ``routes/`` (just ``__init__.py``).
+    Pre-v1.3 the starter included a ``routes/index.py`` example that
+    served ``/``, but the v1.3 frontend mount (#115/#116) now owns
+    that path — the placeholder ``web/index.html`` is what users see.
+    routes/ stays for the user's own additions. Auto-discovery skips
+    ``__init__.py`` (starts with ``_``)."""
+    result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    routes_dir = tmp_path / "myapp" / "routes"
+    assert routes_dir.is_dir()
+    # Only __init__.py; no example .py files
+    files = sorted(p.name for p in routes_dir.iterdir())
+    assert files == ["__init__.py"]
 
 
 def test_new_models_py_is_empty_with_guidance(tmp_path: Path) -> None:
@@ -175,5 +219,5 @@ def test_new_overwrites_with_force(tmp_path: Path) -> None:
     )
     assert result.exit_code == 0, result.output
     assert not (target / "stale.txt").exists()
-    # New layout: routes/index.py is the canonical "did the scaffold run?" file
-    assert (target / "routes" / "index.py").exists()
+    # v1.3 layout: web/index.html is the user-visible signal "did this scaffold?"
+    assert (target / "web" / "index.html").exists()

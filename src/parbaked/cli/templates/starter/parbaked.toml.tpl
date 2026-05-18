@@ -44,10 +44,17 @@ app_name = "{{APP_NAME}}"
 # approval_token_expiry_hours = 72
 # password_reset_expiry_hours = 1
 
-# ── Sign in with Google (opt-in) ──────────────────────────────────────────
-# Set via env vars (these are secrets):
-#   PARBAKED_GOOGLE_CLIENT_ID=...
-#   PARBAKED_GOOGLE_CLIENT_SECRET=...
+# ── Frontend ──────────────────────────────────────────────────────────────
+# When the [frontend] block is present, the runtime mounts ``source_dir``
+# (or its ``dist_subpath`` after a build) at ``/``. Backend-only mode =
+# no block. The starter ships a vanilla HTML placeholder at
+# ``web/index.html`` (#116); replace it with Vite / Next / Astro / etc.
+# and uncomment ``build_command`` to flip on the multi-stage build (#115).
+[frontend]
+source_dir = "web"
+# build_command = "npm ci && npm run build"
+# dist_subpath = "dist"
+# build_image = "node:20-alpine"
 
 # ── Networking ────────────────────────────────────────────────────────────
 # When true (default), audit logs use the leftmost X-Forwarded-For entry as
