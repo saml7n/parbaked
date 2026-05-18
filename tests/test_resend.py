@@ -49,7 +49,8 @@ def test_resend_posts_correct_payload() -> None:
     args, kwargs = mock_post.call_args
     assert args[0] == "https://api.resend.com/emails"
     assert args[1] == {
-        "from": "onboarding@resend.dev",  # default sandbox
+        # Display name added in #224 so inboxes don't flag the From: as spammy.
+        "from": "My App <onboarding@resend.dev>",
         "to": ["user@example.com"],
         "subject": "Hi",
         "text": "hello there",
@@ -61,7 +62,7 @@ def test_resend_uses_custom_mail_from_when_set() -> None:
     with patch("parbaked.email.resend.post_json") as mock_post:
         mock_post.return_value = b""
         ResendEmail(_cfg(mail_from="hello@mydomain.com")).send(_MSG)
-    assert mock_post.call_args.args[1]["from"] == "hello@mydomain.com"
+    assert mock_post.call_args.args[1]["from"] == "My App <hello@mydomain.com>"
 
 
 def test_resend_bubbles_http_errors() -> None:

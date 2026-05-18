@@ -57,6 +57,101 @@ def test_signup_rejects_duplicate_email(client) -> None:
     assert r.status_code == 409
 
 
+def test_signup_rejects_case_variant_of_existing_email(client) -> None:
+    """#164: ``Foo@x.com`` and ``foo@x.com`` are the same account, not two."""
+    _signup(client, email="Alice@Example.com")
+    r = client.post(
+        "/auth/signup",
+        json={
+            "email": "alice@example.com",
+            "name": "Alice",
+            "password": "anotherlongpassword",
+        },
+    )
+    assert r.status_code == 409, r.text
+
+
+def test_signup_concurrent_duplicate_returns_409_not_500(
+    client, monkeypatch
+) -> None:
+    """#189: an IntegrityError at INSERT time (two concurrent signups
+    with the same email both pass the pre-check) converts to 409, not 500.
+
+    The thread-pool race is hard to reproduce on the test fixture's
+    StaticPool/single-connection SQLite engine — both threads serialise
+    on the same connection, so the loser's rollback also invalidates the
+    winner's row. Production uses a multi-connection pool where the race
+    is real. Pin the handler's catch-and-convert behaviour by mocking
+    the IntegrityError directly.
+    """
+    from sqlalchemy.exc import IntegrityError
+    from sqlmodel.orm.session import Session as _SqlmodelSession
+
+    original_commit = _SqlmodelSession.commit
+
+    def fake_commit(self):
+        raise IntegrityError(
+            "INSERT", {}, Exception("UNIQUE constraint failed: users.email")
+        )
+
+    monkeypatch.setattr(_SqlmodelSession, "commit", fake_commit)
+
+    r = client.post(
+        "/auth/signup",
+        json={
+            "email": "race@example.com",
+            "name": "Loser",
+            "password": "correcthorsebatterystaple",
+        },
+    )
+    # Restore the original so the rest of the test session is unaffected.
+    monkeypatch.setattr(_SqlmodelSession, "commit", original_commit)
+
+    assert r.status_code == 409, r.text
+    assert "already" in r.json()["detail"].lower()
+
+
+def test_login_is_case_insensitive(client, email_buffer) -> None:
+    """#164: signup with mixed-case email, log in with any casing. Both
+    spellings must resolve to the same account.
+    """
+    # Sign up as Foo@X.com, then walk the verify + approve magic links so
+    # the row is in a loggable state.
+    _signup(client, email="Foo@X.com", name="Foo")
+    client.get(_extract_link(email_buffer, "verify"))
+    client.get(_extract_link(email_buffer, "approve"))
+
+    # Lower-cased login resolves to the same account, and the stored
+    # email is lower-cased.
+    r_lower = client.post(
+        "/auth/login",
+        json={"email": "foo@x.com", "password": "correcthorsebatterystaple"},
+    )
+    assert r_lower.status_code == 200, r_lower.text
+    assert r_lower.json()["user"]["email"] == "foo@x.com"
+
+    # Any casing on the submitted email also resolves — we lower-case at
+    # the lookup site.
+    r_mixed = client.post(
+        "/auth/login",
+        json={"email": "FOO@x.com", "password": "correcthorsebatterystaple"},
+    )
+    assert r_mixed.status_code == 200, r_mixed.text
+
+
+def test_forgot_password_is_case_insensitive(client, email_buffer) -> None:
+    """#164: forgot-password lookup matches any casing of a known address."""
+    _signup(client, email="bob@example.com", name="Bob")
+    email_buffer.truncate(0)
+    email_buffer.seek(0)
+
+    r = client.post("/auth/forgot-password", json={"email": "BOB@EXAMPLE.COM"})
+    assert r.status_code == 202
+    # The reset email should be addressed to the (lower-cased) stored row.
+    assert "bob@example.com" in email_buffer.getvalue()
+    assert "/auth/reset/" in email_buffer.getvalue()
+
+
 def test_signup_rejects_short_password(client) -> None:
     r = client.post(
         "/auth/signup",

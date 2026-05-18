@@ -239,68 +239,39 @@ def _select_prod_secrets() -> tuple[str, ...]:
     return _PROD_SECRETS_ALL
 
 
-def _step_push_secrets(app_name: str) -> None:
-    """Push the parbaked secrets to fly so the prod-safety check passes.
+def _parse_env_keys(env_text: str) -> set[str]:
+    """Extract KEY names from a ``.env``-style payload.
 
-    Production-mode safety (#40) refuses to boot when any required
-    secret was auto-generated on the machine. The wizard generates the
-    fly.toml with ``PARBAKED_ENV=production``, so without secrets the
-    deploy crashes on boot — caught on real-fly e2e.
-
-    Sources, in priority order:
-
-    1. ``.env`` at project root — if present, treated as the source of
-       truth and ``fly secrets import``-ed.
-    2. ``.parbaked.json`` from previous local ``parbaked dev`` runs —
-       contains the auto-generated dev secrets. Push those so prod
-       reuses the same values the operator's been using locally.
-    3. Generate fresh values inline if neither exists.
-
-    Email mode (``PARBAKED_ADMIN_EMAIL`` set) skips
-    ``PARBAKED_ADMIN_PASSWORD`` entirely — the admin sign-in path uses
-    a magic link to the configured inbox, the shared password is never
-    read at login. See #130.
+    Lenient on purpose: skips blank lines, ``#`` comments, and lines with
+    no ``=``. Doesn't try to validate values — we only care which keys
+    the user already supplied so we know which parbaked-required keys to
+    top up.
     """
-    import json
-    import secrets as _secrets
+    keys: set[str] = set()
+    for raw in env_text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            continue
+        key = line.split("=", 1)[0].strip()
+        # ``export FOO=bar`` is valid in some .env dialects.
+        if key.startswith("export "):
+            key = key[len("export "):].strip()
+        if key:
+            keys.add(key)
+    return keys
 
-    env_file = Path(".env")
-    if env_file.exists():
-        typer.echo(f"Pushing {env_file} to fly secrets…")
-        try:
-            with env_file.open("rb") as fh:
-                rc = subprocess.run(
-                    ["fly", "secrets", "import", "--app", app_name],
-                    stdin=fh,
-                    check=False,
-                ).returncode
-        except KeyboardInterrupt:
-            rc = 130
-        if rc != 0:
-            typer.echo("⚠ fly secrets import failed — continuing without it.", err=True)
-            return
-        typer.echo("✓ secrets pushed from .env")
-        return
 
-    # No .env — reuse / generate the production-required secrets.
-    pj = Path(".parbaked.json")
-    stored: dict = {}
-    if pj.exists():
-        try:
-            stored = json.loads(pj.read_text())
-        except (OSError, json.JSONDecodeError):
-            stored = {}
+def _push_secrets_via_stdin(
+    app_name: str, pair_tuples: list[tuple[str, str]]
+) -> int:
+    """Push ``KEY=VALUE`` pairs to fly secrets via stdin, never argv.
 
-    pair_tuples: list[tuple[str, str]] = []
-    for key in _select_prod_secrets():
-        value = stored.get(key) or _secrets.token_urlsafe(32)
-        env_name = f"PARBAKED_{key.upper()}"
-        pair_tuples.append((env_name, value))
-
-    # Pipe via stdin (not argv) so secret VALUES never appear in
-    # /proc/<pid>/cmdline or `ps` output — any process on the host could
-    # otherwise read them during the brief lifetime of the fly CLI (#135).
-    typer.echo("Pushing parbaked secrets to fly secrets…")
+    Values on argv leak via ``/proc/<pid>/cmdline`` and ``ps``; #135
+    pinned the contract that this codepath always uses stdin. Returns
+    the fly CLI's exit code (or 130 on Ctrl-C).
+    """
     with tempfile.NamedTemporaryFile("w", delete=False) as fh:
         for env_name, value in pair_tuples:
             fh.write(f"{env_name}={value}\n")
@@ -317,7 +288,105 @@ def _step_push_secrets(app_name: str) -> None:
         rc = 130
     finally:
         Path(tempfile_path).unlink(missing_ok=True)
+    return rc
 
+
+def _step_push_secrets(app_name: str) -> None:
+    """Push the parbaked secrets to fly so the prod-safety check passes.
+
+    Production-mode safety (#40) refuses to boot when any required
+    secret was auto-generated on the machine. The wizard generates the
+    fly.toml with ``PARBAKED_ENV=production``, so without these secrets
+    the deploy crashes on boot — caught on real-fly e2e.
+
+    Sources, in priority order:
+
+    1. ``.env`` at project root — if present, ``fly secrets import``-ed
+       verbatim. Common case is a partial ``.env`` (e.g. just
+       ``PARBAKED_ADMIN_EMAIL``) copied from ``.env.example``.
+    2. **Top-up** for any parbaked-required key the ``.env`` didn't
+       provide: pull from ``.parbaked.json`` (auto-generated dev
+       secrets from previous local ``parbaked dev`` runs) if present,
+       otherwise generate a fresh ``token_urlsafe(32)``. The top-up is
+       pushed in a separate ``fly secrets import`` call via stdin (#135),
+       NOT merged into the user's ``.env`` on disk.
+    3. If no ``.env`` at all, source the full required set from
+       ``.parbaked.json`` / freshly-generated values.
+
+    Without step 2, a ``.env`` containing only ``PARBAKED_ADMIN_EMAIL``
+    (which the docs explicitly recommend) shipped an app that refused
+    to boot — see #236.
+
+    Email mode (``PARBAKED_ADMIN_EMAIL`` set) skips
+    ``PARBAKED_ADMIN_PASSWORD`` entirely — the admin sign-in path uses
+    a magic link to the configured inbox, the shared password is never
+    read at login. See #130.
+    """
+    import json
+    import secrets as _secrets
+
+    required_keys = _select_prod_secrets()
+    required_env_names = {f"PARBAKED_{k.upper()}" for k in required_keys}
+
+    env_file = Path(".env")
+    env_keys: set[str] = set()
+    if env_file.exists():
+        typer.echo(f"Pushing {env_file} to fly secrets…")
+        try:
+            env_text = env_file.read_text()
+        except OSError:
+            env_text = ""
+        env_keys = _parse_env_keys(env_text)
+        try:
+            with env_file.open("rb") as fh:
+                rc = subprocess.run(
+                    ["fly", "secrets", "import", "--app", app_name],
+                    stdin=fh,
+                    check=False,
+                ).returncode
+        except KeyboardInterrupt:
+            rc = 130
+        if rc != 0:
+            typer.echo("⚠ fly secrets import failed — continuing without it.", err=True)
+            return
+        typer.echo("✓ secrets pushed from .env")
+
+    # Identify the parbaked-required secrets the .env didn't provide.
+    # When no .env was pushed above, ``env_keys`` is empty and this set
+    # equals the full required set — same behaviour as the old
+    # generate-from-scratch path.
+    missing_env_names = required_env_names - env_keys
+    if not missing_env_names:
+        return
+
+    pj = Path(".parbaked.json")
+    stored: dict = {}
+    if pj.exists():
+        try:
+            stored = json.loads(pj.read_text())
+        except (OSError, json.JSONDecodeError):
+            stored = {}
+
+    pair_tuples: list[tuple[str, str]] = []
+    # Preserve the canonical required-key order so the on-the-wire
+    # payload is deterministic — easier to reason about in tests and in
+    # ``fly secrets list`` output.
+    for key in required_keys:
+        env_name = f"PARBAKED_{key.upper()}"
+        if env_name not in missing_env_names:
+            continue
+        value = stored.get(key) or _secrets.token_urlsafe(32)
+        pair_tuples.append((env_name, value))
+
+    if env_file.exists():
+        typer.echo(
+            "Topping up missing parbaked secrets "
+            f"({', '.join(name for name, _ in pair_tuples)})…"
+        )
+    else:
+        typer.echo("Pushing parbaked secrets to fly secrets…")
+
+    rc = _push_secrets_via_stdin(app_name, pair_tuples)
     if rc != 0:
         typer.echo(
             "⚠ fly secrets import failed — the deploy will fail prod-safety "
@@ -325,7 +394,7 @@ def _step_push_secrets(app_name: str) -> None:
             err=True,
         )
         return
-    typer.echo(f"✓ secrets pushed ({', '.join(_select_prod_secrets())})")
+    typer.echo(f"✓ secrets pushed ({', '.join(name for name, _ in pair_tuples)})")
 
 
 def _step_deploy(app_name: str) -> None:

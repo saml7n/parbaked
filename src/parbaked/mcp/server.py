@@ -351,7 +351,9 @@ def tool_users_approve(email: str) -> dict[str, Any]:
     config = load_config()
     transport = make_email_transport(config)
     session = next(open_session())
-    user = session.exec(select(User).where(User.email == email)).first()
+    # Emails are stored lower-cased at signup (#164); lower-case the
+    # caller's argument so case variants resolve to the same row.
+    user = session.exec(select(User).where(User.email == email.lower())).first()
     if user is None:
         return {"ok": False, "error": f"no user with email {email}"}
     changed = approve_user(
@@ -361,7 +363,10 @@ def tool_users_approve(email: str) -> dict[str, Any]:
     )
     return {
         "ok": True,
-        "email": email,
+        # Return the canonical (stored, lower-cased) form, not the caller's
+        # input — downstream consumers want one address per user, not one
+        # per case-variant. Devin Review on PR #215.
+        "email": user.email,
         "status": "active",
         "changed": changed,
     }

@@ -11,6 +11,7 @@ from parbaked.email import ResendEmail
 from parbaked.email.base import EmailMessage
 from parbaked.email.templates import (
     render_admin_approval_request,
+    render_password_reset_email,
     render_user_approved,
     render_user_rejected,
     render_user_verify_email,
@@ -212,3 +213,78 @@ def test_app_name_with_html_entities_is_escaped() -> None:
     msg = render_user_verify_email(_user(), "https://example.com/v/X", cfg)
     assert "Foo & Bar <Beta>" in msg.body
     assert "Foo &amp; Bar &lt;Beta&gt;" in msg.html
+
+
+# -------------------- From: display name (#224) --------------------
+
+
+def test_email_from_has_display_name() -> None:
+    """ConsoleEmail prints a ``From: {app_name} <{mail_from}>`` line so the
+    dev preview matches what real transports send. Without a display name
+    inboxes flag mail from ``onboarding@resend.dev`` as spammy (#224).
+    """
+    from io import StringIO
+
+    from parbaked.email import ConsoleEmail
+
+    cfg = _cfg(app_name="Acme", mail_from="hello@acme.example")
+    buf = StringIO()
+    msg = render_user_verify_email(_user(), "https://example.com/v/X", cfg)
+    ConsoleEmail(buffer=buf, config=cfg).send(msg)
+    assert "From:    Acme <hello@acme.example>" in buf.getvalue()
+
+
+def test_email_from_falls_back_to_resend_sandbox() -> None:
+    """When ``mail_from`` is unset, the display name is paired with the
+    Resend sandbox address (default).
+    """
+    from io import StringIO
+
+    from parbaked.email import ConsoleEmail
+
+    cfg = _cfg(app_name="Acme")  # mail_from unset → onboarding@resend.dev
+    buf = StringIO()
+    ConsoleEmail(buffer=buf, config=cfg).send(
+        EmailMessage(to="u@example.com", subject="S", body="b")
+    )
+    assert "From:    Acme <onboarding@resend.dev>" in buf.getvalue()
+
+
+def test_console_email_omits_from_line_when_no_config() -> None:
+    """Back-compat: ``ConsoleEmail()`` without config still works (no From:)."""
+    from io import StringIO
+
+    from parbaked.email import ConsoleEmail
+
+    buf = StringIO()
+    ConsoleEmail(buffer=buf).send(
+        EmailMessage(to="u@example.com", subject="S", body="b")
+    )
+    assert "From:" not in buf.getvalue()
+
+
+# -------------------- hour/hours pluralization (#224) --------------------
+
+
+def test_password_reset_email_pluralization_singular() -> None:
+    """When the link is valid for exactly 1 hour, render "1 hour" not "1 hour(s)"."""
+    msg = render_password_reset_email(
+        _user(), "https://example.com/r/X", _cfg(password_reset_expiry_hours=1)
+    )
+    # No leftover "(s)" anywhere
+    assert "hour(s)" not in msg.body
+    assert "hour(s)" not in msg.html
+    # Singular form: "1 hour" with no trailing s on the unit
+    assert "1 hour " in msg.body
+    assert "1 hours" not in msg.body
+
+
+def test_password_reset_email_pluralization_plural() -> None:
+    """When the link is valid for >1 hour, render "24 hours" not "24 hour(s)"."""
+    msg = render_password_reset_email(
+        _user(), "https://example.com/r/X", _cfg(password_reset_expiry_hours=24)
+    )
+    assert "hour(s)" not in msg.body
+    assert "hour(s)" not in msg.html
+    assert "24 hours" in msg.body
+    assert "24 hours" in msg.html

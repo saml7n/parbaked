@@ -230,12 +230,14 @@ def render_password_reset_email(
     subject = _apply_subject(
         subject_template, app_name=config.app_name, user_name=user.name
     )
+    hours = config.password_reset_expiry_hours
+    hour_unit = "hour" if hours == 1 else "hours"
     body = (
         f"Hi {user.name},\n\n"
         f"Someone requested a password reset for your {config.app_name} account. "
         "If that was you, click the link below to choose a new password:\n\n"
         f"  {reset_url}\n\n"
-        f"This link expires in {config.password_reset_expiry_hours} hour(s) and "
+        f"This link expires in {hours} {hour_unit} and "
         "can only be used once.\n\n"
         "If you didn't request this, you can safely ignore this email — your "
         "password won't change.\n"
@@ -251,7 +253,7 @@ def render_password_reset_email(
             "</p>"
             + _BUTTON.format(url=_esc(reset_url, quote=True), label="Reset password")
             + f'<p style="margin:24px 0 0 0;line-height:1.5;color:#6b7280;font-size:13px;">'
-            f"This link expires in {config.password_reset_expiry_hours} hour(s) "
+            f"This link expires in {hours} {hour_unit} "
             "and can only be used once. If you didn't request this, you can "
             "safely ignore this email — your password won't change."
             "</p>"

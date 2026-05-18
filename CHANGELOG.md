@@ -30,6 +30,14 @@ promises a CHANGELOG migration recipe for every breaking change.
   the default `http://localhost:8000` into the link — and the link
   404'd. The CLI now nudges the operator to set `PARBAKED_APP_URL`
   before re-running. Closes #182.
+- Starter `web/index.html` now exposes a "Forgot password?" affordance
+  beneath the login form that POSTs to `/auth/forgot-password`. A user
+  who forgets their password no longer needs to know the endpoint
+  exists. Closes #171.
+- Frontend mount now logs a `WARNING` (not silent `DEBUG`) when
+  `[frontend] source_dir` exists but contains no `index.html`, so a
+  vibe-coder who emptied `web/` by accident sees the misconfig at boot
+  instead of chasing a phantom 404. Closes #171.
 - Admin dashboard rejected-users table now shows a `Rejected at` column
   populated from `revoked_at` (the timestamp `reject` actually sets),
   instead of `Approved` populated from `approved_at` (which was either
@@ -52,6 +60,10 @@ promises a CHANGELOG migration recipe for every breaking change.
   (see Fixed/#166). If you were relying on the old default — e.g. a
   custom frontend that does serve a page at `/login` — set
   `PARBAKED_LOGIN_PATH=/login` to keep the previous behaviour.
+- Starter `web/index.html` now carries an inline comment flagging that
+  the session JWT lives in `localStorage` (XSS-stealable) and pointing
+  at the httponly-cookie escape hatch for higher-stakes PoCs. No
+  behaviour change — informed consent only. Closes #171.
 
 ## [1.3.0a3] — 2026-05-18
 
