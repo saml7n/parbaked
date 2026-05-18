@@ -223,10 +223,10 @@ from parbaked **v{__version__}**.
 - **Session tokens:** RFC 7519 JWT, HS256. Claims: ``sub`` (user UUID
   string), ``iat`` (epoch seconds), ``exp`` (epoch seconds). Signed with
   the secret from ``PARBAKED_JWT_SECRET``.
-- **Magic-link tokens** (verify, approve, reset, admin invite) use
+- **Magic-link tokens** (verify, approve, reset, admin sign-in) use
   the same HS256 algorithm with distinct ``aud`` claims —
   ``parbaked-verify``, ``parbaked-approval``,
-  ``parbaked-password-reset``, ``parbaked-admin-invite``.
+  ``parbaked-password-reset``, ``parbaked-admin-signin``.
 - **Audit events:** parbaked logs lifecycle events (signup, verify,
   login, approve, reject, password-reset) as one JSON object per
   stdout line under the ``parbaked.audit`` logger. There is **no
