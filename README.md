@@ -7,12 +7,15 @@
 ## 30-second quickstart
 
 ```bash
-uvx parbaked new myapp
+uv tool install parbaked --prerelease=allow --refresh
+parbaked new myapp
 cd myapp
 parbaked dev
 ```
 
-Open `http://localhost:8000/auth/admin` and log in as `admin` with the password from the terminal banner. The admin dashboard, signup/login REST API, and rate-limit middleware are already wired. Drop more `.py` files in `routes/` and they auto-mount.
+(See [Install](#install) for the rationale behind `--prerelease=allow --refresh` while parbaked is on the 1.3 alpha track.)
+
+`parbaked new` scaffolds the project and runs `uv sync` so the first `parbaked dev` is instant. Open `http://localhost:8000/auth/admin` and paste the password from the terminal banner. The admin dashboard, signup/login REST API, and rate-limit middleware are already wired. Drop more `.py` files in `routes/` and they auto-mount.
 
 You now have a working PoC with:
 
@@ -103,7 +106,7 @@ Everything has sensible defaults. Set in `parbaked.toml` (non-secret) or via `PA
 |---|---|---|
 | `PARBAKED_JWT_SECRET` | *(auto-generated)* | Session-token signing key. Required in prod. |
 | `PARBAKED_APPROVAL_TOKEN_SECRET` | *(auto-generated)* | Magic-link signing key. Required in prod. |
-| `PARBAKED_ADMIN_PASSWORD` | *(auto-generated)* | Dashboard login password (user is always `admin`). |
+| `PARBAKED_ADMIN_PASSWORD` | *(auto-generated)* | Dashboard login password (the form asks for a password only). |
 | `PARBAKED_ADMIN_EMAIL` | unset | Where signup-approval emails go (dashboard works without this). |
 | `PARBAKED_APP_NAME` | `"My App"` | Used in email subjects. |
 | `PARBAKED_APP_URL` | `http://localhost:8000` | Public URL for magic links. |
@@ -128,7 +131,7 @@ What protects you from a bill:
 
 ## Running under a different ASGI server
 
-`parbaked dev` shells out to `uvicorn parbaked.runtime:create_app --factory`. For Gunicorn / Hypercorn / Granian, write a 2-line `wsgi.py`:
+`parbaked dev` runs `uv run uvicorn parbaked.runtime:create_app --factory` (pinning uvicorn + parbaked to the project's pyproject.toml / .venv rather than whatever `uvicorn` happens to be first on $PATH). For Gunicorn / Hypercorn / Granian, write a 2-line `wsgi.py`:
 
 ```python
 from parbaked.runtime import create_app
@@ -145,20 +148,14 @@ The CLI is a uv tool (one-shot scaffold/dev/deploy):
 uv tool install parbaked --prerelease=allow --refresh
 ```
 
-`--prerelease=allow` is required while parbaked is on the **1.3 alpha** track (you'll get `1.3.0a*`). `--refresh` bypasses uv's index cache so you pick up a freshly published version immediately rather than the prior cached one.
-
-To pin a specific alpha:
-
-```bash
-uv tool install 'parbaked==1.3.0a2' --refresh
-```
+`--prerelease=allow` is required while parbaked is on the **1.3 alpha** track (you'll get `1.3.0a*`). `--refresh` bypasses uv's index cache so you pick up a freshly published version immediately rather than the prior cached one. Once 1.3.0 stable ships, both flags can be dropped.
 
 If you'd rather embed parbaked as a library dependency in an existing project:
 
 ```bash
-uv add 'parbaked==1.3.0a2'
+uv add parbaked --prerelease=allow
 # or
-pip install 'parbaked==1.3.0a2'
+pip install --pre parbaked
 ```
 
 Requires Python 3.11+.
@@ -168,9 +165,8 @@ Requires Python 3.11+.
 ```bash
 git clone https://github.com/saml7n/parbaked
 cd parbaked
-uv venv && source .venv/bin/activate
-uv pip install -e ".[dev]"
-pytest
+uv sync --extra dev
+uv run pytest
 ```
 
 Issues and PRs welcome.
