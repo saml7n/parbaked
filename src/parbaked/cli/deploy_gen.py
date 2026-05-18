@@ -87,6 +87,37 @@ CMD ["uvicorn", "parbaked.runtime:create_app", "--factory", "--host", "0.0.0.0",
 """
 
 
+def _validate_frontend_inside_project_root(config: ParbakedConfig) -> None:
+    """Reject a ``frontend.source_dir`` that resolves outside the project root.
+
+    The Docker build context for ``parbaked deploy`` is the project
+    root (cwd). ``COPY ../web/ ./`` escapes that context and fails at
+    ``docker build`` time — rather than render a Dockerfile that
+    can't build, fail fast with a pointer to the supported layout:
+    ``parbaked.toml`` at the repo root, frontend as a sibling
+    subdirectory under it (#121).
+    """
+    if config.frontend is None:
+        return
+    project_root = Path.cwd().resolve()
+    resolved = (project_root / config.frontend.source_dir).resolve()
+    if not resolved.is_relative_to(project_root):
+        raise ValueError(
+            f"parbaked deploy: frontend.source_dir = "
+            f"{config.frontend.source_dir!r} resolves to {resolved}, "
+            f"which is outside the project root {project_root}. The "
+            f"Docker build context is the project root, so the "
+            f"generated Dockerfile can't COPY this path.\n\n"
+            f"Move parbaked.toml to the repo root and use a layout like:\n\n"
+            f"  myproj/\n"
+            f"    parbaked.toml         # at the repo root, not in server/\n"
+            f"    server/               # backend: routes/, models.py\n"
+            f"    web/                  # frontend\n\n"
+            f"Then set [frontend] source_dir = \"web\" (no ../). See "
+            f"issue #121."
+        )
+
+
 def generate(target_dir: Path, config: ParbakedConfig) -> tuple[Path, Path]:
     """Render Dockerfile + fly.toml into ``target_dir`` from ``config``.
 
@@ -101,7 +132,11 @@ def generate(target_dir: Path, config: ParbakedConfig) -> tuple[Path, Path]:
       the static files in ``source_dir`` ship as-is via ``COPY . .``.
     - ``[frontend]`` with ``build_command`` → multi-stage Dockerfile
       with a Node build stage feeding the runtime stage.
+
+    Raises ``ValueError`` if ``frontend.source_dir`` resolves outside
+    the project root (#121).
     """
+    _validate_frontend_inside_project_root(config)
     target_dir.mkdir(parents=True, exist_ok=True)
     # Prefer the fly app name cached by the wizard on first init — that's
     # the random-suffix slug that survived fly's global namespace check.
