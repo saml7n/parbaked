@@ -32,10 +32,19 @@
 <!-- Anonymous: signup + login -->
 <div id="anon">
   <h2>Sign up</h2>
+  <!--
+    Every <label> carries an explicit for=<input id> so tapping the label
+    text focuses the input on mobile (and screen readers announce the
+    pairing). Wrapping isn't enough — the implicit association breaks in
+    some assistive-tech stacks. See #241.
+  -->
   <form id="signup-form">
-    <label>Name<input name="name" autocomplete="name" required></label>
-    <label>Email<input name="email" type="email" autocomplete="email" required></label>
-    <label>Password<input name="password" type="password" autocomplete="new-password" minlength="8" required></label>
+    <label for="signup-name">Name</label>
+    <input id="signup-name" name="name" autocomplete="name" required>
+    <label for="signup-email">Email</label>
+    <input id="signup-email" name="email" type="email" autocomplete="email" required>
+    <label for="signup-password">Password</label>
+    <input id="signup-password" name="password" type="password" autocomplete="new-password" minlength="8" required>
     <button type="submit">Create account</button>
   </form>
   <p class="err" id="signup-err"></p>
@@ -50,8 +59,10 @@
       "username" to match a stored credential to the password field
       below. Using "email" here breaks 1Password / Bitwarden auto-fill.
     -->
-    <label>Email<input name="email" type="email" autocomplete="username" required></label>
-    <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+    <label for="login-email">Email</label>
+    <input id="login-email" name="email" type="email" autocomplete="username" required>
+    <label for="login-password">Password</label>
+    <input id="login-password" name="password" type="password" autocomplete="current-password" required>
     <button type="submit">Sign in</button>
   </form>
   <p class="err" id="login-err"></p>
@@ -60,22 +71,26 @@
   </p>
 
   <!-- Inline forgot-password form: revealed when the link above is clicked.
-       POSTs to /auth/forgot-password which mails a reset link. The endpoint
-       always 202s (no enumeration) so the success copy below is unconditional. -->
+       POSTs to /auth/forgot-password which mails a reset link in email
+       mode and silently no-ops in no-email mode (#74). The endpoint
+       always 202s (no enumeration); the response body's email_enabled
+       flag tells us which copy to show below. -->
   <form id="forgot-form" class="hidden" style="margin-top: 0.5rem;">
-    <label>Email for password reset<input name="email" type="email" required></label>
+    <label for="forgot-email">Email for password reset</label>
+    <input id="forgot-email" name="email" type="email" required>
     <button type="submit">Send reset link</button>
   </form>
   <p class="err" id="forgot-err"></p>
-  <p id="forgot-ok" class="hidden" style="font-size: 0.875rem; color: #555;">
-    If that email is registered, you'll receive a reset link shortly.
-  </p>
+  <p id="forgot-ok" class="hidden" style="font-size: 0.875rem; color: #555;"></p>
 </div>
 
-<!-- Pending: signup succeeded, awaiting admin approval -->
+<!-- Pending: signup succeeded, awaiting admin approval.
+     Copy is mode-aware: branches on the signup response's email_sent
+     flag (#88) so no-email-mode users aren't told to "check their
+     inbox". -->
 <div id="pending" class="hidden">
   <h2>Account created</h2>
-  <p>Your account is pending approval. You'll be able to sign in once
+  <p id="pending-msg">Your account is pending approval. You'll be able to sign in once
   an admin has approved it.</p>
 </div>
 
@@ -128,6 +143,15 @@ $('signup-form').addEventListener('submit', async (e) => {
       body: JSON.stringify(data),
     });
     if (r.status === 201) {
+      // Mode-aware pending copy: SignupResponse.email_sent (#88) is true
+      // when a verification email actually went out, false in no-email
+      // mode (or when the transport failed). Lying about "check your
+      // inbox" in no-email mode is the bug we're fixing in #241.
+      let emailSent = true;
+      try { emailSent = (await r.json()).email_sent !== false; } catch (_) { /* non-JSON body */ }
+      $('pending-msg').textContent = emailSent
+        ? "Check your inbox to verify your email. Once you do, an admin will review your account."
+        : "Your account is awaiting admin approval.";
       show('pending');
       return;
     }
@@ -181,9 +205,11 @@ $('logout').addEventListener('click', () => {
 });
 
 // Forgot-password flow: click reveals the inline form; submit POSTs to
-// /auth/forgot-password. We always show the same "if that email is
-// registered..." copy regardless of response, matching the server's
-// no-enumeration 202.
+// /auth/forgot-password. The server's response always has the same
+// shape regardless of whether the email exists (no enumeration) — but
+// it does include email_enabled (#74) so we can tell the user where
+// the reset link is coming from. Both branches preserve the
+// "if your account exists" framing so we never confirm an address.
 $('forgot-link').addEventListener('click', (e) => {
   e.preventDefault();
   $('forgot-form').classList.remove('hidden');
@@ -197,11 +223,21 @@ $('forgot-form').addEventListener('submit', async (e) => {
   $('forgot-err').textContent = '';
   const data = Object.fromEntries(new FormData(e.target));
   try {
-    await fetch('/auth/forgot-password', {
+    const r = await fetch('/auth/forgot-password', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data),
     });
+    // ForgotPasswordResponse.email_enabled (#74) tells us whether the
+    // server actually mailed a reset link (true) or the operator is
+    // running in no-email mode and must share the link out-of-band
+    // (false). Default to true if the body is unparseable — matches
+    // the API's own default and the historical UI behavior.
+    let emailEnabled = true;
+    try { emailEnabled = (await r.json()).email_enabled !== false; } catch (_) { /* non-JSON body */ }
+    $('forgot-ok').textContent = emailEnabled
+      ? "If your account exists, we've sent you a reset link."
+      : "If your account exists, contact your admin — they'll share a reset link with you.";
     $('forgot-form').classList.add('hidden');
     $('forgot-ok').classList.remove('hidden');
   } catch (err) {

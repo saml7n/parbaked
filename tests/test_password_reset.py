@@ -119,6 +119,29 @@ def test_reset_form_renders_for_valid_token(setup) -> None:
     assert "u@example.com" in r.text
 
 
+def test_reset_form_labels_have_for_attribute(setup) -> None:
+    """Both reset-form inputs (new password + confirm) must have a
+    matching ``<label for="…">`` so tapping the label focuses the
+    input on mobile (#241). The implicit wrapping-association is
+    unreliable across assistive-tech stacks — explicit for= is the
+    fix.
+    """
+    client, buf, pb = setup
+    _signup_and_approve(client, buf, pb, "u@example.com", "originalpassword")
+    buf.truncate(0)
+    buf.seek(0)
+    client.post("/auth/forgot-password", json={"email": "u@example.com"})
+    reset_url = _reset_url_from_buffer(buf)
+    r = client.get(reset_url)
+    assert r.status_code == 200
+    # New password input + its label.
+    assert 'id="password"' in r.text, r.text
+    assert '<label for="password">' in r.text, r.text
+    # Confirm input + its label.
+    assert 'id="confirm"' in r.text, r.text
+    assert '<label for="confirm">' in r.text, r.text
+
+
 def test_reset_form_rejects_bogus_token(setup) -> None:
     client, _, _ = setup
     r = client.get("/auth/reset/not.a.real.token")
