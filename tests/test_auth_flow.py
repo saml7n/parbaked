@@ -329,15 +329,23 @@ def test_approve_link_activates_user_and_emails_them(client, email_buffer) -> No
 
 def test_welcome_email_links_to_get_able_login_page(client, email_buffer) -> None:
     """Regression: welcome email used to link to /auth/login (POST-only) so
-    clicking the link in any mail client returned 405 Method Not Allowed."""
+    clicking the link in any mail client returned 405 Method Not Allowed.
+
+    Updated for #166: the default ``login_path`` is now ``/`` (the
+    starter's HTML page), so the welcome email links to
+    ``http://testserver/``. The hard guarantee is just that we DON'T
+    link to ``/auth/login`` (the POST-only API endpoint).
+    """
     _signup_and_verify(client, email_buffer)
     client.get(_extract_link(email_buffer, "approve"))
     body = email_buffer.getvalue()
-    # Welcome email body should reference the configurable login page (/login
-    # by default), NOT the parbaked POST endpoint /auth/login.
     welcome = body.split("You're in", 1)[1]
-    assert "/login\n" in welcome or "/login " in welcome or "/login$" in welcome
+    # Welcome email body should reference the configurable login page —
+    # /, /login, whatever — but NEVER the parbaked POST endpoint /auth/login.
     assert "/auth/login" not in welcome
+    # Default fixture has app_url=http://testserver and login_path=/, so
+    # the link is bare http://testserver/.
+    assert "http://testserver/\n" in welcome or "http://testserver/ " in welcome
 
 
 def test_reject_link_blocks_user(client, email_buffer) -> None:

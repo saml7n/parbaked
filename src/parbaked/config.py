@@ -214,12 +214,15 @@ class ParbakedConfig(BaseSettings):
         description="Public base URL — used to build approval magic links",
     )
     login_path: str = Field(
-        default="/login",
+        default="/",
         description=(
             "Path on your app where users sign in. Used in welcome emails so "
             "the 'sign in here' link points at YOUR login page (an HTML form), "
             "not parbaked's POST-only /auth/login API endpoint. Defaults to "
-            "/login, which matches the parbaked starter template."
+            "/, which matches the parbaked starter template — the starter "
+            "serves an HTML page with login + signup forms at the root mount. "
+            "Override to /login (or wherever) if your app has a dedicated "
+            "login page. Closes #166."
         ),
     )
 

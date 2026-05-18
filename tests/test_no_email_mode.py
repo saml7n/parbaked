@@ -234,3 +234,56 @@ def test_users_issue_reset_errors_on_unknown_email(tmp_path: Path, monkeypatch) 
     result = runner.invoke(cli_app, ["users", "issue-reset", "nobody@example.com"])
     assert result.exit_code == 1
     assert "no user" in result.output
+
+
+def test_users_issue_reset_prints_app_url_warning(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Issue #182: when ``PARBAKED_APP_URL`` is unset in this process'
+    environment, ``parbaked users issue-reset`` must warn loudly with
+    the exact base URL it's about to bake into the link. The dev server
+    sets ``PARBAKED_APP_URL`` on its own uvicorn child, so an admin who
+    runs the CLI from a different shell sees the default
+    ``http://localhost:8000`` and a 404'ing link unless this warning
+    prompts them to set it themselves.
+    """
+    import os
+
+    from typer.testing import CliRunner
+
+    from parbaked.cli.main import app as cli_app
+
+    monkeypatch.chdir(tmp_path)
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+
+    client, _ = _make_app(tmp_path)
+    client.post(
+        "/auth/signup",
+        json={"email": "alice@example.com", "name": "Alice", "password": "longenoughpassword"},
+    )
+
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+    # Critical: do NOT set PARBAKED_APP_URL — that's what triggers the warning.
+
+    # CliRunner's default ``mix_stderr=True`` (Click 8.1.x) folds stderr into
+    # ``result.output`` and raises ValueError on ``result.stderr``. Opt
+    # into separated streams when supported, fall back to combined output
+    # otherwise. Devin Review on PR #234.
+    try:
+        runner = CliRunner(mix_stderr=False)
+    except TypeError:
+        runner = CliRunner()
+    result = runner.invoke(cli_app, ["users", "issue-reset", "alice@example.com"])
+    combined = result.output + (getattr(result, "stderr", "") or "")
+    assert result.exit_code == 0, combined
+
+    # The link still prints to stdout.
+    assert "/auth/reset/" in result.output
+
+    # The warning references both the default URL and PARBAKED_APP_URL.
+    assert "http://localhost:8000" in combined
+    assert "PARBAKED_APP_URL" in combined
