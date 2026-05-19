@@ -350,8 +350,34 @@ def test_admin_reset_password_writes_new_value(project_dir: Path) -> None:
     assert result.exit_code == 0, result.output
     new = json.loads(secrets_file.read_text())["admin_password"]
     assert new and new != old
-    # Password should appear in the output (so the user can copy it)
-    assert new in result.output
+
+
+def test_admin_reset_password_does_not_print_password_to_stdout(
+    project_dir: Path,
+) -> None:
+    """#337: the new password must NEVER appear in command output.
+
+    Printing it to stdout leaks the credential to terminal scrollback,
+    tmux/screen capture buffers, asciinema/script recordings, and
+    pair-programming screenshots. The user reads it back from
+    ``.parbaked.json`` instead.
+    """
+    secrets_file = project_dir / ".parbaked.json"
+
+    result = runner.invoke(cli_app, ["admin", "reset-password"])
+    assert result.exit_code == 0, result.output
+
+    new_password = json.loads(secrets_file.read_text())["admin_password"]
+    assert new_password, "fixture sanity: a password was actually written"
+    assert new_password not in result.output, (
+        "admin reset-password leaked the new password to stdout — "
+        "this is the #337 regression. The password must only land in "
+        f".parbaked.json, never in command output. Got: {result.output!r}"
+    )
+    # The user still needs to know WHERE to read it from.
+    assert ".parbaked.json" in result.output
+    # And HOW to read it (no guessing the jq incantation).
+    assert "jq" in result.output and "admin_password" in result.output
 
 
 def test_admin_reset_password_preserves_other_secrets(project_dir: Path) -> None:
