@@ -34,12 +34,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import inspect
 import logging
 import os
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import wraps
-from typing import Any, Callable
+from typing import Any
 
 from fastapi import HTTPException, Request
 
@@ -195,10 +197,9 @@ def verify_hmac(
     # (Twilio), we still only sign the body — Twilio's spec signs the
     # URL, not a timestamp-prefixed body, and supporting that is out of
     # scope here. For now the rule is simple: inline ``t=`` ⇒ prepend.
-    if inline_ts is not None:
-        signed_payload = f"{inline_ts}.".encode() + body
-    else:
-        signed_payload = body
+    signed_payload = (
+        f"{inline_ts}.".encode() + body if inline_ts is not None else body
+    )
 
     expected = hmac.new(
         secret.encode("utf-8"), signed_payload, digestmod
@@ -355,7 +356,7 @@ def webhook(
             # sync handlers — sync ones are run in the same loop via
             # ``asyncio.to_thread`` so a blocking body parse doesn't
             # stall the event loop.
-            if asyncio.iscoroutinefunction(func):
+            if inspect.iscoroutinefunction(func):
                 return await func(*args, **kwargs)
             return await asyncio.to_thread(func, *args, **kwargs)
 

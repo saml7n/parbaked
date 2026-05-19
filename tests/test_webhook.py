@@ -1,0 +1,380 @@
+"""HMAC webhook primitive (#273).
+
+Two surfaces under test:
+
+- :func:`parbaked.verify_hmac` — pure HMAC compare with GitHub-style
+  (``sha256=<hex>``) and Stripe-style (``t=<ts>,v1=<hex>``) header
+  parsing + replay-window enforcement.
+- :func:`parbaked.webhook` — FastAPI route decorator. 401 on missing /
+  bad signature, 200 on valid signature, boot-raise on missing env var.
+
+The whole point of the module is "stdlib only, no external crypto", so
+the tests sign payloads themselves with stdlib ``hmac`` and feed those
+back through the verifier — round-tripping rather than mocking the
+crypto primitives.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import time
+
+import pytest
+from fastapi import APIRouter, FastAPI, Request
+from fastapi.testclient import TestClient
+
+from parbaked import verify_hmac, webhook
+
+# ---- verify_hmac: GitHub-style ``sha256=<hex>`` ----
+
+
+def _github_sign(body: bytes, secret: str) -> str:
+    digest = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    return f"sha256={digest}"
+
+
+def test_verify_hmac_github_style_matches() -> None:
+    body = b'{"zen": "Speak like a human."}'
+    sig = _github_sign(body, "supersecret")
+    assert verify_hmac(body, sig, "supersecret") is True
+
+
+def test_verify_hmac_returns_false_for_tampered_body() -> None:
+    sig = _github_sign(b'{"x": 1}', "k")
+    # Same secret, same signature, but body changed in flight.
+    assert verify_hmac(b'{"x": 2}', sig, "k") is False
+
+
+def test_verify_hmac_returns_false_for_wrong_secret() -> None:
+    body = b"hello"
+    sig = _github_sign(body, "right-secret")
+    assert verify_hmac(body, sig, "wrong-secret") is False
+
+
+def test_verify_hmac_returns_false_on_empty_header() -> None:
+    assert verify_hmac(b"body", "", "secret") is False
+
+
+def test_verify_hmac_returns_false_on_malformed_signature_header() -> None:
+    # Looks Stripe-ish but has no v1 / sha256 field.
+    assert verify_hmac(b"body", "t=123,foo=bar", "secret") is False
+
+
+def test_verify_hmac_rejects_str_body() -> None:
+    """The signed payload must be bytes — silent re-encoding hides
+    request-body-handling bugs in the caller."""
+    with pytest.raises(TypeError):
+        verify_hmac("hello", "sha256=deadbeef", "secret")  # type: ignore[arg-type]
+
+
+def test_verify_hmac_raises_on_unsupported_algorithm() -> None:
+    with pytest.raises(ValueError, match="unsupported"):
+        verify_hmac(b"body", "sha256=abc", "secret", algorithm="md9000")
+
+
+# ---- verify_hmac: Stripe-style ``t=<ts>,v1=<hex>`` ----
+
+
+def _stripe_sign(body: bytes, secret: str, ts: int) -> str:
+    payload = f"{ts}.".encode() + body
+    digest = hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
+    return f"t={ts},v1={digest}"
+
+
+def test_verify_hmac_stripe_style_matches() -> None:
+    body = b'{"id": "evt_1"}'
+    ts = int(time.time())
+    sig = _stripe_sign(body, "whsec_test", ts)
+    assert verify_hmac(body, sig, "whsec_test") is True
+
+
+def test_verify_hmac_stripe_style_rejects_replay_outside_window() -> None:
+    body = b'{"id": "evt_1"}'
+    old_ts = int(time.time()) - 3600  # 1h ago
+    sig = _stripe_sign(body, "whsec_test", old_ts)
+    # max_age_seconds=300 (default) — 1h > 5min, must reject.
+    assert verify_hmac(body, sig, "whsec_test") is False
+
+
+def test_verify_hmac_stripe_style_accepts_replay_when_window_disabled() -> None:
+    """``max_age_seconds=0`` disables the replay check."""
+    body = b'{"id": "evt_1"}'
+    old_ts = int(time.time()) - 3600
+    sig = _stripe_sign(body, "whsec_test", old_ts)
+    assert verify_hmac(body, sig, "whsec_test", max_age_seconds=0) is True
+
+
+def test_verify_hmac_stripe_style_rejects_non_integer_timestamp() -> None:
+    body = b"x"
+    # Sign with the right secret but plant a non-integer timestamp.
+    # The signature won't validate against the same payload, so this
+    # rejects on the digest path rather than the parse path — but the
+    # important thing is "no crash".
+    digest = hmac.new(b"k", b"abc.x", hashlib.sha256).hexdigest()
+    sig = f"t=abc,v1={digest}"
+    assert verify_hmac(body, sig, "k") is False
+
+
+def test_verify_hmac_uses_compare_digest(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Constant-time compare goes through ``hmac.compare_digest`` —
+    verify the stdlib call happens. The actual constant-time guarantee
+    is the stdlib's; we just pin that we didn't accidentally swap in
+    ``==``."""
+    import sys
+
+    # ``from parbaked.webhook import webhook`` in the package __init__
+    # makes ``parbaked.webhook`` resolve to the decorator function at
+    # the package-attribute level. Grab the module from sys.modules.
+    webhook_module = sys.modules["parbaked.webhook"]
+
+    called: list[tuple[str, str]] = []
+    real = hmac.compare_digest
+
+    def spy(a, b):  # noqa: ANN001
+        called.append((a, b))
+        return real(a, b)
+
+    monkeypatch.setattr(webhook_module.hmac, "compare_digest", spy)
+    body = b"payload"
+    sig = _github_sign(body, "s")
+    assert verify_hmac(body, sig, "s") is True
+    assert len(called) == 1
+
+
+# ---- verify_hmac: separate-header timestamp (Twilio-style) ----
+
+
+def test_verify_hmac_separate_timestamp_header_enforces_replay_window() -> None:
+    """When the timestamp arrives in its own header (Twilio shape), the
+    replay-window check still fires — the signature itself is over the
+    body alone, but the timestamp is checked against the wall clock."""
+    body = b"hello"
+    sig = _github_sign(body, "k")  # signature is over body only
+    old_ts = str(int(time.time()) - 3600)
+    assert (
+        verify_hmac(
+            body, sig, "k", timestamp_header_value=old_ts, max_age_seconds=300
+        )
+        is False
+    )
+
+
+# ---- decorator: 401 / 200 paths ----
+
+
+def _build_app_with_route(handler) -> TestClient:
+    app = FastAPI()
+    router = APIRouter()
+    router.add_api_route("/wh", handler, methods=["POST"])
+    app.include_router(router)
+    return TestClient(app)
+
+
+def test_decorator_returns_401_on_missing_signature_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("WH_SECRET", "s")
+
+    @webhook(secret_env="WH_SECRET", signature_header="X-Sig")
+    async def handler(request: Request):
+        return {"ok": True}
+
+    client = _build_app_with_route(handler)
+    r = client.post("/wh", content=b"body")
+    assert r.status_code == 401
+    assert r.json() == {"detail": "invalid signature"}
+
+
+def test_decorator_returns_401_on_invalid_signature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("WH_SECRET", "s")
+
+    @webhook(secret_env="WH_SECRET", signature_header="X-Sig")
+    async def handler(request: Request):
+        return {"ok": True}
+
+    client = _build_app_with_route(handler)
+    r = client.post("/wh", content=b"body", headers={"X-Sig": "sha256=deadbeef"})
+    assert r.status_code == 401
+
+
+def test_decorator_returns_200_on_valid_signature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("WH_SECRET", "supersecret")
+    body = b'{"zen": "Practicality beats purity."}'
+
+    @webhook(secret_env="WH_SECRET", signature_header="X-Hub-Signature-256")
+    async def handler(request: Request):
+        payload = await request.json()
+        return {"received": payload["zen"]}
+
+    client = _build_app_with_route(handler)
+    sig = _github_sign(body, "supersecret")
+    r = client.post(
+        "/wh", content=body, headers={"X-Hub-Signature-256": sig}
+    )
+    assert r.status_code == 200, r.text
+    assert r.json() == {"received": "Practicality beats purity."}
+
+
+def test_decorator_works_with_sync_handler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The decorator wraps a sync handler too — runs it in a thread so
+    blocking work doesn't stall the event loop."""
+    monkeypatch.setenv("WH_SECRET", "s")
+    body = b"ping"
+
+    @webhook(secret_env="WH_SECRET", signature_header="X-Sig")
+    def handler(request: Request):
+        return {"ok": True}
+
+    client = _build_app_with_route(handler)
+    sig = _github_sign(body, "s")
+    r = client.post("/wh", content=body, headers={"X-Sig": sig})
+    assert r.status_code == 200
+    assert r.json() == {"ok": True}
+
+
+def test_decorator_boot_raises_when_secret_env_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A missing env var at decoration time crashes boot — better than
+    a silent 401 on every request."""
+    monkeypatch.delenv("DOES_NOT_EXIST_WH", raising=False)
+    with pytest.raises(RuntimeError, match="DOES_NOT_EXIST_WH"):
+
+        @webhook(secret_env="DOES_NOT_EXIST_WH", signature_header="X-Sig")
+        async def handler(request: Request):
+            return {"ok": True}
+
+
+def test_decorator_raises_on_handler_without_request_param(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The decorator needs the Request to read body+headers. A handler
+    that doesn't accept one is broken."""
+    monkeypatch.setenv("WH_SECRET", "s")
+
+    @webhook(secret_env="WH_SECRET", signature_header="X-Sig")
+    async def handler():  # no Request param at all
+        return {"ok": True}
+
+    app = FastAPI()
+    router = APIRouter()
+    router.add_api_route("/wh", handler, methods=["POST"])
+    app.include_router(router)
+    client = TestClient(app, raise_server_exceptions=False)
+    sig_body = b"x"
+    sig = _github_sign(sig_body, "s")
+    r = client.post("/wh", content=sig_body, headers={"X-Sig": sig})
+    # FastAPI wraps the RuntimeError as a 500.
+    assert r.status_code == 500
+
+
+# ---- Stripe-style end-to-end through the decorator ----
+
+
+def test_decorator_handles_stripe_style_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("STRIPE_SECRET", "whsec_test")
+    body = b'{"id": "evt_1"}'
+    ts = int(time.time())
+
+    @webhook(
+        secret_env="STRIPE_SECRET",
+        signature_header="Stripe-Signature",
+    )
+    async def handler(request: Request):
+        return {"ok": True}
+
+    client = _build_app_with_route(handler)
+    sig = _stripe_sign(body, "whsec_test", ts)
+    r = client.post(
+        "/wh", content=body, headers={"Stripe-Signature": sig}
+    )
+    assert r.status_code == 200, r.text
+
+
+def test_decorator_rejects_replayed_stripe_signature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The default replay window is 300s. A signature from an hour ago
+    must 401 even though the digest itself is valid."""
+    monkeypatch.setenv("STRIPE_SECRET", "whsec_test")
+    body = b'{"id": "evt_1"}'
+    old_ts = int(time.time()) - 3600
+
+    @webhook(
+        secret_env="STRIPE_SECRET",
+        signature_header="Stripe-Signature",
+    )
+    async def handler(request: Request):
+        return {"ok": True}
+
+    client = _build_app_with_route(handler)
+    sig = _stripe_sign(body, "whsec_test", old_ts)
+    r = client.post(
+        "/wh", content=body, headers={"Stripe-Signature": sig}
+    )
+    assert r.status_code == 401
+
+
+# ---- env-var teardown safety ----
+
+
+def test_secret_env_re_read_on_each_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If the env var is unset between boot and request — pathological,
+    but possible — we still 401 cleanly rather than crashing."""
+    monkeypatch.setenv("MAYBE_SECRET", "s")
+
+    @webhook(secret_env="MAYBE_SECRET", signature_header="X-Sig")
+    async def handler(request: Request):
+        return {"ok": True}
+
+    monkeypatch.delenv("MAYBE_SECRET", raising=False)
+    client = _build_app_with_route(handler)
+    r = client.post(
+        "/wh",
+        content=b"x",
+        headers={"X-Sig": _github_sign(b"x", "s")},
+    )
+    assert r.status_code == 401
+
+
+def test_verify_hmac_config_attached_to_wrapper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``__parbaked_webhook__`` exposes the decorator config for tests
+    + future tooling."""
+    monkeypatch.setenv("WH_SECRET", "s")
+
+    @webhook(
+        secret_env="WH_SECRET",
+        signature_header="X-Hub-Signature-256",
+        max_age_seconds=60,
+    )
+    async def handler(request: Request):
+        return {"ok": True}
+
+    cfg = handler.__parbaked_webhook__
+    assert cfg.secret_env == "WH_SECRET"
+    assert cfg.signature_header == "X-Hub-Signature-256"
+    assert cfg.max_age_seconds == 60
+
+
+def test_webhook_top_level_reexport() -> None:
+    """``from parbaked import webhook, verify_hmac`` is the documented
+    import path — pin it."""
+    import parbaked
+
+    assert "webhook" in parbaked.__all__
+    assert "verify_hmac" in parbaked.__all__
+    assert parbaked.webhook is webhook
+    assert parbaked.verify_hmac is verify_hmac

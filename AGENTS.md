@@ -59,6 +59,63 @@ def submit(email: str, background_tasks: BackgroundTasks):
 
 `BackgroundTasks` is re-exported from `parbaked` so route files don't need to import directly from FastAPI. It IS suitable for fire-and-forget under 1 second; it is NOT a substitute for retry, durability, or cross-machine fan-out — if you need those, `parbaked eject` and move to a real job framework.
 
+## Receiving webhooks
+
+The inverse of `current_user` is `@webhook`: service-to-service callbacks have no user context, just a shared secret and an HMAC signature. parbaked owns the verification (constant-time compare, replay-window check, 401-on-mismatch); your handler runs only on signed-and-fresh requests.
+
+Drop the route file in `routes/webhooks/` — conventional location, mirrors `routes/api/`. The path-to-prefix rule applies: `routes/webhooks/github.py` mounts at `/webhooks/github`.
+
+### GitHub (`sha256=<hex>`)
+
+```python
+# routes/webhooks/github.py
+from fastapi import APIRouter, Request
+from parbaked import webhook
+
+router = APIRouter()
+
+@router.post("")
+@webhook(
+    secret_env="GITHUB_WEBHOOK_SECRET",
+    signature_header="X-Hub-Signature-256",
+)
+async def github_webhook(request: Request):
+    payload = await request.json()
+    return {"received": payload.get("zen", "ok")}
+```
+
+Sign your secret into GitHub's webhook settings; parbaked verifies via `HMAC-SHA256(secret, body)` and 401s on mismatch with `{"detail": "invalid signature"}`.
+
+### Stripe (`t=<ts>,v1=<hex>` with replay window)
+
+```python
+# routes/webhooks/stripe.py
+from fastapi import APIRouter, Request
+from parbaked import webhook
+
+router = APIRouter()
+
+@router.post("")
+@webhook(
+    secret_env="STRIPE_WEBHOOK_SECRET",
+    signature_header="Stripe-Signature",
+    max_age_seconds=300,  # default; 0 disables
+)
+async def stripe_webhook(request: Request):
+    event = await request.json()
+    return {"event_id": event["id"]}
+```
+
+The Stripe header carries `t=<timestamp>,v1=<digest>`. parbaked auto-detects the comma-separated shape, signs `f"{ts}.{body}"` (Stripe's spec), and rejects signatures whose `t=` is more than `max_age_seconds` from wall-clock — that's the replay-window check.
+
+### Boot-time crash on missing secret
+
+`@webhook(secret_env="…")` reads the env var at decoration time. If unset, the route file fails to import — `create_app()` aborts startup naming the offending file. That's deliberate: a silent 401-on-every-request is much worse to debug than a clear boot crash.
+
+### Just the primitive: `verify_hmac()`
+
+If you need the check outside a route (background job, CLI tool), `parbaked.verify_hmac(body, signature_header_value, secret)` is the same constant-time compare. Returns `True`/`False`; raises only on malformed inputs (non-bytes body, unknown algorithm).
+
 ## Wiring a per-user table
 
 Define your tables in `models.py` — parbaked picks them up at boot. parbaked owns the `users` table — **don't extend it**. Add a related table keyed on `users.id`:
