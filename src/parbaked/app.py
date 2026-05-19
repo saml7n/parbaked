@@ -478,18 +478,17 @@ class Parbaked:
         else:
             email_status = type(self.email).__name__
 
-        width = 64
         is_prod = self.config.env == "production"
         title = f"parbaked v{__version__} is running"
         if is_prod:
             title += " · production"
-        lines = [
-            "",
-            "╔" + "═" * width + "╗",
-            "║  " + title + " " * (width - 2 - len(title)) + "║",
-            "╠" + "═" * width + "╣",
-            "║  " + f"{'Sign up at:':<14}{signup_url}".ljust(width - 2) + "║",
-            "║  " + f"{'Admin panel:':<14}{admin_url}".ljust(width - 2) + "║",
+
+        # Build the label/value rows first so we can size the box around
+        # the longest content. Each entry is the body text rendered inside
+        # the "║  ...║" frame.
+        rows: list[str] = [
+            f"{'Sign up at:':<14}{signup_url}",
+            f"{'Admin panel:':<14}{admin_url}",
         ]
         # Per-mode admin badge (#130): in email mode the admin's inbox
         # IS the badge — print the address so the operator knows where
@@ -501,25 +500,49 @@ class Parbaked:
         # with resend_key (for user mail) but no admin_email still uses the
         # password gate. Devin Review on #180.
         if bool(self.config.admin_email):
-            lines.append(
-                "║  " + f"{'Admin email:':<14}{self.config.admin_email}".ljust(width - 2) + "║"
-            )
+            rows.append(f"{'Admin email:':<14}{self.config.admin_email}")
         elif not is_prod:
-            lines.append(
-                "║  " + f"{'Admin pass:':<14}{self.admin_password}".ljust(width - 2) + "║"
-            )
-        lines.append("║  " + f"{'Email out:':<14}{email_status}".ljust(width - 2) + "║")
-        lines.append("║  " + f"{'Database:':<14}{self.database_url}".ljust(width - 2) + "║")
+            rows.append(f"{'Admin pass:':<14}{self.admin_password}")
+        rows.append(f"{'Email out:':<14}{email_status}")
+        rows.append(f"{'Database:':<14}{self.database_url}")
 
-        # Dev-mode-only nudge. In prod, _enforce_production_safety has
-        # already raised if any secret was auto-generated, so this branch
+        # Optional dev-mode-only nudge rows. In prod, _enforce_production_safety
+        # has already raised if any secret was auto-generated, so this branch
         # never fires there.
+        notes: list[str] = []
         if self._generated and not is_prod:
+            notes.append("⚠ Auto-generated secrets stored in .parbaked.json")
+            notes.append("  Add it to .gitignore. For prod, set env vars instead.")
+
+        # Compute the inner content width. 64 is the historical default;
+        # grow when the longest row would otherwise overflow the box
+        # border (long custom domains, multi-byte mail_from, etc. — #206).
+        # ``len()`` on a str is the codepoint count, which matches what
+        # the terminal renders for ASCII + the BMP characters parbaked
+        # uses (URLs, emails, paths, the warn glyph). Wide East-Asian
+        # text would still look off but isn't expected in any of these
+        # fields.
+        inner = 2 + max(
+            (len(s) for s in (title, *rows, *notes)),
+            default=0,
+        )
+        width = max(64, inner + 2)  # +2 for the right-side padding
+        # `width - 2 - len(title)` is the title row's right-pad budget.
+        # Both rows() and notes() use `.ljust(width - 2)` so they line up
+        # with the border at the right.
+
+        lines = [
+            "",
+            "╔" + "═" * width + "╗",
+            "║  " + title + " " * (width - 2 - len(title)) + "║",
+            "╠" + "═" * width + "╣",
+        ]
+        for row in rows:
+            lines.append("║  " + row.ljust(width - 2) + "║")
+        if notes:
             lines.append("║" + " " * width + "║")
-            note1 = "⚠ Auto-generated secrets stored in .parbaked.json"
-            note2 = "  Add it to .gitignore. For prod, set env vars instead."
-            lines.append("║  " + note1.ljust(width - 2) + "║")
-            lines.append("║  " + note2.ljust(width - 2) + "║")
+            for note in notes:
+                lines.append("║  " + note.ljust(width - 2) + "║")
 
         lines.append("╚" + "═" * width + "╝")
         lines.append("")

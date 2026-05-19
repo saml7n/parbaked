@@ -404,7 +404,7 @@ def build_auth_router(
         },
     )
     @_limit(config.ratelimit_signup)
-    async def signup(
+    def signup(
         request: Request,
         response: Response,  # noqa: ARG001 — slowapi injects rate-limit headers
         body: SignupRequest,
@@ -554,7 +554,7 @@ def build_auth_router(
 
     # ----- verify email ---------------------------------------------
     @router.get("/verify/{token}", response_class=HTMLResponse)
-    async def verify(
+    def verify(
         request: Request,
         token: str,
         session: Session = Depends(get_session),
@@ -618,7 +618,7 @@ def build_auth_router(
         },
     )
     @_limit(config.ratelimit_login)
-    async def login(
+    def login(
         request: Request,
         response: Response,  # noqa: ARG001
         body: LoginRequest,
@@ -718,7 +718,7 @@ def build_auth_router(
 
     # ----- approve ---------------------------------------------------
     @router.get("/approve/{token}", response_class=HTMLResponse)
-    async def approve(
+    def approve(
         request: Request,
         token: str,
         session: Session = Depends(get_session),
@@ -750,7 +750,7 @@ def build_auth_router(
 
     # ----- reject ----------------------------------------------------
     @router.get("/reject/{token}", response_class=HTMLResponse)
-    async def reject(
+    def reject(
         request: Request,
         token: str,
         session: Session = Depends(get_session),
@@ -790,7 +790,7 @@ def build_auth_router(
         },
     )
     @_limit(config.ratelimit_password_reset)
-    async def forgot_password(
+    def forgot_password(
         request: Request,
         response: Response,  # noqa: ARG001 — slowapi injects rate-limit headers
         body: ForgotPasswordRequest,
@@ -842,7 +842,7 @@ def build_auth_router(
 
     # ----- reset form (GET) -----------------------------------------
     @router.get("/reset/{token}", response_class=HTMLResponse)
-    async def reset_form(
+    def reset_form(
         request: Request,  # noqa: ARG001 — kept for symmetry with POST
         token: str,
         session: Session = Depends(get_session),
@@ -870,7 +870,7 @@ def build_auth_router(
 
     # ----- reset submit (POST) --------------------------------------
     @router.post("/reset/{token}", response_class=HTMLResponse)
-    async def reset_submit(
+    def reset_submit(
         request: Request,
         token: str,
         password: str = Form(..., min_length=8, max_length=128),
@@ -961,7 +961,7 @@ def build_auth_router(
             status.HTTP_401_UNAUTHORIZED: _UNAUTHORIZED_RESPONSE,
         },
     )
-    async def me(user: User = Depends(current_user)) -> UserPublic:
+    def me(user: User = Depends(current_user)) -> UserPublic:
         return UserPublic(id=str(user.id), email=user.email, name=user.name, status=user.status)
 
     return router

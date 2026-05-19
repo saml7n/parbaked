@@ -378,7 +378,7 @@ def build_admin_router(
     # ----- login form ------------------------------------------------
 
     @router.get("/login", response_class=HTMLResponse)
-    async def login_form() -> HTMLResponse:
+    def login_form() -> HTMLResponse:
         csrf = _mint_csrf()
         # Mode gate is exclusively admin_email — NOT email_enabled.
         # email_enabled is True whenever any transport is configured
@@ -397,7 +397,7 @@ def build_admin_router(
 
     @router.post("/login")
     @_limit(config.ratelimit_admin_login)
-    async def login_submit(
+    def login_submit(
         request: Request,
         csrf_token: str = Form(..., alias="_csrf"),
         password: str | None = Form(default=None),
@@ -425,12 +425,22 @@ def build_admin_router(
                 signin_url = (
                     f"{config.app_url.rstrip('/')}{prefix}/signin/{token}"
                 )
-                safe_send(email, templates.admin_signin(signin_url, config))
+                # ``safe_send`` returns False when the transport raises
+                # (Resend 403, bad key, network blip). Without threading
+                # that return value through, the audit log would record
+                # ``success=True`` on a request where no email ever left
+                # the building — invisible to the operator reading logs
+                # later (#206 item 4). Mirrors the email_sent shape the
+                # signup endpoint records for #88. Note: the user-facing
+                # response is unchanged ("If that's the admin address, a
+                # sign-in link is on its way.") — no enumeration. The
+                # real outcome lives in the audit event.
+                sent = safe_send(email, templates.admin_signin(signin_url, config))
                 log_event(
                     "admin.signin.request",
                     ip=ip,
-                    success=True,
-                    extra={"matched": True},
+                    success=sent,
+                    extra={"matched": True, "email_sent": sent},
                 )
             else:
                 # Don't leak which email is configured. Don't send a
@@ -480,7 +490,7 @@ def build_admin_router(
         return response
 
     @router.get("/signin/{token}")
-    async def signin(request: Request, token: str) -> Response:
+    def signin(request: Request, token: str) -> Response:
         """Land the admin from an emailed magic link (#130).
 
         Verifies the audience-scoped token, sets the admin session
@@ -522,7 +532,7 @@ def build_admin_router(
         return response
 
     @router.post("/logout")
-    async def logout(
+    def logout(
         request: Request,
         csrf_token: str = Form(..., alias="_csrf"),
         session_cookie: str | None = Cookie(default=None, alias=_COOKIE_NAME),
@@ -549,7 +559,7 @@ def build_admin_router(
         return response
 
     @router.get("", response_class=HTMLResponse, dependencies=[Depends(_require_admin)])
-    async def dashboard(session: Session = Depends(get_session)) -> HTMLResponse:
+    def dashboard(session: Session = Depends(get_session)) -> HTMLResponse:
         csrf = _mint_csrf()
         all_users = list(session.exec(select(User).order_by(User.created_at.desc())).all())
         # Unverified signups are deliberately hidden — they haven't proven they
@@ -626,7 +636,7 @@ def build_admin_router(
         return response
 
     @router.post("/{user_id}/approve", dependencies=[Depends(_require_admin)])
-    async def approve(
+    def approve(
         request: Request,
         user_id: UUID,
         csrf_token: str = Form(..., alias="_csrf"),
@@ -644,7 +654,7 @@ def build_admin_router(
         return RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
 
     @router.post("/{user_id}/reject", dependencies=[Depends(_require_admin)])
-    async def reject(
+    def reject(
         request: Request,
         user_id: UUID,
         csrf_token: str = Form(..., alias="_csrf"),

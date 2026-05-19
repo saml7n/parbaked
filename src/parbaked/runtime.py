@@ -60,17 +60,21 @@ def _get_active() -> Parbaked:
     return _active
 
 
-async def current_user(
+def current_user(
     creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
 ) -> User:
     """FastAPI dependency for the authenticated active user.
 
     Late-binds to the active Parbaked instance so route files can import
     this at module load — before ``create_app()`` has run.
+
+    Plain ``def`` (not ``async def``) — none of the underlying work
+    awaits. FastAPI routes sync dependencies through the threadpool so
+    the bcrypt / DB calls don't stall the event loop (#206).
     """
     pb = _get_active()
     with Session(pb.engine) as session:
-        return await pb.current_user(creds=creds, session=session)
+        return pb.current_user(creds=creds, session=session)
 
 
 def get_session():

@@ -410,3 +410,98 @@ def test_admin_signin_cli_errors_when_no_secret_configured(
     result = runner.invoke(cli_app, ["admin", "signin"])
     assert result.exit_code == 1
     assert "secret" in result.output.lower()
+
+
+# -------------------- audit-event accuracy (#206 item 4) --------------------
+
+
+class _FailingTransport:
+    """Stand-in for Resend 403 / bad API key / network blip — raises every send."""
+
+    def send(self, message) -> None:  # noqa: ARG002
+        raise RuntimeError("simulated transport failure")
+
+
+def _audit_records(caplog) -> list[dict]:
+    """Return one flat dict per ``parbaked.audit`` LogRecord."""
+    return [rec.__dict__ for rec in caplog.records if rec.name == "parbaked.audit"]
+
+
+def test_admin_signin_request_audit_records_success_when_email_actually_sends(
+    email_mode_app, caplog
+) -> None:
+    """The audit event must mirror what ``safe_send`` returned.
+
+    On a working transport (ConsoleEmail in this fixture) the send
+    succeeds, so the audit record carries ``success=True`` and
+    ``email_sent=True``. Mirrors the parity the forgot-password
+    endpoint already had — #206 item 4.
+    """
+    import logging
+
+    client, _, _ = email_mode_app
+    client.get("/auth/admin/login")
+    with caplog.at_level(logging.INFO, logger="parbaked.audit"):
+        r = client.post(
+            "/auth/admin/login",
+            data={"email": "ops@example.com", "_csrf": _csrf(client)},
+            follow_redirects=False,
+        )
+    assert r.status_code == 200
+    requests = [
+        rec for rec in _audit_records(caplog) if rec.get("event") == "admin.signin.request"
+    ]
+    assert len(requests) == 1, _audit_records(caplog)
+    assert requests[0]["success"] is True
+    assert requests[0].get("matched") is True
+    assert requests[0].get("email_sent") is True
+
+
+def test_admin_signin_request_audit_records_failure_when_transport_breaks(
+    tmp_path: Path, caplog
+) -> None:
+    """When ``safe_send`` returns False (Resend 403, bad key, etc.) the
+    audit event must record ``success=False`` and ``email_sent=False``.
+
+    Pre-fix, the call site hardcoded ``success=True`` — an operator
+    reading audit logs would see "request succeeded" for a request
+    where no email left the building. The user-facing response
+    intentionally stays the same generic "If that's the admin
+    address..." line to preserve no-enumeration (#206 item 4).
+    """
+    import logging
+
+    config = ParbakedConfig(
+        admin_email="ops@example.com",
+        app_url="http://testserver",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+    )
+    app = FastAPI()
+    Parbaked(
+        app,
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="x",
+        email=_FailingTransport(),
+        banner=False,
+    )
+    client = TestClient(app)
+    client.get("/auth/admin/login")
+    with caplog.at_level(logging.INFO, logger="parbaked.audit"):
+        r = client.post(
+            "/auth/admin/login",
+            data={"email": "ops@example.com", "_csrf": _csrf(client)},
+            follow_redirects=False,
+        )
+    # User-facing response is unchanged (no enumeration).
+    assert r.status_code == 200
+    assert "sign-in link is on its way" in r.text.lower()
+    requests = [
+        rec for rec in _audit_records(caplog) if rec.get("event") == "admin.signin.request"
+    ]
+    assert len(requests) == 1, _audit_records(caplog)
+    assert requests[0]["success"] is False
+    assert requests[0].get("matched") is True
+    assert requests[0].get("email_sent") is False
