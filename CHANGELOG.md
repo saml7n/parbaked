@@ -10,6 +10,20 @@ promises a CHANGELOG migration recipe for every breaking change.
 ## [Unreleased]
 
 ### Added
+
+### Changed
+
+### Fixed
+
+## [1.3.1a1] — 2026-05-20
+
+First alpha on the 1.3.1 patch line. Six PRs land here, closing #335,
+#360, and #361 and partially advancing the #318 CLI Unix-convention
+sweep (three sub-PRs: `-h` + `--install-completion`, `--json` on
+`users list/show`, and `parbaked completions <shell>` subcommand). See
+per-issue detail in the lists below.
+
+### Added
 - **`-h` shortcut for `--help`** (#318 partial): the de-facto Unix
   convention (git, docker, fly, uv, gh) now works on parbaked too —
   `parbaked -h`, `parbaked users -h`, etc.
