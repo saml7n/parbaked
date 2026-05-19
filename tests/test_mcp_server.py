@@ -338,6 +338,169 @@ def test_add_model_accepts_real_annotations(tmp_path: Path) -> None:
     assert "tags: list[int]" in body
 
 
+# -------------------- add_model (#301: import hygiene) --------------------
+
+
+def _load_models_module(models_py: Path):
+    """Import models.py from disk as a one-off module, returning either
+    the loaded module or the exception raised on load. Used to assert
+    the file the tool wrote actually boots — string-matching the body
+    isn't enough, because the bug in #301 was that ``class
+    Note(SQLModel, ...)`` references names that don't resolve at import
+    time.
+
+    SQLModel registers each ``table=True`` class on a process-wide
+    metadata object, so the same class name across two tests would
+    collide with ``InvalidRequestError("Table 'foo' is already
+    defined")``. We give every load a fresh ``SQLModel.metadata`` so
+    successive tests don't trip over each other's tables."""
+    import importlib.util
+    import uuid as _uuid
+
+    import sqlalchemy as _sa
+    import sqlmodel as _sqlmodel
+
+    saved_metadata = _sqlmodel.SQLModel.metadata
+    _sqlmodel.SQLModel.metadata = _sa.MetaData()
+    try:
+        module_name = f"parbaked_test_models_{_uuid.uuid4().hex}"
+        spec = importlib.util.spec_from_file_location(module_name, models_py)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(module)
+        except Exception as exc:  # noqa: BLE001 — surfacing the load error is the point
+            return exc
+        return module
+    finally:
+        _sqlmodel.SQLModel.metadata = saved_metadata
+
+
+def test_add_model_writes_importable_file_on_empty_project(tmp_path: Path) -> None:
+    """#301: ``tool_add_model`` on a fresh project used to write a
+    ``models.py`` whose class body referenced ``SQLModel`` / ``Field`` /
+    ``UUID`` without ever importing them — the only mentions of those
+    names lived in the commented example block. The dev server reload
+    then crashed with ``NameError: name 'SQLModel' is not defined``.
+    Pin that the freshly written file actually loads."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Foo", {"body": "str"})
+    assert result["ok"] is True
+    models_py = Path(result["file"])
+    loaded = _load_models_module(models_py)
+    assert not isinstance(loaded, Exception), (
+        f"models.py failed to import: {loaded!r}\n--- file ---\n{models_py.read_text()}"
+    )
+    # And the class is actually present on the module.
+    assert hasattr(loaded, "Foo")
+
+
+def test_add_model_writes_importable_file_when_starter_template_present(
+    tmp_path: Path,
+) -> None:
+    """The starter scaffold seeds ``models.py`` with a *commented-out*
+    example block that contains the strings ``from sqlmodel import ...``
+    and ``UUID`` — the prior string-match check matched those comments
+    and skipped emitting the real imports. Replicate the starter file
+    and confirm the AST-based check sees no real imports and adds
+    them."""
+    (tmp_path / "parbaked.toml").write_text("")
+    (tmp_path / "models.py").write_text(
+        '"""Your app\'s SQLModel tables go here. See AGENTS.md."""\n'
+        "\n"
+        "# Example — uncomment and edit:\n"
+        "#\n"
+        "# from uuid import UUID\n"
+        "# from sqlmodel import Field, SQLModel\n"
+        "#\n"
+        "# class Note(SQLModel, table=True):\n"
+        "#     id: int | None = Field(default=None, primary_key=True)\n"
+        "#     user_id: UUID = Field(foreign_key=\"users.id\")\n"
+        "#     body: str\n"
+    )
+    result = mcp.tool_add_model("Note", {"body": "str", "pinned": "bool"})
+    assert result["ok"] is True
+    loaded = _load_models_module(Path(result["file"]))
+    assert not isinstance(loaded, Exception), (
+        f"models.py failed to import: {loaded!r}\n--- file ---\n"
+        f"{Path(result['file']).read_text()}"
+    )
+
+
+def test_add_model_does_not_duplicate_imports_on_second_call(tmp_path: Path) -> None:
+    """Calling ``tool_add_model`` twice on the same project must leave
+    each ``from sqlmodel import ...`` / ``from uuid import UUID`` line
+    present exactly once (#301 acceptance)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    first = mcp.tool_add_model("Note", {"body": "str"})
+    assert first["ok"] is True
+    second = mcp.tool_add_model("Tag", {"label": "str"})
+    assert second["ok"] is True
+    body = Path(second["file"]).read_text()
+    assert body.count("from sqlmodel import Field, SQLModel") == 1
+    assert body.count("from uuid import UUID") == 1
+    # And the file still loads.
+    loaded = _load_models_module(Path(second["file"]))
+    assert not isinstance(loaded, Exception), f"models.py failed to import: {loaded!r}"
+    assert hasattr(loaded, "Note")
+    assert hasattr(loaded, "Tag")
+
+
+def test_add_model_per_user_false_does_not_add_uuid_import(tmp_path: Path) -> None:
+    """A global table doesn't reference ``UUID`` — adding the import
+    would leave an unused-import lint failure in user code. Confirm the
+    AST-driven path keeps that discipline (#301)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model(
+        "FeatureFlag",
+        {"name": "str", "enabled": "bool"},
+        per_user=False,
+    )
+    assert result["ok"] is True
+    body = Path(result["file"]).read_text()
+    assert "from sqlmodel import Field, SQLModel" in body
+    assert "from uuid import UUID" not in body
+    # File still has to import cleanly.
+    loaded = _load_models_module(Path(result["file"]))
+    assert not isinstance(loaded, Exception), f"models.py failed to import: {loaded!r}"
+
+
+def test_add_model_preserves_existing_unrelated_imports(tmp_path: Path) -> None:
+    """If the user has already added their own imports to ``models.py``
+    (e.g. ``import datetime``), the tool must not strip or reorder them
+    when it adds the SQLModel imports above the new class block."""
+    (tmp_path / "parbaked.toml").write_text("")
+    (tmp_path / "models.py").write_text(
+        '"""my models."""\n'
+        "\n"
+        "import datetime\n"
+    )
+    result = mcp.tool_add_model("Note", {"created_at": "datetime.datetime"})
+    assert result["ok"] is True
+    body = Path(result["file"]).read_text()
+    assert "import datetime" in body
+    assert "from sqlmodel import Field, SQLModel" in body
+    assert "from uuid import UUID" in body
+
+
+def test_add_model_skips_sqlmodel_import_if_already_present(tmp_path: Path) -> None:
+    """Idempotency check on AST detection — if the user already wrote
+    ``from sqlmodel import Field, SQLModel`` themselves, the tool must
+    not append a second copy."""
+    (tmp_path / "parbaked.toml").write_text("")
+    (tmp_path / "models.py").write_text(
+        '"""my models."""\n'
+        "\n"
+        "from sqlmodel import Field, SQLModel\n"
+        "from uuid import UUID\n"
+    )
+    result = mcp.tool_add_model("Note", {"body": "str"})
+    assert result["ok"] is True
+    body = Path(result["file"]).read_text()
+    assert body.count("from sqlmodel import Field, SQLModel") == 1
+    assert body.count("from uuid import UUID") == 1
+
+
 # -------------------- users_list / users_approve --------------------
 
 
