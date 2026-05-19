@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json as _json
 from pathlib import Path
 
 import typer
 
-from parbaked.cli._console import error, info, success
+from parbaked.cli._console import console, error, info, success
 from parbaked.email._http import HTTPEmailError, post_json
 from parbaked.email.base import EmailMessage
 
@@ -141,3 +142,82 @@ def test(
         raise typer.Exit(1) from exc
 
     success(f"sent. Check {recipient}'s inbox.")
+
+
+@email_app.command("status")
+def status(
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit the same JSON structure the MCP tool returns.",
+    ),
+) -> None:
+    """Report the current email transport, sender, and key state.
+
+    Mirrors the MCP ``email_setup_status`` tool so the agent surface
+    and the human CLI surface answer the same question with the same
+    data sources. The default output is a human-readable summary;
+    ``--json`` emits the exact dict the MCP tool returns — useful for
+    piping into ``jq`` or letting an agent parse the output of a CLI
+    invocation.
+
+    Never prints the Resend API key value, only whether one is
+    configured — admin tooling that prints secrets is how secrets
+    end up in shell history.
+    """
+    if not Path("parbaked.toml").exists():
+        error(
+            "No parbaked.toml found. Run `parbaked email status` at your project root."
+        )
+        raise typer.Exit(1)
+
+    from parbaked.cli._db import load_config
+    from parbaked.operations.email_status import email_status_dict, get_email_status
+
+    config = load_config()
+
+    if as_json:
+        # The MCP tool returns the same dict — keep them lockstep so a
+        # consumer can swap between the surfaces freely. Use plain
+        # ``print`` rather than ``console.print`` so rich's terminal-
+        # width line-wrapping doesn't break ``parbaked email status
+        # --json | jq`` (the wrapping inserts newlines mid-string and
+        # breaks JSON parsing on narrow terminals / CI).
+        print(_json.dumps(email_status_dict(config), indent=2))
+        return
+
+    status = get_email_status(config)
+
+    # ``markup=False`` because user-supplied values (mail_from with
+    # angle brackets, etc.) must not be parsed as rich markup.
+    def _row(label: str, value: str) -> None:
+        console.print(f"{label:18s}{value}", markup=False, highlight=False)
+
+    _row("Mode:", "enabled" if status.enabled else "disabled")
+    _row("Transport:", status.transport)
+    if status.sender is not None:
+        sender_display = status.sender
+        if status.sandbox_sender:
+            sender_display += "  (Resend sandbox)"
+        _row("From:", sender_display)
+    if status.admin_email:
+        _row("Admin email:", str(status.admin_email))
+    _row("Resend key:", "configured" if status.key_configured else "not set")
+
+    # Next-step hint per mode — the single most useful field for a
+    # vibe-coding operator wondering "why isn't my email working?"
+    info("")
+    if not status.enabled:
+        info("Dashboard-only mode. Run `parbaked email setup` to enable real email.")
+    elif status.mode == "console":
+        info(
+            "Emails print to stdout (no Resend key). "
+            "Run `parbaked email setup` for real delivery."
+        )
+    elif status.sandbox_sender:
+        info(
+            "Resend sandbox sender — only delivers to your Resend account owner. "
+            "Verify a domain at resend.com/domains and set PARBAKED_MAIL_FROM."
+        )
+    else:
+        success("Email is configured for real delivery.")

@@ -943,34 +943,18 @@ def tool_eject(
 
 
 def tool_email_setup_status() -> dict[str, Any]:
-    """Report whether Resend is configured and which email mode is active."""
+    """Report whether Resend is configured and which email mode is active.
+
+    Delegates to :func:`parbaked.operations.email_status.email_status_dict`
+    so this surface and the CLI's ``parbaked email status`` command
+    return the exact same shape (#338).
+    """
     if not _in_parbaked_project():
         return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
     from parbaked.cli._db import load_config
+    from parbaked.operations.email_status import email_status_dict
 
-    config = load_config()
-    if not config.email_enabled:
-        return {
-            "ok": True,
-            "mode": "disabled",
-            "detail": (
-                "Dashboard-only mode (no resend_key, no admin_email). Users "
-                "land in pending immediately; admin triages via /auth/admin."
-            ),
-        }
-    if config.resend_key:
-        return {
-            "ok": True,
-            "mode": "resend",
-            "from": config.effective_mail_from(),
-            "admin_email": config.admin_email,
-        }
-    return {
-        "ok": True,
-        "mode": "console",
-        "admin_email": config.admin_email,
-        "detail": "Emails print to stdout. Set PARBAKED_RESEND_KEY for real delivery.",
-    }
+    return email_status_dict(load_config())
 
 
 def tool_deploy_status() -> dict[str, Any]:
