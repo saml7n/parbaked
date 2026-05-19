@@ -73,6 +73,41 @@ app = typer.Typer(
 )
 
 
+def _version_callback(value: bool) -> None:
+    """Print the parbaked version and exit when ``--version`` / ``-V`` is passed.
+
+    Wired as an eager typer ``Option`` callback so it fires before any
+    subcommand parsing — ``parbaked --version`` shouldn't require a
+    project on disk, a DB, or any other context the subcommands assume.
+
+    The existing ``parbaked version`` subcommand stays (it's free to grow
+    extra context like python version / install path later); this flag
+    just prints the bare version string for parity with ``git``,
+    ``python``, ``uv``, ``ruff``, etc. (#317).
+    """
+    if value:
+        typer.echo(f"parbaked {__version__}")
+        raise typer.Exit()
+
+
+@app.callback()
+def _root_callback(
+    version: bool = typer.Option(  # noqa: ARG001 — consumed by the callback
+        None,
+        "--version",
+        "-V",
+        callback=_version_callback,
+        is_eager=True,
+        help="Show the parbaked version and exit.",
+    ),
+) -> None:
+    """Top-level options for ``parbaked``.
+
+    Exists solely so typer registers ``--version`` / ``-V`` as a
+    root-level flag (#317). Subcommands are dispatched as before.
+    """
+
+
 # --------------------------------------------------------------------- helpers
 # (defined before commands so the decorated functions below can reference them
 # without forward-declaration acrobatics)
