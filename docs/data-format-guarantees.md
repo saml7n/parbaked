@@ -64,7 +64,7 @@ The `users` table is part of parbaked's public API.
 | Column | Type | Stable? | Notes |
 |---|---|---|---|
 | `id` | TEXT (UUID, primary key) | ✓ stable | Used as `users.id` foreign-key target by side-tables. |
-| `email` | TEXT (unique, indexed) | ✓ stable | Case-sensitive at the DB; the auth flow lower-cases on lookup. |
+| `email` | TEXT (unique index `COLLATE NOCASE` on SQLite, v1.3+) | ✓ stable | Case-insensitive uniqueness enforced at the DB on SQLite via the `ix_users_email` unique index's `COLLATE NOCASE` clause (migration 0003). The auth flow still lower-cases at signup so stored values are canonical; the collation is defence-in-depth for any future write path that bypasses the service layer. On Postgres deployments (via `parbaked eject`) the equivalent is `citext` or a `CREATE UNIQUE INDEX ... ON users (lower(email))` — the eject DDL omits the collation clause because `NOCASE` is SQLite-only. |
 | `name` | TEXT | ✓ stable | User-provided display name. |
 | `password_hash` | TEXT | ✓ stable | bcrypt; see above. May be an empty string on DBs upgraded from v1.2 — placeholder rows from the legacy claim flow retired in #130 are kept verbatim per the additive stability contract. Fresh v1.3+ users always have a real hash. |
 | `status` | TEXT enum | ⚠ evolving values | Current values: `pending`, `active`, `rejected`. May gain values on major-version bumps. |

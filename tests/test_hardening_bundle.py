@@ -254,6 +254,58 @@ def test_max_body_bytes_is_8kb() -> None:
     assert MAX_BODY_BYTES == 8 * 1024
 
 
+def test_max_body_kb_config_widens_the_cap(tmp_path: Path) -> None:
+    """``config.max_body_kb`` lets consumer routes accept larger payloads
+    without ejecting (#261 item 4). A 16KB body fits under a 64KB cap.
+    """
+    config = ParbakedConfig(
+        app_name="Test",
+        app_url="http://testserver",
+        admin_email="admin@example.com",
+        jwt_secret="test-jwt-secret-at-least-32-bytes-long",
+        approval_token_secret="test-approval-secret-at-least-32-bytes-long",
+        max_body_kb=64,
+    )
+    app = FastAPI()
+    Parbaked(
+        app,
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'wide.db'}",
+        admin_password="testadminpass",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+
+    @app.post("/consumer/notes")
+    async def notes(body: dict) -> dict:
+        return {"received": len(body.get("text", ""))}
+
+    client = TestClient(app)
+
+    # 16KB body is rejected at the default 8KB cap but accepted at 64KB.
+    r = client.post("/consumer/notes", json={"text": "x" * (16 * 1024)})
+    assert r.status_code == 200, r.text
+
+    # 128KB still exceeds the 64KB cap — middleware still active.
+    r2 = client.post("/consumer/notes", json={"text": "x" * (128 * 1024)})
+    assert r2.status_code == 413
+
+
+def test_max_body_kb_default_is_8(tmp_path: Path) -> None:
+    """Default knob value matches the historical hard-coded cap so existing
+    deployments behave identically without setting the field.
+    """
+    config = ParbakedConfig(
+        app_name="Test",
+        app_url="http://testserver",
+        admin_email="admin@example.com",
+        jwt_secret="test-jwt-secret-at-least-32-bytes-long",
+        approval_token_secret="test-approval-secret-at-least-32-bytes-long",
+    )
+    assert config.max_body_kb == 8
+
+
 # ---------------------------------------------------------------------------
 # 3. Admin-login per-route rate limit
 # ---------------------------------------------------------------------------

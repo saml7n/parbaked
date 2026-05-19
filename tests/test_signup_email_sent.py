@@ -123,6 +123,13 @@ def test_signup_queues_verify_email_via_background_tasks(
     TestClient awaits BackgroundTasks before returning so the wall-clock
     timing comparison doesn't differentiate — instead structurally assert
     ``add_task`` is invoked with the send fn.
+
+    Under #261 item 2 the service no longer takes a ``BackgroundTasks``
+    parameter; it returns a ``send_verify_email`` callable that the route
+    hands to ``add_task``. The closure ultimately invokes
+    ``service.safe_send``, so we spy on both — ``add_task`` must be
+    called exactly once for signup and ``safe_send`` must run via that
+    background task.
     """
     from fastapi import BackgroundTasks
 
@@ -137,6 +144,15 @@ def test_signup_queues_verify_email_via_background_tasks(
 
     monkeypatch.setattr(BackgroundTasks, "add_task", tracking_add_task)
 
+    safe_send_calls: list[tuple[object, object]] = []
+    real_safe_send = service_module.safe_send
+
+    def tracking_safe_send(transport, message):
+        safe_send_calls.append((transport, message))
+        return real_safe_send(transport, message)
+
+    monkeypatch.setattr(service_module, "safe_send", tracking_safe_send)
+
     client, _ = app_with_console
     r = client.post(
         "/auth/signup",
@@ -144,12 +160,15 @@ def test_signup_queues_verify_email_via_background_tasks(
     )
     assert r.status_code == 201, r.text
 
-    safe_send_dispatches = [
-        c for c in add_task_calls if c[0] is service_module.safe_send
-    ]
-    assert len(safe_send_dispatches) == 1, (
-        f"verify-email send must be queued via BackgroundTasks. "
+    assert len(add_task_calls) == 1, (
+        f"verify-email send must be queued via BackgroundTasks exactly once. "
         f"add_task calls: {add_task_calls}"
+    )
+    # The closure passed to add_task must, when invoked by TestClient's
+    # post-response background-task loop, drive into safe_send.
+    assert len(safe_send_calls) == 1, (
+        f"backgrounded callable must invoke safe_send. "
+        f"safe_send calls: {safe_send_calls}"
     )
 
 

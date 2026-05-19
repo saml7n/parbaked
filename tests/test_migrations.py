@@ -261,6 +261,133 @@ def test_fresh_v13_db_has_no_is_admin_column(tmp_path: Path) -> None:
     assert "is_admin" not in cols
 
 
+# -------------------- 0003: email lowercase + COLLATE NOCASE (#261) --------------------
+
+
+def test_v12_db_with_mixed_case_emails_is_lowercased_on_upgrade(tmp_path: Path) -> None:
+    """Pre-#164 deployments may have stored mixed-case emails. Migration
+    _003 lower-cases them so the new ``COLLATE NOCASE`` index doesn't
+    collide on existing data.
+    """
+    db_path = tmp_path / "parbaked.db"
+    engine = create_engine(f"sqlite:///{db_path}")
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE users ("
+            " id VARCHAR PRIMARY KEY,"
+            " email VARCHAR UNIQUE NOT NULL,"
+            " name VARCHAR NOT NULL,"
+            " password_hash VARCHAR NOT NULL,"
+            " status VARCHAR NOT NULL,"
+            " email_verified_at TIMESTAMP,"
+            " created_at TIMESTAMP NOT NULL,"
+            " approved_at TIMESTAMP)"
+        ))
+        conn.execute(text(
+            "INSERT INTO users (id, email, name, password_hash, status, "
+            "created_at) VALUES "
+            "('u1', 'Foo@Example.COM', 'Foo', 'h', 'active', '2026-01-01'),"
+            "('u2', 'bar@example.com', 'Bar', 'h', 'active', '2026-01-02')"
+        ))
+
+    apply_migrations(engine)
+
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text("SELECT id, email FROM users ORDER BY id")
+        ).fetchall()
+    assert [tuple(r) for r in rows] == [
+        ("u1", "foo@example.com"),  # lower-cased
+        ("u2", "bar@example.com"),  # already lower — unchanged
+    ]
+
+
+def test_email_index_uses_collate_nocase_on_fresh_db(tmp_path: Path) -> None:
+    """A fresh v1.3+ DB has the ``ix_users_email`` unique index built
+    with ``COLLATE NOCASE`` (#261 item 5). ``create_all`` ships the
+    vanilla index; the runner's fresh-DB post-create step calls
+    migration _003 to rebuild it with the collation clause. We avoid
+    putting the collation on the SQLModel column itself because that
+    leaks ``COLLATE "NOCASE"`` into the Postgres-compatible eject DDL
+    (#165), where Postgres rejects the SQLite-only collation name.
+    """
+    pb = _build(tmp_path)
+    with pb.engine.connect() as conn:
+        row = conn.execute(text(
+            "SELECT sql FROM sqlite_master "
+            "WHERE type='index' AND name='ix_users_email'"
+        )).first()
+    assert row is not None, "ix_users_email must exist on fresh DBs"
+    assert "COLLATE NOCASE" in row[0].upper(), (
+        f"ix_users_email must use COLLATE NOCASE on fresh DBs, got: {row[0]!r}"
+    )
+
+
+def test_email_index_uses_collate_nocase_on_upgraded_db(tmp_path: Path) -> None:
+    """An upgraded DB (column was created without collation on a pre-#261
+    boot) gets the case-insensitivity via the ``COLLATE NOCASE`` index
+    that migration _003 builds. The index-level clause is what the SQL
+    text exposes — the column-level clause used by fresh DBs achieves
+    the same effect via SQLite's per-column collation.
+    """
+    db_path = tmp_path / "parbaked.db"
+    engine = create_engine(f"sqlite:///{db_path}")
+    # Mimic a pre-#261 DB shape: no column-level collation, vanilla unique index.
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE users ("
+            " id VARCHAR PRIMARY KEY,"
+            " email VARCHAR UNIQUE NOT NULL,"
+            " name VARCHAR NOT NULL,"
+            " password_hash VARCHAR NOT NULL,"
+            " status VARCHAR NOT NULL,"
+            " email_verified_at TIMESTAMP,"
+            " created_at TIMESTAMP NOT NULL,"
+            " approved_at TIMESTAMP,"
+            " revoked_at TIMESTAMP)"
+        ))
+        conn.execute(text("CREATE UNIQUE INDEX ix_users_email ON users (email)"))
+
+    apply_migrations(engine)
+
+    with engine.connect() as conn:
+        row = conn.execute(text(
+            "SELECT sql FROM sqlite_master "
+            "WHERE type='index' AND name='ix_users_email'"
+        )).first()
+    assert row is not None, "ix_users_email must survive the migration"
+    assert "COLLATE NOCASE" in row[0].upper(), (
+        f"upgraded ix_users_email must use COLLATE NOCASE, got: {row[0]!r}"
+    )
+
+
+def test_collate_nocase_index_rejects_case_variant_inserts(tmp_path: Path) -> None:
+    """The whole point of #261 item 5: a future direct write bypassing
+    ``signup_user`` cannot create a case-variant duplicate. The DB
+    rejects it under the ``COLLATE NOCASE`` index.
+    """
+    import sqlalchemy.exc
+
+    pb = _build(tmp_path)
+    with pb.engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO users (id, email, name, password_hash, status, created_at) "
+            "VALUES ('u1', 'foo@example.com', 'F', 'h', 'pending', '2026-01-01')"
+        ))
+
+    # A direct insert with mixed case must fail the unique-COLLATE-NOCASE
+    # index — not be silently accepted as a separate row that the
+    # service-layer lookup can't find.
+    with (
+        pytest.raises(sqlalchemy.exc.IntegrityError),
+        pb.engine.begin() as conn,
+    ):
+        conn.execute(text(
+            "INSERT INTO users (id, email, name, password_hash, status, created_at) "
+            "VALUES ('u2', 'FOO@Example.com', 'F2', 'h', 'pending', '2026-01-02')"
+        ))
+
+
 # -------------------- parbaked admin migrate CLI --------------------
 
 

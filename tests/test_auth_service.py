@@ -13,7 +13,6 @@ from io import StringIO
 from pathlib import Path
 
 import pytest
-from fastapi import BackgroundTasks
 from sqlmodel import Session, SQLModel
 
 from parbaked import ParbakedConfig
@@ -64,11 +63,10 @@ def test_signup_user_creates_pending_user_and_fires_hook(pb) -> None:
     hooks = Hooks(on_signup=lambda u: fired.append(u.email))
 
     with Session(instance.engine) as s:
-        user, reported_status, email_sent = signup_user(
+        user, reported_status, email_sent, send_verify_email = signup_user(
             "newbie@example.com", "Newbie", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=hooks,
-            background_tasks=BackgroundTasks(),
             verify_url_prefix="/auth",
         )
 
@@ -76,17 +74,17 @@ def test_signup_user_creates_pending_user_and_fires_hook(pb) -> None:
     assert user.status == UserStatus.pending
     assert reported_status == UserStatus.pending
     assert email_sent is True  # email mode is on in this fixture
+    assert send_verify_email is not None  # fresh signup yields a dispatchable
     assert fired == ["newbie@example.com"]
 
 
 def test_signup_user_lowercases_email(pb) -> None:
     instance, config = pb
     with Session(instance.engine) as s:
-        user, _, _ = signup_user(
+        user, _, _, _ = signup_user(
             "MixedCase@Example.COM", "X", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
-            background_tasks=BackgroundTasks(),
             verify_url_prefix="/auth",
         )
     assert user.email == "mixedcase@example.com"
@@ -98,11 +96,10 @@ def test_signup_user_duplicate_returns_existing_user_with_pending_status(pb) -> 
     """
     instance, config = pb
     with Session(instance.engine) as s:
-        first, _, _ = signup_user(
+        first, _, _, _ = signup_user(
             "twice@example.com", "X", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
-            background_tasks=BackgroundTasks(),
             verify_url_prefix="/auth",
         )
         first_id = first.id
@@ -113,11 +110,10 @@ def test_signup_user_duplicate_returns_existing_user_with_pending_status(pb) -> 
         s.commit()
 
     with Session(instance.engine) as s:
-        user, reported_status, email_sent = signup_user(
+        user, reported_status, email_sent, send_verify_email = signup_user(
             "twice@example.com", "Y", "differentpassword",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
-            background_tasks=BackgroundTasks(),
             verify_url_prefix="/auth",
         )
         user_id = user.id
@@ -125,6 +121,9 @@ def test_signup_user_duplicate_returns_existing_user_with_pending_status(pb) -> 
     assert user_id == first_id
     assert reported_status == UserStatus.pending  # NOT active
     assert email_sent is True
+    # Duplicate branch must NOT re-mail the existing user — that would
+    # let an attacker spam any registered address by probing signup.
+    assert send_verify_email is None
 
 
 def test_signup_user_oversize_password_raises_422(pb) -> None:
@@ -137,10 +136,44 @@ def test_signup_user_oversize_password_raises_422(pb) -> None:
             "too-long@example.com", "X", "a" * 73,
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
-            background_tasks=BackgroundTasks(),
             verify_url_prefix="/auth",
         )
     assert exc_info.value.status_code == 422
+
+
+def test_signup_user_does_not_dispatch_email_inline(pb, monkeypatch) -> None:
+    """The service must construct the verify-email callable but NOT fire it
+    inside ``signup_user`` — the caller (HTTP / CLI / MCP) decides whether to
+    background the dispatch or run it synchronously (#261 item 2).
+    """
+    from parbaked.auth import service as service_module
+
+    safe_send_calls: list[tuple[object, object]] = []
+    real = service_module.safe_send
+
+    def spy(transport, message):
+        safe_send_calls.append((transport, message))
+        return real(transport, message)
+
+    monkeypatch.setattr(service_module, "safe_send", spy)
+
+    instance, config = pb
+    with Session(instance.engine) as s:
+        _user, _status, _email_sent, send_verify_email = signup_user(
+            "deferred@example.com", "D", "correcthorsebatterystaple",
+            session=s, config=config, email_transport=instance.email,
+            templates=Templates(), hooks=Hooks(),
+            verify_url_prefix="/auth",
+        )
+
+    # No safe_send invocation during signup itself.
+    assert safe_send_calls == []
+    # The returned callable is what drives the send when the caller fires
+    # it — CLI / MCP would call it synchronously, HTTP routes hand it to
+    # BackgroundTasks.add_task.
+    assert send_verify_email is not None
+    send_verify_email()
+    assert len(safe_send_calls) == 1
 
 
 def test_signup_user_in_no_email_mode_marks_verified_and_reports_email_sent_false(
@@ -167,16 +200,17 @@ def test_signup_user_in_no_email_mode_marks_verified_and_reports_email_sent_fals
     assert config.email_enabled is False
 
     with Session(instance.engine) as s:
-        user, _, email_sent = signup_user(
+        user, _, email_sent, send_verify_email = signup_user(
             "no-email@example.com", "X", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
-            background_tasks=BackgroundTasks(),
             verify_url_prefix="/auth",
         )
 
     assert email_sent is False
     assert user.email_verified_at is not None  # auto-verified in no-email mode
+    # No-email mode skips the verify-email dispatch entirely.
+    assert send_verify_email is None
 
 
 # -------------------- verify_email --------------------
@@ -188,11 +222,10 @@ def test_verify_email_marks_user_verified_and_fires_hook(pb) -> None:
     hooks = Hooks(on_verify=lambda u: fired.append(u.email))
 
     with Session(instance.engine) as s:
-        user, _, _ = signup_user(
+        user, _, _, _ = signup_user(
             "v@example.com", "V", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
-            background_tasks=BackgroundTasks(),
             verify_url_prefix="/auth",
         )
         user_id = user.id
@@ -218,11 +251,10 @@ def test_verify_email_marks_user_verified_and_fires_hook(pb) -> None:
 def test_verify_email_already_verified_is_idempotent(pb) -> None:
     instance, config = pb
     with Session(instance.engine) as s:
-        user, _, _ = signup_user(
+        user, _, _, _ = signup_user(
             "v2@example.com", "V", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
-            background_tasks=BackgroundTasks(),
             verify_url_prefix="/auth",
         )
         user_id = user.id
@@ -261,11 +293,10 @@ def _signup_and_approve(pb, email: str) -> None:
     """Helper: create a user via service and mark them active."""
     instance, config = pb
     with Session(instance.engine) as s:
-        user, _, _ = signup_user(
+        user, _, _, _ = signup_user(
             email, "X", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
-            background_tasks=BackgroundTasks(),
             verify_url_prefix="/auth",
         )
         u = s.get(User, user.id)
@@ -325,7 +356,6 @@ def test_authenticate_user_unverified_raises_403_with_actionable_detail(pb) -> N
             "pending@example.com", "X", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
-            background_tasks=BackgroundTasks(),
             verify_url_prefix="/auth",
         )
 
@@ -350,11 +380,10 @@ def test_authenticate_user_pending_and_rejected_share_generic_message(pb) -> Non
 
     # Create a pending+verified user
     with Session(instance.engine) as s:
-        user, _, _ = signup_user(
+        user, _, _, _ = signup_user(
             "still-pending@example.com", "X", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
-            background_tasks=BackgroundTasks(),
             verify_url_prefix="/auth",
         )
         u = s.get(User, user.id)

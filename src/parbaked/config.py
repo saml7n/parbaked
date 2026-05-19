@@ -532,6 +532,22 @@ class ParbakedConfig(BaseSettings):
         description="Default per-IP limit applied to all parbaked routes",
     )
 
+    # ---- Body size limit ------------------------------------------------
+    max_body_kb: int = Field(
+        default=8,
+        ge=1,
+        description=(
+            "Cap on the declared Content-Length for POST/PUT/PATCH "
+            "requests, in kilobytes (#167, #261). 8KB is comfortable for "
+            "parbaked's own auth payloads (longest legit body is ~1KB). "
+            "Bump this if your consumer routes accept larger user "
+            "content (image uploads, long markdown bodies, CSV imports) "
+            "— for image-size uploads, prefer scoping the middleware "
+            "off those routes or using a presigned-URL pattern, since "
+            "8KB → many MB is a much wider DoS surface."
+        ),
+    )
+
     def effective_approval_secret(self) -> str:
         """Return the secret used to sign approval tokens (fallback chain)."""
         return self.approval_token_secret or self.jwt_secret
