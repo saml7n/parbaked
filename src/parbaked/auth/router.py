@@ -27,6 +27,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from parbaked._clientip import client_ip
+from parbaked._form_css import _FORM_CSS
 from parbaked.auth.deps import make_current_user
 from parbaked.auth.jwt import create_jwt
 from parbaked.auth.models import User, UserStatus
@@ -186,29 +187,17 @@ _FORBIDDEN_RESPONSE = {
     "description": "Authenticated but the account is not eligible.",
     "model": ErrorResponse,
 }
-_RESET_FORM_HTML = """\
+_RESET_FORM_HTML = (
+    """\
 <!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <title>Reset your password</title>
 <style>
-  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-          background: #f6f7f9; color: #111; margin: 0; padding: 0;
-          min-height: 100vh; display: flex; align-items: center;
-          justify-content: center; }}
-  .card {{ background: white; padding: 32px; border-radius: 8px;
-           border: 1px solid #e5e7eb; max-width: 360px; width: 100%; }}
-  h1 {{ margin: 0 0 6px 0; font-size: 18px; }}
-  .sub {{ margin: 0 0 24px 0; font-size: 13px; color: #6b7280; }}
-  label {{ display: block; font-size: 13px; margin-bottom: 4px;
-           margin-top: 12px; color: #374151; }}
-  input {{ width: 100%; padding: 10px 12px; border: 1px solid #d1d5db;
-           border-radius: 6px; font-size: 14px; box-sizing: border-box; }}
-  button {{ width: 100%; padding: 10px; background: #111; color: white;
-            border: 0; border-radius: 6px; font-weight: 500;
-            font-size: 14px; cursor: pointer; margin-top: 16px; }}
-  .err {{ color: #b91c1c; font-size: 13px; margin: 8px 0 0 0; }}
+"""
+    + _FORM_CSS
+    + """
 </style>
 </head>
 <body>
@@ -225,6 +214,7 @@ _RESET_FORM_HTML = """\
 </body>
 </html>
 """
+)
 
 
 def _render_reset_form(action_url: str, email: str, error: str | None = None) -> str:
