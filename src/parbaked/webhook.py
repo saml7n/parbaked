@@ -288,9 +288,10 @@ def webhook(
             f"@webhook: unsupported HMAC algorithm {algorithm!r}"
         ) from exc
 
-    if secret_env not in os.environ:
+    if not os.environ.get(secret_env):
         raise RuntimeError(
-            f"@webhook: required env var {secret_env!r} is not set. "
+            f"@webhook: required env var {secret_env!r} is not set "
+            f"(or is empty). "
             f"Set it before importing the route file — otherwise every "
             f"request would 401 silently."
         )

@@ -252,6 +252,22 @@ def test_decorator_boot_raises_when_secret_env_unset(
             return {"ok": True}
 
 
+def test_decorator_boot_raises_when_secret_env_is_empty_string(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#273 Devin: an env var SET to an empty string passes the
+    "is the key present" check but fails the per-request `if not secret`
+    check — silent 401 on every request, the exact failure mode the
+    boot-time crash is supposed to prevent. Reject empty strings up
+    front."""
+    monkeypatch.setenv("EMPTY_WH_SECRET", "")
+    with pytest.raises(RuntimeError, match="EMPTY_WH_SECRET"):
+
+        @webhook(secret_env="EMPTY_WH_SECRET", signature_header="X-Sig")
+        async def handler(request: Request):
+            return {"ok": True}
+
+
 def test_decorator_raises_on_handler_without_request_param(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
