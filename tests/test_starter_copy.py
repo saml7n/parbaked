@@ -249,3 +249,154 @@ def test_forgot_password_affordance_uses_endpoint(tmp_path: Path) -> None:
     body = _scaffold(tmp_path)
     # /auth/forgot-password is the endpoint; email_enabled is the field.
     assert re.search(r"fetch\(['\"]/auth/forgot-password['\"]", body), body
+
+
+class _AuthLayoutCollector(HTMLParser):
+    """Walk the starter HTML to harvest the auth tablist + tabpanels so we
+    can pin the login-first layout (#293).
+
+    Tracks every element with ``role="tab"`` / ``role="tabpanel"`` /
+    ``role="tablist"`` and remembers their ``aria-selected`` /
+    ``aria-hidden`` / ``id`` so the test assertions can speak in
+    accessibility-tree terms rather than DOM-order or selector terms.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tablists: list[dict[str, str]] = []
+        self.tabs: list[dict[str, str]] = []
+        self.tabpanels: list[dict[str, str]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        d = {k: (v or "") for k, v in attrs}
+        role = d.get("role")
+        if role == "tablist":
+            self.tablists.append(d)
+        elif role == "tab":
+            self.tabs.append(d)
+        elif role == "tabpanel":
+            self.tabpanels.append(d)
+
+
+def test_starter_html_uses_login_first_tablist(tmp_path: Path) -> None:
+    """The starter must show login first with a sign-up toggle (#293).
+
+    Before this issue the starter stacked both forms vertically with an
+    ``<hr>`` between them — readable but it screamed "2010 forum".
+    Switching to a tablist gives us a single, scan-friendly auth surface
+    where the most common return action (log in) is one click, signup
+    is one click away, and screen readers get a proper tab pattern.
+    """
+    body = _scaffold(tmp_path)
+
+    collector = _AuthLayoutCollector()
+    collector.feed(body)
+
+    # Exactly one tablist, with both tabs and both tabpanels inside it.
+    assert len(collector.tablists) == 1, collector.tablists
+    tab_ids = {t.get("id") for t in collector.tabs}
+    assert tab_ids == {"tab-login", "tab-signup"}, tab_ids
+    panel_ids = {p.get("id") for p in collector.tabpanels}
+    assert panel_ids == {"panel-login", "panel-signup"}, panel_ids
+
+
+def test_starter_html_defaults_to_login_panel(tmp_path: Path) -> None:
+    """Login must be the visible default; signup must start hidden (#293).
+
+    The persona here is a returning user, not a fresh visitor. Every
+    modern app (Gmail, Notion, Linear, GitHub) defaults to the login
+    panel because that's the more common arrival action. parbaked's
+    starter should match.
+    """
+    body = _scaffold(tmp_path)
+
+    collector = _AuthLayoutCollector()
+    collector.feed(body)
+
+    tabs = {t["id"]: t for t in collector.tabs}
+    panels = {p["id"]: p for p in collector.tabpanels}
+
+    # Login tab is selected; signup tab is not.
+    assert tabs["tab-login"].get("aria-selected") == "true", tabs["tab-login"]
+    assert tabs["tab-signup"].get("aria-selected") == "false", tabs["tab-signup"]
+
+    # Login panel is exposed to AT; signup panel is hidden. We accept
+    # both "missing" and "false" on the login panel since either keeps
+    # it in the accessibility tree.
+    login_hidden = panels["panel-login"].get("aria-hidden", "false")
+    assert login_hidden != "true", panels["panel-login"]
+    assert panels["panel-signup"].get("aria-hidden") == "true", panels["panel-signup"]
+
+
+def test_starter_html_drops_stacked_hr_between_auth_forms(tmp_path: Path) -> None:
+    """The pre-#293 starter had an ``<hr>`` between the stacked signup +
+    login forms — a literal horizontal rule that announced "this layout
+    is two forms glued together". With the tablist that separator is
+    gone. Pin it so a future template doesn't quietly reintroduce
+    the stacked layout.
+    """
+    body = _scaffold(tmp_path)
+
+    # Slice out just the #anon block so we don't false-positive on a
+    # decorative <hr> elsewhere in the document (e.g. inside #me).
+    start = body.index('id="anon"')
+    # Anchor on the next sibling block's HTML comment marker so we
+    # capture both `<section role="tabpanel">` blocks — the prior
+    # ``</div>\n\n`` anchor matched the INNER tablist `</div>` and
+    # vacuously sliced only the header, missing the panels where a
+    # regression <hr> would actually appear (#293 Devin).
+    end = body.index("</div>\n\n<!-- Pending", start)
+    anon = body[start:end]
+    assert "<hr" not in anon, anon
+
+
+def test_starter_html_signup_tab_swaps_panels(tmp_path: Path) -> None:
+    """The toggle is the whole point of #293 — clicking Sign up must swap
+    which panel is visible. We can't run the JS in a unit test, so
+    instead pin the two contracts that make the swap work:
+
+      1. Both tabs have ``aria-controls`` pointing at the right panel.
+      2. The inline script wires a click handler on each tab.
+
+    If a future refactor drops either, the toggle silently breaks.
+    """
+    body = _scaffold(tmp_path)
+
+    collector = _AuthLayoutCollector()
+    collector.feed(body)
+
+    tabs = {t["id"]: t for t in collector.tabs}
+    assert tabs["tab-login"].get("aria-controls") == "panel-login", tabs["tab-login"]
+    assert tabs["tab-signup"].get("aria-controls") == "panel-signup", tabs["tab-signup"]
+
+    # Click handlers — match either single- or double-quoted IDs to keep
+    # the assertion robust to minor refactors.
+    assert re.search(
+        r"tab-login['\"]\)\.addEventListener\(['\"]click['\"]", body
+    ), body
+    assert re.search(
+        r"tab-signup['\"]\)\.addEventListener\(['\"]click['\"]", body
+    ), body
+
+
+def test_starter_html_preserves_csp_nonce(tmp_path: Path) -> None:
+    """The CSP-nonce placeholder on the inline ``<script>`` must survive
+    the layout refactor (#262). Without it the browser refuses to
+    execute the script and the entire starter goes dark.
+    """
+    body = _scaffold(tmp_path)
+    assert '<script nonce="{{__CSP_NONCE__}}">' in body, body
+
+
+def test_starter_html_forms_still_post_to_correct_endpoints(tmp_path: Path) -> None:
+    """The layout move must not have rewired any auth endpoint URLs.
+
+    These three endpoints are the entire anonymous surface — signup,
+    login, forgot-password. If a refactor lands on a typo, the starter
+    looks correct but no auth flow works.
+    """
+    body = _scaffold(tmp_path)
+
+    assert re.search(r"fetch\(['\"]/auth/signup['\"]", body), body
+    assert re.search(r"fetch\(['\"]/auth/login['\"]", body), body
+    assert re.search(r"fetch\(['\"]/auth/forgot-password['\"]", body), body
