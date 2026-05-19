@@ -263,10 +263,25 @@ def ensure_volume(config: ParbakedConfig) -> bool:
     CLI errored, parse failed). Non-fatal — ``parbaked deploy`` will
     proceed regardless and fly itself will surface volume errors with
     a clearer message than we could.
+
+    Both fly invocations pass ``-a <fly_app_name>`` explicitly (#341).
+    Without it, flyctl looks for a ``fly.toml`` in cwd to derive the
+    app name — but parbaked's fly.toml lives at
+    ``.parbaked/build/fly.toml`` (we haven't even rendered it yet at
+    this point in the flow), so the ``fly volumes create`` call leaks
+    a spurious "Error: the config for your app is missing an app
+    name" to stderr as ``parbaked deploy``'s first stdout line. The
+    deploy ultimately succeeds (the subsequent ``fly deploy --config
+    ...`` invocation carries the right app context), but the leading
+    error message makes the operator think something is wrong.
     """
+    from parbaked.cli.deploy_wizard import load_state
+
+    fly_app_name = load_state().get("fly_app_name") or config.app_name
+
     try:
         result = subprocess.run(
-            ["fly", "volumes", "list", "--json"],
+            ["fly", "volumes", "list", "-a", fly_app_name, "--json"],
             capture_output=True,
             text=True,
             check=False,
@@ -289,6 +304,7 @@ def ensure_volume(config: ParbakedConfig) -> bool:
     create = subprocess.run(
         [
             "fly", "volumes", "create", VOLUME_NAME,
+            "-a", fly_app_name,
             "--size", "1",
             "--region", config.fly_region,
             "--yes",
