@@ -290,18 +290,24 @@ def tool_add_model(name: str, fields: dict[str, str]) -> dict[str, Any]:
 
 def tool_users_list() -> dict[str, Any]:
     """Return every user as structured JSON. Wraps ``parbaked users list``
-    but skips the formatted text — returns the same data raw."""
+    but skips the formatted text — returns the same data raw.
+
+    Shares the underlying query with the CLI surface via
+    :func:`parbaked.operations.users.list_users` (#228). This tool's
+    job is JSON-formatting + translating the "no users table yet"
+    ``OperationalError`` into a friendly hint; the actual query lives
+    in the operations layer.
+    """
     if not _in_parbaked_project():
         return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
     from sqlalchemy.exc import OperationalError
-    from sqlmodel import select
 
-    from parbaked.auth.models import User
     from parbaked.cli._db import open_session
+    from parbaked.operations.users import list_users
 
     session = next(open_session())
     try:
-        rows = session.exec(select(User).order_by(User.created_at.desc())).all()
+        rows = list_users(session)
     except OperationalError as exc:
         # Fresh project that's never been booted has no schema yet —
         # surface a friendly hint instead of a raw SQLAlchemy traceback.
