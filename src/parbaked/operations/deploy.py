@@ -114,12 +114,26 @@ def run_deploy(config: ParbakedConfig) -> int:
     code — the caller (CLI / MCP) decides whether to map that to
     ``typer.Exit`` or to an ``{"ok": False}`` dict.
 
+    If the project root carries a hand-written ``Dockerfile`` or
+    ``fly.toml`` (v0.7 projects, post-eject setups), defer to them and
+    invoke plain ``fly deploy`` — no generated files, no
+    ``--config``/``--dockerfile`` flags. This matches the documented
+    "your files always win" contract in AGENTS.md and keeps the CLI +
+    MCP surfaces in lockstep (#228 Devin: pre-refactor the MCP shelled
+    out to the CLI and inherited this check; centralising it here is
+    the fix).
+
     May raise :class:`ValueError` from :func:`generate_deploy_files`
     (malformed ``parbaked.toml`` / out-of-context frontend source dir,
     #121, #193). The caller is also responsible for preconditions like
     "``parbaked init`` has been run" — operations do the operation;
     surfaces decide the policy / UX.
     """
+    from parbaked.cli.deploy_gen import user_owns_deploy_files
+
+    if user_owns_deploy_files():
+        return subprocess.run(["fly", "deploy"], check=False).returncode
+
     files = generate_deploy_files(config)
     return subprocess.run(
         [

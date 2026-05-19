@@ -172,3 +172,45 @@ def test_run_deploy_returns_nonzero_exit_code(
 
     rc = deploy_op.run_deploy(config)
     assert rc == 17
+
+
+def test_run_deploy_defers_to_user_owned_dockerfile_at_project_root(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#228 Devin: if the user has a hand-written ``Dockerfile`` or
+    ``fly.toml`` at the project root (v0.7 projects, post-eject setups),
+    ``run_deploy`` MUST defer to them and call plain ``fly deploy`` —
+    no ``--config`` / ``--dockerfile`` flags, no regenerated files.
+
+    Pre-fix, the MCP path silently overwrote the user's deploy files
+    while the CLI honoured them, since the CLI did the dispatch itself
+    and the MCP shelled to the CLI binary. Centralising the dispatch in
+    the operation closes the drift.
+    """
+    monkeypatch.chdir(tmp_path)
+    # User-owned Dockerfile + fly.toml at project root — no parbaked.toml needed.
+    (tmp_path / "Dockerfile").write_text("FROM python:3.12-slim\n")
+    (tmp_path / "fly.toml").write_text('app = "myapp"\n')
+
+    captured: list[list[str]] = []
+
+    def fake_run(cmd, *args, **kwargs):
+        captured.append(list(cmd))
+
+        class _R:
+            returncode = 0
+
+        return _R()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    # Don't construct ParbakedConfig — we never reach generate_deploy_files
+    # on the user-owned path. A bare object suffices to exercise the dispatch.
+    rc = deploy_op.run_deploy(ParbakedConfig.model_construct())
+
+    assert rc == 0
+    assert captured == [["fly", "deploy"]], (
+        f"run_deploy must call plain `fly deploy` when the user owns "
+        f"the deploy files at project root — saw: {captured}"
+    )
+    # And critically: no .parbaked/build/ generated under user-owned mode.
+    assert not (tmp_path / ".parbaked" / "build").exists()
