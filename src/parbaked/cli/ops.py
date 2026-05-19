@@ -424,12 +424,32 @@ def tunnel(
     )
     env = os.environ.copy()
     env["PARBAKED_TRUST_PROXY_HEADERS"] = "true"
-    raise typer.Exit(
-        _run(
-            ["cloudflared", "tunnel", "--url", f"http://localhost:{port}"],
-            env=env,
-        )
+    # #342: spawn cloudflared as a managed subprocess so Ctrl-C from the
+    # parent reliably tears the child down. Using ``_run`` (which wraps
+    # ``subprocess.run``) leaked orphans on some platforms — the child
+    # didn't always see the SIGINT, and the python parent exited while
+    # cloudflared kept running with a live ``*.trycloudflare.com`` URL
+    # pointing at localhost. Wrap Popen with try/finally: on
+    # KeyboardInterrupt, terminate; if the child doesn't exit within 5s,
+    # kill -9. This matches the pattern already used for ``--tunnel``
+    # bundled mode in ``dev()``.
+    proc = subprocess.Popen(  # noqa: S603 — argv is hard-coded
+        ["cloudflared", "tunnel", "--url", f"http://localhost:{port}"],
+        env=env,
     )
+    try:
+        rc = proc.wait()
+    except KeyboardInterrupt:
+        rc = 0  # user-initiated stop is a clean exit
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+    raise typer.Exit(rc)
 
 
 def _require_onboarded(action: str) -> None:

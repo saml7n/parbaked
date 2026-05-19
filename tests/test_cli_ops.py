@@ -546,19 +546,66 @@ def test_dev_malformed_toml_does_not_crash(runner, tmp_path, monkeypatch) -> Non
 
 
 # -------------------- tunnel --------------------
+#
+# #342: ``parbaked tunnel`` spawns cloudflared via ``subprocess.Popen``
+# (NOT ``subprocess.run``) so we can attach a try/finally and tear the
+# child down on Ctrl-C. Tests patch ``Popen`` and provide a fake handle
+# whose ``wait`` either returns cleanly or raises KeyboardInterrupt.
+
+
+class _FakeCloudflaredProc:
+    """Stand-in for the ``Popen`` returned by ``subprocess.Popen``.
+
+    ``wait`` defaults to a clean return-code-0 exit. Override per-test
+    when you need a KeyboardInterrupt or a timeout simulation.
+    """
+
+    def __init__(
+        self,
+        *,
+        wait_raises: BaseException | None = None,
+        first_wait_timeout: bool = False,
+    ) -> None:
+        self._wait_raises = wait_raises
+        self._first_wait_timeout = first_wait_timeout
+        self._wait_calls = 0
+        self.terminated = False
+        self.killed = False
+        self._returncode: int | None = None
+
+    def wait(self, timeout: float | None = None) -> int:
+        self._wait_calls += 1
+        if self._wait_raises is not None and self._wait_calls == 1:
+            raise self._wait_raises
+        if self._first_wait_timeout and self._wait_calls == 1:
+            # Simulate a child that ignored SIGTERM — the first wait
+            # times out, prompting the caller to escalate to kill().
+            import subprocess as _sp
+            raise _sp.TimeoutExpired(cmd=["cloudflared"], timeout=timeout)
+        self._returncode = 0
+        return 0
+
+    def poll(self) -> int | None:
+        return self._returncode
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+    def kill(self) -> None:
+        self.killed = True
+        self._returncode = -9
 
 
 def test_tunnel_invokes_cloudflared_with_default_port(runner) -> None:
     captured: dict = {}
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_popen(cmd, env=None, **kwargs):
         captured["cmd"] = cmd
-        class _R:
-            returncode = 0
-        return _R()
+        captured["env"] = env
+        return _FakeCloudflaredProc()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+         patch("parbaked.cli.ops.subprocess.Popen", side_effect=fake_popen):
         result = runner.invoke(app, ["tunnel"])
     assert result.exit_code == 0
     assert captured["cmd"] == [
@@ -569,14 +616,12 @@ def test_tunnel_invokes_cloudflared_with_default_port(runner) -> None:
 def test_tunnel_honours_custom_port(runner) -> None:
     captured: dict = {}
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_popen(cmd, env=None, **kwargs):
         captured["cmd"] = cmd
-        class _R:
-            returncode = 0
-        return _R()
+        return _FakeCloudflaredProc()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+         patch("parbaked.cli.ops.subprocess.Popen", side_effect=fake_popen):
         result = runner.invoke(app, ["tunnel", "--port", "4242"])
     assert result.exit_code == 0
     assert captured["cmd"][-1] == "http://localhost:4242"
@@ -600,15 +645,13 @@ def test_tunnel_sets_trust_proxy_headers_env(runner) -> None:
     request would share one rate-limit bucket."""
     captured: dict = {}
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_popen(cmd, env=None, **kwargs):
         captured["cmd"] = cmd
         captured["env"] = env
-        class _R:
-            returncode = 0
-        return _R()
+        return _FakeCloudflaredProc()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+         patch("parbaked.cli.ops.subprocess.Popen", side_effect=fake_popen):
         result = runner.invoke(app, ["tunnel"])
     assert result.exit_code == 0
     assert captured["env"] is not None
@@ -616,6 +659,75 @@ def test_tunnel_sets_trust_proxy_headers_env(runner) -> None:
     # The reminder must reach the operator — they need to set the env var
     # on their separately-running parbaked dev process.
     assert "PARBAKED_TRUST_PROXY_HEADERS" in result.output
+
+
+# -------------------- tunnel: signal propagation (#342) --------------------
+#
+# Before #342, ``parbaked tunnel`` spawned cloudflared via ``subprocess.run``,
+# which on Ctrl-C left the child running as an orphan in some shells / OSes.
+# Each Ctrl-C-then-retry cycle leaked another ``*.trycloudflare.com`` URL
+# pointing at localhost — a resource and security leak. The fix wraps the
+# child Popen in a try/finally that ``proc.terminate()`` on KeyboardInterrupt
+# and escalates to ``proc.kill()`` if the child ignores SIGTERM after 5s.
+
+
+def test_tunnel_terminates_cloudflared_on_ctrl_c(runner) -> None:
+    """Ctrl-C while ``parbaked tunnel`` is running must SIGTERM the
+    cloudflared child — no orphan left behind (#342)."""
+    proc = _FakeCloudflaredProc(wait_raises=KeyboardInterrupt())
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
+         patch("parbaked.cli.ops.subprocess.Popen", return_value=proc):
+        result = runner.invoke(app, ["tunnel"])
+
+    # User-initiated stop is a clean exit.
+    assert result.exit_code == 0, result.output
+    assert proc.terminated, "cloudflared should have been terminated on Ctrl-C"
+    assert not proc.killed, "SIGKILL should only fire after SIGTERM times out"
+
+
+def test_tunnel_kills_cloudflared_if_terminate_times_out(runner) -> None:
+    """If cloudflared ignores SIGTERM (timeout=5s), escalate to SIGKILL.
+    Without this, a hung child still leaks the trycloudflare URL."""
+    import subprocess as _sp
+
+    # Hand-rolled fake: wait call 1 raises KeyboardInterrupt (the Ctrl-C),
+    # wait call 2 (the post-terminate grace wait) raises TimeoutExpired
+    # (cloudflared ignored SIGTERM), wait call 3 (after SIGKILL) returns
+    # cleanly. Tracks terminate/kill so we can assert escalation order.
+    class _StubbornProc:
+        def __init__(self) -> None:
+            self.terminated = False
+            self.killed = False
+            self._wait_calls = 0
+            self._returncode: int | None = None
+
+        def wait(self, timeout: float | None = None) -> int:
+            self._wait_calls += 1
+            if self._wait_calls == 1:
+                raise KeyboardInterrupt()
+            if self._wait_calls == 2:
+                raise _sp.TimeoutExpired(cmd=["cloudflared"], timeout=timeout)
+            self._returncode = -9
+            return -9
+
+        def poll(self) -> int | None:
+            return self._returncode
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def kill(self) -> None:
+            self.killed = True
+
+    proc = _StubbornProc()
+    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
+         patch("parbaked.cli.ops.subprocess.Popen", return_value=proc):
+        result = runner.invoke(app, ["tunnel"])
+
+    assert result.exit_code == 0, result.output
+    assert proc.terminated, "SIGTERM must have been attempted first"
+    assert proc.killed, "must escalate to SIGKILL when child ignores SIGTERM"
 
 
 # -------------------- dev --tunnel (#212) --------------------
