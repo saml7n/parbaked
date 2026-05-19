@@ -923,3 +923,293 @@ def test_init_errors_without_parbaked_toml(tmp_path: Path, monkeypatch) -> None:
     result = runner.invoke(cli_app, ["init"])
     assert result.exit_code == 1
     assert "parbaked.toml" in result.output
+
+
+# -------------------- #284: persist generated secrets locally --------------------
+
+
+def _strip_ansi_flatten(text: str) -> str:
+    """Strip ANSI escapes and collapse runs of whitespace.
+
+    Python 3.11 + rich/typer line-wraps stdout at the captured terminal
+    width — the same trick used in
+    ``test_skip_onboarding_without_deploy_is_rejected`` keeps assertions
+    insensitive to wrap position and colour escapes.
+    """
+    import re as _re
+
+    no_ansi = _re.sub(r"\x1b\[[0-9;]*m", "", text)
+    return _re.sub(r"\s+", " ", no_ansi)
+
+
+def test_wizard_persists_generated_secrets_to_parbaked_json(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#284: After the wizard generates+pushes secrets, ``.parbaked.json``
+    must exist locally so the operator can read the admin password
+    without ``fly ssh``-ing into the live machine. Pre-fix, the wizard
+    pushed to fly but left the local box empty-handed.
+    """
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+
+    stdin_payloads = []
+
+    def fake_run(cmd, *args, **kwargs):
+        stdin = kwargs.get("stdin")
+        if stdin is not None and hasattr(stdin, "read"):
+            stdin_payloads.append(stdin.read())
+
+        class _R:
+            returncode = 0
+            stdout = "user@example.com"
+            stderr = ""
+
+        return _R()
+
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
+    with patch("parbaked.cli.ops.deploy"):
+        deploy_wizard.run_wizard("myapp")
+
+    pj = tmp_path / ".parbaked.json"
+    assert pj.exists(), (
+        "`.parbaked.json` was not written after the wizard generated "
+        "and pushed secrets — operator has no way to recover the admin "
+        "password without `fly ssh`. See #284."
+    )
+    stored = json.loads(pj.read_text())
+    for key in ("jwt_secret", "approval_token_secret", "admin_password"):
+        assert key in stored, (
+            f"`.parbaked.json` missing {key!r} after wizard run; "
+            f"stored: {stored}"
+        )
+        assert stored[key], f"{key} persisted as empty value"
+
+    # Cross-check: the values written to .parbaked.json match the
+    # values pushed to fly secrets over stdin. Drift between the two
+    # means the operator reads a password that doesn't authenticate.
+    pushed = b"".join(
+        p if isinstance(p, bytes) else p.encode() for p in stdin_payloads
+    ).decode()
+    assert f"PARBAKED_ADMIN_PASSWORD={stored['admin_password']}" in pushed, (
+        "admin password persisted to .parbaked.json doesn't match the "
+        "value pushed to fly secrets — operator would type the wrong "
+        "password into /auth/admin"
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits only")
+def test_wizard_persisted_secrets_file_is_chmod_600(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """`.parbaked.json` holds production credentials. chmod 600 keeps
+    other users on the same box (CI runners, shared dev machines) out.
+    Mirrors what ``ParbakedApp._save_secrets`` does for the dev-mode
+    file. Windows has no POSIX mode bits — that path emits a warning
+    instead (#194), tested separately.
+    """
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+
+    def fake_run(cmd, *args, **kwargs):
+        stdin = kwargs.get("stdin")
+        if stdin is not None and hasattr(stdin, "read"):
+            stdin.read()
+
+        class _R:
+            returncode = 0
+            stdout = "user@example.com"
+            stderr = ""
+
+        return _R()
+
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
+    with patch("parbaked.cli.ops.deploy"):
+        deploy_wizard.run_wizard("myapp")
+
+    pj = tmp_path / ".parbaked.json"
+    mode = pj.stat().st_mode & 0o777
+    assert mode == 0o600, (
+        f".parbaked.json mode is {oct(mode)} — must be 0o600 so other "
+        "users on the box can't read the admin password"
+    )
+
+
+def test_wizard_prints_admin_password_after_persisting(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """#284 acceptance: the post-push banner echoes the freshly-generated
+    admin password so the operator sees it without opening
+    ``.parbaked.json``. The printed value must match the one stored on
+    disk and the one pushed to fly.
+    """
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+
+    def fake_run(cmd, *args, **kwargs):
+        stdin = kwargs.get("stdin")
+        if stdin is not None and hasattr(stdin, "read"):
+            stdin.read()
+
+        class _R:
+            returncode = 0
+            stdout = "user@example.com"
+            stderr = ""
+
+        return _R()
+
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
+    with patch("parbaked.cli.ops.deploy"):
+        deploy_wizard.run_wizard("myapp")
+
+    pj = tmp_path / ".parbaked.json"
+    stored = json.loads(pj.read_text())
+    admin_password = stored["admin_password"]
+
+    # rich/typer wraps lines + injects colour escapes — strip both
+    # before checking so the assertion isn't brittle to terminal width
+    # or rich-version output style (CI gotcha from #178).
+    flattened = _strip_ansi_flatten(capsys.readouterr().out)
+    assert "Admin password:" in flattened, (
+        f"expected the wizard to echo the generated admin password; "
+        f"stdout was:\n{flattened}"
+    )
+    assert admin_password in flattened, (
+        f"the printed admin password should match the value in "
+        f".parbaked.json ({admin_password!r}); stdout was:\n{flattened}"
+    )
+
+
+def test_wizard_does_not_overwrite_existing_parbaked_json(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Idempotency: running the wizard twice (or against a project that's
+    already been ``parbaked dev``-ed locally) must NOT mint fresh
+    secrets. The second run reads ``.parbaked.json`` and pushes those
+    values to fly — same behaviour as the existing
+    ``test_wizard_reuses_parbaked_json_secrets_when_present`` test, but
+    explicitly asserts the on-disk values survive untouched (no
+    re-roll of the admin password between runs).
+    """
+    import json as _json
+
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    original = {
+        "jwt_secret": "preexisting-jwt",
+        "approval_token_secret": "preexisting-approval",
+        "admin_password": "preexisting-admin",
+    }
+    pj = tmp_path / ".parbaked.json"
+    pj.write_text(_json.dumps(original))
+
+    def fake_run(cmd, *args, **kwargs):
+        stdin = kwargs.get("stdin")
+        if stdin is not None and hasattr(stdin, "read"):
+            stdin.read()
+
+        class _R:
+            returncode = 0
+            stdout = "user@example.com"
+            stderr = ""
+
+        return _R()
+
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
+    with patch("parbaked.cli.ops.deploy"):
+        deploy_wizard.run_wizard("myapp")
+
+    after = json.loads(pj.read_text())
+    assert after == original, (
+        f"`.parbaked.json` was mutated by a wizard run that should "
+        f"have been read-only; before={original} after={after}"
+    )
+
+
+def test_wizard_does_not_mirror_env_values_into_parbaked_json(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """When secrets come from ``.env``, the wizard must NOT mirror them
+    into ``.parbaked.json``. The user already has the values in
+    ``.env``; duplicating them into a second on-disk file makes secret
+    rotation a two-step affair and risks an out-of-sync mirror.
+
+    Pre-fix (well, the cautious-fix variant being avoided here): a
+    naive "write everything to .parbaked.json" implementation would
+    mirror every required secret regardless of source — this test
+    pins the contract that only freshly-generated values are
+    persisted.
+    """
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    (tmp_path / ".env").write_text(
+        "PARBAKED_JWT_SECRET=jwt-from-env\n"
+        "PARBAKED_APPROVAL_TOKEN_SECRET=approval-from-env\n"
+        "PARBAKED_ADMIN_PASSWORD=password-from-env\n"
+    )
+
+    def fake_run(cmd, *args, **kwargs):
+        stdin = kwargs.get("stdin")
+        if stdin is not None and hasattr(stdin, "read"):
+            stdin.read()
+
+        class _R:
+            returncode = 0
+            stdout = "user@example.com"
+            stderr = ""
+
+        return _R()
+
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
+    with patch("parbaked.cli.ops.deploy"):
+        deploy_wizard.run_wizard("myapp")
+
+    # No top-up needed → no freshly-generated values → no
+    # .parbaked.json write. The user's .env stays authoritative.
+    pj = tmp_path / ".parbaked.json"
+    assert not pj.exists(), (
+        "wizard mirrored .env values into .parbaked.json — duplicates "
+        "secrets across two on-disk locations and breaks rotation"
+    )
+
+
+def test_wizard_persists_only_topped_up_secrets_when_env_partial(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Hybrid case: ``.env`` provides some required secrets, the wizard
+    generates the rest. ``.parbaked.json`` ends up holding ONLY the
+    generated values — the user's .env-supplied ones stay in .env
+    (single source of truth for those).
+    """
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    (tmp_path / ".env").write_text("PARBAKED_JWT_SECRET=jwt-from-env\n")
+
+    def fake_run(cmd, *args, **kwargs):
+        stdin = kwargs.get("stdin")
+        if stdin is not None and hasattr(stdin, "read"):
+            stdin.read()
+
+        class _R:
+            returncode = 0
+            stdout = "user@example.com"
+            stderr = ""
+
+        return _R()
+
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
+    with patch("parbaked.cli.ops.deploy"):
+        deploy_wizard.run_wizard("myapp")
+
+    pj = tmp_path / ".parbaked.json"
+    assert pj.exists()
+    stored = json.loads(pj.read_text())
+    # Generated values written to .parbaked.json.
+    assert "approval_token_secret" in stored
+    assert "admin_password" in stored
+    # .env-supplied JWT must NOT be mirrored — the user's .env is the
+    # source of truth for that one.
+    assert "jwt_secret" not in stored, (
+        f"jwt_secret came from .env and must not be mirrored into "
+        f".parbaked.json; stored={stored}"
+    )

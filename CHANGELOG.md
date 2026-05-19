@@ -29,6 +29,17 @@ promises a CHANGELOG migration recipe for every breaking change.
   `user.email_change.request`, `user.email_change.fail`,
   `user.email_changed`. Closes #275.
 
+### Fixed
+- `parbaked init` now writes generated secrets (`PARBAKED_JWT_SECRET`,
+  `PARBAKED_APPROVAL_TOKEN_SECRET`, `PARBAKED_ADMIN_PASSWORD`) to
+  `.parbaked.json` (chmod 600) at the project root after pushing them
+  to fly. Pre-fix the wizard generated and pushed but never persisted
+  locally, so the operator had no way to read the admin password short
+  of `fly ssh`. The post-deploy output now echoes the generated admin
+  password too. `.env`-sourced values are NOT mirrored (single source
+  of truth stays in `.env`); pre-existing `.parbaked.json` contents are
+  preserved (merge, not overwrite). #284.
+
 ## [1.3.0a5] — 2026-05-19
 
 This release bundles ~25 PRs landed since 1.3.0a3 (1.3.0a4 was a stale

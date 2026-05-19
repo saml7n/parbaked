@@ -239,6 +239,8 @@ parbaked has **one admin**. There are two ways to sign them in, picked per-mode 
 - **Email mode** — `PARBAKED_ADMIN_EMAIL` is set. The login form asks for the admin email; submitting the matching address mails a 15-minute magic link to that inbox. Clicking the link drops the admin session cookie and lands on the dashboard. **Your inbox is your admin badge.**
 - **No-email mode** — `PARBAKED_ADMIN_EMAIL` is unset. The login form asks for the shared `PARBAKED_ADMIN_PASSWORD` printed in the boot banner. **The printed password is your admin badge.**
 
+In no-email mode, `parbaked init` (the fly.io wizard) generates `PARBAKED_ADMIN_PASSWORD` on first run, pushes it to `fly secrets`, **and writes it to `.parbaked.json` (chmod 600) at the project root** so you can read it back any time: `cat .parbaked.json | jq -r .admin_password`. `.parbaked.json` is in the starter `.gitignore` — don't commit it. fly never exposes secret values after `set`, so the local file is the only easy lookup path; the alternative is `fly ssh console -C "parbaked admin signin"` (break-glass below).
+
 Flipping modes is a single env var: add `PARBAKED_ADMIN_EMAIL` and restart, the login form changes on next boot. No DB migration. No state to clean up.
 
 In email mode `PARBAKED_ADMIN_PASSWORD` is unused — the wizard skips it when pushing fly secrets and the production-mode boot check doesn't trip on it.
