@@ -10,7 +10,16 @@ from uuid import UUID
 
 import bcrypt
 import jwt
-from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    Form,
+    HTTPException,
+    Request,
+    Response,
+    status,
+)
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from slowapi import Limiter
@@ -378,6 +387,7 @@ def build_auth_router(
         request: Request,
         response: Response,  # noqa: ARG001 — slowapi injects rate-limit headers
         body: SignupRequest,
+        background_tasks: BackgroundTasks,
         session: Session = Depends(get_session),
     ) -> SignupResponse:
         # bcrypt truncates past 72 bytes — reject before hashing so a
@@ -483,12 +493,21 @@ def build_auth_router(
         # filter out junk signups before they reach the admin queue. In
         # no-email mode we already marked the user verified above and
         # skip this send entirely.
-        email_sent = False
+        #
+        # The send is queued via ``BackgroundTasks`` so the response
+        # returns before the ~200-500ms Resend HTTP call completes —
+        # otherwise the fresh path would take ~300ms (bcrypt + HTTP) while
+        # the duplicate path takes ~100ms (bcrypt only), an attacker-
+        # measurable difference that defeats the bcrypt-equalised
+        # timing closure (#179, Devin). Transport failures land in the
+        # warning log; the audit event records dispatch intent only.
         if config.email_enabled:
             verify_token = create_verify_token(user.id, config)
             verify_url = f"{config.app_url.rstrip('/')}{prefix}/verify/{verify_token}"
-            email_sent = _safe_send(
-                email, templates.user_verify_email(user, verify_url, config)
+            background_tasks.add_task(
+                _safe_send,
+                email,
+                templates.user_verify_email(user, verify_url, config),
             )
 
         log_event(
@@ -496,7 +515,10 @@ def build_auth_router(
             user_id=str(user.id),
             email=user.email,
             ip=client_ip(request, config),
-            extra={"email_sent": email_sent, "email_enabled": config.email_enabled},
+            extra={
+                "email_dispatched": config.email_enabled,
+                "email_enabled": config.email_enabled,
+            },
         )
         hooks.fire("signup", user)
         # ``email_sent`` in the response reflects email-mode, not the

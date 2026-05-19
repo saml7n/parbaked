@@ -111,6 +111,48 @@ def test_signup_response_email_sent_reflects_email_mode_not_transport(
         assert user.status.value == "pending"
 
 
+def test_signup_queues_verify_email_via_background_tasks(
+    app_with_console, monkeypatch
+) -> None:
+    """#179 Devin: a synchronous Resend HTTP call (~200-500ms in prod)
+    on the signup hot path would extend the fresh-path response time
+    enough to enumerate accounts (fresh ≈ 300ms, duplicate ≈ 100ms).
+    Verify the send is queued via ``BackgroundTasks.add_task`` rather
+    than awaited inline.
+
+    TestClient awaits BackgroundTasks before returning so the wall-clock
+    timing comparison doesn't differentiate — instead structurally assert
+    ``add_task`` is invoked with the send fn.
+    """
+    from fastapi import BackgroundTasks
+
+    from parbaked.auth import router as router_module
+
+    add_task_calls: list[tuple[object, tuple, dict]] = []
+    real_add_task = BackgroundTasks.add_task
+
+    def tracking_add_task(self, func, *args, **kwargs):
+        add_task_calls.append((func, args, kwargs))
+        return real_add_task(self, func, *args, **kwargs)
+
+    monkeypatch.setattr(BackgroundTasks, "add_task", tracking_add_task)
+
+    client, _ = app_with_console
+    r = client.post(
+        "/auth/signup",
+        json={"email": "dave@example.com", "name": "D", "password": "longenoughpassword"},
+    )
+    assert r.status_code == 201, r.text
+
+    safe_send_dispatches = [
+        c for c in add_task_calls if c[0] is router_module._safe_send
+    ]
+    assert len(safe_send_dispatches) == 1, (
+        f"verify-email send must be queued via BackgroundTasks. "
+        f"add_task calls: {add_task_calls}"
+    )
+
+
 def test_signup_no_enumeration_under_broken_transport(
     app_with_failing_transport,
 ) -> None:
