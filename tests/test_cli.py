@@ -22,6 +22,12 @@ from parbaked.email import ConsoleEmail
 
 runner = CliRunner()
 
+# ANSI escape stripper — rich/typer line-wrap output on Python 3.11 CI
+# and inject SGR codes for colour even when stdout isn't a TTY. Define
+# once at module scope so both the #334 exit-code tests and the #317
+# version-flag tests can share it. Used via :func:`_strip_ansi`.
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
 
 @pytest.fixture
 def project_dir(tmp_path: Path, monkeypatch) -> Path:
@@ -163,9 +169,31 @@ def test_users_show_existing(project_dir: Path) -> None:
     assert "verified:" in result.output
 
 
-def test_users_show_missing_user_exits_1(project_dir: Path) -> None:
-    result = runner.invoke(cli_app, ["users", "show", "nobody@example.com"])
-    assert result.exit_code == 1
+# -------------------- exit code on user-not-found (#334) --------------------
+#
+# Every ``parbaked users <cmd> <email>`` that prints "✗ no user with
+# email ..." must exit non-zero so shell-chained commands and CI scripts
+# can detect the failure (``parbaked users show nope && do_thing``
+# previously ran ``do_thing`` regardless).
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["users", "show", "nobody@example.com"],
+        ["users", "approve", "nobody@example.com", "--no-email"],
+        ["users", "reject", "nobody@example.com", "--no-email"],
+        ["users", "issue-reset", "nobody@example.com"],
+    ],
+    ids=["show", "approve", "reject", "issue-reset"],
+)
+def test_users_missing_user_exits_nonzero(project_dir: Path, argv: list[str]) -> None:
+    result = runner.invoke(cli_app, argv)
+    assert result.exit_code == 1, result.output
+    combined = _ANSI_RE.sub(
+        "", result.output + (result.stderr if hasattr(result, "stderr") else "")
+    )
+    assert "no user with email" in combined
 
 
 # -------------------- users approve --------------------
@@ -251,6 +279,161 @@ def test_users_approve_does_not_claim_email_sent_when_transport_fails(
     assert "welcome email failed" in combined or "email failed" in combined
 
 
+# -------------------- CLI fires consumer hooks (#332) --------------------
+#
+# The HTTP path bakes the autoloaded ``hooks.py`` into the ``Parbaked``
+# instance via ``runtime.create_app``. The CLI runs in a separate process
+# and would otherwise instantiate an empty ``Hooks()``, silently dropping
+# the consumer's lifecycle callbacks. These tests pin the CLI-side
+# autoload so AGENTS.md's "CLI ≡ admin UI" contract holds.
+
+
+@pytest.mark.parametrize(
+    ("subcommand", "hook_name"),
+    [("approve", "on_approve"), ("reject", "on_reject")],
+)
+def test_users_cli_fires_consumer_hook(
+    project_dir: Path, subcommand: str, hook_name: str
+) -> None:
+    sentinel = project_dir / f"{hook_name}_fired.txt"
+    (project_dir / "hooks.py").write_text(
+        "from pathlib import Path\n"
+        "\n"
+        f"def {hook_name}(user):\n"
+        f"    Path({str(sentinel)!r}).write_text(user.email)\n"
+    )
+
+    result = runner.invoke(
+        cli_app, ["users", subcommand, "alice@example.com", "--no-email"]
+    )
+    assert result.exit_code == 0, result.output
+    assert sentinel.exists(), (
+        f"{hook_name} did NOT fire on the CLI path — autoload missing, "
+        "consumer hooks silently dropped (#332)."
+    )
+    assert sentinel.read_text() == "alice@example.com"
+
+
+def test_users_approve_cli_no_hooks_py_does_not_crash(project_dir: Path) -> None:
+    """Missing ``hooks.py`` is a silent no-op — approve still succeeds
+    (pins the empty-kwargs branch of ``_autoload_consumer_hooks`` on the
+    CLI path).
+    """
+    assert not (project_dir / "hooks.py").exists()
+    result = runner.invoke(
+        cli_app, ["users", "approve", "alice@example.com", "--no-email"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "approved alice@example.com" in result.output
+
+
+def test_users_approve_cli_hook_exception_does_not_crash(project_dir: Path) -> None:
+    """A raising consumer hook is swallowed + logged (same defensive
+    behaviour the HTTP path has via ``Hooks.fire``); the DB transition
+    still commits.
+    """
+    (project_dir / "hooks.py").write_text(
+        "def on_approve(user):\n"
+        "    raise RuntimeError('consumer hook is broken')\n"
+    )
+
+    result = runner.invoke(
+        cli_app, ["users", "approve", "alice@example.com", "--no-email"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "approved alice@example.com" in result.output
+
+    show = runner.invoke(cli_app, ["users", "show", "alice@example.com"])
+    assert "status:       active" in show.output
+
+
+# -------------------- duplicate-state transitions (#336) --------------------
+#
+# Symmetric to the service-layer tests in test_approve_service.py: assert
+# the CLI surface treats a second ``approve``/``reject`` of an
+# already-in-state user as informational (exit 0, no email re-send, no
+# duplicate audit / hook). #334 fixes the unrelated unknown-user exit code
+# to 1 but explicitly carves out this case: "already active" /
+# "already rejected" is informational, exit 0.
+
+
+def test_users_approve_already_active_is_informational_no_email(
+    project_dir: Path, monkeypatch
+) -> None:
+    """#336: a second ``parbaked users approve <already-active>`` must not
+    re-send the welcome email.
+
+    Recording transport pins the assertion at the CLI surface — the
+    service-layer test in test_approve_service.py pins the same thing one
+    level down. We need both: the service-layer guard is the actual
+    defence, but a future CLI rewrite that grew its own email send before
+    calling the service would slip past the service-level test.
+    """
+    sent: list = []
+
+    class _Recording:
+        def send(self, message) -> None:
+            sent.append(message)
+
+    import parbaked.cli.users as users_mod
+
+    monkeypatch.setattr(users_mod, "make_email_transport", lambda config: _Recording())
+
+    # First approve: transitions pending → active and sends the welcome.
+    first = runner.invoke(cli_app, ["users", "approve", "alice@example.com"])
+    assert first.exit_code == 0, first.output
+    assert "approved alice@example.com" in first.output
+    assert len(sent) == 1, "first approve should send one welcome email"
+
+    # Second approve: row is already active. Informational message, no
+    # second send. ``info()`` writes to stdout — same convention #334
+    # carves out for the "is already X" no-op branch.
+    second = runner.invoke(cli_app, ["users", "approve", "alice@example.com"])
+    assert second.exit_code == 0, second.output
+    assert "already active" in second.output
+    assert "approved alice@example.com" not in second.output
+    assert len(sent) == 1, (
+        "duplicate approve must NOT re-send the welcome email "
+        f"(got {len(sent)} sends, expected 1)"
+    )
+
+
+def test_users_reject_already_rejected_is_informational_no_email(
+    project_dir: Path, monkeypatch
+) -> None:
+    """#336: a second ``parbaked users reject <already-rejected>`` must not
+    re-send the rejection email. Symmetric to the approve case above.
+    """
+    sent: list = []
+
+    class _Recording:
+        def send(self, message) -> None:
+            sent.append(message)
+
+    import parbaked.cli.users as users_mod
+
+    monkeypatch.setattr(users_mod, "make_email_transport", lambda config: _Recording())
+
+    first = runner.invoke(cli_app, ["users", "reject", "alice@example.com"])
+    assert first.exit_code == 0, first.output
+    assert "rejected alice@example.com" in first.output
+    assert len(sent) == 1, "first reject should send one rejection email"
+
+    second = runner.invoke(cli_app, ["users", "reject", "alice@example.com"])
+    assert second.exit_code == 0, second.output
+    assert "already rejected" in second.output
+    assert "rejected alice@example.com" not in (
+        # Only match the success line; the "already rejected" message
+        # legitimately contains the email after a different word.
+        "\n".join(
+            line for line in second.output.splitlines() if "✓" in line
+        )
+    )
+    assert len(sent) == 1, (
+        "duplicate reject must NOT re-send the rejection email "
+        f"(got {len(sent)} sends, expected 1)"
+    )
+
 # -------------------- admin reset-password --------------------
 
 
@@ -262,8 +445,34 @@ def test_admin_reset_password_writes_new_value(project_dir: Path) -> None:
     assert result.exit_code == 0, result.output
     new = json.loads(secrets_file.read_text())["admin_password"]
     assert new and new != old
-    # Password should appear in the output (so the user can copy it)
-    assert new in result.output
+
+
+def test_admin_reset_password_does_not_print_password_to_stdout(
+    project_dir: Path,
+) -> None:
+    """#337: the new password must NEVER appear in command output.
+
+    Printing it to stdout leaks the credential to terminal scrollback,
+    tmux/screen capture buffers, asciinema/script recordings, and
+    pair-programming screenshots. The user reads it back from
+    ``.parbaked.json`` instead.
+    """
+    secrets_file = project_dir / ".parbaked.json"
+
+    result = runner.invoke(cli_app, ["admin", "reset-password"])
+    assert result.exit_code == 0, result.output
+
+    new_password = json.loads(secrets_file.read_text())["admin_password"]
+    assert new_password, "fixture sanity: a password was actually written"
+    assert new_password not in result.output, (
+        "admin reset-password leaked the new password to stdout — "
+        "this is the #337 regression. The password must only land in "
+        f".parbaked.json, never in command output. Got: {result.output!r}"
+    )
+    # The user still needs to know WHERE to read it from.
+    assert ".parbaked.json" in result.output
+    # And HOW to read it (no guessing the jq incantation).
+    assert "jq" in result.output and "admin_password" in result.output
 
 
 def test_admin_reset_password_preserves_other_secrets(project_dir: Path) -> None:
@@ -357,9 +566,6 @@ def test_no_help_output_leaks_github_issue_numbers() -> None:
 # CI gotcha: rich/typer wraps long output at the terminal width, so
 # version output may contain ANSI escapes / line-wrapping whitespace.
 # We strip ANSI and collapse whitespace before asserting.
-
-_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-
 
 def _flatten(text: str) -> str:
     """Strip ANSI escapes and collapse whitespace for terminal-width-safe

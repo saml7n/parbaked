@@ -76,6 +76,89 @@ def test_resend_bubbles_http_errors() -> None:
         ResendEmail(_cfg()).send(_MSG)
 
 
+def test_resend_logs_message_id_on_success(caplog) -> None:
+    """Successful sends must emit an INFO log line carrying the Resend
+    ``id`` so operators can correlate parbaked-logged signups with the
+    Resend dashboard. Throwing the id away was the bug fixed in #343."""
+    import logging as _logging
+
+    with (
+        caplog.at_level(_logging.INFO, logger="parbaked.email"),
+        patch("parbaked.email.resend.post_json") as mock_post,
+    ):
+        mock_post.return_value = b'{"id":"test-msg-123"}'
+        ResendEmail(_cfg()).send(_MSG)
+
+    matching = [
+        rec for rec in caplog.records
+        if rec.name == "parbaked.email"
+        and "email.sent" in rec.getMessage()
+    ]
+    assert len(matching) == 1, [r.getMessage() for r in caplog.records]
+    msg = matching[0].getMessage()
+    assert matching[0].levelname == "INFO"
+    assert "test-msg-123" in msg
+    assert "user@example.com" in msg
+    # Secrets must never reach the log line — the API key lives in the
+    # Authorization header, never in the message.
+    assert "re_test_secret" not in msg
+
+
+def test_resend_success_log_handles_missing_id_gracefully(caplog) -> None:
+    """If Resend ever returns 2xx with no ``id`` (or unparseable body),
+    we still emit the INFO line so the send is not invisible — the id
+    field just falls back to a sentinel string."""
+    import logging as _logging
+
+    with (
+        caplog.at_level(_logging.INFO, logger="parbaked.email"),
+        patch("parbaked.email.resend.post_json") as mock_post,
+    ):
+        mock_post.return_value = b""
+        ResendEmail(_cfg()).send(_MSG)
+
+    matching = [
+        rec for rec in caplog.records
+        if rec.name == "parbaked.email"
+        and "email.sent" in rec.getMessage()
+    ]
+    assert len(matching) == 1, [r.getMessage() for r in caplog.records]
+    assert matching[0].levelname == "INFO"
+
+
+def test_resend_logs_warning_with_error_body_on_failure(caplog) -> None:
+    """4xx / 5xx responses must produce a WARNING log line that includes
+    the upstream error body excerpt — operators triaging "why did the
+    welcome email never go out?" need that string. The API key must NOT
+    appear in the warning line."""
+    import logging as _logging
+
+    err = HTTPEmailError(
+        "https://api.resend.com/emails returned 422: "
+        '{"message":"domain not verified","statusCode":422}'
+    )
+    with (
+        caplog.at_level(_logging.WARNING, logger="parbaked.email"),
+        patch("parbaked.email.resend.post_json", side_effect=err),
+        pytest.raises(HTTPEmailError),
+    ):
+        ResendEmail(_cfg()).send(_MSG)
+
+    matching = [
+        rec for rec in caplog.records
+        if rec.name == "parbaked.email"
+        and "email.send_failed" in rec.getMessage()
+    ]
+    assert len(matching) == 1, [r.getMessage() for r in caplog.records]
+    msg = matching[0].getMessage()
+    assert matching[0].levelname == "WARNING"
+    assert "domain not verified" in msg
+    assert "user@example.com" in msg
+    # No secrets in logs — neither the API key nor the request body.
+    assert "re_test_secret" not in msg
+    assert "hello there" not in msg
+
+
 def test_parbaked_auto_picks_resend_when_key_set(tmp_path: Path) -> None:
     from fastapi import FastAPI
 

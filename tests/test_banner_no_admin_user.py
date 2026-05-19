@@ -32,9 +32,11 @@ def test_boot_banner_omits_admin_user(tmp_path: Path, capsys) -> None:
         banner=True,
     )
     out = capsys.readouterr().out
-    # Other banner content still present
+    # Other banner content still present. The label was renamed to
+    # "Admin UI:" in #328 when the banner grew Frontend/Backend
+    # sections — same row, clearer audience.
     assert "parbaked v" in out
-    assert "Admin panel:" in out
+    assert "Admin UI:" in out
     # The line we removed
     assert "Admin user:" not in out
     assert "as `admin`" not in out

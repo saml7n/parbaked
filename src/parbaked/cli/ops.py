@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -283,6 +284,78 @@ def _start_cloudflared(port: int) -> tuple[subprocess.Popen, str]:
     return proc, tunnel_url[0]
 
 
+def _port_in_use(host: str, port: int) -> bool:
+    """Return ``True`` if something is already listening on ``host:port`` (#315).
+
+    Pre-flight check before we hand control to uvicorn. We use
+    ``connect_ex`` rather than ``bind`` because ``bind`` on a non-loopback
+    interface (e.g. ``0.0.0.0``) can succeed for a fleeting moment on
+    macOS even when another process already holds the port via SO_REUSEPORT
+    games, and we'd then race uvicorn to the same error. ``connect_ex``
+    asks "is there a listener?" directly and is the same probe industry
+    tools (Vite, Streamlit) use.
+
+    ``host=0.0.0.0`` means "all interfaces", which isn't a valid connect
+    target — substitute the loopback so the probe asks "is anyone
+    listening on the local box at this port?". That's the right
+    question: uvicorn's bind on 0.0.0.0 would conflict with a listener
+    on 127.0.0.1 just as much as with one on 0.0.0.0.
+    """
+    probe_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.5)
+            return sock.connect_ex((probe_host, port)) == 0
+    except OSError:
+        # IPv6 hosts (``::``, ``::1``) raise ``socket.gaierror`` against
+        # an ``AF_INET`` socket — also any other "we can't probe this
+        # safely" error. Returning False means "we couldn't determine
+        # the port was in use" which lets uvicorn handle its own
+        # binding errors as a fallback rather than blocking a valid
+        # config (#315 Devin).
+        return False
+
+
+def _identify_port_holder(port: int) -> tuple[int | None, str | None]:
+    """Best-effort: return ``(pid, process_name)`` of the listener on ``port``.
+
+    Tries ``lsof -i :PORT -sTCP:LISTEN -P -n`` and parses the first
+    matching line. Defensive: ``lsof`` is not installed on every box
+    (some minimal Linux images, all stock Windows) — we swallow the
+    ``FileNotFoundError`` and return ``(None, None)`` so the caller
+    can still surface a useful "port in use" error without the PID.
+
+    Output format (whitespace-aligned columns):
+
+        COMMAND  PID  USER  FD  TYPE  DEVICE  SIZE/OFF  NODE  NAME
+        Python  4823  sam   3u  IPv4  …       0t0       TCP   *:8000 (LISTEN)
+
+    We pull the second token (PID) and the first (COMMAND). The header
+    row is skipped by matching only lines whose second token is an
+    integer.
+    """
+    try:
+        result = subprocess.run(
+            ["lsof", "-i", f":{port}", "-sTCP:LISTEN", "-P", "-n"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=2.0,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return (None, None)
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        try:
+            pid = int(parts[1])
+        except ValueError:
+            continue
+        return (pid, parts[0])
+    return (None, None)
+
+
 def dev(
     port: int = typer.Option(8000, "--port", "-p", help="Port to bind"),
     host: str = typer.Option(
@@ -336,6 +409,29 @@ def dev(
     # despite passing --tunnel — confusing and wrong.
     if tunnel:
         _require("cloudflared", _CLOUDFLARED_INSTALL_HINT)
+    # Pre-flight port check (#315). Without this, uvicorn boots, fails
+    # with a bare ``[Errno 48] Address already in use``, and dumps a
+    # Python traceback + a ``coroutine ... was never awaited`` warning.
+    # Probe the port ourselves, identify the holder via lsof when we can,
+    # and surface a friendly message before uvicorn ever runs.
+    if _port_in_use(host, port):
+        pid, name = _identify_port_holder(port)
+        if pid is not None:
+            holder = f"{name} (pid {pid})" if name else f"pid {pid}"
+            error(
+                f"Port {port} is already in use by {holder}.\n"
+                f"  Stop it with: kill {pid}\n"
+                f"  Or pick a different port: parbaked dev --port {port + 1}"
+            )
+        else:
+            # lsof missing / unparseable (Windows, minimal Linux images).
+            # Skip the holder identification but still give the operator
+            # an actionable next step.
+            error(
+                f"Port {port} is already in use.\n"
+                f"  Pick a different port: parbaked dev --port {port + 1}"
+            )
+        raise typer.Exit(1)
     app = "parbaked.runtime:create_app"
 
     cmd = ["uvicorn", app, "--port", str(port), "--host", host, "--factory"]
@@ -478,12 +574,32 @@ def tunnel(
     )
     env = os.environ.copy()
     env["PARBAKED_TRUST_PROXY_HEADERS"] = "true"
-    raise typer.Exit(
-        _run(
-            ["cloudflared", "tunnel", "--url", f"http://localhost:{port}"],
-            env=env,
-        )
+    # #342: spawn cloudflared as a managed subprocess so Ctrl-C from the
+    # parent reliably tears the child down. Using ``_run`` (which wraps
+    # ``subprocess.run``) leaked orphans on some platforms — the child
+    # didn't always see the SIGINT, and the python parent exited while
+    # cloudflared kept running with a live ``*.trycloudflare.com`` URL
+    # pointing at localhost. Wrap Popen with try/finally: on
+    # KeyboardInterrupt, terminate; if the child doesn't exit within 5s,
+    # kill -9. This matches the pattern already used for ``--tunnel``
+    # bundled mode in ``dev()``.
+    proc = subprocess.Popen(  # noqa: S603 — argv is hard-coded
+        ["cloudflared", "tunnel", "--url", f"http://localhost:{port}"],
+        env=env,
     )
+    try:
+        rc = proc.wait()
+    except KeyboardInterrupt:
+        rc = 0  # user-initiated stop is a clean exit
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+    raise typer.Exit(rc)
 
 
 def _require_onboarded(action: str) -> None:
@@ -606,7 +722,18 @@ def logs() -> None:
     # ``fly logs`` would surface a cryptic "no app specified" error. Point
     # at the right next command instead.
     _require_onboarded("logs")
-    raise typer.Exit(_run(["fly", "logs"]))
+    # #339: pass ``-a <fly_app_name>`` explicitly. flyctl otherwise looks
+    # for ``fly.toml`` in cwd to derive the app name, but parbaked's
+    # generated fly.toml lives at ``.parbaked/build/fly.toml`` — flyctl
+    # can't find it and bails with "Error: the config for your app is
+    # missing an app name." Read the cached app name from the same
+    # ``.parbaked/deploy.json`` the wizard wrote (which ``_require_onboarded``
+    # has already proven exists), so this keeps working even if
+    # ``.parbaked/build`` was cleaned.
+    from parbaked.cli.deploy_wizard import load_state
+
+    fly_app_name = load_state().get("fly_app_name")
+    raise typer.Exit(_run(["fly", "logs", "-a", fly_app_name]))
 
 
 def secrets(
@@ -629,12 +756,24 @@ def secrets(
         )
         raise typer.Exit(1)
 
+    # #340: pass ``-a <fly_app_name>`` explicitly — same root cause as
+    # #339 (logs). flyctl looks for ``fly.toml`` in cwd to derive the app
+    # name, but parbaked's fly.toml is at ``.parbaked/build/fly.toml``,
+    # so flyctl errors with "Error: the config for your app is missing
+    # an app name." Read the cached app name from
+    # ``.parbaked/deploy.json`` — ``_require_onboarded`` has already
+    # proven it exists.
+    from parbaked.cli.deploy_wizard import load_state
+
+    fly_app_name = load_state().get("fly_app_name")
     info(f"Pushing {env_file} → fly secrets…")
     # `fly secrets import` reads from stdin
     try:
         with env_file.open("rb") as fh:
             rc = subprocess.run(
-                ["fly", "secrets", "import"], stdin=fh, check=False
+                ["fly", "secrets", "import", "-a", fly_app_name],
+                stdin=fh,
+                check=False,
             ).returncode
     except KeyboardInterrupt:
         rc = 130

@@ -30,6 +30,7 @@ import socket
 import subprocess
 import textwrap
 from collections.abc import Callable
+from io import StringIO
 from pathlib import Path
 from typing import Any
 
@@ -551,21 +552,76 @@ def tool_users_show(email: str) -> dict[str, Any]:
     }
 
 
+def _mcp_safe_email_transport(config):
+    """Return an EmailTransport safe to use over the MCP stdio channel.
+
+    MCP speaks newline-delimited JSON-RPC over stdout — anything a tool
+    writes to ``sys.stdout`` that isn't a valid JSON-RPC frame breaks
+    the transport (#330). The default ``ConsoleEmail`` returned by
+    :func:`make_email_transport` writes the rendered email straight to
+    stdout, which is fine for ``parbaked dev`` but catastrophic for the
+    agent surface.
+
+    We swap it for a ``StringIO``-backed ``ConsoleEmail`` that captures
+    the rendered output in-memory instead of touching stdout. Real
+    transports (``ResendEmail``) are passed through unchanged — they
+    don't write to stdout.
+
+    Returns ``(transport, buffer)`` — ``buffer`` is the ``StringIO`` we
+    captured into when we swapped, or ``None`` when we passed a real
+    transport through. The tool surfaces the captured preview to the
+    agent so audit visibility isn't lost.
+    """
+    from parbaked.cli._db import make_email_transport
+    from parbaked.email.console import ConsoleEmail
+
+    transport = make_email_transport(config)
+    if isinstance(transport, ConsoleEmail):
+        buffer = StringIO()
+        return ConsoleEmail(buffer=buffer, config=config), buffer
+    return transport, None
+
+
+def _email_preview_from_buffer(buffer) -> str | None:
+    """Return a (possibly truncated) preview of a captured email buffer.
+
+    Caps the response at 4 KiB so a multi-attachment HTML mail doesn't
+    bloat the JSON-RPC frame. ``None`` if nothing was captured (real
+    transport path, or the swap didn't fire).
+    """
+    if buffer is None:
+        return None
+    text = buffer.getvalue()
+    if not text:
+        return None
+    limit = 4096
+    if len(text) > limit:
+        return text[:limit] + f"\n... [truncated, full size {len(text)} bytes]"
+    return text
+
+
 def tool_users_approve(email: str) -> dict[str, Any]:
     """Wraps ``parbaked users approve``. Returns whether the row
-    transitioned (False = was already active)."""
+    transitioned (False = was already active).
+
+    Note: when the project is in console-email mode (no ``resend_key``
+    configured), the rendered approval email is captured in-memory and
+    returned in ``email_preview`` instead of being written to stdout —
+    stdout is the MCP JSON-RPC transport and any non-frame bytes there
+    corrupt the channel (#330).
+    """
     if not _in_parbaked_project():
         return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
     from sqlmodel import select
 
     from parbaked.auth.models import User
     from parbaked.auth.service import approve_user
-    from parbaked.cli._db import load_config, make_email_transport, open_session
+    from parbaked.cli._db import load_config, open_session
     from parbaked.email.templates import Templates
     from parbaked.hooks import Hooks
 
     config = load_config()
-    transport = make_email_transport(config)
+    transport, preview_buffer = _mcp_safe_email_transport(config)
     session = next(open_session())
     # Emails are stored lower-cased at signup (#164); lower-case the
     # caller's argument so case variants resolve to the same row.
@@ -577,7 +633,7 @@ def tool_users_approve(email: str) -> dict[str, Any]:
         config=config, email=transport,
         templates=Templates(), hooks=Hooks(), via="mcp",
     )
-    return {
+    response: dict[str, Any] = {
         "ok": True,
         # Return the canonical (stored, lower-cased) form, not the caller's
         # input — downstream consumers want one address per user, not one
@@ -586,6 +642,10 @@ def tool_users_approve(email: str) -> dict[str, Any]:
         "status": "active",
         "changed": changed,
     }
+    preview = _email_preview_from_buffer(preview_buffer)
+    if preview is not None:
+        response["email_preview"] = preview
+    return response
 
 
 def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
@@ -604,6 +664,11 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
     notice is suppressed. Useful when the agent is moderating a junk
     queue and doesn't want to re-send mail to addresses that are
     already obviously fake — mirrors the CLI's ``--no-email`` flag.
+
+    When ``no_email=False`` and the project is in console-email mode,
+    the rendered rejection email is captured in-memory and surfaced in
+    ``email_preview`` rather than written to stdout — stdout is the MCP
+    JSON-RPC transport (#330).
     """
     if not _in_parbaked_project():
         return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
@@ -611,13 +676,14 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
 
     from parbaked.auth.models import User
     from parbaked.auth.service import reject_user
-    from parbaked.cli._db import load_config, make_email_transport, open_session
+    from parbaked.cli._db import load_config, open_session
     from parbaked.email.base import EmailTransport
     from parbaked.email.templates import Templates
     from parbaked.hooks import Hooks
 
     config = load_config()
     transport: EmailTransport
+    preview_buffer: StringIO | None
     if no_email:
         # Local no-op transport — matches the CLI's _NullEmail. Defined
         # inline because this is the only MCP tool that needs it; if a
@@ -627,8 +693,9 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
                 return None
 
         transport = _NullTransport()  # type: ignore[assignment]
+        preview_buffer = None
     else:
-        transport = make_email_transport(config)
+        transport, preview_buffer = _mcp_safe_email_transport(config)
     session = next(open_session())
     # Emails are stored lower-cased at signup (#164); lower-case the
     # caller's input so case variants resolve to the same row.
@@ -640,7 +707,7 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
         config=config, email=transport,
         templates=Templates(), hooks=Hooks(), via="mcp",
     )
-    return {
+    response: dict[str, Any] = {
         "ok": True,
         # Return the canonical (lower-cased, stored) email — mirrors
         # tool_users_approve so consumers get one address per user
@@ -649,6 +716,10 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
         "status": "rejected",
         "changed": changed,
     }
+    preview = _email_preview_from_buffer(preview_buffer)
+    if preview is not None:
+        response["email_preview"] = preview
+    return response
 
 
 def tool_users_issue_reset(email: str) -> dict[str, Any]:
