@@ -900,6 +900,40 @@ def test_eject_outside_project_fails(tmp_path: Path) -> None:
     assert "parbaked.toml" in result["error"]
 
 
+def test_eject_refuses_cwd_as_target_dir(tmp_path: Path, monkeypatch) -> None:
+    """#280 Devin — CRITICAL data-loss vector: passing ``target_dir="."``
+    (or ``""``) resolved to cwd itself. ``parbaked.eject._eject`` runs
+    ``shutil.rmtree(output_dir)`` before writing, so a permissive
+    containment check would have wiped parbaked.toml + routes/ +
+    models.py + .parbaked.json + the DB.
+
+    Refuse cwd-as-target outright and confirm nothing on disk gets
+    touched.
+    """
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    # Snapshot a critical file that would have been clobbered.
+    parbaked_toml = tmp_path / "parbaked.toml"
+    pre_contents = parbaked_toml.read_text()
+    pre_inode = parbaked_toml.stat().st_ino
+
+    for poison in (".", "", "./", ".//"):
+        result = mcp.tool_eject(target_dir=poison)
+        assert result["ok"] is False, (
+            f"tool_eject(target_dir={poison!r}) must be refused: {result}"
+        )
+        assert "STRICT subdirectory" in result["error"] or "cwd" in result["error"].lower()
+        # Critical: parbaked.toml must still exist and be unchanged.
+        assert parbaked_toml.exists(), (
+            f"parbaked.toml was deleted by tool_eject(target_dir={poison!r})!"
+        )
+        assert parbaked_toml.read_text() == pre_contents
+        assert parbaked_toml.stat().st_ino == pre_inode
+
+
 # -------------------- email_setup_status --------------------
 
 

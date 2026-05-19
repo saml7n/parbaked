@@ -701,10 +701,22 @@ def tool_eject(target_dir: str | None = None) -> dict[str, Any]:
         else (Path.cwd() / target_path)
     ).resolve()
     cwd = Path.cwd().resolve()
-    if not (target_abs == cwd or target_abs.is_relative_to(cwd)):
+    # Eject is DESTRUCTIVE — ``parbaked.eject._eject`` runs
+    # ``shutil.rmtree(output_dir)`` before populating the export tree
+    # (#229). ``target_abs == cwd`` would wipe the entire project
+    # (parbaked.toml, routes/, models.py, .parbaked.json, DB) — refuse
+    # cwd itself, not just paths outside it. The scaffold tool's
+    # containment check intentionally allows ``parent == cwd`` because
+    # scaffold creates a subdirectory; eject's contract is different.
+    # (#280 Devin — critical data-loss vector.)
+    if target_abs == cwd or not target_abs.is_relative_to(cwd):
         return {
             "ok": False,
-            "error": "eject target_dir must be inside the current working directory",
+            "error": (
+                "eject target_dir must be a STRICT subdirectory of the "
+                "current working directory — pointing at cwd itself would "
+                "delete the project tree."
+            ),
         }
 
     config = load_config()
