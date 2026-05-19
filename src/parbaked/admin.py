@@ -425,12 +425,22 @@ def build_admin_router(
                 signin_url = (
                     f"{config.app_url.rstrip('/')}{prefix}/signin/{token}"
                 )
-                safe_send(email, templates.admin_signin(signin_url, config))
+                # ``safe_send`` returns False when the transport raises
+                # (Resend 403, bad key, network blip). Without threading
+                # that return value through, the audit log would record
+                # ``success=True`` on a request where no email ever left
+                # the building — invisible to the operator reading logs
+                # later (#206 item 4). Mirrors the email_sent shape the
+                # signup endpoint records for #88. Note: the user-facing
+                # response is unchanged ("If that's the admin address, a
+                # sign-in link is on its way.") — no enumeration. The
+                # real outcome lives in the audit event.
+                sent = safe_send(email, templates.admin_signin(signin_url, config))
                 log_event(
                     "admin.signin.request",
                     ip=ip,
-                    success=True,
-                    extra={"matched": True},
+                    success=sent,
+                    extra={"matched": True, "email_sent": sent},
                 )
             else:
                 # Don't leak which email is configured. Don't send a
