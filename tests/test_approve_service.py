@@ -224,3 +224,127 @@ def test_audit_via_field_distinguishes_entry_points(pb, caplog) -> None:
         if r.name == "parbaked.audit" and getattr(r, "event", None) == "approve"
     ]
     assert set(via_values) == {"dashboard", "magic_link", "cli"}
+
+
+# -------------------- duplicate-state side-effect gating (#336) --------------------
+#
+# These pin the contract that drove #336: when ``approve_user`` /
+# ``reject_user`` short-circuit because the row is already in the target
+# state, NONE of the side-effects fire — no welcome/rejection email is
+# re-sent, no second audit event is logged, no ``on_approve`` /
+# ``on_reject`` hook is re-invoked. Without this, a duplicate
+# ``parbaked users approve <already-active>`` would spam the user with a
+# second "you're in!" mail (bad UX, hurts Resend sender reputation), and a
+# duplicate ``parbaked users reject <already-rejected>`` would re-send
+# "About your signup" to a user who was already notified. The early-return
+# branch in ``service.py`` is load-bearing for this — the tests below
+# would fail if anyone re-ordered the side-effects above the guard.
+
+
+def test_approve_user_no_op_sends_no_email_and_no_audit_and_no_hook(
+    pb, caplog
+) -> None:
+    """#336: re-approving an already-active user must not re-mail / re-log / re-hook.
+
+    Caught in the wild as `parbaked users approve alice@example.com` run
+    twice (typo'd, then re-run) — the user got two welcome mails. The
+    service-layer early-return is the guard; this test pins it down so a
+    future refactor that moves the email send above the status check
+    fails CI loudly instead of silently doubling Resend traffic.
+    """
+    instance, config = pb
+    user = _new_pending_user(instance)
+
+    # First call: real transition. We don't care about its side-effects
+    # here — we just need the row in the active state so the second call
+    # is the no-op path under test.
+    with Session(instance.engine) as s:
+        u = s.get(User, user.id)
+        approve_user(
+            u, s, config=config, email=instance.email,
+            templates=Templates(), hooks=Hooks(), via="test",
+        )
+
+    # Drain the ConsoleEmail's `sent` list and reset the caplog so the
+    # second call's assertions are about NEW activity only — otherwise the
+    # first-call welcome mail leaks into the no-op assertion.
+    instance.email.sent.clear()  # type: ignore[union-attr]
+    caplog.clear()
+
+    fired: list[str] = []
+    with caplog.at_level(logging.INFO, logger="parbaked.audit"), Session(
+        instance.engine
+    ) as s:
+        u = s.get(User, user.id)
+        changed = approve_user(
+            u, s, config=config, email=instance.email,
+            templates=Templates(),
+            hooks=Hooks(on_approve=lambda u: fired.append(u.email)),
+            via="test",
+        )
+
+    assert changed is False
+    # No second welcome email — the load-bearing assertion for #336.
+    assert instance.email.sent == [], (  # type: ignore[union-attr]
+        "no-op approve should not re-send the welcome email"
+    )
+    # No second audit event for "approve" on this user. Other unrelated
+    # audit events from the bootstrap / first call were drained above.
+    approve_events = [
+        r for r in caplog.records
+        if r.name == "parbaked.audit" and getattr(r, "event", None) == "approve"
+    ]
+    assert approve_events == [], (
+        "no-op approve should not emit a second audit event"
+    )
+    # No hook re-fire on no-op.
+    assert fired == []
+
+
+def test_reject_user_no_op_sends_no_email_and_no_audit_and_no_hook(
+    pb, caplog
+) -> None:
+    """#336: re-rejecting an already-rejected user must not re-mail / re-log / re-hook.
+
+    Symmetric to the approve case above. The duplicate rejection email is
+    the worse of the two from a user perspective ("About your signup" a
+    second time, days later, when you'd already moved on).
+    """
+    instance, config = pb
+    user = _new_pending_user(instance)
+
+    # First call: real transition into rejected.
+    with Session(instance.engine) as s:
+        u = s.get(User, user.id)
+        reject_user(
+            u, s, config=config, email=instance.email,
+            templates=Templates(), hooks=Hooks(), via="test",
+        )
+
+    instance.email.sent.clear()  # type: ignore[union-attr]
+    caplog.clear()
+
+    fired: list[str] = []
+    with caplog.at_level(logging.INFO, logger="parbaked.audit"), Session(
+        instance.engine
+    ) as s:
+        u = s.get(User, user.id)
+        changed = reject_user(
+            u, s, config=config, email=instance.email,
+            templates=Templates(),
+            hooks=Hooks(on_reject=lambda u: fired.append(u.email)),
+            via="test",
+        )
+
+    assert changed is False
+    assert instance.email.sent == [], (  # type: ignore[union-attr]
+        "no-op reject should not re-send the rejection email"
+    )
+    reject_events = [
+        r for r in caplog.records
+        if r.name == "parbaked.audit" and getattr(r, "event", None) == "reject"
+    ]
+    assert reject_events == [], (
+        "no-op reject should not emit a second audit event"
+    )
+    assert fired == []
