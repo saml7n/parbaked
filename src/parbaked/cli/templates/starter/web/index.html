@@ -149,6 +149,27 @@ const show = (id) => {
   $(id).classList.remove('hidden');
 };
 
+// Normalise a FastAPI/parbaked error body's `detail` into renderable copy.
+// Two shapes flow through here:
+//   - parbaked's own 400s (`auth/router.py`) return `{"detail": "<string>"}`
+//     — render verbatim.
+//   - FastAPI/pydantic 422s return `{"detail": [{loc, msg, type, ...}, ...]}`
+//     — join the `msg` fields so the inline error reads like a real
+//     validation message ("value is not a valid email address: …") instead
+//     of the literal "[object Object]" you get from `String(arr)` (#303).
+// Fallback to JSON.stringify so an unknown shape still surfaces *something*
+// useful in DevTools rather than a silent empty `<p>`.
+const formatDetail = (detail, fallback) => {
+  if (detail == null) return fallback;
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    return detail
+      .map((e) => (e && typeof e === 'object' && e.msg) ? e.msg : JSON.stringify(e))
+      .join('; ');
+  }
+  return JSON.stringify(detail);
+};
+
 // Auth tab toggle: login is the default; clicking a tab swaps which
 // panel is visible and updates aria-selected / aria-hidden so screen
 // readers stay in sync. Plain DOM API, no framework (#293).
@@ -208,8 +229,10 @@ $('signup-form').addEventListener('submit', async (e) => {
     // and bail rather than throwing. Duplicate emails no longer return
     // 409 (#179: no enumeration) — they hit the 201 branch above and
     // see the same "check your inbox" copy as a fresh signup.
+    // 422s carry an array-shaped `detail` (FastAPI/pydantic) — `formatDetail`
+    // joins the per-field messages so we never render literal "[object Object]" (#303).
     let detail = 'Signup failed';
-    try { detail = (await r.json()).detail || detail; } catch (_) { /* non-JSON body */ }
+    try { detail = formatDetail((await r.json()).detail, detail); } catch (_) { /* non-JSON body */ }
     $('signup-err').textContent = detail;
   } catch (_) {
     $('signup-err').textContent = 'Signup failed';
@@ -234,8 +257,10 @@ $('login-form').addEventListener('submit', async (e) => {
     // Show the server's message inline; do NOT throw — an unhandled
     // rejection here would print a red [ERROR] in DevTools console.
     if (!r.ok) {
+      // 422s carry an array-shaped `detail` (FastAPI/pydantic) — normalise
+      // through `formatDetail` so we never render "[object Object]" (#303).
       let detail = 'Login failed';
-      try { detail = (await r.json()).detail || detail; } catch (_) { /* non-JSON body */ }
+      try { detail = formatDetail((await r.json()).detail, detail); } catch (_) { /* non-JSON body */ }
       $('login-err').textContent = detail;
       return;
     }

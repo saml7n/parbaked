@@ -228,6 +228,110 @@ def _is_safe_annotation(value: str) -> bool:
     )
 
 
+def _collect_imported_names(source: str) -> set[str]:
+    """Return the set of names brought into module scope by top-level imports.
+
+    Walks the AST instead of grepping the source — a commented example
+    block (``# from sqlmodel import Field, SQLModel``) used to fool the
+    string-based check in ``tool_add_model``, leaving the freshly
+    written ``class Note(SQLModel, ...)`` with no real import for
+    ``SQLModel`` / ``Field`` / ``UUID`` and crashing the dev server on
+    reload (#301).
+
+    Imports inside ``if TYPE_CHECKING:`` blocks or function bodies are
+    ignored — those don't satisfy runtime references. A malformed file
+    (un-parseable Python) returns an empty set, so the caller treats
+    every needed name as missing and prepends fresh imports.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return set()
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                names.add(alias.asname or alias.name)
+    return names
+
+
+def _import_insertion_lineno(source: str) -> int:
+    """Return the 1-based line *after* which new imports should be inserted.
+
+    The convention is "below the module docstring and any existing
+    top-level imports, above the first real statement". Returns 0 if
+    nothing in the file precedes the first non-import statement, which
+    callers interpret as "prepend at top of file".
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return 0
+    anchor = 0
+    for node in tree.body:
+        is_string_expr = (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        )
+        if is_string_expr or isinstance(node, (ast.Import, ast.ImportFrom)):
+            anchor = node.end_lineno or anchor
+        else:
+            break
+    return anchor
+
+
+def _insert_imports(source: str, imports: list[str]) -> str:
+    """Insert ``imports`` (one per line, already deduped + alphabetised)
+    after the module docstring and any existing top-level imports.
+
+    Idempotent against being called twice with the same set — but the
+    caller is expected to dedupe against :func:`_collect_imported_names`
+    first so we only ever insert the missing names.
+    """
+    if not imports:
+        return source
+    block = "\n".join(imports) + "\n"
+    anchor = _import_insertion_lineno(source)
+    if anchor == 0:
+        # No docstring, no existing imports — prepend at top of file.
+        # Add a trailing blank line so the next statement isn't glued
+        # straight onto the new import.
+        return block + "\n" + source if source else block
+    lines = source.splitlines(keepends=True)
+    head = "".join(lines[:anchor])
+    tail = "".join(lines[anchor:])
+    if not head.endswith("\n"):
+        head += "\n"
+    # PEP-8: blank line between the module docstring and the first
+    # import. If ``head`` is exactly the docstring (no existing
+    # imports), seed that separator before our new import block. We
+    # peek at the AST again rather than string-sniffing to stay
+    # consistent with the rest of the parsing in this module.
+    try:
+        head_tree = ast.parse(head)
+    except SyntaxError:
+        head_tree = None
+    head_is_docstring_only = (
+        head_tree is not None
+        and len(head_tree.body) == 1
+        and isinstance(head_tree.body[0], ast.Expr)
+        and isinstance(head_tree.body[0].value, ast.Constant)
+        and isinstance(head_tree.body[0].value.value, str)
+    )
+    if head_is_docstring_only:
+        block = "\n" + block
+    # Tail may start with a blank line or jump straight to the next
+    # statement. Normalise to "imports, then blank line, then tail" so
+    # ruff / black don't immediately want to rewrap the result.
+    if tail and not tail.startswith("\n"):
+        block += "\n"
+    return head + block + tail
+
+
 def tool_add_model(
     name: str,
     fields: dict[str, str],
@@ -268,8 +372,6 @@ def tool_add_model(
         return {"ok": False, "error": "invalid field annotation"}
 
     models_py = Path("models.py")
-    if not models_py.exists():
-        models_py.write_text('"""SQLModel tables for this app."""\n')
 
     field_lines = "\n".join(f"    {k}: {v}" for k, v in fields.items())
     if per_user:
@@ -290,24 +392,42 @@ def tool_add_model(
     if field_lines:
         block += field_lines + "\n"
 
-    current = models_py.read_text()
-    imports_needed = []
-    if "from sqlmodel" not in current:
-        imports_needed.append("from sqlmodel import Field, SQLModel")
-    # ``UUID`` is only needed when we scaffold the per-user foreign key.
-    # A global-table scaffold doesn't reference it, so we'd be leaving
-    # an unused import in models.py (ruff F401 in user code) if we
-    # always added it.
-    if (
-        per_user
-        and "from uuid import UUID" not in current
-        and "UUID" not in current
-    ):
-        imports_needed.append("from uuid import UUID")
-    if imports_needed:
-        models_py.write_text(current + "\n" + "\n".join(imports_needed) + "\n" + block)
-    else:
-        models_py.write_text(current + block)
+    # Names the freshly-rendered class block references at runtime. We
+    # diff this against the imports actually present in the file (via
+    # ``_collect_imported_names``) and prepend whichever are missing —
+    # alphabetised, no duplicates, and only the ones this class needs.
+    # ``UUID`` is intentionally absent for global tables: the rendered
+    # body doesn't mention it, so dragging the import in would leave an
+    # unused-import lint failure in user code.
+    required_imports: dict[str, str] = {
+        "Field": "from sqlmodel import Field, SQLModel",
+        "SQLModel": "from sqlmodel import Field, SQLModel",
+    }
+    if per_user:
+        required_imports["UUID"] = "from uuid import UUID"
+
+    current = models_py.read_text() if models_py.exists() else ""
+    have = _collect_imported_names(current)
+    missing_statements = sorted({
+        stmt for name_, stmt in required_imports.items() if name_ not in have
+    })
+
+    new_source = _insert_imports(current, missing_statements) + block
+
+    # Compile-check before persisting — if the result isn't parseable
+    # Python we surface a structured error rather than writing broken
+    # source (#301 acceptance: "agent learns it didn't work rather than
+    # getting a 'success' lie"). We never roll back a previously-good
+    # file because we haven't written yet.
+    try:
+        ast.parse(new_source)
+    except SyntaxError as exc:
+        return {
+            "ok": False,
+            "error": f"generated models.py would not parse: {exc.msg} (line {exc.lineno})",
+        }
+
+    models_py.write_text(new_source)
 
     auto_fields = ["id", "user_id"] if per_user else ["id"]
     return {

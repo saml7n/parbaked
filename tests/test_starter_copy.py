@@ -400,3 +400,66 @@ def test_starter_html_forms_still_post_to_correct_endpoints(tmp_path: Path) -> N
     assert re.search(r"fetch\(['\"]/auth/signup['\"]", body), body
     assert re.search(r"fetch\(['\"]/auth/login['\"]", body), body
     assert re.search(r"fetch\(['\"]/auth/forgot-password['\"]", body), body
+
+
+def test_starter_html_normalises_array_shaped_detail(tmp_path: Path) -> None:
+    """FastAPI 422s return ``detail`` as an array of error objects, not a
+    string. The starter must normalise that shape before assigning it to
+    ``textContent`` — otherwise the inline error reads the literal
+    "[object Object]" (#303).
+
+    We can't run the JS in a unit test, so we pin the contract three ways:
+
+      1. A ``formatDetail`` helper exists in the inline script.
+      2. It branches on ``Array.isArray`` (the 422 case).
+      3. It pulls ``.msg`` off each entry — that's the human-readable
+         pydantic field. Without this the join would still produce
+         "[object Object];[object Object]" for a multi-error body.
+    """
+    body = _scaffold(tmp_path)
+
+    # The helper itself must be declared so both error handlers can call it.
+    assert "formatDetail" in body, body
+    assert "Array.isArray" in body, body
+    # The map() must reach for `.msg` on each pydantic error entry — that's
+    # the field that carries the human copy ("value is not a valid email
+    # address: ..."). Match either `.msg` property access or `['msg']` /
+    # `["msg"]` index access so a future refactor that swaps style still
+    # passes.
+    assert re.search(r"\.msg|\[['\"]msg['\"]\]", body), body
+
+
+def test_starter_html_signup_handler_uses_format_detail(tmp_path: Path) -> None:
+    """The signup handler is the one that actually trips on #303 — an
+    invalid email hits FastAPI's 422 path and the array-shaped detail
+    falls straight into ``textContent``. Pin that the signup catch
+    branch routes through ``formatDetail`` rather than assigning the
+    raw response detail.
+    """
+    body = _scaffold(tmp_path)
+
+    # Slice the signup submit handler so we don't false-positive on a
+    # formatDetail call elsewhere in the script. Anchor on the fetch URL
+    # we just pinned in the previous test and walk to the next handler.
+    start = body.index("/auth/signup")
+    end = body.index("/auth/login", start)
+    signup_handler = body[start:end]
+    assert "formatDetail" in signup_handler, signup_handler
+    # And the raw `.detail` shouldn't be assigned straight to textContent —
+    # if it were, the formatDetail call above would be dead code.
+    assert "= (await r.json()).detail" not in signup_handler, signup_handler
+
+
+def test_starter_html_login_handler_uses_format_detail(tmp_path: Path) -> None:
+    """The login handler shares the same shape mistake — a 422 on a
+    malformed login body would render "[object Object]" too. Pin that
+    its !r.ok branch also routes through ``formatDetail`` (#303).
+    """
+    body = _scaffold(tmp_path)
+
+    start = body.index("/auth/login")
+    # The forgot-password handler is the next /auth/ fetch — walk to it.
+    end = body.index("/auth/forgot-password", start)
+    login_handler = body[start:end]
+    assert "formatDetail" in login_handler, login_handler
+    assert "= (await r.json()).detail" not in login_handler, login_handler
