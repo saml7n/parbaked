@@ -37,6 +37,28 @@ promises a CHANGELOG migration recipe for every breaking change.
   different-looking page from the one they signed up on.
 
 ### Fixed
+- **`parbaked eject` works on a freshly-scaffolded never-booted project** (#349):
+  `parbaked new x && cd x && parbaked eject` used to crash with
+  `sqlite3.OperationalError: no such table: users` because the DB file
+  didn't exist yet — parbaked's migrations only ran on first
+  `create_app()`. Eject now probes for the `users` table and runs
+  `apply_migrations` on-demand when the parbaked-owned schema is
+  missing, so scaffold-then-eject works end-to-end without booting the
+  dev server. Already-booted DBs skip the step, preserving the #287
+  contract that consumer tables declared but not yet materialised are
+  warned about, not silently created. The parbaked-owned-schema
+  parallel to the #302 consumer-models autoload.
+- **`parbaked dev` diagnoses port-in-use before uvicorn boots** (#315):
+  the old behaviour was uvicorn launching, failing with a bare
+  `[Errno 48] Address already in use`, then dumping a Python traceback
+  plus a `coroutine 'Server.serve' was never awaited` warning — three
+  screens of noise that named no recovery path. The CLI now probes the
+  bind port with `socket.connect_ex` and, when something's listening,
+  identifies the holder via `lsof` (best-effort) and prints a friendly
+  `✗ Port 8000 is already in use by Python (pid 4823). Stop it with:
+  kill 4823 / Or pick a different port: parbaked dev --port 8001`
+  before exiting 1. When `lsof` is missing (minimal Linux images,
+  Windows) the message still fires without the PID details.
 - **MCP `add_model` writes a `models.py` that boots** (#301): the
   prior string-match check for "is `from sqlmodel ...` already in
   this file?" matched the commented-out example block in the starter
@@ -78,6 +100,20 @@ promises a CHANGELOG migration recipe for every breaking change.
   fallback for any path ending in a non-`.html` file extension; paths
   with no extension (real client-side routes like `/profile`) still
   fall back to `index.html`.
+- **SPA fallback no longer hides typo'd backend routes behind
+  `index.html`** (#331). The Accept-header gate from #132 caught the
+  JSON-explicit case (`Accept: application/json`) and the static-asset
+  gate from #304 caught the `/favicon.ico` case, but a browser
+  (`Accept: text/html,…`) hitting a typo'd `/auth/loginz`, `/api/userz`,
+  or `/webhooks/missing` still got a 200 + SPA shell. That's the wider
+  form of #132 — a JSON consumer or agent debugging an API endpoint
+  sees "request succeeded" with a webpage as the body. The SPA
+  fallback now also refuses to rewrite 404s under the documented
+  backend prefixes (`/auth/`, `/api/`, `/webhooks/`) and the
+  parbaked-owned `/health` route, so consumers and agents get the
+  natural FastAPI `{"detail":"Not Found"}` JSON they expect. Real
+  client-side routes (`/dashboard/settings`, anything outside the
+  reserved set) still fall back to `index.html`.
 - **`POST /auth/me/email` no longer lies about a verify email in
   dashboard-only mode** (#305): in no-email mode (neither `resend_key`
   nor `admin_email` configured) the endpoint used to return

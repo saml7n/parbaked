@@ -178,8 +178,18 @@ def approve_user(
     ``via`` is recorded as ``extra={"via": via}`` on the audit event so the
     operator can see which entry point triggered the action (magic_link,
     dashboard, cli).
+
+    Side-effects (welcome email, audit event, ``on_approve`` hook) ONLY fire
+    on a real transition. The early-return False below is the load-bearing
+    line: it sits BEFORE the email send / log_event / hooks.fire so a
+    duplicate call (admin clicks Approve twice, or the CLI is re-run after
+    the row already flipped) does not re-mail the user, double-log, or
+    re-fire downstream hooks. Without this gating a "you're in!" welcome
+    email would re-send on every duplicate call — confusing for the user
+    and bad for sender reputation at Resend / SendGrid (#336).
     """
     if user.status == UserStatus.active:
+        # No-op. Side-effects intentionally skipped — see docstring.
         return False
 
     now = datetime.now(UTC)
@@ -225,8 +235,16 @@ def reject_user(
 
     Sets ``revoked_at = now()`` so any outstanding JWT for the user is
     immediately invalidated (#37).
+
+    Side-effects (rejection email, audit event, ``on_reject`` hook) ONLY
+    fire on a real transition. The early-return False below is the
+    load-bearing line: it sits BEFORE the email send / log_event /
+    hooks.fire so re-running ``parbaked users reject bob@example.com``
+    against an already-rejected user does not re-mail Bob a second
+    "About your signup" notice (#336).
     """
     if user.status == UserStatus.rejected:
+        # No-op. Side-effects intentionally skipped — see docstring.
         return False
 
     user.status = UserStatus.rejected

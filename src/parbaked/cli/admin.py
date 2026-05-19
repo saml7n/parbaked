@@ -24,7 +24,21 @@ def reset_password(
         help="Path to the secrets JSON file (default: ./.parbaked.json)",
     ),
 ) -> None:
-    """Generate a new admin password, write it to .parbaked.json, print once."""
+    """Generate a new admin password and write it to .parbaked.json.
+
+    The new password is NEVER printed to stdout — printing would leak
+    it to terminal scrollback, tmux/screen capture buffers,
+    asciinema/script recordings, and pair-programming screenshots.
+    Read it back from the secrets file when you need it:
+
+        jq -r .admin_password .parbaked.json
+
+    This matches how ``parbaked init`` handles the auto-generated
+    admin password: write to ``.parbaked.json`` (0600), print only
+    the path. ``parbaked status`` lists secret *names* but never
+    *values* for the same reason — admin tooling exists to prevent
+    secrets-in-terminal-output, not to commit it.
+    """
     data: dict = {}
     if secrets_file.exists():
         try:
@@ -40,13 +54,10 @@ def reset_password(
     data["admin_password"] = new_password
     secrets_file.write_text(json.dumps(data, indent=2) + "\n")
 
-    info("New admin password:")
-    info("")
-    # ``markup=False`` so a password containing ``[`` doesn't get parsed
-    # as a rich markup tag and stripped from the output.
-    console.print(f"    {new_password}", markup=False, highlight=False)
-    info("")
-    info(f"Saved to {secrets_file.resolve()}")
+    # Do NOT print ``new_password`` here, ever. The whole point of #337
+    # was that we used to. The user reads it back from the secrets file.
+    success(f"New admin password written to {secrets_file.resolve()}")
+    info(f"Read it with:  jq -r .admin_password {secrets_file}")
     info("Restart your app (or set PARBAKED_ADMIN_PASSWORD) for the change to take effect.")
 
 

@@ -347,6 +347,93 @@ def test_users_approve_cli_hook_exception_does_not_crash(project_dir: Path) -> N
     assert "status:       active" in show.output
 
 
+# -------------------- duplicate-state transitions (#336) --------------------
+#
+# Symmetric to the service-layer tests in test_approve_service.py: assert
+# the CLI surface treats a second ``approve``/``reject`` of an
+# already-in-state user as informational (exit 0, no email re-send, no
+# duplicate audit / hook). #334 fixes the unrelated unknown-user exit code
+# to 1 but explicitly carves out this case: "already active" /
+# "already rejected" is informational, exit 0.
+
+
+def test_users_approve_already_active_is_informational_no_email(
+    project_dir: Path, monkeypatch
+) -> None:
+    """#336: a second ``parbaked users approve <already-active>`` must not
+    re-send the welcome email.
+
+    Recording transport pins the assertion at the CLI surface — the
+    service-layer test in test_approve_service.py pins the same thing one
+    level down. We need both: the service-layer guard is the actual
+    defence, but a future CLI rewrite that grew its own email send before
+    calling the service would slip past the service-level test.
+    """
+    sent: list = []
+
+    class _Recording:
+        def send(self, message) -> None:
+            sent.append(message)
+
+    import parbaked.cli.users as users_mod
+
+    monkeypatch.setattr(users_mod, "make_email_transport", lambda config: _Recording())
+
+    # First approve: transitions pending → active and sends the welcome.
+    first = runner.invoke(cli_app, ["users", "approve", "alice@example.com"])
+    assert first.exit_code == 0, first.output
+    assert "approved alice@example.com" in first.output
+    assert len(sent) == 1, "first approve should send one welcome email"
+
+    # Second approve: row is already active. Informational message, no
+    # second send. ``info()`` writes to stdout — same convention #334
+    # carves out for the "is already X" no-op branch.
+    second = runner.invoke(cli_app, ["users", "approve", "alice@example.com"])
+    assert second.exit_code == 0, second.output
+    assert "already active" in second.output
+    assert "approved alice@example.com" not in second.output
+    assert len(sent) == 1, (
+        "duplicate approve must NOT re-send the welcome email "
+        f"(got {len(sent)} sends, expected 1)"
+    )
+
+
+def test_users_reject_already_rejected_is_informational_no_email(
+    project_dir: Path, monkeypatch
+) -> None:
+    """#336: a second ``parbaked users reject <already-rejected>`` must not
+    re-send the rejection email. Symmetric to the approve case above.
+    """
+    sent: list = []
+
+    class _Recording:
+        def send(self, message) -> None:
+            sent.append(message)
+
+    import parbaked.cli.users as users_mod
+
+    monkeypatch.setattr(users_mod, "make_email_transport", lambda config: _Recording())
+
+    first = runner.invoke(cli_app, ["users", "reject", "alice@example.com"])
+    assert first.exit_code == 0, first.output
+    assert "rejected alice@example.com" in first.output
+    assert len(sent) == 1, "first reject should send one rejection email"
+
+    second = runner.invoke(cli_app, ["users", "reject", "alice@example.com"])
+    assert second.exit_code == 0, second.output
+    assert "already rejected" in second.output
+    assert "rejected alice@example.com" not in (
+        # Only match the success line; the "already rejected" message
+        # legitimately contains the email after a different word.
+        "\n".join(
+            line for line in second.output.splitlines() if "✓" in line
+        )
+    )
+    assert len(sent) == 1, (
+        "duplicate reject must NOT re-send the rejection email "
+        f"(got {len(sent)} sends, expected 1)"
+    )
+
 # -------------------- admin reset-password --------------------
 
 
@@ -358,8 +445,34 @@ def test_admin_reset_password_writes_new_value(project_dir: Path) -> None:
     assert result.exit_code == 0, result.output
     new = json.loads(secrets_file.read_text())["admin_password"]
     assert new and new != old
-    # Password should appear in the output (so the user can copy it)
-    assert new in result.output
+
+
+def test_admin_reset_password_does_not_print_password_to_stdout(
+    project_dir: Path,
+) -> None:
+    """#337: the new password must NEVER appear in command output.
+
+    Printing it to stdout leaks the credential to terminal scrollback,
+    tmux/screen capture buffers, asciinema/script recordings, and
+    pair-programming screenshots. The user reads it back from
+    ``.parbaked.json`` instead.
+    """
+    secrets_file = project_dir / ".parbaked.json"
+
+    result = runner.invoke(cli_app, ["admin", "reset-password"])
+    assert result.exit_code == 0, result.output
+
+    new_password = json.loads(secrets_file.read_text())["admin_password"]
+    assert new_password, "fixture sanity: a password was actually written"
+    assert new_password not in result.output, (
+        "admin reset-password leaked the new password to stdout — "
+        "this is the #337 regression. The password must only land in "
+        f".parbaked.json, never in command output. Got: {result.output!r}"
+    )
+    # The user still needs to know WHERE to read it from.
+    assert ".parbaked.json" in result.output
+    # And HOW to read it (no guessing the jq incantation).
+    assert "jq" in result.output and "admin_password" in result.output
 
 
 def test_admin_reset_password_preserves_other_secrets(project_dir: Path) -> None:

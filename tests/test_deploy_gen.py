@@ -352,6 +352,88 @@ def test_user_owns_returns_true_if_fly_toml_present(tmp_path: Path) -> None:
     assert user_owns_deploy_files() is True
 
 
+# -------------------- ensure_volume passes -a <app> (#341) --------------------
+#
+# Without an explicit ``-a <fly_app_name>``, flyctl falls back to
+# probing cwd for ``fly.toml`` — but parbaked's fly.toml lives at
+# ``.parbaked/build/fly.toml`` (and may not even be rendered yet at
+# this point in the deploy flow). The ``fly volumes create`` call
+# then leaks "Error: the config for your app is missing an app name"
+# to stderr as ``parbaked deploy``'s first stdout line, even though
+# the deploy ultimately succeeds via a later ``fly deploy --config
+# ...`` invocation. Pin the argv so the regression can't sneak back.
+
+
+def test_ensure_volume_passes_app_flag_to_fly_volumes_list(tmp_path: Path) -> None:
+    """``fly volumes list`` MUST carry ``-a <fly_app_name>`` so flyctl
+    doesn't fall back to probing cwd for ``fly.toml`` (#341)."""
+    from parbaked.cli.deploy_gen import ensure_volume
+
+    (tmp_path / ".parbaked").mkdir()
+    (tmp_path / ".parbaked" / "deploy.json").write_text(
+        '{"fly_app_name": "demo-vqa28"}\n'
+    )
+
+    captured: list[list[str]] = []
+
+    def fake_run(cmd, *args, **kwargs):
+        captured.append(list(cmd))
+        # First call is ``fly volumes list``; return a JSON array with the
+        # volume already present so we short-circuit without hitting the
+        # ``volumes create`` branch.
+        class _R:
+            returncode = 0
+            stdout = '[{"name": "parbaked_data"}]'
+            stderr = ""
+        return _R()
+
+    cfg = ParbakedConfig(app_name="demo")
+    with patch("parbaked.cli.deploy_gen.subprocess.run", side_effect=fake_run):
+        result = ensure_volume(cfg)
+
+    assert result is True
+    assert captured, "fly volumes list was never invoked"
+    list_cmd = captured[0]
+    assert list_cmd[:3] == ["fly", "volumes", "list"]
+    assert "-a" in list_cmd
+    assert list_cmd[list_cmd.index("-a") + 1] == "demo-vqa28"
+
+
+def test_ensure_volume_passes_app_flag_to_fly_volumes_create(tmp_path: Path) -> None:
+    """``fly volumes create`` MUST carry ``-a <fly_app_name>`` so the
+    create branch doesn't leak a spurious "missing app name" error
+    onto ``parbaked deploy``'s stdout (#341 was triggered by the
+    create branch specifically — list captures stderr; create doesn't)."""
+    from parbaked.cli.deploy_gen import ensure_volume
+
+    (tmp_path / ".parbaked").mkdir()
+    (tmp_path / ".parbaked" / "deploy.json").write_text(
+        '{"fly_app_name": "demo-vqa28"}\n'
+    )
+
+    captured: list[list[str]] = []
+
+    def fake_run(cmd, *args, **kwargs):
+        captured.append(list(cmd))
+        # First call: ``volumes list`` → return empty list so the create
+        # branch fires. Second call: ``volumes create`` → return 0.
+        class _R:
+            returncode = 0
+            stdout = "[]"
+            stderr = ""
+        return _R()
+
+    cfg = ParbakedConfig(app_name="demo")
+    with patch("parbaked.cli.deploy_gen.subprocess.run", side_effect=fake_run):
+        ensure_volume(cfg)
+
+    assert len(captured) == 2, captured
+    create_cmd = captured[1]
+    assert create_cmd[:3] == ["fly", "volumes", "create"]
+    assert "-a" in create_cmd
+    assert create_cmd[create_cmd.index("-a") + 1] == "demo-vqa28"
+
+
 # -------------------- parbaked deploy CLI --------------------
 
 

@@ -506,6 +506,17 @@ def eject(
     parbaked-owned slice of the export: log a WARNING naming the
     failure and proceed; the user still walks away with users.csv +
     schema.sql for the framework tables rather than nothing.
+
+    Eject materialises the parbaked-owned schema if the live DB has
+    never been booted (#349). On
+    ``parbaked new x && cd x && parbaked eject`` the SQLite file
+    doesn't exist yet and the CSV dump would crash with ``no such
+    table: users``. We probe for the ``users`` table; if it's missing,
+    we run ``apply_migrations`` to create it. Already-booted DBs skip
+    this step, preserving the contract that consumer tables declared
+    in metadata but not yet materialised in the DB are reported with
+    a warning rather than silently created (#287). The
+    parbaked-owned-schema parallel to the #302 autoload.
     """
     if config is None:
         config = ParbakedConfig()
@@ -551,6 +562,30 @@ def eject(
     # haven't been materialised yet — skip those with a warning rather
     # than crash the export).
     engine = create_engine(config.database_url)
+
+    # Materialise the parbaked-owned schema if the DB has never been
+    # booted (#349). On ``parbaked new x && cd x && parbaked eject``,
+    # the SQLite file doesn't exist and the CSV dump loop would crash
+    # with ``sqlite3.OperationalError: no such table: users``. We gate
+    # on the users-table existence (the same probe ``apply_migrations``
+    # uses internally for its fresh-DB branch) so this is a no-op
+    # against any DB that's been through ``parbaked dev`` — the
+    # post-boot eject path is unchanged.
+    #
+    # Gating on the users-table check (rather than calling
+    # ``apply_migrations`` unconditionally) is load-bearing for the
+    # "consumer added a model but hasn't booted yet" contract from #287:
+    # ``apply_migrations`` runs ``SQLModel.metadata.create_all``, which
+    # would materialise the phantom consumer table in the live DB —
+    # exactly what ``_consumer_tables_in_live_db`` is meant to detect
+    # and skip with a warning. By only migrating when the parbaked
+    # tables don't yet exist (the fresh-project case), we keep the
+    # "phantom table" detection working for partially-booted DBs.
+    from parbaked.migrations._runner import _users_table_exists
+    if not _users_table_exists(engine):
+        from parbaked.migrations import apply_migrations
+        apply_migrations(engine)
+
     consumer_tables = _consumer_tables_in_live_db(engine)
 
     # Schema DDL — parbaked-owned + consumer.
