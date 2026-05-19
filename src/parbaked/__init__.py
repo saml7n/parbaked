@@ -33,7 +33,7 @@ and "Testing-only surface", and ``docs/data-format-guarantees.md``):
 3. **Internal** — every other module. May change without notice.
 """
 
-__version__ = "1.3.0"
+__version__ = "1.3.1a1"
 
 from fastapi import BackgroundTasks
 
