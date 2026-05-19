@@ -76,12 +76,15 @@ def test_users_list_shows_all(project_dir: Path) -> None:
 def test_users_list_marks_verified(project_dir: Path) -> None:
     result = runner.invoke(cli_app, ["users", "list"])
     assert result.exit_code == 0
-    # Alice verified (✓), Bob didn't (blank)
+    # Alice verified (✓), Bob didn't (blank). The list now renders as a
+    # rich.Table, so the ✓ glyph lives inside the V column rather than at
+    # column 0 — assert per-row presence/absence of the glyph instead of
+    # ``startswith``.
     lines = result.output.splitlines()
     alice_line = next(line for line in lines if "alice@example.com" in line)
     bob_line = next(line for line in lines if "bob@example.com" in line)
-    assert alice_line.startswith("✓")
-    assert not bob_line.startswith("✓")
+    assert "✓" in alice_line
+    assert "✓" not in bob_line
 
 
 # -------------------- users show --------------------

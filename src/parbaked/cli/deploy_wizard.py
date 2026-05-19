@@ -29,6 +29,8 @@ from pathlib import Path
 
 import typer
 
+from parbaked.cli._console import console, error, info, stderr_console, success, warn
+
 STATE_DIR = Path(".parbaked")
 STATE_FILE = STATE_DIR / "deploy.json"
 
@@ -153,29 +155,29 @@ def pick_fly_app_name(base: str) -> str:
 
 def _step_install_flyctl() -> None:
     if _flyctl_present():
-        typer.echo("✓ flyctl detected")
+        success("flyctl detected")
         return
-    typer.echo("✗ flyctl is required but not on PATH.", err=True)
-    typer.echo("", err=True)
-    typer.echo("Install it with:", err=True)
-    typer.echo(f"  {_install_hint()}", err=True)
-    typer.echo("", err=True)
-    typer.echo("Then re-run `parbaked init` (or `parbaked new <name> --deploy`).", err=True)
+    error("flyctl is required but not on PATH.")
+    stderr_console.print("")
+    stderr_console.print("Install it with:")
+    stderr_console.print(f"  {_install_hint()}", markup=False, highlight=False)
+    stderr_console.print("")
+    stderr_console.print("Then re-run `parbaked init` (or `parbaked new <name> --deploy`).")
     raise typer.Exit(1)
 
 
 def _step_login() -> None:
     if _logged_in():
-        typer.echo("✓ fly.io session active")
+        success("fly.io session active")
         return
-    typer.echo("Not signed in to fly.io. Opening the browser for `fly auth signup`…")
+    info("Not signed in to fly.io. Opening the browser for `fly auth signup`…")
     # Try signup first; fly.io routes existing users into login from the same
     # URL, so this works whether the user has an account or not.
     rc = subprocess.run(["fly", "auth", "signup"], check=False).returncode
     if rc != 0 or not _logged_in():
-        typer.echo("✗ fly auth didn't complete. Re-run when you're signed in.", err=True)
+        error("fly auth didn't complete. Re-run when you're signed in.")
         raise typer.Exit(1)
-    typer.echo("✓ signed in")
+    success("signed in")
 
 
 def _step_launch(app_name: str) -> None:
@@ -196,18 +198,18 @@ def _step_launch(app_name: str) -> None:
     (which writes to ``.parbaked/build/``).
     """
     if _fly_app_exists(app_name):
-        typer.echo(f"✓ fly app `{app_name}` already exists")
+        success(f"fly app `{app_name}` already exists")
         return
 
-    typer.echo(f"Claiming fly app `{app_name}`…")
+    info(f"Claiming fly app `{app_name}`…")
     rc = subprocess.run(
         ["fly", "apps", "create", "--name", app_name],
         check=False,
     ).returncode
     if rc != 0:
-        typer.echo("✗ fly apps create failed — see above for fly's output.", err=True)
+        error("fly apps create failed — see above for fly's output.")
         raise typer.Exit(1)
-    typer.echo(f"✓ fly app `{app_name}` claimed")
+    success(f"fly app `{app_name}` claimed")
 
 
 _PROD_SECRETS_ALL = ("jwt_secret", "approval_token_secret", "admin_password")
@@ -331,7 +333,7 @@ def _step_push_secrets(app_name: str) -> None:
     env_file = Path(".env")
     env_keys: set[str] = set()
     if env_file.exists():
-        typer.echo(f"Pushing {env_file} to fly secrets…")
+        info(f"Pushing {env_file} to fly secrets…")
         try:
             env_text = env_file.read_text()
         except OSError:
@@ -347,9 +349,9 @@ def _step_push_secrets(app_name: str) -> None:
         except KeyboardInterrupt:
             rc = 130
         if rc != 0:
-            typer.echo("⚠ fly secrets import failed — continuing without it.", err=True)
+            warn("fly secrets import failed — continuing without it.")
             return
-        typer.echo("✓ secrets pushed from .env")
+        success("secrets pushed from .env")
 
     # Identify the parbaked-required secrets the .env didn't provide.
     # When no .env was pushed above, ``env_keys`` is empty and this set
@@ -379,27 +381,26 @@ def _step_push_secrets(app_name: str) -> None:
         pair_tuples.append((env_name, value))
 
     if env_file.exists():
-        typer.echo(
+        info(
             "Topping up missing parbaked secrets "
             f"({', '.join(name for name, _ in pair_tuples)})…"
         )
     else:
-        typer.echo("Pushing parbaked secrets to fly secrets…")
+        info("Pushing parbaked secrets to fly secrets…")
 
     rc = _push_secrets_via_stdin(app_name, pair_tuples)
     if rc != 0:
-        typer.echo(
-            "⚠ fly secrets import failed — the deploy will fail prod-safety "
-            "boot check. Set manually with `fly secrets set PARBAKED_JWT_SECRET=...`",
-            err=True,
+        warn(
+            "fly secrets import failed — the deploy will fail prod-safety "
+            "boot check. Set manually with `fly secrets set PARBAKED_JWT_SECRET=...`"
         )
         return
-    typer.echo(f"✓ secrets pushed ({', '.join(name for name, _ in pair_tuples)})")
+    success(f"secrets pushed ({', '.join(name for name, _ in pair_tuples)})")
 
 
 def _step_deploy(app_name: str) -> None:
     """Hand off to the regular `parbaked deploy` code path."""
-    typer.echo("Deploying… (this can take a couple of minutes)")
+    info("Deploying… (this can take a couple of minutes)")
     from parbaked.cli.ops import deploy
     try:
         deploy()
@@ -409,16 +410,26 @@ def _step_deploy(app_name: str) -> None:
 
 
 def _print_post_deploy_banner(app_name: str) -> None:
+    """Show the post-deploy summary as a rich Panel.
+
+    The pre-rich version was a hand-drawn ``─`` rule above and below five
+    plaintext lines. A Panel is the rich equivalent — same boxed shape,
+    plus titled border + cyan URL highlighting that matches the rest of
+    the CLI's house style.
+    """
+    from rich.panel import Panel
+
     url = f"https://{app_name}.fly.dev"
-    typer.echo("")
-    typer.echo("─" * 60)
-    typer.echo(f"  Live at:  {url}")
-    typer.echo(f"  Admin:    {url}/auth/admin")
-    typer.echo(f"  Sign up:  POST {url}/auth/signup")
-    typer.echo("")
-    typer.echo("  Tail logs:    parbaked logs")
-    typer.echo("  Re-deploy:    parbaked deploy")
-    typer.echo("─" * 60)
+    body = (
+        f"  Live at:  [cyan]{url}[/cyan]\n"
+        f"  Admin:    [cyan]{url}/auth/admin[/cyan]\n"
+        f"  Sign up:  POST [cyan]{url}/auth/signup[/cyan]\n"
+        "\n"
+        "  Tail logs:    [bold]parbaked logs[/bold]\n"
+        "  Re-deploy:    [bold]parbaked deploy[/bold]"
+    )
+    console.print("")
+    console.print(Panel(body, title="Deployed", border_style="green"))
 
 
 def run_wizard(
@@ -431,8 +442,8 @@ def run_wizard(
     Raises ``typer.Exit`` with a non-zero code on any failure step;
     the calling CLI command should propagate that exit code.
     """
-    typer.echo("Setting up your first fly.io deploy…")
-    typer.echo("")
+    info("Setting up your first fly.io deploy…")
+    info("")
     _step_install_flyctl()
     _step_login()
     _step_launch(app_name)

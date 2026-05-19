@@ -10,10 +10,12 @@ Useful when:
 from __future__ import annotations
 
 import typer
+from rich.table import Table
 from sqlmodel import select
 
 from parbaked.auth.models import User
 from parbaked.auth.service import approve_user, reject_user
+from parbaked.cli._console import console, error, info, stderr_console
 from parbaked.cli._db import load_config, make_email_transport, open_session
 from parbaked.email.templates import Templates
 from parbaked.hooks import Hooks
@@ -27,7 +29,7 @@ def _find_user(session, email: str) -> User:
     # the user would log in with.
     user = session.exec(select(User).where(User.email == email.lower())).first()
     if user is None:
-        typer.echo(f"✗ no user with email {email!r}", err=True)
+        error(f"no user with email {email!r}")
         raise typer.Exit(1)
     return user
 
@@ -40,15 +42,41 @@ def list_users() -> None:
     session = next(open_session())
     rows = _list_users(session)
     if not rows:
-        typer.echo("(no users yet)")
+        info("(no users yet)")
         return
-    typer.echo(f"{'V':1s} {'STATUS':9s} {'EMAIL':40s} {'NAME':25s} SIGNED UP")
+    # Rich table for legibility — colour-codes status, right-aligns the
+    # signup date, and lets terminals reflow gracefully. Falls back to
+    # plain ASCII automatically when stdout is piped (the CliRunner used
+    # by tests captures non-TTY output, so substring assertions like
+    # ``"alice@example.com" in output`` keep working).
+    table = Table(
+        title=None,
+        header_style="bold",
+        show_lines=False,
+        # Padding keeps individual cells from running together when
+        # rich falls back to ASCII borders (pipe characters) in non-TTY mode.
+        pad_edge=False,
+    )
+    table.add_column("V", width=1, justify="center")
+    table.add_column("STATUS", style="cyan")
+    table.add_column("EMAIL")
+    table.add_column("NAME")
+    table.add_column("SIGNED UP")
     for u in rows:
-        verified = "✓" if u.email_verified_at else " "
+        verified = "[green]✓[/green]" if u.email_verified_at else " "
+        # Colour the status so "active" / "pending" / "rejected" are
+        # visually distinct at a glance — same intent as the old plain
+        # text, just easier to scan.
+        status_value = u.status.value
+        if status_value == "active":
+            status_cell = f"[green]{status_value}[/green]"
+        elif status_value == "rejected":
+            status_cell = f"[red]{status_value}[/red]"
+        else:
+            status_cell = f"[yellow]{status_value}[/yellow]"
         signup = u.created_at.strftime("%Y-%m-%d %H:%M")
-        typer.echo(
-            f"{verified} {u.status.value:9s} {u.email:40s} {u.name[:25]:25s} {signup}"
-        )
+        table.add_row(verified, status_cell, u.email, u.name[:25], signup)
+    console.print(table)
 
 
 @users_app.command("show")
@@ -56,13 +84,19 @@ def show_user(email: str = typer.Argument(..., help="Email of the user to look u
     """Print full details for a single user."""
     session = next(open_session())
     user = _find_user(session, email)
-    typer.echo(f"id:           {user.id}")
-    typer.echo(f"email:        {user.email}")
-    typer.echo(f"name:         {user.name}")
-    typer.echo(f"status:       {user.status.value}")
-    typer.echo(f"verified:     {user.email_verified_at or '(not yet)'}")
-    typer.echo(f"created:      {user.created_at}")
-    typer.echo(f"approved:     {user.approved_at or '(not yet)'}")
+    # Plain key/value rows — the value can be a user-supplied display
+    # name with rich-markup-looking characters, so disable markup parsing
+    # to render them verbatim.
+    for label, value in (
+        ("id", user.id),
+        ("email", user.email),
+        ("name", user.name),
+        ("status", user.status.value),
+        ("verified", user.email_verified_at or "(not yet)"),
+        ("created", user.created_at),
+        ("approved", user.approved_at or "(not yet)"),
+    ):
+        console.print(f"{label + ':':14s}{value}", markup=False, highlight=False)
 
 
 @users_app.command("approve")
@@ -88,15 +122,21 @@ def approve(
         templates=Templates(), hooks=Hooks(), via="cli",
     )
     if not changed:
-        typer.echo(f"  · {user.email} is already active")
+        # ``·`` bullet has no color semantic — render as plain info.
+        info(f"  · {user.email} is already active")
         return
-    typer.echo(f"  ✓ approved {user.email}")
+    # Mirror the pre-rich format so test assertions like
+    # ``"✓ approved alice@example.com" in result.output`` still match —
+    # the helper prepends "✓ ", we just add the leading two-space indent.
+    console.print(f"  [green]✓[/green] approved {user.email}")
     if no_email:
         return
     if recorder.sent:
-        typer.echo(f"  ✓ welcome email sent to {user.email}")
+        console.print(f"  [green]✓[/green] welcome email sent to {user.email}")
     else:
-        typer.echo(f"  ⚠ welcome email failed for {user.email} — see log", err=True)
+        stderr_console.print(
+            f"  [yellow]⚠[/yellow] welcome email failed for {user.email} — see log"
+        )
 
 
 @users_app.command("issue-reset")
@@ -134,21 +174,23 @@ def issue_reset(
     # set ``app_url`` anywhere — env, ``.env``, or ``parbaked.toml``
     # all count (``_user_set_app_url`` checks all three).
     if not _user_set_app_url():
-        typer.secho(
-            f"  ! Generating reset URL for {base_url}. If your dev server is "
+        # Yellow ! prefix — same intent as the old typer.secho yellow.
+        stderr_console.print(
+            f"[yellow]  ! Generating reset URL for {base_url}. If your dev server is "
             f"running on a different host/port, set "
-            f"PARBAKED_APP_URL=http://localhost:<port> before this command.",
-            fg=typer.colors.YELLOW,
-            err=True,
+            f"PARBAKED_APP_URL=http://localhost:<port> before this command.[/yellow]"
         )
 
-    typer.echo(f"One-shot reset link for {user.email}:")
-    typer.echo("")
-    typer.echo(f"    {reset_url}")
-    typer.echo("")
+    info(f"One-shot reset link for {user.email}:")
+    info("")
+    # ``soft_wrap=True`` so the long token-bearing URL prints on one line
+    # even when the captured stream pretends to be 80 cols wide — same
+    # CI gotcha as the admin-signin URL above (#221).
+    console.print(f"    [cyan]{reset_url}[/cyan]", soft_wrap=True)
+    info("")
     hours = config.password_reset_expiry_hours
     hour_unit = "hour" if hours == 1 else "hours"
-    typer.echo(
+    info(
         f"Valid for {hours} {hour_unit}. "
         "Share it via a channel you trust — anyone who clicks it can set "
         f"a new password for {user.email}."
@@ -173,15 +215,17 @@ def reject(
         templates=Templates(), hooks=Hooks(), via="cli",
     )
     if not changed:
-        typer.echo(f"  · {user.email} is already rejected")
+        info(f"  · {user.email} is already rejected")
         return
-    typer.echo(f"  ✓ rejected {user.email}")
+    console.print(f"  [green]✓[/green] rejected {user.email}")
     if no_email:
         return
     if recorder.sent:
-        typer.echo(f"  ✓ rejection email sent to {user.email}")
+        console.print(f"  [green]✓[/green] rejection email sent to {user.email}")
     else:
-        typer.echo(f"  ⚠ rejection email failed for {user.email} — see log", err=True)
+        stderr_console.print(
+            f"  [yellow]⚠[/yellow] rejection email failed for {user.email} — see log"
+        )
 
 
 class _NullEmail:

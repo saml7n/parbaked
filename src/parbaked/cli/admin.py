@@ -8,6 +8,8 @@ from pathlib import Path
 
 import typer
 
+from parbaked.cli._console import console, error, info, success
+
 admin_app = typer.Typer(
     help="Manage the admin password, invite admins, run pending DB migrations.",
     no_args_is_help=True,
@@ -28,10 +30,9 @@ def reset_password(
         try:
             data = json.loads(secrets_file.read_text())
         except json.JSONDecodeError:
-            typer.echo(
-                f"✗ {secrets_file} is corrupt — refusing to overwrite. "
-                "Delete it manually or pass --secrets-file pointing elsewhere.",
-                err=True,
+            error(
+                f"{secrets_file} is corrupt — refusing to overwrite. "
+                "Delete it manually or pass --secrets-file pointing elsewhere."
             )
             raise typer.Exit(1) from None
 
@@ -39,12 +40,14 @@ def reset_password(
     data["admin_password"] = new_password
     secrets_file.write_text(json.dumps(data, indent=2) + "\n")
 
-    typer.echo("New admin password:")
-    typer.echo("")
-    typer.echo(f"    {new_password}")
-    typer.echo("")
-    typer.echo(f"Saved to {secrets_file.resolve()}")
-    typer.echo("Restart your app (or set PARBAKED_ADMIN_PASSWORD) for the change to take effect.")
+    info("New admin password:")
+    info("")
+    # ``markup=False`` so a password containing ``[`` doesn't get parsed
+    # as a rich markup tag and stripped from the output.
+    console.print(f"    {new_password}", markup=False, highlight=False)
+    info("")
+    info(f"Saved to {secrets_file.resolve()}")
+    info("Restart your app (or set PARBAKED_ADMIN_PASSWORD) for the change to take effect.")
 
 
 @admin_app.command("signin")
@@ -74,22 +77,26 @@ def signin() -> None:
 
     config = load_config()
     if not config.effective_approval_secret():
-        typer.echo(
-            "✗ No JWT / approval-token secret configured. Set "
+        error(
+            "No JWT / approval-token secret configured. Set "
             "PARBAKED_JWT_SECRET (or PARBAKED_APPROVAL_TOKEN_SECRET) "
-            "and try again.",
-            err=True,
+            "and try again."
         )
         raise typer.Exit(1)
 
     token = create_admin_signin_token(config)
     base = config.app_url.rstrip("/")
     url = f"{base}/auth/admin/signin/{token}"
-    typer.echo("One-time admin sign-in URL (valid 15 minutes):")
-    typer.echo("")
-    typer.echo(f"    {url}")
-    typer.echo("")
-    typer.echo("Open it in your browser to land directly in the dashboard.")
+    info("One-time admin sign-in URL (valid 15 minutes):")
+    info("")
+    # Use ``soft_wrap=True`` so the long URL prints on a single line even
+    # if the captured stream pretends to be 80 columns wide — without it,
+    # rich line-wraps the URL mid-token and consumers can't copy/paste
+    # the link in one go (and regex-extracting it from the captured
+    # output breaks). #221 CI gotcha.
+    console.print(f"    [cyan]{url}[/cyan]", soft_wrap=True)
+    info("")
+    info("Open it in your browser to land directly in the dashboard.")
 
 
 @admin_app.command("migrate")
@@ -110,6 +117,6 @@ def migrate() -> None:
     # place (#188 item 2).
     config = load_config()
     engine = open_engine()
-    typer.echo(f"Running migrations against {config.database_url}…")
+    info(f"Running migrations against {config.database_url}…")
     apply_migrations(engine)
-    typer.echo("✓ schema is up to date")
+    success("schema is up to date")
