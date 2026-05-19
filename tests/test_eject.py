@@ -410,6 +410,135 @@ def test_manifest_lists_consumer_table_by_name(tmp_path: Path) -> None:
     assert "one CSV per parbaked table" not in manifest
 
 
+# -------------------- CLI eject autoloads consumer models (#302) --------------------
+
+
+def _seed_db_and_materialise_consumer_table(tmp_path: Path) -> None:
+    """Boot parbaked once to create the DB + sign up one user, with a
+    consumer ``Note`` table on metadata so ``create_all`` materialises
+    it in the live SQLite file. Then DROP the table class from
+    ``SQLModel.metadata`` to simulate the CLI entry-point: the table
+    rows are on disk, but no Python process has imported ``models.py``
+    yet — exactly the #302 reproduction.
+    """
+    from sqlmodel import Field, Session, create_engine
+
+    class Note(SQLModel, table=True):
+        __tablename__ = "notes"
+
+        id: int | None = Field(default=None, primary_key=True)
+        user_id: str
+        body: str
+
+    app = FastAPI()
+    db_path = tmp_path / "parbaked.db"
+    Parbaked(
+        app,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{db_path}",
+        admin_password="testadmin",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+
+    engine = create_engine(f"sqlite:///{db_path}")
+    with Session(engine) as session:
+        session.add(Note(user_id="alice", body="first note"))
+        session.add(Note(user_id="alice", body="second note"))
+        session.commit()
+
+    # Drop the table class from metadata so the next eject call has to
+    # rediscover it via ``models.py`` autoload — the CLI's real entry
+    # condition. Without #302's fix, the rediscovery doesn't happen
+    # and the rows are silently dropped from the export.
+    _clear_consumer_tables()
+
+
+def _write_consumer_models_py(tmp_path: Path) -> None:
+    """Drop a ``models.py`` at the project root declaring the same
+    ``Note`` table the seeded DB contains. Mirrors the reproduction
+    in #302: a consumer's ``models.py`` that the CLI must autoload."""
+    (tmp_path / "models.py").write_text(
+        "from sqlmodel import Field, SQLModel\n"
+        "\n"
+        "class Note(SQLModel, table=True):\n"
+        "    __tablename__ = 'notes'\n"
+        "    id: int | None = Field(default=None, primary_key=True)\n"
+        "    user_id: str\n"
+        "    body: str\n"
+    )
+
+
+def test_cli_eject_autoloads_consumer_models(tmp_path: Path) -> None:
+    """Regression for #302. The CLI invokes :func:`eject` without going
+    through ``create_app()``, so historically ``SQLModel.metadata.tables``
+    only contained parbaked-owned tables when the metadata-walk ran —
+    consumer tables were silently dropped from the export despite #287's
+    internal logic being correct.
+
+    The fix: :func:`eject` itself autoloads ``models.py`` so any caller
+    (CLI, MCP, ad-hoc scripts) gets consumer tables included.
+    """
+    _seed_db_and_materialise_consumer_table(tmp_path)
+    _write_consumer_models_py(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "x"\n')
+
+    # Belt-and-braces: nothing on metadata yet for the consumer table.
+    assert "notes" not in SQLModel.metadata.tables
+
+    result = runner.invoke(cli_app, ["eject"])
+    assert result.exit_code == 0, result.output
+
+    export = tmp_path / "parbaked-export"
+
+    # Consumer CSV exists and contains the rows.
+    notes_csv = export / "data" / "notes.csv"
+    assert notes_csv.exists(), (
+        f"notes.csv missing from CLI eject — files: "
+        f"{sorted(p.name for p in (export / 'data').iterdir())}"
+    )
+    with notes_csv.open(newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 2
+    assert {row["body"] for row in rows} == {"first note", "second note"}
+
+    # schema.sql contains the CREATE TABLE for the consumer table.
+    ddl = (export / "schema.sql").read_text()
+    assert "CREATE TABLE notes" in ddl, ddl
+
+
+def test_cli_eject_warns_on_broken_models_py(tmp_path: Path, caplog) -> None:
+    """If ``models.py`` has an import error, eject must still succeed
+    for parbaked-owned tables and warn the operator that consumer
+    tables aren't discoverable — don't silently fall back, don't let
+    the bad file gate the framework-tables export (#302)."""
+    import logging
+
+    _seed_db(tmp_path)
+    # A models.py that explodes on import.
+    (tmp_path / "models.py").write_text(
+        "raise ImportError('intentional test breakage')\n"
+    )
+    (tmp_path / "parbaked.toml").write_text('app_name = "x"\n')
+
+    with caplog.at_level(logging.WARNING, logger="parbaked.eject"):
+        result = runner.invoke(cli_app, ["eject"])
+
+    # Parbaked-owned export still works.
+    assert result.exit_code == 0, result.output
+    export = tmp_path / "parbaked-export"
+    assert (export / "data" / "users.csv").exists()
+    assert (export / "MANIFEST.md").exists()
+
+    # Operator gets a warning naming the problem.
+    warning_text = " ".join(
+        record.getMessage() for record in caplog.records
+        if record.levelno >= logging.WARNING
+    )
+    assert "Consumer tables not exported" in warning_text, warning_text
+    assert "models.py" in warning_text
+
+
 def test_eject_skips_consumer_tables_not_in_live_db(tmp_path: Path) -> None:
     """If a consumer table is declared in metadata but not yet
     materialised in the live DB (e.g. the consumer added a model and

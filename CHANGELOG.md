@@ -42,6 +42,14 @@ promises a CHANGELOG migration recipe for every breaking change.
   generated source is compile-checked via `ast.parse` before writing;
   on a malformed result the tool returns `{"ok": False, ...}` rather
   than a "success" lie.
+- **Eject CLI now exports consumer tables** (#302): `parbaked eject`
+  (and `tool_eject`) autoload `models.py` so the consumer's
+  SQLModel-defined tables make it into `schema.sql` and `data/`. The
+  #287 internal logic was correct but only fired when `create_app()`
+  had pre-imported `models.py`; CLI/MCP entry-points went straight to
+  `eject()` and silently dropped the consumer's actual data. A broken
+  `models.py` now warns instead of crashing the framework-tables
+  export.
 - **Starter inline auth errors no longer render `[object Object]`** (#303):
   FastAPI returns a `422 Unprocessable Content` with an array-shaped
   `detail` body for pydantic validation failures (e.g. an invalid signup
