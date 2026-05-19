@@ -9,6 +9,18 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ## [Unreleased]
 
+### Fixed
+- **`POST /auth/me/email` no longer lies about a verify email in
+  dashboard-only mode** (#305): in no-email mode (neither `resend_key`
+  nor `admin_email` configured) the endpoint used to return
+  `{"status": "verify_sent", ...}` — but no email transport existed, so
+  the verify link only landed on the dev server's stdout, not the
+  user's inbox. The endpoint now refuses with `409 Conflict` and a
+  clear pointer to the admin path (`parbaked users` CLI / direct row
+  edit). Unlike forgot-password, email-change has no honest fallback:
+  the verify-the-new-inbox proof IS the flow. Existing email-mode
+  behaviour is unchanged.
+
 ### Changed
 - **Kernel-rendered HTML now matches the starter aesthetic** (#294):
   the password-reset form, admin-approve confirmation page, magic-link

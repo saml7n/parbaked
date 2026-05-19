@@ -943,7 +943,7 @@ class EmailChangeOutcome(enum.StrEnum):
 
     pydantic catches malformed emails at the HTTP boundary, so this enum
     only carries the post-validation branches: collision, same-as-current,
-    or success.
+    no-email-mode refusal, or success.
     """
 
     sent = "sent"
@@ -954,6 +954,18 @@ class EmailChangeOutcome(enum.StrEnum):
 
     conflict = "conflict"
     """Another active user already owns this email. 409 Conflict."""
+
+    email_disabled = "email_disabled"
+    """No email transport configured — the verify-the-new-inbox round-trip
+    can't happen, so the flow is refused at the HTTP layer (#305).
+
+    Unlike forgot-password, email-change has no useful "ask your admin
+    for a link" fallback: the whole point is to prove the user can read
+    the destination inbox before we move the account onto it, and no
+    out-of-band channel can substitute for that. The admin must rotate
+    the row directly (``parbaked users`` CLI / DB edit). Surfaces as
+    409 Conflict with explicit copy at the HTTP layer.
+    """
 
 
 def request_email_change(
@@ -982,7 +994,31 @@ def request_email_change(
     #164). The ``same_email`` branch is kept distinct from ``conflict``
     so the HTTP layer can return 400 "no change needed" instead of a
     misleading 409 when a user submits their own current address.
+
+    In dashboard-only / no-email mode (``config.email_enabled`` is False,
+    i.e. neither ``resend_key`` nor ``admin_email`` is configured) the
+    function refuses up front with :attr:`EmailChangeOutcome.email_disabled`
+    rather than minting a verify token nobody will receive (#305). The
+    parallel forgot-password flow has a "ask your admin for a reset link"
+    fallback, but email-change has no such fallback — the verify-the-new-
+    inbox proof is the whole point of the flow.
     """
+    if not config.email_enabled:
+        # Dashboard-only mode: no transport to send the verify-new-inbox
+        # email through. Refuse the request rather than minting a token
+        # that lands in the dev server's stdout but nowhere the user can
+        # see it. The pre-#305 code returned ``sent`` here and made the
+        # API lie about a "verify_sent" status when nothing was sent.
+        log_event(
+            "user.email_change.request",
+            user_id=str(user.id),
+            email=user.email,
+            ip=ip,
+            success=False,
+            extra={"reason": "no_email_configured"},
+        )
+        return EmailChangeOutcome.email_disabled, None
+
     normalised = new_email.lower()
     if normalised == user.email.lower():
         log_event(
