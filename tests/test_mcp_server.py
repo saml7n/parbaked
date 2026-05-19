@@ -852,10 +852,11 @@ def test_eject_defaults_to_parbaked_export(tmp_path: Path, monkeypatch) -> None:
 def test_eject_is_idempotent_overwrites_existing(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """A second call must overwrite — matches the CLI's stated
-    behaviour. Without this, re-running eject would either fail or
-    leave a stale half-merged tree, which would corrupt the
-    off-boarding artefact agents are reading from."""
+    """A second call over the same target overwrites the parbaked-owned
+    artefacts in place — the prior MANIFEST.md sentinel proves it's a
+    re-eject and no ``--force`` is required (#290). Unrelated files the
+    user dropped into the export directory survive because eject no
+    longer rmtree's the target."""
     _make_project(tmp_path)
     monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
     monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
@@ -863,16 +864,22 @@ def test_eject_is_idempotent_overwrites_existing(
 
     first = mcp.tool_eject(target_dir="export")
     assert first["ok"] is True
-    # Plant a marker file inside the export; the second eject must
-    # blow it away (idempotent overwrite, not merge).
-    marker = Path(first["target"]) / "STALE_LEFTOVER.txt"
-    marker.write_text("stale")
-    assert marker.exists()
+    # Plant a file the user manually keeps alongside the eject. The
+    # second eject must NOT delete it (no rmtree) — the file lives at
+    # the root of the export so the bounded data/ sweep can't reach it.
+    sidecar = Path(first["target"]) / "DEPLOY_NOTES.md"
+    sidecar.write_text("hand-written notes")
+    assert sidecar.exists()
 
     second = mcp.tool_eject(target_dir="export")
     assert second["ok"] is True
-    assert not marker.exists()
-    assert "STALE_LEFTOVER.txt" not in second["files"]
+    # MANIFEST.md gets rewritten in place.
+    assert (Path(second["target"]) / "MANIFEST.md").exists()
+    # The sidecar survives — eject overwrites by name, never wipes.
+    assert sidecar.exists(), (
+        "eject must not delete unrelated files in the output dir (#290)"
+    )
+    assert sidecar.read_text() == "hand-written notes"
 
 
 def test_eject_rejects_target_outside_cwd(tmp_path: Path, monkeypatch) -> None:
@@ -902,10 +909,13 @@ def test_eject_outside_project_fails(tmp_path: Path) -> None:
 
 def test_eject_refuses_cwd_as_target_dir(tmp_path: Path, monkeypatch) -> None:
     """#280 Devin — CRITICAL data-loss vector: passing ``target_dir="."``
-    (or ``""``) resolved to cwd itself. ``parbaked.eject._eject`` runs
-    ``shutil.rmtree(output_dir)`` before writing, so a permissive
-    containment check would have wiped parbaked.toml + routes/ +
-    models.py + .parbaked.json + the DB.
+    (or ``""``) resolved to cwd itself. The original ``_eject`` would
+    have ``shutil.rmtree``'d the project (wiping parbaked.toml +
+    routes/ + models.py + .parbaked.json + the DB). #290 removed the
+    rmtree entirely, but the cwd-rejection check stays as
+    defence-in-depth — without it, eject would scatter schema.sql /
+    Dockerfile / fly.toml / .env.example / MANIFEST.md across the
+    project root, clobbering hand-edited files.
 
     Refuse cwd-as-target outright and confirm nothing on disk gets
     touched.

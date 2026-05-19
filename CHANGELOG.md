@@ -9,6 +9,33 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ## [Unreleased]
 
+### Changed
+- **Breaking (eject):** `parbaked eject` no longer runs `shutil.rmtree`
+  on the output directory. It refuses to write into a non-empty
+  directory unless either (a) the directory already contains a
+  `MANIFEST.md` whose first line starts with `# parbaked-export` —
+  proving it's a prior eject the caller intends to overwrite — or (b)
+  the caller passes `--force` (CLI) / `force=True` (Python API / MCP
+  `tool_eject`). When the gate passes, files are overwritten by name;
+  a bounded sweep deletes stale `data/<old-table>.csv` files listed in
+  the prior `MANIFEST.md` but absent from the new export (bounded to
+  `data/`, never anything outside it). Hand-written sidecar files in
+  the export directory survive every re-eject.
+
+  The default happy path — `parbaked eject` against the conventional
+  `parbaked-export/` — keeps working without `--force` because the
+  sentinel is detected. The new `parbaked.exceptions.EjectError`
+  (subclass of `ParbakedError`) is raised when the gate refuses.
+
+  **Migration:** Callers that depended on the old behaviour (passing an
+  arbitrary non-empty path expecting `rmtree` to wipe it) must now pass
+  `force=True` / `--force` explicitly, or `rmtree` the destination
+  themselves before invoking eject. The first-line sentinel of every
+  `MANIFEST.md` is now `# parbaked-export (v1)` (was `# parbaked export
+  manifest`) — any external tooling parsing the manifest header should
+  match the `# parbaked-export` prefix rather than the full string.
+  Closes #290.
+
 ### Added
 - `DELETE /auth/me` — soft-delete the current user (GDPR Article 17,
   right to erasure). Scrubs the parbaked-owned `users` row (`email` →

@@ -372,6 +372,19 @@ parbaked-export/
 
 Every byte is in a public format — bcrypt 2b hashes, RFC 7519 JWTs, documented SQLite schema, JSON-per-line audit events. See [`docs/data-format-guarantees.md`](docs/data-format-guarantees.md) for the full stability contract. No vendor-specific decoders. No lobster trap.
 
+### Output-directory contract (#290)
+
+`parbaked eject` refuses to write into a non-empty directory unless one of:
+
+1. The directory already contains a `MANIFEST.md` whose first line starts with `# parbaked-export` (proving it's a prior eject the caller is intentionally re-running over), OR
+2. The caller passes `--force` (CLI) / `force=True` (Python API / MCP `tool_eject(force=True)`).
+
+Empty or non-existent directories proceed without ceremony. The common happy path — re-running `parbaked eject` against the default `parbaked-export/` — works without `--force` because the prior `MANIFEST.md` sentinel is detected.
+
+Eject **never** runs `shutil.rmtree` on the output directory. Files are overwritten by name. When re-ejecting over a prior export, a bounded sweep deletes `data/<old-table>.csv` for any table that was in the prior `MANIFEST.md` but isn't in the new export — bounded to `data/`, never touching anything outside it. Hand-written files you keep alongside the export (deploy notes, signed READMEs) survive across re-ejects.
+
+If eject refuses with "output_dir is not empty and doesn't look like a prior parbaked-export," either point at an empty path, delete the destination yourself, or pass `--force` after confirming you really do want to overwrite that directory.
+
 ## Advanced: running under a different ASGI server
 
 `parbaked dev` shells out to `uvicorn parbaked.runtime:create_app --factory`. For Gunicorn / Hypercorn / Granian, write a 2-line `wsgi.py`:

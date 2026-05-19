@@ -129,11 +129,22 @@ The format is stable across versions — only the value (`version`) changes as p
 `parbaked eject` produces an archive containing:
 
 - The SQLite DB (raw `.db` file — opens in any SQLite tool).
-- A `MANIFEST.md` listing what's inside and pointing back at this page.
+- A `MANIFEST.md` listing what's inside and pointing back at this page. The first line is the sentinel `# parbaked-export (v1)` — see "Output-directory contract" below for why the shape is pinned.
 - The generated `Dockerfile` and `fly.toml` (so you can take ownership and stop regenerating).
 - The `parbaked.toml` config snapshot.
 
 See [#60](https://github.com/saml7n/parbaked/issues/60) for the eject command. The point of this page is that you can verify every byte in that archive against the formats above with off-the-shelf tools — no parbaked-specific decoder needed.
+
+### Output-directory contract (#290)
+
+`parbaked eject` refuses to write into a non-empty output directory unless either:
+
+1. The directory's `MANIFEST.md` first line starts with `# parbaked-export` (it's a prior eject, safe to overwrite in place), OR
+2. The caller passes `--force` (CLI) / `force=True` (Python API / MCP).
+
+`shutil.rmtree` is never run on the output directory. Files are overwritten by name. When re-ejecting over a prior export, a bounded sweep deletes `data/<old-table>.csv` files that were in the prior `MANIFEST.md`'s table list but aren't in the new export — bounded to `data/`, never touching anything outside it. Sidecar files (deploy notes, hand-written READMEs) you keep alongside the export survive every re-eject.
+
+The sentinel shape (`# parbaked-export (v1)`) is part of the format contract. A future breaking change to the export layout bumps the version (`(v2)`, `(v3)`); the leading `# parbaked-export` prefix stays so older consumers parsing the manifest still recognise it as an eject archive.
 
 ---
 

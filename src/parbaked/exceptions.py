@@ -74,3 +74,25 @@ class ParbakedDeployError(ParbakedError, ValueError):
     than crashing inside ``docker build`` with a cryptic
     "forbidden path outside the build context" error.
     """
+
+
+class EjectError(ParbakedError):
+    """Raised when ``parbaked eject`` refuses to write into the output dir.
+
+    Eject's output directory used to be wiped with ``shutil.rmtree``
+    before being repopulated. That made an unbounded path a footgun —
+    a misbehaving caller (CLI user typo, MCP agent with a bad
+    ``target_dir`` argument) could delete arbitrary files the user
+    happened to keep alongside the eject. #290 closed the design.
+
+    Eject now refuses to write into a non-empty directory unless the
+    caller passes ``force=True`` OR the directory already contains a
+    ``MANIFEST.md`` with the parbaked-export sentinel as its first
+    line — proving it's a prior eject the caller is intentionally
+    re-running over. Anything else raises this error.
+
+    Not a ``ValueError`` subclass — the historical ``except ValueError``
+    call sites in the CLI / MCP server cover deploy + config init
+    failures, not eject (which never used to fail this way). New code
+    catches :class:`EjectError` directly.
+    """
