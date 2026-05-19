@@ -586,12 +586,24 @@ def secrets(
         )
         raise typer.Exit(1)
 
+    # #340: pass ``-a <fly_app_name>`` explicitly — same root cause as
+    # #339 (logs). flyctl looks for ``fly.toml`` in cwd to derive the app
+    # name, but parbaked's fly.toml is at ``.parbaked/build/fly.toml``,
+    # so flyctl errors with "Error: the config for your app is missing
+    # an app name." Read the cached app name from
+    # ``.parbaked/deploy.json`` — ``_require_onboarded`` has already
+    # proven it exists.
+    from parbaked.cli.deploy_wizard import load_state
+
+    fly_app_name = load_state().get("fly_app_name")
     info(f"Pushing {env_file} → fly secrets…")
     # `fly secrets import` reads from stdin
     try:
         with env_file.open("rb") as fh:
             rc = subprocess.run(
-                ["fly", "secrets", "import"], stdin=fh, check=False
+                ["fly", "secrets", "import", "-a", fly_app_name],
+                stdin=fh,
+                check=False,
             ).returncode
     except KeyboardInterrupt:
         rc = 130

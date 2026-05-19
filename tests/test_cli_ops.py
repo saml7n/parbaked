@@ -1074,8 +1074,12 @@ def test_push_secrets_errors_when_env_file_missing(runner, tmp_path, monkeypatch
 def test_push_secrets_pipes_env_file_to_fly_secrets_import(
     runner, tmp_path, monkeypatch
 ) -> None:
+    """#340: ``fly secrets import`` MUST be invoked with ``-a
+    <fly_app_name>``. Same root cause as #339 — flyctl can't auto-derive
+    the app from cwd because parbaked's fly.toml lives at
+    ``.parbaked/build/fly.toml``, not project root."""
     monkeypatch.chdir(tmp_path)
-    _onboard(tmp_path)
+    _onboard(tmp_path, fly_app_name="demo-vqa28")
     env = tmp_path / ".env"
     env.write_text("PARBAKED_RESEND_KEY=re_xxx\nPARBAKED_ADMIN_PASSWORD=secret\n")
     captured: dict = {}
@@ -1091,7 +1095,7 @@ def test_push_secrets_pipes_env_file_to_fly_secrets_import(
          patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
         result = runner.invoke(app, ["push-secrets", "--env-file", str(env)])
     assert result.exit_code == 0
-    assert captured["cmd"] == ["fly", "secrets", "import"]
+    assert captured["cmd"] == ["fly", "secrets", "import", "-a", "demo-vqa28"]
     assert b"PARBAKED_RESEND_KEY=re_xxx" in captured["stdin_bytes"]
     assert b"PARBAKED_ADMIN_PASSWORD=secret" in captured["stdin_bytes"]
 
@@ -1167,9 +1171,10 @@ def test_secrets_alias_still_works_with_deprecation_notice(
          patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
         result = sep_runner.invoke(app, ["secrets", "--env-file", str(env)])
 
-    # The forward worked (exit 0, fly secrets import got invoked)
+    # The forward worked (exit 0, fly secrets import got invoked with -a)
     assert result.exit_code == 0, result.output
-    assert captured["cmd"] == ["fly", "secrets", "import"]
+    assert captured["cmd"][:3] == ["fly", "secrets", "import"]
+    assert "-a" in captured["cmd"]
 
     # The deprecation notice reached the operator. We check both stderr
     # (preferred path) and the combined output (fallback for runners
