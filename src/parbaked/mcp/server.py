@@ -646,6 +646,73 @@ def tool_admin_signin() -> dict[str, Any]:
     }
 
 
+def tool_eject(target_dir: str | None = None) -> dict[str, Any]:
+    """Run ``parbaked eject`` and return the produced artifact list (#280).
+
+    Mirrors the CLI command — calls :func:`parbaked.eject` (lifted to
+    the public surface per #229) to produce a self-contained
+    off-boarding export: schema.sql + data/*.csv + Dockerfile +
+    fly.toml + .env.example + MANIFEST.md. Idempotent — overwrites
+    the target directory if it already exists, same as the CLI.
+
+    ``target_dir`` defaults to ``./parbaked-export`` (the same default
+    the CLI uses). The path must stay inside cwd — eject writes the
+    whole tree, so an unbounded path lets a misbehaving agent stomp
+    on arbitrary directories. Same containment discipline as
+    ``tool_scaffold`` (#152).
+
+    Returns ``{"ok": True, "target": "<abs path>", "files": [...]}``
+    with ``files`` listing the export's artifacts in repository
+    order — schema/Dockerfile/fly.toml/.env.example/MANIFEST.md plus
+    each data CSV. The agent can then read MANIFEST.md or the CSVs
+    directly if it wants to verify the dump shape.
+    """
+    if not _in_parbaked_project():
+        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+
+    from parbaked.cli._db import load_config
+    from parbaked.eject import DEFAULT_OUTPUT
+    from parbaked.eject import eject as _eject
+
+    target_path = (
+        DEFAULT_OUTPUT if target_dir is None else Path(target_dir).expanduser()
+    )
+
+    # Resolve through cwd so a relative path lands inside the project,
+    # an absolute path is honoured, and the containment check below
+    # can reason against the resolved form. Resolve the parent because
+    # the target itself may not exist yet on first call.
+    target_abs = (
+        target_path
+        if target_path.is_absolute()
+        else (Path.cwd() / target_path)
+    ).resolve()
+    cwd = Path.cwd().resolve()
+    if not (target_abs == cwd or target_abs.is_relative_to(cwd)):
+        return {
+            "ok": False,
+            "error": "eject target_dir must be inside the current working directory",
+        }
+
+    config = load_config()
+    out = _eject(target_abs, config=config)
+
+    # List the artifacts written so the agent can read / iterate without
+    # an extra directory walk. Sort for determinism — the agent shouldn't
+    # have to assume any particular ordering, but stable output makes
+    # the tool predictable.
+    files = sorted(
+        str(p.relative_to(out))
+        for p in out.rglob("*")
+        if p.is_file()
+    )
+    return {
+        "ok": True,
+        "target": str(out),
+        "files": files,
+    }
+
+
 def tool_email_setup_status() -> dict[str, Any]:
     """Report whether Resend is configured and which email mode is active."""
     if not _in_parbaked_project():
@@ -1027,6 +1094,15 @@ TOOLS: dict[str, tuple[str, Callable[..., dict[str, Any]]]] = {
         "genuinely one-shot — first verify burns the nonce, peer "
         "URLs minted off the same prior nonce stop working (#280).",
         tool_admin_signin,
+    ),
+    "eject": (
+        "Run `parbaked eject` — produce a self-contained "
+        "off-boarding export (schema.sql + CSVs + Dockerfile + "
+        "fly.toml + .env.example + MANIFEST.md). Idempotent; "
+        "target_dir defaults to ./parbaked-export and must stay "
+        "inside cwd. Returns the artifact list so the agent can "
+        "read MANIFEST.md or the CSVs directly (#280).",
+        tool_eject,
     ),
     "email_setup_status": ("Report current email transport mode", tool_email_setup_status),
     "deploy_status": ("Whether the project has been deployed to fly.io", tool_deploy_status),

@@ -795,6 +795,111 @@ def test_admin_signin_outside_project_fails(tmp_path: Path) -> None:
     assert "parbaked.toml" in result["error"]
 
 
+# -------------------- eject (#280) --------------------
+
+
+def test_eject_writes_expected_file_tree_and_returns_artifacts(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Tier-2 MCP counterpart to ``parbaked eject`` (#280): produce the
+    off-boarding export and return the list of files written. The
+    set of artifacts must match what the eject domain function
+    promises (and what ``test_eject.py`` pins for the CLI surface).
+    """
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    result = mcp.tool_eject(target_dir="export")
+    assert result["ok"] is True
+    target = Path(result["target"])
+    assert target.exists()
+    # The CLI test pins these exact files (test_eject.py); the MCP
+    # tool surfaces the same tree so an agent can read MANIFEST.md
+    # or any individual CSV without extra discovery.
+    expected = {
+        "schema.sql",
+        "Dockerfile",
+        "fly.toml",
+        ".env.example",
+        "MANIFEST.md",
+        "data/users.csv",
+        "data/_parbaked_schema_version.csv",
+    }
+    files = set(result["files"])
+    assert expected.issubset(files), expected - files
+    # And every claimed artifact actually exists on disk — the response
+    # shouldn't lie about what was written.
+    for rel in result["files"]:
+        assert (target / rel).exists(), rel
+
+
+def test_eject_defaults_to_parbaked_export(tmp_path: Path, monkeypatch) -> None:
+    """No target_dir → ./parbaked-export, same default as the CLI."""
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    result = mcp.tool_eject()
+    assert result["ok"] is True
+    # The default lands in ./parbaked-export under cwd (tmp_path).
+    assert Path(result["target"]) == (tmp_path / "parbaked-export").resolve()
+    assert (tmp_path / "parbaked-export" / "MANIFEST.md").exists()
+
+
+def test_eject_is_idempotent_overwrites_existing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A second call must overwrite — matches the CLI's stated
+    behaviour. Without this, re-running eject would either fail or
+    leave a stale half-merged tree, which would corrupt the
+    off-boarding artefact agents are reading from."""
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    first = mcp.tool_eject(target_dir="export")
+    assert first["ok"] is True
+    # Plant a marker file inside the export; the second eject must
+    # blow it away (idempotent overwrite, not merge).
+    marker = Path(first["target"]) / "STALE_LEFTOVER.txt"
+    marker.write_text("stale")
+    assert marker.exists()
+
+    second = mcp.tool_eject(target_dir="export")
+    assert second["ok"] is True
+    assert not marker.exists()
+    assert "STALE_LEFTOVER.txt" not in second["files"]
+
+
+def test_eject_rejects_target_outside_cwd(tmp_path: Path, monkeypatch) -> None:
+    """Containment discipline — eject writes a whole directory tree,
+    so an unbounded target_dir lets a misbehaving agent stomp on
+    arbitrary paths. Mirrors tool_scaffold's parent-must-be-inside-cwd
+    check (#152)."""
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    escape = "/tmp/escape-target-mcp-eject-test"
+    result = mcp.tool_eject(target_dir=escape)
+    assert result["ok"] is False
+    assert "current working directory" in result["error"]
+    # And nothing got created at the escape location.
+    assert not Path(escape).exists()
+
+
+def test_eject_outside_project_fails(tmp_path: Path) -> None:
+    """No parbaked.toml → friendly error, not a crash."""
+    result = mcp.tool_eject()
+    assert result["ok"] is False
+    assert "parbaked.toml" in result["error"]
+
+
 # -------------------- email_setup_status --------------------
 
 
