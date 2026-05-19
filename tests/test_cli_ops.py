@@ -115,6 +115,11 @@ def test_dev_help_documents_flags(runner) -> None:
     # the only supported path. Devs needing custom ASGI plumbing use a
     # ``wsgi.py`` + their own server (documented in AGENTS.md "Advanced").
     assert "--app " not in out
+    # CI on 3.11 narrows the rich render and line-wraps option names; flatten
+    # whitespace before checking for ``--tunnel`` so the test passes whether
+    # the option lands on one line or wraps onto the next (see #212).
+    out_flat = " ".join(out.split())
+    assert "--tunnel" in out_flat
 
 
 def test_dev_app_flag_removed_exits_with_usage_error(runner, tmp_path, monkeypatch) -> None:
@@ -495,6 +500,176 @@ def test_tunnel_sets_trust_proxy_headers_env(runner) -> None:
     # The reminder must reach the operator — they need to set the env var
     # on their separately-running parbaked dev process.
     assert "PARBAKED_TRUST_PROXY_HEADERS" in result.output
+
+
+# -------------------- dev --tunnel (#212) --------------------
+#
+# ``parbaked dev --tunnel`` bundles cloudflared + uvicorn into one command:
+# spawn cloudflared, capture its trycloudflare.com URL, set PARBAKED_APP_URL
+# + PARBAKED_TRUST_PROXY_HEADERS for the uvicorn child, run uvicorn in the
+# foreground, tear down cloudflared on uvicorn exit. We patch the helper
+# directly rather than spawning real cloudflared — the helper's URL-capture
+# logic is exercised separately.
+
+
+def test_dev_tunnel_wires_app_url_and_trust_proxy(runner, tmp_path, monkeypatch) -> None:
+    """``--tunnel`` must set PARBAKED_APP_URL to the captured tunnel URL
+    AND PARBAKED_TRUST_PROXY_HEADERS=true. Otherwise the boot banner /
+    magic-link emails still point at localhost and the audit log records
+    cloudflared's edge IP — the operator gains zero from the bundling."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    captured: dict = {}
+
+    class _FakeProc:
+        def terminate(self) -> None:
+            captured["terminated"] = True
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    def fake_start(port: int):
+        captured["cloudflared_port"] = port
+        return _FakeProc(), "https://example-tunnel.trycloudflare.com"
+
+    def fake_run(cmd, env=None, check=False, stdin=None):
+        captured["cmd"] = cmd
+        captured["env"] = env
+        class _R:
+            returncode = 0
+        return _R()
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
+         patch("parbaked.cli.ops._start_cloudflared", side_effect=fake_start), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(app, ["dev", "--tunnel"])
+    assert result.exit_code == 0, result.output
+    assert captured["env"]["PARBAKED_APP_URL"] == "https://example-tunnel.trycloudflare.com"
+    assert captured["env"]["PARBAKED_TRUST_PROXY_HEADERS"] == "true"
+    # cloudflared got the same port the dev server is bound to (default 8000).
+    assert captured["cloudflared_port"] == 8000
+    # cloudflared was torn down after uvicorn exited.
+    assert captured["terminated"] is True
+
+
+def test_dev_tunnel_uses_custom_port(runner, tmp_path, monkeypatch) -> None:
+    """``--tunnel --port 9000``: cloudflared forwards to 9000, not the
+    default 8000. Otherwise the tunnel terminates at nothing."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    captured: dict = {}
+
+    class _FakeProc:
+        def terminate(self) -> None: pass
+        def wait(self, timeout=None) -> int: return 0
+
+    def fake_start(port: int):
+        captured["cloudflared_port"] = port
+        return _FakeProc(), "https://x.trycloudflare.com"
+
+    def fake_run(cmd, env=None, check=False, stdin=None):
+        class _R:
+            returncode = 0
+        return _R()
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
+         patch("parbaked.cli.ops._start_cloudflared", side_effect=fake_start), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(app, ["dev", "--tunnel", "--port", "9000"])
+    assert result.exit_code == 0, result.output
+    assert captured["cloudflared_port"] == 9000
+
+
+def test_dev_tunnel_errors_when_cloudflared_missing(runner, tmp_path, monkeypatch) -> None:
+    """``--tunnel`` needs cloudflared. Surface the same friendly install
+    hint as ``parbaked tunnel`` — don't drop the operator into a cryptic
+    'command not found' from a half-spawned subprocess."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    with patch("parbaked.cli.ops.shutil.which", return_value=None):
+        result = runner.invoke(app, ["dev", "--tunnel"])
+    assert result.exit_code == 1
+    assert "cloudflared" in result.output
+    assert "Install cloudflared" in result.output
+
+
+def test_dev_without_tunnel_skips_cloudflared(runner, tmp_path, monkeypatch) -> None:
+    """Sanity: without ``--tunnel``, ``parbaked dev`` MUST NOT touch
+    cloudflared (otherwise we'd break every offline / no-network dev)."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    cloudflared_called = {"n": 0}
+
+    def fake_start(port: int):
+        cloudflared_called["n"] += 1
+        raise AssertionError("cloudflared started without --tunnel")
+
+    def fake_run(cmd, env=None, check=False, stdin=None):
+        class _R:
+            returncode = 0
+        return _R()
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/uvicorn"), \
+         patch("parbaked.cli.ops._start_cloudflared", side_effect=fake_start), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(app, ["dev"])
+    assert result.exit_code == 0
+    assert cloudflared_called["n"] == 0
+
+
+def test_start_cloudflared_captures_url_from_stderr() -> None:
+    """The URL regex must match the kind of line cloudflared actually
+    prints — they wrap the URL in a box-drawing panel with surrounding
+    whitespace. Pin the parse rather than re-discovering it the next
+    time cloudflared tweaks its renderer."""
+    from parbaked.cli.ops import _TRYCLOUDFLARE_URL_RE
+
+    # A representative cloudflared startup line (the URL is inside an
+    # ASCII-art box). Anchor on the scheme so the box decoration doesn't
+    # break the match.
+    line = "|  https://annoying-mango-1234.trycloudflare.com                            |"
+    match = _TRYCLOUDFLARE_URL_RE.search(line)
+    assert match is not None
+    assert match.group(0) == "https://annoying-mango-1234.trycloudflare.com"
+
+    # Negative: an unrelated https URL must NOT match (otherwise we'd
+    # capture any link cloudflared logs at boot — e.g. its own GitHub
+    # release URL — and point PARBAKED_APP_URL at the wrong host).
+    other = "Checking for updates at https://github.com/cloudflare/cloudflared"
+    assert _TRYCLOUDFLARE_URL_RE.search(other) is None
+
+
+def test_dev_tunnel_tears_down_cloudflared_on_uvicorn_failure(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """uvicorn crashing must still tear down cloudflared — otherwise
+    ``parbaked dev --tunnel; <error>; <retry>`` leaves an orphaned
+    cloudflared sucking up the tunnel name."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    captured: dict = {"terminated": False}
+
+    class _FakeProc:
+        def terminate(self) -> None:
+            captured["terminated"] = True
+
+        def wait(self, timeout=None) -> int:
+            return 0
+
+    def fake_start(port: int):
+        return _FakeProc(), "https://x.trycloudflare.com"
+
+    def fake_run(cmd, env=None, check=False, stdin=None):
+        class _R:
+            returncode = 7  # uvicorn died
+        return _R()
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
+         patch("parbaked.cli.ops._start_cloudflared", side_effect=fake_start), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(app, ["dev", "--tunnel"])
+    assert result.exit_code == 7
+    assert captured["terminated"] is True
 
 
 # -------------------- deploy --------------------
