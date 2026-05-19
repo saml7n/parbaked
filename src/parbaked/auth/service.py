@@ -33,12 +33,15 @@ from parbaked.auth.jwt import create_jwt
 from parbaked.auth.models import User, UserStatus
 from parbaked.auth.passwords import hash_password, verify_password
 from parbaked.auth.tokens import (
+    InvalidEmailChangeToken,
     InvalidPasswordResetToken,
     InvalidVerifyToken,
     create_admin_signin_token,
     create_approval_token,
+    create_email_change_token,
     create_password_reset_token,
     create_verify_token,
+    verify_email_change_token,
     verify_password_reset_token,
     verify_verify_token,
 )
@@ -842,3 +845,346 @@ def admin_signin_request(
             extra={"reason": "no_match"},
         )
     return matched
+
+
+# ---------------------------------------------------------------------------
+# GDPR account self-service (#275)
+# ---------------------------------------------------------------------------
+
+# Sentinel password_hash value written to the row by :func:`delete_user`.
+# Picked so :func:`verify_password` can never accept any submitted password
+# — bcrypt's ``checkpw`` raises ``ValueError`` for non-2b-formatted hashes,
+# which is converted to ``False`` in :func:`parbaked.auth.passwords.verify_password`.
+# Don't pick the empty string here: that's the default for newly-instantiated
+# rows in a few migration code paths, and conflating "deleted" with "uninitialised"
+# would let a half-migrated row pass the deletion check.
+_DELETED_PASSWORD_HASH = "!deleted!"
+
+# Reserved domain for scrubbed email addresses (#275). RFC 6761 §6.4 carves
+# out ``.invalid`` as a name that "is intended for use in online construction
+# of domain names that are sure to be invalid" — no DNS resolver will ever
+# return an A/MX record for it, no mail transport will ever route a message
+# to it. Safe to write into the UNIQUE-constrained ``email`` column without
+# any chance of colliding with a real user later.
+_DELETED_EMAIL_DOMAIN = "parbaked.invalid"
+
+
+def _scrubbed_email_for(user_id: UUID) -> str:
+    """Deterministic per-user scrubbed email (#275).
+
+    Uses the user's UUID so two deleted accounts can't collide on the
+    UNIQUE(email) index — important because soft-delete leaves the row
+    in place forever, and we'd otherwise hit a second-deletion conflict
+    the moment the same scrubbed value was reused.
+    """
+    return f"deleted-{user_id}@{_DELETED_EMAIL_DOMAIN}"
+
+
+def delete_user(
+    user: User,
+    *,
+    session: Session,
+    config: ParbakedConfig,  # noqa: ARG001 — kept for symmetry + future config hooks
+    hooks: Hooks,
+    ip: str | None = None,
+) -> User:
+    """Soft-delete the authenticated user (#275, GDPR Article 17).
+
+    Cascade scrub on the parbaked-owned row:
+
+    - ``revoked_at = now()`` — kills every outstanding JWT for this account
+      (the ``current_user`` dependency rejects tokens whose ``iat`` is at
+      or before ``revoked_at``).
+    - ``status = rejected`` — reuses the existing "blocked from login" path
+      so downstream UX stays consistent. Login attempts after delete hit
+      the same 403 "Account not active" branch a rejected signup would.
+    - ``email = deleted-{uuid}@parbaked.invalid`` — frees the original
+      email slot for re-signup. ``.invalid`` is RFC 6761 reserved so the
+      scrubbed value can never route real mail.
+    - ``name = ""`` — wipes the display name from any audit/exports that
+      surface user-facing strings.
+    - ``password_hash = "!deleted!"`` — poisoned value; bcrypt's
+      ``checkpw`` rejects non-2b hashes so no password matches.
+
+    Audit event ``user.deleted`` is emitted AFTER the scrub commits, with
+    the (scrubbed) UUID as ``user_id``. The ``on_delete`` hook fires
+    AFTER the audit log — same ordering as ``on_signup`` / ``on_verify``
+    / ``on_approve`` / ``on_reject``.
+
+    The row is NOT removed: foreign keys from consumer tables onto
+    ``users.id`` would otherwise be orphaned. parbaked's contract (see
+    AGENTS.md "GDPR account self-service") tells consumers to register
+    an ``on_delete`` hook to cascade-clean their own tables.
+
+    Returns the scrubbed :class:`User` so callers can pass it into
+    additional logging / response bodies. The hook receives the same
+    scrubbed instance.
+    """
+    user.revoked_at = datetime.now(UTC)
+    user.status = UserStatus.rejected
+    user.email = _scrubbed_email_for(user.id)
+    user.name = ""
+    user.password_hash = _DELETED_PASSWORD_HASH
+    session.add(user)
+    session.commit()
+    session.refresh(user)
+
+    log_event(
+        "user.deleted",
+        user_id=str(user.id),
+        ip=ip,
+    )
+    hooks.fire("delete", user)
+    return user
+
+
+class EmailChangeOutcome(enum.StrEnum):
+    """Result of :func:`request_email_change` — what the caller should render.
+
+    pydantic catches malformed emails at the HTTP boundary, so this enum
+    only carries the post-validation branches: collision, same-as-current,
+    or success.
+    """
+
+    sent = "sent"
+    """Verify link minted + sent to the new address. 202 Accepted."""
+
+    same_email = "same_email"
+    """The user submitted their current email. No-op; 400 at the HTTP layer."""
+
+    conflict = "conflict"
+    """Another active user already owns this email. 409 Conflict."""
+
+
+def request_email_change(
+    user: User,
+    new_email: str,
+    *,
+    session: Session,
+    config: ParbakedConfig,
+    email_transport: EmailTransport,
+    templates: Templates,
+    change_url_prefix: str,
+    ip: str | None = None,
+) -> tuple[EmailChangeOutcome, Callable[[], None] | None]:
+    """Mint + send a verify link for an email-change request (#275).
+
+    Returns ``(outcome, send_verify)``. ``send_verify`` is a zero-arg
+    callable the caller is expected to dispatch (HTTP wraps it in
+    ``BackgroundTasks.add_task``); ``None`` on the non-sending branches
+    (same_email / conflict).
+
+    The verify link is sent to the NEW address — GDPR-correct flow: prove
+    you can read the destination inbox before we move the account onto it.
+    The current email is unchanged until the user clicks through.
+
+    Uniqueness is case-insensitive (same normalisation rule as signup,
+    #164). The ``same_email`` branch is kept distinct from ``conflict``
+    so the HTTP layer can return 400 "no change needed" instead of a
+    misleading 409 when a user submits their own current address.
+    """
+    normalised = new_email.lower()
+    if normalised == user.email.lower():
+        log_event(
+            "user.email_change.request",
+            user_id=str(user.id),
+            email=user.email,
+            ip=ip,
+            success=False,
+            extra={"reason": "same_email"},
+        )
+        return EmailChangeOutcome.same_email, None
+
+    # Uniqueness check. The unique constraint on ``users.email`` would
+    # ultimately catch this too, but failing here means the user gets a
+    # clear 409 instead of a 500 on the eventual swap.
+    collision = session.exec(
+        select(User).where(User.email == normalised)
+    ).first()
+    if collision is not None:
+        log_event(
+            "user.email_change.request",
+            user_id=str(user.id),
+            email=user.email,
+            ip=ip,
+            success=False,
+            extra={"reason": "conflict", "new_email": normalised},
+        )
+        return EmailChangeOutcome.conflict, None
+
+    token = create_email_change_token(
+        user.id, normalised, user.password_hash, config
+    )
+    verify_url = (
+        f"{config.app_url.rstrip('/')}{change_url_prefix}"
+        f"/me/email/verify/{token}"
+    )
+    message = templates.email_change_verify(user, normalised, verify_url, config)
+
+    def send_verify() -> None:
+        safe_send(email_transport, message)
+
+    log_event(
+        "user.email_change.request",
+        user_id=str(user.id),
+        email=user.email,
+        ip=ip,
+        extra={"new_email": normalised},
+    )
+    return EmailChangeOutcome.sent, send_verify
+
+
+class EmailChangeCompleteOutcome(enum.StrEnum):
+    """Result of :func:`complete_email_change` — what page the caller should render.
+
+    Token problems share the generic ``invalid_token`` outcome so the
+    rendered HTML doesn't leak which user the link was for. ``conflict``
+    handles the rare race where another user grabbed the destination
+    address between mint and click.
+    """
+
+    invalid_token = "invalid_token"
+    user_not_found = "user_not_found"
+    already_completed = "already_completed"
+    conflict = "conflict"
+    changed = "changed"
+
+
+def complete_email_change(
+    token: str,
+    *,
+    session: Session,
+    config: ParbakedConfig,
+    email_transport: EmailTransport,
+    templates: Templates,
+    ip: str | None = None,
+) -> tuple[EmailChangeCompleteOutcome, User | None]:
+    """Verify the email-change token and swap the user's email (#275).
+
+    Returns ``(outcome, user)``. ``user`` is the affected row on the
+    ``already_completed``, ``conflict``, and ``changed`` outcomes (so the
+    route handler can name the user in the response page); ``None`` on
+    the invalid-token / user-not-found branches.
+
+    On the happy path:
+
+    - The user's ``email`` is replaced with the new address.
+    - ``revoked_at`` is set to ``now()`` so every outstanding JWT for the
+      account is invalidated — a stolen device cookie can't follow the
+      account onto the new address.
+    - A courtesy notice is sent to the OLD email so the previous-inbox
+      owner notices an unauthorised change and can ping their admin.
+    - Audit event ``user.email_changed`` records both addresses in
+      ``extra``.
+
+    One-shot replay: a second click against the same token sees the
+    user's ``email`` already equal to the token's ``new_email`` claim
+    and returns ``already_completed`` (400 at the HTTP layer).
+    """
+    # Peek at the subject without verifying so we can fetch the live
+    # ``password_hash`` for the fingerprint check (same pattern as the
+    # password-reset flow).
+    user = user_from_unverified_token(token, session)
+    if user is None:
+        log_event(
+            "user.email_change.fail",
+            ip=ip,
+            success=False,
+            extra={"reason": "unknown_user"},
+        )
+        return EmailChangeCompleteOutcome.invalid_token, None
+
+    try:
+        _, claimed_new_email = verify_email_change_token(
+            token, user.password_hash, config
+        )
+    except InvalidEmailChangeToken as exc:
+        log_event(
+            "user.email_change.fail",
+            user_id=str(user.id),
+            email=user.email,
+            ip=ip,
+            success=False,
+            extra={"reason": "invalid_token", "detail": str(exc)},
+        )
+        return EmailChangeCompleteOutcome.invalid_token, user
+
+    normalised_new = claimed_new_email.lower()
+
+    # Replay defence: if the user's current email already matches the
+    # token's destination, the change has happened. A second click is
+    # treated as a 400 rather than silently no-op'ing.
+    if user.email.lower() == normalised_new:
+        log_event(
+            "user.email_change.fail",
+            user_id=str(user.id),
+            email=user.email,
+            ip=ip,
+            success=False,
+            extra={"reason": "already_completed"},
+        )
+        return EmailChangeCompleteOutcome.already_completed, user
+
+    # Race: another user may have grabbed the destination address
+    # between mint and click. The DB unique constraint would also catch
+    # this on commit, but checking up-front means the route returns a
+    # readable 409 instead of a 500.
+    collision = session.exec(
+        select(User).where(User.email == normalised_new)
+    ).first()
+    if collision is not None and collision.id != user.id:
+        log_event(
+            "user.email_change.fail",
+            user_id=str(user.id),
+            email=user.email,
+            ip=ip,
+            success=False,
+            extra={"reason": "conflict", "new_email": normalised_new},
+        )
+        return EmailChangeCompleteOutcome.conflict, user
+
+    old_email = user.email
+    user.email = normalised_new
+    # Kick every outstanding JWT — the user just proved control of a new
+    # inbox; anything that authenticated under the old address should
+    # have to re-login.
+    user.revoked_at = datetime.now(UTC)
+    session.add(user)
+    try:
+        session.commit()
+    except IntegrityError:
+        # TOCTOU: another user grabbed the destination email between
+        # the pre-check SELECT above and this commit. The DB UNIQUE
+        # constraint won the race; return the same 409 outcome the
+        # pre-check would have produced (mirrors signup_user's pattern
+        # for the same race — #275 Devin).
+        session.rollback()
+        log_event(
+            "user.email_change.fail",
+            user_id=str(user.id),
+            email=old_email,
+            ip=ip,
+            success=False,
+            extra={
+                "reason": "conflict_race",
+                "new_email": normalised_new,
+            },
+        )
+        return EmailChangeCompleteOutcome.conflict, user
+    session.refresh(user)
+
+    # Courtesy notification to the OLD inbox so the previous-address
+    # owner notices an unauthorised change and can ping the admin.
+    safe_send(
+        email_transport,
+        templates.email_changed_notice(user, old_email, user.email, config),
+    )
+
+    log_event(
+        "user.email_changed",
+        user_id=str(user.id),
+        email=user.email,
+        ip=ip,
+        extra={"old_email": old_email, "new_email": user.email},
+    )
+    return EmailChangeCompleteOutcome.changed, user

@@ -161,6 +161,8 @@ class EmailSubjects(BaseModel):
     admin_approval_request: str | None = None
     password_reset: str | None = None
     admin_signin: str | None = None
+    email_change_verify: str | None = None
+    email_changed_notice: str | None = None
 
     # Known placeholder set per template (#212). Mirrors the
     # ``_subject_for`` call sites in :mod:`parbaked.email.templates` —
@@ -176,6 +178,8 @@ class EmailSubjects(BaseModel):
         "user_rejected": frozenset({"app_name", "user_name"}),
         "password_reset": frozenset({"app_name", "user_name"}),
         "admin_signin": frozenset({"app_name"}),
+        "email_change_verify": frozenset({"app_name", "user_name"}),
+        "email_changed_notice": frozenset({"app_name", "user_name"}),
     }
 
     _PLACEHOLDER_RE = re.compile(r"\{([a-z_][a-z0-9_]*)\}")

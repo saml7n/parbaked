@@ -103,6 +103,7 @@ class Parbaked:
         on_verify: UserCallback | None = None,
         on_approve: UserCallback | None = None,
         on_reject: UserCallback | None = None,
+        on_delete: UserCallback | None = None,
     ) -> None:
         self._secrets_file = Path(secrets_file)
         self._generated: list[str] = []  # which secrets we auto-generated this boot
@@ -217,6 +218,7 @@ class Parbaked:
             on_verify=on_verify,
             on_approve=on_approve,
             on_reject=on_reject,
+            on_delete=on_delete,
         )
         self.current_user = make_current_user(self.config, self.get_session)
 
