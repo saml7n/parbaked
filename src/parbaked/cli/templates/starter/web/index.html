@@ -105,7 +105,15 @@
   opinion on what lives in <code>web/</code>.</p>
 </div>
 
-<script>
+<!--
+  CSP nonce: the per-response nonce is substituted at serve-time by
+  parbaked's SPA mount (see security_headers.py). Without it the
+  browser will refuse to execute this script. If you replace this
+  template with your own framework, either keep this placeholder on
+  every inline <script> or serve external scripts (which only need
+  'self' in the CSP). See https://github.com/saml7n/parbaked/issues/262
+-->
+<script nonce="{{__CSP_NONCE__}}">
 // Note: parbaked stores the JWT in localStorage for simplicity — this is
 // XSS-stealable. For higher-stakes PoCs swap to an httponly cookie via a
 // custom routes/auth/login.py. See https://github.com/saml7n/parbaked/issues/171
