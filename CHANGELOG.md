@@ -50,6 +50,26 @@ promises a CHANGELOG migration recipe for every breaking change.
   webhook get mounted?" debugging loops into a glance at the banner.
 
 ### Changed
+- **Breaking (`/auth/login`):** the login response now follows OAuth 2.0
+  (RFC 6749 §5.1) instead of parbaked's non-standard `{"token": "...",
+  "user": {...}}` shape (#358). The new body is
+  `{"access_token": "...", "token_type": "Bearer", "expires_in": <seconds>,
+  "user": {...}}`. The bare credential is still a JWT and is still sent
+  as `Authorization: Bearer <…>` — only the field name moved. The starter
+  `web/index.html`, the React `frontend/LoginForm.tsx` `onSuccess`
+  payload, and every internal test fixture have been updated in lockstep.
+  Migration recipe: every consumer reading `data.token` becomes
+  `data.access_token`; consumers also gain `token_type` (always
+  `"Bearer"`) and `expires_in` (seconds, derived from
+  `config.jwt_expiry_days`) — use the latter to schedule a refresh
+  instead of decoding the JWT `exp` claim. No back-compat alias is
+  shipped: parbaked has zero users on the prior shape, so a clean break
+  is cheaper than a deprecation window. The benefit is that any
+  OAuth2-shaped client library (httpx-oauth, authlib, requests-oauthlib,
+  fastapi-users' `OAuth2PasswordBearer`, …) now speaks to parbaked
+  out of the box — the bug that motivated this was an E2E test harness
+  on fairshare2 (1.3.0a6) reaching for `access_token` first and failing
+  with `KeyError`.
 - **Kernel-rendered HTML now matches the starter aesthetic** (#294):
   the password-reset form, admin-approve confirmation page, magic-link
   signin landing, and verify-email confirmation page all use the same
