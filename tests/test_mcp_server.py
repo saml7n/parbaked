@@ -797,6 +797,114 @@ def test_users_reject_outside_project_fails(tmp_path: Path) -> None:
     assert "parbaked.toml" in result["error"]
 
 
+# -------------------- stdio-channel safety (#330) --------------------
+#
+# MCP transport is newline-delimited JSON-RPC over stdout. Anything a
+# tool writes to ``sys.stdout`` that isn't a JSON-RPC frame corrupts
+# the channel — a spec-conformant client doing ``readline() +
+# json.loads`` chokes on the non-JSON line and never sees the tool
+# response. ``tool_users_approve`` / ``tool_users_reject`` used to
+# render the approval/rejection email through ``ConsoleEmail`` which
+# wrote ~40 lines of dividers + headers + raw HTML straight to stdout.
+# These tests pin the fix: the MCP wrapper swaps in a captured
+# transport so nothing ever lands on stdout, and surfaces the rendered
+# email via ``email_preview`` so audit visibility is preserved.
+
+
+def test_users_approve_does_not_pollute_stdout(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """The headline #330 regression: approve via MCP in console-email
+    mode must not write a single byte to stdout — that would corrupt
+    the JSON-RPC channel a real MCP client reads from."""
+    _seed_user_and_env(tmp_path, monkeypatch)
+
+    # Drain anything our fixtures or imports happened to print before
+    # the tool call. We assert against the bytes the tool itself adds.
+    capsys.readouterr()
+
+    result = mcp.tool_users_approve("alice@example.com")
+    assert result["ok"] is True
+    assert result["changed"] is True
+
+    captured = capsys.readouterr()
+    assert captured.out == "", (
+        f"tool_users_approve wrote to stdout (would corrupt MCP JSON-RPC):"
+        f"\n{captured.out!r}"
+    )
+
+
+def test_users_approve_surfaces_email_preview_in_console_mode(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """The captured email isn't dropped on the floor — it's surfaced
+    via ``email_preview`` so an agent / operator can still see what
+    would have been sent. Preserves the audit visibility the original
+    ``ConsoleEmail`` dump used to give us, without the stdout pollution."""
+    _seed_user_and_env(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    result = mcp.tool_users_approve("alice@example.com")
+    assert result["ok"] is True
+    # Console-email mode + a real send → preview is populated.
+    assert "email_preview" in result
+    preview = result["email_preview"]
+    assert isinstance(preview, str)
+    # The preview should look like the ConsoleEmail render we replaced
+    # — at minimum it carries the To: header for the user we approved.
+    assert "alice@example.com" in preview
+
+
+def test_users_reject_does_not_pollute_stdout(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Same contract for reject: nothing lands on stdout even when the
+    rejection notice is rendered (no_email=False, console-email mode)."""
+    _seed_user_and_env(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    result = mcp.tool_users_reject("alice@example.com")  # no_email defaults False
+    assert result["ok"] is True
+    assert result["changed"] is True
+
+    captured = capsys.readouterr()
+    assert captured.out == "", (
+        f"tool_users_reject wrote to stdout (would corrupt MCP JSON-RPC):"
+        f"\n{captured.out!r}"
+    )
+
+
+def test_users_reject_surfaces_email_preview_in_console_mode(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Reject mirrors approve — the captured email surfaces in
+    ``email_preview`` instead of getting dropped."""
+    _seed_user_and_env(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    result = mcp.tool_users_reject("alice@example.com")
+    assert result["ok"] is True
+    assert "email_preview" in result
+    assert "alice@example.com" in result["email_preview"]
+
+
+def test_users_reject_no_email_omits_preview(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """no_email=True swaps a true no-op transport in front of the
+    service — nothing renders, so there's no preview to surface, and
+    of course nothing lands on stdout either."""
+    _seed_user_and_env(tmp_path, monkeypatch)
+    capsys.readouterr()
+
+    result = mcp.tool_users_reject("alice@example.com", no_email=True)
+    assert result["ok"] is True
+    assert "email_preview" not in result
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+
+
 # -------------------- users_issue_reset (#280) --------------------
 
 
