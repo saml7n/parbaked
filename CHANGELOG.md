@@ -10,6 +10,45 @@ promises a CHANGELOG migration recipe for every breaking change.
 ## [Unreleased]
 
 ### Added
+
+### Changed
+
+### Fixed
+
+## [1.3.0] — 2026-05-19
+
+The first stable cut of the v1.3 line, closing out the alpha cycle that
+started with 1.3.0a1. The headline shifts since 1.2.0 — refer to the
+`### Added` / `### Changed` / `### Fixed` lists below (and the earlier
+`1.3.0a*` sections) for the per-issue detail:
+
+- **Security hardening cluster** — MCP RCE / path-traversal / scaffold-
+  escape blocks (#149, #151, #152), production-safety tripwire refuses to
+  boot on auto-generated secrets in prod (#195), security-headers
+  middleware (#200), JWT email/name claim cleanup (#198), admin-signin
+  one-shot via DB-backed nonce rotation (#205), per-route admin-login
+  rate limit, body-size cap, route-shadow detection.
+- **GDPR self-service** — `DELETE /auth/me` for soft-delete + erasure
+  (#275) and `POST /auth/me/email` + verify-the-new-inbox round-trip for
+  rectification (#282).
+- **Admin auth in email mode** — mode-conditional magic-link admin login
+  (#130 / #180), so the deployed admin no longer needs a shared password.
+- **Kernel-runtime mental model** — `parbaked.toml` + `routes/` autoload
+  + `models.py` + `hooks.py` autoload are the kernel-runtime contract
+  (#288, #302), with the boot banner reporting what got autoloaded (#306).
+- **Webhooks** — first-class `@parbaked.webhook(...)` decorator + HMAC
+  `verify_hmac()` helper, `routes/webhooks/` convention (#273).
+- **`BackgroundTasks` re-exported** from `parbaked` top-level so async
+  side-effects don't need a deep FastAPI import (#274).
+- **MCP tier-1 + tier-2 tools** — `status`, `users_show`, `users_reject`,
+  `users_issue_reset`, `admin_signin`, `eject`, plus `add_model` (#279,
+  #280, #283, #285), starter ships `[mcp]` extra (#187).
+- **Deploy-engineering polish** — `parbaked init` onboarding wizard
+  (#284), `push-secrets` rename + tops-up missing parbaked secrets,
+  globally-unique fly machine name (`<base>-<5char>` slug persisted to
+  state) so common project names don't collide.
+
+### Added
 - **`SECURITY.md` + GitHub private vulnerability reporting** (#368):
   the repo now ships a security policy at the root and exposes the
   "Report a vulnerability" button on the GitHub Security tab.
@@ -35,6 +74,18 @@ promises a CHANGELOG migration recipe for every breaking change.
   public-signup consumer apps, or anything that needs Postgres.
 
 ### Fixed
+- **Release pipeline hardened with a pytest gate + four-file lockstep
+  check** (#322): the v1.3.0a7 ship-with-red-tests incident exposed two
+  process gaps — version-bump commits going direct to `main` (no PR/CI)
+  and `release.yml` publishing without running the test suite first.
+  Branch protection (#367) now blocks direct pushes; this change adds
+  the second-layer gate: `release.yml` runs `pytest tests/ -q` before
+  the build/publish steps, so a tag pointing at red commits refuses to
+  publish. The new `tests/test_release_consistency.py` asserts that
+  `pyproject.toml` version, `__version__`, every
+  `examples/*/pyproject.toml` pin, and a matching `## [version]`
+  CHANGELOG heading all move in lockstep, failing loudly the moment
+  any of the four drifts.
 - **`/auth/login` re-exposes `token` as a deprecated alias for
   `access_token`** (#366): v1.3.0a7's #358 swap was implemented as a hard
   rename with no back-compat — every consumer reading `data.token`
