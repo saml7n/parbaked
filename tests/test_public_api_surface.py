@@ -63,3 +63,32 @@ def test_generated_fly_toml_has_no_empty_build_section(tmp_path: Path) -> None:
     _, fly_toml = generate(tmp_path / "build", cfg)
     body = fly_toml.read_text()
     assert "[build]" not in body
+
+
+def test_test_api_surface_is_pinned() -> None:
+    """#232: ``Parbaked`` (the class behind ``create_app()``) and
+    ``SchemaVersion`` (the migration marker) are the **test API** —
+    stable for tests, but **not** part of the application public API.
+    They aren't in ``parbaked.__all__``; they're listed in
+    ``parbaked.__test_api__`` as dotted paths so the boundary stays
+    explicit. 20+ test files import these directly — pin the contract
+    so a future refactor doesn't silently break test setup."""
+    import parbaked
+
+    assert hasattr(parbaked, "__test_api__")
+    assert parbaked.__test_api__ == (
+        "parbaked.app.Parbaked",
+        "parbaked.auth.models.SchemaVersion",
+    )
+
+    # The dotted paths must actually resolve — otherwise the
+    # documentation is lying.
+    from parbaked.app import Parbaked
+    from parbaked.auth.models import SchemaVersion
+
+    assert Parbaked is not None
+    assert SchemaVersion is not None
+
+    # And they're deliberately NOT in __all__ (tier-1 vs tier-2 boundary).
+    assert "Parbaked" not in parbaked.__all__
+    assert "SchemaVersion" not in parbaked.__all__

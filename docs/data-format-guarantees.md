@@ -14,6 +14,16 @@ Read this *before* adopting parbaked. The "boring data, sharp tools" pitch is on
 | Audit events | One JSON object per stdout line | `jq`, log shippers, plain `grep` |
 | Schema version | Single-row `_parbaked_schema_version` table | SQL |
 
+## API tiers
+
+parbaked's Python surface has **three tiers**. This page pins the data formats; the tiering pins which Python symbols you can import:
+
+1. **Public** — `parbaked.__all__`. The kernel runtime (`create_app`, `current_user`, `get_session`, `ParbakedConfig`, `User`, `UserStatus`, `eject`). Breaking changes require a major-version bump + CHANGELOG migration recipe. This is the only tier application code should import.
+2. **Test API (stable but undocumented at the application level)** — listed in `parbaked.__test_api__`. Currently `parbaked.app.Parbaked` (tests construct it directly for per-test `secrets_file` / `database_url` injection) and `parbaked.auth.models.SchemaVersion` (tests assert the row, `parbaked.eject` exports it as part of the off-boarding archive). Plus the post-construction mutation pattern in `parbaked.cli._db.load_config` (the CLI fills auto-generated secrets back onto the returned `ParbakedConfig` so subcommands see the same secrets the running app uses). Won't break without a CHANGELOG note, but **not** the public application surface — see [`AGENTS.md` → "Testing-only surface"](../AGENTS.md#testing-only-surface-stable-but-not-public).
+3. **Internal** — every other module. May change without notice.
+
+The **data formats below are tier-1**: the on-disk shapes are public regardless of which Python symbols you reach for, and `parbaked eject` writes them in formats any tool can read.
+
 ## Password hashes
 
 parbaked stores password hashes in `users.password_hash` using **bcrypt** (via the `bcrypt` Python package).

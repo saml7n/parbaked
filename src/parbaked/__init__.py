@@ -14,9 +14,23 @@ object that reads ``parbaked.toml`` + ``PARBAKED_*`` env vars.
 
 There is no embed mode. Existing FastAPI apps adopt the parbaked
 shape (routes in ``routes/``, models in ``models.py``, config in
-``parbaked.toml``) — see the migration guide in the README. The
-``parbaked.app.Parbaked`` class is internal; reach for it and you're
-on your own.
+``parbaked.toml``) — see the migration guide in the README.
+
+There are three API tiers (see ``AGENTS.md`` → "Public API surface"
+and "Testing-only surface", and ``docs/data-format-guarantees.md``):
+
+1. **Public** — the symbols re-exported here and listed in ``__all__``.
+   Stable; breaking changes require a major-version bump + CHANGELOG
+   recipe.
+2. **Test API (stable but undocumented at the application level)** —
+   ``parbaked.app.Parbaked`` (the class behind ``create_app()``; tests
+   construct it directly to pass per-test ``secrets_file`` /
+   ``database_url``) and ``parbaked.auth.models.SchemaVersion`` (the
+   single-row migration marker; tests read it to assert migrations
+   applied; ``parbaked.eject`` exports it as part of the off-boarding
+   archive). Listed in ``__test_api__`` below. Won't break without a
+   CHANGELOG note, but application code should use ``create_app()``.
+3. **Internal** — every other module. May change without notice.
 """
 
 __version__ = "1.3.0a4"
@@ -35,3 +49,12 @@ __all__ = [
     "eject",
     "get_session",
 ]
+
+#: Dotted paths to the **Test API** — stable for tests, but **not** part
+#: of the application public surface. See the module docstring above for
+#: the full three-tier contract. Listed (not re-exported) so the boundary
+#: stays explicit: tests import from these paths directly.
+__test_api__ = (
+    "parbaked.app.Parbaked",
+    "parbaked.auth.models.SchemaVersion",
+)

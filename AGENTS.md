@@ -274,6 +274,18 @@ This is the **only** thing you should import:
 
 The `Parbaked` class at `parbaked.app.Parbaked` still exists but is no longer part of the public surface; new code should use `create_app()` instead.
 
+## Testing-only surface (stable but not public)
+
+The following are **stable for tests** but **not** part of the application public API. Application code should use `create_app()` and the public surface above; reach for these only from test setup or internal CLI plumbing. The importable symbols (rows 1–2 of the table below) are listed in `parbaked.__test_api__` for discoverability; row 3 is a behaviour pattern, not a re-exported symbol, so it isn't in the tuple. We won't break any of them without a CHANGELOG note.
+
+| Symbol | Module | What it's for |
+|---|---|---|
+| `Parbaked` | `parbaked.app` | The class behind `create_app()`. Tests construct it directly to pass a per-test `secrets_file` and `database_url` (and a `ConsoleEmail(buffer=...)` so the assertion can read sent mail). 20+ test files import this — `tests/test_eject.py`, `tests/test_migrations.py`, `tests/test_csrf.py`, `tests/test_admin.py`, etc. |
+| `SchemaVersion` | `parbaked.auth.models` | The single-row migration marker (`_parbaked_schema_version` table — see [`docs/data-format-guarantees.md`](docs/data-format-guarantees.md#schema-version)). Tests read it to assert migrations applied; `parbaked.eject` exports it as part of the off-boarding archive. |
+| `load_config()` returns a **mutable** `ParbakedConfig` | `parbaked.cli._db` | After construction, `load_config()` writes auto-generated secrets back onto the returned `ParbakedConfig` (`config.jwt_secret = stored["jwt_secret"]`) so the CLI subcommands see the same secrets the running app uses. Mutating a pydantic-settings object after construction is non-obvious; this pattern is intentional and the CLI subcommands depend on it. Don't refactor it away without auditing every `cli/` consumer. |
+
+If `parbaked.testing` ever lands (issue #232 option (b) — a proper test-helper module), this section retires. Until then, tests reach into these paths and that's by design.
+
 ## Things to NOT do
 
 - **DON'T define your own `User` model.** parbaked owns the `users` table. For per-user data, use a related table keyed on `users.id`.
