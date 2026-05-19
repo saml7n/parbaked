@@ -15,15 +15,20 @@ from parbaked.email import ConsoleEmail
 from parbaked.ratelimit import install_rate_limiting
 
 
-def _tight_client(*, trust_proxy_headers: bool = False) -> TestClient:
+def _tight_client(
+    *,
+    trust_proxy_headers: bool = False,
+    ratelimit_signup: str = "2/minute",
+    ratelimit_login: str = "2/minute",
+) -> TestClient:
     config = ParbakedConfig(
         app_name="Test",
         app_url="http://testserver",
         admin_email="admin@example.com",
         jwt_secret="test-jwt-secret-at-least-32-bytes-long",
         approval_token_secret="test-approval-secret-at-least-32-bytes-long",
-        ratelimit_signup="2/minute",
-        ratelimit_login="2/minute",
+        ratelimit_signup=ratelimit_signup,
+        ratelimit_login=ratelimit_login,
         ratelimit_global="100/minute",
         trust_proxy_headers=trust_proxy_headers,
     )
@@ -41,6 +46,13 @@ def _tight_client(*, trust_proxy_headers: bool = False) -> TestClient:
     app.include_router(
         build_auth_router(config, get_session, ConsoleEmail(buffer=StringIO()), limiter=limiter)
     )
+
+    # Unrate-limited route — used to prove the policy header isn't sprayed
+    # onto endpoints that aren't slowapi-decorated (#360).
+    @app.get("/health")
+    def health() -> dict:
+        return {"ok": True}
+
     return TestClient(app)
 
 
@@ -127,3 +139,62 @@ def test_xff_ignored_when_proxy_trust_disabled() -> None:
     assert r1.status_code == 201
     assert r2.status_code == 201
     assert r3.status_code == 429
+
+
+# --- #360: x-ratelimit-policy companion header --------------------------
+
+
+def test_signup_returns_ratelimit_policy_header() -> None:
+    """#360: the slowapi-attached ``x-ratelimit-limit`` reports count
+    without the window, so ``20/hour`` and ``10/minute`` look almost
+    identical. Every rate-limited endpoint should also return
+    ``x-ratelimit-policy: <count>/<window>`` so the count is
+    interpretable."""
+    client = _tight_client(ratelimit_signup="2/minute")
+    response = client.post("/auth/signup", json=_signup_payload("a"))
+    assert response.status_code == 201
+    # slowapi's existing count-only header is still present...
+    assert response.headers["x-ratelimit-limit"] == "2"
+    # ...alongside our new policy header carrying the window.
+    assert response.headers["x-ratelimit-policy"] == "2/minute"
+
+
+def test_login_returns_ratelimit_policy_header() -> None:
+    """Login endpoint reports its own (potentially different) policy."""
+    client = _tight_client(ratelimit_login="3/minute")
+    # An unknown-email 401 still flows through the slowapi decorator, so the
+    # policy header should be attached regardless of auth outcome.
+    response = client.post(
+        "/auth/login",
+        json={"email": "nobody@example.com", "password": "longenoughpassword"},
+    )
+    assert response.headers["x-ratelimit-policy"] == "3/minute"
+
+
+def test_unrate_limited_endpoint_omits_policy_header() -> None:
+    """Routes without a slowapi ``@limit`` shouldn't be polluted with the
+    header — that would be misleading (there's no policy to report)."""
+    client = _tight_client()
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert "x-ratelimit-policy" not in response.headers
+
+
+def test_ratelimit_policy_reflects_config_override() -> None:
+    """Override the signup policy string — the header should follow."""
+    client = _tight_client(ratelimit_signup="1/second")
+    response = client.post("/auth/signup", json=_signup_payload("a"))
+    assert response.status_code == 201
+    assert response.headers["x-ratelimit-policy"] == "1/second"
+
+
+def test_ratelimit_policy_header_on_429() -> None:
+    """A 429 response should also carry the policy header — the count
+    alone (``x-ratelimit-limit: 2``) is exactly what's confusing without
+    the window context."""
+    client = _tight_client(ratelimit_signup="2/minute")
+    assert client.post("/auth/signup", json=_signup_payload("a")).status_code == 201
+    assert client.post("/auth/signup", json=_signup_payload("b")).status_code == 201
+    third = client.post("/auth/signup", json=_signup_payload("c"))
+    assert third.status_code == 429
+    assert third.headers["x-ratelimit-policy"] == "2/minute"
