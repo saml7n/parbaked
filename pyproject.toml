@@ -76,6 +76,11 @@ extend-safe-fixes = ["UP"]
 # HTML email templates contain long inline-styled lines by design — email
 # clients don't render external CSS, so styles can't be hoisted to a stylesheet.
 "src/parbaked/email/templates.py" = ["E501"]
+# Generated Dockerfile contents live inside f-strings here. The JSON-form
+# ``CMD [".venv/bin/uvicorn", ...]`` line must stay on one physical line
+# per the Dockerfile spec (the JSON form does not honour ``\`` continuations),
+# so the venv-prefixed entrypoint sails past 100 cols by construction (#247).
+"src/parbaked/cli/deploy_gen.py" = ["E501"]
 
 [tool.ruff.lint.flake8-bugbear]
 # These callables in default arguments are the canonical patterns for FastAPI

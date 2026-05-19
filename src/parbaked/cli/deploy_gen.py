@@ -83,18 +83,20 @@ COPY {f.source_dir}/ ./
 RUN {f.build_command}
 
 # ── Runtime stage ────────────────────────────────────────────────────────
-FROM ghcr.io/astral-sh/uv:python3.12-slim-bookworm
+FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 
 WORKDIR /app
 
 # The uv base image bundles uv, so no `pip install uv` needed. Copy the
 # manifest + lockfile first as their own layer so editing source files
-# doesn't bust the dep cache. ``uv.lock*`` is a glob so the file is
-# optional (legacy projects without a lockfile still build); ``--frozen``
-# refuses to mutate the lock at build time, pinning the runtime image to
-# whatever versions `parbaked new`/`uv sync` resolved on disk (#158).
+# doesn't bust the dep cache. ``uv sync --frozen`` refuses to mutate
+# uv.lock at build time, pinning the runtime image to whatever versions
+# `parbaked new`/`uv sync` resolved on disk — if pyproject.toml drifts
+# from uv.lock, the build fails loudly instead of silently floating
+# versions (#158). ``uv.lock*`` keeps the COPY glob permissive so the
+# build error fires from `uv sync` (clearer message) rather than COPY.
 COPY pyproject.toml uv.lock* ./
-RUN uv pip install --system --no-cache --frozen .
+RUN uv sync --frozen --no-cache
 
 COPY . .
 
@@ -106,7 +108,9 @@ COPY --from=frontend /build/{f.dist_subpath} ./{f.source_dir}/{f.dist_subpath}
 ENV PORT=8000
 EXPOSE 8000
 
-CMD ["uvicorn", "parbaked.runtime:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+# ``uv sync`` installs into ``.venv`` (no --system flag exists on sync);
+# invoke uvicorn from that venv rather than expecting a system install.
+CMD [".venv/bin/uvicorn", "parbaked.runtime:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
 """
 
 
@@ -140,8 +144,39 @@ def _validate_frontend_inside_project_root(config: ParbakedConfig) -> None:
         )
 
 
+def write_dockerignore_if_missing() -> Path | None:
+    """Write a ``.dockerignore`` at the project root (the docker build
+    context) if one isn't already there.
+
+    Docker reads ``.dockerignore`` from the build context root, not from
+    next to the Dockerfile — so this MUST land at CWD, not in BUILD_DIR.
+    Without it, ``COPY . .`` ships the user's host-platform ``.venv/``
+    into the image and overwrites the freshly built Linux ``.venv/``,
+    making the CMD a wrong-arch binary (#248).
+
+    Returns the written path, or ``None`` if a user-owned ``.dockerignore``
+    already existed.
+
+    Called from the deploy path only — ``eject`` deliberately doesn't
+    invoke this so its "leave the project root untouched" contract
+    holds (#248 Devin follow-up).
+    """
+    target = Path(".dockerignore")
+    if target.exists():
+        return None
+    # Template is named ``dockerignore.tpl`` to avoid dotfile-packaging
+    # surprises with hatch's wheel target; written as ``.dockerignore``.
+    target.write_text(_read_template("dockerignore.tpl"))
+    return target
+
+
 def generate(target_dir: Path, config: ParbakedConfig) -> tuple[Path, Path]:
     """Render Dockerfile + fly.toml into ``target_dir`` from ``config``.
+
+    Does NOT write ``.dockerignore`` — callers that need it (i.e. the
+    deploy path) must call :func:`write_dockerignore_if_missing`
+    explicitly. ``eject`` shares this function but must not touch the
+    project root (#248 Devin follow-up).
 
     Returns ``(dockerfile_path, fly_toml_path)``. Overwrites existing
     files in the target dir — this is the parbaked-owned build cache,

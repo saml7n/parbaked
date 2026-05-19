@@ -207,6 +207,7 @@ def deploy() -> None:
         ensure_volume,
         generate,
         user_owns_deploy_files,
+        write_dockerignore_if_missing,
     )
     from parbaked.cli.deploy_wizard import already_onboarded
     from parbaked.config import ParbakedConfig
@@ -244,6 +245,11 @@ def deploy() -> None:
     dockerfile, fly_toml = generate(BUILD_DIR, config)
     typer.echo(f"Generated {dockerfile}")
     typer.echo(f"Generated {fly_toml}")
+    # ``.dockerignore`` lands at the build-context root (CWD), not in
+    # BUILD_DIR. Only the deploy path needs this — ``eject`` shares
+    # ``generate`` but must not touch the project root (#248 Devin).
+    if (ignore_path := write_dockerignore_if_missing()) is not None:
+        typer.echo(f"Generated {ignore_path}")
 
     # Ensure the SQLite volume exists. Non-fatal if this fails — fly itself
     # will surface a clearer error when the deploy hits the missing volume.

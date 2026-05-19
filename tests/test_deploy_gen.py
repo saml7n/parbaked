@@ -11,6 +11,8 @@ point.
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
@@ -22,6 +24,7 @@ from parbaked.cli.deploy_gen import (
     BUILD_DIR,
     generate,
     user_owns_deploy_files,
+    write_dockerignore_if_missing,
 )
 from parbaked.cli.main import app as cli_app
 from parbaked.config import FrontendConfig
@@ -45,14 +48,69 @@ def test_generate_writes_dockerfile_and_fly_toml(tmp_path: Path) -> None:
     assert fly_toml.exists()
 
 
+def test_generate_does_not_touch_project_root_dockerignore(tmp_path: Path) -> None:
+    """#248 Devin follow-up: ``generate()`` is shared by deploy AND eject.
+    Eject's contract is "leave the consumer's project root untouched."
+    So ``generate()`` must NOT write ``.dockerignore`` to CWD — that's
+    the deploy-specific caller's job (see
+    ``test_write_dockerignore_if_missing_*``).
+    """
+    cfg = ParbakedConfig(app_name="testapp")
+    generate(tmp_path / "build", cfg)
+    assert not (tmp_path / ".dockerignore").exists(), (
+        "generate() must not write .dockerignore — call "
+        "write_dockerignore_if_missing() from the deploy path only"
+    )
+
+
+def test_write_dockerignore_if_missing_writes_to_build_context_root(
+    tmp_path: Path,
+) -> None:
+    """#248: ``.dockerignore`` MUST land at the docker build-context root
+    (CWD), not next to the Dockerfile in BUILD_DIR — Docker reads it from
+    the build context. Without it, ``COPY . .`` clobbers the container's
+    just-built ``.venv/`` with the host's wrong-platform venv and the CMD
+    becomes a wrong-arch binary.
+
+    Must list ``.venv/`` and ``.parbaked.json`` at minimum.
+    """
+    path = write_dockerignore_if_missing()
+    assert path is not None
+    assert path == Path(".dockerignore")
+    body = path.read_text()
+    assert ".venv/" in body, ".dockerignore must exclude .venv/ to fix #248"
+    assert ".parbaked.json" in body, ".dockerignore must keep secrets out of the image"
+
+
+def test_write_dockerignore_if_missing_preserves_user_owned_file(
+    tmp_path: Path,
+) -> None:
+    """If the user has a hand-written ``.dockerignore`` at CWD, the helper
+    must leave it untouched — overwriting their customisations on every
+    deploy is the wrong default. They own the file once it exists.
+    """
+    user_content = "# my custom dockerignore\nfoo/\n"
+    Path(".dockerignore").write_text(user_content)
+    result = write_dockerignore_if_missing()
+    assert result is None, "must return None when a user file already exists"
+    assert Path(".dockerignore").read_text() == user_content
+
+
 def test_generated_dockerfile_uses_kernel_runtime() -> None:
     """The CMD must invoke ``parbaked.runtime:create_app --factory`` so
-    v1.0 kernel projects (no main.py) boot under uvicorn correctly."""
+    v1.0 kernel projects (no main.py) boot under uvicorn correctly.
+
+    #247: since ``uv sync`` (the install command that actually accepts
+    ``--frozen``) installs into ``.venv`` rather than the system
+    interpreter, the CMD must call uvicorn from the venv — bare
+    ``uvicorn`` would not be on PATH.
+    """
     cfg = ParbakedConfig(app_name="testapp")
     dockerfile, _ = generate(Path("build"), cfg)
     body = dockerfile.read_text()
     assert "parbaked.runtime:create_app" in body
     assert "--factory" in body
+    assert ".venv/bin/uvicorn" in body
     # main:app is the v0.7 library-mode CMD — must NOT be in the v1.0 template
     assert "main:app" not in body
 
@@ -62,15 +120,23 @@ def test_generated_dockerfile_uses_kernel_runtime() -> None:
 
 def test_dockerfile_uses_uv_image(tmp_path: Path) -> None:
     """#158: drop ``python:3.12-slim`` + ``pip install uv`` in favour of
-    the official ``ghcr.io/astral-sh/uv:python3.12-slim-bookworm`` base.
-    Smaller image, uv bundled, one fewer layer."""
+    the official ``ghcr.io/astral-sh/uv:python3.12-bookworm-slim`` base.
+    Smaller image, uv bundled, one fewer layer.
+
+    #247: the published tag pattern is ``python<X.Y>-<distro>-<variant>``,
+    so the ``-slim`` variant suffix comes AFTER the distro. The
+    ``slim-bookworm`` ordering does not exist on ghcr.io/astral-sh/uv
+    and pulls return ``manifest unknown``.
+    """
     cfg = ParbakedConfig(app_name="testapp")
     dockerfile, _ = generate(tmp_path / "build", cfg)
     body = dockerfile.read_text()
-    assert body.startswith("FROM ghcr.io/astral-sh/uv:python3.12-slim-bookworm")
+    assert body.startswith("FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim")
     # The old base + the now-redundant `pip install uv` line must be gone.
     assert "FROM python:3.12-slim" not in body
     assert "pip install --no-cache-dir uv" not in body
+    # #247: the (broken) reversed tag must NOT come back via copy-paste.
+    assert "python3.12-slim-bookworm" not in body
 
 
 def test_dockerfile_copies_lockfile(tmp_path: Path) -> None:
@@ -87,20 +153,32 @@ def test_dockerfile_uses_frozen_install(tmp_path: Path) -> None:
     """#158: ``--frozen`` refuses to mutate the lock at build time. If
     pyproject drifts from uv.lock, the build fails loudly instead of
     silently floating versions and resurrecting the "deploy broke on
-    a Tuesday" footgun."""
+    a Tuesday" footgun.
+
+    #247: ``--frozen`` lives on ``uv sync``/``uv lock`` only — ``uv pip
+    install`` does not accept it (the old Dockerfile shipped
+    ``uv pip install --system --no-cache --frozen .`` which errored
+    with ``unexpected argument '--frozen' found``). The install line
+    must invoke ``uv sync --frozen``, the only form where the flag is
+    valid AND actually pins to the lockfile.
+    """
     cfg = ParbakedConfig(app_name="testapp")
     dockerfile, _ = generate(tmp_path / "build", cfg)
     body = dockerfile.read_text()
-    # The RUN line that installs deps must carry --frozen.
-    run_lines = [ln for ln in body.splitlines() if ln.startswith("RUN ") and "uv pip install" in ln]
-    assert run_lines, "expected a RUN line invoking `uv pip install`"
+    # The RUN line that installs deps must invoke `uv sync --frozen`.
+    run_lines = [ln for ln in body.splitlines() if ln.startswith("RUN ") and "uv sync" in ln]
+    assert run_lines, "expected a RUN line invoking `uv sync`"
     assert all("--frozen" in ln for ln in run_lines)
+    # #247: `--frozen` must NOT regress onto `uv pip install`.
+    assert "uv pip install --system --no-cache --frozen" not in body
+    assert "uv pip install" not in body or "--frozen" not in body
 
 
 def test_multistage_dockerfile_uses_uv_image_and_lockfile(tmp_path: Path) -> None:
     """Same #158 fixes apply to the multi-stage (frontend) Dockerfile —
     runtime stage uses the uv base image and copies uv.lock for the
-    ``--frozen`` install."""
+    ``--frozen`` install. #247: tag is ``python3.12-bookworm-slim``
+    (variant after distro) and the install line invokes ``uv sync``."""
     from parbaked.cli.deploy_gen import _render_multistage_dockerfile
     from parbaked.config import FrontendConfig
 
@@ -113,15 +191,18 @@ def test_multistage_dockerfile_uses_uv_image_and_lockfile(tmp_path: Path) -> Non
         ),
     )
     body = _render_multistage_dockerfile(cfg)
-    # Runtime stage base
-    assert "FROM ghcr.io/astral-sh/uv:python3.12-slim-bookworm" in body
-    # Lockfile + --frozen
+    # Runtime stage base (#247: correct tag ordering)
+    assert "FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim" in body
+    assert "python3.12-slim-bookworm" not in body
+    # Lockfile + --frozen on uv sync (the command that actually accepts the flag)
     assert "COPY pyproject.toml uv.lock*" in body
-    run_lines = [ln for ln in body.splitlines() if ln.startswith("RUN ") and "uv pip install" in ln]
-    assert run_lines, "expected a RUN line invoking `uv pip install`"
+    run_lines = [ln for ln in body.splitlines() if ln.startswith("RUN ") and "uv sync" in ln]
+    assert run_lines, "expected a RUN line invoking `uv sync`"
     assert all("--frozen" in ln for ln in run_lines)
     # The old base + `pip install uv` line are gone from the runtime stage
     assert "pip install --no-cache-dir uv" not in body
+    # #247: `--frozen` must NOT regress onto `uv pip install`
+    assert "uv pip install --system --no-cache --frozen" not in body
 
 
 def test_generated_fly_toml_substitutes_app_name() -> None:
@@ -427,3 +508,104 @@ def test_generate_accepts_absolute_source_dir_inside_project_root(
     )
     dockerfile, _ = generate(tmp_path / "build", cfg)
     assert dockerfile.exists()
+
+
+# -------------------- #247: docker build actually works --------------------
+
+
+def _docker_available() -> bool:
+    """True iff a working docker daemon is reachable from this test env.
+
+    The string-comparison tests above (#158) pinned the Dockerfile's
+    SHAPE but missed the bug that landed #247: the published RUN line
+    looked plausible (``uv pip install --system --no-cache --frozen .``)
+    yet ``uv pip install`` rejects ``--frozen``, so every generated
+    Dockerfile failed at ``docker build`` with ``unexpected argument
+    '--frozen' found``. Asserting against the real ``docker build``
+    output is the only way to catch that class of bug. Skip cleanly
+    when docker is not on PATH or the daemon isn't running so CI
+    without docker still gets a green signal.
+    """
+    if shutil.which("docker") is None:
+        return False
+    try:
+        res = subprocess.run(
+            ["docker", "info"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return res.returncode == 0 and "Server Version" in res.stdout
+
+
+@pytest.mark.skipif(not _docker_available(), reason="docker daemon not available")
+def test_generated_dockerfile_actually_builds(tmp_path: Path) -> None:
+    """#247: the generated Dockerfile must pass ``docker build``.
+
+    Build a minimal-but-realistic fixture project (pyproject.toml +
+    pre-resolved uv.lock) against the rendered Dockerfile and assert
+    the build exits 0. This is the test #247 says is missing — the
+    existing string-comparison tests passed for the broken-build
+    version because they never invoked the daemon.
+
+    We use ``fastapi``/``uvicorn`` as a stand-in for parbaked in the
+    fixture so the lockfile resolves quickly and offline-friendly mirrors
+    aren't required (parbaked itself has many transitive deps and is
+    overkill for what we're verifying — that ``uv sync --frozen --no-cache``
+    runs to completion against the rendered image).
+    """
+    # Render the Dockerfile via the actual code path users hit.
+    cfg = ParbakedConfig(app_name="dockerbuild-test")
+    build_dir = tmp_path / "build"
+    dockerfile, _ = generate(build_dir, cfg)
+
+    # Minimal fixture pyproject — parbaked itself isn't on PyPI in test
+    # mode and would slow the build a lot. The point is to exercise
+    # ``uv sync --frozen --no-cache``, not to install parbaked.
+    (build_dir / "pyproject.toml").write_text(
+        "[project]\n"
+        'name = "dockerbuild-test"\n'
+        'version = "0.0.1"\n'
+        'requires-python = ">=3.11"\n'
+        "dependencies = [\n"
+        '    "fastapi>=0.110",\n'
+        '    "uvicorn>=0.27",\n'
+        "]\n"
+    )
+
+    # Materialise uv.lock via real uv so the test exercises the same
+    # lockfile shape `parbaked new` produces in the wild. If uv isn't
+    # available, skip — the build can't be reproducible without it.
+    if shutil.which("uv") is None:
+        pytest.skip("uv not on PATH; can't materialise fixture lockfile")
+    lock_res = subprocess.run(
+        ["uv", "lock"],
+        cwd=build_dir,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert lock_res.returncode == 0, (
+        f"uv lock failed:\nstdout={lock_res.stdout}\nstderr={lock_res.stderr}"
+    )
+    assert (build_dir / "uv.lock").exists()
+
+    # Now the real assertion: the generated Dockerfile passes docker build.
+    build_res = subprocess.run(
+        ["docker", "build", "-t", "parbaked-test-build-247", "."],
+        cwd=build_dir,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert build_res.returncode == 0, (
+        "docker build failed against generated Dockerfile.\n"
+        f"--- Dockerfile ---\n{dockerfile.read_text()}\n"
+        f"--- stdout ---\n{build_res.stdout}\n"
+        f"--- stderr ---\n{build_res.stderr}\n"
+    )
