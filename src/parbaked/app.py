@@ -251,11 +251,16 @@ class Parbaked:
                 "Run `parbaked admin migrate` to bring the DB up to date."
             )
 
-        # Cap incoming bodies at 8KB so a multi-MB POST to /auth/signup
+        # Cap incoming bodies so a multi-MB POST to /auth/signup
         # can't tie up memory in the JSON parser (#167). parbaked's
         # biggest legit payload — the magic-link claim body — is well
-        # under 1KB, so 8KB leaves comfortable headroom.
-        app.add_middleware(BodySizeLimitMiddleware)
+        # under 1KB; default 8KB leaves comfortable headroom. The cap is
+        # tunable via ``config.max_body_kb`` (#261) for deployments
+        # whose consumer routes accept larger user content.
+        app.add_middleware(
+            BodySizeLimitMiddleware,
+            max_bytes=self.config.max_body_kb * 1024,
+        )
 
         # Defence-in-depth response headers for HTML pages (#200). Wired
         # before the routers so it sits at the bottom of the middleware
