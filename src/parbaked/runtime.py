@@ -149,12 +149,19 @@ def _collides_with_parbaked(path: str, parbaked_paths: set[str]) -> str | None:
     return None
 
 
-def _discover_routes(app: FastAPI, routes_dir: Path) -> int:
+def _discover_routes(app: FastAPI, routes_dir: Path) -> tuple[int, dict[str, int]]:
     """Walk ``routes_dir``, mount any module-level ``router`` onto ``app``.
 
-    Returns the number of routers mounted. Raises ``RuntimeError`` with
-    the offending path on the first import failure — partial discovery
-    is worse than a clear stop.
+    Returns a tuple of ``(total_mounted, by_subdir)``. ``by_subdir`` maps
+    each top-level subdirectory under ``routes_dir`` to the number of
+    route files mounted from it; files mounted directly under
+    ``routes_dir`` (no subdirectory) are bucketed under ``""``. The
+    banner uses this to summarise the route surface as e.g.
+    ``5 (/api × 3, /webhooks × 2)`` so a consumer can confirm a
+    ``routes/webhooks/foo.py`` actually got picked up (#306).
+
+    Raises ``RuntimeError`` with the offending path on the first import
+    failure — partial discovery is worse than a clear stop.
 
     Also raises ``RuntimeError`` if a user route shadows (or is shadowed by)
     a parbaked-owned path (``/health``, anything under ``/auth/*``). Same
@@ -162,9 +169,10 @@ def _discover_routes(app: FastAPI, routes_dir: Path) -> int:
     parbaked's ``/auth/login`` (or having yours overwritten) is worse than
     a clear startup stop (#190).
     """
+    by_subdir: dict[str, int] = {}
     if not routes_dir.exists():
         logger.debug("routes_dir %s does not exist — skipping discovery.", routes_dir)
-        return 0
+        return 0, by_subdir
 
     # Snapshot the set of paths parbaked has already mounted on ``app``
     # so we can detect user routes that collide with them. ``app.routes``
@@ -225,8 +233,14 @@ def _discover_routes(app: FastAPI, routes_dir: Path) -> int:
 
         app.include_router(router, prefix=prefix)
         count += 1
+        # Bucket by top-level subdirectory for the banner's "routes" row.
+        # ``rel.parts[0]`` is either the first directory name (e.g.
+        # ``"api"``, ``"webhooks"``) or, for a file directly under
+        # ``routes/``, the filename — distinguished by ``len > 1``.
+        bucket = rel.parts[0] if len(rel.parts) > 1 else ""
+        by_subdir[bucket] = by_subdir.get(bucket, 0) + 1
         logger.info("Mounted %s at %s", file_path, prefix or "/")
-    return count
+    return count, by_subdir
 
 
 def create_app(
@@ -298,7 +312,7 @@ def create_app(
     # metadata until ``_discover_routes`` later imports a route file
     # that imports the model — by which time create_all has run and
     # the table never exists. See issue #122.
-    _autoload_consumer_models()
+    consumer_tables = _autoload_consumer_models()
 
     # Auto-discover lifecycle hooks from ``hooks.py`` at the project
     # root (#288). Without this, ``parbaked dev`` users have no way to
@@ -355,36 +369,74 @@ def create_app(
     # ``_discover_routes`` as a safety net — that masked the convention
     # and was removed; if you need a route-defined table to exist, move
     # it to ``models.py``.
-    pb = Parbaked(app, config=config, **merged_kwargs)
+    # Defer the boot banner until AFTER ``_discover_routes`` so the
+    # banner can report the route surface alongside the models/hooks
+    # discovery (#306). Otherwise the banner prints before routes have
+    # been mounted and the consumer can't tell from a single line of
+    # output whether ``routes/webhooks/foo.py`` was actually picked up.
+    # The caller's ``banner=False`` request (if any) still wins.
+    show_banner = merged_kwargs.pop("banner", True)
+    pb = Parbaked(app, config=config, banner=False, **merged_kwargs)
     _active = pb
 
     resolved_routes_dir = (
         Path(routes_dir) if routes_dir is not None else Path(config.routes_dir)
     )
-    _discover_routes(app, resolved_routes_dir)
+    route_count, route_breakdown = _discover_routes(app, resolved_routes_dir)
 
     _mount_frontend(app, config)
+
+    if show_banner:
+        # Stash the discovery snapshot on the instance so the banner
+        # builder can read it without a wider signature change. Only the
+        # banner consumes this — it isn't part of the public ``Parbaked``
+        # surface.
+        pb._discovered = {
+            "models": list(consumer_tables),
+            "hooks": sorted(hooks_kwargs.keys()),
+            "routes_total": route_count,
+            "routes_by_subdir": dict(route_breakdown),
+        }
+        pb._print_banner()
     return app
 
 
-def _autoload_consumer_models() -> None:
+#: Tables that parbaked owns. Used to subtract parbaked's own metadata
+#: from a snapshot taken after the consumer's ``models.py`` imports, so
+#: the banner can report "N consumer tables" without counting the auth /
+#: schema-version tables the kernel installs unconditionally.
+_PARBAKED_OWNED_TABLES = frozenset({
+    "users",
+    "_parbaked_schema_version",
+    "_parbaked_admin_signin_nonce",
+})
+
+
+def _autoload_consumer_models() -> list[str]:
     """Import ``models`` from cwd if it exists, so consumer SQLModel
     tables register with metadata before Parbaked's create_all runs.
 
     No ``models.py`` / ``models/`` → silent no-op (truly nothing to
-    say). Otherwise the file exists and we MUST be able to import it,
-    or the consumer will hit ``no such table`` on first query — abort
-    boot with a clear, file-named ``RuntimeError`` instead, matching
-    ``_discover_routes``' contract for broken route files (#181).
+    say); returns ``[]``. Otherwise the file exists and we MUST be able
+    to import it, or the consumer will hit ``no such table`` on first
+    query — abort boot with a clear, file-named ``RuntimeError``
+    instead, matching ``_discover_routes``' contract for broken route
+    files (#181).
+
+    Returns the sorted list of consumer-side tables the import added to
+    ``SQLModel.metadata`` (#306). The banner uses this to confirm that
+    ``models.py`` was picked up and which tables it declared.
     """
     import importlib
     import sys
     from pathlib import Path as _P
 
+    from sqlmodel import SQLModel
+
     models_file = _P("models.py")
     models_pkg = _P("models")
     if not models_file.exists() and not models_pkg.is_dir():
-        return
+        return []
     offender = models_file if models_file.exists() else models_pkg
     # Make cwd importable in case the consumer's project isn't an
     # installed package.
@@ -397,6 +449,7 @@ def _autoload_consumer_models() -> None:
     # scenarios that boot multiple parbaked apps in one process).
     # Production sees this branch on second-and-onwards reloads.
     sys.modules.pop("models", None)
+    before = set(SQLModel.metadata.tables)
     try:
         importlib.import_module("models")
     except Exception as exc:
@@ -411,6 +464,28 @@ def _autoload_consumer_models() -> None:
         if added:
             with contextlib.suppress(ValueError):
                 sys.path.remove(cwd)
+    # Compute consumer-side additions: tables registered during the
+    # import that aren't parbaked-owned. Subtracting the ``before`` set
+    # too means a test that imports ``models.py`` twice in one process
+    # still reports the tables on the second boot — the second import
+    # is a no-op for sys.modules but the metadata snapshot already
+    # contains them. (Tests that need a fresh snapshot pop the cached
+    # module from sys.modules; see test_models_autoload.)
+    after = set(SQLModel.metadata.tables)
+    new_consumer = sorted(
+        name for name in after
+        if name not in _PARBAKED_OWNED_TABLES and name not in before
+    )
+    if new_consumer:
+        return new_consumer
+    # Second-boot case: ``models`` is already in sys.modules from a
+    # prior call in the same process, ``before`` already contained the
+    # tables, so the subtraction-against-before came up empty. Fall
+    # back to "everything in metadata that isn't parbaked-owned" so the
+    # banner still reflects what the consumer has declared.
+    return sorted(
+        name for name in after if name not in _PARBAKED_OWNED_TABLES
+    )
 
 
 #: Lifecycle hook names auto-discovered from ``hooks.py`` (#288). Mirrors
