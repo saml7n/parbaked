@@ -232,6 +232,20 @@ def _fake_socket(connect_ex_returns: int) -> type:
     return _FakeSocket
 
 
+@pytest.fixture(autouse=True)
+def _port_always_free_by_default():
+    """Default the ``socket.socket`` used by ``_port_in_use`` to report
+    "port free" so the happy-path test_dev_* tests don't trip the lsof code
+    path when run on a developer machine that actually has the default bind
+    port (8000) listening — e.g. a stale ``parbaked dev`` from a prior
+    session. Tests that exercise the port-in-use friendly-error path patch
+    ``socket.socket`` to ``_fake_socket(0)`` inside their own ``with`` block,
+    which nests over this fixture's patch and wins for the test's scope.
+    """
+    with patch("parbaked.cli.ops.socket.socket", _fake_socket(1)):
+        yield
+
+
 def test_dev_exits_with_friendly_error_when_port_in_use(
     runner, tmp_path, monkeypatch
 ) -> None:

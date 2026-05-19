@@ -1033,7 +1033,17 @@ def test_dev_writes_and_removes_dev_port_file(tmp_path: Path, monkeypatch) -> No
     port_file = tmp_path / ".parbaked" / "dev_port"
     seen_content: dict[str, str] = {}
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    class _FreePortSocket:
+        """Mirror ``test_cli_ops._fake_socket(1)`` — claim the bind port is
+        free so the dev pre-flight check doesn't trip the lsof code path on
+        a machine where port 8765 is actually held."""
+        def __init__(self, *a, **k) -> None: pass
+        def __enter__(self): return self
+        def __exit__(self, *exc) -> None: pass
+        def settimeout(self, _t) -> None: pass
+        def connect_ex(self, _addr) -> int: return 1
+
+    def fake_run(cmd, *args, **kwargs):
         # While uvicorn is "running", the port file must exist with our
         # pid + bound port. The post-exit cleanup happens in the finally
         # block after this returns.
@@ -1041,9 +1051,12 @@ def test_dev_writes_and_removes_dev_port_file(tmp_path: Path, monkeypatch) -> No
             seen_content["content"] = port_file.read_text()
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
-    with _patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+    with _patch("parbaked.cli.ops.socket.socket", _FreePortSocket), \
+         _patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
          _patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
         result = runner.invoke(cli_app, ["dev", "--port", "8765"])
     assert result.exit_code == 0, result.output
