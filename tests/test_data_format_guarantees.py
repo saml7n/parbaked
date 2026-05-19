@@ -33,7 +33,7 @@ def test_doc_page_exists() -> None:
         "docs/data-format-guarantees.md",
         "AGENTS.md",
         "README.md",
-        "src/parbaked/cli/eject.py",
+        "src/parbaked/eject.py",
         "src/parbaked/auth/tokens.py",
     ],
 )

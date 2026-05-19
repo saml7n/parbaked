@@ -399,8 +399,8 @@ def eject_cmd(
 
     Idempotent — running ``parbaked eject`` again replaces the prior
     output directory.     """
-    from parbaked.cli.eject import eject as _eject
     from parbaked.config import ParbakedConfig
+    from parbaked.eject import eject as _eject
 
     if not Path("parbaked.toml").exists():
         typer.echo(
