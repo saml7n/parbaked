@@ -552,7 +552,18 @@ def logs() -> None:
     # ``fly logs`` would surface a cryptic "no app specified" error. Point
     # at the right next command instead.
     _require_onboarded("logs")
-    raise typer.Exit(_run(["fly", "logs"]))
+    # #339: pass ``-a <fly_app_name>`` explicitly. flyctl otherwise looks
+    # for ``fly.toml`` in cwd to derive the app name, but parbaked's
+    # generated fly.toml lives at ``.parbaked/build/fly.toml`` — flyctl
+    # can't find it and bails with "Error: the config for your app is
+    # missing an app name." Read the cached app name from the same
+    # ``.parbaked/deploy.json`` the wizard wrote (which ``_require_onboarded``
+    # has already proven exists), so this keeps working even if
+    # ``.parbaked/build`` was cleaned.
+    from parbaked.cli.deploy_wizard import load_state
+
+    fly_app_name = load_state().get("fly_app_name")
+    raise typer.Exit(_run(["fly", "logs", "-a", fly_app_name]))
 
 
 def secrets(

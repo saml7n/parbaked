@@ -1013,8 +1013,13 @@ def test_deploy_friendly_error_on_malformed_parbaked_toml(
 
 
 def test_logs_invokes_fly_logs(runner, tmp_path, monkeypatch) -> None:
+    """#339: ``fly logs`` MUST be invoked with ``-a <fly_app_name>``.
+    Without it, flyctl looks for ``fly.toml`` in cwd to derive the app
+    name — and parbaked's generated fly.toml lives at
+    ``.parbaked/build/fly.toml``, not project root, so flyctl errors with
+    "Error: the config for your app is missing an app name."""
     monkeypatch.chdir(tmp_path)
-    _onboard(tmp_path)
+    _onboard(tmp_path, fly_app_name="demo-vqa28")
     captured: dict = {}
 
     def fake_run(cmd, env=None, check=False, stdin=None):
@@ -1027,7 +1032,7 @@ def test_logs_invokes_fly_logs(runner, tmp_path, monkeypatch) -> None:
          patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
         result = runner.invoke(app, ["logs"])
     assert result.exit_code == 0
-    assert captured["cmd"] == ["fly", "logs"]
+    assert captured["cmd"] == ["fly", "logs", "-a", "demo-vqa28"]
 
 
 def test_logs_errors_without_onboarding(runner, tmp_path, monkeypatch) -> None:
