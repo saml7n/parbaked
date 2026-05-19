@@ -85,11 +85,21 @@ def test_consumer_models_py_table_is_created(tmp_path: Path) -> None:
     assert "note" in tables, f"consumer table missing; got tables: {tables}"
 
 
-def test_consumer_table_created_by_route_import_via_safety_net(tmp_path: Path) -> None:
-    """If a model is registered ONLY by a routes/*.py file (e.g. the
-    consumer doesn't have a top-level models.py, just imports the
-    class inside the route), the post-discovery ``create_all`` safety
-    net still picks it up."""
+def test_table_defined_inside_route_file_is_not_created(tmp_path: Path) -> None:
+    """Pins the kernel-runtime convention codified in AGENTS.md (#233):
+    SQLModel tables MUST live in ``models.py``, not inside a
+    ``routes/*.py`` file. ``create_app()`` calls
+    ``SQLModel.metadata.create_all`` exactly once, before route
+    discovery — tables only registered by route-module imports stay
+    un-created.
+
+    Previously (before #233) ``create_app`` had a second post-discovery
+    ``create_all`` as a safety net that papered over this; that net was
+    removed and this test now pins the new convention. A consumer that
+    puts a table inside a route file will see ``no such table`` on
+    first query, which is the loud failure mode the convention is
+    designed to make visible — see AGENTS.md "Wiring a per-user table".
+    """
     routes = tmp_path / "routes"
     routes.mkdir()
     (routes / "things.py").write_text(textwrap.dedent("""
@@ -115,8 +125,51 @@ def test_consumer_table_created_by_route_import_via_safety_net(tmp_path: Path) -
         tables = {row[0] for row in conn.execute(text(
             "SELECT name FROM sqlite_master WHERE type='table'"
         ))}
-    assert "thing" in tables, (
-        f"safety-net create_all didn't catch route-defined model; tables: {tables}"
+    assert "thing" not in tables, (
+        "Route-defined table was created — the safety-net create_all "
+        "is back. #233 collapsed the two create_all calls and codified "
+        "'tables live in models.py'; this regression breaks that "
+        f"contract. Got tables: {tables}"
+    )
+
+
+def test_models_py_table_created_when_route_also_defines_one(tmp_path: Path) -> None:
+    """Companion to ``test_table_defined_inside_route_file_is_not_created``:
+    the convention-honouring half. Defining a table in ``models.py``
+    AND having a route file in the project must result in the
+    ``models.py`` table existing after boot. The route file's presence
+    (and any side-effect imports it performs) doesn't interfere with
+    the single ``create_all`` that runs before route discovery (#233).
+    """
+    (tmp_path / "models.py").write_text(textwrap.dedent("""
+        from sqlmodel import Field, SQLModel
+
+        class Widget(SQLModel, table=True):
+            id: int | None = Field(default=None, primary_key=True)
+            label: str
+    """).lstrip())
+
+    routes = tmp_path / "routes"
+    routes.mkdir()
+    (routes / "hello.py").write_text(textwrap.dedent("""
+        from fastapi import APIRouter
+        router = APIRouter()
+
+        @router.get("")
+        def hello():
+            return {"ok": True}
+    """).lstrip())
+
+    _build_app(tmp_path, routes_dir=routes)
+
+    from sqlmodel import create_engine
+    engine = create_engine(f"sqlite:///{tmp_path / 'pb.db'}")
+    with engine.connect() as conn:
+        tables = {row[0] for row in conn.execute(text(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ))}
+    assert "widget" in tables, (
+        f"models.py table missing after boot; got tables: {tables}"
     )
 
 

@@ -323,6 +323,19 @@ def create_app(
         docs_url=None if _is_prod else "/docs",
         redoc_url=None if _is_prod else "/redoc",
     )
+    # ``Parbaked(app, ...)`` runs ``Parbaked.install`` which in turn
+    # runs ``apply_migrations`` → ``SQLModel.metadata.create_all`` against
+    # whatever's currently registered on metadata. That means: the
+    # parbaked-owned tables (``users``, ``_parbaked_schema_version``)
+    # plus whatever the consumer's ``models.py`` declared above. Tables
+    # defined INSIDE ``routes/*.py`` files won't be picked up — the route
+    # files haven't been imported yet, so their ``SQLModel`` subclasses
+    # aren't on metadata at this point. The kernel-runtime convention is
+    # "tables live in models.py" (#233; see AGENTS.md "Wiring a per-user
+    # table"). Previously there was a second ``create_all`` after
+    # ``_discover_routes`` as a safety net — that masked the convention
+    # and was removed; if you need a route-defined table to exist, move
+    # it to ``models.py``.
     pb = Parbaked(app, config=config, **parbaked_kwargs)
     _active = pb
 
@@ -330,14 +343,6 @@ def create_app(
         Path(routes_dir) if routes_dir is not None else Path(config.routes_dir)
     )
     _discover_routes(app, resolved_routes_dir)
-
-    # Safety net for #122: re-run create_all after route discovery, so
-    # any tables registered by ``routes/*.py`` imports also exist.
-    # Cheap (no-op if everything's already there). Future: if we ever
-    # rip out create_all in favour of forward-only migrations, this
-    # call must be replaced with the equivalent migration apply.
-    from sqlmodel import SQLModel
-    SQLModel.metadata.create_all(pb.engine)
 
     _mount_frontend(app, config)
     return app
