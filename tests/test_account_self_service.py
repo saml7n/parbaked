@@ -125,7 +125,7 @@ def _sign_up_and_get_token(
         "/auth/login", json={"email": email, "password": password}
     )
     assert r.status_code == 200, r.text
-    token = r.json()["token"]
+    token = r.json()["access_token"]
     return user_id, token
 
 
@@ -592,7 +592,7 @@ def _sign_up_and_get_token_no_email_mode(
         "/auth/login", json={"email": email, "password": password}
     )
     assert r.status_code == 200, r.text
-    return r.json()["token"]
+    return r.json()["access_token"]
 
 
 def test_change_email_refused_in_no_email_mode(setup_no_email_mode) -> None:

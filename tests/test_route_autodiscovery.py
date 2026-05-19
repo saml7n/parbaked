@@ -397,7 +397,7 @@ def test_current_user_works_in_user_route(tmp_path: Path) -> None:
         json={"email": "alice@example.com", "password": "longpassword1"},
     )
     assert login.status_code == 200, login.text
-    token = login.json()["token"]
+    token = login.json()["access_token"]
 
     r = client.get("/me", headers={"Authorization": f"Bearer {token}"})
     assert r.status_code == 200, r.text
