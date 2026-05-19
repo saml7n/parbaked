@@ -228,13 +228,24 @@ def _is_safe_annotation(value: str) -> bool:
     )
 
 
-def tool_add_model(name: str, fields: dict[str, str]) -> dict[str, Any]:
+def tool_add_model(
+    name: str,
+    fields: dict[str, str],
+    *,
+    per_user: bool = True,
+) -> dict[str, Any]:
     """Append a SQLModel class to models.py.
 
     ``fields`` is a mapping of column name → Python type annotation,
-    e.g. ``{"body": "str", "score": "int | None"}``. ``id`` and
-    ``user_id`` are added automatically — the user_id is keyed to
-    parbaked's ``users.id`` foreign key (the convention from AGENTS.md).
+    e.g. ``{"body": "str", "score": "int | None"}``. ``id`` is always
+    added automatically.
+
+    When ``per_user=True`` (default), a ``user_id`` column keyed to
+    parbaked's ``users.id`` foreign key is also added — the per-user
+    side-table convention from AGENTS.md (Note, Setting, etc.). When
+    ``per_user=False``, only ``id`` is auto-added; the caller supplies
+    any other columns via ``fields`` (#279). Use the False mode for
+    global tables (feature_flags, app_settings, webhook_event_log).
     """
     if not _in_parbaked_project():
         return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
@@ -261,12 +272,21 @@ def tool_add_model(name: str, fields: dict[str, str]) -> dict[str, Any]:
         models_py.write_text('"""SQLModel tables for this app."""\n')
 
     field_lines = "\n".join(f"    {k}: {v}" for k, v in fields.items())
-    block = textwrap.dedent(f'''
+    if per_user:
+        block = textwrap.dedent(f'''
 
-        class {name}(SQLModel, table=True):
-            id: int | None = Field(default=None, primary_key=True)
-            user_id: UUID = Field(foreign_key="users.id")
-        ''')
+            class {name}(SQLModel, table=True):
+                id: int | None = Field(default=None, primary_key=True)
+                user_id: UUID = Field(foreign_key="users.id")
+            ''')
+    else:
+        # Global table — no user_id foreign key. Caller adds whatever
+        # columns make sense via ``fields``.
+        block = textwrap.dedent(f'''
+
+            class {name}(SQLModel, table=True):
+                id: int | None = Field(default=None, primary_key=True)
+            ''')
     if field_lines:
         block += field_lines + "\n"
 
@@ -274,18 +294,28 @@ def tool_add_model(name: str, fields: dict[str, str]) -> dict[str, Any]:
     imports_needed = []
     if "from sqlmodel" not in current:
         imports_needed.append("from sqlmodel import Field, SQLModel")
-    if "from uuid import UUID" not in current and "UUID" not in current:
+    # ``UUID`` is only needed when we scaffold the per-user foreign key.
+    # A global-table scaffold doesn't reference it, so we'd be leaving
+    # an unused import in models.py (ruff F401 in user code) if we
+    # always added it.
+    if (
+        per_user
+        and "from uuid import UUID" not in current
+        and "UUID" not in current
+    ):
         imports_needed.append("from uuid import UUID")
     if imports_needed:
         models_py.write_text(current + "\n" + "\n".join(imports_needed) + "\n" + block)
     else:
         models_py.write_text(current + block)
 
+    auto_fields = ["id", "user_id"] if per_user else ["id"]
     return {
         "ok": True,
         "file": str(models_py),
         "model": name,
-        "fields": list(fields.keys()) + ["id", "user_id"],
+        "fields": list(fields.keys()) + auto_fields,
+        "per_user": per_user,
     }
 
 
@@ -337,6 +367,70 @@ def tool_users_list() -> dict[str, Any]:
     }
 
 
+def tool_users_show(email: str) -> dict[str, Any]:
+    """Look up one user by email. Mirrors ``parbaked users show``.
+
+    Returns the same per-row fields ``tool_users_list`` does — id,
+    email, name, status, email_verified, created_at, plus the
+    ``approved_at`` / ``revoked_at`` lifecycle timestamps callers
+    inspecting a single user typically care about (#279). On miss
+    returns ``{"ok": False, "error": "no user with email ..."}``.
+
+    Saves the round trip of ``users_list`` + client-side filter when
+    the agent already knows the address.
+    """
+    if not _in_parbaked_project():
+        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+    from sqlalchemy.exc import OperationalError
+    from sqlmodel import select
+
+    from parbaked.auth.models import User
+    from parbaked.cli._db import open_session
+
+    session = next(open_session())
+    try:
+        # Emails are stored lower-cased at signup (#164); lower-case
+        # the caller's argument so case variants resolve to the same
+        # row — same discipline as tool_users_approve.
+        user = session.exec(select(User).where(User.email == email.lower())).first()
+    except OperationalError as exc:
+        # Same friendly-hint translation as tool_users_list — a fresh
+        # project that's never been booted has no users table yet.
+        if "no such table" in str(exc).lower():
+            return {
+                "ok": False,
+                "error": (
+                    "users table not initialized — run `parbaked dev` once "
+                    "to apply migrations"
+                ),
+            }
+        raise
+    if user is None:
+        return {"ok": False, "error": f"no user with email {email}"}
+    return {
+        "ok": True,
+        "user": {
+            "id": str(user.id),
+            "email": user.email,
+            "name": user.name,
+            "status": user.status.value,
+            "email_verified": user.email_verified_at is not None,
+            "email_verified_at": (
+                user.email_verified_at.isoformat()
+                if user.email_verified_at is not None
+                else None
+            ),
+            "created_at": user.created_at.isoformat(),
+            "approved_at": (
+                user.approved_at.isoformat() if user.approved_at is not None else None
+            ),
+            "revoked_at": (
+                user.revoked_at.isoformat() if user.revoked_at is not None else None
+            ),
+        },
+    }
+
+
 def tool_users_approve(email: str) -> dict[str, Any]:
     """Wraps ``parbaked users approve``. Returns whether the row
     transitioned (False = was already active)."""
@@ -370,6 +464,69 @@ def tool_users_approve(email: str) -> dict[str, Any]:
         # per case-variant. Devin Review on PR #215.
         "email": user.email,
         "status": "active",
+        "changed": changed,
+    }
+
+
+def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
+    """Reject a user by email. Symmetric to ``tool_users_approve``.
+
+    Wraps :func:`parbaked.auth.service.reject_user` — the same function
+    the CLI ``parbaked users reject`` and dashboard reject-button call,
+    so the audit event, hook firing, and ``revoked_at`` rotation
+    (#37) are identical across surfaces.
+
+    Idempotent — re-rejecting a rejected user returns
+    ``changed=False`` without touching the row or sending a
+    duplicate notification email (#279).
+
+    ``no_email=True`` swaps in a do-nothing transport so the rejection
+    notice is suppressed. Useful when the agent is moderating a junk
+    queue and doesn't want to re-send mail to addresses that are
+    already obviously fake — mirrors the CLI's ``--no-email`` flag.
+    """
+    if not _in_parbaked_project():
+        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+    from sqlmodel import select
+
+    from parbaked.auth.models import User
+    from parbaked.auth.service import reject_user
+    from parbaked.cli._db import load_config, make_email_transport, open_session
+    from parbaked.email.base import EmailTransport
+    from parbaked.email.templates import Templates
+    from parbaked.hooks import Hooks
+
+    config = load_config()
+    transport: EmailTransport
+    if no_email:
+        # Local no-op transport — matches the CLI's _NullEmail. Defined
+        # inline because this is the only MCP tool that needs it; if a
+        # second tool ever wants the same skip-email switch we can hoist.
+        class _NullTransport:
+            def send(self, message):  # noqa: ARG002 — protocol stub
+                return None
+
+        transport = _NullTransport()  # type: ignore[assignment]
+    else:
+        transport = make_email_transport(config)
+    session = next(open_session())
+    # Emails are stored lower-cased at signup (#164); lower-case the
+    # caller's input so case variants resolve to the same row.
+    user = session.exec(select(User).where(User.email == email.lower())).first()
+    if user is None:
+        return {"ok": False, "error": f"no user with email {email}"}
+    changed = reject_user(
+        user, session,
+        config=config, email=transport,
+        templates=Templates(), hooks=Hooks(), via="mcp",
+    )
+    return {
+        "ok": True,
+        # Return the canonical (lower-cased, stored) email — mirrors
+        # tool_users_approve so consumers get one address per user
+        # regardless of caller case (Devin Review on PR #215).
+        "email": user.email,
+        "status": "rejected",
         "changed": changed,
     }
 
@@ -423,6 +580,134 @@ def tool_deploy_status() -> dict[str, Any]:
         "fly_app_name": app_name,
         "url": f"https://{app_name}.fly.dev" if app_name else None,
         "first_deploy_at": state.get("first_deploy_at"),
+    }
+
+
+def tool_status() -> dict[str, Any]:
+    """Single-screen project state. Mirrors ``parbaked status`` output (#279).
+
+    Today an agent has to call ``email_setup_status`` AND
+    ``deploy_status`` separately and reassemble the picture. This one
+    returns the same data sources the CLI's :func:`parbaked.cli.main.status`
+    command pulls (load_config, .parbaked/deploy.json, SchemaVersion,
+    .parbaked.json key list) in a single structured dict — no
+    typer.echo / rich line formatting, no walls of color codes.
+
+    Secret values are NEVER returned — only the *names* of keys present
+    in ``.parbaked.json``. Even partial values give an attacker a head
+    start on brute-forcing the rest, and tooling that prints secrets is
+    how secrets leak into shell history / screenshots / pair sessions.
+    The CLI status command has the same discipline.
+    """
+    import json as _json
+
+    if not _in_parbaked_project():
+        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+
+    from parbaked import __version__
+    from parbaked.cli._db import load_config
+
+    config = load_config()
+
+    # Email block — same logic as tool_email_setup_status, returned as
+    # a nested dict so the agent doesn't have to second-guess which
+    # top-level keys are present in which mode.
+    if not config.email_enabled:
+        email_block: dict[str, Any] = {"mode": "disabled"}
+    elif config.resend_key:
+        email_block = {
+            "mode": "resend",
+            "from": config.effective_mail_from(),
+            "admin_email": config.admin_email,
+        }
+    else:
+        email_block = {
+            "mode": "console",
+            "admin_email": config.admin_email,
+        }
+
+    # Deploy block — same logic as tool_deploy_status. Always present
+    # so the consumer can branch on ``deploy.deployed`` without
+    # checking for key existence first.
+    deploy_block: dict[str, Any] = {"deployed": False}
+    state_path = Path(".parbaked/deploy.json")
+    if state_path.exists():
+        try:
+            state = _json.loads(state_path.read_text())
+        except (OSError, _json.JSONDecodeError):
+            state = {}
+        fly_app_name = state.get("fly_app_name")
+        if fly_app_name:
+            deploy_block = {
+                "deployed": True,
+                "fly_app_name": fly_app_name,
+                "url": f"https://{fly_app_name}.fly.dev",
+                "first_deploy_at": state.get("first_deploy_at"),
+            }
+
+    # Migration status — best-effort. A brand-new project that hasn't
+    # booted yet has no DB. We mirror the CLI's "no DB yet" /
+    # "applied N / latest M" shape but as structured fields so the
+    # agent doesn't have to regex a free-form line.
+    migrations_block: dict[str, Any] = {"state": "unknown"}
+    try:
+        from parbaked.migrations import LATEST_VERSION
+
+        latest = LATEST_VERSION() if callable(LATEST_VERSION) else LATEST_VERSION
+    except ImportError:
+        latest = None
+    try:
+        from sqlalchemy import inspect as _sa_inspect
+        from sqlmodel import Session, select
+
+        from parbaked.auth.models import SchemaVersion
+        from parbaked.cli._db import open_engine
+
+        engine = open_engine()
+        inspector = _sa_inspect(engine)
+        if inspector.has_table("_parbaked_schema_version"):
+            with Session(engine) as session:
+                row = session.exec(select(SchemaVersion)).first()
+                current = row.version if row else 0
+            migrations_block = {
+                "state": "applied",
+                "applied": current,
+                "latest": latest,
+                "up_to_date": (latest is not None and current == latest),
+            }
+        else:
+            migrations_block = {"state": "no_db"}
+    except Exception as exc:  # noqa: BLE001 — status must never crash
+        migrations_block = {"state": "error", "error_type": exc.__class__.__name__}
+
+    # Secret names only — values are never returned. Same discipline as
+    # the CLI's status command.
+    secrets_block: dict[str, Any]
+    secrets_path = Path(".parbaked.json")
+    if secrets_path.exists():
+        try:
+            stored = _json.loads(secrets_path.read_text())
+        except (OSError, _json.JSONDecodeError):
+            stored = {}
+        secrets_block = {"file": str(secrets_path), "names": sorted(stored.keys())}
+    else:
+        secrets_block = {"file": None, "names": []}
+
+    return {
+        "ok": True,
+        "parbaked_version": __version__,
+        "app_name": config.app_name,
+        "app_url": config.app_url,
+        "env": str(config.env),
+        # ``database_url`` is a config field, not a secret in the
+        # ``.parbaked.json`` sense — SQLite URLs are paths, Postgres
+        # URLs are deploy-time configured. The CLI status prints it
+        # verbatim and we mirror that.
+        "database_url": str(config.database_url),
+        "email": email_block,
+        "deploy": deploy_block,
+        "migrations": migrations_block,
+        "secrets": secrets_block,
     }
 
 
@@ -586,10 +871,32 @@ def run() -> None:
 TOOLS: dict[str, tuple[str, Callable[..., dict[str, Any]]]] = {
     "scaffold": ("Scaffold a new parbaked project", tool_scaffold),
     "add_route": ("Generate a routes/*.py file with an empty handler", tool_add_route),
-    "add_model": ("Append a SQLModel table to models.py, keyed on users.id", tool_add_model),
+    "add_model": (
+        "Append a SQLModel table to models.py. By default (``per_user=True``) "
+        "the table is keyed on users.id (per-user side-table convention). "
+        "Pass ``per_user=False`` for a global table (#279).",
+        tool_add_model,
+    ),
     "dev": ("Start the local dev server in the background; returns the URL", tool_dev),
+    "status": (
+        "Single-screen project state — app config, email mode, deploy "
+        "status, migration version, and the NAMES of secrets in "
+        ".parbaked.json (never values). Mirrors `parbaked status` (#279).",
+        tool_status,
+    ),
     "users_list": ("Every parbaked user as structured JSON", tool_users_list),
+    "users_show": (
+        "Look up a single user by email — same fields users_list returns "
+        "for that row, plus approved_at / revoked_at lifecycle timestamps "
+        "(#279).",
+        tool_users_show,
+    ),
     "users_approve": ("Approve a pending user by email", tool_users_approve),
+    "users_reject": (
+        "Reject a user by email — symmetric to users_approve. Idempotent; "
+        "returns changed=False if the user is already rejected (#279).",
+        tool_users_reject,
+    ),
     "email_setup_status": ("Report current email transport mode", tool_email_setup_status),
     "deploy_status": ("Whether the project has been deployed to fly.io", tool_deploy_status),
     "deploy": ("Redeploy to fly.io (requires prior `parbaked init`)", tool_deploy),
