@@ -57,7 +57,7 @@ class Note(SQLModel, table=True):
 
 The kernel runtime mounts these without you doing anything:
 
-- `POST /auth/signup` — creates a `pending` user (rate-limited, 5/min default). Response carries `email_sent` so the caller can tell whether the transport succeeded.
+- `POST /auth/signup` — creates a `pending` user (rate-limited, 5/min default). Response carries `email_sent` which reflects whether the deployment is in email-mode (`config.email_enabled`), **not** whether the transport call succeeded — this closes a no-enumeration side channel (#179). Transport failures land in the server warning log; the response shape is identical for fresh-vs-duplicate emails so attackers can't enumerate accounts via either response body or response time (the verify-email send is queued via `BackgroundTasks` so it doesn't extend the request's response time).
 - `GET /auth/verify/{token}` — user confirms their email; admin only sees the signup after this clicks.
 - `POST /auth/login` — returns a JWT for `active` users (rate-limited, 10/min).
 - `GET /auth/me` — returns the current authenticated user.

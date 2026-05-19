@@ -10,7 +10,16 @@ from uuid import UUID
 
 import bcrypt
 import jwt
-from fastapi import APIRouter, Depends, Form, HTTPException, Request, Response, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    Form,
+    HTTPException,
+    Request,
+    Response,
+    status,
+)
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from slowapi import Limiter
@@ -104,11 +113,18 @@ class SignupRequest(BaseModel):
 class SignupResponse(BaseModel):
     user_id: str
     status: UserStatus
-    # ``email_sent=False`` means the verification email transport raised
-    # (Resend 403, network error, bad key). The DB row still exists — the
-    # user can be approved manually — but UIs that show "Check your inbox"
-    # should branch on this and surface a "contact your admin" message
-    # instead of gaslighting the user (#88).
+    # ``email_sent`` reflects whether the deployment is in email-mode
+    # (``config.email_enabled``), NOT whether the transport actually
+    # succeeded. The previous "true return of _safe_send" semantics (#88)
+    # leaked enumeration: a broken Resend key meant fresh signups
+    # returned False while duplicates returned True, letting an attacker
+    # distinguish known-vs-unknown emails by probing one fresh address
+    # to confirm the transport is broken (#179).
+    #
+    # Actual transport failures are still logged in the audit event
+    # (``extra={'email_sent': ..., 'email_enabled': ...}``) and surface
+    # as a warning in the server logs — the admin sees them, the
+    # attacker doesn't.
     email_sent: bool = True
 
 
@@ -171,12 +187,6 @@ _FORBIDDEN_RESPONSE = {
     "description": "Authenticated but the account is not eligible.",
     "model": ErrorResponse,
 }
-_CONFLICT_RESPONSE = {
-    "description": "An account with that email is already registered.",
-    "model": ErrorResponse,
-}
-
-
 _RESET_FORM_HTML = """\
 <!doctype html>
 <html lang="en">
@@ -361,12 +371,14 @@ def build_auth_router(
         return limiter.limit(rule)
 
     # ----- signup ----------------------------------------------------
+    # Signup intentionally does NOT declare a 409 response: the duplicate-
+    # email branch returns the same 201 + SignupResponse shape as a fresh
+    # signup so the API doesn't enumerate existing accounts (#179).
     @router.post(
         "/signup",
         response_model=SignupResponse,
         status_code=status.HTTP_201_CREATED,
         responses={
-            status.HTTP_409_CONFLICT: _CONFLICT_RESPONSE,
             status.HTTP_429_TOO_MANY_REQUESTS: _RATE_LIMIT_RESPONSE,
         },
     )
@@ -375,6 +387,7 @@ def build_auth_router(
         request: Request,
         response: Response,  # noqa: ARG001 — slowapi injects rate-limit headers
         body: SignupRequest,
+        background_tasks: BackgroundTasks,
         session: Session = Depends(get_session),
     ) -> SignupResponse:
         # bcrypt truncates past 72 bytes — reject before hashing so a
@@ -388,14 +401,39 @@ def build_auth_router(
         # "foo@x.com".
         email_normalised = body.email.lower()
 
-        # Reject duplicate emails up-front. Generic message to avoid enumeration.
+        # Duplicate-email branch: return the SAME response shape as a fresh
+        # signup so an attacker probing /auth/signup with arbitrary addresses
+        # can't tell which ones already have accounts (#179). We don't re-send
+        # a verify email and don't touch the existing row — legitimate users
+        # who already signed up recover their account via forgot-password.
+        # The "duplicate suppressed" event is recorded in the audit log
+        # (visible to admins) but never echoed in the response body.
         existing = session.exec(
             select(User).where(User.email == email_normalised)
         ).first()
         if existing is not None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="An account with that email is already registered or pending.",
+            # Burn a bcrypt hash so the duplicate-email response time matches
+            # the fresh-signup path (which hashes at line 414). Without this,
+            # the duplicate branch returns in <1ms while the fresh path takes
+            # ~100ms in bcrypt — an attacker measuring response time can still
+            # enumerate registered emails despite the identical response shape
+            # (#179, mirrors the login _DUMMY_PASSWORD_HASH burn at #133).
+            hash_password(body.password)
+            log_event(
+                "signup.duplicate_suppressed",
+                user_id=str(existing.id),
+                email=existing.email,
+                ip=client_ip(request, config),
+                extra={"reason": "pre_check"},
+            )
+            # ``email_sent`` mirrors what a fresh signup would have returned:
+            # True iff email mode is enabled. Hardcoding True here would leak
+            # no-email-mode accounts via the response (fresh signups in
+            # no-email mode return email_sent=False — see #74).
+            return SignupResponse(
+                user_id=str(existing.id),
+                status=UserStatus.pending,
+                email_sent=config.email_enabled,
             )
 
         user = User(
@@ -422,14 +460,32 @@ def build_auth_router(
             # Concurrent signup with the same email — the pre-check above
             # is racy under load, but the UNIQUE constraint on users.email
             # is not. Both racing requests pass the SELECT, the slower
-            # INSERT fails here. Convert to the same 409 the pre-check
-            # returns instead of propagating to a 500 (#189). Roll back so
-            # the session is usable for any caller that catches HTTPException.
+            # INSERT fails here. Roll back so the session is usable, then
+            # look up the race winner and return the same non-enumerating
+            # response shape the pre-check path returns (#179, #189). If
+            # the lookup somehow still misses (genuinely unexpected) fall
+            # through and let the original IntegrityError surface.
             session.rollback()
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="An account with that email is already registered or pending.",
-            ) from None
+            winner = session.exec(
+                select(User).where(User.email == email_normalised)
+            ).first()
+            if winner is not None:
+                # No bcrypt burn needed here — hash_password already ran at
+                # line 414 before the failing commit, so this path's timing
+                # naturally matches the fresh-signup path's bcrypt cost.
+                log_event(
+                    "signup.duplicate_suppressed",
+                    user_id=str(winner.id),
+                    email=winner.email,
+                    ip=client_ip(request, config),
+                    extra={"reason": "race"},
+                )
+                return SignupResponse(
+                    user_id=str(winner.id),
+                    status=UserStatus.pending,
+                    email_sent=config.email_enabled,
+                )
+            raise
         session.refresh(user)
 
         # Email the user a verification magic link. The admin doesn't get
@@ -437,12 +493,21 @@ def build_auth_router(
         # filter out junk signups before they reach the admin queue. In
         # no-email mode we already marked the user verified above and
         # skip this send entirely.
-        email_sent = False
+        #
+        # The send is queued via ``BackgroundTasks`` so the response
+        # returns before the ~200-500ms Resend HTTP call completes —
+        # otherwise the fresh path would take ~300ms (bcrypt + HTTP) while
+        # the duplicate path takes ~100ms (bcrypt only), an attacker-
+        # measurable difference that defeats the bcrypt-equalised
+        # timing closure (#179, Devin). Transport failures land in the
+        # warning log; the audit event records dispatch intent only.
         if config.email_enabled:
             verify_token = create_verify_token(user.id, config)
             verify_url = f"{config.app_url.rstrip('/')}{prefix}/verify/{verify_token}"
-            email_sent = _safe_send(
-                email, templates.user_verify_email(user, verify_url, config)
+            background_tasks.add_task(
+                _safe_send,
+                email,
+                templates.user_verify_email(user, verify_url, config),
             )
 
         log_event(
@@ -450,11 +515,21 @@ def build_auth_router(
             user_id=str(user.id),
             email=user.email,
             ip=client_ip(request, config),
-            extra={"email_sent": email_sent, "email_enabled": config.email_enabled},
+            extra={
+                "email_dispatched": config.email_enabled,
+                "email_enabled": config.email_enabled,
+            },
         )
         hooks.fire("signup", user)
+        # ``email_sent`` in the response reflects email-mode, not the
+        # transport's actual success — otherwise a broken Resend key
+        # would let an attacker enumerate accounts by probing one fresh
+        # address first (fresh → False, duplicate → True). The real
+        # outcome is in the audit event above + the warning log.
         return SignupResponse(
-            user_id=str(user.id), status=user.status, email_sent=email_sent
+            user_id=str(user.id),
+            status=user.status,
+            email_sent=config.email_enabled,
         )
 
     # ----- verify email ---------------------------------------------

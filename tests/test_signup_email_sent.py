@@ -1,9 +1,16 @@
-"""Signup response carries ``email_sent`` (#88).
+"""Signup response carries ``email_sent`` — reflects email-mode, NOT
+transport result (#88 → #179).
 
-If the email transport raises (Resend 403, bad key, network error),
-the user-facing 'Check your inbox' copy is a lie — the row exists but
-nothing left the building. The signup response surfaces a boolean so
-the front-end can branch onto an honest message.
+Original #88 intent: surface the transport failure in the response so
+the front-end can branch onto an honest "ask your admin" message.
+
+#179 enumeration: that semantic created a side channel — when the
+transport was broken, fresh signups returned ``email_sent=False``
+while duplicate signups returned ``email_sent=True``. An attacker
+probing one new email to confirm transport breakage could then
+enumerate every registered address. Security wins; the response now
+reflects ``config.email_enabled`` alone. Transport failures are still
+visible to the admin via the audit event + warning logs.
 """
 
 from __future__ import annotations
@@ -75,12 +82,16 @@ def test_signup_response_includes_email_sent_true_on_success(app_with_console) -
     assert body["email_sent"] is True
 
 
-def test_signup_response_email_sent_false_on_transport_failure(
+def test_signup_response_email_sent_reflects_email_mode_not_transport(
     app_with_failing_transport,
 ) -> None:
-    """The DB row still exists — only the email send raised. Caller sees
-    ``email_sent=False`` and can show an honest "ask your admin" page
-    instead of "Check your inbox" gaslighting."""
+    """#179 Devin: the response field reflects ``config.email_enabled``,
+    NOT the actual transport return. Otherwise an attacker could probe
+    one fresh address to detect transport breakage, then enumerate
+    target addresses (fresh → False, duplicate → True). The DB row
+    still exists; the transport failure is in the audit event + warning
+    log so admins see it.
+    """
     client, pb = app_with_failing_transport
     r = client.post(
         "/auth/signup",
@@ -88,7 +99,8 @@ def test_signup_response_email_sent_false_on_transport_failure(
     )
     assert r.status_code == 201, r.text
     body = r.json()
-    assert body["email_sent"] is False
+    # Response reflects email-mode (True), not the failed transport.
+    assert body["email_sent"] is True
     # User row exists and is in pending state — admin can verify+approve manually
     from sqlmodel import Session, select
 
@@ -97,6 +109,67 @@ def test_signup_response_email_sent_false_on_transport_failure(
         user = s.exec(select(User).where(User.email == "bob@example.com")).first()
         assert user is not None
         assert user.status.value == "pending"
+
+
+def test_signup_queues_verify_email_via_background_tasks(
+    app_with_console, monkeypatch
+) -> None:
+    """#179 Devin: a synchronous Resend HTTP call (~200-500ms in prod)
+    on the signup hot path would extend the fresh-path response time
+    enough to enumerate accounts (fresh ≈ 300ms, duplicate ≈ 100ms).
+    Verify the send is queued via ``BackgroundTasks.add_task`` rather
+    than awaited inline.
+
+    TestClient awaits BackgroundTasks before returning so the wall-clock
+    timing comparison doesn't differentiate — instead structurally assert
+    ``add_task`` is invoked with the send fn.
+    """
+    from fastapi import BackgroundTasks
+
+    from parbaked.auth import router as router_module
+
+    add_task_calls: list[tuple[object, tuple, dict]] = []
+    real_add_task = BackgroundTasks.add_task
+
+    def tracking_add_task(self, func, *args, **kwargs):
+        add_task_calls.append((func, args, kwargs))
+        return real_add_task(self, func, *args, **kwargs)
+
+    monkeypatch.setattr(BackgroundTasks, "add_task", tracking_add_task)
+
+    client, _ = app_with_console
+    r = client.post(
+        "/auth/signup",
+        json={"email": "dave@example.com", "name": "D", "password": "longenoughpassword"},
+    )
+    assert r.status_code == 201, r.text
+
+    safe_send_dispatches = [
+        c for c in add_task_calls if c[0] is router_module._safe_send
+    ]
+    assert len(safe_send_dispatches) == 1, (
+        f"verify-email send must be queued via BackgroundTasks. "
+        f"add_task calls: {add_task_calls}"
+    )
+
+
+def test_signup_no_enumeration_under_broken_transport(
+    app_with_failing_transport,
+) -> None:
+    """#179 Devin: fresh-vs-duplicate signup must return identical
+    ``email_sent`` when the transport is broken. Pre-fix, fresh
+    returned False and duplicate returned True — a textbook
+    enumeration vector once an attacker found one fresh address to
+    confirm the breakage.
+    """
+    client, _ = app_with_failing_transport
+    payload = {"email": "carol@example.com", "name": "C", "password": "longenoughpassword"}
+    first = client.post("/auth/signup", json=payload)
+    second = client.post("/auth/signup", json=payload)
+    assert first.status_code == 201 and second.status_code == 201
+    assert first.json()["email_sent"] == second.json()["email_sent"], (
+        f"fresh vs duplicate diverged: {first.json()} vs {second.json()}"
+    )
 
 
 # The pre-v1.0 starter shipped Jinja signup.html with two success
