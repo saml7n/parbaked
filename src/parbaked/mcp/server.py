@@ -531,6 +531,213 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
     }
 
 
+def tool_users_issue_reset(email: str) -> dict[str, Any]:
+    """Mint a one-shot password-reset URL for a user. Mirrors
+    ``parbaked users issue-reset`` (#280).
+
+    Useful when the app is running in dashboard-only mode (no email
+    transport), or when the real reset email bounced and the admin
+    needs to hand the link to the user over a trusted channel. The
+    token is bound to the user's current ``password_hash`` (via
+    :func:`parbaked.auth.tokens.create_password_reset_token`) — once
+    the password changes, every outstanding reset URL for that
+    account fails verification.
+
+    Returns ``{"ok": True, "url": "...", "valid_for_hours": N}``. The
+    URL carries the reset token by design — that's how a magic link
+    works. The agent hands the URL to the user out-of-band.
+
+    Mirrors the CLI's ``PARBAKED_APP_URL`` warning: if the base URL
+    isn't configured anywhere parbaked respects (env, ``.env``, or
+    ``parbaked.toml``) we include a ``warning`` field so the caller
+    can surface it. The link is generated against ``config.app_url``
+    either way — same shape as the CLI.
+    """
+    if not _in_parbaked_project():
+        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+    from sqlmodel import select
+
+    from parbaked.auth.models import User
+    from parbaked.auth.tokens import create_password_reset_token
+    from parbaked.cli._db import load_config, open_session
+    from parbaked.cli.ops import _user_set_app_url
+
+    config = load_config()
+    # Mirror tool_admin_signin's guard: without a signing secret,
+    # ``create_password_reset_token`` raises ``RuntimeError`` and the
+    # MCP call surfaces as an unhandled crash instead of a structured
+    # error response (#280 Devin).
+    if not config.effective_approval_secret():
+        return {
+            "ok": False,
+            "error": (
+                "No JWT / approval-token secret configured. Set "
+                "PARBAKED_JWT_SECRET (or PARBAKED_APPROVAL_TOKEN_SECRET) "
+                "and try again."
+            ),
+        }
+    session = next(open_session())
+    # Emails are stored lower-cased at signup (#164); lower-case the
+    # caller's input so case variants resolve to the same row — same
+    # discipline as tool_users_approve / tool_users_reject.
+    user = session.exec(select(User).where(User.email == email.lower())).first()
+    if user is None:
+        return {"ok": False, "error": f"no user with email {email}"}
+
+    reset_token = create_password_reset_token(user.id, user.password_hash, config)
+    base_url = config.app_url.rstrip("/")
+    reset_url = f"{base_url}/auth/reset/{reset_token}"
+
+    response: dict[str, Any] = {
+        "ok": True,
+        "email": user.email,
+        "url": reset_url,
+        "valid_for_hours": config.password_reset_expiry_hours,
+    }
+    # Same hazard as the CLI (#182): if PARBAKED_APP_URL isn't set
+    # anywhere, the link points at the default ``http://localhost:8000``
+    # which may not match the actual dev server. Surface the warning
+    # as a structured field so the agent can relay it.
+    if not _user_set_app_url():
+        response["warning"] = (
+            f"Generated reset URL for {base_url}. If your dev server is "
+            "running on a different host/port, set "
+            "PARBAKED_APP_URL=http://localhost:<port> before calling this tool."
+        )
+    return response
+
+
+def tool_admin_signin() -> dict[str, Any]:
+    """Mint a one-shot admin sign-in URL — break-glass recovery (#280).
+
+    Mirrors ``parbaked admin signin``. Uses the project's local JWT
+    secret via :func:`parbaked.auth.tokens.create_admin_signin_token`
+    so the running app verifies the URL without any additional state.
+
+    After #205, the token is bound to the current per-admin nonce
+    stored in ``_parbaked_admin_signin_nonce``; the first verify
+    rotates the nonce, so the URL is genuinely one-shot — any second
+    use (or any peer URL minted off the same prior nonce) fails the
+    rotation check.
+
+    Returns ``{"ok": True, "url": "...", "valid_minutes": 15}``. The
+    URL carries the signin token by design — same security shape as
+    the CLI command. Anyone holding the URL becomes admin until exp
+    (or until another signin burns the nonce).
+    """
+    if not _in_parbaked_project():
+        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+    from sqlmodel import Session
+
+    from parbaked.auth.tokens import (
+        _ADMIN_SIGNIN_TTL_MINUTES,
+        create_admin_signin_token,
+    )
+    from parbaked.cli._db import load_config, open_engine
+
+    config = load_config()
+    if not config.effective_approval_secret():
+        return {
+            "ok": False,
+            "error": (
+                "No JWT / approval-token secret configured. Set "
+                "PARBAKED_JWT_SECRET (or PARBAKED_APPROVAL_TOKEN_SECRET) "
+                "and try again."
+            ),
+        }
+
+    engine = open_engine()
+    with Session(engine) as session:
+        token = create_admin_signin_token(config, session)
+    base_url = config.app_url.rstrip("/")
+    url = f"{base_url}/auth/admin/signin/{token}"
+
+    return {
+        "ok": True,
+        "url": url,
+        "valid_minutes": _ADMIN_SIGNIN_TTL_MINUTES,
+    }
+
+
+def tool_eject(target_dir: str | None = None) -> dict[str, Any]:
+    """Run ``parbaked eject`` and return the produced artifact list (#280).
+
+    Mirrors the CLI command — calls :func:`parbaked.eject` (lifted to
+    the public surface per #229) to produce a self-contained
+    off-boarding export: schema.sql + data/*.csv + Dockerfile +
+    fly.toml + .env.example + MANIFEST.md. Idempotent — overwrites
+    the target directory if it already exists, same as the CLI.
+
+    ``target_dir`` defaults to ``./parbaked-export`` (the same default
+    the CLI uses). The path must stay inside cwd — eject writes the
+    whole tree, so an unbounded path lets a misbehaving agent stomp
+    on arbitrary directories. Same containment discipline as
+    ``tool_scaffold`` (#152).
+
+    Returns ``{"ok": True, "target": "<abs path>", "files": [...]}``
+    with ``files`` listing the export's artifacts in repository
+    order — schema/Dockerfile/fly.toml/.env.example/MANIFEST.md plus
+    each data CSV. The agent can then read MANIFEST.md or the CSVs
+    directly if it wants to verify the dump shape.
+    """
+    if not _in_parbaked_project():
+        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+
+    from parbaked.cli._db import load_config
+    from parbaked.eject import DEFAULT_OUTPUT
+    from parbaked.eject import eject as _eject
+
+    target_path = (
+        DEFAULT_OUTPUT if target_dir is None else Path(target_dir).expanduser()
+    )
+
+    # Resolve through cwd so a relative path lands inside the project,
+    # an absolute path is honoured, and the containment check below
+    # can reason against the resolved form. Resolve the parent because
+    # the target itself may not exist yet on first call.
+    target_abs = (
+        target_path
+        if target_path.is_absolute()
+        else (Path.cwd() / target_path)
+    ).resolve()
+    cwd = Path.cwd().resolve()
+    # Eject is DESTRUCTIVE — ``parbaked.eject._eject`` runs
+    # ``shutil.rmtree(output_dir)`` before populating the export tree
+    # (#229). ``target_abs == cwd`` would wipe the entire project
+    # (parbaked.toml, routes/, models.py, .parbaked.json, DB) — refuse
+    # cwd itself, not just paths outside it. The scaffold tool's
+    # containment check intentionally allows ``parent == cwd`` because
+    # scaffold creates a subdirectory; eject's contract is different.
+    # (#280 Devin — critical data-loss vector.)
+    if target_abs == cwd or not target_abs.is_relative_to(cwd):
+        return {
+            "ok": False,
+            "error": (
+                "eject target_dir must be a STRICT subdirectory of the "
+                "current working directory — pointing at cwd itself would "
+                "delete the project tree."
+            ),
+        }
+
+    config = load_config()
+    out = _eject(target_abs, config=config)
+
+    # List the artifacts written so the agent can read / iterate without
+    # an extra directory walk. Sort for determinism — the agent shouldn't
+    # have to assume any particular ordering, but stable output makes
+    # the tool predictable.
+    files = sorted(
+        str(p.relative_to(out))
+        for p in out.rglob("*")
+        if p.is_file()
+    )
+    return {
+        "ok": True,
+        "target": str(out),
+        "files": files,
+    }
+
+
 def tool_email_setup_status() -> dict[str, Any]:
     """Report whether Resend is configured and which email mode is active."""
     if not _in_parbaked_project():
@@ -896,6 +1103,31 @@ TOOLS: dict[str, tuple[str, Callable[..., dict[str, Any]]]] = {
         "Reject a user by email — symmetric to users_approve. Idempotent; "
         "returns changed=False if the user is already rejected (#279).",
         tool_users_reject,
+    ),
+    "users_issue_reset": (
+        "Mint a one-shot password-reset URL for a user (mirrors "
+        "`parbaked users issue-reset`). The URL carries the reset "
+        "token by design — hand it to the user over a trusted "
+        "channel. Bound to the user's current password_hash, so any "
+        "successful reset invalidates outstanding links (#280).",
+        tool_users_issue_reset,
+    ),
+    "admin_signin": (
+        "Mint a one-shot admin sign-in URL — break-glass recovery "
+        "(mirrors `parbaked admin signin`). Uses the local JWT "
+        "secret + the DB-backed admin nonce (#205) so the link is "
+        "genuinely one-shot — first verify burns the nonce, peer "
+        "URLs minted off the same prior nonce stop working (#280).",
+        tool_admin_signin,
+    ),
+    "eject": (
+        "Run `parbaked eject` — produce a self-contained "
+        "off-boarding export (schema.sql + CSVs + Dockerfile + "
+        "fly.toml + .env.example + MANIFEST.md). Idempotent; "
+        "target_dir defaults to ./parbaked-export and must stay "
+        "inside cwd. Returns the artifact list so the agent can "
+        "read MANIFEST.md or the CSVs directly (#280).",
+        tool_eject,
     ),
     "email_setup_status": ("Report current email transport mode", tool_email_setup_status),
     "deploy_status": ("Whether the project has been deployed to fly.io", tool_deploy_status),

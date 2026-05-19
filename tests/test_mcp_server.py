@@ -634,6 +634,306 @@ def test_users_reject_outside_project_fails(tmp_path: Path) -> None:
     assert "parbaked.toml" in result["error"]
 
 
+# -------------------- users_issue_reset (#280) --------------------
+
+
+def test_users_issue_reset_returns_a_usable_reset_url(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The MCP tier-2 counterpart to ``parbaked users issue-reset``
+    (#280): mint a one-shot reset URL the agent can hand to the user
+    out of band. The URL must verify against the user's current
+    password_hash (i.e. clicking the link lands on the reset form)."""
+    _seed_user_and_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
+
+    result = mcp.tool_users_issue_reset("alice@example.com")
+    assert result["ok"] is True
+    assert result["url"].startswith("http://testserver/auth/reset/")
+    assert result["email"] == "alice@example.com"
+    # valid_for_hours is the same config knob the CLI prints — surface
+    # it so the agent can quote a TTL when handing over the link.
+    assert isinstance(result["valid_for_hours"], int)
+    assert result["valid_for_hours"] > 0
+
+    # The token in the URL must verify against the user's current
+    # password_hash (proves the link is genuinely usable — "click"
+    # lands on the reset form rather than 404'ing).
+    from sqlmodel import Session, select
+
+    from parbaked.auth.models import User
+    from parbaked.auth.tokens import verify_password_reset_token
+    from parbaked.cli._db import load_config, open_engine
+
+    token = result["url"].rsplit("/", 1)[-1]
+    engine = open_engine()
+    with Session(engine) as session:
+        user = session.exec(
+            select(User).where(User.email == "alice@example.com")
+        ).first()
+        assert user is not None
+        # Doesn't raise → the token verifies cleanly.
+        user_id = verify_password_reset_token(token, user.password_hash, load_config())
+        assert user_id == user.id
+
+
+def test_users_issue_reset_unknown_email_returns_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Same miss shape as the other user tools — uniform error
+    branching for the agent."""
+    _seed_user_and_env(tmp_path, monkeypatch)
+
+    result = mcp.tool_users_issue_reset("ghost@example.com")
+    assert result["ok"] is False
+    assert "no user with email" in result["error"]
+    assert "ghost@example.com" in result["error"]
+
+
+def test_users_issue_reset_case_insensitive_lookup(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Emails store lower-cased (#164); the caller can pass any case."""
+    _seed_user_and_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
+
+    result = mcp.tool_users_issue_reset("ALICE@EXAMPLE.COM")
+    assert result["ok"] is True
+    assert result["email"] == "alice@example.com"
+
+
+def test_users_issue_reset_warns_when_app_url_unset(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#182: when PARBAKED_APP_URL is not configured anywhere, the
+    URL points at the default ``http://localhost:8000``. The CLI
+    warns loudly; the MCP tool surfaces a structured ``warning``
+    field so the agent can pass it on."""
+    _seed_user_and_env(tmp_path, monkeypatch)
+    # _seed_user_and_env does not set PARBAKED_APP_URL — verify and
+    # make sure no .env / parbaked.toml app_url leaked in either.
+    monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
+
+    result = mcp.tool_users_issue_reset("alice@example.com")
+    assert result["ok"] is True
+    assert "warning" in result
+    assert "PARBAKED_APP_URL" in result["warning"]
+
+
+def test_users_issue_reset_outside_project_fails(tmp_path: Path) -> None:
+    """No parbaked.toml → friendly error, not a crash."""
+    result = mcp.tool_users_issue_reset("nobody@example.com")
+    assert result["ok"] is False
+    assert "parbaked.toml" in result["error"]
+
+
+# -------------------- admin_signin (#280) --------------------
+
+
+def test_admin_signin_returns_a_one_shot_url(tmp_path: Path, monkeypatch) -> None:
+    """Tier-2 MCP counterpart to ``parbaked admin signin`` (#280):
+    mint a break-glass admin sign-in URL using the local JWT secret.
+
+    Per #205 the URL must verify exactly once. Pin both halves:
+    first verify succeeds (burns the nonce); second verify raises
+    InvalidAdminSigninToken.
+    """
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
+    monkeypatch.setenv("PARBAKED_ADMIN_EMAIL", "ops@example.com")
+
+    result = mcp.tool_admin_signin()
+    assert result["ok"] is True
+    assert result["url"].startswith("http://testserver/auth/admin/signin/")
+    assert result["valid_minutes"] == 15
+
+    # Extract the token and verify it against the same engine the
+    # tool wrote against. First verify succeeds — second raises. That
+    # IS the #205 one-shot contract.
+    from sqlmodel import Session
+
+    from parbaked.auth.tokens import (
+        InvalidAdminSigninToken,
+        verify_admin_signin_token,
+    )
+    from parbaked.cli._db import load_config, open_engine
+
+    token = result["url"].rsplit("/", 1)[-1]
+    config = load_config()
+    engine = open_engine()
+    with Session(engine) as session:
+        # First verify — burns the nonce.
+        verify_admin_signin_token(token, config, session)
+        # Second verify — same token, must now fail.
+        with pytest.raises(InvalidAdminSigninToken):
+            verify_admin_signin_token(token, config, session)
+
+
+def test_admin_signin_errors_when_no_secret_configured(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Mirrors the CLI's check (`parbaked admin signin` exits 1 with
+    a clear message when no JWT / approval-token secret is set).
+    Without the secret nothing can be signed — surface a structured
+    error rather than crashing on the create_admin_signin_token
+    RuntimeError."""
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    # Deliberately don't set PARBAKED_JWT_SECRET / PARBAKED_APPROVAL_TOKEN_SECRET.
+
+    result = mcp.tool_admin_signin()
+    assert result["ok"] is False
+    assert "secret" in result["error"].lower()
+
+
+def test_admin_signin_outside_project_fails(tmp_path: Path) -> None:
+    """No parbaked.toml → friendly error, not a crash."""
+    result = mcp.tool_admin_signin()
+    assert result["ok"] is False
+    assert "parbaked.toml" in result["error"]
+
+
+# -------------------- eject (#280) --------------------
+
+
+def test_eject_writes_expected_file_tree_and_returns_artifacts(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Tier-2 MCP counterpart to ``parbaked eject`` (#280): produce the
+    off-boarding export and return the list of files written. The
+    set of artifacts must match what the eject domain function
+    promises (and what ``test_eject.py`` pins for the CLI surface).
+    """
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    result = mcp.tool_eject(target_dir="export")
+    assert result["ok"] is True
+    target = Path(result["target"])
+    assert target.exists()
+    # The CLI test pins these exact files (test_eject.py); the MCP
+    # tool surfaces the same tree so an agent can read MANIFEST.md
+    # or any individual CSV without extra discovery.
+    expected = {
+        "schema.sql",
+        "Dockerfile",
+        "fly.toml",
+        ".env.example",
+        "MANIFEST.md",
+        "data/users.csv",
+        "data/_parbaked_schema_version.csv",
+    }
+    files = set(result["files"])
+    assert expected.issubset(files), expected - files
+    # And every claimed artifact actually exists on disk — the response
+    # shouldn't lie about what was written.
+    for rel in result["files"]:
+        assert (target / rel).exists(), rel
+
+
+def test_eject_defaults_to_parbaked_export(tmp_path: Path, monkeypatch) -> None:
+    """No target_dir → ./parbaked-export, same default as the CLI."""
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    result = mcp.tool_eject()
+    assert result["ok"] is True
+    # The default lands in ./parbaked-export under cwd (tmp_path).
+    assert Path(result["target"]) == (tmp_path / "parbaked-export").resolve()
+    assert (tmp_path / "parbaked-export" / "MANIFEST.md").exists()
+
+
+def test_eject_is_idempotent_overwrites_existing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A second call must overwrite — matches the CLI's stated
+    behaviour. Without this, re-running eject would either fail or
+    leave a stale half-merged tree, which would corrupt the
+    off-boarding artefact agents are reading from."""
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    first = mcp.tool_eject(target_dir="export")
+    assert first["ok"] is True
+    # Plant a marker file inside the export; the second eject must
+    # blow it away (idempotent overwrite, not merge).
+    marker = Path(first["target"]) / "STALE_LEFTOVER.txt"
+    marker.write_text("stale")
+    assert marker.exists()
+
+    second = mcp.tool_eject(target_dir="export")
+    assert second["ok"] is True
+    assert not marker.exists()
+    assert "STALE_LEFTOVER.txt" not in second["files"]
+
+
+def test_eject_rejects_target_outside_cwd(tmp_path: Path, monkeypatch) -> None:
+    """Containment discipline — eject writes a whole directory tree,
+    so an unbounded target_dir lets a misbehaving agent stomp on
+    arbitrary paths. Mirrors tool_scaffold's parent-must-be-inside-cwd
+    check (#152)."""
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    escape = "/tmp/escape-target-mcp-eject-test"
+    result = mcp.tool_eject(target_dir=escape)
+    assert result["ok"] is False
+    assert "current working directory" in result["error"]
+    # And nothing got created at the escape location.
+    assert not Path(escape).exists()
+
+
+def test_eject_outside_project_fails(tmp_path: Path) -> None:
+    """No parbaked.toml → friendly error, not a crash."""
+    result = mcp.tool_eject()
+    assert result["ok"] is False
+    assert "parbaked.toml" in result["error"]
+
+
+def test_eject_refuses_cwd_as_target_dir(tmp_path: Path, monkeypatch) -> None:
+    """#280 Devin — CRITICAL data-loss vector: passing ``target_dir="."``
+    (or ``""``) resolved to cwd itself. ``parbaked.eject._eject`` runs
+    ``shutil.rmtree(output_dir)`` before writing, so a permissive
+    containment check would have wiped parbaked.toml + routes/ +
+    models.py + .parbaked.json + the DB.
+
+    Refuse cwd-as-target outright and confirm nothing on disk gets
+    touched.
+    """
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    # Snapshot a critical file that would have been clobbered.
+    parbaked_toml = tmp_path / "parbaked.toml"
+    pre_contents = parbaked_toml.read_text()
+    pre_inode = parbaked_toml.stat().st_ino
+
+    for poison in (".", "", "./", ".//"):
+        result = mcp.tool_eject(target_dir=poison)
+        assert result["ok"] is False, (
+            f"tool_eject(target_dir={poison!r}) must be refused: {result}"
+        )
+        assert "STRICT subdirectory" in result["error"] or "cwd" in result["error"].lower()
+        # Critical: parbaked.toml must still exist and be unchanged.
+        assert parbaked_toml.exists(), (
+            f"parbaked.toml was deleted by tool_eject(target_dir={poison!r})!"
+        )
+        assert parbaked_toml.read_text() == pre_contents
+        assert parbaked_toml.stat().st_ino == pre_inode
+
+
 # -------------------- email_setup_status --------------------
 
 
