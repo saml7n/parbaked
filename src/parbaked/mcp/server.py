@@ -468,6 +468,69 @@ def tool_users_approve(email: str) -> dict[str, Any]:
     }
 
 
+def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
+    """Reject a user by email. Symmetric to ``tool_users_approve``.
+
+    Wraps :func:`parbaked.auth.service.reject_user` — the same function
+    the CLI ``parbaked users reject`` and dashboard reject-button call,
+    so the audit event, hook firing, and ``revoked_at`` rotation
+    (#37) are identical across surfaces.
+
+    Idempotent — re-rejecting a rejected user returns
+    ``changed=False`` without touching the row or sending a
+    duplicate notification email (#279).
+
+    ``no_email=True`` swaps in a do-nothing transport so the rejection
+    notice is suppressed. Useful when the agent is moderating a junk
+    queue and doesn't want to re-send mail to addresses that are
+    already obviously fake — mirrors the CLI's ``--no-email`` flag.
+    """
+    if not _in_parbaked_project():
+        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+    from sqlmodel import select
+
+    from parbaked.auth.models import User
+    from parbaked.auth.service import reject_user
+    from parbaked.cli._db import load_config, make_email_transport, open_session
+    from parbaked.email.base import EmailTransport
+    from parbaked.email.templates import Templates
+    from parbaked.hooks import Hooks
+
+    config = load_config()
+    transport: EmailTransport
+    if no_email:
+        # Local no-op transport — matches the CLI's _NullEmail. Defined
+        # inline because this is the only MCP tool that needs it; if a
+        # second tool ever wants the same skip-email switch we can hoist.
+        class _NullTransport:
+            def send(self, message):  # noqa: ARG002 — protocol stub
+                return None
+
+        transport = _NullTransport()  # type: ignore[assignment]
+    else:
+        transport = make_email_transport(config)
+    session = next(open_session())
+    # Emails are stored lower-cased at signup (#164); lower-case the
+    # caller's input so case variants resolve to the same row.
+    user = session.exec(select(User).where(User.email == email.lower())).first()
+    if user is None:
+        return {"ok": False, "error": f"no user with email {email}"}
+    changed = reject_user(
+        user, session,
+        config=config, email=transport,
+        templates=Templates(), hooks=Hooks(), via="mcp",
+    )
+    return {
+        "ok": True,
+        # Return the canonical (lower-cased, stored) email — mirrors
+        # tool_users_approve so consumers get one address per user
+        # regardless of caller case (Devin Review on PR #215).
+        "email": user.email,
+        "status": "rejected",
+        "changed": changed,
+    }
+
+
 def tool_email_setup_status() -> dict[str, Any]:
     """Report whether Resend is configured and which email mode is active."""
     if not _in_parbaked_project():
@@ -695,6 +758,11 @@ TOOLS: dict[str, tuple[str, Callable[..., dict[str, Any]]]] = {
         tool_users_show,
     ),
     "users_approve": ("Approve a pending user by email", tool_users_approve),
+    "users_reject": (
+        "Reject a user by email — symmetric to users_approve. Idempotent; "
+        "returns changed=False if the user is already rejected (#279).",
+        tool_users_reject,
+    ),
     "email_setup_status": ("Report current email transport mode", tool_email_setup_status),
     "deploy_status": ("Whether the project has been deployed to fly.io", tool_deploy_status),
     "deploy": ("Redeploy to fly.io (requires prior `parbaked init`)", tool_deploy),
