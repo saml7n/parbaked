@@ -71,3 +71,26 @@ class SchemaVersion(SQLModel, table=True):
 
     id: int = Field(default=1, primary_key=True)
     version: int = Field(default=0)
+
+
+class AdminSigninNonce(SQLModel, table=True):
+    """One-row table holding the current admin-signin magic-link nonce (#205).
+
+    The nonce is embedded in every ``parbaked-admin-signin`` JWT minted by
+    :func:`parbaked.auth.tokens.create_admin_signin_token`. On a successful
+    :func:`parbaked.auth.tokens.verify_admin_signin_token` call the row's
+    ``nonce`` is rotated to a fresh random value — that single rotation
+    invalidates the just-used token AND any other outstanding signin links
+    that were minted off the same prior nonce.
+
+    Effect: the magic link is genuinely one-shot. Replay attempts within
+    the 15-minute TTL fail because the embedded ``nonce`` claim no longer
+    matches the row. Same defence-in-depth as the password-reset link's
+    ``_hash_fingerprint`` binding, but per-admin (parbaked has exactly
+    one admin) rather than per-user.
+    """
+
+    __tablename__ = "_parbaked_admin_signin_nonce"
+
+    id: int = Field(default=1, primary_key=True)
+    nonce: str = Field(max_length=64)
