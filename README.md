@@ -156,6 +156,8 @@ What protects you from a bill:
 - **CSRF double-submit cookies** on every admin POST.
 - **Production-mode tripwires** — `PARBAKED_ENV=production` refuses to boot if any required secret was auto-generated, warns on multi-instance setups, suppresses the admin password in the banner.
 
+parbaked assumes **one process, one machine** — see the [single-instance contract in AGENTS.md](AGENTS.md#single-instance-contract) for what breaks when you scale horizontally.
+
 ## Running under a different ASGI server
 
 `parbaked dev` runs `uv run uvicorn parbaked.runtime:create_app --factory` (pinning uvicorn + parbaked to the project's pyproject.toml / .venv rather than whatever `uvicorn` happens to be first on $PATH). For Gunicorn / Hypercorn / Granian, write a 2-line `wsgi.py`:

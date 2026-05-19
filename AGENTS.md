@@ -53,6 +53,19 @@ class Note(SQLModel, table=True):
 
 `create_app()` picks the table up automatically on boot. The forward-only migration runner (`parbaked.migrations`) handles parbaked's own schema; your tables are created via `SQLModel.metadata.create_all`.
 
+## Single-instance contract
+
+parbaked is built for **one process, one machine**. Scaling horizontally (`uvicorn --workers 4`, fly machines scaled to 2, k8s replicas) breaks auth in surprising ways. The places that assume single-instance:
+
+- **`parbaked.runtime._active`** — module-level singleton holding the live `Parbaked` instance. Two `create_app()` calls in one process clobber each other; `current_user` / `get_session` resolve against whichever was last.
+- **`parbaked.auth.jwt._EPHEMERAL_SECRET`** — module-level cache for the auto-generated JWT secret when `PARBAKED_JWT_SECRET` is unset. Two processes mint with different keys; a token issued on one node 401s on the other. (Production refuses to boot without an explicit secret, so this bites in dev / staging.)
+- **`slowapi.Limiter`** (`parbaked.ratelimit`) — in-memory buckets, per-process. N machines = N× the configured rate limit; an attacker just round-robins to bypass.
+- **SQLite** (`PARBAKED_DATABASE_URL` defaults to `sqlite:///./parbaked.db`) — file on local disk. A second machine writes to its own volume; admin approve/reject on one node never reaches the user hitting the other.
+- **`parbaked.hooks.Hooks.fire`** — `on_signup` / `on_verify` / `on_approve` / `on_reject` run in-process on the node that handled the request. No fan-out, no retry.
+- **FastAPI `BackgroundTasks`** (used by `/auth/signup` to dispatch the verify email — see `parbaked/auth/router.py`) — in-process queue that runs the task after the response is sent. If the worker dies between response and task completion the task is lost; there's no on-disk queue or retry. Verify emails in particular: a crash mid-send means the user never receives the link and has to sign up again.
+
+The boot-time check in `Parbaked._enforce_production_safety` warns on `WEB_CONCURRENCY > 1` but `uvicorn --workers 4` bypasses it. If you outgrow one machine, `parbaked eject` and migrate to a system with shared state.
+
 ## The routes parbaked exposes
 
 The kernel runtime mounts these without you doing anything:
