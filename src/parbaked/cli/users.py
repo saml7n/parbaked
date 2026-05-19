@@ -21,7 +21,12 @@ from parbaked.cli._db import load_config, make_email_transport, open_session
 from parbaked.email.templates import Templates
 from parbaked.hooks import load_consumer_hooks as _load_consumer_hooks
 
-users_app = typer.Typer(help="Inspect and manage users.", no_args_is_help=True)
+users_app = typer.Typer(
+    help="Inspect and manage users.",
+    no_args_is_help=True,
+    # ``-h`` mirrors ``--help`` on this group too (#318 partial).
+    context_settings={"help_option_names": ["-h", "--help"]},
+)
 
 
 def _find_user(session, email: str) -> User:

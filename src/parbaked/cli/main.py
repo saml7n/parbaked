@@ -65,11 +65,26 @@ def _ensure_utf8_stdout() -> None:
 _ensure_utf8_stdout()
 
 
+# ``context_settings={"help_option_names": [...]}`` makes ``-h`` an alias
+# for ``--help`` at every level — the de-facto Unix convention every dev
+# tool a vibe-coder reaches for already honours (git, docker, fly, uv,
+# gh, ruff). Typer/click ships this for free; we just had to enable it
+# (#318 partial).
+#
+# ``add_completion=True`` flips on Typer's built-in
+# ``--install-completion`` / ``--show-completion`` callbacks — they
+# generate bash / zsh / fish / powershell completion scripts and install
+# them into the right rc-file location for the user's shell. Agent
+# integrations (Neovim typer-completion, fish autoload) discover
+# subcommand names via these hooks (#318 partial).
+_HELP_OPTION_NAMES = ["-h", "--help"]
+
 app = typer.Typer(
     name="parbaked",
     help="Signup + admin approval + fly.io deploy for indie FastAPI PoCs. Agent-friendly.",
-    add_completion=False,
+    add_completion=True,
     no_args_is_help=True,
+    context_settings={"help_option_names": _HELP_OPTION_NAMES},
 )
 
 

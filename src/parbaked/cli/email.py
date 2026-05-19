@@ -11,7 +11,12 @@ from parbaked.cli._console import console, error, info, success
 from parbaked.email._http import HTTPEmailError, post_json
 from parbaked.email.base import EmailMessage
 
-email_app = typer.Typer(help="Set up real email delivery.", no_args_is_help=True)
+email_app = typer.Typer(
+    help="Set up real email delivery.",
+    no_args_is_help=True,
+    # ``-h`` mirrors ``--help`` on this group too (#318 partial).
+    context_settings={"help_option_names": ["-h", "--help"]},
+)
 
 
 _SETUP_BANNER = """\
