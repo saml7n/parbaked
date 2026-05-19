@@ -535,6 +535,129 @@ def test_change_email_audit_event_records_old_and_new(setup, caplog) -> None:
     assert changed.get("new_email") == "alice.new@example.com"
 
 
+@pytest.fixture
+def setup_no_email_mode(tmp_path: Path):
+    """A Parbaked instance with no email transport configured (#74).
+
+    Neither ``resend_key`` nor ``admin_email`` is set, so
+    ``config.email_enabled`` is False. Used to assert that
+    ``POST /auth/me/email`` refuses the request instead of pretending
+    the verify email was sent (#305).
+    """
+    buf = StringIO()
+    config = ParbakedConfig(
+        # NOTE: deliberately NO admin_email and NO resend_key —
+        # this is the dashboard-only branch the bug lives on.
+        app_url="http://testserver",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+    )
+    app = FastAPI()
+    pb = Parbaked(
+        app,
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        admin_password="testadmin",
+        email=ConsoleEmail(buffer=buf),
+        banner=False,
+    )
+    assert pb.config.email_enabled is False, "fixture precondition: no-email mode"
+    return TestClient(app), buf, pb
+
+
+def _sign_up_and_get_token_no_email_mode(
+    client: TestClient, pb, email: str, password: str
+) -> str:
+    """Stand up a logged-in user in no-email mode.
+
+    Signup auto-verifies (no email round-trip to do) and lands the
+    user in ``pending``. The admin then logs in via password (only
+    available in no-email mode, #130) and approves. Returns the JWT.
+    """
+    r = client.post(
+        "/auth/signup",
+        json={"email": email, "name": "U", "password": password},
+    )
+    assert r.status_code == 201, r.text
+    user_id = r.json()["user_id"]
+
+    from tests._admin_helpers import admin_login, admin_post
+
+    r = admin_login(client, password="testadmin")
+    assert r.status_code in (302, 303), r.text
+    admin_post(client, f"/auth/admin/{user_id}/approve")
+
+    r = client.post(
+        "/auth/login", json={"email": email, "password": password}
+    )
+    assert r.status_code == 200, r.text
+    return r.json()["token"]
+
+
+def test_change_email_refused_in_no_email_mode(setup_no_email_mode) -> None:
+    """#305: POST /auth/me/email used to return ``status: verify_sent``
+    in dashboard-only mode even though no email transport exists to
+    send the verify-the-new-inbox link. There's no honest fallback
+    here (unlike forgot-password, where the admin can hand over a
+    reset URL out-of-band — the email-change flow requires the user
+    to prove they can read the destination inbox, and no out-of-band
+    channel substitutes for that). Refuse with 409 + a clear pointer
+    to the admin path."""
+    client, buf, pb = setup_no_email_mode
+    jwt = _sign_up_and_get_token_no_email_mode(
+        client, pb, "alice@example.com", "originalpassword"
+    )
+
+    buf.truncate(0)
+    buf.seek(0)
+    r = client.post(
+        "/auth/me/email",
+        json={"new_email": "alice.new@example.com"},
+        headers={"Authorization": f"Bearer {jwt}"},
+    )
+    assert r.status_code == 409, r.text
+    body = r.json()
+    # Friendly error mentioning email mode + the admin path.
+    detail = body.get("detail", "")
+    assert "email mode" in detail.lower(), detail
+    assert "parbaked users" in detail, detail
+    # And critically: NO success-shape fields leak through.
+    assert "status" not in body
+    assert "new_email" not in body
+
+    # No verify link landed in the email buffer — we never minted one.
+    assert "/auth/me/email/verify/" not in buf.getvalue(), buf.getvalue()
+
+
+def test_change_email_no_email_mode_audit_records_refusal(
+    setup_no_email_mode, caplog
+) -> None:
+    """The refusal still emits a ``user.email_change.request`` audit
+    event with ``reason: no_email_configured`` so the operator can see
+    what happened (parallel to the forgot-password audit shape)."""
+    client, _, pb = setup_no_email_mode
+    jwt = _sign_up_and_get_token_no_email_mode(
+        client, pb, "alice@example.com", "originalpassword"
+    )
+
+    with caplog.at_level(logging.INFO, logger="parbaked.audit"):
+        client.post(
+            "/auth/me/email",
+            json={"new_email": "alice.new@example.com"},
+            headers={"Authorization": f"Bearer {jwt}"},
+        )
+
+    events = _audit_events(caplog)
+    refusal = next(
+        e for e in events if e["event"] == "user.email_change.request"
+    )
+    assert refusal.get("success") is False
+    # ``extra`` keys land at the top level on the LogRecord (see
+    # parbaked.logging.log_event flattening ``extra`` into payload).
+    assert refusal.get("reason") == "no_email_configured"
+
+
 def test_change_email_sends_courtesy_notice_to_old_address(setup) -> None:
     """After the swap completes the OLD inbox gets a "your email was
     changed" notice so the previous-address owner notices an

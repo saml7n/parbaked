@@ -694,7 +694,13 @@ def build_auth_router(
             },
             status.HTTP_401_UNAUTHORIZED: _UNAUTHORIZED_RESPONSE,
             status.HTTP_409_CONFLICT: {
-                "description": "Another user already owns this email.",
+                "description": (
+                    "Another user already owns this email, OR the deployment "
+                    "is in dashboard-only / no-email mode and the verify-new-"
+                    "inbox round-trip can't be completed (#305) — the admin "
+                    "must rotate the email via the ``parbaked users`` CLI or "
+                    "by editing the row directly."
+                ),
                 "model": ErrorResponse,
             },
         },
@@ -718,6 +724,20 @@ def build_auth_router(
             change_url_prefix=prefix,
             ip=client_ip(request, config),
         )
+        if outcome is EmailChangeOutcome.email_disabled:
+            # Pre-#305 this path returned ``status: verify_sent`` even
+            # though no transport existed to send the verify-new-inbox
+            # email through. See EmailChangeOutcome.email_disabled for
+            # why there's no honest fallback.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Email change requires email mode; this deployment is "
+                    "running dashboard-only. Ask your admin to rotate the "
+                    "email via the ``parbaked users`` CLI or by editing the "
+                    "row directly."
+                ),
+            )
         if outcome is EmailChangeOutcome.same_email:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
