@@ -418,8 +418,12 @@ def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
     if not config.frontend or not config.frontend.source_dir:
         return
     from fastapi import HTTPException
+    from fastapi.responses import HTMLResponse
     from fastapi.staticfiles import StaticFiles
     from starlette.exceptions import HTTPException as StarletteHTTPException
+    from starlette.responses import FileResponse
+
+    from parbaked.security_headers import CSP_NONCE_PLACEHOLDER
 
     serve_root = Path(config.frontend.source_dir)
     if config.frontend.build_command:
@@ -481,13 +485,66 @@ def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
             tokens = [tok.split(";", 1)[0].strip().lower() for tok in accept.split(",")]
             return "text/html" in tokens or "*/*" in tokens or "text/*" in tokens
 
+        @staticmethod
+        def _stamp_csp_nonce(response, scope):
+            """If ``response`` is an HTML ``FileResponse`` carrying the
+            CSP-nonce placeholder, read its body, substitute the real
+            per-request nonce, and return an :class:`HTMLResponse` with
+            the rewritten body. Non-HTML / non-FileResponse responses
+            (and HTML responses without the placeholder) pass through.
+
+            The nonce lives on ``scope["state"]["csp_nonce"]`` — the
+            ``SecurityHeadersMiddleware`` mints it per request before
+            the static mount runs (#262).
+            """
+            if not isinstance(response, FileResponse):
+                return response
+            media_type = (response.media_type or "").lower()
+            if not media_type.startswith("text/html"):
+                return response
+            # ``request.state`` lives at ``scope["state"]`` in Starlette.
+            state = scope.get("state") or {}
+            nonce = state.get("csp_nonce")
+            if not nonce:
+                # No nonce on the scope (security middleware not wired,
+                # or this path bypasses it). Leave the placeholder
+                # in-place rather than ship broken HTML — the route is
+                # already broken and silent substitution would mask it.
+                return response
+            file_path = getattr(response, "path", None)
+            if file_path is None:
+                return response
+            try:
+                body = Path(file_path).read_bytes()
+            except OSError:
+                return response
+            if body is None or CSP_NONCE_PLACEHOLDER.encode() not in body:
+                return response
+            rewritten = body.replace(
+                CSP_NONCE_PLACEHOLDER.encode(), nonce.encode()
+            )
+            # Preserve the status code and any cache headers the
+            # FileResponse already set (ETag/Last-Modified are content-
+            # derived and remain valid against the on-disk source).
+            html_response = HTMLResponse(
+                rewritten, status_code=response.status_code
+            )
+            for header_name in ("etag", "last-modified", "cache-control"):
+                if header_name in response.headers:
+                    html_response.headers[header_name] = response.headers[
+                        header_name
+                    ]
+            return html_response
+
         async def get_response(self, path, scope):
             try:
-                return await super().get_response(path, scope)
+                response = await super().get_response(path, scope)
             except (HTTPException, StarletteHTTPException) as exc:
                 if exc.status_code == 404 and self._accepts_html(scope):
-                    return await super().get_response("index.html", scope)
-                raise
+                    response = await super().get_response("index.html", scope)
+                else:
+                    raise
+            return self._stamp_csp_nonce(response, scope)
 
     app.mount(
         "/",
