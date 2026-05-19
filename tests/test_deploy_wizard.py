@@ -854,7 +854,15 @@ def test_skip_onboarding_without_deploy_is_rejected(
         ["new", "myapp", "--parent", str(tmp_path), "--skip-onboarding"],
     )
     assert result.exit_code != 0
-    assert "--skip-onboarding requires --deploy" in result.output
+    # rich/typer wraps the error across lines + injects colour escapes — strip
+    # both before checking so the assertion isn't brittle to terminal width or
+    # rich-version output style. Replace newlines/escapes with spaces, then
+    # collapse runs of whitespace.
+    import re
+
+    stripped = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    flattened = re.sub(r"\s+", " ", stripped)
+    assert "--skip-onboarding requires --deploy" in flattened
     # Scaffold must not have been created when the args are rejected.
     assert not (tmp_path / "myapp").exists()
 
