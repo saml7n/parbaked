@@ -261,8 +261,20 @@ def test_users_show_json_missing_user_exits_nonzero_with_json_error(
     """User-not-found in --json mode: stdout must be empty (so ``jq``
     doesn't try to parse human prose), stderr carries a JSON error
     object, exit 1 (matches the #334 contract).
+
+    The module-level ``runner`` is a default ``CliRunner()`` which on
+    click 8.x mixes stderr into stdout (and raises ``ValueError`` on
+    ``result.stderr``). To validate the stream separation contract we
+    need a dedicated runner with ``mix_stderr=False`` — mirroring the
+    pattern already used in ``test_cli_ops.py`` and ``test_no_email_mode.py``.
     """
-    result = runner.invoke(
+    try:
+        split_runner = CliRunner(mix_stderr=False)
+    except TypeError:
+        # click 8.2+ removed the ``mix_stderr`` kwarg — stderr is
+        # always separate, default-constructed runner is fine.
+        split_runner = CliRunner()
+    result = split_runner.invoke(
         cli_app, ["users", "show", "nobody@example.com", "--json"]
     )
     assert result.exit_code == 1, result.output
