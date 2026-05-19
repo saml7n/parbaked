@@ -697,6 +697,146 @@ def test_deploy_status_handles_corrupt_state(tmp_path: Path) -> None:
     assert result["deployed"] is False
 
 
+# -------------------- status (#279) --------------------
+
+
+def test_status_outside_project_fails(tmp_path: Path) -> None:
+    """No parbaked.toml → friendly error, not a crash."""
+    result = mcp.tool_status()
+    assert result["ok"] is False
+    assert "parbaked.toml" in result["error"]
+
+
+def test_status_reports_basic_config_in_fresh_project(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A scaffolded but never-booted project returns the expected
+    top-level keys with sensible defaults — agent can call this as
+    its first read-only probe and know what state the project is
+    in."""
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+
+    result = mcp.tool_status()
+    assert result["ok"] is True
+    # Required top-level fields per #279 acceptance.
+    assert result["app_name"] == "myapp"
+    assert "app_url" in result
+    assert "env" in result
+    assert "database_url" in result
+    assert "parbaked_version" in result
+    # Email — no admin_email, no resend → disabled mode.
+    assert result["email"]["mode"] == "disabled"
+    # Deploy — no .parbaked/deploy.json yet → not deployed.
+    assert result["deploy"]["deployed"] is False
+    # Migrations — no DB yet (project never booted).
+    assert result["migrations"]["state"] in {"no_db", "error"}
+    # Secrets — no .parbaked.json yet → empty list.
+    assert result["secrets"]["names"] == []
+
+
+def test_status_reports_email_mode_resend_when_key_set(
+    tmp_path: Path, monkeypatch
+) -> None:
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    monkeypatch.setenv("PARBAKED_RESEND_KEY", "re_xxx")
+    monkeypatch.setenv("PARBAKED_ADMIN_EMAIL", "admin@example.com")
+
+    result = mcp.tool_status()
+    assert result["ok"] is True
+    assert result["email"]["mode"] == "resend"
+    assert "from" in result["email"]
+
+
+def test_status_reports_email_mode_console_when_admin_email_only(
+    tmp_path: Path, monkeypatch
+) -> None:
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    monkeypatch.setenv("PARBAKED_ADMIN_EMAIL", "admin@example.com")
+
+    result = mcp.tool_status()
+    assert result["ok"] is True
+    assert result["email"]["mode"] == "console"
+
+
+def test_status_reports_deploy_state_when_onboarded(tmp_path: Path) -> None:
+    """After ``parbaked init`` writes .parbaked/deploy.json, status
+    surfaces the fly app name + URL — the same data
+    tool_deploy_status returns standalone, embedded as a nested block."""
+    (tmp_path / "parbaked.toml").write_text("")
+    (tmp_path / ".parbaked").mkdir()
+    (tmp_path / ".parbaked" / "deploy.json").write_text(json.dumps({
+        "fly_app_name": "myapp-abcde",
+        "first_deploy_at": "2026-05-18T00:00:00+00:00",
+    }))
+
+    result = mcp.tool_status()
+    assert result["ok"] is True
+    assert result["deploy"]["deployed"] is True
+    assert result["deploy"]["fly_app_name"] == "myapp-abcde"
+    assert result["deploy"]["url"] == "https://myapp-abcde.fly.dev"
+    assert result["deploy"]["first_deploy_at"] == "2026-05-18T00:00:00+00:00"
+
+
+def test_status_lists_secret_names_but_never_values(tmp_path: Path) -> None:
+    """The CLI status command's hard discipline (no secret VALUES, only
+    NAMES) is mirrored here. A bug that surfaced the value of
+    ``jwt_secret`` would leak the very secret an attacker needs to
+    mint admin tokens."""
+    (tmp_path / "parbaked.toml").write_text("")
+    secret_value = "super-sensitive-jwt-secret-1234567890"
+    (tmp_path / ".parbaked.json").write_text(json.dumps({
+        "jwt_secret": secret_value,
+        "approval_token_secret": "another-secret",
+        "admin_password": "literal-password",
+    }))
+
+    result = mcp.tool_status()
+    assert result["ok"] is True
+    # The NAMES come back, sorted.
+    assert result["secrets"]["names"] == [
+        "admin_password",
+        "approval_token_secret",
+        "jwt_secret",
+    ]
+    # The VALUES must not appear anywhere in the response — neither
+    # inside ``secrets`` nor leaked into another field.
+    flat = json.dumps(result)
+    assert secret_value not in flat
+    assert "another-secret" not in flat
+    assert "literal-password" not in flat
+
+
+def test_status_handles_corrupt_secrets_file_gracefully(tmp_path: Path) -> None:
+    (tmp_path / "parbaked.toml").write_text("")
+    (tmp_path / ".parbaked.json").write_text("not json")
+
+    result = mcp.tool_status()
+    assert result["ok"] is True
+    # Corrupt JSON shouldn't blow up status — it should report no
+    # secrets and let the operator notice via .parbaked.json being
+    # invalid elsewhere.
+    assert result["secrets"]["names"] == []
+
+
+def test_status_reports_migration_version_when_db_exists(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """After bring-up the SchemaVersion row is populated; status
+    surfaces ``applied`` + ``latest`` so the agent can tell
+    ``up_to_date`` from ``pending``."""
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    result = mcp.tool_status()
+    assert result["ok"] is True
+    assert result["migrations"]["state"] == "applied"
+    assert "applied" in result["migrations"]
+    assert "latest" in result["migrations"]
+    assert result["migrations"]["up_to_date"] is True
+
+
 # -------------------- dev --------------------
 
 

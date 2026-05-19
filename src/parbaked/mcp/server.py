@@ -583,6 +583,134 @@ def tool_deploy_status() -> dict[str, Any]:
     }
 
 
+def tool_status() -> dict[str, Any]:
+    """Single-screen project state. Mirrors ``parbaked status`` output (#279).
+
+    Today an agent has to call ``email_setup_status`` AND
+    ``deploy_status`` separately and reassemble the picture. This one
+    returns the same data sources the CLI's :func:`parbaked.cli.main.status`
+    command pulls (load_config, .parbaked/deploy.json, SchemaVersion,
+    .parbaked.json key list) in a single structured dict — no
+    typer.echo / rich line formatting, no walls of color codes.
+
+    Secret values are NEVER returned — only the *names* of keys present
+    in ``.parbaked.json``. Even partial values give an attacker a head
+    start on brute-forcing the rest, and tooling that prints secrets is
+    how secrets leak into shell history / screenshots / pair sessions.
+    The CLI status command has the same discipline.
+    """
+    import json as _json
+
+    if not _in_parbaked_project():
+        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+
+    from parbaked import __version__
+    from parbaked.cli._db import load_config
+
+    config = load_config()
+
+    # Email block — same logic as tool_email_setup_status, returned as
+    # a nested dict so the agent doesn't have to second-guess which
+    # top-level keys are present in which mode.
+    if not config.email_enabled:
+        email_block: dict[str, Any] = {"mode": "disabled"}
+    elif config.resend_key:
+        email_block = {
+            "mode": "resend",
+            "from": config.effective_mail_from(),
+            "admin_email": config.admin_email,
+        }
+    else:
+        email_block = {
+            "mode": "console",
+            "admin_email": config.admin_email,
+        }
+
+    # Deploy block — same logic as tool_deploy_status. Always present
+    # so the consumer can branch on ``deploy.deployed`` without
+    # checking for key existence first.
+    deploy_block: dict[str, Any] = {"deployed": False}
+    state_path = Path(".parbaked/deploy.json")
+    if state_path.exists():
+        try:
+            state = _json.loads(state_path.read_text())
+        except (OSError, _json.JSONDecodeError):
+            state = {}
+        fly_app_name = state.get("fly_app_name")
+        if fly_app_name:
+            deploy_block = {
+                "deployed": True,
+                "fly_app_name": fly_app_name,
+                "url": f"https://{fly_app_name}.fly.dev",
+                "first_deploy_at": state.get("first_deploy_at"),
+            }
+
+    # Migration status — best-effort. A brand-new project that hasn't
+    # booted yet has no DB. We mirror the CLI's "no DB yet" /
+    # "applied N / latest M" shape but as structured fields so the
+    # agent doesn't have to regex a free-form line.
+    migrations_block: dict[str, Any] = {"state": "unknown"}
+    try:
+        from parbaked.migrations import LATEST_VERSION
+
+        latest = LATEST_VERSION() if callable(LATEST_VERSION) else LATEST_VERSION
+    except ImportError:
+        latest = None
+    try:
+        from sqlalchemy import inspect as _sa_inspect
+        from sqlmodel import Session, select
+
+        from parbaked.auth.models import SchemaVersion
+        from parbaked.cli._db import open_engine
+
+        engine = open_engine()
+        inspector = _sa_inspect(engine)
+        if inspector.has_table("_parbaked_schema_version"):
+            with Session(engine) as session:
+                row = session.exec(select(SchemaVersion)).first()
+                current = row.version if row else 0
+            migrations_block = {
+                "state": "applied",
+                "applied": current,
+                "latest": latest,
+                "up_to_date": (latest is not None and current == latest),
+            }
+        else:
+            migrations_block = {"state": "no_db"}
+    except Exception as exc:  # noqa: BLE001 — status must never crash
+        migrations_block = {"state": "error", "error_type": exc.__class__.__name__}
+
+    # Secret names only — values are never returned. Same discipline as
+    # the CLI's status command.
+    secrets_block: dict[str, Any]
+    secrets_path = Path(".parbaked.json")
+    if secrets_path.exists():
+        try:
+            stored = _json.loads(secrets_path.read_text())
+        except (OSError, _json.JSONDecodeError):
+            stored = {}
+        secrets_block = {"file": str(secrets_path), "names": sorted(stored.keys())}
+    else:
+        secrets_block = {"file": None, "names": []}
+
+    return {
+        "ok": True,
+        "parbaked_version": __version__,
+        "app_name": config.app_name,
+        "app_url": config.app_url,
+        "env": str(config.env),
+        # ``database_url`` is a config field, not a secret in the
+        # ``.parbaked.json`` sense — SQLite URLs are paths, Postgres
+        # URLs are deploy-time configured. The CLI status prints it
+        # verbatim and we mirror that.
+        "database_url": str(config.database_url),
+        "email": email_block,
+        "deploy": deploy_block,
+        "migrations": migrations_block,
+        "secrets": secrets_block,
+    }
+
+
 def tool_dev(port: int = 8000) -> dict[str, Any]:
     """Start ``parbaked dev`` in the background. Returns the local URL.
 
@@ -750,6 +878,12 @@ TOOLS: dict[str, tuple[str, Callable[..., dict[str, Any]]]] = {
         tool_add_model,
     ),
     "dev": ("Start the local dev server in the background; returns the URL", tool_dev),
+    "status": (
+        "Single-screen project state — app config, email mode, deploy "
+        "status, migration version, and the NAMES of secrets in "
+        ".parbaked.json (never values). Mirrors `parbaked status` (#279).",
+        tool_status,
+    ),
     "users_list": ("Every parbaked user as structured JSON", tool_users_list),
     "users_show": (
         "Look up a single user by email — same fields users_list returns "
