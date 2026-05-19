@@ -19,7 +19,12 @@ from sqlmodel import Session, SQLModel
 from parbaked import ParbakedConfig
 from parbaked.app import Parbaked
 from parbaked.auth.models import User, UserStatus
-from parbaked.auth.service import VerifyOutcome, signup_user, verify_email
+from parbaked.auth.service import (
+    VerifyOutcome,
+    authenticate_user,
+    signup_user,
+    verify_email,
+)
 from parbaked.auth.tokens import create_verify_token
 from parbaked.email import ConsoleEmail
 from parbaked.email.templates import Templates
@@ -243,3 +248,120 @@ def test_verify_email_invalid_token_returns_outcome(pb) -> None:
         )
     assert outcome is VerifyOutcome.invalid_token
     assert returned_user is None
+
+
+# -------------------- authenticate_user --------------------
+
+
+def _signup_and_approve(pb, email: str) -> None:
+    """Helper: create a user via service and mark them active."""
+    instance, config = pb
+    with Session(instance.engine) as s:
+        user, _, _ = signup_user(
+            email, "X", "correcthorsebatterystaple",
+            session=s, config=config, email_transport=instance.email,
+            templates=Templates(), hooks=Hooks(),
+            background_tasks=BackgroundTasks(),
+            verify_url_prefix="/auth",
+        )
+        u = s.get(User, user.id)
+        from datetime import UTC, datetime
+        u.email_verified_at = datetime.now(UTC)
+        u.status = UserStatus.active
+        s.add(u)
+        s.commit()
+
+
+def test_authenticate_user_returns_jwt_and_user_on_success(pb) -> None:
+    instance, config = pb
+    _signup_and_approve(pb, "good@example.com")
+    with Session(instance.engine) as s:
+        token, user = authenticate_user(
+            "good@example.com", "correcthorsebatterystaple",
+            session=s, config=config,
+        )
+    assert token  # non-empty JWT
+    assert user.email == "good@example.com"
+
+
+def test_authenticate_user_unknown_email_raises_401(pb) -> None:
+    from fastapi.exceptions import HTTPException
+
+    instance, config = pb
+    with Session(instance.engine) as s, pytest.raises(HTTPException) as exc_info:
+        authenticate_user(
+            "nobody@example.com", "anylongpassword",
+            session=s, config=config,
+        )
+    assert exc_info.value.status_code == 401
+    assert exc_info.value.detail == "Invalid credentials"
+
+
+def test_authenticate_user_wrong_password_raises_401(pb) -> None:
+    from fastapi.exceptions import HTTPException
+
+    instance, config = pb
+    _signup_and_approve(pb, "wrong@example.com")
+    with Session(instance.engine) as s, pytest.raises(HTTPException) as exc_info:
+        authenticate_user(
+            "wrong@example.com", "incorrectpassword",
+            session=s, config=config,
+        )
+    assert exc_info.value.status_code == 401
+    assert exc_info.value.detail == "Invalid credentials"
+
+
+def test_authenticate_user_unverified_raises_403_with_actionable_detail(pb) -> None:
+    from fastapi.exceptions import HTTPException
+
+    instance, config = pb
+    # Signup but don't verify: in email-mode signup leaves email_verified_at=None.
+    with Session(instance.engine) as s:
+        signup_user(
+            "pending@example.com", "X", "correcthorsebatterystaple",
+            session=s, config=config, email_transport=instance.email,
+            templates=Templates(), hooks=Hooks(),
+            background_tasks=BackgroundTasks(),
+            verify_url_prefix="/auth",
+        )
+
+    with Session(instance.engine) as s, pytest.raises(HTTPException) as exc_info:
+        authenticate_user(
+            "pending@example.com", "correcthorsebatterystaple",
+            session=s, config=config,
+        )
+    assert exc_info.value.status_code == 403
+    assert "Email not yet verified" in exc_info.value.detail
+
+
+def test_authenticate_user_pending_and_rejected_share_generic_message(pb) -> None:
+    """#136 option 3: pending vs rejected collapse into one message so
+    the response shape doesn't leak the admin's decision.
+    """
+    from datetime import UTC, datetime
+
+    from fastapi.exceptions import HTTPException
+
+    instance, config = pb
+
+    # Create a pending+verified user
+    with Session(instance.engine) as s:
+        user, _, _ = signup_user(
+            "still-pending@example.com", "X", "correcthorsebatterystaple",
+            session=s, config=config, email_transport=instance.email,
+            templates=Templates(), hooks=Hooks(),
+            background_tasks=BackgroundTasks(),
+            verify_url_prefix="/auth",
+        )
+        u = s.get(User, user.id)
+        u.email_verified_at = datetime.now(UTC)
+        s.add(u)
+        s.commit()
+
+    with Session(instance.engine) as s, pytest.raises(HTTPException) as exc_info:
+        authenticate_user(
+            "still-pending@example.com", "correcthorsebatterystaple",
+            session=s, config=config,
+        )
+    assert exc_info.value.status_code == 403
+    assert exc_info.value.detail == "Account not active"

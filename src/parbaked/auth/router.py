@@ -8,14 +8,12 @@ from datetime import UTC, datetime
 from html import escape as _esc
 from uuid import UUID
 
-import bcrypt
 import jwt
 from fastapi import (
     APIRouter,
     BackgroundTasks,
     Depends,
     Form,
-    HTTPException,
     Request,
     Response,
     status,
@@ -28,12 +26,12 @@ from sqlmodel import Session, select
 from parbaked._clientip import client_ip
 from parbaked._form_css import _FORM_CSS
 from parbaked.auth.deps import make_current_user
-from parbaked.auth.jwt import create_jwt
 from parbaked.auth.models import User, UserStatus
-from parbaked.auth.passwords import hash_password, verify_password
+from parbaked.auth.passwords import hash_password
 from parbaked.auth.service import (
     VerifyOutcome,
     approve_user,
+    authenticate_user,
     reject_user,
     safe_send,
     signup_user,
@@ -55,36 +53,15 @@ from parbaked.logging import log_event
 logger = logging.getLogger("parbaked.auth")
 
 
-# Pre-computed bcrypt hash used to equalise login response time when an email
-# isn't registered. Without this, the "unknown user" branch returns in <1ms
-# while the "known user, wrong password" branch spends ~100ms in bcrypt — an
-# attacker can probe /auth/login to enumerate which emails have accounts (#133).
-# Generating once at module import keeps the bcrypt cost constant across both
-# paths; doing it per-request would add a second hash and shift the timing back.
-_DUMMY_PASSWORD_HASH = bcrypt.hashpw(b"x", bcrypt.gensalt()).decode()
-
-
 # bcrypt silently truncates input past 72 bytes — a user typing a 100-char
 # passphrase would only have the first 72 bytes hashed, so the remaining
 # entropy is wasted and any prefix-match passphrase logs in. We reject up
 # front rather than pre-hashing with SHA-256, because the upper bound is
-# unambiguous and avoids quietly changing the hashing pipeline (#167).
+# unambiguous and avoids quietly changing the hashing pipeline (#167). The
+# signup path enforces this inside ``signup_user``; the reset-submit form
+# still does its own check below because it surfaces a different UX (a
+# 422 HTML re-render of the form rather than a JSON error).
 _BCRYPT_MAX_BYTES = 72
-
-
-def _reject_if_too_long_for_bcrypt(password: str) -> None:
-    """Raise 422 if ``password`` would be truncated by bcrypt.
-
-    The limit is on the UTF-8 byte length, not the character count — a
-    72-character passphrase made of 4-byte emoji would still bust the
-    cap. Mirror bcrypt's own check so the user gets a real error instead
-    of a silently-shortened hash.
-    """
-    if len(password.encode("utf-8")) > _BCRYPT_MAX_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Password is too long (max {_BCRYPT_MAX_BYTES} bytes).",
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -477,91 +454,11 @@ def build_auth_router(
         body: LoginRequest,
         session: Session = Depends(get_session),
     ) -> LoginResponse:
-        ip = client_ip(request, config)
-        # Lookup is case-insensitive — emails are stored lower-cased at
-        # signup (#164) so "Foo@X.com" and "foo@x.com" resolve to the same
-        # account.
-        user = session.exec(
-            select(User).where(User.email == body.email.lower())
-        ).first()
-        # Same response for "no user" and "wrong password" to avoid
-        # enumeration. When the email is unknown we still run bcrypt against
-        # a fixed dummy hash so the response time matches the wrong-password
-        # path — otherwise a timing side channel reveals which emails are
-        # registered (#133).
-        if user is None:
-            verify_password(body.password, _DUMMY_PASSWORD_HASH)  # constant-time burn
-            log_event(
-                "login.fail",
-                email=body.email,
-                ip=ip,
-                success=False,
-                extra={"reason": "invalid_credentials"},
-            )
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials"
-            )
-        if not verify_password(body.password, user.password_hash):
-            log_event(
-                "login.fail",
-                email=body.email,
-                ip=ip,
-                success=False,
-                extra={"reason": "invalid_credentials"},
-            )
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials"
-            )
-        # Account-state branches below run only on a correct-password request,
-        # which means the caller already proved they own the account — so
-        # surfacing "unverified" vs "not active" doesn't help an enumerator.
-        # We keep the "email not verified" message distinct because it is
-        # user-actionable (the verify magic link is the recovery path). We
-        # deliberately collapse `pending` and `rejected` into a single generic
-        # "Account not active" response (#136 option 3): exposing the precise
-        # admin-decision state to the user offers no recovery path and leaks
-        # internal moderation status. Future security passes: this is
-        # intentional, do not split the messages back out.
-        if user.email_verified_at is None:
-            log_event(
-                "login.fail",
-                user_id=str(user.id),
-                email=user.email,
-                ip=ip,
-                success=False,
-                extra={"reason": "unverified"},
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Email not yet verified — check your inbox for the verification link.",
-            )
-        if user.status == UserStatus.pending:
-            log_event(
-                "login.fail",
-                user_id=str(user.id),
-                email=user.email,
-                ip=ip,
-                success=False,
-                extra={"reason": "pending_approval"},
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN, detail="Account not active"
-            )
-        if user.status == UserStatus.rejected:
-            log_event(
-                "login.fail",
-                user_id=str(user.id),
-                email=user.email,
-                ip=ip,
-                success=False,
-                extra={"reason": "rejected"},
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN, detail="Account not active"
-            )
-
-        token = create_jwt(user.id, config)
-        log_event("login.success", user_id=str(user.id), email=user.email, ip=ip)
+        token, user = authenticate_user(
+            body.email, body.password,
+            session=session, config=config,
+            ip=client_ip(request, config),
+        )
         return LoginResponse(
             token=token,
             user=UserPublic(

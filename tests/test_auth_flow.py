@@ -723,16 +723,16 @@ def test_unknown_email_login_still_runs_bcrypt(client, monkeypatch) -> None:
     wrong-password branch. Asserting via mock is more reliable than
     wall-clock latency, which is CI-flaky.
     """
-    from parbaked.auth import router as auth_router
+    from parbaked.auth import service as auth_service
 
     calls: list[tuple[str, str]] = []
-    real_verify = auth_router.verify_password
+    real_verify = auth_service.verify_password
 
     def spy(password: str, hashed: str) -> bool:
         calls.append((password, hashed))
         return real_verify(password, hashed)
 
-    monkeypatch.setattr(auth_router, "verify_password", spy)
+    monkeypatch.setattr(auth_service, "verify_password", spy)
 
     r = client.post(
         "/auth/login",
@@ -744,4 +744,4 @@ def test_unknown_email_login_still_runs_bcrypt(client, monkeypatch) -> None:
     assert len(calls) == 1, f"expected exactly one verify_password call, got {calls}"
     password_arg, hash_arg = calls[0]
     assert password_arg == "anylongpassword"
-    assert hash_arg == auth_router._DUMMY_PASSWORD_HASH
+    assert hash_arg == auth_service._DUMMY_PASSWORD_HASH
