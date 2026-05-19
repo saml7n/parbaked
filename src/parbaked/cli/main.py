@@ -22,6 +22,7 @@ import typer
 
 from parbaked import __version__
 from parbaked.cli import ops
+from parbaked.cli._console import console, error, info, success, warn
 from parbaked.cli.admin import admin_app
 from parbaked.cli.email import email_app
 from parbaked.cli.users import users_app
@@ -101,18 +102,18 @@ def _bootstrap_project_venv(target: Path) -> None:
     import subprocess as _sp
 
     if shutil.which("uv") is None:
-        typer.echo(
+        info(
             "ℹ uv not found on PATH — skipping ``uv sync``. "
             "Run ``uv sync`` (or ``pip install -e .``) "
             f"in {target} before ``parbaked dev``."
         )
         return
-    typer.echo("Installing project dependencies (uv sync)…")
+    info("Installing project dependencies (uv sync)…")
     rc = _sp.run(["uv", "sync"], cwd=target, check=False).returncode
     if rc != 0:
         # Non-fatal — the scaffold is still on disk, the user can rerun.
-        typer.echo(
-            "⚠ uv sync failed. Scaffold is in place; "
+        warn(
+            "uv sync failed. Scaffold is in place; "
             f"run ``uv sync`` manually in {target} before ``parbaked dev``."
         )
         return
@@ -122,7 +123,7 @@ def _bootstrap_project_venv(target: Path) -> None:
     # non-fatal — the project still works, just without a pinned lock.
     if not (target / "uv.lock").exists():
         _sp.run(["uv", "lock"], cwd=target, check=False)
-    typer.echo("✓ dependencies installed")
+    success("dependencies installed")
 
 
 # Conservative-safe-everywhere subset . Names must work as:
@@ -230,15 +231,12 @@ def new(
         )
     target = (parent / name).resolve()
     if target.exists() and not force:
-        typer.echo(f"✗ {target} already exists. Use --force to overwrite.", err=True)
+        error(f"{target} already exists. Use --force to overwrite.")
         raise typer.Exit(1)
 
     src = _starter_templates_dir()
     if not src.exists():
-        typer.echo(
-            f"✗ Starter templates not found at {src}. parbaked install is broken?",
-            err=True,
-        )
+        error(f"Starter templates not found at {src}. parbaked install is broken?")
         raise typer.Exit(1)
 
     if target.exists():
@@ -249,7 +247,7 @@ def new(
     # ``parbaked.operations.scaffold.scaffold_project``.
     scaffold_project(target, name)
 
-    typer.echo(f"✓ created {target}")
+    success(f"created {target}")
 
     if not no_install:
         _bootstrap_project_venv(target)
@@ -269,16 +267,16 @@ def new(
             _os.chdir(prev_cwd)
         return
 
-    typer.echo("")
-    typer.echo("Next:")
-    typer.echo(f"  cd {name}")
-    typer.echo("  parbaked dev")
-    typer.echo("")
-    typer.echo("Open http://localhost:8000/auth/admin and sign in")
-    typer.echo("with the password from the terminal banner.")
-    typer.echo("")
-    typer.echo("Add routes in routes/. Add SQLModel tables in models.py.")
-    typer.echo("Ship to fly.io when ready: `parbaked init` walks you through it.")
+    info("")
+    info("[bold]Next:[/bold]")
+    info(f"  cd {name}")
+    info("  parbaked dev")
+    info("")
+    info("Open [cyan]http://localhost:8000/auth/admin[/cyan] and sign in")
+    info("with the password from the terminal banner.")
+    info("")
+    info("Add routes in routes/. Add SQLModel tables in models.py.")
+    info("Ship to fly.io when ready: `parbaked init` walks you through it.")
 
 
 # `dev` runs the kernel runtime via uvicorn. Defined in ops.py so it can
@@ -303,10 +301,7 @@ def init(
     one-shot redeploy command — no prompts.
     """
     if not Path("parbaked.toml").exists():
-        typer.echo(
-            "✗ No parbaked.toml found. Run `parbaked init` at your project root.",
-            err=True,
-        )
+        error("No parbaked.toml found. Run `parbaked init` at your project root.")
         raise typer.Exit(1)
 
     from parbaked.cli.deploy_wizard import pick_fly_app_name, run_wizard
@@ -351,10 +346,7 @@ def secrets_alias(
     group (compare ``parbaked users``) that doesn't exist. Kept hidden
     so the rename actually lands in tab-completion + ``--help``.
     """
-    typer.echo(
-        "⚠ `parbaked secrets` is deprecated — use `parbaked push-secrets` instead.",
-        err=True,
-    )
+    warn("`parbaked secrets` is deprecated — use `parbaked push-secrets` instead.")
     ops.secrets(env_file=env_file)
 
 
@@ -386,17 +378,14 @@ def eject_cmd(
     from parbaked.eject import eject as _eject
 
     if not Path("parbaked.toml").exists():
-        typer.echo(
-            "✗ No parbaked.toml found. parbaked eject must run at the project root.",
-            err=True,
-        )
+        error("No parbaked.toml found. parbaked eject must run at the project root.")
         raise typer.Exit(1)
 
     config = ParbakedConfig()
     out = _eject(output, config=config)
-    typer.echo(f"✓ exported parbaked data to {out}")
-    typer.echo("")
-    typer.echo("Read MANIFEST.md inside for the file map + format details.")
+    success(f"exported parbaked data to {out}")
+    info("")
+    info("Read MANIFEST.md inside for the file map + format details.")
 
 
 @app.command()
@@ -417,34 +406,37 @@ def status() -> None:
     import json as _json
 
     if not Path("parbaked.toml").exists():
-        typer.echo(
-            "✗ No parbaked.toml found. Run `parbaked status` at your project root.",
-            err=True,
-        )
+        error("No parbaked.toml found. Run `parbaked status` at your project root.")
         raise typer.Exit(1)
 
     from parbaked.cli._db import load_config
 
     config = load_config()
 
-    typer.echo(f"parbaked     {__version__}")
-    typer.echo(f"app_name     {config.app_name}")
-    typer.echo(f"app_url      {config.app_url}")
-    typer.echo(f"env          {config.env}")
-    typer.echo(f"database     {config.database_url}")
-    typer.echo("")
+    # ``markup=False`` because user-supplied values (database URLs with
+    # square-bracketed IPv6 hosts, app names containing brackets, etc.)
+    # must not be parsed as rich markup.
+    def _row(label: str, value: str) -> None:
+        console.print(f"{label:13s}{value}", markup=False, highlight=False)
+
+    _row("parbaked", str(__version__))
+    _row("app_name", config.app_name)
+    _row("app_url", config.app_url)
+    _row("env", config.env)
+    _row("database", str(config.database_url))
+    info("")
 
     # Email mode — mirrors mcp.tool_email_setup_status.
     if not config.email_enabled:
-        typer.echo("email        disabled (dashboard-only)")
+        _row("email", "disabled (dashboard-only)")
     elif config.resend_key:
-        typer.echo("email        resend")
-        typer.echo(f"  from       {config.effective_mail_from()}")
-        typer.echo(f"  admin      {config.admin_email}")
+        _row("email", "resend")
+        _row("  from", str(config.effective_mail_from()))
+        _row("  admin", str(config.admin_email))
     else:
-        typer.echo("email        console (stdout)")
-        typer.echo(f"  admin      {config.admin_email}")
-    typer.echo("")
+        _row("email", "console (stdout)")
+        _row("  admin", str(config.admin_email))
+    info("")
 
     # Deploy state — mirrors mcp.tool_deploy_status.
     state_path = Path(".parbaked/deploy.json")
@@ -455,17 +447,17 @@ def status() -> None:
             state = {}
         fly_app_name = state.get("fly_app_name")
         if fly_app_name:
-            typer.echo("deploy       onboarded")
-            typer.echo(f"  fly app    {fly_app_name}")
-            typer.echo(f"  url        https://{fly_app_name}.fly.dev")
+            _row("deploy", "onboarded")
+            _row("  fly app", fly_app_name)
+            _row("  url", f"https://{fly_app_name}.fly.dev")
             first = state.get("first_deploy_at")
             if first:
-                typer.echo(f"  first      {first}")
+                _row("  first", first)
         else:
-            typer.echo("deploy       not yet (no fly_app_name cached)")
+            _row("deploy", "not yet (no fly_app_name cached)")
     else:
-        typer.echo("deploy       not yet (no .parbaked/deploy.json)")
-    typer.echo("")
+        _row("deploy", "not yet (no .parbaked/deploy.json)")
+    info("")
 
     # Migration status — read SchemaVersion if the DB exists. Best-effort:
     # a brand-new project that hasn't booted yet has no DB, and that's
@@ -492,17 +484,18 @@ def status() -> None:
                 row = session.exec(select(SchemaVersion)).first()
                 current = row.version if row else 0
             if latest is None:
-                typer.echo(f"migrations   applied version {current}")
+                _row("migrations", f"applied version {current}")
             else:
-                typer.echo(
-                    f"migrations   applied {current} / latest {latest}"
-                    + ("  (up to date)" if current == latest else "  (pending)")
+                _row(
+                    "migrations",
+                    f"applied {current} / latest {latest}"
+                    + ("  (up to date)" if current == latest else "  (pending)"),
                 )
         else:
-            typer.echo("migrations   no DB yet (run `parbaked dev` once)")
+            _row("migrations", "no DB yet (run `parbaked dev` once)")
     except Exception as exc:  # noqa: BLE001 — status must never crash
-        typer.echo(f"migrations   unknown ({exc.__class__.__name__})")
-    typer.echo("")
+        _row("migrations", f"unknown ({exc.__class__.__name__})")
+    info("")
 
     # Local secrets — names only, never values .
     secrets_path = Path(".parbaked.json")
@@ -513,13 +506,13 @@ def status() -> None:
             stored = {}
         names = sorted(stored.keys())
         if names:
-            typer.echo("secrets      .parbaked.json")
+            _row("secrets", ".parbaked.json")
             for n in names:
-                typer.echo(f"  - {n}")
+                _row("", f"  - {n}")
         else:
-            typer.echo("secrets      .parbaked.json (empty)")
+            _row("secrets", ".parbaked.json (empty)")
     else:
-        typer.echo("secrets      no .parbaked.json")
+        _row("secrets", "no .parbaked.json")
 
 
 # Subcommand groups: scoped by domain, ordered after the top-level
@@ -548,11 +541,10 @@ def mcp() -> None:
     try:
         from parbaked.mcp.server import run as _run
     except ImportError:
-        typer.echo(
-            "✗ parbaked MCP server requires the optional 'mcp' extra.\n"
+        error(
+            "parbaked MCP server requires the optional 'mcp' extra.\n"
             "  Install with: uv add 'parbaked[mcp]'\n"
-            "  Or, for a tool install: uv tool install 'parbaked[mcp]' --prerelease=allow",
-            err=True,
+            "  Or, for a tool install: uv tool install 'parbaked[mcp]' --prerelease=allow"
         )
         raise typer.Exit(1) from None
     try:
@@ -560,11 +552,10 @@ def mcp() -> None:
     except ImportError:
         # build_server() raises ImportError when ``mcp`` isn't installed
         # — same friendly hint as the top-level import failure.
-        typer.echo(
-            "✗ parbaked MCP server requires the optional 'mcp' extra.\n"
+        error(
+            "parbaked MCP server requires the optional 'mcp' extra.\n"
             "  Install with: uv add 'parbaked[mcp]'\n"
-            "  Or, for a tool install: uv tool install 'parbaked[mcp]' --prerelease=allow",
-            err=True,
+            "  Or, for a tool install: uv tool install 'parbaked[mcp]' --prerelease=allow"
         )
         raise typer.Exit(1) from None
 
@@ -572,7 +563,9 @@ def mcp() -> None:
 @app.command()
 def version() -> None:
     """Print the installed parbaked version."""
-    typer.echo(__version__)
+    # ``markup=False`` so any future version string containing brackets
+    # round-trips verbatim.
+    console.print(__version__, markup=False, highlight=False)
 
 
 if __name__ == "__main__":

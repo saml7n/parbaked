@@ -6,6 +6,7 @@ from pathlib import Path
 
 import typer
 
+from parbaked.cli._console import error, info, success
 from parbaked.email._http import HTTPEmailError, post_json
 from parbaked.email.base import EmailMessage
 
@@ -67,26 +68,28 @@ def setup(
 ) -> None:
     """Set up Resend for real email delivery. Writes PARBAKED_RESEND_KEY to .env."""
     if key is None:
-        typer.echo(_SETUP_BANNER)
+        # Banner contains URLs + glyphs but no rich markup — print it
+        # verbatim so braces / brackets in any future copy don't get
+        # accidentally parsed as markup.
+        info(_SETUP_BANNER)
         key = typer.prompt("Resend API key", hide_input=False).strip()
 
     if not key.startswith("re_"):
-        typer.echo(
-            "✗ that doesn't look like a Resend API key (should start with 're_').",
-            err=True,
+        error(
+            "that doesn't look like a Resend API key (should start with 're_')."
         )
         raise typer.Exit(1)
 
     _write_env(env_file, key, mail_from)
-    typer.echo(f"✓ wrote PARBAKED_RESEND_KEY to {env_file.resolve()}")
+    success(f"wrote PARBAKED_RESEND_KEY to {env_file.resolve()}")
     if mail_from:
-        typer.echo(f"✓ wrote PARBAKED_MAIL_FROM={mail_from}")
+        success(f"wrote PARBAKED_MAIL_FROM={mail_from}")
     else:
-        typer.echo("  (using Resend's sandbox sender: onboarding@resend.dev)")
-        typer.echo("  Set PARBAKED_MAIL_FROM for your own domain later.")
-    typer.echo("")
-    typer.echo("To send a test email and confirm it works:")
-    typer.echo("  parbaked email test you@example.com")
+        info("  (using Resend's sandbox sender: onboarding@resend.dev)")
+        info("  Set PARBAKED_MAIL_FROM for your own domain later.")
+    info("")
+    info("To send a test email and confirm it works:")
+    info("  parbaked email test you@example.com")
 
 
 @email_app.command("test")
@@ -107,10 +110,9 @@ def test(
 ) -> None:
     """Send a one-off test email. Useful to verify Resend is wired up."""
     if not key:
-        typer.echo(
-            "✗ no API key. Set PARBAKED_RESEND_KEY or pass --key. "
-            "Run `parbaked email setup` for an interactive walkthrough.",
-            err=True,
+        error(
+            "no API key. Set PARBAKED_RESEND_KEY or pass --key. "
+            "Run `parbaked email setup` for an interactive walkthrough."
         )
         raise typer.Exit(1)
 
@@ -122,7 +124,7 @@ def test(
             "If you're seeing this, your Resend setup is working.\n"
         ),
     )
-    typer.echo(f"→ sending test email to {recipient}...")
+    info(f"→ sending test email to {recipient}...")
     try:
         post_json(
             "https://api.resend.com/emails",
@@ -135,7 +137,7 @@ def test(
             headers={"Authorization": f"Bearer {key}"},
         )
     except HTTPEmailError as exc:
-        typer.echo(f"✗ Resend rejected the send:\n  {exc}", err=True)
+        error(f"Resend rejected the send:\n  {exc}")
         raise typer.Exit(1) from exc
 
-    typer.echo(f"✓ sent. Check {recipient}'s inbox.")
+    success(f"sent. Check {recipient}'s inbox.")

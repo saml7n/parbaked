@@ -858,6 +858,41 @@ def test_deploy_friendly_error_when_frontend_source_dir_escapes_root(
     assert fly_called["count"] == 0
 
 
+def test_deploy_friendly_error_on_malformed_parbaked_toml(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """#221 Devin: ``ParbakedConfig()`` constructs from
+    ``parbaked.toml`` via pydantic-settings' toml source, which calls
+    ``tomllib.load`` — a syntax error raises ``tomllib.TOMLDecodeError``,
+    a ``ValueError`` subclass. The catch clause must include
+    ``ValueError`` (not just ``ParbakedError``) so the user sees the
+    friendly ``✗ ...`` line instead of a raw traceback.
+    """
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text(
+        "this is = not = valid toml = at all\n"
+    )
+    _onboard(tmp_path, fly_app_name="demo-xyzab")
+
+    def fake_run(cmd, env=None, check=False, stdin=None):
+        class _R:
+            returncode = 0
+            stdout = "[]"
+            stderr = ""
+        return _R()
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(app, ["deploy"])
+
+    assert result.exit_code == 1
+    assert "✗" in result.output
+    assert "Traceback" not in result.output, (
+        f"malformed parbaked.toml leaked a traceback (Devin regression): "
+        f"{result.output!r}"
+    )
+
+
 # -------------------- logs --------------------
 
 

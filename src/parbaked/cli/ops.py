@@ -18,6 +18,14 @@ from pathlib import Path
 
 import typer
 
+from parbaked.cli._console import (
+    console,
+    error,
+    info,
+    stderr_console,
+    success,
+)
+
 # Match the ``https://*.trycloudflare.com`` quick-tunnel URLs cloudflared
 # prints on stdout/stderr a few seconds after launch. The URL goes into a
 # bordered "panel" that includes leading whitespace and surrounding text —
@@ -37,8 +45,10 @@ _CLOUDFLARED_INSTALL_HINT = (
 def _require(binary: str, install_hint: str) -> None:
     """Exit with a friendly error if ``binary`` is not on PATH."""
     if shutil.which(binary) is None:
-        typer.echo(f"✗ {binary} not found on PATH.", err=True)
-        typer.echo(install_hint, err=True)
+        error(f"{binary} not found on PATH.")
+        # Multi-line install hint contains literal bracketed text in some
+        # cases — keep markup off so the URLs/braces render as-is.
+        stderr_console.print(install_hint, markup=False, highlight=False)
         raise typer.Exit(1)
 
 
@@ -130,7 +140,10 @@ def _start_cloudflared(port: int) -> tuple[subprocess.Popen, str]:
         # for the trycloudflare URL the moment it lands.
         assert proc.stdout is not None
         for line in proc.stdout:
-            typer.echo(line.rstrip(), err=True)
+            # Subprocess output is arbitrary — must not be parsed as rich
+            # markup. ``stderr_console.print(..., markup=False)`` is the
+            # rich-equivalent of ``typer.echo(..., err=True)``.
+            stderr_console.print(line.rstrip(), markup=False, highlight=False)
             if tunnel_url[0] is None:
                 match = _TRYCLOUDFLARE_URL_RE.search(line)
                 if match:
@@ -144,21 +157,19 @@ def _start_cloudflared(port: int) -> tuple[subprocess.Popen, str]:
     deadline = time.monotonic() + 30.0
     while tunnel_url[0] is None and time.monotonic() < deadline:
         if proc.poll() is not None:
-            typer.echo(
-                "✗ cloudflared exited before printing a tunnel URL. "
-                "See the output above for the reason.",
-                err=True,
+            error(
+                "cloudflared exited before printing a tunnel URL. "
+                "See the output above for the reason."
             )
             raise typer.Exit(1)
         time.sleep(0.1)
 
     if tunnel_url[0] is None:
         proc.terminate()
-        typer.echo(
-            "✗ Timed out (30s) waiting for cloudflared to print its "
+        error(
+            "Timed out (30s) waiting for cloudflared to print its "
             "trycloudflare.com URL. Try `parbaked tunnel` standalone "
-            "to debug.",
-            err=True,
+            "to debug."
         )
         raise typer.Exit(1)
 
@@ -206,11 +217,10 @@ def dev(
     """
     # Kernel runtime is the canonical (and only) entry point.
     if not Path("parbaked.toml").exists():
-        typer.echo(
-            "✗ No parbaked.toml in this directory.\n"
+        error(
+            "No parbaked.toml in this directory.\n"
             "  Run `parbaked new <name>` to scaffold a project, "
-            "or cd into one.",
-            err=True,
+            "or cd into one."
         )
         raise typer.Exit(1)
     # ``--tunnel`` precondition (#212): check cloudflared exists before we
@@ -254,9 +264,14 @@ def dev(
     cloudflared_proc: subprocess.Popen | None = None
     if tunnel:
         cloudflared_proc, tunnel_url = _start_cloudflared(port)
-        typer.echo("")
-        typer.echo(f"✓ Tunnel ready: {tunnel_url}")
-        typer.echo("")
+        info("")
+        # ``soft_wrap=True`` so the trycloudflare URL prints intact even
+        # when stdout is captured at 80-cols (#221 CI gotcha).
+        console.print(
+            f"[green]✓[/green] Tunnel ready: [cyan]{tunnel_url}[/cyan]",
+            soft_wrap=True,
+        )
+        info("")
         # Tunnel URL beats the localhost default AND any user-configured
         # PARBAKED_APP_URL — the operator passed --tunnel because they want
         # the public hostname in their emails / banner, not whatever was in
@@ -299,15 +314,15 @@ def tunnel(
     a reminder in the boot banner instead.
     """
     _require("cloudflared", _CLOUDFLARED_INSTALL_HINT)
-    typer.echo(
+    info(
         "Tunnel starting — copy the trycloudflare.com URL and set "
         "PARBAKED_APP_URL to it."
     )
-    typer.echo(
+    info(
         "  Tip: `parbaked dev --tunnel` bundles both in one terminal "
         "(#212) — no env-var copy-paste needed."
     )
-    typer.echo(
+    info(
         "  Tip: restart `parbaked dev` with PARBAKED_TRUST_PROXY_HEADERS=true "
         "so audit logs / rate limits see the real client IP through the tunnel."
     )
@@ -336,13 +351,12 @@ def _require_onboarded(action: str) -> None:
 
     if already_onboarded():
         return
-    typer.echo(
-        f"✗ Can't `{action}` — this project hasn't been onboarded to fly.io yet.\n\n"
+    error(
+        f"Can't `{action}` — this project hasn't been onboarded to fly.io yet.\n\n"
         "  Run `parbaked init` first — the wizard installs flyctl,\n"
         "  signs you in, claims a unique fly app name, pushes secrets,\n"
         "  and runs the first deploy.\n\n"
-        "  After that, `parbaked deploy` is the zero-prompt re-deploy.",
-        err=True,
+        "  After that, `parbaked deploy` is the zero-prompt re-deploy."
     )
     raise typer.Exit(1)
 
@@ -377,14 +391,13 @@ def deploy() -> None:
     from parbaked.operations.deploy import generate_deploy_files
 
     if user_owns_deploy_files():
-        typer.echo("Using your Dockerfile / fly.toml at project root.")
+        info("Using your Dockerfile / fly.toml at project root.")
         raise typer.Exit(_run(["fly", "deploy"]))
 
     if not Path("parbaked.toml").exists():
-        typer.echo(
-            "✗ No parbaked.toml and no Dockerfile/fly.toml found. "
-            "Run `parbaked new <name>` to scaffold a project.",
-            err=True,
+        error(
+            "No parbaked.toml and no Dockerfile/fly.toml found. "
+            "Run `parbaked new <name>` to scaffold a project."
         )
         raise typer.Exit(1)
 
@@ -396,26 +409,34 @@ def deploy() -> None:
     # is a fly error and their conclusion is "parbaked deploy is broken."
     _require_onboarded("deploy")
 
-    # ``ParbakedConfig()`` (unknown toml keys) and
-    # ``generate_deploy_files()`` (``frontend.source_dir`` outside
-    # project root, #121) raise ``ValueError`` with a friendly message
-    # body — but without a catch, typer/Python prints the raw traceback
-    # and the friendly text gets buried under stack frames. Mirror the
-    # err-echo + Exit(1) UX the rest of this file uses for failure paths
-    # (#193).
+    # ``ParbakedConfig()`` (unknown toml keys) raises
+    # ``ParbakedConfigError``; ``generate_deploy_files()``
+    # (``frontend.source_dir`` outside project root, #121) raises
+    # ``ParbakedDeployError``. Both subclass ``ValueError`` so callers
+    # from before #221 still work, but the specific catch documents the
+    # contract — without a catch, typer/Python prints the raw traceback
+    # and the friendly text gets buried under stack frames (#193).
+    from parbaked.exceptions import ParbakedError
+
     try:
         config = ParbakedConfig()
         files = generate_deploy_files(config)
-    except ValueError as exc:
-        typer.echo(f"✗ {exc}", err=True)
+    except (ParbakedError, ValueError) as exc:
+        # ``ValueError`` covers malformed parbaked.toml — pydantic-settings'
+        # toml source raises ``tomllib.TOMLDecodeError`` (a ``ValueError``
+        # subclass) on syntax errors. ``ParbakedError`` covers the
+        # generator's own friendly-error path (#193 Devin: narrowing to
+        # only ParbakedError dropped TOMLDecodeError back into a raw
+        # traceback).
+        error(str(exc))
         raise typer.Exit(1) from None
 
-    typer.echo(f"Generated {files.dockerfile}")
-    typer.echo(f"Generated {files.fly_toml}")
+    info(f"Generated {files.dockerfile}")
+    info(f"Generated {files.fly_toml}")
     if files.dockerignore_written is not None:
-        typer.echo(f"Generated {files.dockerignore_written}")
+        info(f"Generated {files.dockerignore_written}")
     if files.volume_ready:
-        typer.echo(f"✓ fly volume parbaked_data ({config.fly_region}) ready")
+        success(f"fly volume parbaked_data ({config.fly_region}) ready")
 
     raise typer.Exit(
         _run(
@@ -453,13 +474,12 @@ def secrets(
     # at the right next command instead.
     _require_onboarded("push-secrets")
     if not env_file.exists():
-        typer.echo(
-            f"✗ {env_file} not found — copy .env.example to .env and fill in your secrets.",
-            err=True,
+        error(
+            f"{env_file} not found — copy .env.example to .env and fill in your secrets."
         )
         raise typer.Exit(1)
 
-    typer.echo(f"Pushing {env_file} → fly secrets…")
+    info(f"Pushing {env_file} → fly secrets…")
     # `fly secrets import` reads from stdin
     try:
         with env_file.open("rb") as fh:
@@ -531,21 +551,20 @@ def destroy(
                 target = None
 
     if not target:
-        typer.echo(
-            "✗ Couldn't determine the fly app to destroy. Pass --app NAME, "
-            "or run from a parbaked project directory.",
-            err=True,
+        error(
+            "Couldn't determine the fly app to destroy. Pass --app NAME, "
+            "or run from a parbaked project directory."
         )
         raise typer.Exit(1)
 
-    typer.echo("")
-    typer.echo(f"  ⚠  This will permanently destroy: {target}")
-    typer.echo("     All machines, volumes, secrets, and the app will be gone.")
-    typer.echo("     This cannot be undone. fly does NOT keep backups.")
-    typer.echo("")
+    info("")
+    console.print(f"  [yellow]⚠  This will permanently destroy: {target}[/yellow]")
+    info("     All machines, volumes, secrets, and the app will be gone.")
+    info("     This cannot be undone. fly does NOT keep backups.")
+    info("")
     confirmation = typer.prompt(f"  Type the app name ({target}) to confirm")
     if confirmation.strip() != target:
-        typer.echo("✗ Confirmation didn't match. Nothing destroyed.", err=True)
+        error("Confirmation didn't match. Nothing destroyed.")
         raise typer.Exit(1)
 
     rc = subprocess.run(
@@ -553,7 +572,7 @@ def destroy(
         check=False,
     ).returncode
     if rc != 0:
-        typer.echo("✗ fly apps destroy failed — see above for fly's output.", err=True)
+        error("fly apps destroy failed — see above for fly's output.")
         raise typer.Exit(rc)
 
     # Clear the wizard's onboarding cache so the next `parbaked deploy`
@@ -561,4 +580,4 @@ def destroy(
     state_path = Path(".parbaked/deploy.json")
     if state_path.exists():
         state_path.unlink()
-    typer.echo(f"✓ destroyed fly app `{target}`")
+    success(f"destroyed fly app `{target}`")

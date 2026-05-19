@@ -70,7 +70,13 @@ class _StrictTomlConfigSettingsSource(TomlConfigSettingsSource):
                     hints.append(f"{key!r} (did you mean {close[0]!r}?)")
                 else:
                     hints.append(repr(key))
-            raise ValueError(
+            # ``ParbakedConfigError`` subclasses ``ValueError`` so the
+            # existing ``except ValueError`` clauses in the CLI + MCP
+            # server still catch it (#221). New callers should catch
+            # the specific parbaked type.
+            from parbaked.exceptions import ParbakedConfigError
+
+            raise ParbakedConfigError(
                 "parbaked.toml contains unknown key(s): "
                 + ", ".join(hints)
                 + ". Remove or rename — silently ignoring typos means a "
