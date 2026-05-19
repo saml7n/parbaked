@@ -104,11 +104,18 @@ class SignupRequest(BaseModel):
 class SignupResponse(BaseModel):
     user_id: str
     status: UserStatus
-    # ``email_sent=False`` means the verification email transport raised
-    # (Resend 403, network error, bad key). The DB row still exists — the
-    # user can be approved manually — but UIs that show "Check your inbox"
-    # should branch on this and surface a "contact your admin" message
-    # instead of gaslighting the user (#88).
+    # ``email_sent`` reflects whether the deployment is in email-mode
+    # (``config.email_enabled``), NOT whether the transport actually
+    # succeeded. The previous "true return of _safe_send" semantics (#88)
+    # leaked enumeration: a broken Resend key meant fresh signups
+    # returned False while duplicates returned True, letting an attacker
+    # distinguish known-vs-unknown emails by probing one fresh address
+    # to confirm the transport is broken (#179).
+    #
+    # Actual transport failures are still logged in the audit event
+    # (``extra={'email_sent': ..., 'email_enabled': ...}``) and surface
+    # as a warning in the server logs — the admin sees them, the
+    # attacker doesn't.
     email_sent: bool = True
 
 
@@ -492,8 +499,15 @@ def build_auth_router(
             extra={"email_sent": email_sent, "email_enabled": config.email_enabled},
         )
         hooks.fire("signup", user)
+        # ``email_sent`` in the response reflects email-mode, not the
+        # transport's actual success — otherwise a broken Resend key
+        # would let an attacker enumerate accounts by probing one fresh
+        # address first (fresh → False, duplicate → True). The real
+        # outcome is in the audit event above + the warning log.
         return SignupResponse(
-            user_id=str(user.id), status=user.status, email_sent=email_sent
+            user_id=str(user.id),
+            status=user.status,
+            email_sent=config.email_enabled,
         )
 
     # ----- verify email ---------------------------------------------
