@@ -59,6 +59,32 @@ def submit(email: str, background_tasks: BackgroundTasks):
 
 `BackgroundTasks` is re-exported from `parbaked` so route files don't need to import directly from FastAPI. It IS suitable for fire-and-forget under 1 second; it is NOT a substitute for retry, durability, or cross-machine fan-out — if you need those, `parbaked eject` and move to a real job framework.
 
+## Realtime: use Server-Sent Events, not WebSockets
+
+parbaked's auth dependency (`current_user`) reads `Authorization: Bearer <jwt>` from the request headers. That works for any HTTP route — including **Server-Sent Events** (SSE), which is plain HTTP that the server keeps open and streams down. SSE is the supported pattern for "show signups appearing live" style UIs: it inherits `current_user` auth seamlessly and needs no protocol-level workarounds.
+
+```python
+# routes/live.py
+import asyncio
+from fastapi import APIRouter, Depends
+from sse_starlette.sse import EventSourceResponse
+from parbaked import current_user
+
+router = APIRouter()
+
+@router.get("/live")
+async def live(user = Depends(current_user)):
+    async def stream():
+        while True:
+            yield {"event": "ping", "data": user.email}
+            await asyncio.sleep(5)
+    return EventSourceResponse(stream())
+```
+
+WebSockets are not supported. The browser's `WebSocket` API can't set arbitrary headers on the upgrade request, so the `Authorization: Bearer <jwt>` pattern `current_user` uses doesn't apply to WS handshakes — and Starlette/FastAPI WebSocket dependencies don't run the same auth code path as HTTP dependencies. Defining a `@router.websocket(...)` route will auto-discover (FastAPI's `APIRouter` accepts it), but `Depends(current_user)` won't work and there's no parbaked-blessed alternative.
+
+If you genuinely need bidirectional realtime (multiplayer game, collaborative editor), eject — parbaked's HTTP-shaped auth doesn't map cleanly to WS, and the right shape depends on whether you want the JWT in a subprotocol (`Sec-WebSocket-Protocol`), a query param, or a first-message handshake. FastAPI's [WebSocket docs](https://fastapi.tiangolo.com/advanced/websockets/) cover the mechanics; parsing the token yourself out of `Sec-WebSocket-Protocol` is the usual escape hatch, but it's out of scope for parbaked. File an issue with the use case and we'll triage.
+
 ## Wiring a per-user table
 
 Define your tables in `models.py` — parbaked picks them up at boot. parbaked owns the `users` table — **don't extend it**. Add a related table keyed on `users.id`:
