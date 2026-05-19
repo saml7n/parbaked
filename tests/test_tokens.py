@@ -125,7 +125,7 @@ def test_admin_session_cannot_be_replayed_as_admin_signin() -> None:
     )
 
     cfg = _cfg()
-    session = create_admin_session_token(cfg)
+    session = create_admin_session_token(cfg, ttl_hours=12)
     with pytest.raises(InvalidAdminSigninToken):
         verify_admin_signin_token(session, cfg)
 

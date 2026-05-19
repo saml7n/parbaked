@@ -140,15 +140,19 @@ def verify_verify_token(token: str, config: ParbakedConfig) -> UUID:
         raise InvalidVerifyToken("Missing or malformed subject") from exc
 
 
-def create_admin_session_token(config: ParbakedConfig, ttl_hours: int = 12) -> str:
+def create_admin_session_token(config: ParbakedConfig, *, ttl_hours: int) -> str:
     """Mint a signed cookie value for an authenticated admin session.
 
     Audience-scoped so it can never be replayed as a verify or approval link.
-    Default 12-hour lifetime — bumps each fresh login.
 
     Each token carries a random ``jti`` claim so :func:`POST /auth/admin/logout`
     can revoke it server-side (see :mod:`parbaked.admin`). Without ``jti``,
     a captured cookie would remain replayable until ``exp``.
+
+    ``ttl_hours`` is required (no default): the admin router owns the
+    canonical value (``_COOKIE_TTL_HOURS`` in :mod:`parbaked.admin`) so
+    the cookie's ``max_age`` and the JWT's ``exp`` can never drift apart
+    by being changed in one place and not the other.
     """
     secret = config.effective_approval_secret()
     if not secret:

@@ -56,9 +56,10 @@ def admin_force_session(client: TestClient, config) -> None:
     authenticated admin in #130 email mode (where the password login
     form is gone) without exercising the magic-link round-trip.
     """
+    from parbaked.admin import _COOKIE_TTL_HOURS
     from parbaked.auth.tokens import create_admin_session_token
 
-    token = create_admin_session_token(config)
+    token = create_admin_session_token(config, ttl_hours=_COOKIE_TTL_HOURS)
     client.cookies.set("parbaked_admin_session", token, path="/auth/admin")
     # GET the dashboard once so the server plants a fresh CSRF cookie.
     client.get("/auth/admin")
