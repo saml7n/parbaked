@@ -248,6 +248,59 @@ def reject_user(
     return True
 
 
+def _resend_verify_for_pending(
+    user: User,
+    *,
+    config: ParbakedConfig,
+    email_transport: EmailTransport,
+    templates: Templates,
+    verify_url_prefix: str,
+) -> Callable[[], None] | None:
+    """Build a verify-email send callable for a duplicate-signup against an
+    existing pending+unverified user (#314).
+
+    Returns the same kind of zero-arg callable :func:`signup_user` returns
+    on a fresh signup (caller threads it through ``BackgroundTasks.add_task``
+    so timing matches the fresh path) — or ``None`` when no resend should
+    fire. The gate is intentionally tight:
+
+    - ``config.email_enabled`` must be True. Dashboard-only deployments
+      (#74) have no transport to send through and no enumeration risk
+      worth the cost (single-operator PoCs); the issue explicitly carves
+      this out as out-of-scope.
+    - ``user.status`` must be :attr:`UserStatus.pending`. Re-sending a
+      verify link to an ``active`` user would email a useless link they
+      already clicked. ``rejected`` users were declined by the admin —
+      the user should contact the admin, not get another verify mail.
+    - ``user.email_verified_at`` must be ``None``. A ``pending``-but-
+      ``verified`` user clicked their original verify link and is waiting
+      on admin approval; their email already got through, and re-sending
+      a stale verify link would only confuse them.
+
+    The mint reuses ``create_verify_token`` so the link carries the same
+    JWT shape as a fresh signup's. The token's TTL restarts from now,
+    which is the whole point of the resend: a user who let the original
+    link expire gets a working one by retrying signup.
+    """
+    if not config.email_enabled:
+        return None
+    if user.status != UserStatus.pending:
+        return None
+    if user.email_verified_at is not None:
+        return None
+
+    verify_token = create_verify_token(user.id, config)
+    verify_url = (
+        f"{config.app_url.rstrip('/')}{verify_url_prefix}/verify/{verify_token}"
+    )
+    verify_message = templates.user_verify_email(user, verify_url, config)
+
+    def send_verify_email() -> None:
+        safe_send(email_transport, verify_message)
+
+    return send_verify_email
+
+
 def signup_user(
     email: str,
     name: str,
@@ -278,17 +331,25 @@ def signup_user(
     "this address is registered" through a broken transport (#179).
 
     ``send_verify_email`` is a zero-arg callable the caller is expected
-    to dispatch — ``None`` when no email needs sending (duplicate-email
-    path or dashboard-only mode). HTTP routes wrap it in
+    to dispatch — ``None`` when no email needs sending (dashboard-only
+    mode, OR a duplicate signup against an already-verified / active /
+    rejected account). For duplicate signups against an account that's
+    still ``pending`` and unverified, the callable re-mints + re-sends
+    the verify link (#314) — fixing the "forgot I signed up, retry, see
+    'Check your inbox' with nothing arriving" UX wart the #179
+    no-enumeration defence created. HTTP routes wrap the callable in
     ``background_tasks.add_task(send_verify_email)`` so the response
     returns before the ~200-500ms Resend HTTP call completes — without
     backgrounding, the fresh-signup branch would be ~300ms while the
     duplicate branch is ~100ms, a timing oracle that defeats the
-    bcrypt-equalised closure (#179). CLI / MCP callers — which don't
-    have an attacker probing response times — can invoke it
-    synchronously. Returning the dispatch as a callable keeps
-    ``BackgroundTasks`` (a FastAPI type) out of the service layer so
-    non-HTTP surfaces don't have to fabricate one (#261 item 2).
+    bcrypt-equalised closure (#179). The resend rides the SAME queue
+    for the same reason — a duplicate-resend taking 300ms while the
+    no-resend duplicate (active/rejected user) returned in 100ms would
+    re-introduce the side channel. CLI / MCP callers — which don't have
+    an attacker probing response times — can invoke it synchronously.
+    Returning the dispatch as a callable keeps ``BackgroundTasks`` (a
+    FastAPI type) out of the service layer so non-HTTP surfaces don't
+    have to fabricate one (#261 item 2).
 
     Raises :class:`HTTPException` 422 if the password would be truncated
     by bcrypt. Duplicate-email signups return the existing user with the
@@ -313,11 +374,19 @@ def signup_user(
 
     # Duplicate-email branch: return the SAME response shape as a fresh
     # signup so an attacker probing /auth/signup with arbitrary addresses
-    # can't tell which ones already have accounts (#179). We don't re-send
-    # a verify email and don't touch the existing row — legitimate users
-    # who already signed up recover their account via forgot-password.
-    # The "duplicate suppressed" event is recorded in the audit log
-    # (visible to admins) but never echoed in the response body.
+    # can't tell which ones already have accounts (#179). We don't touch
+    # the existing row, BUT in email mode we re-mint + re-send the verify
+    # link to the legitimate owner when they're still ``pending`` and
+    # haven't verified yet (#314) — that's the "I forgot I signed up,
+    # retry, see 'Check your inbox' with no email arriving" UX wart the
+    # no-enumeration defence created. The resend never fires for
+    # already-verified / active / rejected accounts: those users either
+    # don't need a verify link (active, rejected) or already received one
+    # they clicked through (status==pending AND email_verified_at set
+    # means "awaiting admin approval", not "never got the email"). The
+    # response shape stays identical regardless — see ``send_verify_email``
+    # plumbing below for how the resend rides the same BackgroundTasks
+    # queue as the fresh-signup send so timing stays equalised.
     existing = session.exec(
         select(User).where(User.email == email_normalised)
     ).first()
@@ -329,12 +398,25 @@ def signup_user(
         # enumerate registered emails despite the identical response shape
         # (#179, mirrors the login _DUMMY_PASSWORD_HASH burn at #133).
         hash_password(password)
+        send_verify_email = _resend_verify_for_pending(
+            existing,
+            config=config,
+            email_transport=email_transport,
+            templates=templates,
+            verify_url_prefix=verify_url_prefix,
+        )
         log_event(
             "signup.duplicate_suppressed",
             user_id=str(existing.id),
             email=existing.email,
             ip=ip,
-            extra={"reason": "pre_check"},
+            extra={
+                "reason": (
+                    "pre_check_pending_resend"
+                    if send_verify_email is not None
+                    else "pre_check"
+                ),
+            },
         )
         # ``email_sent`` mirrors what a fresh signup would have returned:
         # True iff email mode is enabled. Hardcoding True here would leak
@@ -343,10 +425,7 @@ def signup_user(
         # the status: report ``pending`` regardless of the actual stored
         # status so the response shape can't distinguish active/rejected
         # accounts from unknown ones.
-        # ``send_verify_email`` is ``None`` — we deliberately don't
-        # re-mail the existing user; an attacker who probes a known
-        # address shouldn't be able to spam its real owner.
-        return existing, UserStatus.pending, config.email_enabled, None
+        return existing, UserStatus.pending, config.email_enabled, send_verify_email
 
     user = User(
         email=email_normalised,
@@ -384,14 +463,29 @@ def signup_user(
             # No bcrypt burn needed here — hash_password already ran
             # before the failing commit, so this path's timing
             # naturally matches the fresh-signup path's bcrypt cost.
+            # Re-send the verify link if the winner is still pending +
+            # unverified — same #314 logic as the pre-check branch above.
+            send_verify_email = _resend_verify_for_pending(
+                winner,
+                config=config,
+                email_transport=email_transport,
+                templates=templates,
+                verify_url_prefix=verify_url_prefix,
+            )
             log_event(
                 "signup.duplicate_suppressed",
                 user_id=str(winner.id),
                 email=winner.email,
                 ip=ip,
-                extra={"reason": "race"},
+                extra={
+                    "reason": (
+                        "race_pending_resend"
+                        if send_verify_email is not None
+                        else "race"
+                    ),
+                },
             )
-            return winner, UserStatus.pending, config.email_enabled, None
+            return winner, UserStatus.pending, config.email_enabled, send_verify_email
         raise
     session.refresh(user)
 

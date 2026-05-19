@@ -116,6 +116,58 @@ def test_signup_still_emails_when_admin_email_set(tmp_path: Path) -> None:
     assert "/auth/verify/" in buf.getvalue()
 
 
+def test_duplicate_signup_in_no_email_mode_does_not_resend_verify(
+    tmp_path: Path,
+) -> None:
+    """#314: the duplicate-pending verify-link resend (added so a user
+    who forgot they'd signed up gets a working magic link) is gated on
+    ``config.email_enabled``. In no-email mode there's no transport to
+    send through — and #74's threat model (single-operator PoCs) doesn't
+    have an enumeration vector worth defending against — so the
+    duplicate branch must be a true no-op, never invoking the email
+    callable. Regression-pin via a transport spy: the buffer is bounded
+    by the absent ConsoleEmail console-print path, so we count
+    ``BackgroundTasks.add_task`` calls instead, which is the more
+    direct invariant.
+    """
+    from fastapi import BackgroundTasks
+
+    client, _ = _make_app(tmp_path)
+    payload = {
+        "email": "noemail-dup@example.com",
+        "name": "Dup",
+        "password": "longenoughpassword",
+    }
+    first = client.post("/auth/signup", json=payload)
+    assert first.status_code == 201
+    assert first.json()["email_sent"] is False
+
+    # Spy on BackgroundTasks.add_task for the duplicate request only.
+    add_task_calls: list[object] = []
+    real_add_task = BackgroundTasks.add_task
+
+    def tracking_add_task(self, func, *args, **kwargs):
+        add_task_calls.append(func)
+        return real_add_task(self, func, *args, **kwargs)
+
+    import pytest as _pytest
+
+    monkeypatch = _pytest.MonkeyPatch()
+    try:
+        monkeypatch.setattr(BackgroundTasks, "add_task", tracking_add_task)
+        second = client.post("/auth/signup", json=payload)
+    finally:
+        monkeypatch.undo()
+    assert second.status_code == 201
+    assert second.json()["email_sent"] is False
+
+    # No background dispatch fired — no-email mode means no resend.
+    assert add_task_calls == [], (
+        f"no-email mode duplicate signup queued a background send: "
+        f"{add_task_calls}"
+    )
+
+
 def test_duplicate_signup_in_no_email_mode_matches_fresh_email_sent_flag(
     tmp_path: Path,
 ) -> None:
