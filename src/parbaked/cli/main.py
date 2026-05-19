@@ -87,6 +87,55 @@ def _render_template(content: str, app_name: str) -> str:
     )
 
 
+def _scaffold_into(target: Path, name: str) -> None:
+    """Render the starter templates into ``target`` with ``name`` baked in.
+
+    Walks ``_starter_templates_dir()``, renaming files per the suffix and
+    explicit-rename maps, and calls :func:`_render_template` on each file so
+    ``{{APP_NAME}}`` / ``{{PARBAKED_VERSION}}`` placeholders resolve. The
+    caller is responsible for everything around the walk — validating ``name``,
+    deciding whether ``target`` already exists, creating ``target`` itself,
+    printing banners, and any post-scaffold work (deploy wizard, ``uv sync``).
+
+    Extracted so the MCP ``tool_scaffold`` path and the CLI ``new`` command
+    share one implementation of the walk (#188 item 3). Previously each had
+    its own near-identical copy.
+    """
+    src = _starter_templates_dir()
+
+    # ``rename_map`` strips the ``.tpl`` suffix from every templated file by
+    # default; ``renamed_files`` overrides that for the handful of files where
+    # the on-disk name differs from a simple suffix strip (``gitignore.tpl`` →
+    # ``.gitignore``, etc.) because git, pip, and toml parsers all key off
+    # the exact filename.
+    rename_map = {".tpl": ""}
+    renamed_files = {
+        "gitignore.tpl": ".gitignore",
+        "pyproject.toml.tpl": "pyproject.toml",
+        "parbaked.toml.tpl": "parbaked.toml",
+    }
+
+    for src_path in src.rglob("*"):
+        if src_path.is_dir():
+            continue
+        rel = src_path.relative_to(src)
+
+        # Explicit renames first
+        if rel.name in renamed_files:
+            out_rel = rel.parent / renamed_files[rel.name]
+        else:
+            # Generic .tpl stripping
+            out_name = rel.name
+            for old, new in rename_map.items():
+                if out_name.endswith(old):
+                    out_name = out_name[: -len(old)] + new
+            out_rel = rel.parent / out_name
+
+        out_path = target / out_rel
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(_render_template(src_path.read_text(), name))
+
+
 def _bootstrap_project_venv(target: Path) -> None:
     """Run ``uv sync`` in the freshly-scaffolded project so the first
     ``parbaked dev`` is instant and pins exactly the parbaked the CLI
@@ -250,36 +299,8 @@ def new(
         shutil.rmtree(target)
     target.mkdir(parents=True)
 
-    # Walk the templates, rendering and renaming as we go.
-    rename_map = {".tpl": ""}  # strip .tpl suffix
-    renamed_files = {
-        "gitignore.tpl": ".gitignore",
-        "pyproject.toml.tpl": "pyproject.toml",
-        "parbaked.toml.tpl": "parbaked.toml",
-    }
-
-    for src_path in src.rglob("*"):
-        if src_path.is_dir():
-            continue
-        rel = src_path.relative_to(src)
-
-        # Explicit renames first
-        if rel.name in renamed_files:
-            out_rel = rel.parent / renamed_files[rel.name]
-        else:
-            # Generic .tpl stripping
-            out_name = rel.name
-            for old, new in rename_map.items():
-                if out_name.endswith(old):
-                    out_name = out_name[: -len(old)] + new
-            out_rel = rel.parent / out_name
-
-        out_path = target / out_rel
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-
-        content = src_path.read_text()
-        rendered = _render_template(content, name)
-        out_path.write_text(rendered)
+    # Template walk (#188 item 3) — shared with mcp.tool_scaffold.
+    _scaffold_into(target, name)
 
     typer.echo(f"✓ created {target}")
 
