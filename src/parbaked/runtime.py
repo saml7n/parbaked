@@ -429,7 +429,15 @@ _BACKEND_PREFIXES = ("/auth/", "/api/", "/webhooks/")
 #: before the SPA mount in normal operation — this guard is a
 #: belt-and-suspenders so even if a future refactor reorders mounts the
 #: fallback can't silently hand back ``index.html`` for it.
-_BACKEND_EXACT = frozenset({"/health"})
+#:
+#: The bare ``/auth``, ``/api``, ``/webhooks`` entries close the
+#: trailing-slash gap (#357): the prefix tuple above only catches
+#: ``/auth/`` (with slash), so a bare ``GET /auth`` would fall through
+#: to the SPA and return 200 HTML — the same JSON-consumer-corruption
+#: bug #331 fixed for typo'd subpaths, just at the segment boundary.
+#: Lookalikes like ``/apidocs`` / ``/authentic`` are NOT matched because
+#: they're neither exact-equal nor under the trailing-slash prefix.
+_BACKEND_EXACT = frozenset({"/health", "/auth", "/api", "/webhooks"})
 
 
 def _autoload_consumer_models() -> list[str]:
