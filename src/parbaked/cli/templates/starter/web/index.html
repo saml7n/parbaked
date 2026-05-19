@@ -332,8 +332,17 @@ $('forgot-link').addEventListener('click', (e) => {
 // Back-to-sign-in is the escape hatch for a stale tab: drops the user
 // on the anon view with the login tab active so they can re-enter the
 // flow without a browser reload.
-$('pending-refresh').addEventListener('click', () => {
-  refresh();
+$('pending-refresh').addEventListener('click', async () => {
+  // Mirror the login/signup/forgot-password handlers in this file:
+  // any failed fetch (network down, CORS) is caught so the user sees
+  // no console-only error. The button is informational — silent
+  // best-effort on failure is the right shape here (#296 Devin).
+  try {
+    await refresh();
+  } catch {
+    // Intentionally swallow: refresh() is best-effort; a transient
+    // network blip shouldn't surface as an unhandled-rejection.
+  }
 });
 $('pending-back').addEventListener('click', (e) => {
   e.preventDefault();
