@@ -22,6 +22,7 @@ from parbaked.auth.models import User, UserStatus
 from parbaked.auth.service import (
     VerifyOutcome,
     authenticate_user,
+    request_password_reset,
     signup_user,
     verify_email,
 )
@@ -365,3 +366,56 @@ def test_authenticate_user_pending_and_rejected_share_generic_message(pb) -> Non
         )
     assert exc_info.value.status_code == 403
     assert exc_info.value.detail == "Account not active"
+
+
+# -------------------- request_password_reset --------------------
+
+
+def test_request_password_reset_returns_true_in_email_mode(pb) -> None:
+    instance, config = pb
+    _signup_and_approve(pb, "fp@example.com")
+    with Session(instance.engine) as s:
+        email_enabled = request_password_reset(
+            "fp@example.com",
+            session=s, config=config, email_transport=instance.email,
+            templates=Templates(), reset_url_prefix="/auth",
+        )
+    assert email_enabled is True
+
+
+def test_request_password_reset_unknown_email_silently_returns_true(pb) -> None:
+    """No-enumeration invariant: unknown emails return the same shape as known ones."""
+    instance, config = pb
+    with Session(instance.engine) as s:
+        email_enabled = request_password_reset(
+            "ghost@example.com",
+            session=s, config=config, email_transport=instance.email,
+            templates=Templates(), reset_url_prefix="/auth",
+        )
+    assert email_enabled is True
+
+
+def test_request_password_reset_returns_false_in_no_email_mode(tmp_path: Path) -> None:
+    config = ParbakedConfig(
+        app_url="http://testserver",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+    )
+    instance = Parbaked(
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        admin_password="testadminpass",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    SQLModel.metadata.create_all(instance.engine)
+    assert config.email_enabled is False
+
+    with Session(instance.engine) as s:
+        email_enabled = request_password_reset(
+            "any@example.com",
+            session=s, config=config, email_transport=instance.email,
+            templates=Templates(), reset_url_prefix="/auth",
+        )
+    assert email_enabled is False

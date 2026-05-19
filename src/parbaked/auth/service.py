@@ -30,6 +30,7 @@ from parbaked.auth.passwords import hash_password, verify_password
 from parbaked.auth.tokens import (
     InvalidVerifyToken,
     create_approval_token,
+    create_password_reset_token,
     create_verify_token,
     verify_verify_token,
 )
@@ -547,3 +548,65 @@ def authenticate_user(
     token = create_jwt(user.id, config)
     log_event("login.success", user_id=str(user.id), email=user.email, ip=ip)
     return token, user
+
+
+def request_password_reset(
+    email: str,
+    *,
+    session: Session,
+    config: ParbakedConfig,
+    email_transport: EmailTransport,
+    templates: Templates,
+    reset_url_prefix: str,
+    ip: str | None = None,
+) -> bool:
+    """Send a password-reset email if the address is registered. Returns
+    ``email_enabled`` — True in normal mode, False in dashboard-only mode.
+
+    Always returns successfully (no exception) regardless of whether the
+    address exists, so the endpoint can't be used to discover which
+    addresses are registered. The audit log records the precise reason
+    (no_email_configured / unknown_email / sent) — that's where the
+    admin sees what actually happened.
+
+    In dashboard-only mode (#74) the function is a no-op for sending
+    purposes; the boolean lets the caller (HTTP route / CLI) surface
+    "ask your admin for a reset link" instead of lying about an inbox.
+    """
+    if not config.email_enabled:
+        # Dashboard-only mode (#74). No transport configured — the
+        # endpoint still pretends success to preserve the no-enumeration
+        # invariant, but the boolean lets the front-end surface the
+        # "ask your admin for a reset link" message instead of
+        # "check your inbox" gaslighting.
+        log_event(
+            "password_reset.request",
+            email=email,
+            ip=ip,
+            success=False,
+            extra={"reason": "no_email_configured"},
+        )
+        return False
+
+    # Case-insensitive lookup — signup stores lower-cased (#164).
+    user = session.exec(select(User).where(User.email == email.lower())).first()
+    if user is None:
+        log_event(
+            "password_reset.request",
+            email=email,
+            ip=ip,
+            success=False,
+            extra={"reason": "unknown_email"},
+        )
+        return True
+
+    reset_token = create_password_reset_token(user.id, user.password_hash, config)
+    reset_url = f"{config.app_url.rstrip('/')}{reset_url_prefix}/reset/{reset_token}"
+    safe_send(email_transport, templates.password_reset(user, reset_url, config))
+    log_event(
+        "password_reset.request",
+        user_id=str(user.id),
+        email=user.email,
+        ip=ip,
+    )
+    return True

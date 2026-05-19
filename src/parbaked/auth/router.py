@@ -21,7 +21,7 @@ from fastapi import (
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from slowapi import Limiter
-from sqlmodel import Session, select
+from sqlmodel import Session
 
 from parbaked._clientip import client_ip
 from parbaked._form_css import _FORM_CSS
@@ -33,14 +33,13 @@ from parbaked.auth.service import (
     approve_user,
     authenticate_user,
     reject_user,
-    safe_send,
+    request_password_reset,
     signup_user,
     verify_email,
 )
 from parbaked.auth.tokens import (
     InvalidApprovalToken,
     InvalidPasswordResetToken,
-    create_password_reset_token,
     verify_approval_token,
     verify_password_reset_token,
 )
@@ -546,49 +545,14 @@ def build_auth_router(
         body: ForgotPasswordRequest,
         session: Session = Depends(get_session),
     ) -> ForgotPasswordResponse:
-        # Always return 202 regardless of whether the email exists, so the
-        # endpoint can't be used to discover which addresses are registered.
-        ip = client_ip(request, config)
-
-        if not config.email_enabled:
-            # Dashboard-only mode (#74). No transport configured — the
-            # endpoint still returns 202 to preserve the no-enumeration
-            # invariant, but the boolean lets the front-end surface the
-            # "ask your admin for a reset link" message instead of
-            # "check your inbox" gaslighting.
-            log_event(
-                "password_reset.request",
-                email=body.email,
-                ip=ip,
-                success=False,
-                extra={"reason": "no_email_configured"},
-            )
-            return ForgotPasswordResponse(email_enabled=False)
-
-        # Case-insensitive lookup — signup stores lower-cased (#164).
-        user = session.exec(
-            select(User).where(User.email == body.email.lower())
-        ).first()
-        if user is None:
-            log_event(
-                "password_reset.request",
-                email=body.email,
-                ip=ip,
-                success=False,
-                extra={"reason": "unknown_email"},
-            )
-            return ForgotPasswordResponse()
-
-        reset_token = create_password_reset_token(user.id, user.password_hash, config)
-        reset_url = f"{config.app_url.rstrip('/')}{prefix}/reset/{reset_token}"
-        safe_send(email, templates.password_reset(user, reset_url, config))
-        log_event(
-            "password_reset.request",
-            user_id=str(user.id),
-            email=user.email,
-            ip=ip,
+        email_enabled = request_password_reset(
+            body.email,
+            session=session, config=config, email_transport=email,
+            templates=templates,
+            reset_url_prefix=prefix,
+            ip=client_ip(request, config),
         )
-        return ForgotPasswordResponse()
+        return ForgotPasswordResponse(email_enabled=email_enabled)
 
     # ----- reset form (GET) -----------------------------------------
     @router.get("/reset/{token}", response_class=HTMLResponse)

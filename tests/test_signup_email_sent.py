@@ -126,7 +126,7 @@ def test_signup_queues_verify_email_via_background_tasks(
     """
     from fastapi import BackgroundTasks
 
-    from parbaked.auth import router as router_module
+    from parbaked.auth import service as service_module
 
     add_task_calls: list[tuple[object, tuple, dict]] = []
     real_add_task = BackgroundTasks.add_task
@@ -145,7 +145,7 @@ def test_signup_queues_verify_email_via_background_tasks(
     assert r.status_code == 201, r.text
 
     safe_send_dispatches = [
-        c for c in add_task_calls if c[0] is router_module.safe_send
+        c for c in add_task_calls if c[0] is service_module.safe_send
     ]
     assert len(safe_send_dispatches) == 1, (
         f"verify-email send must be queued via BackgroundTasks. "
