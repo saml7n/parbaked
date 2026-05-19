@@ -9,6 +9,9 @@ Useful when:
 
 from __future__ import annotations
 
+import json as _json
+import sys as _sys
+
 import typer
 from rich.markup import escape as _rich_escape
 from rich.table import Table
@@ -41,12 +44,50 @@ def _find_user(session, email: str) -> User:
 
 
 @users_app.command("list")
-def list_users() -> None:
-    """Print every user with status + verification + signup time."""
+def list_users(
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit the same JSON structure the MCP `users_list` tool returns.",
+    ),
+) -> None:
+    """Print every user with status + verification + signup time.
+
+    Default output is a rich table. ``--json`` emits the exact list of
+    user dicts the MCP ``tool_users_list`` returns (id, email, name,
+    status, email_verified, created_at) so shell pipelines and agents
+    that don't speak MCP get the same structural data — pipe through
+    ``jq``. ANSI styling is suppressed in JSON mode.
+    """
     from parbaked.operations.users import list_users as _list_users
 
     session = next(open_session())
     rows = _list_users(session)
+    if as_json:
+        # Match ``tool_users_list``'s envelope shape exactly:
+        # ``{"ok": true, "users": [...]}`` — same key, same per-row
+        # field names, same value types. The CLI and MCP surfaces are
+        # byte-for-byte interchangeable so a consumer's ``jq`` query
+        # works against either. Use ``print`` rather than
+        # ``console.print`` so rich's terminal-width line-wrapping
+        # doesn't insert newlines mid-string and break
+        # ``parbaked users list --json | jq`` on narrow terminals / CI.
+        payload = {
+            "ok": True,
+            "users": [
+                {
+                    "id": str(u.id),
+                    "email": u.email,
+                    "name": u.name,
+                    "status": u.status.value,
+                    "email_verified": u.email_verified_at is not None,
+                    "created_at": u.created_at.isoformat(),
+                }
+                for u in rows
+            ],
+        }
+        print(_json.dumps(payload, indent=2))
+        return
     if not rows:
         info("(no users yet)")
         return
@@ -96,9 +137,69 @@ def list_users() -> None:
 
 
 @users_app.command("show")
-def show_user(email: str = typer.Argument(..., help="Email of the user to look up")) -> None:
-    """Print full details for a single user."""
+def show_user(
+    email: str = typer.Argument(..., help="Email of the user to look up"),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit the same JSON structure the MCP `users_show` tool returns.",
+    ),
+) -> None:
+    """Print full details for a single user.
+
+    Default output is human-readable key/value rows. ``--json`` emits
+    the exact dict the MCP ``tool_users_show`` returns — same field
+    names, same value types — so the two surfaces are interchangeable.
+    On user-not-found ``--json`` writes the same envelope shape the MCP
+    ``tool_users_show`` does on error
+    (``{"ok": false, "error": "no user with email <x>"}``) to stderr
+    with exit 1, keeping stdout empty so
+    ``parbaked users show X --json | jq`` doesn't parse human prose by
+    accident. A consumer branching on ``payload["ok"]`` works against
+    both surfaces.
+    """
     session = next(open_session())
+    # In --json mode we must NOT let _find_user's rich ✗-prefixed
+    # stderr leak — replace the human error with a JSON object on
+    # stderr and exit 1, matching ``tool_users_show``'s error envelope
+    # (`{"ok": false, "error": "no user with email ..."}`).
+    if as_json:
+        user = session.exec(select(User).where(User.email == email.lower())).first()
+        if user is None:
+            print(
+                _json.dumps({"ok": False, "error": f"no user with email {email}"}),
+                file=_sys.stderr,
+            )
+            raise typer.Exit(1)
+        payload = {
+            "ok": True,
+            "user": {
+                "id": str(user.id),
+                "email": user.email,
+                "name": user.name,
+                "status": user.status.value,
+                "email_verified": user.email_verified_at is not None,
+                "email_verified_at": (
+                    user.email_verified_at.isoformat()
+                    if user.email_verified_at is not None
+                    else None
+                ),
+                "created_at": user.created_at.isoformat(),
+                "approved_at": (
+                    user.approved_at.isoformat()
+                    if user.approved_at is not None
+                    else None
+                ),
+                "revoked_at": (
+                    user.revoked_at.isoformat()
+                    if user.revoked_at is not None
+                    else None
+                ),
+            },
+        }
+        print(_json.dumps(payload, indent=2))
+        return
+
     user = _find_user(session, email)
     # Plain key/value rows — the value can be a user-supplied display
     # name with rich-markup-looking characters, so disable markup parsing
