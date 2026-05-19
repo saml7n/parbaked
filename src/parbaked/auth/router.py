@@ -25,12 +25,17 @@ from parbaked._form_css import _FORM_CSS
 from parbaked.auth.deps import make_current_user
 from parbaked.auth.models import User, UserStatus
 from parbaked.auth.service import (
+    EmailChangeCompleteOutcome,
+    EmailChangeOutcome,
     ResetOutcome,
     VerifyOutcome,
     approve_user,
     authenticate_user,
+    complete_email_change,
     complete_password_reset,
+    delete_user,
     reject_user,
+    request_email_change,
     request_password_reset,
     signup_user,
     user_from_unverified_token,
@@ -140,6 +145,28 @@ class UserPublic(BaseModel):
 class LoginResponse(BaseModel):
     token: str
     user: UserPublic
+
+
+class ChangeEmailRequest(BaseModel):
+    """Body for ``POST /auth/me/email`` (#275).
+
+    Validates the address format + length up-front so the service layer
+    never sees a bad shape. Same 254-char cap as signup / forgot-password
+    so an attacker can't slip a multi-KB address past the endpoint.
+    """
+
+    new_email: EmailStr = Field(max_length=254)
+
+
+class ChangeEmailResponse(BaseModel):
+    """Response for ``POST /auth/me/email`` (#275).
+
+    Returned with status 202 — the change isn't applied until the user
+    clicks the verify link sent to the new address.
+    """
+
+    status: str = "verify_sent"
+    new_email: EmailStr
 
 
 class ForgotPasswordRequest(BaseModel):
@@ -616,5 +643,136 @@ def build_auth_router(
     )
     def me(user: User = Depends(current_user)) -> UserPublic:
         return UserPublic(id=str(user.id), email=user.email, name=user.name, status=user.status)
+
+    # ----- delete me (GDPR Article 17 right-to-erasure, #275) -------
+    @router.delete(
+        "/me",
+        status_code=status.HTTP_204_NO_CONTENT,
+        responses={
+            status.HTTP_401_UNAUTHORIZED: _UNAUTHORIZED_RESPONSE,
+        },
+    )
+    def delete_me(
+        request: Request,
+        user: User = Depends(current_user),
+        session: Session = Depends(get_session),
+    ) -> Response:
+        delete_user(
+            user,
+            session=session,
+            config=config,
+            hooks=hooks,
+            ip=client_ip(request, config),
+        )
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    # ----- change me/email (GDPR Article 16 rectification, #275) ----
+    @router.post(
+        "/me/email",
+        response_model=ChangeEmailResponse,
+        status_code=status.HTTP_202_ACCEPTED,
+        responses={
+            status.HTTP_400_BAD_REQUEST: {
+                "description": "new_email matches the user's current email — no change needed.",
+                "model": ErrorResponse,
+            },
+            status.HTTP_401_UNAUTHORIZED: _UNAUTHORIZED_RESPONSE,
+            status.HTTP_409_CONFLICT: {
+                "description": "Another user already owns this email.",
+                "model": ErrorResponse,
+            },
+        },
+    )
+    def change_email(
+        request: Request,
+        response: Response,  # noqa: ARG001 — slowapi compatibility (rate limit hooks)
+        body: ChangeEmailRequest,
+        background_tasks: BackgroundTasks,
+        user: User = Depends(current_user),
+        session: Session = Depends(get_session),
+    ) -> ChangeEmailResponse:
+        # FastAPI raises HTTPException directly so the OpenAPI 409 / 400
+        # branches are reachable from the schema.
+        from fastapi import HTTPException
+
+        outcome, send_verify = request_email_change(
+            user, body.new_email,
+            session=session, config=config,
+            email_transport=email, templates=templates,
+            change_url_prefix=prefix,
+            ip=client_ip(request, config),
+        )
+        if outcome is EmailChangeOutcome.same_email:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="That's already your email.",
+            )
+        if outcome is EmailChangeOutcome.conflict:
+            # Same shape as signup's duplicate-email defence isn't appropriate
+            # here: the user is already authenticated, so there's no
+            # enumeration risk — they'd see a 409 from the unique constraint
+            # eventually anyway. Surface it cleanly.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="That email is already in use.",
+            )
+        # outcome is EmailChangeOutcome.sent — dispatch the verify email
+        # via BackgroundTasks so the 202 returns before the Resend HTTP
+        # call (same pattern as the signup verify dispatch, #261 item 2).
+        if send_verify is not None:
+            background_tasks.add_task(send_verify)
+        return ChangeEmailResponse(new_email=body.new_email)
+
+    # ----- verify email-change (#275) ------------------------------
+    @router.get("/me/email/verify/{token}", response_class=HTMLResponse)
+    def verify_email_change(
+        request: Request,
+        token: str,
+        session: Session = Depends(get_session),
+    ) -> HTMLResponse:
+        outcome, user = complete_email_change(
+            token,
+            session=session, config=config,
+            email_transport=email, templates=templates,
+            ip=client_ip(request, config),
+        )
+        if outcome is EmailChangeCompleteOutcome.invalid_token:
+            return _err_page(
+                "Link invalid or expired",
+                "Request a new email-change verification and try again.",
+                status_code=400,
+            )
+        if outcome is EmailChangeCompleteOutcome.user_not_found:
+            return _err_page(
+                "User no longer exists",
+                "The account may have been deleted.",
+                status_code=404,
+            )
+        # Service contract: changed / already_completed / conflict
+        # always carry a non-None user. Guard with an explicit check
+        # instead of an assert that ``python -O`` would strip (#261 item 3).
+        if user is None:
+            raise RuntimeError(
+                f"complete_email_change returned {outcome!r} without a user — "
+                "service contract violated"
+            )
+        if outcome is EmailChangeCompleteOutcome.already_completed:
+            return _err_page(
+                "Already done",
+                f"Your email is already {user.email}.",
+                status_code=400,
+            )
+        if outcome is EmailChangeCompleteOutcome.conflict:
+            return _err_page(
+                "Email no longer available",
+                "Another account claimed that address before you confirmed. "
+                "Request a different new email.",
+                status_code=409,
+            )
+        return _ok_page(
+            "Email updated",
+            f"Your account email is now {user.email}. Sign in again to "
+            "continue — your previous session has been revoked.",
+        )
 
     return router

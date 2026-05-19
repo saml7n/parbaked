@@ -63,10 +63,21 @@ class Hooks:
     on_reject: UserCallback | None = None
     """Fires when admin rejects (status=rejected). Same triggers as on_approve."""
 
+    on_delete: UserCallback | None = None
+    """Fires after a user self-deletes via DELETE /auth/me (#275, GDPR Article 17).
+
+    The passed-in :class:`User` is the **scrubbed** row: ``email`` is the
+    ``deleted-{uuid}@parbaked.invalid`` sentinel, ``name`` is empty,
+    ``password_hash`` is poisoned, ``status`` is ``rejected``, and
+    ``revoked_at`` is set. The UUID stays stable so consumer code can
+    cascade-delete (or anonymize) its own rows keyed on ``users.id``.
+    parbaked never touches consumer tables — wiring the cascade is your
+    responsibility (see AGENTS.md "GDPR account self-service")."""
+
     def fire(self, event: str, user: User) -> None:
         """Invoke the named hook if present. Swallows + logs exceptions.
 
-        ``event`` is one of "signup", "verify", "approve", "reject".
+        ``event`` is one of "signup", "verify", "approve", "reject", "delete".
         """
         hook = getattr(self, f"on_{event}", None)
         if hook is None:

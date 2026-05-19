@@ -55,6 +55,44 @@ class Note(SQLModel, table=True):
 
 **Tables defined inside route files won't be created automatically.** `create_app()` runs `create_all` *before* route discovery (so the kernel's auth router has its `users` table ready when imports happen). Declaring `class Foo(SQLModel, table=True)` inside `routes/foo.py` will leave the table un-created and the first query will hit `no such table`. Keep table definitions in `models.py` and import them from route files (`from models import Foo`).
 
+## GDPR account self-service
+
+`DELETE /auth/me` (Article 17, right to erasure) and `POST /auth/me/email` + `GET /auth/me/email/verify/{token}` (Article 16, right to rectification) are exposed unconditionally — every parbaked deployment is one EU user away from needing them.
+
+`DELETE /auth/me` **soft-deletes** the parbaked-owned `users` row. The UUID stays so foreign keys onto `users.id` from consumer tables don't orphan; everything else is scrubbed:
+
+| Column | After |
+|---|---|
+| `email` | `deleted-{uuid}@parbaked.invalid` |
+| `name` | `""` |
+| `password_hash` | `"!deleted!"` (bcrypt rejects non-2b hashes, so no password verifies) |
+| `status` | `rejected` |
+| `revoked_at` | `now()` (kills outstanding JWTs) |
+
+> **Consumer table responsibility.** `DELETE /auth/me` scrubs the parbaked-owned `users` row. Your tables keyed on `users.id` are your responsibility. Register an `on_delete` hook to cascade-delete (or anonymize) your own rows, or run a cascade DELETE in your own handler. parbaked never touches your tables.
+
+```python
+# main.py / wherever you wire create_app
+from parbaked.runtime import create_app
+from sqlmodel import Session, select
+from models import Note  # your per-user table
+
+
+def on_delete(user):
+    # Same engine the auth router uses — see "Wiring a per-user table".
+    from parbaked.runtime import _get_active
+    pb = _get_active()
+    with Session(pb.engine) as session:
+        for note in session.exec(select(Note).where(Note.user_id == user.id)).all():
+            session.delete(note)
+        session.commit()
+
+
+app = create_app(on_delete=on_delete)
+```
+
+`POST /auth/me/email` mints a verify link bound to (user_id, new_email, password_hash fingerprint) and **emails it to the new address** — GDPR-correct flow: prove you can read the destination inbox before parbaked moves the account onto it. The current email is unchanged until the user clicks through. Clicking the verify link swaps the email, revokes outstanding JWTs, and sends a courtesy "your email was changed" notice to the old address.
+
 ## Single-instance contract
 
 parbaked is built for **one process, one machine**. Scaling horizontally (`uvicorn --workers 4`, fly machines scaled to 2, k8s replicas) breaks auth in surprising ways. The places that assume single-instance:
@@ -79,6 +117,9 @@ The kernel runtime mounts these without you doing anything:
 - `GET /auth/approve/{token}` / `GET /auth/reject/{token}` — admin magic links from the approval email.
 - `POST /auth/forgot-password` — always 202 (no email enumeration); emails a reset link if the address is on file.
 - `GET /auth/reset/{token}` / `POST /auth/reset/{token}` — set a new password; token bound to current `password_hash` so it's single-use.
+- `DELETE /auth/me` — soft-delete the current user (GDPR Article 17, #275). Returns 204. Scrubs the parbaked-owned `users` row (`email`, `name`, `password_hash`), flips `status` to `rejected`, sets `revoked_at` so outstanding JWTs are killed. The row stays so foreign keys onto `users.id` from consumer tables don't orphan. Audit event `user.deleted` fires; an optional `on_delete` hook fires after with the scrubbed user (see "GDPR account self-service" below).
+- `POST /auth/me/email` — request an email change (GDPR Article 16, #275). Returns 202. Mints a verify link bound to the user's current `password_hash`, sends it to the **new** address (prove inbox access before we move), and returns. The current email doesn't change until the user clicks through. 409 if another user owns the address; 400 if the new email matches the user's current one.
+- `GET /auth/me/email/verify/{token}` — landing route for the email-change verify link. Swaps the user's email to the new address, revokes outstanding JWTs, sends a courtesy notice to the **old** address. Audit event `user.email_changed` records both addresses.
 - `GET /auth/admin/login` / `POST /auth/admin/login` — admin sign-in form. Per-mode: in **email mode** (`PARBAKED_ADMIN_EMAIL` set) the form asks for the admin email and submitting the matching address sends a 15-minute magic link to that inbox. In **no-email mode** the form asks for the shared `PARBAKED_ADMIN_PASSWORD`. Either way a signed HttpOnly session cookie (12h) is set on success.
 - `GET /auth/admin/signin/{token}` — landing route for the email-mode magic link; verifies the token, sets the session cookie, redirects to `/auth/admin`.
 - `GET /auth/admin` — pending / active / rejected dashboard, gated by the admin cookie. Includes Suspend / Restore buttons.

@@ -9,6 +9,26 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ## [Unreleased]
 
+### Added
+- `DELETE /auth/me` — soft-delete the current user (GDPR Article 17,
+  right to erasure). Scrubs the parbaked-owned `users` row (`email` →
+  `deleted-{uuid}@parbaked.invalid`, `name` → `""`, `password_hash` →
+  poisoned), flips `status` to `rejected`, sets `revoked_at` so
+  outstanding JWTs are killed. UUID is preserved so consumer tables
+  keyed on `users.id` don't orphan. New `on_delete: UserCallback` hook
+  on `Hooks` / `create_app` for consumers to cascade their own tables.
+  Emits a `user.deleted` audit event. See `AGENTS.md` "GDPR account
+  self-service" for the consumer-table contract. Closes #275.
+- `POST /auth/me/email` + `GET /auth/me/email/verify/{token}` — change
+  the authenticated user's email (GDPR Article 16, right to
+  rectification). Mints a verify link bound to the user's current
+  `password_hash`, sends it to the **new** address (GDPR-correct: prove
+  inbox access before we move the account), and only swaps on click.
+  On verify the old email gets a courtesy "your email was changed"
+  notice and outstanding JWTs are revoked. Audit events
+  `user.email_change.request`, `user.email_change.fail`,
+  `user.email_changed`. Closes #275.
+
 ### Security
 - `/auth/signup` and `POST /auth/reset/{token}` reject passwords whose
   UTF-8 encoding exceeds 72 bytes (bcrypt's hard input cap) with HTTP
