@@ -46,6 +46,7 @@ from parbaked.exceptions import (
     ParbakedError,
 )
 from parbaked.runtime import create_app, current_user, get_session
+from parbaked.webhook import verify_hmac, webhook
 
 __all__ = [
     "BackgroundTasks",
@@ -59,6 +60,8 @@ __all__ = [
     "current_user",
     "eject",
     "get_session",
+    "verify_hmac",
+    "webhook",
 ]
 
 #: Dotted paths to the **Test API** — stable for tests, but **not** part

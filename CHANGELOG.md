@@ -91,6 +91,13 @@ intermediate tag). Highlights:
   null or a stale pre-reject value). Closes #220.
 
 ### Added
+- New `parbaked.webhook(secret_env, signature_header, ...)` route
+  decorator + `parbaked.verify_hmac(...)` helper for HMAC-verified
+  service-to-service callbacks (GitHub, Stripe, Twilio, …). Constant-time
+  compare via stdlib `hmac.compare_digest`, optional replay-window check,
+  401-on-mismatch with `{"detail": "invalid signature"}`. Handlers go in
+  `routes/webhooks/` by convention (e.g. `routes/webhooks/github.py` →
+  `/webhooks/github`). No external crypto dependency. Closes #273.
 - `parbaked.email` logger now emits a one-shot `INFO` line on boot
   whenever Resend is the active transport
   (`Resend transport active, sending from <addr>`). The banner already
