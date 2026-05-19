@@ -36,7 +36,7 @@ def make_current_user(
     Raises 403 if the user exists but isn't ``active``.
     """
 
-    async def _current_user(
+    def _current_user(
         creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
         session: Session = Depends(get_session),
     ) -> User:
