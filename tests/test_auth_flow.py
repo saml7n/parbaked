@@ -739,9 +739,11 @@ def test_unknown_email_login_still_runs_bcrypt(client, monkeypatch) -> None:
         json={"email": "ghost@example.com", "password": "anylongpassword"},
     )
     assert r.status_code == 401
-    # verify_password must have been called once, against the module-level
-    # dummy hash — NOT skipped because the user lookup returned None.
+    # verify_password must have been called once, against the lazy-init dummy
+    # hash — NOT skipped because the user lookup returned None. The hash is
+    # produced on demand by ``_dummy_password_hash()`` (#261) rather than at
+    # module import, so CLI invocations don't pay the bcrypt cost.
     assert len(calls) == 1, f"expected exactly one verify_password call, got {calls}"
     password_arg, hash_arg = calls[0]
     assert password_arg == "anylongpassword"
-    assert hash_arg == auth_service._DUMMY_PASSWORD_HASH
+    assert hash_arg == auth_service._dummy_password_hash()

@@ -15,6 +15,7 @@ exceptions just carry the status / detail consistently across surfaces.
 from __future__ import annotations
 
 import enum
+import functools
 import logging
 import secrets as _secrets
 from datetime import UTC, datetime
@@ -61,9 +62,16 @@ _BCRYPT_MAX_BYTES = 72
 # isn't registered. Without this, the "unknown user" branch returns in <1ms
 # while the "known user, wrong password" branch spends ~100ms in bcrypt — an
 # attacker can probe /auth/login to enumerate which emails have accounts (#133).
-# Generating once at module import keeps the bcrypt cost constant across both
-# paths; doing it per-request would add a second hash and shift the timing back.
-_DUMMY_PASSWORD_HASH = bcrypt.hashpw(b"x", bcrypt.gensalt()).decode()
+#
+# Lazy-initialised via ``functools.cache`` so the ~100ms bcrypt cost is paid
+# at most once per process AND only on the first call site that needs it
+# (the first /auth/login against an unknown email). Eager module-level
+# computation taxed every CLI invocation — ``parbaked --help`` imports
+# :mod:`parbaked.cli.users` which imports this module, so the dummy hash
+# fired even when no auth flow ran (#261).
+@functools.cache
+def _dummy_password_hash() -> str:
+    return bcrypt.hashpw(b"x", bcrypt.gensalt()).decode()
 
 
 def _reject_if_too_long_for_bcrypt(password: str) -> None:
@@ -525,7 +533,7 @@ def authenticate_user(
     # path — otherwise a timing side channel reveals which emails are
     # registered (#133).
     if user is None:
-        verify_password(password, _DUMMY_PASSWORD_HASH)  # constant-time burn
+        verify_password(password, _dummy_password_hash())  # constant-time burn
         log_event(
             "login.fail",
             email=email,
