@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlmodel import Session
 
 from parbaked import ParbakedConfig
 from parbaked.app import Parbaked
@@ -204,8 +205,8 @@ def test_signin_url_is_single_audience(email_mode_app) -> None:
 
     _, pb, _ = email_mode_app
     session_token = create_admin_session_token(pb.config, ttl_hours=12)
-    with pytest.raises(InvalidAdminSigninToken):
-        verify_admin_signin_token(session_token, pb.config)
+    with Session(pb.engine) as s, pytest.raises(InvalidAdminSigninToken):
+        verify_admin_signin_token(session_token, pb.config, s)
 
 
 def test_signin_garbled_token_is_rejected_with_400(email_mode_app) -> None:
@@ -224,7 +225,8 @@ def test_signin_expired_token_is_rejected(email_mode_app) -> None:
     client, pb, _ = email_mode_app
     # 0-minute TTL → expired the instant it's signed (pyjwt's default
     # leeway is 0 so even a sub-second pause is enough).
-    token = create_admin_signin_token(pb.config, ttl_minutes=0)
+    with Session(pb.engine) as s:
+        token = create_admin_signin_token(pb.config, s, ttl_minutes=0)
     time.sleep(0.01)
     r = client.get(f"/auth/admin/signin/{token}", follow_redirects=False)
     assert r.status_code == 400

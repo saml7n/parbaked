@@ -15,11 +15,14 @@ approval link can never verify an email, and so on.
 
 from __future__ import annotations
 
+import secrets as _secrets
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import UUID, uuid4
 
 import jwt
+from sqlalchemy import text
+from sqlmodel import Session
 
 from parbaked.config import ParbakedConfig
 
@@ -186,19 +189,85 @@ def verify_admin_session_token(token: str, config: ParbakedConfig) -> dict:
         raise InvalidAdminSession(str(exc)) from exc
 
 
+def _fresh_admin_signin_nonce() -> str:
+    """Cryptographically random nonce for the admin signin row (#205).
+
+    32 bytes of urlsafe base64 → ~43 chars of entropy. Plenty for a
+    single-row table that rotates on every successful signin.
+    """
+    return _secrets.token_urlsafe(32)
+
+
+def _load_or_seed_admin_signin_nonce(session: Session) -> str:
+    """Return the current admin-signin nonce, seeding the row if missing (#205).
+
+    The runtime path that mints magic links can run before the migration
+    that plants the row has had a chance to run on this DB: fresh DBs
+    skip migrations entirely (``SQLModel.metadata.create_all`` makes an
+    empty table and the runner stamps the version to LATEST), so the
+    first ``create_admin_signin_token`` call has to do its own seeding.
+
+    Idempotent: if a row already exists this just returns its nonce.
+    The seed write uses ``INSERT OR IGNORE`` so two concurrent first-time
+    callers can't both insert; the loser reads the winner's value on the
+    follow-up SELECT.
+    """
+    row = session.exec(
+        text("SELECT nonce FROM _parbaked_admin_signin_nonce WHERE id = 1")
+    ).first()
+    if row is not None:
+        return row[0]
+
+    seeded = _fresh_admin_signin_nonce()
+    session.exec(
+        text(
+            "INSERT OR IGNORE INTO _parbaked_admin_signin_nonce (id, nonce) "
+            "VALUES (1, :nonce)"
+        ).bindparams(nonce=seeded)
+    )
+    session.commit()
+    row = session.exec(
+        text("SELECT nonce FROM _parbaked_admin_signin_nonce WHERE id = 1")
+    ).first()
+    # The row must exist now — either we won the insert, or a concurrent
+    # caller did. If it's still missing the DB is in a state we can't
+    # reason about; surface a clear error rather than silently minting a
+    # token that won't verify.
+    if row is None:
+        raise RuntimeError(
+            "Failed to seed _parbaked_admin_signin_nonce — "
+            "run `parbaked admin migrate` and retry."
+        )
+    return row[0]
+
+
 def create_admin_signin_token(
-    config: ParbakedConfig, ttl_minutes: int = _ADMIN_SIGNIN_TTL_MINUTES
+    config: ParbakedConfig,
+    session: Session,
+    *,
+    ttl_minutes: int = _ADMIN_SIGNIN_TTL_MINUTES,
 ) -> str:
-    """Mint a one-shot admin sign-in magic link (#130).
+    """Mint a one-shot admin sign-in magic link (#130, #205).
 
     Sent to ``config.admin_email`` in email mode after the operator submits
     their address on the admin login form. Clicking the link verifies the
     token, sets the admin session cookie, and redirects to the dashboard.
     Short TTL on purpose — see module docstring.
 
+    The token carries the current per-admin nonce from
+    :class:`parbaked.auth.models.AdminSigninNonce` as a ``nonce`` claim.
+    :func:`verify_admin_signin_token` rotates that nonce on success, so
+    any second use of this token (or any peer token minted off the same
+    prior nonce) fails the rotation check (#205). Without the nonce, the
+    token was replayable for the full 15-minute TTL — see issue.
+
     The token has no ``sub`` claim because there's only one admin in
-    parbaked. The audience alone gates use: anyone reading the admin
-    inbox who clicks the link within the TTL becomes admin.
+    parbaked. Audience + nonce gate use: anyone reading the admin inbox
+    who clicks the link within the TTL becomes admin — but only once.
+
+    ``session`` must be live (not closed). Same DB the running app uses;
+    CLI callers obtain it via :func:`parbaked.cli._db.open_engine` + a
+    :class:`sqlmodel.Session`.
     """
     secret = config.effective_approval_secret()
     if not secret:
@@ -206,29 +275,72 @@ def create_admin_signin_token(
             "Cannot sign admin signin token: set PARBAKED_APPROVAL_TOKEN_SECRET "
             "(or PARBAKED_JWT_SECRET as a fallback)."
         )
+    nonce = _load_or_seed_admin_signin_nonce(session)
     payload = {
         "sub": "admin",
         "aud": _ADMIN_SIGNIN_AUDIENCE,
+        "nonce": nonce,
         "iat": datetime.now(UTC),
         "exp": datetime.now(UTC) + timedelta(minutes=ttl_minutes),
     }
     return jwt.encode(payload, secret, algorithm="HS256")
 
 
-def verify_admin_signin_token(token: str, config: ParbakedConfig) -> None:
-    """Validate an admin sign-in magic link.
+def verify_admin_signin_token(
+    token: str, config: ParbakedConfig, session: Session
+) -> None:
+    """Validate an admin sign-in magic link, burning the one-shot nonce (#205).
 
     Raises :class:`InvalidAdminSigninToken` if the signature is bad, the
-    token is expired, or it doesn't carry the admin-signin audience. On
-    success returns ``None`` — the caller mints the session cookie.
+    token is expired, it doesn't carry the admin-signin audience, or its
+    embedded ``nonce`` claim no longer matches the row in
+    ``_parbaked_admin_signin_nonce`` — i.e. the token (or a peer minted
+    off the same prior nonce) has already been verified once.
+
+    On success returns ``None`` after rotating the nonce — the caller
+    mints the session cookie. The rotation is implemented as a single
+    conditional UPDATE (``WHERE nonce = :expected``); SQLite executes
+    each statement atomically, so two concurrent verifies of the same
+    token can't both succeed: the loser sees ``rowcount == 0`` and
+    raises. That's the compare-and-swap that makes one-shot real.
     """
     secret = config.effective_approval_secret()
     try:
-        jwt.decode(
+        payload = jwt.decode(
             token, secret, algorithms=["HS256"], audience=_ADMIN_SIGNIN_AUDIENCE
         )
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
         raise InvalidAdminSigninToken(str(exc)) from exc
+
+    claimed = payload.get("nonce")
+    if not isinstance(claimed, str) or not claimed:
+        # Pre-#205 tokens (or anything we minted that somehow lost the
+        # claim) shouldn't be honoured: the absence of the claim means
+        # we can't prove one-shot, which is the entire point of the
+        # verify path. Same defence the password-reset link applies
+        # when the ``fp`` claim is missing.
+        raise InvalidAdminSigninToken("Token is missing the one-shot nonce claim.")
+
+    new_nonce = _fresh_admin_signin_nonce()
+    # Atomic compare-and-swap. SQLite runs each statement in an implicit
+    # transaction with the right serialised-writer semantics, so the
+    # second concurrent verify either sees the old nonce (and wins,
+    # rotating it — but then the first verify sees a mismatch and
+    # raises) or sees the new nonce (and raises immediately). Either
+    # way exactly one verify succeeds. Don't replace this with a
+    # SELECT-then-UPDATE without thinking through the race window.
+    result = session.exec(
+        text(
+            "UPDATE _parbaked_admin_signin_nonce "
+            "SET nonce = :new "
+            "WHERE id = 1 AND nonce = :expected"
+        ).bindparams(new=new_nonce, expected=claimed)
+    )
+    session.commit()
+    if result.rowcount != 1:
+        raise InvalidAdminSigninToken(
+            "Token already used or superseded by a newer sign-in request."
+        )
 
 
 def _hash_fingerprint(password_hash: str) -> str:

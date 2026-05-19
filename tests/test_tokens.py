@@ -1,6 +1,10 @@
+import tempfile
+from collections.abc import Iterator
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from sqlmodel import Session, create_engine
 
 from parbaked import ParbakedConfig
 from parbaked.auth.tokens import (
@@ -8,6 +12,7 @@ from parbaked.auth.tokens import (
     create_approval_token,
     verify_approval_token,
 )
+from parbaked.migrations import apply_migrations
 
 
 def _cfg(**over) -> ParbakedConfig:
@@ -18,6 +23,22 @@ def _cfg(**over) -> ParbakedConfig:
     }
     defaults.update(over)
     return ParbakedConfig(**defaults)
+
+
+@pytest.fixture
+def db_session() -> Iterator[Session]:
+    """A fresh, migrated DB for tests that touch admin-signin state (#205).
+
+    Tests calling ``create_admin_signin_token`` / ``verify_admin_signin_token``
+    need the ``_parbaked_admin_signin_nonce`` row available; the fixture
+    runs migrations on a tmp SQLite file so the helper finds (or seeds)
+    that row on first call.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        engine = create_engine(f"sqlite:///{Path(tmp) / 'pb.db'}")
+        apply_migrations(engine)
+        with Session(engine) as session:
+            yield session
 
 
 def test_approve_token_roundtrip() -> None:
@@ -64,19 +85,19 @@ def test_garbled_token_is_rejected() -> None:
 # -------------------- admin-signin audience (#130) --------------------
 
 
-def test_admin_signin_token_roundtrip() -> None:
+def test_admin_signin_token_roundtrip(db_session) -> None:
     from parbaked.auth.tokens import (
         create_admin_signin_token,
         verify_admin_signin_token,
     )
 
     cfg = _cfg()
-    token = create_admin_signin_token(cfg)
+    token = create_admin_signin_token(cfg, db_session)
     # No raise = valid
-    verify_admin_signin_token(token, cfg)
+    verify_admin_signin_token(token, cfg, db_session)
 
 
-def test_admin_signin_token_signed_with_other_secret_is_rejected() -> None:
+def test_admin_signin_token_signed_with_other_secret_is_rejected(db_session) -> None:
     from parbaked.auth.tokens import (
         InvalidAdminSigninToken,
         create_admin_signin_token,
@@ -85,22 +106,22 @@ def test_admin_signin_token_signed_with_other_secret_is_rejected() -> None:
 
     cfg1 = _cfg(approval_token_secret="signin-secret-padded-to-32-bytes-aaa")
     cfg2 = _cfg(approval_token_secret="signin-secret-padded-to-32-bytes-bbb")
-    token = create_admin_signin_token(cfg1)
+    token = create_admin_signin_token(cfg1, db_session)
     with pytest.raises(InvalidAdminSigninToken):
-        verify_admin_signin_token(token, cfg2)
+        verify_admin_signin_token(token, cfg2, db_session)
 
 
-def test_admin_signin_token_cannot_be_replayed_as_approval() -> None:
+def test_admin_signin_token_cannot_be_replayed_as_approval(db_session) -> None:
     """Audience isolation: a signin token must not pass approval verify."""
     from parbaked.auth.tokens import create_admin_signin_token
 
     cfg = _cfg()
-    token = create_admin_signin_token(cfg)
+    token = create_admin_signin_token(cfg, db_session)
     with pytest.raises(InvalidApprovalToken):
         verify_approval_token(token, cfg)
 
 
-def test_approval_token_cannot_be_replayed_as_admin_signin() -> None:
+def test_approval_token_cannot_be_replayed_as_admin_signin(db_session) -> None:
     from uuid import uuid4
 
     from parbaked.auth.tokens import (
@@ -111,10 +132,10 @@ def test_approval_token_cannot_be_replayed_as_admin_signin() -> None:
     cfg = _cfg()
     approval = create_approval_token(uuid4(), "approve", cfg)
     with pytest.raises(InvalidAdminSigninToken):
-        verify_admin_signin_token(approval, cfg)
+        verify_admin_signin_token(approval, cfg, db_session)
 
 
-def test_admin_session_cannot_be_replayed_as_admin_signin() -> None:
+def test_admin_session_cannot_be_replayed_as_admin_signin(db_session) -> None:
     """The cookie-session token shares no audience with the magic
     sign-in token. Forging one from the other must fail.
     """
@@ -127,20 +148,20 @@ def test_admin_session_cannot_be_replayed_as_admin_signin() -> None:
     cfg = _cfg()
     session = create_admin_session_token(cfg, ttl_hours=12)
     with pytest.raises(InvalidAdminSigninToken):
-        verify_admin_signin_token(session, cfg)
+        verify_admin_signin_token(session, cfg, db_session)
 
 
-def test_admin_signin_garbled_token_is_rejected() -> None:
+def test_admin_signin_garbled_token_is_rejected(db_session) -> None:
     from parbaked.auth.tokens import (
         InvalidAdminSigninToken,
         verify_admin_signin_token,
     )
 
     with pytest.raises(InvalidAdminSigninToken):
-        verify_admin_signin_token("garbled.not.a.jwt", _cfg())
+        verify_admin_signin_token("garbled.not.a.jwt", _cfg(), db_session)
 
 
-def test_admin_signin_expired_token_is_rejected() -> None:
+def test_admin_signin_expired_token_is_rejected(db_session) -> None:
     """0-minute TTL → token is already expired by the time it's signed."""
     import time
 
@@ -151,10 +172,10 @@ def test_admin_signin_expired_token_is_rejected() -> None:
     )
 
     cfg = _cfg()
-    token = create_admin_signin_token(cfg, ttl_minutes=0)
+    token = create_admin_signin_token(cfg, db_session, ttl_minutes=0)
     time.sleep(0.01)  # JWT exp resolution is whole seconds; nudge past it
     with pytest.raises(InvalidAdminSigninToken):
-        verify_admin_signin_token(token, cfg)
+        verify_admin_signin_token(token, cfg, db_session)
 
 
 def test_verify_and_approval_tokens_share_the_documented_ttl_knob() -> None:

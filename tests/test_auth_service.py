@@ -524,32 +524,35 @@ def test_complete_password_reset_invalid_token_returns_outcome(pb) -> None:
 
 def test_admin_signin_request_matches_configured_email(pb) -> None:
     instance, config = pb
-    matched = admin_signin_request(
-        "admin@example.com",
-        config=config, email_transport=instance.email,
-        templates=Templates(), signin_url_prefix="/auth/admin",
-    )
+    with Session(instance.engine) as s:
+        matched = admin_signin_request(
+            "admin@example.com", s,
+            config=config, email_transport=instance.email,
+            templates=Templates(), signin_url_prefix="/auth/admin",
+        )
     assert matched is True
 
 
 def test_admin_signin_request_does_not_match_other_email(pb) -> None:
     instance, config = pb
-    matched = admin_signin_request(
-        "imposter@example.com",
-        config=config, email_transport=instance.email,
-        templates=Templates(), signin_url_prefix="/auth/admin",
-    )
+    with Session(instance.engine) as s:
+        matched = admin_signin_request(
+            "imposter@example.com", s,
+            config=config, email_transport=instance.email,
+            templates=Templates(), signin_url_prefix="/auth/admin",
+        )
     assert matched is False
 
 
 def test_admin_signin_request_handles_none_submission(pb) -> None:
     """An empty/None submission audits as no_match but doesn't raise."""
     instance, config = pb
-    matched = admin_signin_request(
-        None,
-        config=config, email_transport=instance.email,
-        templates=Templates(), signin_url_prefix="/auth/admin",
-    )
+    with Session(instance.engine) as s:
+        matched = admin_signin_request(
+            None, s,
+            config=config, email_transport=instance.email,
+            templates=Templates(), signin_url_prefix="/auth/admin",
+        )
     assert matched is False
 
 
@@ -558,9 +561,10 @@ def test_admin_signin_request_is_case_insensitive(pb) -> None:
     can be matched regardless of how the operator types it.
     """
     instance, config = pb
-    matched = admin_signin_request(
-        "ADMIN@Example.COM",
-        config=config, email_transport=instance.email,
-        templates=Templates(), signin_url_prefix="/auth/admin",
-    )
+    with Session(instance.engine) as s:
+        matched = admin_signin_request(
+            "ADMIN@Example.COM", s,
+            config=config, email_transport=instance.email,
+            templates=Templates(), signin_url_prefix="/auth/admin",
+        )
     assert matched is True
