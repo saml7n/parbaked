@@ -311,6 +311,7 @@ def new(
     info("with the password from the terminal banner.")
     info("")
     info("Add routes in routes/. Add SQLModel tables in models.py.")
+    info("Replacing [cyan]web/[/cyan]? See AGENTS.md → \"Replacing the starter\" (#316).")
     info("Ship to fly.io when ready: `parbaked init` walks you through it.")
 
 
