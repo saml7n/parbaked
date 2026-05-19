@@ -20,8 +20,8 @@ from typer.testing import CliRunner
 
 from parbaked import ParbakedConfig
 from parbaked.app import Parbaked
-from parbaked.cli.eject import eject
 from parbaked.cli.main import app as cli_app
+from parbaked.eject import eject
 from parbaked.email import ConsoleEmail
 
 runner = CliRunner()
@@ -249,6 +249,16 @@ def test_manifest_documents_format_details(tmp_path: Path) -> None:
     assert __version__ in manifest
     # Points at the public Data Format Guarantees doc
     assert "data-format-guarantees.md" in manifest
+
+
+def test_eject_is_public_api() -> None:
+    """``eject`` is the off-boarding domain operation; it must be
+    importable from the top-level ``parbaked`` package so callers
+    (Python scripts, MCP tools, scheduled backups) don't have to
+    reach into ``parbaked.eject`` (#229)."""
+    from parbaked import eject as public_eject
+
+    assert public_eject is eject
 
 
 def test_manifest_explains_no_audit_table(tmp_path: Path) -> None:

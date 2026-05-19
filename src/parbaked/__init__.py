@@ -23,6 +23,7 @@ __version__ = "1.3.0a4"
 
 from parbaked.auth.models import User, UserStatus
 from parbaked.config import ParbakedConfig
+from parbaked.eject import eject
 from parbaked.runtime import create_app, current_user, get_session
 
 __all__ = [
@@ -31,5 +32,6 @@ __all__ = [
     "UserStatus",
     "create_app",
     "current_user",
+    "eject",
     "get_session",
 ]
