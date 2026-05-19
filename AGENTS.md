@@ -38,7 +38,7 @@ That mounts at `/profile/`. The path-to-prefix rule: `routes/api/users.py` → `
 
 ## Wiring a per-user table
 
-`models.py` is where your SQLModel tables live. parbaked owns the `users` table — **don't extend it**. Add a related table keyed on `users.id`:
+Define your tables in `models.py` — parbaked picks them up at boot. parbaked owns the `users` table — **don't extend it**. Add a related table keyed on `users.id`:
 
 ```python
 # models.py
@@ -51,7 +51,9 @@ class Note(SQLModel, table=True):
     body: str
 ```
 
-`create_app()` picks the table up automatically on boot. The forward-only migration runner (`parbaked.migrations`) handles parbaked's own schema; your tables are created via `SQLModel.metadata.create_all`.
+`create_app()` imports `models.py` before running `SQLModel.metadata.create_all` against parbaked's engine, so any tables declared there are created automatically on boot. The forward-only migration runner (`parbaked.migrations`) handles parbaked's own schema; your tables are created via `SQLModel.metadata.create_all`.
+
+**Tables defined inside route files won't be created automatically.** `create_app()` runs `create_all` *before* route discovery (so the kernel's auth router has its `users` table ready when imports happen). Declaring `class Foo(SQLModel, table=True)` inside `routes/foo.py` will leave the table un-created and the first query will hit `no such table`. Keep table definitions in `models.py` and import them from route files (`from models import Foo`).
 
 ## Single-instance contract
 
