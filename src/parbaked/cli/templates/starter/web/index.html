@@ -17,6 +17,13 @@
   button { padding: 0.5rem 1rem; background: #111; color: white;
            border: 0; border-radius: 4px; font: inherit; cursor: pointer; }
   button:disabled { opacity: 0.5; cursor: wait; }
+  /* Secondary buttons: tertiary actions that should be findable but not
+     encouraging to click (logout, resend, status refresh). Same shape as
+     the primary button so it still reads as a button, but transparent
+     fill + thin border drops the visual weight (#297). */
+  button.secondary { background: transparent; color: #111;
+                     border: 1px solid #d1d5db; }
+  button.secondary:hover { background: #f4f4f4; }
   .err { color: #b00; font-size: 0.875rem; margin: 0.5rem 0; min-height: 1.25rem; }
   .hidden { display: none; }
   hr { border: 0; border-top: 1px solid #eee; margin: 2rem 0; }
@@ -123,7 +130,7 @@
 <div id="me" class="hidden">
   <h2>Hello, <span id="me-name">…</span></h2>
   <p><small>Signed in as <span id="me-email">…</span></small></p>
-  <button id="logout">Log out</button>
+  <button id="logout" class="secondary">Log out</button>
   <hr>
   <p>This is where your app starts. Edit <code>web/index.html</code> or
   replace it with the framework of your choice — parbaked has no

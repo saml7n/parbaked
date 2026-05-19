@@ -126,6 +126,37 @@ def test_starter_html_has_jwt_localstorage_note(tmp_path: Path) -> None:
     assert "xss-stealable" in lower or "httponly" in lower, body
 
 
+def test_logout_button_has_secondary_class(tmp_path: Path) -> None:
+    """The logout button must be styled as a secondary action, not a
+    primary CTA (#297).
+
+    The pre-#297 starter rendered logout with the same solid-black fill
+    as Sign in / Create account / Send reset link — making it the
+    visually dominant action on the signed-in dashboard where it should
+    be tertiary. Pin both the class wiring on the element AND the
+    presence of a matching CSS rule so a future refactor that drops
+    either one fails loudly rather than silently regressing.
+    """
+    body = _scaffold(tmp_path)
+
+    # The logout button must carry the secondary class.
+    assert re.search(
+        r'<button[^>]*id="logout"[^>]*class="[^"]*\bsecondary\b',
+        body,
+    ) or re.search(
+        r'<button[^>]*class="[^"]*\bsecondary\b[^"]*"[^>]*id="logout"',
+        body,
+    ), body
+
+    # And the CSS rule must actually exist — without it the class is a
+    # no-op and the button still renders as a primary CTA.
+    assert "button.secondary" in body, body
+    # The visual contract is "not solid-black fill": transparent or
+    # similar low-weight background. Pin the keyword so a future restyle
+    # can't accidentally re-apply background:#111 to .secondary.
+    assert re.search(r"button\.secondary\s*{[^}]*background:\s*transparent", body), body
+
+
 def test_starter_html_no_stale_todo_marker(tmp_path: Path) -> None:
     """The JWT-in-localStorage advisory used to carry a ``(TODO: replace
     with the follow-up issue ...)`` bracketed marker pointing at #171,
