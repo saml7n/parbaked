@@ -278,6 +278,45 @@ def test_add_model_rejects_keyword_model_name(tmp_path: Path) -> None:
     assert result["ok"] is False
 
 
+def test_add_model_per_user_false_omits_user_id(tmp_path: Path) -> None:
+    """#279: ``per_user=False`` scaffolds a global table — id is still
+    auto-added, but the user_id foreign-key column is dropped. The
+    ``UUID`` import is also suppressed because the table no longer
+    references it (otherwise user code would carry an unused import)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model(
+        "FeatureFlag",
+        {"name": "str", "enabled": "bool"},
+        per_user=False,
+    )
+    assert result["ok"] is True
+    assert result["per_user"] is False
+    # ``user_id`` must not be claimed in the response either.
+    assert "user_id" not in result["fields"]
+    body = Path(result["file"]).read_text()
+    assert "class FeatureFlag(SQLModel, table=True):" in body
+    assert "id: int | None = Field(default=None, primary_key=True)" in body
+    # The hardcoded user_id line must NOT be present.
+    assert 'user_id: UUID = Field(foreign_key="users.id")' not in body
+    assert "user_id" not in body
+    # And the UUID import isn't dragged in for a table that doesn't use it.
+    assert "from uuid import UUID" not in body
+    # Caller-supplied fields still land.
+    assert "name: str" in body
+    assert "enabled: bool" in body
+
+
+def test_add_model_per_user_true_still_default(tmp_path: Path) -> None:
+    """Default behaviour is unchanged — existing callers that don't pass
+    ``per_user`` keep getting the user-keyed scaffold (#279)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Note", {"body": "str"})
+    assert result["ok"] is True
+    assert result["per_user"] is True
+    body = Path(result["file"]).read_text()
+    assert 'user_id: UUID = Field(foreign_key="users.id")' in body
+
+
 def test_add_model_accepts_real_annotations(tmp_path: Path) -> None:
     """Negative tests aren't enough — confirm the validator doesn't
     over-reject common SQLModel annotations."""

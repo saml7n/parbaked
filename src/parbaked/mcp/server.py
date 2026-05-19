@@ -228,13 +228,24 @@ def _is_safe_annotation(value: str) -> bool:
     )
 
 
-def tool_add_model(name: str, fields: dict[str, str]) -> dict[str, Any]:
+def tool_add_model(
+    name: str,
+    fields: dict[str, str],
+    *,
+    per_user: bool = True,
+) -> dict[str, Any]:
     """Append a SQLModel class to models.py.
 
     ``fields`` is a mapping of column name → Python type annotation,
-    e.g. ``{"body": "str", "score": "int | None"}``. ``id`` and
-    ``user_id`` are added automatically — the user_id is keyed to
-    parbaked's ``users.id`` foreign key (the convention from AGENTS.md).
+    e.g. ``{"body": "str", "score": "int | None"}``. ``id`` is always
+    added automatically.
+
+    When ``per_user=True`` (default), a ``user_id`` column keyed to
+    parbaked's ``users.id`` foreign key is also added — the per-user
+    side-table convention from AGENTS.md (Note, Setting, etc.). When
+    ``per_user=False``, only ``id`` is auto-added; the caller supplies
+    any other columns via ``fields`` (#279). Use the False mode for
+    global tables (feature_flags, app_settings, webhook_event_log).
     """
     if not _in_parbaked_project():
         return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
@@ -261,12 +272,21 @@ def tool_add_model(name: str, fields: dict[str, str]) -> dict[str, Any]:
         models_py.write_text('"""SQLModel tables for this app."""\n')
 
     field_lines = "\n".join(f"    {k}: {v}" for k, v in fields.items())
-    block = textwrap.dedent(f'''
+    if per_user:
+        block = textwrap.dedent(f'''
 
-        class {name}(SQLModel, table=True):
-            id: int | None = Field(default=None, primary_key=True)
-            user_id: UUID = Field(foreign_key="users.id")
-        ''')
+            class {name}(SQLModel, table=True):
+                id: int | None = Field(default=None, primary_key=True)
+                user_id: UUID = Field(foreign_key="users.id")
+            ''')
+    else:
+        # Global table — no user_id foreign key. Caller adds whatever
+        # columns make sense via ``fields``.
+        block = textwrap.dedent(f'''
+
+            class {name}(SQLModel, table=True):
+                id: int | None = Field(default=None, primary_key=True)
+            ''')
     if field_lines:
         block += field_lines + "\n"
 
@@ -274,18 +294,28 @@ def tool_add_model(name: str, fields: dict[str, str]) -> dict[str, Any]:
     imports_needed = []
     if "from sqlmodel" not in current:
         imports_needed.append("from sqlmodel import Field, SQLModel")
-    if "from uuid import UUID" not in current and "UUID" not in current:
+    # ``UUID`` is only needed when we scaffold the per-user foreign key.
+    # A global-table scaffold doesn't reference it, so we'd be leaving
+    # an unused import in models.py (ruff F401 in user code) if we
+    # always added it.
+    if (
+        per_user
+        and "from uuid import UUID" not in current
+        and "UUID" not in current
+    ):
         imports_needed.append("from uuid import UUID")
     if imports_needed:
         models_py.write_text(current + "\n" + "\n".join(imports_needed) + "\n" + block)
     else:
         models_py.write_text(current + block)
 
+    auto_fields = ["id", "user_id"] if per_user else ["id"]
     return {
         "ok": True,
         "file": str(models_py),
         "model": name,
-        "fields": list(fields.keys()) + ["id", "user_id"],
+        "fields": list(fields.keys()) + auto_fields,
+        "per_user": per_user,
     }
 
 
@@ -586,7 +616,12 @@ def run() -> None:
 TOOLS: dict[str, tuple[str, Callable[..., dict[str, Any]]]] = {
     "scaffold": ("Scaffold a new parbaked project", tool_scaffold),
     "add_route": ("Generate a routes/*.py file with an empty handler", tool_add_route),
-    "add_model": ("Append a SQLModel table to models.py, keyed on users.id", tool_add_model),
+    "add_model": (
+        "Append a SQLModel table to models.py. By default (``per_user=True``) "
+        "the table is keyed on users.id (per-user side-table convention). "
+        "Pass ``per_user=False`` for a global table (#279).",
+        tool_add_model,
+    ),
     "dev": ("Start the local dev server in the background; returns the URL", tool_dev),
     "users_list": ("Every parbaked user as structured JSON", tool_users_list),
     "users_approve": ("Approve a pending user by email", tool_users_approve),
