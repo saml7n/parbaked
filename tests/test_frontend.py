@@ -531,6 +531,61 @@ def test_spa_fallback_refuses_webhooks_prefix(tmp_path: Path) -> None:
     assert r.json() == {"detail": "Not Found"}
 
 
+def test_spa_fallback_refuses_bare_auth(tmp_path: Path) -> None:
+    """``GET /auth`` (bare, no trailing slash) → 404 JSON, not 200 + SPA
+    index.html (#357). The #331 prefix gate only covered ``/auth/`` so
+    bare ``/auth`` fell through to the SPA fallback — a JSON consumer
+    or agent typing ``curl /auth`` got an HTML body and a 200 status."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get(
+        "/auth",
+        headers={
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        },
+    )
+    assert r.status_code == 404
+    assert "SPA root" not in r.text
+    assert "application/json" in r.headers.get("content-type", "").lower()
+    assert r.json() == {"detail": "Not Found"}
+
+
+def test_spa_fallback_refuses_bare_api(tmp_path: Path) -> None:
+    """``GET /api`` (bare) → 404 JSON (#357). REST conventions commonly
+    expose a root ``/api`` endpoint returning service metadata — a
+    consumer hitting it expecting JSON must not silently receive HTML."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get(
+        "/api",
+        headers={
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        },
+    )
+    assert r.status_code == 404
+    assert "SPA root" not in r.text
+    assert "application/json" in r.headers.get("content-type", "").lower()
+    assert r.json() == {"detail": "Not Found"}
+
+
+def test_spa_fallback_refuses_bare_webhooks(tmp_path: Path) -> None:
+    """``GET /webhooks`` (bare) → 404 JSON (#357). Third-party senders
+    that POST to a wrong root path need a real failure response, not a
+    200 + HTML body that masks the misconfiguration."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get(
+        "/webhooks",
+        headers={
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        },
+    )
+    assert r.status_code == 404
+    assert "SPA root" not in r.text
+    assert "application/json" in r.headers.get("content-type", "").lower()
+    assert r.json() == {"detail": "Not Found"}
+
+
 def test_health_route_preserved(tmp_path: Path) -> None:
     """``/health`` is a parbaked-owned route — the backend-prefix gate
     on the SPA mount must not break it (the route resolves before the
@@ -576,6 +631,13 @@ def test_path_is_backend_reserved_helper(tmp_path: Path) -> None:
     assert reserved({"path": "/webhooks/stripe"}) is True
     # /health exact match → True
     assert reserved({"path": "/health"}) is True
+    # Bare backend roots (no trailing slash) → True (#357). The #331
+    # prefix tuple only catches ``/auth/`` etc.; the exact-match set
+    # carries the bare forms so a JSON consumer typing ``/auth`` gets
+    # the natural 404 JSON instead of the SPA shell.
+    assert reserved({"path": "/auth"}) is True
+    assert reserved({"path": "/api"}) is True
+    assert reserved({"path": "/webhooks"}) is True
     # Non-backend paths → False (SPA fallback still applies)
     assert reserved({"path": "/dashboard"}) is False
     assert reserved({"path": "/dashboard/settings"}) is False
