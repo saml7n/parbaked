@@ -124,6 +124,52 @@ def test_malformed_toml_produces_clean_error(tmp_path: Path) -> None:
     assert "toml" in blob.lower() or "TOML" in blob
 
 
+def test_malformed_toml_raises_parbaked_config_error(tmp_path: Path) -> None:
+    """Regression for #335: a broken ``parbaked.toml`` previously dumped a raw
+    ``tomllib`` stack trace (four frames deep into the stdlib parser),
+    making it look like a parbaked bug rather than a config typo. The
+    loader now catches ``tomllib.TOMLDecodeError`` and surfaces the same
+    shape as the existing hooks.py / models.py autoload errors: name the
+    file, include the underlying error type, AND explain why the loud-
+    fail is what the operator wants.
+    """
+    import tomllib
+
+    from parbaked.exceptions import ParbakedConfigError
+
+    _write_toml(tmp_path, "not valid toml [[[[\n")
+    with pytest.raises(ParbakedConfigError) as exc_info:
+        ParbakedConfig()
+    msg = str(exc_info.value)
+    # Names the file so the operator knows which config failed.
+    assert "parbaked.toml" in msg
+    # Carries the underlying tomllib message so the operator can find the
+    # typo's line / column without re-running with verbose mode.
+    assert "TOMLDecodeError" in msg
+    # Same "why loud fail" pedagogy as the hooks.py / models.py errors —
+    # tells the operator WHY parbaked refused to boot with default config.
+    assert "Fix the TOML syntax" in msg
+    # ``ParbakedConfigError`` subclasses ``ValueError`` so existing
+    # ``except ValueError`` clauses in the CLI + MCP server (which
+    # caught malformed TOML before this fix because TOMLDecodeError is
+    # itself a ValueError subclass) keep working.
+    assert isinstance(exc_info.value, ValueError)
+    # The underlying ``tomllib.TOMLDecodeError`` is preserved as
+    # ``__cause__`` so callers that want the original frame still have it.
+    assert isinstance(exc_info.value.__cause__, tomllib.TOMLDecodeError)
+
+
+# NOTE: an end-to-end CLI test for #335 was intentionally dropped — the
+# direct-construction test ``test_malformed_toml_raises_parbaked_config_error``
+# above already pins the loader's behaviour (named file + ``TOMLDecodeError``
+# message + ``Fix the TOML syntax`` pedagogy + ``__cause__`` chain), and every
+# in-process CLI / MCP caller goes through that same loader. A CLI-level
+# test added a layer of brittleness (different subcommands pre-flight for
+# different external binaries — ``deploy`` needs ``flyctl`` on PATH, which
+# isn't installed on CI runners) without testing anything the loader test
+# doesn't already cover.
+
+
 # -------------------- backwards compat: v0.7 projects without parbaked.toml --------------------
 
 

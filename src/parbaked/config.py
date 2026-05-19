@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import logging
 import re
+import tomllib
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
@@ -49,6 +51,47 @@ class _StrictTomlConfigSettingsSource(TomlConfigSettingsSource):
     def __init__(self, settings_cls: type[BaseSettings]) -> None:
         super().__init__(settings_cls)
         self._reject_unknown_keys(settings_cls, self.toml_data)
+
+    def _read_file(self, file_path: Path) -> dict[str, Any]:
+        """Catch ``tomllib.TOMLDecodeError`` and re-raise as a clean
+        ``ParbakedConfigError`` (#335).
+
+        Mirrors the loud-fail pedagogy of the ``hooks.py`` / ``models.py``
+        autoload paths (see ``_autoload_consumer_hooks`` /
+        ``_autoload_consumer_models`` in :mod:`parbaked.runtime`): name
+        the file, include the underlying error type, AND explain why the
+        loud fail is what the operator wants. Without this, a single
+        missing quote in ``parbaked.toml`` dumps a 30-line ``tomllib``
+        traceback through four stdlib frames and the operator has to
+        guess that the failure is in their config file, not a parbaked
+        bug.
+
+        ``PermissionError`` (rare — a file present in ``is_file()`` but
+        unreadable by the parbaked process) flows through the same
+        catch with the same friendly shape, so a root-owned config in a
+        non-root container doesn't surface as a bare ``PermissionError``
+        traceback either.
+        """
+        try:
+            return super()._read_file(file_path)
+        except tomllib.TOMLDecodeError as exc:
+            from parbaked.exceptions import ParbakedConfigError
+
+            raise ParbakedConfigError(
+                f"Failed to parse parbaked.toml: {exc!r}. "
+                "Fix the TOML syntax above — leaving it in place would "
+                "let boot succeed with default config and silently miss "
+                "your app_name, ratelimits, and [frontend] block."
+            ) from exc
+        except PermissionError as exc:
+            from parbaked.exceptions import ParbakedConfigError
+
+            raise ParbakedConfigError(
+                f"Failed to read parbaked.toml at {file_path}: {exc!r}. "
+                "Fix the file permissions above — leaving it unreadable "
+                "would let boot succeed with default config and silently "
+                "miss your app_name, ratelimits, and [frontend] block."
+            ) from exc
 
     @staticmethod
     def _reject_unknown_keys(

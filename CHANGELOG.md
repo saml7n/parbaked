@@ -38,6 +38,15 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **Invalid `parbaked.toml` shows a clean error, not a tomllib stack
+  trace** (#335): a broken `parbaked.toml` previously dumped the raw
+  `tomllib.TOMLDecodeError` traceback (4 frames deep into the stdlib
+  parser), making it look like a parbaked bug rather than a config
+  typo. The loader now catches the error and surfaces a `Failed to
+  parse parbaked.toml: ...` message in the same shape as the existing
+  `hooks.py` / `models.py` import-error messages — same DX as the
+  rest of the autoload surface.
+
 ## [1.3.0] — 2026-05-19
 
 The first stable cut of the v1.3 line, closing out the alpha cycle that
