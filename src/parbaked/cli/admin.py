@@ -100,18 +100,16 @@ def migrate() -> None:
     explicit-step escape hatch for operators who set
     ``auto_migrate = false`` in parbaked.toml.
     """
-    from sqlalchemy import create_engine
-
-    from parbaked.config import ParbakedConfig
+    from parbaked.cli._db import load_config, open_engine
     from parbaked.migrations import apply_migrations
 
-    config = ParbakedConfig()
-    engine = create_engine(
-        config.database_url,
-        connect_args={"check_same_thread": False}
-        if config.database_url.startswith("sqlite")
-        else {},
-    )
+    # ``load_config()`` so the log line shows the same URL ``open_engine`` is
+    # about to use (the helper resolves identically — they both call
+    # ``load_config().database_url`` under the hood). Going through
+    # ``open_engine`` keeps the sqlite ``check_same_thread`` dance in one
+    # place (#188 item 2).
+    config = load_config()
+    engine = open_engine()
     typer.echo(f"Running migrations against {config.database_url}…")
     apply_migrations(engine)
     typer.echo("✓ schema is up to date")
