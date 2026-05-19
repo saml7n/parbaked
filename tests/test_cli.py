@@ -764,6 +764,134 @@ def test_email_status_json_disabled_payload_has_no_secrets_or_from(
     assert "from" not in payload  # disabled mode has no sender
 
 
+# -------------------- parbaked status --json (#318 partial) --------------------
+#
+# ``--json`` on ``parbaked status`` emits the same dict the MCP
+# ``tool_status`` returns — field names match exactly so shell pipelines
+# and agents that don't speak MCP can read parbaked deploy / runtime
+# state structurally. ANSI styling is stripped, and the
+# not-in-a-project error path emits a JSON envelope to stderr with
+# stdout empty and exit 1 (mirrors the precedent set by #380 for
+# ``users show --json``).
+
+
+@pytest.fixture
+def status_project(tmp_path: Path, monkeypatch) -> Path:
+    """A minimal parbaked project root with a deploy state file and
+    a ``.parbaked.json`` so the ``status`` payload has interesting
+    blocks to assert on.
+    """
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("PARBAKED_ADMIN_EMAIL", "ops@example.com")
+    monkeypatch.setenv("PARBAKED_APP_URL", "http://localhost:8000")
+
+    (tmp_path / "parbaked.toml").write_text(
+        'app_name = "demo"\n'
+        'app_url = "http://localhost:8000"\n'
+    )
+    (tmp_path / ".parbaked.json").write_text(json.dumps({
+        "jwt_secret": "S3CRET-NOT-PRINTED",
+        "approval_token_secret": "S3CRET-NOT-PRINTED-EITHER",
+    }))
+    (tmp_path / ".parbaked").mkdir()
+    (tmp_path / ".parbaked" / "deploy.json").write_text(json.dumps({
+        "fly_app_name": "demo-abc12",
+        "first_deploy_at": "2025-01-01T00:00:00Z",
+    }))
+    return tmp_path
+
+
+def test_status_json_matches_mcp_tool_shape(status_project: Path) -> None:
+    """``parbaked status --json`` from inside a project must emit the
+    same dict ``tool_status`` returns — same keys, same value types,
+    byte-for-byte interchangeable with the MCP surface.
+    """
+    result = runner.invoke(cli_app, ["status", "--json"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    # Envelope shape mirrors ``tool_status`` exactly: ``{"ok": true, ...}``
+    # — the CLI and MCP surfaces are interchangeable so a consumer's
+    # ``jq`` query works against either.
+    assert payload["ok"] is True
+    # Top-level keys must match the MCP tool's return shape exactly —
+    # if a field drops out, an agent swapping between the CLI surface
+    # and the MCP tool would silently get inconsistent data.
+    expected_keys = {
+        "ok",
+        "parbaked_version",
+        "app_name",
+        "app_url",
+        "env",
+        "database_url",
+        "email",
+        "deploy",
+        "migrations",
+        "secrets",
+    }
+    assert expected_keys.issubset(set(payload.keys())), (
+        f"missing top-level fields: {expected_keys - set(payload.keys())}"
+    )
+    assert payload["app_name"] == "demo"
+    assert payload["app_url"] == "http://localhost:8000"
+    # Deploy block flattens the cached state.
+    assert payload["deploy"]["deployed"] is True
+    assert payload["deploy"]["fly_app_name"] == "demo-abc12"
+    assert payload["deploy"]["url"] == "https://demo-abc12.fly.dev"
+    # Secret values are NEVER returned — only the names.
+    assert payload["secrets"]["names"] == [
+        "approval_token_secret",
+        "jwt_secret",
+    ]
+    assert "S3CRET-NOT-PRINTED" not in result.stdout
+
+
+def test_status_json_strips_ansi(status_project: Path) -> None:
+    """``--json`` mode must not emit ANSI escape codes — the whole
+    point is feeding the output to ``jq`` or another parser.
+    """
+    result = runner.invoke(cli_app, ["status", "--json"])
+    assert result.exit_code == 0, result.output
+    assert "\x1b[" not in result.stdout
+
+
+def test_status_json_outside_project_exits_nonzero_with_json_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Outside a parbaked project in ``--json`` mode: stdout must be
+    empty (so ``jq`` doesn't try to parse human prose), stderr carries
+    a JSON error object, exit 1 — mirroring the precedent set by
+    ``users show --json`` for the not-found path (#380).
+
+    The module-level ``runner`` is a default ``CliRunner()`` which on
+    click 8.x mixes stderr into stdout (and raises ``ValueError`` on
+    ``result.stderr``). To validate the stream separation contract we
+    need a dedicated runner with ``mix_stderr=False`` — falling back
+    to a default-constructed runner on click 8.2+ where the kwarg is
+    gone and stderr is always separate.
+    """
+    monkeypatch.chdir(tmp_path)
+    try:
+        split_runner = CliRunner(mix_stderr=False)
+    except TypeError:
+        split_runner = CliRunner()
+    result = split_runner.invoke(cli_app, ["status", "--json"])
+    assert result.exit_code == 1, result.output
+    assert result.stdout == ""
+    # The stderr payload must itself be valid JSON — an agent watching
+    # both streams should be able to ``json.loads`` either.
+    err_payload = json.loads(result.stderr)
+    # Error envelope mirrors the MCP ``tool_status`` error shape so a
+    # consumer branching on ``payload["ok"]`` works against either
+    # surface — KeyError-on-error would break that contract.
+    assert err_payload["ok"] is False
+    assert "parbaked.toml" in err_payload["error"]
+
+
 # -------------------- --help surface (doc-vs-reality fixes #148) --------------------
 
 
