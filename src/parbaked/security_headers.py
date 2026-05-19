@@ -26,12 +26,26 @@ from collections.abc import Awaitable, Callable
 
 from fastapi import FastAPI, Request, Response
 
+# TODO(#262): swap ``'unsafe-inline'`` on ``script-src`` for a per-response
+# CSP nonce. The starter ``web/index.html`` and the admin pages inline their
+# JS, so the strict ``default-src 'self'`` fallback that landed in #200
+# silently broke the 30-second quickstart (Refused-to-execute-inline-script
+# console errors, signup form dead). The symmetric fix — explicit
+# ``script-src 'self' 'unsafe-inline'`` to match the existing
+# ``style-src 'self' 'unsafe-inline'`` — restores the quickstart immediately
+# at the cost of CSP's inline-script XSS mitigation. parbaked's threat
+# model is single-instance PoCs with already-extensive input validation
+# and ``_esc`` escaping in admin.py, so this is acceptable for now. The
+# follow-up is to mint a nonce per response, stamp ``<script nonce="...">``
+# into every HTML route (starter + admin), and tighten the directive back
+# to ``script-src 'self' 'nonce-...'``.
 _HTML_HEADERS: dict[str, str] = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "strict-origin-when-cross-origin",
     "Content-Security-Policy": (
         "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline'; "
         "style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data:; "
         "frame-ancestors 'none'"

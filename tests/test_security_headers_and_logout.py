@@ -70,11 +70,101 @@ def test_html_response_has_all_security_headers(setup) -> None:
     assert r.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
     csp = r.headers["Content-Security-Policy"]
     # Must lock down the default and explicitly allow inline styles
-    # (the dashboard inlines its CSS) plus data: image URIs.
+    # (the dashboard inlines its CSS) plus data: image URIs. ``script-src``
+    # must also be declared (and allow ``'unsafe-inline'``) so the starter
+    # ``web/index.html`` and the admin pages' inline JS execute — the
+    # regression we're guarding against in #262.
     assert "default-src 'self'" in csp
+    assert "script-src 'self' 'unsafe-inline'" in csp
     assert "style-src 'self' 'unsafe-inline'" in csp
     assert "img-src 'self' data:" in csp
     assert "frame-ancestors 'none'" in csp
+
+
+def _csp_directives(csp: str) -> dict[str, list[str]]:
+    """Parse a CSP header value into ``{directive: [source, ...]}``.
+
+    Stand-alone helper rather than a dependency on a CSP-aware lib so
+    the test stays self-contained. CSP grammar is forgiving — directives
+    are separated by ``;``, sources within a directive by whitespace,
+    case-insensitive on the directive name.
+    """
+    out: dict[str, list[str]] = {}
+    for raw in csp.split(";"):
+        parts = raw.strip().split()
+        if not parts:
+            continue
+        name, *sources = parts
+        out[name.lower()] = sources
+    return out
+
+
+def test_csp_script_src_allows_inline_for_starter_quickstart(setup) -> None:
+    """Regression test for #262.
+
+    The starter ``web/index.html`` ships a single inline ``<script>``
+    block that drives the signup / login / ``/auth/me`` / logout UI. The
+    fix for #200 set ``default-src 'self'`` with no ``script-src``
+    override, which silently blocked that inline script and broke the
+    30-second quickstart. The CSP must now declare ``script-src`` and
+    include ``'unsafe-inline'`` so the starter renders interactive.
+    """
+    client, _ = setup
+    r = client.get("/auth/admin/login")
+    csp = r.headers["Content-Security-Policy"]
+    directives = _csp_directives(csp)
+    assert "script-src" in directives, (
+        "CSP must declare script-src explicitly — falling back to "
+        "default-src 'self' silently blocks the starter's inline JS (#262)"
+    )
+    script_src = directives["script-src"]
+    assert "'self'" in script_src
+    assert "'unsafe-inline'" in script_src, (
+        "script-src must allow 'unsafe-inline' so the starter's inline "
+        "<script> in web/index.html executes (#262)"
+    )
+
+
+def test_starter_index_html_inline_script_would_run_under_csp(setup) -> None:
+    """End-to-end-ish check: load the actual starter template, confirm
+    it contains an inline ``<script>`` (the thing #200 broke), then
+    verify the live CSP on an HTML response would permit it.
+
+    We deliberately read the shipped template file rather than
+    duplicating its contents — if a future refactor moves the JS into
+    an external file (the long-term fix recommended in #262), this
+    test still passes because the inline-script branch becomes a
+    no-op assertion on a non-existent script.
+    """
+    import parbaked
+
+    starter_index = (
+        Path(parbaked.__file__).parent
+        / "cli"
+        / "templates"
+        / "starter"
+        / "web"
+        / "index.html"
+    )
+    assert starter_index.is_file(), (
+        f"starter index.html should ship with the package at {starter_index}"
+    )
+    html = starter_index.read_text()
+    # Inline script with no src= attribute is what CSP's default-src
+    # would block. If the starter ever moves to an external app.js the
+    # `has_inline_script` flag flips false and the CSP check below is
+    # moot but harmless.
+    has_inline_script = "<script>" in html
+    client, _ = setup
+    r = client.get("/auth/admin/login")
+    csp = r.headers["Content-Security-Policy"]
+    directives = _csp_directives(csp)
+    if has_inline_script:
+        # The starter relies on inline JS today — the CSP MUST allow it.
+        assert "'unsafe-inline'" in directives.get("script-src", []), (
+            "starter web/index.html contains an inline <script> but the "
+            "active CSP would block it — this is the #262 regression"
+        )
 
 
 def test_json_response_does_not_have_html_only_headers(setup) -> None:
