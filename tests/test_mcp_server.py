@@ -905,6 +905,79 @@ def test_users_reject_no_email_omits_preview(
     assert captured.out == ""
 
 
+# -------------------- MCP fires consumer hooks (#356) --------------------
+#
+# The HTTP path bakes the autoloaded ``hooks.py`` into the ``Parbaked``
+# instance via ``runtime.create_app``. The CLI was patched in #332 to
+# autoload it too. The MCP surface was missed — ``tool_users_approve``
+# / ``tool_users_reject`` were still passing an empty ``Hooks()`` so
+# the consumer's ``on_approve`` / ``on_reject`` silently never fired
+# even though the same call from the admin UI or the CLI did. These
+# tests pin the parity fix: same shape as
+# ``test_users_cli_fires_consumer_hook`` in test_cli.py, but driving
+# the MCP tool entry points instead.
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "hook_name"),
+    [("tool_users_approve", "on_approve"), ("tool_users_reject", "on_reject")],
+)
+def test_users_mcp_fires_consumer_hook(
+    tmp_path: Path, monkeypatch, tool_name: str, hook_name: str
+) -> None:
+    """The headline #356 regression: a consumer with a wired
+    ``on_approve`` / ``on_reject`` in ``hooks.py`` must see it fire
+    when an agent calls the MCP tool — same contract the HTTP path
+    has, same contract #332 gave the CLI.
+
+    Assert via a sentinel file the hook writes — the same pattern
+    the CLI test uses so the two surfaces are pinned to identical
+    behaviour."""
+    _seed_user_and_env(tmp_path, monkeypatch)
+    sentinel = tmp_path / f"{hook_name}_fired.txt"
+    (tmp_path / "hooks.py").write_text(
+        "from pathlib import Path\n"
+        "\n"
+        f"def {hook_name}(user):\n"
+        f"    Path({str(sentinel)!r}).write_text(user.email)\n"
+    )
+
+    tool = getattr(mcp, tool_name)
+    # ``tool_users_reject`` takes ``no_email``; ``tool_users_approve``
+    # doesn't (its no-email path is the console-buffer swap done
+    # internally). Both succeed without it for the hook-firing pin.
+    result = tool("alice@example.com") if tool_name == "tool_users_approve" else tool(
+        "alice@example.com", no_email=True
+    )
+    assert result["ok"] is True, result
+    assert result["changed"] is True
+    assert sentinel.exists(), (
+        f"{hook_name} did NOT fire on the MCP path — autoload missing, "
+        "consumer hooks silently dropped (#356)."
+    )
+    assert sentinel.read_text() == "alice@example.com"
+
+
+@pytest.mark.parametrize(
+    "tool_name", ["tool_users_approve", "tool_users_reject"]
+)
+def test_users_mcp_no_hooks_py_does_not_crash(
+    tmp_path: Path, monkeypatch, tool_name: str
+) -> None:
+    """Missing ``hooks.py`` is a silent no-op — the MCP tool still
+    succeeds (pins the empty-kwargs branch of ``_autoload_consumer_hooks``
+    on the MCP path, symmetric to the CLI test in test_cli.py)."""
+    _seed_user_and_env(tmp_path, monkeypatch)
+    assert not (tmp_path / "hooks.py").exists()
+
+    tool = getattr(mcp, tool_name)
+    result = tool("alice@example.com") if tool_name == "tool_users_approve" else tool(
+        "alice@example.com", no_email=True
+    )
+    assert result["ok"] is True, result
+    assert result["changed"] is True
+
+
 # -------------------- users_issue_reset (#280) --------------------
 
 
