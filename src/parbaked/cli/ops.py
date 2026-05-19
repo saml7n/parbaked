@@ -183,6 +183,32 @@ def tunnel(
     )
 
 
+def _require_onboarded(action: str) -> None:
+    """Exit with a friendly pointer at ``parbaked init`` when the project
+    hasn't been onboarded to fly.io yet (#193).
+
+    The fly-shelling commands (``deploy`` / ``logs`` / ``push-secrets`` /
+    ``destroy``) all need a fly app name. Before ``parbaked init``, there
+    is none — and ``flyctl`` returns a cryptic "could not find app" error
+    that doesn't mention parbaked at all. The dev's first interaction
+    with these commands becomes a fly error instead of a parbaked-flavored
+    pointer at the right next step.
+    """
+    from parbaked.cli.deploy_wizard import already_onboarded
+
+    if already_onboarded():
+        return
+    typer.echo(
+        f"✗ Can't `{action}` — this project hasn't been onboarded to fly.io yet.\n\n"
+        "  Run `parbaked init` first — the wizard installs flyctl,\n"
+        "  signs you in, claims a unique fly app name, pushes secrets,\n"
+        "  and runs the first deploy.\n\n"
+        "  After that, `parbaked deploy` is the zero-prompt re-deploy.",
+        err=True,
+    )
+    raise typer.Exit(1)
+
+
 def deploy() -> None:
     """Run ``fly deploy``, generating Dockerfile + fly.toml from parbaked.toml.
 
@@ -209,7 +235,6 @@ def deploy() -> None:
         user_owns_deploy_files,
         write_dockerignore_if_missing,
     )
-    from parbaked.cli.deploy_wizard import already_onboarded
     from parbaked.config import ParbakedConfig
 
     if user_owns_deploy_files():
@@ -230,19 +255,22 @@ def deploy() -> None:
     # ``fly deploy`` errors with a cryptic "could not find app" that
     # doesn't mention parbaked at all — the dev's first deploy interaction
     # is a fly error and their conclusion is "parbaked deploy is broken."
-    if not already_onboarded():
-        typer.echo(
-            "✗ This project hasn't been onboarded to fly.io yet.\n\n"
-            "  Run `parbaked init` first — the wizard installs flyctl,\n"
-            "  signs you in, claims a unique fly app name, pushes secrets,\n"
-            "  and runs the first deploy.\n\n"
-            "  After that, `parbaked deploy` is the zero-prompt re-deploy.",
-            err=True,
-        )
-        raise typer.Exit(1)
+    _require_onboarded("deploy")
 
-    config = ParbakedConfig()
-    dockerfile, fly_toml = generate(BUILD_DIR, config)
+    # Wrap the rest of the deploy in a single ``ValueError`` handler (#193).
+    # Both ``ParbakedConfig()`` (unknown toml keys) and
+    # ``generate()`` (``frontend.source_dir`` outside project root, #121)
+    # raise ``ValueError`` with a friendly message body — but without a
+    # catch, typer/Python prints the raw traceback and the friendly text
+    # gets buried under stack frames. Mirror the err-echo + Exit(1) UX
+    # the rest of this file uses for failure paths.
+    try:
+        config = ParbakedConfig()
+        dockerfile, fly_toml = generate(BUILD_DIR, config)
+    except ValueError as exc:
+        typer.echo(f"✗ {exc}", err=True)
+        raise typer.Exit(1) from None
+
     typer.echo(f"Generated {dockerfile}")
     typer.echo(f"Generated {fly_toml}")
     # ``.dockerignore`` lands at the build-context root (CWD), not in
@@ -266,6 +294,10 @@ def deploy() -> None:
 def logs() -> None:
     """Tail fly.io application logs."""
     _require("fly", "Install flyctl: https://fly.io/docs/flyctl/install/")
+    # #193: before `parbaked init`, there's no fly app to tail logs from —
+    # ``fly logs`` would surface a cryptic "no app specified" error. Point
+    # at the right next command instead.
+    _require_onboarded("logs")
     raise typer.Exit(_run(["fly", "logs"]))
 
 
@@ -279,6 +311,10 @@ def secrets(
     Wraps ``fly secrets import`` which reads ``KEY=VALUE`` lines from stdin.
     """
     _require("fly", "Install flyctl: https://fly.io/docs/flyctl/install/")
+    # #193: before `parbaked init`, there's no fly app to push secrets to.
+    # ``fly secrets import`` would error with "no app specified" — point
+    # at the right next command instead.
+    _require_onboarded("push-secrets")
     if not env_file.exists():
         typer.echo(
             f"✗ {env_file} not found — copy .env.example to .env and fill in your secrets.",
@@ -329,6 +365,16 @@ def destroy(
         "Install flyctl: https://fly.io/docs/flyctl/install/ "
         "(or `brew install flyctl` on macOS).",
     )
+
+    # #193: when ``--app NAME`` is passed, the user is explicitly cleaning
+    # up an orphan fly app whose project may be long gone — the explicit
+    # flag IS their override and we skip the onboarding check. Without
+    # ``--app`` though, we're operating on the current project; if that
+    # project never made it through ``parbaked init``, fly would error
+    # with a cryptic "could not find app" rather than the friendly
+    # parbaked pointer.
+    if app is None:
+        _require_onboarded("destroy")
 
     target = app
     if target is None:
