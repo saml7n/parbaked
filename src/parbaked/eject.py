@@ -494,9 +494,45 @@ def eject(
     bookkeeping) AND any consumer tables declared in ``models.py`` that
     exist in the live DB (#287) — the "walk away with your data"
     promise is meaningless if the user's actual data stays locked up.
+
+    Eject autoloads the consumer's ``models.py`` at entry (#302) so
+    ``SQLModel.metadata.tables`` contains the consumer tables before
+    the metadata-walk in :func:`_consumer_tables_in_live_db`. Without
+    this, callers that didn't go through ``create_app()`` (the CLI
+    ``parbaked eject``, the MCP ``tool_eject``, ad-hoc scripts) would
+    silently miss every consumer-defined table — the #287 fix only
+    worked when ``create_app()`` had already imported models.py for
+    its own create_all. A broken ``models.py`` is not fatal for the
+    parbaked-owned slice of the export: log a WARNING naming the
+    failure and proceed; the user still walks away with users.csv +
+    schema.sql for the framework tables rather than nothing.
     """
     if config is None:
         config = ParbakedConfig()
+
+    # Populate ``SQLModel.metadata.tables`` with consumer-defined
+    # tables BEFORE ``_consumer_tables_in_live_db`` walks metadata
+    # (#302). The CLI/MCP entry points don't go through
+    # ``create_app()``, so without this call metadata only contains
+    # the parbaked-owned tables and the consumer's data is silently
+    # dropped from the export — exactly the failure #287's internal
+    # logic was supposed to prevent.
+    #
+    # ``_autoload_consumer_models`` raises ``RuntimeError`` on a
+    # broken models.py (matching the boot-time contract from #181).
+    # In eject we degrade instead: a broken file is the consumer's
+    # bug to fix, but the off-boarding archive for the parbaked-owned
+    # tables shouldn't be held hostage to it.
+    from parbaked.runtime import _autoload_consumer_models
+    try:
+        _autoload_consumer_models()
+    except RuntimeError as exc:
+        logger.warning(
+            "Consumer tables not exported: %s. The parbaked-owned "
+            "tables (users, _parbaked_*) still landed in the export; "
+            "fix models.py and re-run eject to include consumer data.",
+            exc,
+        )
 
     output_dir = output_dir.resolve()
     _gate_output_dir(output_dir, force=force)

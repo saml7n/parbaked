@@ -9,6 +9,16 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ## [Unreleased]
 
+### Fixed
+- **Eject CLI now exports consumer tables** (#302): `parbaked eject`
+  (and `tool_eject`) autoload `models.py` so the consumer's
+  SQLModel-defined tables make it into `schema.sql` and `data/`. The
+  #287 internal logic was correct but only fired when `create_app()`
+  had pre-imported `models.py`; CLI/MCP entry-points went straight to
+  `eject()` and silently dropped the consumer's actual data. A broken
+  `models.py` now warns instead of crashing the framework-tables
+  export.
+
 ## [1.3.0a6] — 2026-05-19
 
 GDPR + safety release. Headline:
