@@ -20,6 +20,13 @@ promises a CHANGELOG migration recipe for every breaking change.
   hadn't enabled the flag.
 
 ### Changed
+- **Starter `models.py` calls out the user-extension pattern inline**
+  (#361): the scaffold's docstring + example now state up front that
+  parbaked owns the `users` table and that extra per-user fields
+  should live in a related table keyed on `users.id`. Previously this
+  was documented only at AGENTS.md:179 — a dev who landed in
+  `models.py` first might try to edit the vendored `User` model or
+  drop parbaked thinking it didn't support custom user data.
 
 ### Fixed
 
