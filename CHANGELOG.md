@@ -10,6 +10,14 @@ promises a CHANGELOG migration recipe for every breaking change.
 ## [Unreleased]
 
 ### Added
+- **`-h` shortcut for `--help`** (#318 partial): the de-facto Unix
+  convention (git, docker, fly, uv, gh) now works on parbaked too —
+  `parbaked -h`, `parbaked users -h`, etc.
+- **Shell-completion install: `parbaked --install-completion`**
+  (#318 partial): generates and installs bash / zsh / fish /
+  powershell completion scripts. `--show-completion` prints to
+  stdout for manual install. Typer ships this for free; we just
+  hadn't enabled the flag.
 
 ### Changed
 

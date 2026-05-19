@@ -770,6 +770,59 @@ def test_version_flag_listed_in_root_help() -> None:
     assert "-V" in flat
 
 
+# -------------------- -h shortcut + --install-completion (#318 partial) --------------------
+#
+# ``-h`` as an alias for ``--help`` is the de-facto Unix convention every
+# dev tool a vibe-coder reaches for already honours (git, docker, fly,
+# uv, gh, ruff). Same story for ``--install-completion`` —
+# bash/zsh/fish/powershell tab-completion is what makes the CLI
+# discoverable from inside an editor or fresh shell. Both ship with
+# typer for free; #318 just hadn't enabled them.
+
+
+def test_dash_h_shortcut_matches_help() -> None:
+    """``parbaked -h`` exits 0 and prints the same help surface as
+    ``parbaked --help`` (#318 partial). The flag-options output varies
+    slightly (one shows ``-h, --help``, the other shows the resolved
+    flag), so we assert the load-bearing pieces: exit code, the
+    ``Usage:`` header, and the tagline that pins it to root help.
+    """
+    short = runner.invoke(cli_app, ["-h"])
+    long = runner.invoke(cli_app, ["--help"])
+    assert short.exit_code == 0, short.output
+    assert long.exit_code == 0, long.output
+    assert "Usage:" in short.output
+    assert "Signup + admin approval" in short.output
+    assert "Signup + admin approval" in long.output
+
+
+def test_dash_h_propagates_to_subcommand_groups() -> None:
+    """``-h`` works on each ``add_typer`` group too — typer doesn't
+    propagate the root ``context_settings`` automatically, so each
+    sub-Typer (``users``, ``admin``, ``email``) repeats the opt-in.
+    Regression-guard so a future group added without the opt-in fails
+    here rather than surprising a user.
+    """
+    for group in ("users", "admin", "email"):
+        result = runner.invoke(cli_app, [group, "-h"])
+        assert result.exit_code == 0, (group, result.output)
+        assert "Usage:" in result.output, (group, result.output)
+
+
+def test_help_advertises_install_completion_options() -> None:
+    """``parbaked --help`` lists ``--install-completion`` and
+    ``--show-completion`` — typer ships the callbacks for free with
+    ``add_completion=True`` (#318 partial). Without this assertion a
+    future ``add_completion=False`` regression would silently strip
+    shell-completion support.
+    """
+    result = runner.invoke(cli_app, ["--help"])
+    assert result.exit_code == 0, result.output
+    flat = _flatten(result.output)
+    assert "--install-completion" in flat
+    assert "--show-completion" in flat
+
+
 # -------------------- .parbaked/dev_port port detection (#333) --------------------
 #
 # Bug: ``parbaked dev --port 8765`` set uvicorn's bind port but

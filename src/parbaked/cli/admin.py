@@ -10,9 +10,13 @@ import typer
 
 from parbaked.cli._console import console, error, info, success
 
+# ``-h`` mirrors ``--help`` at every subcommand level (#318 partial) —
+# Typer/click doesn't automatically propagate the root ``context_settings``
+# to sub-Typer groups, so each group repeats the same opt-in.
 admin_app = typer.Typer(
     help="Manage the admin password, invite admins, run pending DB migrations.",
     no_args_is_help=True,
+    context_settings={"help_option_names": ["-h", "--help"]},
 )
 
 
