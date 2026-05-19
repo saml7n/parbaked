@@ -18,6 +18,14 @@ promises a CHANGELOG migration recipe for every breaking change.
   powershell completion scripts. `--show-completion` prints to
   stdout for manual install. Typer ships this for free; we just
   hadn't enabled the flag.
+- **`x-ratelimit-policy` response header on rate-limited endpoints**
+  (#360): the existing slowapi-attached `x-ratelimit-limit` header
+  reports count without the window, so `20/hour` (~20 requests
+  total) and `10/minute` (~600/hour) look almost identical from
+  headers. Every rate-limited endpoint now also returns
+  `x-ratelimit-policy: <count>/<window>` so consumers can interpret
+  the count correctly. Tracks the IETF RateLimit-Policy draft naming.
+  Unrate-limited endpoints don't get the header.
 
 ### Changed
 - **Starter `models.py` calls out the user-extension pattern inline**
