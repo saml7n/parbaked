@@ -87,6 +87,71 @@ def test_users_list_marks_verified(project_dir: Path) -> None:
     assert "✓" not in bob_line
 
 
+def test_users_list_escapes_rich_markup_in_user_names(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#221 Devin: rich.Table parses cell values as markup, so a user
+    with name ``[red]Evil[/red]`` would render as styled "Evil" instead
+    of the literal string. The CLI escapes user-supplied fields so the
+    display matches what's in the DB.
+    """
+    import os
+
+    from sqlmodel import Session, SQLModel, create_engine
+
+    from parbaked.app import Parbaked
+    from parbaked.auth.models import User, UserStatus
+    from parbaked.config import ParbakedConfig
+
+    monkeypatch.chdir(tmp_path)
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+
+    config = ParbakedConfig(
+        app_url="http://testserver",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+    )
+    pb = Parbaked.__new__(Parbaked)
+    pb.config = config
+    engine = create_engine(f"sqlite:///{tmp_path / 'pb.db'}")
+    SQLModel.metadata.create_all(engine)
+    pb.engine = engine
+
+    with Session(engine) as s:
+        s.add(User(
+            email="evil@example.com",
+            name="[red]Evil[/red]",
+            password_hash="x" * 60,
+            status=UserStatus.active,
+        ))
+        s.commit()
+
+    # Force the CLI to point at this DB.
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    # Write a .parbaked.json so load_config doesn't fail.
+    import json
+    (tmp_path / ".parbaked.json").write_text(json.dumps({
+        "jwt_secret": "x" * 32,
+        "approval_token_secret": "x" * 32,
+    }))
+
+    result = runner.invoke(cli_app, ["users", "list"])
+    assert result.exit_code == 0, result.output
+    # Strip ANSI escapes so the assertion is robust to terminal styling
+    # and to rich's line-wrapping on Python 3.11 CI.
+    import re
+
+    stripped = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    # The literal bracketed name must appear in the output — if rich
+    # parsed it as markup, the brackets would be gone.
+    assert "[red]Evil[/red]" in stripped, (
+        f"rich markup leaked through; user name was parsed as style: "
+        f"{stripped!r}"
+    )
+
+
 # -------------------- users show --------------------
 
 

@@ -10,6 +10,7 @@ Useful when:
 from __future__ import annotations
 
 import typer
+from rich.markup import escape as _rich_escape
 from rich.table import Table
 from sqlmodel import select
 
@@ -75,7 +76,17 @@ def list_users() -> None:
         else:
             status_cell = f"[yellow]{status_value}[/yellow]"
         signup = u.created_at.strftime("%Y-%m-%d %H:%M")
-        table.add_row(verified, status_cell, u.email, u.name[:25], signup)
+        # Rich parses cell values as markup by default — a user name like
+        # ``[red]Evil[/red]`` would be rendered as styled "Evil" rather
+        # than the literal string. Escape user-supplied fields so the
+        # display matches what's actually in the DB (#221 Devin).
+        table.add_row(
+            verified,
+            status_cell,
+            _rich_escape(u.email),
+            _rich_escape(u.name[:25]),
+            signup,
+        )
     console.print(table)
 
 
