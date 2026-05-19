@@ -59,11 +59,6 @@ class User(SQLModel, table=True):
         ),
     )
 
-    @property
-    def email_verified(self) -> bool:
-        return self.email_verified_at is not None
-
-
 class SchemaVersion(SQLModel, table=True):
     """One-row table that records the highest applied migration index (#10).
 
