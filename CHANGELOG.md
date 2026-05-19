@@ -10,6 +10,14 @@ promises a CHANGELOG migration recipe for every breaking change.
 ## [Unreleased]
 
 ### Added
+- **`parbaked --version` / `-V` flag** (#317): the de-facto Unix
+  convention (git, python, node, uv, ruff, …) now works on parbaked too.
+  Prints `parbaked <version>` and exits 0. The existing
+  `parbaked version` subcommand stays as-is for backwards compatibility
+  and is free to grow extra context (python version, install path) later.
+  An AI agent or human reading `parbaked --help` will now discover the
+  flag under root-level Options without falling back to grepping for a
+  hidden subcommand.
 - **Boot banner reports what got autoloaded** (#306): a new
   "Discovered:" block lists the number of consumer tables in
   `models.py`, the hook callbacks picked up from `hooks.py`, and the

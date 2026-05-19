@@ -344,3 +344,65 @@ def test_no_help_output_leaks_github_issue_numbers() -> None:
         if match:
             leaks.append((" ".join(argv), match.group(0)))
     assert not leaks, f"Issue refs leaked into --help: {leaks}"
+
+
+# -------------------- --version / -V (#317) --------------------
+#
+# ``parbaked --version`` / ``-V`` is the de-facto Unix convention (git,
+# python, node, uv, ruff, …). Before #317 the only way to read the
+# version was the ``parbaked version`` subcommand — the flag form
+# crashed with "No such option". These tests pin the flag *and* preserve
+# the existing subcommand.
+#
+# CI gotcha: rich/typer wraps long output at the terminal width, so
+# version output may contain ANSI escapes / line-wrapping whitespace.
+# We strip ANSI and collapse whitespace before asserting.
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _flatten(text: str) -> str:
+    """Strip ANSI escapes and collapse whitespace for terminal-width-safe
+    assertions."""
+    return " ".join(_ANSI_RE.sub("", text).split())
+
+
+def test_version_flag_long_prints_version_and_exits_zero() -> None:
+    """``parbaked --version`` prints ``parbaked <version>`` and exits 0."""
+    from parbaked import __version__
+
+    result = runner.invoke(cli_app, ["--version"])
+    assert result.exit_code == 0, result.output
+    assert f"parbaked {__version__}" in _flatten(result.output)
+
+
+def test_version_flag_short_prints_version_and_exits_zero() -> None:
+    """``parbaked -V`` matches ``--version`` (#317)."""
+    from parbaked import __version__
+
+    result = runner.invoke(cli_app, ["-V"])
+    assert result.exit_code == 0, result.output
+    assert f"parbaked {__version__}" in _flatten(result.output)
+
+
+def test_version_subcommand_still_works() -> None:
+    """The existing ``parbaked version`` subcommand stays as-is — the
+    --version flag is additive, not a replacement.
+    """
+    from parbaked import __version__
+
+    result = runner.invoke(cli_app, ["version"])
+    assert result.exit_code == 0, result.output
+    assert __version__ in _flatten(result.output)
+
+
+def test_version_flag_listed_in_root_help() -> None:
+    """``parbaked --help`` advertises ``--version`` / ``-V`` under
+    root-level Options — agents and humans scanning ``--help`` should
+    discover it without falling back to the subcommand.
+    """
+    result = runner.invoke(cli_app, ["--help"])
+    assert result.exit_code == 0
+    flat = _flatten(result.output)
+    assert "--version" in flat
+    assert "-V" in flat
