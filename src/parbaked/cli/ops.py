@@ -195,9 +195,18 @@ def _port_in_use(host: str, port: int) -> bool:
     on 127.0.0.1 just as much as with one on 0.0.0.0.
     """
     probe_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(0.5)
-        return sock.connect_ex((probe_host, port)) == 0
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.5)
+            return sock.connect_ex((probe_host, port)) == 0
+    except OSError:
+        # IPv6 hosts (``::``, ``::1``) raise ``socket.gaierror`` against
+        # an ``AF_INET`` socket — also any other "we can't probe this
+        # safely" error. Returning False means "we couldn't determine
+        # the port was in use" which lets uvicorn handle its own
+        # binding errors as a fallback rather than blocking a valid
+        # config (#315 Devin).
+        return False
 
 
 def _identify_port_holder(port: int) -> tuple[int | None, str | None]:
