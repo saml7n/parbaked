@@ -37,6 +37,17 @@ promises a CHANGELOG migration recipe for every breaking change.
   different-looking page from the one they signed up on.
 
 ### Fixed
+- **`parbaked eject` works on a freshly-scaffolded never-booted project** (#349):
+  `parbaked new x && cd x && parbaked eject` used to crash with
+  `sqlite3.OperationalError: no such table: users` because the DB file
+  didn't exist yet — parbaked's migrations only ran on first
+  `create_app()`. Eject now probes for the `users` table and runs
+  `apply_migrations` on-demand when the parbaked-owned schema is
+  missing, so scaffold-then-eject works end-to-end without booting the
+  dev server. Already-booted DBs skip the step, preserving the #287
+  contract that consumer tables declared but not yet materialised are
+  warned about, not silently created. The parbaked-owned-schema
+  parallel to the #302 consumer-models autoload.
 - **`parbaked dev` diagnoses port-in-use before uvicorn boots** (#315):
   the old behaviour was uvicorn launching, failing with a bare
   `[Errno 48] Address already in use`, then dumping a Python traceback
