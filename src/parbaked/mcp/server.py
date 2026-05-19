@@ -29,6 +29,7 @@ import shutil
 import socket
 import subprocess
 import textwrap
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -562,19 +563,8 @@ def build_server():
             with contextlib.suppress(AttributeError):
                 inner.version = __version__
 
-    registrations = [
-        ("scaffold", "Scaffold a new parbaked project", tool_scaffold),
-        ("add_route", "Generate a routes/*.py file with an empty handler", tool_add_route),
-        ("add_model", "Append a SQLModel table to models.py, keyed on users.id", tool_add_model),
-        ("dev", "Start the local dev server in the background; returns the URL", tool_dev),
-        ("users_list", "Every parbaked user as structured JSON", tool_users_list),
-        ("users_approve", "Approve a pending user by email", tool_users_approve),
-        ("email_setup_status", "Report current email transport mode", tool_email_setup_status),
-        ("deploy_status", "Whether the project has been deployed to fly.io", tool_deploy_status),
-        ("deploy", "Redeploy to fly.io (requires prior `parbaked init`)", tool_deploy),
-    ]
-    for name, desc, fn in registrations:
-        server.tool(name=name, description=desc)(fn)
+    for name, (description, fn) in TOOLS.items():
+        server.tool(name=name, description=description)(fn)
 
     return server
 
@@ -585,17 +575,20 @@ def run() -> None:
     server.run()
 
 
-# Re-export the registered names so tests can import them directly.
-TOOLS = {
-    "scaffold": tool_scaffold,
-    "add_route": tool_add_route,
-    "add_model": tool_add_model,
-    "dev": tool_dev,
-    "users_list": tool_users_list,
-    "users_approve": tool_users_approve,
-    "email_setup_status": tool_email_setup_status,
-    "deploy_status": tool_deploy_status,
-    "deploy": tool_deploy,
+# Single source of truth for the MCP tool surface (#263). ``build_server``
+# iterates this dict; tests import it to assert the registered set matches.
+# Adding a new tool means editing one place — no parallel ``registrations``
+# list to keep in sync.
+TOOLS: dict[str, tuple[str, Callable[..., dict[str, Any]]]] = {
+    "scaffold": ("Scaffold a new parbaked project", tool_scaffold),
+    "add_route": ("Generate a routes/*.py file with an empty handler", tool_add_route),
+    "add_model": ("Append a SQLModel table to models.py, keyed on users.id", tool_add_model),
+    "dev": ("Start the local dev server in the background; returns the URL", tool_dev),
+    "users_list": ("Every parbaked user as structured JSON", tool_users_list),
+    "users_approve": ("Approve a pending user by email", tool_users_approve),
+    "email_setup_status": ("Report current email transport mode", tool_email_setup_status),
+    "deploy_status": ("Whether the project has been deployed to fly.io", tool_deploy_status),
+    "deploy": ("Redeploy to fly.io (requires prior `parbaked init`)", tool_deploy),
 }
 
 
