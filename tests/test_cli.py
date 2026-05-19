@@ -169,6 +169,116 @@ def test_users_show_existing(project_dir: Path) -> None:
     assert "verified:" in result.output
 
 
+# -------------------- users list / show --json (#318 partial) --------------------
+#
+# ``--json`` on the two read-only ``users`` commands emits the same
+# dict the MCP ``tool_users_list`` / ``tool_users_show`` tools return —
+# field names match exactly so shell pipelines and agents that don't
+# speak MCP can read parbaked state structurally. ANSI styling is
+# stripped, and not-found errors emit a JSON object to stderr with a
+# non-zero exit (per #334).
+
+
+def test_users_list_json_emits_seeded_users(project_dir: Path) -> None:
+    result = runner.invoke(cli_app, ["users", "list", "--json"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    # Envelope shape mirrors the MCP ``tool_users_list`` exactly:
+    # ``{"ok": true, "users": [...]}`` — the CLI and MCP surfaces are
+    # byte-for-byte interchangeable so a consumer's ``jq`` query (e.g.
+    # ``.users[].email``) works against either.
+    assert payload["ok"] is True
+    rows = payload["users"]
+    assert isinstance(rows, list)
+    emails = {row["email"] for row in rows}
+    assert "alice@example.com" in emails
+    assert "bob@example.com" in emails
+    # Each row must carry the MCP ``tool_users_list`` per-row shape —
+    # if a field drops out, an agent swapping between the CLI surface
+    # and the MCP tool would silently get inconsistent data.
+    for row in rows:
+        assert set(row.keys()) == {
+            "id",
+            "email",
+            "name",
+            "status",
+            "email_verified",
+            "created_at",
+        }
+
+
+def test_users_list_json_strips_ansi(project_dir: Path) -> None:
+    """``--json`` mode must not emit ANSI escape codes — the whole
+    point is feeding the output to ``jq`` or another parser.
+    """
+    result = runner.invoke(cli_app, ["users", "list", "--json"])
+    assert result.exit_code == 0, result.output
+    assert "\x1b[" not in result.stdout
+
+
+def test_users_show_json_emits_full_user_dict(project_dir: Path) -> None:
+    result = runner.invoke(
+        cli_app, ["users", "show", "alice@example.com", "--json"]
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is True
+    user = payload["user"]
+    assert user["email"] == "alice@example.com"
+    # Verified status + lifecycle timestamps are the fields a caller
+    # inspecting a single user cares about — match MCP
+    # ``tool_users_show``'s shape exactly.
+    for key in (
+        "id",
+        "email",
+        "name",
+        "status",
+        "email_verified",
+        "email_verified_at",
+        "created_at",
+        "approved_at",
+        "revoked_at",
+    ):
+        assert key in user, f"missing field {key!r} in {user!r}"
+    # Alice verified in the fixture → ``email_verified`` is True and the
+    # timestamp is populated. Bob did not — the parallel check would
+    # show None there.
+    assert user["email_verified"] is True
+    assert user["email_verified_at"] is not None
+
+
+def test_users_show_json_strips_ansi(project_dir: Path) -> None:
+    result = runner.invoke(
+        cli_app, ["users", "show", "alice@example.com", "--json"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "\x1b[" not in result.stdout
+
+
+def test_users_show_json_missing_user_exits_nonzero_with_json_error(
+    project_dir: Path,
+) -> None:
+    """User-not-found in --json mode: stdout must be empty (so ``jq``
+    doesn't try to parse human prose), stderr carries a JSON error
+    object, exit 1 (matches the #334 contract).
+    """
+    result = runner.invoke(
+        cli_app, ["users", "show", "nobody@example.com", "--json"]
+    )
+    assert result.exit_code == 1, result.output
+    assert result.stdout == ""
+    # The stderr payload must itself be valid JSON — an agent watching
+    # both streams should be able to ``json.loads`` either.
+    err_payload = json.loads(result.stderr)
+    # Error envelope mirrors the MCP ``tool_users_show`` error shape so
+    # a consumer branching on ``payload["ok"]`` works against either
+    # surface — KeyError-on-error would break that contract.
+    assert err_payload == {
+        "ok": False,
+        "error": "no user with email nobody@example.com",
+    }
+
+
 # -------------------- exit code on user-not-found (#334) --------------------
 #
 # Every ``parbaked users <cmd> <email>`` that prints "✗ no user with

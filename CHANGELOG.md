@@ -36,6 +36,18 @@ promises a CHANGELOG migration recipe for every breaking change.
   when there's a named verb). The `--json` output on `parbaked status`
   / `email setup status` / `deploy status` and the `--quiet/-v`
   verbosity flag from #318 stay open for a follow-up.
+- **`--json` output on `parbaked users list` and `parbaked users show`**
+  (#318 partial): mirrors the data the MCP `tool_users_list` /
+  `tool_users_show` already return — success responses wrap the payload
+  as `{"ok": true, "users": [...]}` / `{"ok": true, "user": {...}}` and
+  the user-not-found error path emits
+  `{"ok": false, "error": "no user with email ..."}` to stderr, so the
+  CLI and MCP surfaces are interchangeable byte-for-byte and a consumer
+  branching on `payload["ok"]` works against either. Shell pipelines:
+  `parbaked users list --json | jq '.users[] | select(.status=="pending")'`.
+  ANSI styling is stripped in JSON mode. `parbaked status`,
+  `parbaked email setup status`, and `parbaked deploy status` — also
+  called out in #318 — stay open for a follow-up.
 
 ### Changed
 - **Starter `models.py` calls out the user-extension pattern inline**
