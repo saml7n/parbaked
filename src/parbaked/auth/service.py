@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import enum
 import logging
+import secrets as _secrets
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -32,6 +33,7 @@ from parbaked.auth.passwords import hash_password, verify_password
 from parbaked.auth.tokens import (
     InvalidPasswordResetToken,
     InvalidVerifyToken,
+    create_admin_signin_token,
     create_approval_token,
     create_password_reset_token,
     create_verify_token,
@@ -747,3 +749,59 @@ def complete_password_reset(
         ip=ip,
     )
     return ResetOutcome.success, user
+
+
+def admin_signin_request(
+    submitted_email: str | None,
+    *,
+    config: ParbakedConfig,
+    email_transport: EmailTransport,
+    templates: Templates,
+    signin_url_prefix: str,
+    ip: str | None = None,
+) -> bool:
+    """Process an email-mode admin sign-in request. Returns whether the
+    submitted address matched the configured ``admin_email``.
+
+    The boolean is for the audit/observability path only — callers MUST
+    NOT echo it in the response, because doing so would let an attacker
+    enumerate the admin address (same no-enumeration discipline the
+    forgot-password endpoint has used since v0.8, see #130). The route
+    handler renders the same "If that's the admin address, a sign-in
+    link is on its way" page regardless.
+
+    Only a matching address ever triggers a token mint + email send.
+    The configured admin email is the *only* destination; we never mail
+    whatever the operator typed in.
+    """
+    submitted = (submitted_email or "").strip().lower()
+    expected = (
+        str(config.admin_email).strip().lower() if config.admin_email else ""
+    )
+    matched = bool(expected) and _secrets.compare_digest(submitted, expected)
+    if matched:
+        token = create_admin_signin_token(config)
+        signin_url = f"{config.app_url.rstrip('/')}{signin_url_prefix}/signin/{token}"
+        # ``safe_send`` returns False when the transport raises (Resend
+        # 403, bad key, network blip). Thread that result into the audit
+        # event so operators reading logs later can see when no email
+        # left the building — mirrors signup's email_sent shape (#206
+        # item 4, ported into the service function during #227 rebase).
+        sent = safe_send(email_transport, templates.admin_signin(signin_url, config))
+        log_event(
+            "admin.signin.request",
+            ip=ip,
+            success=sent,
+            extra={"matched": True, "email_sent": sent},
+        )
+    else:
+        # Don't leak which email is configured. Don't send a magic link
+        # to whoever the operator typed in either — only the address
+        # baked into config gets messages.
+        log_event(
+            "admin.signin.request",
+            ip=ip,
+            success=False,
+            extra={"reason": "no_match"},
+        )
+    return matched
