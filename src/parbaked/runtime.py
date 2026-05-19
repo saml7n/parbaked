@@ -633,7 +633,48 @@ def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
         ``Accept: text/html,...`` (or ``*/*``) and continue to get the
         SPA fallback. Missing ``Accept`` is treated as ``*/*`` because
         that's what most clients default to. (#132)
+
+        Also gate on the request *path*: a request for any path that
+        ends in a non-``.html`` file extension (``/favicon.ico``,
+        ``/robots.txt``, ``/apple-touch-icon.png``, ``/manifest.json``,
+        ``/static/main.js``) is the browser asking for a specific
+        asset — if it isn't on disk, the honest answer is 404.
+        Returning ``index.html``'s body for ``GET /favicon.ico``
+        (#304) is actively misleading: the browser tries to render
+        10KB of HTML as an icon, silently fails, and the developer's
+        Network tab shows ``favicon.ico`` served as ``text/html`` with
+        no console error. Paths with no extension (``/dashboard``,
+        ``/profile``) are still treated as client-side routes and
+        fall back to ``index.html``.
         """
+
+        @staticmethod
+        def _path_looks_like_static_asset(path: str) -> bool:
+            """True if ``path`` ends in a non-HTML file extension —
+            i.e. the browser is asking for a specific static asset,
+            not a client-side SPA route.
+
+            ``.html`` / ``.htm`` (and the empty extension) are
+            deliberately excluded: a hand-typed ``/about.html`` from a
+            developer mid-migration should still fall back to the SPA
+            (the SPA is itself HTML — the fallback isn't lying about
+            the content type), and a bare path like ``/dashboard`` is
+            unambiguously a route.
+
+            We don't bother with an explicit allowlist of asset
+            extensions (.ico/.png/.js/.css/...). Any extension that
+            isn't ``.html``/``.htm`` is, by convention, a file the
+            browser expects to receive verbatim. New asset types
+            (.avif, .webmanifest, .woff3) get covered for free.
+            """
+            last_segment = path.rsplit("/", 1)[-1]
+            if "." not in last_segment:
+                return False
+            ext = last_segment.rsplit(".", 1)[-1].lower()
+            # An empty extension (``foo.``) isn't an asset request.
+            if not ext:
+                return False
+            return ext not in ("html", "htm")
 
         @staticmethod
         def _accepts_html(scope) -> bool:
@@ -710,7 +751,19 @@ def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
             try:
                 response = await super().get_response(path, scope)
             except (HTTPException, StarletteHTTPException) as exc:
-                if exc.status_code == 404 and self._accepts_html(scope):
+                # SPA fallback fires only when ALL of these hold:
+                #   - it's a 404 (other errors propagate verbatim)
+                #   - the client accepts HTML (#132 — JSON consumers
+                #     get the honest 404)
+                #   - the path doesn't look like a static-asset
+                #     request (#304 — a missing /favicon.ico should
+                #     404, not get handed index.html and rendered as a
+                #     broken icon)
+                if (
+                    exc.status_code == 404
+                    and self._accepts_html(scope)
+                    and not self._path_looks_like_static_asset(path)
+                ):
                     response = await super().get_response("index.html", scope)
                 else:
                     raise

@@ -19,6 +19,15 @@ promises a CHANGELOG migration recipe for every breaking change.
   before. Collapses the "did my hook actually wire up?" and "did my
   webhook get mounted?" debugging loops into a glance at the banner.
 
+### Changed
+- **Kernel-rendered HTML now matches the starter aesthetic** (#294):
+  the password-reset form, admin-approve confirmation page, magic-link
+  signin landing, and verify-email confirmation page all use the same
+  `system-ui, -apple-system, sans-serif` font, `#111` body text,
+  `#b00` error red, and `#111` button as `web/index.html`. A user
+  clicking a magic link in their inbox no longer lands on a visibly
+  different-looking page from the one they signed up on.
+
 ### Fixed
 - **MCP `add_model` writes a `models.py` that boots** (#301): the
   prior string-match check for "is `from sqlmodel ...` already in
@@ -42,6 +51,17 @@ promises a CHANGELOG migration recipe for every breaking change.
   the user sees the actual validation copy ("value is not a valid email
   address: …"). String-shaped `detail` from parbaked's own 400s still
   renders verbatim.
+- **SPA fallback no longer rewrites `/favicon.ico` (or any static-
+  asset request) to `index.html`** (#304). The fallback that makes
+  `/dashboard/settings` serve the SPA's `index.html` was also catching
+  `/favicon.ico`, `/robots.txt`, `/apple-touch-icon.png`, etc., handing
+  the browser 10KB of HTML labelled `text/html` in place of the asset
+  it asked for. The browser silently failed to render HTML as a
+  favicon — no console error, just a broken tab icon and `favicon.ico
+  → text/html` in the Network tab. The runtime now skips the SPA
+  fallback for any path ending in a non-`.html` file extension; paths
+  with no extension (real client-side routes like `/profile`) still
+  fall back to `index.html`.
 - **`POST /auth/me/email` no longer lies about a verify email in
   dashboard-only mode** (#305): in no-email mode (neither `resend_key`
   nor `admin_email` configured) the endpoint used to return
@@ -52,15 +72,6 @@ promises a CHANGELOG migration recipe for every breaking change.
   edit). Unlike forgot-password, email-change has no honest fallback:
   the verify-the-new-inbox proof IS the flow. Existing email-mode
   behaviour is unchanged.
-
-### Changed
-- **Kernel-rendered HTML now matches the starter aesthetic** (#294):
-  the password-reset form, admin-approve confirmation page, magic-link
-  signin landing, and verify-email confirmation page all use the same
-  `system-ui, -apple-system, sans-serif` font, `#111` body text,
-  `#b00` error red, and `#111` button as `web/index.html`. A user
-  clicking a magic link in their inbox no longer lands on a visibly
-  different-looking page from the one they signed up on.
 
 ## [1.3.0a6] — 2026-05-19
 
