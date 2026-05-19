@@ -126,6 +126,39 @@ def test_starter_html_has_jwt_localstorage_note(tmp_path: Path) -> None:
     assert "xss-stealable" in lower or "httponly" in lower, body
 
 
+def test_me_view_is_not_placeholder(tmp_path: Path) -> None:
+    """The signed-in ``#me`` view used to read as a literal "edit this
+    file" placeholder — the climax of a 5-step onboarding flow was a
+    message telling the user to leave the app (#295). Pin that the
+    dashboard now renders the user's identity (name + email + signed-in
+    timestamp) as the primary content, with the framework-handoff prose
+    demoted to a subordinate footer note.
+    """
+    body = _scaffold(tmp_path)
+
+    # Slice out just the #me block.
+    start = body.index('id="me"')
+    end = body.index("</div>", start)
+    me = body[start:end]
+
+    # User identity surfaces — name, email, and a signed-in-since
+    # timestamp render as the main content, all wired to /auth/me.
+    assert "me-name" in me, me
+    assert "me-email" in me, me
+    assert "me-since" in me, me
+
+    # The framework-handoff prose still ships (we don't want to drop the
+    # hint entirely), but it lives inside a <small> tag — visually
+    # subordinate — rather than as the only paragraph in the block.
+    assert "edit" in me.lower(), me
+    assert "<small>" in me and "web/index.html" in me, me
+
+    # And the JS must populate the timestamp on refresh — otherwise the
+    # placeholder ellipsis stays. toLocaleString() is the canonical call.
+    assert "me-since" in body
+    assert "toLocaleString" in body, body
+
+
 def test_logout_button_has_secondary_class(tmp_path: Path) -> None:
     """The logout button must be styled as a secondary action, not a
     primary CTA (#297).

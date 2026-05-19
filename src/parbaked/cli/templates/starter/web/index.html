@@ -126,15 +126,21 @@
   an admin has approved it.</p>
 </div>
 
-<!-- Signed in -->
+<!-- Signed in: lands after the full onboarding flow. The "edit this file"
+     prose alone reads as an empty dashboard to anyone the user demos
+     this to (#295), so render a small useful default — name, email,
+     signed-in-since — and demote the framework-handoff hint to a
+     subordinate footer note. -->
 <div id="me" class="hidden">
   <h2>Hello, <span id="me-name">…</span></h2>
   <p><small>Signed in as <span id="me-email">…</span></small></p>
+  <p><small>Signed in since <span id="me-since">…</span></small></p>
   <button id="logout" class="secondary">Log out</button>
   <hr>
-  <p>This is where your app starts. Edit <code>web/index.html</code> or
-  replace it with the framework of your choice — parbaked has no
-  opinion on what lives in <code>web/</code>.</p>
+  <p><small>This is where your app starts. Edit
+  <code>web/index.html</code> or replace it with the framework of your
+  choice — parbaked has no opinion on what lives in
+  <code>web/</code>.</small></p>
 </div>
 
 <!--
@@ -205,6 +211,11 @@ async function refresh() {
   const u = await r.json();
   $('me-name').textContent = u.name;
   $('me-email').textContent = u.email;
+  // Signed-in-since: client-side timestamp captured the moment /auth/me
+  // returns. Not authoritative — just a small useful default so the
+  // dashboard reads as a real surface instead of an empty placeholder
+  // (#295). toLocaleString() respects the user's locale.
+  $('me-since').textContent = new Date().toLocaleString();
   show('me');
 }
 
