@@ -291,6 +291,7 @@ This is the **only** thing you should import:
 | `User` | `parbaked` | The SQLModel User class. Use as a type hint on protected routes. |
 | `UserStatus` | `parbaked` | Enum: `pending` / `active` / `rejected`. |
 | `eject` | `parbaked` | Off-boarding operation. Writes `parbaked-export/` (schema.sql + CSVs + Dockerfile + fly.toml + .env.example + MANIFEST.md). Callable from Python, MCP, or scheduled jobs — `parbaked eject` is the CLI wrapper. |
+| `BackgroundTasks` | `parbaked` | Re-exported `fastapi.BackgroundTasks` for fire-and-forget side effects from route handlers (#274). See "Background work" above. |
 | `ConsoleEmail` | `parbaked.email` | Dev — prints to stdout. The default. |
 | `ResendEmail` | `parbaked.email` | Prod — Resend HTTP API. Auto-selected when `PARBAKED_RESEND_KEY` is set. |
 | `EmailTransport` | `parbaked.email` | Protocol — implement for a different provider. |
