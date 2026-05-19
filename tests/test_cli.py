@@ -22,6 +22,12 @@ from parbaked.email import ConsoleEmail
 
 runner = CliRunner()
 
+# ANSI escape stripper — rich/typer line-wrap output on Python 3.11 CI
+# and inject SGR codes for colour even when stdout isn't a TTY. Define
+# once at module scope so both the #334 exit-code tests and the #317
+# version-flag tests can share it. Used via :func:`_strip_ansi`.
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
 
 @pytest.fixture
 def project_dir(tmp_path: Path, monkeypatch) -> Path:
@@ -163,9 +169,31 @@ def test_users_show_existing(project_dir: Path) -> None:
     assert "verified:" in result.output
 
 
-def test_users_show_missing_user_exits_1(project_dir: Path) -> None:
-    result = runner.invoke(cli_app, ["users", "show", "nobody@example.com"])
-    assert result.exit_code == 1
+# -------------------- exit code on user-not-found (#334) --------------------
+#
+# Every ``parbaked users <cmd> <email>`` that prints "✗ no user with
+# email ..." must exit non-zero so shell-chained commands and CI scripts
+# can detect the failure (``parbaked users show nope && do_thing``
+# previously ran ``do_thing`` regardless).
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["users", "show", "nobody@example.com"],
+        ["users", "approve", "nobody@example.com", "--no-email"],
+        ["users", "reject", "nobody@example.com", "--no-email"],
+        ["users", "issue-reset", "nobody@example.com"],
+    ],
+    ids=["show", "approve", "reject", "issue-reset"],
+)
+def test_users_missing_user_exits_nonzero(project_dir: Path, argv: list[str]) -> None:
+    result = runner.invoke(cli_app, argv)
+    assert result.exit_code == 1, result.output
+    combined = _ANSI_RE.sub(
+        "", result.output + (result.stderr if hasattr(result, "stderr") else "")
+    )
+    assert "no user with email" in combined
 
 
 # -------------------- users approve --------------------
@@ -249,6 +277,74 @@ def test_users_approve_does_not_claim_email_sent_when_transport_fails(
     # SHOULD report the failure so the operator can find it in the log
     combined = (result.output + (result.stderr if hasattr(result, 'stderr') else ""))
     assert "welcome email failed" in combined or "email failed" in combined
+
+
+# -------------------- CLI fires consumer hooks (#332) --------------------
+#
+# The HTTP path bakes the autoloaded ``hooks.py`` into the ``Parbaked``
+# instance via ``runtime.create_app``. The CLI runs in a separate process
+# and would otherwise instantiate an empty ``Hooks()``, silently dropping
+# the consumer's lifecycle callbacks. These tests pin the CLI-side
+# autoload so AGENTS.md's "CLI ≡ admin UI" contract holds.
+
+
+@pytest.mark.parametrize(
+    ("subcommand", "hook_name"),
+    [("approve", "on_approve"), ("reject", "on_reject")],
+)
+def test_users_cli_fires_consumer_hook(
+    project_dir: Path, subcommand: str, hook_name: str
+) -> None:
+    sentinel = project_dir / f"{hook_name}_fired.txt"
+    (project_dir / "hooks.py").write_text(
+        "from pathlib import Path\n"
+        "\n"
+        f"def {hook_name}(user):\n"
+        f"    Path({str(sentinel)!r}).write_text(user.email)\n"
+    )
+
+    result = runner.invoke(
+        cli_app, ["users", subcommand, "alice@example.com", "--no-email"]
+    )
+    assert result.exit_code == 0, result.output
+    assert sentinel.exists(), (
+        f"{hook_name} did NOT fire on the CLI path — autoload missing, "
+        "consumer hooks silently dropped (#332)."
+    )
+    assert sentinel.read_text() == "alice@example.com"
+
+
+def test_users_approve_cli_no_hooks_py_does_not_crash(project_dir: Path) -> None:
+    """Missing ``hooks.py`` is a silent no-op — approve still succeeds
+    (pins the empty-kwargs branch of ``_autoload_consumer_hooks`` on the
+    CLI path).
+    """
+    assert not (project_dir / "hooks.py").exists()
+    result = runner.invoke(
+        cli_app, ["users", "approve", "alice@example.com", "--no-email"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "approved alice@example.com" in result.output
+
+
+def test_users_approve_cli_hook_exception_does_not_crash(project_dir: Path) -> None:
+    """A raising consumer hook is swallowed + logged (same defensive
+    behaviour the HTTP path has via ``Hooks.fire``); the DB transition
+    still commits.
+    """
+    (project_dir / "hooks.py").write_text(
+        "def on_approve(user):\n"
+        "    raise RuntimeError('consumer hook is broken')\n"
+    )
+
+    result = runner.invoke(
+        cli_app, ["users", "approve", "alice@example.com", "--no-email"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "approved alice@example.com" in result.output
+
+    show = runner.invoke(cli_app, ["users", "show", "alice@example.com"])
+    assert "status:       active" in show.output
 
 
 # -------------------- admin reset-password --------------------
@@ -357,9 +453,6 @@ def test_no_help_output_leaks_github_issue_numbers() -> None:
 # CI gotcha: rich/typer wraps long output at the terminal width, so
 # version output may contain ANSI escapes / line-wrapping whitespace.
 # We strip ANSI and collapse whitespace before asserting.
-
-_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-
 
 def _flatten(text: str) -> str:
     """Strip ANSI escapes and collapse whitespace for terminal-width-safe
