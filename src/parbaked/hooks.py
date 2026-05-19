@@ -7,12 +7,13 @@ can't break the auth flow.
 
 **Hooks run on the request path.** A 200ms network call inside ``on_signup``
 adds 200ms to every signup response. Keep hooks fast (in-process state
-updates, lightweight queue dispatches) or fire-and-forget. For genuinely
-async work — analytics, notifications — push the event to a queue inside the
-hook and process it elsewhere, or wrap the network call in
-``threading.Thread(target=..., daemon=True).start()``. "Exceptions are
-swallowed" means your hook can't crash the auth flow; it does **not** mean
-your hook is decoupled from response latency.
+updates, lightweight queue dispatches) or fire-and-forget. For genuine
+fire-and-forget, prefer ``BackgroundTasks`` in a route over swallowing the
+work in a hook. For genuinely async work — analytics, notifications — push
+the event to a queue inside the hook and process it elsewhere, or wrap the
+network call in ``threading.Thread(target=..., daemon=True).start()``.
+"Exceptions are swallowed" means your hook can't crash the auth flow; it
+does **not** mean your hook is decoupled from response latency.
 
 Example::
 
