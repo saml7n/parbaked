@@ -145,7 +145,7 @@ def test_signup_queues_verify_email_via_background_tasks(
     assert r.status_code == 201, r.text
 
     safe_send_dispatches = [
-        c for c in add_task_calls if c[0] is router_module._safe_send
+        c for c in add_task_calls if c[0] is router_module.safe_send
     ]
     assert len(safe_send_dispatches) == 1, (
         f"verify-email send must be queued via BackgroundTasks. "

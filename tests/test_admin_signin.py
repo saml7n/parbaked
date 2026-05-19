@@ -203,7 +203,7 @@ def test_signin_url_is_single_audience(email_mode_app) -> None:
     )
 
     _, pb, _ = email_mode_app
-    session_token = create_admin_session_token(pb.config)
+    session_token = create_admin_session_token(pb.config, ttl_hours=12)
     with pytest.raises(InvalidAdminSigninToken):
         verify_admin_signin_token(session_token, pb.config)
 
