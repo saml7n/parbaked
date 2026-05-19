@@ -9,6 +9,15 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ## [Unreleased]
 
+### Changed
+- **Kernel-rendered HTML now matches the starter aesthetic** (#294):
+  the password-reset form, admin-approve confirmation page, magic-link
+  signin landing, and verify-email confirmation page all use the same
+  `system-ui, -apple-system, sans-serif` font, `#111` body text,
+  `#b00` error red, and `#111` button as `web/index.html`. A user
+  clicking a magic link in their inbox no longer lands on a visibly
+  different-looking page from the one they signed up on.
+
 ## [1.3.0a6] — 2026-05-19
 
 GDPR + safety release. Headline:
