@@ -21,11 +21,30 @@ from parbaked.email.resend import ResendEmail
 
 
 def load_config() -> ParbakedConfig:
-    """Load the same config the app loads. Reads `.env` + env vars."""
+    """Load the JWT / approval-token secrets the running app uses.
+
+    Reads ``.env`` + env vars (via pydantic-settings) and, for any
+    secret still empty, falls back to whatever's in
+    ``.parbaked.json``. This is the same fallback chain
+    ``Parbaked.__init__`` runs, scoped to the two secrets that live on
+    :class:`ParbakedConfig`:
+
+    - ``jwt_secret``
+    - ``approval_token_secret``
+
+    The runtime ``Parbaked`` class also restores ``admin_password``
+    from ``.parbaked.json``, but that secret is held on the
+    ``Parbaked`` instance — not on :class:`ParbakedConfig` — so it has
+    no slot here. CLI commands that need the admin password
+    (``parbaked admin reset-password``, etc.) read ``.parbaked.json``
+    directly. Documented per #212.
+    """
     config = ParbakedConfig()
 
     # Fill in auto-generated secrets from .parbaked.json if env vars are unset
-    # — matches the runtime Parbaked() behaviour.
+    # — matches the runtime Parbaked() behaviour for the two secrets that live
+    # on ParbakedConfig. admin_password is intentionally not handled here; it
+    # lives on the Parbaked instance, not the config (see docstring).
     secrets_file = Path(".parbaked.json")
     if secrets_file.exists():
         try:
