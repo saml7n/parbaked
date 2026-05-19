@@ -10,6 +10,14 @@ promises a CHANGELOG migration recipe for every breaking change.
 ## [Unreleased]
 
 ### Added
+
+### Changed
+
+### Fixed
+
+## [1.3.0a7] — 2026-05-19
+
+### Added
 - **Duplicate signup re-sends the verify link to pending users**
   (#314): under #179 a duplicate-email signup returned the same
   `201 + email_sent: true` response shape as a fresh signup
