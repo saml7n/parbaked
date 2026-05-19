@@ -512,12 +512,13 @@ def tool_deploy() -> dict[str, Any]:
     try:
         config = load_config()
         rc = run_deploy(config)
-    except ParbakedError as exc:
-        # Friendly-error path mirrors the CLI: ``ParbakedConfig()``
-        # raises ``ParbakedConfigError`` and ``generate_deploy_files()``
-        # raises ``ParbakedDeployError`` — both subclass ``ParbakedError``
-        # (which subclasses ``ValueError`` for back-compat) and carry a
-        # human-friendly message body (#121, #193, #221).
+    except (ParbakedError, ValueError) as exc:
+        # ``ValueError`` covers malformed parbaked.toml — pydantic-settings'
+        # toml source raises ``tomllib.TOMLDecodeError`` (a ``ValueError``
+        # subclass) on syntax errors. ``ParbakedError`` covers the
+        # generator's own friendly-error path (#121, #193, #221). Devin
+        # caught that narrowing to only ParbakedError dropped malformed-
+        # toml back into an unhandled exception inside MCP.
         return {"ok": False, "error": str(exc)}
     if rc != 0:
         return {"ok": False, "error": f"fly deploy exited {rc}"}

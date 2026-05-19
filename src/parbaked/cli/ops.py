@@ -421,7 +421,13 @@ def deploy() -> None:
     try:
         config = ParbakedConfig()
         files = generate_deploy_files(config)
-    except ParbakedError as exc:
+    except (ParbakedError, ValueError) as exc:
+        # ``ValueError`` covers malformed parbaked.toml — pydantic-settings'
+        # toml source raises ``tomllib.TOMLDecodeError`` (a ``ValueError``
+        # subclass) on syntax errors. ``ParbakedError`` covers the
+        # generator's own friendly-error path (#193 Devin: narrowing to
+        # only ParbakedError dropped TOMLDecodeError back into a raw
+        # traceback).
         error(str(exc))
         raise typer.Exit(1) from None
 
