@@ -513,6 +513,14 @@ class Parbaked:
         rows.append(f"{'Email out:':<14}{email_status}")
         rows.append(f"{'Database:':<14}{self.database_url}")
 
+        # Optional "Discovered:" block (#306). Only rendered when at
+        # least one of ``models.py`` / ``hooks.py`` / ``routes/*.py``
+        # actually contributed something — fresh ``parbaked new`` with
+        # no overrides stays as terse as before. The block sits between
+        # the main rows and any notes (auto-generated-secrets warning)
+        # so the warning keeps the bottom-of-banner emphasis.
+        discovered_rows = self._build_discovered_rows()
+
         # Optional dev-mode-only nudge rows. In prod, _enforce_production_safety
         # has already raised if any secret was auto-generated, so this branch
         # never fires there.
@@ -530,7 +538,7 @@ class Parbaked:
         # text would still look off but isn't expected in any of these
         # fields.
         inner = 2 + max(
-            (len(s) for s in (title, *rows, *notes)),
+            (len(s) for s in (title, *rows, *discovered_rows, *notes)),
             default=0,
         )
         width = max(64, inner + 2)  # +2 for the right-side padding
@@ -546,6 +554,10 @@ class Parbaked:
         ]
         for row in rows:
             lines.append("║  " + row.ljust(width - 2) + "║")
+        if discovered_rows:
+            lines.append("║" + " " * width + "║")
+            for row in discovered_rows:
+                lines.append("║  " + row.ljust(width - 2) + "║")
         if notes:
             lines.append("║" + " " * width + "║")
             for note in notes:
@@ -554,3 +566,67 @@ class Parbaked:
         lines.append("╚" + "═" * width + "╝")
         lines.append("")
         print("\n".join(lines), flush=True)
+
+    def _build_discovered_rows(self) -> list[str]:
+        """Render the "Discovered:" sub-block for the boot banner (#306).
+
+        Reports whatever ``runtime.create_app()`` auto-loaded — consumer
+        tables from ``models.py``, lifecycle hooks from ``hooks.py``,
+        route files from ``routes/``. The block is meant to collapse the
+        "did my hook actually wire up?" debugging loop into a glance at
+        the boot output: if you dropped a ``hooks.py`` and it's not
+        listed here, parbaked didn't pick it up.
+
+        Returns ``[]`` when ``runtime.create_app`` didn't stash a
+        discovery snapshot (Parbaked constructed directly in a test, or
+        nothing autoloaded) so the banner stays as compact as before
+        for the no-overrides case. The "Discovered:" header line is
+        included in the return so the caller can treat the rows as an
+        atomic block.
+        """
+        snapshot = getattr(self, "_discovered", None)
+        if not snapshot:
+            return []
+        models = snapshot.get("models") or []
+        hooks = snapshot.get("hooks") or []
+        route_total = snapshot.get("routes_total") or 0
+        route_breakdown = snapshot.get("routes_by_subdir") or {}
+
+        # Suppress the block entirely when nothing autoloaded — fresh
+        # ``parbaked new`` with no consumer ``models.py`` / ``hooks.py``
+        # / ``routes/*.py`` shouldn't pay banner real estate for empty
+        # rows. The "common no-overrides case" wanted explicitly in
+        # #306.
+        if not models and not hooks and route_total == 0:
+            return []
+
+        rows: list[str] = ["Discovered:"]
+        label_width = 10  # "models" / "hooks" / "routes" + padding
+        if models:
+            # Use "consumer table" / "consumer tables" — distinguishes
+            # consumer-defined tables from parbaked's own (users, schema-
+            # version). Drop the names too: long lists wrap the box
+            # ugly, and the count + sample is what a consumer scanning
+            # for "did my model autoload" actually wants.
+            sample = ", ".join(models[:3])
+            if len(models) > 3:
+                sample += ", …"
+            noun = "consumer table" if len(models) == 1 else "consumer tables"
+            rows.append(f"  {'models':<{label_width}}{len(models)} {noun} ({sample})")
+        if hooks:
+            rows.append(f"  {'hooks':<{label_width}}{', '.join(hooks)}")
+        if route_total:
+            # Per-subdir breakdown only when there are non-root buckets
+            # to show. A flat ``routes/index.py`` + ``routes/dashboard.py``
+            # layout would otherwise render "5 (/ × 5)" which is noise.
+            non_root = sorted(
+                (k, v) for k, v in route_breakdown.items() if k
+            )
+            if non_root:
+                parts = [f"/{name} × {count}" for name, count in non_root]
+                rows.append(
+                    f"  {'routes':<{label_width}}{route_total} ({', '.join(parts)})"
+                )
+            else:
+                rows.append(f"  {'routes':<{label_width}}{route_total}")
+        return rows

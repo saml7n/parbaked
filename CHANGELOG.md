@@ -9,6 +9,16 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ## [Unreleased]
 
+### Added
+- **Boot banner reports what got autoloaded** (#306): a new
+  "Discovered:" block lists the number of consumer tables in
+  `models.py`, the hook callbacks picked up from `hooks.py`, and the
+  route file count with per-subdirectory breakdown (e.g.
+  `routes 5 (/api × 3, /webhooks × 2)`). The block is suppressed when
+  nothing autoloaded so fresh `parbaked new` projects stay as terse as
+  before. Collapses the "did my hook actually wire up?" and "did my
+  webhook get mounted?" debugging loops into a glance at the banner.
+
 ### Changed
 - **Kernel-rendered HTML now matches the starter aesthetic** (#294):
   the password-reset form, admin-approve confirmation page, magic-link
