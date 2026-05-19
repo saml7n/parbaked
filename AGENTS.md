@@ -36,6 +36,29 @@ That mounts at `/profile/`. The path-to-prefix rule: `routes/api/users.py` → `
 
 `current_user` returns `401` for missing/invalid/revoked tokens, `403` for non-active accounts. A token is revoked when the user's row has a `revoked_at` timestamp ≥ the token's `iat` — set on admin reject and successful password reset.
 
+## Background work
+
+parbaked routes can take `background_tasks: BackgroundTasks` and queue post-response side effects (email sends, audit follow-ups, sub-second housekeeping). They run AFTER the response is sent but BEFORE the request worker is free for the next request — suitable for fire-and-forget that finishes in well under a second. For anything slower (third-party API calls with retries, scheduled jobs, cross-request fan-out): eject — parbaked stays single-instance and intentionally doesn't ship a persistent job queue.
+
+```python
+# routes/contact.py
+from fastapi import APIRouter
+from parbaked import BackgroundTasks
+
+router = APIRouter()
+
+def send_followup_email(email: str) -> None:
+    # in-process, sub-second; no retry, no durability
+    ...
+
+@router.post("/")
+def submit(email: str, background_tasks: BackgroundTasks):
+    background_tasks.add_task(send_followup_email, email)
+    return {"ok": True}
+```
+
+`BackgroundTasks` is re-exported from `parbaked` so route files don't need to import directly from FastAPI. It IS suitable for fire-and-forget under 1 second; it is NOT a substitute for retry, durability, or cross-machine fan-out — if you need those, `parbaked eject` and move to a real job framework.
+
 ## Wiring a per-user table
 
 Define your tables in `models.py` — parbaked picks them up at boot. parbaked owns the `users` table — **don't extend it**. Add a related table keyed on `users.id`:

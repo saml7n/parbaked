@@ -35,6 +35,8 @@ and "Testing-only surface", and ``docs/data-format-guarantees.md``):
 
 __version__ = "1.3.0a4"
 
+from fastapi import BackgroundTasks
+
 from parbaked.auth.models import User, UserStatus
 from parbaked.config import ParbakedConfig
 from parbaked.eject import eject
@@ -46,6 +48,7 @@ from parbaked.exceptions import (
 from parbaked.runtime import create_app, current_user, get_session
 
 __all__ = [
+    "BackgroundTasks",
     "ParbakedConfig",
     "ParbakedConfigError",
     "ParbakedDeployError",
