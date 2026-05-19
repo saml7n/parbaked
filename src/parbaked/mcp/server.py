@@ -751,7 +751,11 @@ def tool_users_issue_reset(email: str) -> dict[str, Any]:
     from parbaked.auth.models import User
     from parbaked.auth.tokens import create_password_reset_token
     from parbaked.cli._db import load_config, open_session
-    from parbaked.cli.ops import _user_set_app_url
+    from parbaked.cli.ops import (
+        _read_dev_port,
+        _user_set_app_url,
+        resolved_localhost_base_url,
+    )
 
     config = load_config()
     # Mirror tool_admin_signin's guard: without a signing secret,
@@ -776,7 +780,10 @@ def tool_users_issue_reset(email: str) -> dict[str, Any]:
         return {"ok": False, "error": f"no user with email {email}"}
 
     reset_token = create_password_reset_token(user.id, user.password_hash, config)
-    base_url = config.app_url.rstrip("/")
+    # Resolve via the shared helper so the URL auto-targets a sibling
+    # ``parbaked dev --port N`` via ``.parbaked/dev_port`` (#333) — same
+    # behaviour as the CLI's ``users issue-reset``.
+    base_url = resolved_localhost_base_url(config)
     reset_url = f"{base_url}/auth/reset/{reset_token}"
 
     response: dict[str, Any] = {
@@ -785,11 +792,11 @@ def tool_users_issue_reset(email: str) -> dict[str, Any]:
         "url": reset_url,
         "valid_for_hours": config.password_reset_expiry_hours,
     }
-    # Same hazard as the CLI (#182): if PARBAKED_APP_URL isn't set
-    # anywhere, the link points at the default ``http://localhost:8000``
-    # which may not match the actual dev server. Surface the warning
-    # as a structured field so the agent can relay it.
-    if not _user_set_app_url():
+    # Warn only when BOTH the explicit-config path AND the running-dev
+    # path failed to anchor the URL — the link target is genuinely
+    # ambiguous then. With ``.parbaked/dev_port`` (#333) we no longer
+    # warn just because env/.env/parbaked.toml is unset.
+    if not _user_set_app_url() and _read_dev_port() is None:
         response["warning"] = (
             f"Generated reset URL for {base_url}. If your dev server is "
             "running on a different host/port, set "
@@ -840,7 +847,12 @@ def tool_admin_signin() -> dict[str, Any]:
     engine = open_engine()
     with Session(engine) as session:
         token = create_admin_signin_token(config, session)
-    base_url = config.app_url.rstrip("/")
+    # Match the CLI: auto-detect a sibling ``parbaked dev``'s bound port
+    # via ``.parbaked/dev_port`` so the minted URL actually resolves to
+    # the running server even when ``--port`` differs from 8000 (#333).
+    from parbaked.cli.ops import resolved_localhost_base_url
+
+    base_url = resolved_localhost_base_url(config)
     url = f"{base_url}/auth/admin/signin/{token}"
 
     return {

@@ -93,6 +93,7 @@ def signin() -> None:
 
     from parbaked.auth.tokens import create_admin_signin_token
     from parbaked.cli._db import load_config, open_engine
+    from parbaked.cli.ops import resolved_localhost_base_url
 
     config = load_config()
     if not config.effective_approval_secret():
@@ -106,7 +107,13 @@ def signin() -> None:
     engine = open_engine()
     with Session(engine) as session:
         token = create_admin_signin_token(config, session)
-    base = config.app_url.rstrip("/")
+    # ``resolved_localhost_base_url`` honours an explicit user-set
+    # ``app_url`` (env / .env / parbaked.toml), and otherwise falls back
+    # to the port a sibling ``parbaked dev`` is bound to via
+    # ``.parbaked/dev_port`` (#333) — fixes the regression where
+    # ``parbaked dev --port 8765`` + ``parbaked admin signin`` produced
+    # a link at ``localhost:8000`` that 404'd.
+    base = resolved_localhost_base_url(config)
     url = f"{base}/auth/admin/signin/{token}"
     info("One-time admin sign-in URL (valid 15 minutes):")
     info("")

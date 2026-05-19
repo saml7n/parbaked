@@ -106,6 +106,113 @@ def _user_set_app_url() -> bool:
     return False
 
 
+# Path the running ``parbaked dev`` writes its bound port to so URL-minting
+# commands in OTHER shells (``parbaked admin signin``, ``parbaked users
+# issue-reset``) can target the actual server rather than the
+# ``config.app_url`` default (#333). Written on dev startup, removed on
+# exit (best-effort — a SIGKILL'd dev leaves a stale file behind, hence
+# the read-side staleness check via ``os.kill(pid, 0)``).
+_DEV_PORT_FILE = Path(".parbaked/dev_port")
+
+
+def _read_dev_port() -> int | None:
+    """Return the port a sibling ``parbaked dev`` is bound to, if any.
+
+    Reads ``.parbaked/dev_port`` written by ``dev`` on startup. The file
+    contains ``<pid>\\n<port>`` so we can also check the process is still
+    alive — a SIGKILL'd dev or a crashed reload leaves the file behind.
+
+    Returns ``None`` when:
+    - the file doesn't exist (no dev running, or pre-#333 dev),
+    - the file is malformed,
+    - the pid in the file is no longer a live process on this machine.
+
+    Caller falls back to ``config.app_url`` when ``None``.
+
+    Process-liveness check is best-effort cross-platform: ``os.kill(pid,
+    0)`` raises ``ProcessLookupError`` for dead pids and
+    ``PermissionError`` for live-but-not-ours (treat as live — same user
+    typically, and false-positive "live" just means we use the cached
+    port, which is the right behaviour). On Windows, ``os.kill(pid, 0)``
+    also raises ``ProcessLookupError`` for dead pids via the underlying
+    ``TerminateProcess`` shim.
+    """
+    if not _DEV_PORT_FILE.exists():
+        return None
+    try:
+        raw = _DEV_PORT_FILE.read_text().strip()
+    except OSError:
+        return None
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        # Pre-#333 (or hand-written) port-only file — still honour it
+        # since we have no pid to liveness-check anyway.
+        if len(lines) == 1 and lines[0].isdigit():
+            port = int(lines[0])
+            if 1 <= port <= 65535:
+                return port
+        return None
+    pid_str, port_str = lines[0], lines[1]
+    if not pid_str.isdigit() or not port_str.isdigit():
+        return None
+    pid, port = int(pid_str), int(port_str)
+    if not (1 <= port <= 65535):
+        return None
+    # Liveness: signal 0 is a no-op probe.
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except (PermissionError, OSError):
+        # Live but owned by another user (PermissionError), or the OS
+        # rejected the probe for an unrelated reason. Trust the file —
+        # the wrong call here is to ignore a still-running dev server.
+        pass
+    return port
+
+
+def _write_dev_port(port: int) -> Path | None:
+    """Record this dev process's bound port for sibling CLI commands (#333).
+
+    Writes ``<pid>\\n<port>\\n`` to ``.parbaked/dev_port``. Returns the
+    path written (so the caller can delete it on exit) or ``None`` if
+    the write failed — a missing port file just degrades to the
+    pre-#333 ``config.app_url`` behaviour, never crashes ``dev``.
+    """
+    try:
+        _DEV_PORT_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _DEV_PORT_FILE.write_text(f"{os.getpid()}\n{port}\n")
+    except OSError:
+        return None
+    return _DEV_PORT_FILE
+
+
+def resolved_localhost_base_url(config) -> str:  # noqa: ANN001 — duck-typed
+    """Return the base URL URL-minting CLI commands should use (#333).
+
+    Precedence:
+    1. ``PARBAKED_APP_URL`` env (or ``.env`` / ``parbaked.toml`` ``app_url``)
+       — the user has been explicit, never override.
+    2. ``.parbaked/dev_port`` written by a running ``parbaked dev`` in
+       this project — substitute its actual port into ``localhost``.
+    3. ``config.app_url`` default (``http://localhost:8000``).
+
+    Used by ``parbaked admin signin``, ``parbaked users issue-reset``,
+    and their MCP siblings — every shell-minted URL routes through here
+    so the ``parbaked dev --port 8765`` case yields URLs that actually
+    resolve to the running server.
+    """
+    base = config.app_url.rstrip("/")
+    if _user_set_app_url():
+        # User has been explicit somewhere parbaked respects — never
+        # override even when we could detect a different running port.
+        return base
+    port = _read_dev_port()
+    if port is None:
+        return base
+    return f"http://localhost:{port}"
+
+
 def _start_cloudflared(port: int) -> tuple[subprocess.Popen, str]:
     """Spawn ``cloudflared tunnel --url http://localhost:<port>`` and wait
     for it to print its ``*.trycloudflare.com`` URL.
@@ -379,6 +486,17 @@ def dev(
         display_host = "localhost" if host in ("127.0.0.1", "0.0.0.0") else host
         env["PARBAKED_APP_URL"] = f"http://{display_host}:{port}"
 
+    # Record the bound port so sibling CLI shells (``parbaked admin
+    # signin``, ``parbaked users issue-reset``) can mint URLs that
+    # actually resolve to this server instead of the
+    # ``http://localhost:8000`` default (#333). Skip when ``--tunnel`` is
+    # active — the public trycloudflare URL is what those commands
+    # should target then, and ``env["PARBAKED_APP_URL"]`` already wins
+    # over the dev-port path via ``_user_set_app_url``.
+    port_file: Path | None = None
+    if not tunnel:
+        port_file = _write_dev_port(port)
+
     try:
         rc = _run(cmd, env=env)
     finally:
@@ -388,11 +506,28 @@ def dev(
                 cloudflared_proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 cloudflared_proc.kill()
+        # Best-effort cleanup. A SIGKILL'd ``dev`` can't run this — the
+        # read side's pid-liveness check (``_read_dev_port``) is the
+        # braces for that case.
+        if port_file is not None:
+            import contextlib as _contextlib
+
+            with _contextlib.suppress(OSError):
+                port_file.unlink()
     raise typer.Exit(rc)
 
 
 def tunnel(
-    port: int = typer.Option(8000, "--port", "-p", help="Local port to expose"),
+    port: int | None = typer.Option(
+        None,
+        "--port",
+        "-p",
+        help=(
+            "Local port to expose. Defaults to the port a sibling "
+            "``parbaked dev`` is bound to (via ``.parbaked/dev_port``), "
+            "falling back to 8000."
+        ),
+    ),
 ) -> None:
     """Expose http://localhost:<port> via a cloudflared quick tunnel.
 
@@ -408,8 +543,23 @@ def tunnel(
     *should* be started with that env var too. We can't reach across to
     the user's already-running ``parbaked dev`` to flip it, so we surface
     a reminder in the boot banner instead.
+
+    Port resolution (#333):
+    1. ``--port`` if passed,
+    2. the port from a running sibling ``parbaked dev`` (``.parbaked/dev_port``),
+    3. ``8000`` as the legacy default.
+
+    So ``parbaked dev --port 8765`` + ``parbaked tunnel`` in another shell
+    Just Works without manually re-passing the port.
     """
     _require("cloudflared", _CLOUDFLARED_INSTALL_HINT)
+    if port is None:
+        detected = _read_dev_port()
+        if detected is not None:
+            port = detected
+            info(f"Auto-detected `parbaked dev` on port {port}.")
+        else:
+            port = 8000
     info(
         "Tunnel starting — copy the trycloudflare.com URL and set "
         "PARBAKED_APP_URL to it."

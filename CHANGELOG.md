@@ -37,6 +37,19 @@ promises a CHANGELOG migration recipe for every breaking change.
   different-looking page from the one they signed up on.
 
 ### Fixed
+- **URL-minting CLI commands honour `parbaked dev --port`** (#333):
+  `parbaked admin signin`, `parbaked users issue-reset`, and their MCP
+  siblings used to hard-code `config.app_url` (default
+  `http://localhost:8000`), so running `parbaked dev --port 8765` in one
+  shell and `parbaked admin signin` in another printed a magic link
+  that 404'd. `parbaked dev` now writes its pid + bound port to
+  `.parbaked/dev_port` on startup; the URL-minting commands read it and
+  substitute the actual port. An explicit `PARBAKED_APP_URL` (env /
+  `.env` / `parbaked.toml`) still wins; a SIGKILL'd dev leaves a stale
+  file behind that the read side ignores via a `os.kill(pid, 0)`
+  liveness check. Same auto-detect now seeds `parbaked tunnel`'s default
+  port so `parbaked dev --port 8765` + `parbaked tunnel` in another
+  shell tunnels the right server without re-passing `--port`.
 - **`parbaked eject` works on a freshly-scaffolded never-booted project** (#349):
   `parbaked new x && cd x && parbaked eject` used to crash with
   `sqlite3.OperationalError: no such table: users` because the DB file
