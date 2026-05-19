@@ -10,6 +10,19 @@ promises a CHANGELOG migration recipe for every breaking change.
 ## [Unreleased]
 
 ### Added
+- `hooks.py` auto-discovery — drop a `hooks.py` at the project root
+  (sibling of `models.py`) with module-level `on_signup` / `on_verify` /
+  `on_approve` / `on_reject` / `on_delete` callables and `create_app()`
+  wires them into the active `Parbaked` instance. Previously lifecycle
+  hooks were documented but unreachable from `parbaked dev`, since
+  `parbaked dev` invokes `create_app()` with no kwargs and the only API
+  for passing hooks was `create_app(on_signup=...)`. Mirrors the
+  existing `models.py` autoload contract: missing file is a silent
+  no-op; broken file (syntax error / ImportError) aborts boot with a
+  diagnostic naming the file; non-callable hook symbols log a WARNING
+  and skip. Explicit `create_app(on_signup=...)` kwargs still win for
+  test fixtures and advanced wiring. Starter scaffold ships a
+  commented-out `hooks.py`. Closes #288.
 - `DELETE /auth/me` — soft-delete the current user (GDPR Article 17,
   right to erasure). Scrubs the parbaked-owned `users` row (`email` →
   `deleted-{uuid}@parbaked.invalid`, `name` → `""`, `password_hash` →

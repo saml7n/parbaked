@@ -161,6 +161,34 @@ class Note(SQLModel, table=True):
 
 **Tables defined inside route files won't be created automatically.** `create_app()` runs `create_all` *before* route discovery (so the kernel's auth router has its `users` table ready when imports happen). Declaring `class Foo(SQLModel, table=True)` inside `routes/foo.py` will leave the table un-created and the first query will hit `no such table`. Keep table definitions in `models.py` and import them from route files (`from models import Foo`).
 
+## Lifecycle hooks
+
+React to signup / verify / approve / reject / delete events by dropping a `hooks.py` at the project root (sibling of `models.py`). `create_app()` auto-imports it and wires any module-level callables named `on_signup` / `on_verify` / `on_approve` / `on_reject` / `on_delete` into the active `Parbaked` instance (#288). `parbaked dev` picks this up — no `wsgi.py` needed.
+
+```python
+# hooks.py — fires after the relevant DB commit.
+
+def on_signup(user):
+    # Hooks run on the request path. A 200ms network call here adds
+    # 200ms to every signup response. Keep it fast or thread it off.
+    print(f"[analytics] {user.email} signed up")
+
+def on_approve(user):
+    # Send a welcome DM via your queue / Slack webhook / etc.
+    pass
+```
+
+Discovery rules:
+
+- Missing `hooks.py` → silent no-op (the common case).
+- `hooks.py` with no recognised hook names → boot cleanly, ignore the file (helpers / constants in it are fine).
+- Module-level symbol with a recognised hook name that isn't callable (`on_signup = "literal"`) → log a WARNING naming the symbol, skip it, keep booting.
+- `hooks.py` that fails to import (syntax error, missing dep) → loud `RuntimeError` naming the file. Same contract as the `models.py` autoload (#181): silently swallowing the failure leaves the consumer with documented-but-non-firing hooks, which is a worse debug experience than a clear boot stop.
+
+Hooks receive the `User` row after the relevant DB mutation has committed; any state you read off `user` reflects the new reality. Exceptions raised inside a hook are logged and swallowed so user code can't crash the auth flow — but the hook still adds its full latency to the response. For genuinely async work (third-party API calls, fan-out notifications) push the event to a queue inside the hook or wrap the call in a daemon `threading.Thread`. See the `parbaked.hooks` docstring for the trade-off in detail.
+
+> **Tests + advanced wiring.** Explicit `create_app(on_signup=...)` kwargs still work and override `hooks.py` for that hook. Use the kwarg path for test fixtures (mocked hooks) and for any custom factory in a `wsgi.py`; use `hooks.py` for the application itself.
+
 ## GDPR account self-service
 
 `DELETE /auth/me` (Article 17, right to erasure) and `POST /auth/me/email` + `GET /auth/me/email/verify/{token}` (Article 16, right to rectification) are exposed unconditionally — every parbaked deployment is one EU user away from needing them.
@@ -178,8 +206,7 @@ class Note(SQLModel, table=True):
 > **Consumer table responsibility.** `DELETE /auth/me` scrubs the parbaked-owned `users` row. Your tables keyed on `users.id` are your responsibility. Register an `on_delete` hook to cascade-delete (or anonymize) your own rows, or run a cascade DELETE in your own handler. parbaked never touches your tables.
 
 ```python
-# main.py / wherever you wire create_app
-from parbaked.runtime import create_app
+# hooks.py — auto-discovered by create_app(), see "Lifecycle hooks".
 from sqlmodel import Session, select
 from models import Note  # your per-user table
 
@@ -192,9 +219,6 @@ def on_delete(user):
         for note in session.exec(select(Note).where(Note.user_id == user.id)).all():
             session.delete(note)
         session.commit()
-
-
-app = create_app(on_delete=on_delete)
 ```
 
 `POST /auth/me/email` mints a verify link bound to (user_id, new_email, password_hash fingerprint) and **emails it to the new address** — GDPR-correct flow: prove you can read the destination inbox before parbaked moves the account onto it. The current email is unchanged until the user clicks through. Clicking the verify link swaps the email, revokes outstanding JWTs, and sends a courtesy "your email was changed" notice to the old address.
