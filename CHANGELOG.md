@@ -26,6 +26,16 @@ promises a CHANGELOG migration recipe for every breaking change.
   `x-ratelimit-policy: <count>/<window>` so consumers can interpret
   the count correctly. Tracks the IETF RateLimit-Policy draft naming.
   Unrate-limited endpoints don't get the header.
+- **`parbaked completions <shell>`** subcommand (#318 partial): prints
+  the bash/zsh/fish/powershell completion script to stdout, matching
+  the `docker completion`, `gh completion`, `fly completion`
+  convention. Internally wraps the same typer engine as the
+  `--show-completion` flag added in #376 — the subcommand exists
+  because it's the discoverable surface (auto-complete itself works
+  fine without it, but the install instructions are easier to follow
+  when there's a named verb). The `--json` output on `parbaked status`
+  / `email setup status` / `deploy status` and the `--quiet/-v`
+  verbosity flag from #318 stay open for a follow-up.
 
 ### Changed
 - **Starter `models.py` calls out the user-extension pattern inline**

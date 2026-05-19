@@ -24,6 +24,7 @@ from parbaked import __version__
 from parbaked.cli import ops
 from parbaked.cli._console import console, error, info, success, warn
 from parbaked.cli.admin import admin_app
+from parbaked.cli.completions import completions as _completions
 from parbaked.cli.email import email_app
 from parbaked.cli.users import users_app
 from parbaked.operations.scaffold import (
@@ -639,6 +640,15 @@ def version() -> None:
     # ``markup=False`` so any future version string containing brackets
     # round-trips verbatim.
     console.print(__version__, markup=False, highlight=False)
+
+
+# ``parbaked completions <shell>`` — named verb mirroring the
+# ``docker completion`` / ``gh completion`` / ``fly completion``
+# convention every Unix CLI ships (#318 partial). Wraps the same typer
+# engine as the ``--show-completion`` flag from #376, just under a
+# discoverable subcommand name. Defined in cli/completions.py so the
+# main module stays under the 700-line implicit budget.
+app.command(name="completions")(_completions)
 
 
 if __name__ == "__main__":

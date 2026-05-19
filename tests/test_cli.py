@@ -1126,3 +1126,106 @@ def test_dev_writes_and_removes_dev_port_file(tmp_path: Path, monkeypatch) -> No
     assert not port_file.exists(), (
         ".parbaked/dev_port leaked past dev exit"
     )
+
+
+# -------------------- `parbaked completions <shell>` (#318 partial) --------------------
+#
+# A named subcommand that prints the shell completion script to stdout,
+# mirroring ``docker completion`` / ``gh completion`` / ``fly completion``.
+# Typer already generates the script under ``--show-completion``; the
+# subcommand exists because that's the discoverable surface every Unix
+# CLI ships, and an install-guide line like ``parbaked completions zsh
+# > ~/.zsh/completions/_parbaked`` is muscle memory.
+
+
+def test_completions_bash_prints_bash_script() -> None:
+    """``parbaked completions bash`` exits 0 and emits the bash
+    completion script (the ``_PARBAKED_COMPLETE`` env-var dispatch is
+    the load-bearing token in typer's bash template)."""
+    result = runner.invoke(cli_app, ["completions", "bash"])
+    assert result.exit_code == 0, result.output
+    assert "_PARBAKED_COMPLETE" in result.output
+    assert "_parbaked_completion" in result.output
+    assert "complete -o default -F _parbaked_completion parbaked" in result.output
+
+
+def test_completions_zsh_prints_zsh_script() -> None:
+    """``parbaked completions zsh`` exits 0 and emits the zsh script
+    (``#compdef`` + ``compdef`` are zsh-specific markers)."""
+    result = runner.invoke(cli_app, ["completions", "zsh"])
+    assert result.exit_code == 0, result.output
+    assert "#compdef parbaked" in result.output
+    assert "compdef _parbaked_completion parbaked" in result.output
+
+
+def test_completions_fish_prints_fish_script() -> None:
+    """``parbaked completions fish`` exits 0 and emits the fish script."""
+    result = runner.invoke(cli_app, ["completions", "fish"])
+    assert result.exit_code == 0, result.output
+    # ``complete --no-files`` + the ``_PARBAKED_COMPLETE`` env var are
+    # the fish-specific markers in typer's template.
+    assert "_PARBAKED_COMPLETE" in result.output
+    assert "complete" in result.output
+
+
+def test_completions_powershell_prints_powershell_script() -> None:
+    """``parbaked completions powershell`` exits 0 and emits the
+    powershell script."""
+    result = runner.invoke(cli_app, ["completions", "powershell"])
+    assert result.exit_code == 0, result.output
+    assert "_PARBAKED_COMPLETE" in result.output
+
+
+def test_completions_invalid_shell_exits_one_with_friendly_error() -> None:
+    """An unknown shell exits 1 with an error message that lists the
+    valid choices — so users grepping ``--help`` or hitting a typo
+    discover what they meant."""
+    result = runner.invoke(cli_app, ["completions", "tcsh"])
+    assert result.exit_code == 1, result.output
+    # The error names the bad input AND lists every valid shell, so the
+    # user can fix the typo without re-reading the manpage.
+    combined = result.output + (result.stderr if result.stderr_bytes else "")
+    assert "tcsh" in combined
+    for valid in ("bash", "zsh", "fish", "powershell"):
+        assert valid in combined, f"missing valid shell {valid!r} in error: {combined!r}"
+
+
+def test_completions_matches_typer_engine_output() -> None:
+    """``parbaked completions <shell>`` wraps typer's own
+    ``get_completion_script`` rather than emitting a hand-rolled
+    template. Without this assertion the subcommand could silently
+    drift into a second generator (and #318 explicitly asks us not to:
+    "confirm we're not building a separate script generator").
+
+    The ``--show-completion`` root flag added in #376 also delegates to
+    the same engine, so this check transitively pins parity between the
+    two surfaces.
+    """
+    from typer.completion import get_completion_script
+
+    for shell in ("bash", "zsh", "fish", "powershell"):
+        sub_result = runner.invoke(cli_app, ["completions", shell])
+        assert sub_result.exit_code == 0, (shell, sub_result.output)
+        expected = get_completion_script(
+            prog_name="parbaked",
+            complete_var="_PARBAKED_COMPLETE",
+            shell=shell,
+        )
+        # ``in`` rather than ``==`` so a trailing newline from
+        # ``typer.echo`` doesn't make the comparison brittle — what
+        # matters is that the subcommand's output IS the engine's
+        # output verbatim, not that it adds/strips whitespace.
+        assert expected.strip() in sub_result.output, (
+            shell,
+            sub_result.output,
+            expected,
+        )
+
+
+def test_completions_listed_in_root_help() -> None:
+    """``parbaked --help`` lists the new ``completions`` subcommand so
+    users grepping help discover it. Regression-guard against a future
+    refactor that drops the registration."""
+    result = runner.invoke(cli_app, ["--help"])
+    assert result.exit_code == 0, result.output
+    assert "completions" in _flatten(result.output)
