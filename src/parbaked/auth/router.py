@@ -349,14 +349,21 @@ def build_auth_router(
         background_tasks: BackgroundTasks,
         session: Session = Depends(get_session),
     ) -> SignupResponse:
-        user, reported_status, email_sent = signup_user(
+        user, reported_status, email_sent, send_verify_email = signup_user(
             body.email, body.name, body.password,
             session=session, config=config, email_transport=email,
             templates=templates, hooks=hooks,
-            background_tasks=background_tasks,
             verify_url_prefix=prefix,
             ip=client_ip(request, config),
         )
+        # HTTP path backgrounds the verify-email dispatch so the response
+        # returns before the ~200-500ms Resend HTTP call completes. The
+        # duplicate-email branch returns ``send_verify_email=None`` (we
+        # never re-mail an existing user — see #261 item 2 / #179). CLI
+        # and MCP callers don't need ``BackgroundTasks`` to invoke the
+        # service; they can run the callable synchronously.
+        if send_verify_email is not None:
+            background_tasks.add_task(send_verify_email)
         return SignupResponse(
             user_id=str(user.id),
             status=reported_status,

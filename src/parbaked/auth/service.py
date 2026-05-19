@@ -18,12 +18,13 @@ import enum
 import functools
 import logging
 import secrets as _secrets
+from collections.abc import Callable
 from datetime import UTC, datetime
 from uuid import UUID
 
 import bcrypt
 import jwt
-from fastapi import BackgroundTasks, status
+from fastapi import status
 from fastapi.exceptions import HTTPException
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
@@ -254,11 +255,12 @@ def signup_user(
     email_transport: EmailTransport,
     templates: Templates,
     hooks: Hooks,
-    background_tasks: BackgroundTasks,
     verify_url_prefix: str,
     ip: str | None = None,
-) -> tuple[User, UserStatus, bool]:
-    """Create a pending user. Returns ``(user, reported_status, email_sent)``.
+) -> tuple[User, UserStatus, bool, Callable[[], None] | None]:
+    """Create a pending user.
+
+    Returns ``(user, reported_status, email_sent, send_verify_email)``.
 
     ``reported_status`` is what the API/CLI should claim back to the
     caller. For a fresh signup it equals ``user.status`` (always
@@ -271,6 +273,19 @@ def signup_user(
     (``config.email_enabled``), NOT whether the transport actually
     succeeded — that decoupling is what keeps the response from leaking
     "this address is registered" through a broken transport (#179).
+
+    ``send_verify_email`` is a zero-arg callable the caller is expected
+    to dispatch — ``None`` when no email needs sending (duplicate-email
+    path or dashboard-only mode). HTTP routes wrap it in
+    ``background_tasks.add_task(send_verify_email)`` so the response
+    returns before the ~200-500ms Resend HTTP call completes — without
+    backgrounding, the fresh-signup branch would be ~300ms while the
+    duplicate branch is ~100ms, a timing oracle that defeats the
+    bcrypt-equalised closure (#179). CLI / MCP callers — which don't
+    have an attacker probing response times — can invoke it
+    synchronously. Returning the dispatch as a callable keeps
+    ``BackgroundTasks`` (a FastAPI type) out of the service layer so
+    non-HTTP surfaces don't have to fabricate one (#261 item 2).
 
     Raises :class:`HTTPException` 422 if the password would be truncated
     by bcrypt. Duplicate-email signups return the existing user with the
@@ -325,7 +340,10 @@ def signup_user(
         # the status: report ``pending`` regardless of the actual stored
         # status so the response shape can't distinguish active/rejected
         # accounts from unknown ones.
-        return existing, UserStatus.pending, config.email_enabled
+        # ``send_verify_email`` is ``None`` — we deliberately don't
+        # re-mail the existing user; an attacker who probes a known
+        # address shouldn't be able to spam its real owner.
+        return existing, UserStatus.pending, config.email_enabled, None
 
     user = User(
         email=email_normalised,
@@ -370,7 +388,7 @@ def signup_user(
                 ip=ip,
                 extra={"reason": "race"},
             )
-            return winner, UserStatus.pending, config.email_enabled
+            return winner, UserStatus.pending, config.email_enabled, None
         raise
     session.refresh(user)
 
@@ -380,23 +398,29 @@ def signup_user(
     # no-email mode we already marked the user verified above and
     # skip this send entirely.
     #
-    # The send is queued via ``BackgroundTasks`` so the response
-    # returns before the ~200-500ms Resend HTTP call completes —
-    # otherwise the fresh path would take ~300ms (bcrypt + HTTP) while
+    # We construct the message + send callable here (so the caller never
+    # sees ``email_transport`` / ``templates``) but DO NOT dispatch — the
+    # caller decides whether to background it (HTTP) or run it inline
+    # (CLI / MCP). HTTP keeps the timing-equalisation invariant by
+    # threading the callable through ``BackgroundTasks.add_task`` so the
+    # response returns before the ~200-500ms Resend HTTP call completes
+    # — otherwise the fresh path would take ~300ms (bcrypt + HTTP) while
     # the duplicate path takes ~100ms (bcrypt only), an attacker-
-    # measurable difference that defeats the bcrypt-equalised
-    # timing closure (#179, Devin). Transport failures land in the
-    # warning log; the audit event records dispatch intent only.
+    # measurable difference that defeats the bcrypt-equalised timing
+    # closure (#179, Devin). Returning the callable instead of taking a
+    # ``BackgroundTasks`` parameter keeps the service framework-agnostic
+    # (#261 item 2). Transport failures inside ``safe_send`` land in the
+    # warning log; the audit event below records dispatch intent only.
+    send_verify_email: Callable[[], None] | None = None
     if config.email_enabled:
         verify_token = create_verify_token(user.id, config)
         verify_url = (
             f"{config.app_url.rstrip('/')}{verify_url_prefix}/verify/{verify_token}"
         )
-        background_tasks.add_task(
-            safe_send,
-            email_transport,
-            templates.user_verify_email(user, verify_url, config),
-        )
+        verify_message = templates.user_verify_email(user, verify_url, config)
+
+        def send_verify_email() -> None:
+            safe_send(email_transport, verify_message)
 
     log_event(
         "signup",
@@ -414,7 +438,7 @@ def signup_user(
     # enumerate accounts by probing one fresh address first (fresh →
     # False, duplicate → True). The real outcome is in the audit event
     # above + the warning log.
-    return user, user.status, config.email_enabled
+    return user, user.status, config.email_enabled, send_verify_email
 
 
 class VerifyOutcome(enum.StrEnum):
