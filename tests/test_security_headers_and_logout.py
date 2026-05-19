@@ -1,4 +1,4 @@
-"""Defence-in-depth security headers + admin-logout JWT revocation (#200).
+"""Defence-in-depth security headers + admin-logout JWT revocation (#200, #262).
 
 Two related fixes covered in one test module:
 
@@ -8,6 +8,11 @@ Two related fixes covered in one test module:
    JSON API responses do *not* — the headers are pointless there and
    the CSP would just be cargo-culted into clients' logs.
 
+   The CSP carries a fresh, per-response ``nonce`` (#262) so the
+   starter ``web/index.html``'s inline ``<script>`` can execute under
+   ``script-src 'self' 'nonce-...'`` without falling back to
+   ``'unsafe-inline'``.
+
 2. ``POST /auth/admin/logout`` now drops the current cookie's ``jti``
    into an in-memory revocation set so an attacker who captured the
    cookie before logout can no longer replay it against the admin
@@ -16,6 +21,7 @@ Two related fixes covered in one test module:
 
 from __future__ import annotations
 
+import re
 from io import StringIO
 from pathlib import Path
 
@@ -23,10 +29,17 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from parbaked import ParbakedConfig
+from parbaked import ParbakedConfig, runtime
 from parbaked.app import Parbaked
+from parbaked.config import FrontendConfig
 from parbaked.email import ConsoleEmail
 from tests._admin_helpers import admin_login, admin_post
+
+# Matches ``script-src ... 'nonce-XXXX' ...`` and captures the nonce.
+# Stops at the next directive terminator (``;``) or end of string.
+_CSP_SCRIPT_SRC_NONCE = re.compile(
+    r"script-src[^;]*'nonce-([^']+)'", re.IGNORECASE
+)
 
 ADMIN_PASSWORD = "testadminpass"
 
@@ -75,6 +88,112 @@ def test_html_response_has_all_security_headers(setup) -> None:
     assert "style-src 'self' 'unsafe-inline'" in csp
     assert "img-src 'self' data:" in csp
     assert "frame-ancestors 'none'" in csp
+    # script-src must carry a per-response nonce, NOT 'unsafe-inline'
+    # (#262: the previous PR #265 took the unsafe-inline shortcut and
+    # was rejected). The nonce mints fresh on every request.
+    match = _CSP_SCRIPT_SRC_NONCE.search(csp)
+    assert match, f"script-src must carry a 'nonce-...' directive, got: {csp!r}"
+    assert "'unsafe-inline'" not in csp.split("script-src", 1)[1].split(";", 1)[0], (
+        "script-src must not include 'unsafe-inline' — #262 requires nonces"
+    )
+
+
+def test_csp_nonce_changes_per_request(setup) -> None:
+    """Nonces must NOT be reused across responses — replay would
+    re-enable inline-script execution for a captured response forever.
+    """
+    client, _ = setup
+    nonces = set()
+    for _ in range(5):
+        r = client.get("/auth/admin/login")
+        match = _CSP_SCRIPT_SRC_NONCE.search(
+            r.headers["Content-Security-Policy"]
+        )
+        assert match
+        nonces.add(match.group(1))
+    # 5 fresh requests → 5 distinct nonces. ``secrets.token_urlsafe(16)``
+    # is 128 bits of entropy; the collision probability is negligible.
+    assert len(nonces) == 5, f"expected 5 unique nonces, got {nonces!r}"
+
+
+def test_spa_mount_substitutes_csp_nonce_placeholder_on_html(tmp_path: Path) -> None:
+    """The SPA static-files mount must substitute ``{{__CSP_NONCE__}}``
+    in served HTML with the per-response nonce, and the substituted
+    value must match the CSP header's ``script-src 'nonce-...'``.
+
+    End-to-end-style: serve a starter-like ``index.html`` with the
+    placeholder, fetch it, parse the CSP, parse the ``<script nonce=...>``,
+    assert equality. This is the contract the starter relies on.
+    """
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "index.html").write_text(
+        '<!doctype html><html><body>'
+        '<script nonce="{{__CSP_NONCE__}}">console.log("starter");</script>'
+        '</body></html>'
+    )
+    runtime._reset_for_tests()
+    try:
+        app = runtime.create_app(
+            config=ParbakedConfig(
+                app_name="x",
+                jwt_secret="x" * 32,
+                approval_token_secret="x" * 32,
+                frontend=FrontendConfig(source_dir=str(web)),
+            ),
+            secrets_file=tmp_path / ".parbaked.json",
+            database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+            admin_password="x" * 16,
+            email=ConsoleEmail(buffer=StringIO()),
+            banner=False,
+        )
+        client = TestClient(app)
+        r = client.get("/", headers={"Accept": "text/html"})
+        assert r.status_code == 200
+        assert r.headers["content-type"].startswith("text/html")
+        # Placeholder must be replaced — leaving it in-place would be a
+        # silent breakage of every starter project.
+        assert "{{__CSP_NONCE__}}" not in r.text
+        # Extract the script-tag's nonce attribute and the CSP-header's
+        # nonce directive; they must match exactly.
+        tag_match = re.search(r'<script nonce="([^"]+)"', r.text)
+        assert tag_match, f"no <script nonce='...'> in served HTML: {r.text!r}"
+        csp_match = _CSP_SCRIPT_SRC_NONCE.search(
+            r.headers["Content-Security-Policy"]
+        )
+        assert csp_match, "CSP missing nonce directive"
+        assert tag_match.group(1) == csp_match.group(1), (
+            f"script-tag nonce {tag_match.group(1)!r} != CSP nonce "
+            f"{csp_match.group(1)!r}"
+        )
+    finally:
+        runtime._reset_for_tests()
+
+
+def test_starter_template_uses_nonce_placeholder() -> None:
+    """The shipped starter ``web/index.html`` must carry the CSP-nonce
+    placeholder on its inline ``<script>`` — otherwise the SPA mount's
+    substitution has nothing to substitute and the browser refuses to
+    execute the signup/login JS (#262).
+    """
+    from parbaked.security_headers import CSP_NONCE_PLACEHOLDER
+
+    starter_html = (
+        Path(__file__).resolve().parent.parent
+        / "src"
+        / "parbaked"
+        / "cli"
+        / "templates"
+        / "starter"
+        / "web"
+        / "index.html"
+    ).read_text()
+    # The starter has exactly one inline <script> and it must carry the
+    # placeholder.
+    assert f'<script nonce="{CSP_NONCE_PLACEHOLDER}"' in starter_html, (
+        "starter web/index.html must stamp the CSP-nonce placeholder on "
+        "its inline <script>"
+    )
 
 
 def test_json_response_does_not_have_html_only_headers(setup) -> None:
