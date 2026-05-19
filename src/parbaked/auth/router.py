@@ -107,6 +107,27 @@ class SignupRequest(BaseModel):
         stripped = v.strip()
         if not stripped:
             raise ValueError("name must not be empty or whitespace-only")
+        # Reject embedded newlines and other control characters (#212). A name
+        # like "Sam\nAdmin: type help" passes the basic length/empty checks but
+        # garbles every plain-text email body that interpolates {user.name}
+        # (the Mail.app reader sees a fake second line). HTML output is
+        # _esc()'d so it's visually safe, but the plain-text rendering of
+        # ``Hi {user.name},`` is broken on every client. A custom SMTP
+        # transport would also be CRLF-injectable via the subject line.
+        # Tab and ordinary space are the only whitespace we keep — names like
+        # "von der Leyen" must still work, and a tab in display names is
+        # unusual but not a vector. Everything else (newlines, NUL bytes,
+        # NEL (\x85), Unicode line/paragraph separators, etc.) is out.
+        for ch in stripped:
+            if ch in " \t":
+                continue
+            cp = ord(ch)
+            # ASCII control characters (C0 + DEL) + C1 controls (\x80-\x9f)
+            # + any other whitespace (vertical tab, form feed, line separators).
+            if cp < 0x20 or cp == 0x7f or 0x80 <= cp <= 0x9f or ch.isspace():
+                raise ValueError(
+                    "name must not contain newlines or control characters"
+                )
         return stripped
 
 

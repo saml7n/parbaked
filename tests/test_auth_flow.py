@@ -356,6 +356,56 @@ def test_signup_strips_surrounding_whitespace_from_name(client, engine) -> None:
         assert user.name == "Alice"  # stripped, not "  Alice  "
 
 
+def test_signup_rejects_newline_in_name(client) -> None:
+    """A signup with ``name="Sam\\nAdmin: type help"`` passes the basic
+    length/empty checks but garbles the plain-text body of every
+    transactional email — ``Hi {user.name},`` renders as two lines and
+    looks like the email itself is broken. A custom SMTP transport would
+    also be CRLF-injectable via the subject. #212 extends the validator
+    to reject embedded newlines."""
+    r = client.post(
+        "/auth/signup",
+        json={
+            "email": "x@y.z",
+            "name": "Sam\nAdmin: type help",
+            "password": "correcthorsebatterystaple",
+        },
+    )
+    assert r.status_code == 422
+
+
+def test_signup_rejects_control_char_in_name(client) -> None:
+    """Same protection extends to embedded ASCII control characters (NUL,
+    DEL) and Unicode controls (NEL, line separators). Plain-text email
+    bodies render these as garbage and SMTP subject-line injection risks
+    extend to NUL bytes / NEL too. #212."""
+    r = client.post(
+        "/auth/signup",
+        json={
+            "email": "x@y.z",
+            "name": "Sam\x00Admin",
+            "password": "correcthorsebatterystaple",
+        },
+    )
+    assert r.status_code == 422
+
+
+def test_signup_allows_tab_in_name(client) -> None:
+    """The validator deliberately keeps tabs allowed alongside spaces — a
+    tab in a display name is unusual but not a vector, and we don't want
+    to grow a per-codepoint allowlist that breaks legitimate names with
+    spaces/tabs. Only newlines and other control characters are out."""
+    r = client.post(
+        "/auth/signup",
+        json={
+            "email": "tabuser@example.com",
+            "name": "Tab\tUser",
+            "password": "correcthorsebatterystaple",
+        },
+    )
+    assert r.status_code == 201, r.text
+
+
 def test_signup_rejects_oversized_email(client) -> None:
     """RFC 5321 caps the addr-spec at 254 chars. Without the explicit
     max_length we'd accept multi-KB emails that later choke the DB or
