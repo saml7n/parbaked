@@ -143,7 +143,17 @@ class UserPublic(BaseModel):
 
 
 class LoginResponse(BaseModel):
-    token: str
+    # OAuth 2.0 (RFC 6749, §5.1) access-token response shape (#358). Every
+    # OAuth2-shaped client library (httpx-oauth, authlib, requests-oauthlib,
+    # fastapi-users' OAuth2PasswordBearer, …) keys off ``access_token`` —
+    # the prior non-standard ``token`` field broke them on first try. The
+    # token IS used as a Bearer credential (``Authorization: Bearer <…>``),
+    # so the rename matches actual semantics. ``expires_in`` is reported in
+    # seconds and is derived from ``config.jwt_expiry_days`` so consumers
+    # don't have to introspect the JWT ``exp`` claim to schedule a refresh.
+    access_token: str
+    token_type: str = "Bearer"
+    expires_in: int
     user: UserPublic
 
 
@@ -474,8 +484,13 @@ def build_auth_router(
             session=session, config=config,
             ip=client_ip(request, config),
         )
+        # ``expires_in`` is reported in seconds per RFC 6749 §5.1; mirrors
+        # the ``exp`` claim minted in ``parbaked.auth.jwt`` from the same
+        # ``config.jwt_expiry_days`` (#358).
         return LoginResponse(
-            token=token,
+            access_token=token,
+            token_type="Bearer",
+            expires_in=config.jwt_expiry_days * 86400,
             user=UserPublic(
                 id=str(user.id), email=user.email, name=user.name, status=user.status
             ),
