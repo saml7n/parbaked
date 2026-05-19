@@ -14,6 +14,15 @@ promises a CHANGELOG migration recipe for every breaking change.
 ### Changed
 
 ### Fixed
+- **`/auth/login` re-exposes `token` as a deprecated alias for
+  `access_token`** (#366): v1.3.0a7's #358 swap was implemented as a hard
+  rename with no back-compat — every consumer reading `data.token`
+  (including parbaked's own pre-a7 starter) silently broke on upgrade
+  (login succeeded, `data.token` returned undefined, no session
+  established). `LoginResponse` now serialises both fields: new
+  consumers read `data.access_token` (OAuth2-conformant), old consumers
+  reading `data.token` keep working unchanged. The alias will be
+  dropped in parbaked 1.4.0 — track via the follow-up issue.
 - **`examples/*/pyproject.toml` re-pinned to `1.3.0a7`** (release
   hygiene): the v1.3.0a7 cut bumped `parbaked.__version__` but missed
   the in-tree example projects, which still pinned `parbaked==1.3.0a6`.
@@ -36,6 +45,7 @@ promises a CHANGELOG migration recipe for every breaking change.
   `test_cli.py`); the two tests that exercise the friendly-error path
   still override with `_fake_socket(0)`.
 
+## [1.3.0a7] — 2026-05-19
 
 ### Added
 - **Duplicate signup re-sends the verify link to pending users**

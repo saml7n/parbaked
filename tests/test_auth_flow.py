@@ -791,6 +791,10 @@ def test_approve_link_activates_user_and_emails_them(client, email_buffer) -> No
     assert body["token_type"] == "Bearer"
     assert body["expires_in"] > 0
     assert body["user"]["status"] == "active"
+    # #366: ``token`` re-exposed as a deprecated alias of ``access_token``
+    # for the 1.3.x line so pre-a7 consumers (fairshare, fairshare2, the
+    # pre-a7 starter) keep working. Drop in 1.4.0.
+    assert body["token"] == body["access_token"]
     assert "You're in" in email_buffer.getvalue()
 
 
@@ -854,6 +858,8 @@ def test_me_returns_user_for_valid_jwt(client, email_buffer) -> None:
         json={"email": "alice@example.com", "password": "correcthorsebatterystaple"},
     ).json()
 
+    # #366: ``token`` alias parity — same value as ``access_token``.
+    assert login["token"] == login["access_token"]
     r = client.get("/auth/me", headers={"Authorization": f"Bearer {login['access_token']}"})
     assert r.status_code == 200
     assert r.json()["email"] == "alice@example.com"
@@ -875,6 +881,8 @@ def test_login_jwt_omits_email_and_name_yet_me_still_resolves_them(
         json={"email": "alice@example.com", "password": "correcthorsebatterystaple"},
     ).json()
     token = login["access_token"]
+    # #366: ``token`` alias parity — same value as ``access_token``.
+    assert login["token"] == token
 
     # Decode without verification — we just want to inspect what a third
     # party would see if they peeked at the bearer token.

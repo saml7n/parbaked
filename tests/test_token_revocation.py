@@ -83,7 +83,10 @@ def _login(client: TestClient, email: str) -> str:
         json={"email": email, "password": "longenoughpassword"},
     )
     assert r.status_code == 200, r.text
-    return r.json()["access_token"]
+    body = r.json()
+    # #366: ``token`` alias parity — same value as ``access_token``.
+    assert body["token"] == body["access_token"]
+    return body["access_token"]
 
 
 def _auth(token: str) -> dict:
