@@ -1,0 +1,169 @@
+"""Direct tests for the orchestration functions in :mod:`parbaked.auth.service` (#227).
+
+These exercise the service functions WITHOUT FastAPI in the loop — proving
+the orchestration can be reused from CLI / MCP / direct callers without
+spinning up a TestClient. The existing route-level tests (test_auth_flow,
+test_password_reset, etc.) still pin the HTTP contract; these pin that
+the underlying service is independently callable.
+"""
+
+from __future__ import annotations
+
+from io import StringIO
+from pathlib import Path
+
+import pytest
+from fastapi import BackgroundTasks
+from sqlmodel import Session, SQLModel
+
+from parbaked import ParbakedConfig
+from parbaked.app import Parbaked
+from parbaked.auth.models import User, UserStatus
+from parbaked.auth.service import signup_user
+from parbaked.email import ConsoleEmail
+from parbaked.email.templates import Templates
+from parbaked.hooks import Hooks
+
+
+@pytest.fixture
+def pb(tmp_path: Path):
+    config = ParbakedConfig(
+        admin_email="admin@example.com",
+        app_url="http://testserver",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+    )
+    instance = Parbaked(
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        admin_password="testadminpass",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    SQLModel.metadata.create_all(instance.engine)
+    return instance, config
+
+
+# -------------------- signup_user --------------------
+
+
+def test_signup_user_creates_pending_user_and_fires_hook(pb) -> None:
+    instance, config = pb
+    fired = []
+    hooks = Hooks(on_signup=lambda u: fired.append(u.email))
+
+    with Session(instance.engine) as s:
+        user, reported_status, email_sent = signup_user(
+            "newbie@example.com", "Newbie", "correcthorsebatterystaple",
+            session=s, config=config, email_transport=instance.email,
+            templates=Templates(), hooks=hooks,
+            background_tasks=BackgroundTasks(),
+            verify_url_prefix="/auth",
+        )
+
+    assert user.email == "newbie@example.com"
+    assert user.status == UserStatus.pending
+    assert reported_status == UserStatus.pending
+    assert email_sent is True  # email mode is on in this fixture
+    assert fired == ["newbie@example.com"]
+
+
+def test_signup_user_lowercases_email(pb) -> None:
+    instance, config = pb
+    with Session(instance.engine) as s:
+        user, _, _ = signup_user(
+            "MixedCase@Example.COM", "X", "correcthorsebatterystaple",
+            session=s, config=config, email_transport=instance.email,
+            templates=Templates(), hooks=Hooks(),
+            background_tasks=BackgroundTasks(),
+            verify_url_prefix="/auth",
+        )
+    assert user.email == "mixedcase@example.com"
+
+
+def test_signup_user_duplicate_returns_existing_user_with_pending_status(pb) -> None:
+    """The duplicate-email branch must claim ``pending`` regardless of
+    the existing user's real status — see #179, the no-enumeration rule.
+    """
+    instance, config = pb
+    with Session(instance.engine) as s:
+        first, _, _ = signup_user(
+            "twice@example.com", "X", "correcthorsebatterystaple",
+            session=s, config=config, email_transport=instance.email,
+            templates=Templates(), hooks=Hooks(),
+            background_tasks=BackgroundTasks(),
+            verify_url_prefix="/auth",
+        )
+        first_id = first.id
+        # Promote to active to prove the duplicate branch hides real state.
+        u = s.get(User, first_id)
+        u.status = UserStatus.active
+        s.add(u)
+        s.commit()
+
+    with Session(instance.engine) as s:
+        user, reported_status, email_sent = signup_user(
+            "twice@example.com", "Y", "differentpassword",
+            session=s, config=config, email_transport=instance.email,
+            templates=Templates(), hooks=Hooks(),
+            background_tasks=BackgroundTasks(),
+            verify_url_prefix="/auth",
+        )
+        user_id = user.id
+
+    assert user_id == first_id
+    assert reported_status == UserStatus.pending  # NOT active
+    assert email_sent is True
+
+
+def test_signup_user_oversize_password_raises_422(pb) -> None:
+    """bcrypt truncates past 72 bytes — service must reject before hashing (#167)."""
+    from fastapi.exceptions import HTTPException
+
+    instance, config = pb
+    with Session(instance.engine) as s, pytest.raises(HTTPException) as exc_info:
+        signup_user(
+            "too-long@example.com", "X", "a" * 73,
+            session=s, config=config, email_transport=instance.email,
+            templates=Templates(), hooks=Hooks(),
+            background_tasks=BackgroundTasks(),
+            verify_url_prefix="/auth",
+        )
+    assert exc_info.value.status_code == 422
+
+
+def test_signup_user_in_no_email_mode_marks_verified_and_reports_email_sent_false(
+    tmp_path: Path,
+) -> None:
+    """In dashboard-only mode (#74) the user is auto-verified at signup
+    (no email to verify possession with) and ``email_sent`` is False.
+    """
+    config = ParbakedConfig(
+        app_url="http://testserver",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+        # No admin_email and no resend_key — email_enabled is False.
+    )
+    instance = Parbaked(
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        admin_password="testadminpass",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    SQLModel.metadata.create_all(instance.engine)
+    assert config.email_enabled is False
+
+    with Session(instance.engine) as s:
+        user, _, email_sent = signup_user(
+            "no-email@example.com", "X", "correcthorsebatterystaple",
+            session=s, config=config, email_transport=instance.email,
+            templates=Templates(), hooks=Hooks(),
+            background_tasks=BackgroundTasks(),
+            verify_url_prefix="/auth",
+        )
+
+    assert email_sent is False
+    assert user.email_verified_at is not None  # auto-verified in no-email mode

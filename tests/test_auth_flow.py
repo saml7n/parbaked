@@ -170,9 +170,9 @@ def test_signup_duplicate_branch_burns_bcrypt_to_equalize_timing(
     attacker can't enumerate registered emails by measuring response time.
     This mirrors the ``_DUMMY_PASSWORD_HASH`` burn in the login handler (#133).
     """
-    from parbaked.auth import router as router_module
+    from parbaked.auth import service as service_module
 
-    real_hash = router_module.hash_password
+    real_hash = service_module.hash_password
     calls: list[str] = []
 
     def tracking_hash(password: str) -> str:
@@ -180,7 +180,7 @@ def test_signup_duplicate_branch_burns_bcrypt_to_equalize_timing(
         return real_hash(password)
 
     _signup(client, email="known@example.com")
-    monkeypatch.setattr(router_module, "hash_password", tracking_hash)
+    monkeypatch.setattr(service_module, "hash_password", tracking_hash)
 
     r = client.post(
         "/auth/signup",

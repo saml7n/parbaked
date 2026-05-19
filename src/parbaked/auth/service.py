@@ -1,10 +1,15 @@
-"""Approve / reject service helpers (#35).
+"""Auth orchestration service (#35, #227).
 
-Three call sites — admin dashboard, magic-link route, CLI — used to each
-re-implement the same idempotency check + DB writes + email send + audit
-event + hook firing. This module is the one source of truth they all
-delegate to. Changing the audit shape (or adding a new side-effect like
-the ``revoked_at`` writeback in #37) now happens in one place.
+The HTTP routes in :mod:`parbaked.auth.router` are thin translators: they
+parse the request body, call into here, then format the response. The
+business logic — duplicate-email checks, password hashing, token mint,
+audit event shape, hook firing — lives in this module so that CLI / MCP /
+direct tests can reuse it without spinning up an HTTP client.
+
+Functions in here raise :class:`fastapi.HTTPException` where the route
+they replaced did. The caller decides whether to translate that into an
+HTTP body, a CLI exit code, or a structured JSON response — the
+exceptions just carry the status / detail consistently across surfaces.
 """
 
 from __future__ import annotations
@@ -12,9 +17,14 @@ from __future__ import annotations
 import logging
 from datetime import UTC, datetime
 
-from sqlmodel import Session
+from fastapi import BackgroundTasks, status
+from fastapi.exceptions import HTTPException
+from sqlalchemy.exc import IntegrityError
+from sqlmodel import Session, select
 
 from parbaked.auth.models import User, UserStatus
+from parbaked.auth.passwords import hash_password
+from parbaked.auth.tokens import create_verify_token
 from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailMessage, EmailTransport
 from parbaked.email.templates import Templates
@@ -22,6 +32,29 @@ from parbaked.hooks import Hooks
 from parbaked.logging import log_event
 
 logger = logging.getLogger("parbaked.auth")
+
+
+# bcrypt silently truncates input past 72 bytes — a user typing a 100-char
+# passphrase would only have the first 72 bytes hashed, so the remaining
+# entropy is wasted and any prefix-match passphrase logs in. We reject up
+# front rather than pre-hashing with SHA-256, because the upper bound is
+# unambiguous and avoids quietly changing the hashing pipeline (#167).
+_BCRYPT_MAX_BYTES = 72
+
+
+def _reject_if_too_long_for_bcrypt(password: str) -> None:
+    """Raise 422 if ``password`` would be truncated by bcrypt.
+
+    The limit is on the UTF-8 byte length, not the character count — a
+    72-character passphrase made of 4-byte emoji would still bust the
+    cap. Mirror bcrypt's own check so the user gets a real error instead
+    of a silently-shortened hash.
+    """
+    if len(password.encode("utf-8")) > _BCRYPT_MAX_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Password is too long (max {_BCRYPT_MAX_BYTES} bytes).",
+        )
 
 
 def safe_send(email: EmailTransport, message: EmailMessage) -> bool:
@@ -133,3 +166,176 @@ def reject_user(
     )
     hooks.fire("reject", user)
     return True
+
+
+def signup_user(
+    email: str,
+    name: str,
+    password: str,
+    *,
+    session: Session,
+    config: ParbakedConfig,
+    email_transport: EmailTransport,
+    templates: Templates,
+    hooks: Hooks,
+    background_tasks: BackgroundTasks,
+    verify_url_prefix: str,
+    ip: str | None = None,
+) -> tuple[User, UserStatus, bool]:
+    """Create a pending user. Returns ``(user, reported_status, email_sent)``.
+
+    ``reported_status`` is what the API/CLI should claim back to the
+    caller. For a fresh signup it equals ``user.status`` (always
+    ``pending`` initially); for a duplicate signup it is hardcoded to
+    ``pending`` regardless of the existing user's real status, so the
+    response shape can't be used to distinguish active / rejected /
+    unknown accounts (#179).
+
+    ``email_sent`` reflects whether the deployment is in email mode
+    (``config.email_enabled``), NOT whether the transport actually
+    succeeded — that decoupling is what keeps the response from leaking
+    "this address is registered" through a broken transport (#179).
+
+    Raises :class:`HTTPException` 422 if the password would be truncated
+    by bcrypt. Duplicate-email signups return the existing user with the
+    same response shape as a fresh signup so the API doesn't enumerate
+    accounts (#179, #189).
+
+    ``verify_url_prefix`` is the absolute path the verify magic link
+    should be built under (typically ``"/auth"`` matching the router
+    prefix). The route handler supplies it; the CLI / MCP can pass
+    whatever maps to their deployment.
+    """
+    # bcrypt truncates past 72 bytes — reject before hashing so a
+    # long passphrase doesn't silently drop entropy (#167).
+    _reject_if_too_long_for_bcrypt(password)
+
+    # Normalise email at signup so case variants of the same address
+    # ("Foo@x.com" and "foo@x.com") can't both create accounts (#164).
+    # All lookup sites (login, forgot-password, etc.) also lower-case
+    # their query, so a user signing up as "FOO@x.com" can log in with
+    # "foo@x.com".
+    email_normalised = email.lower()
+
+    # Duplicate-email branch: return the SAME response shape as a fresh
+    # signup so an attacker probing /auth/signup with arbitrary addresses
+    # can't tell which ones already have accounts (#179). We don't re-send
+    # a verify email and don't touch the existing row — legitimate users
+    # who already signed up recover their account via forgot-password.
+    # The "duplicate suppressed" event is recorded in the audit log
+    # (visible to admins) but never echoed in the response body.
+    existing = session.exec(
+        select(User).where(User.email == email_normalised)
+    ).first()
+    if existing is not None:
+        # Burn a bcrypt hash so the duplicate-email response time matches
+        # the fresh-signup path (which hashes below). Without this,
+        # the duplicate branch returns in <1ms while the fresh path takes
+        # ~100ms in bcrypt — an attacker measuring response time can still
+        # enumerate registered emails despite the identical response shape
+        # (#179, mirrors the login _DUMMY_PASSWORD_HASH burn at #133).
+        hash_password(password)
+        log_event(
+            "signup.duplicate_suppressed",
+            user_id=str(existing.id),
+            email=existing.email,
+            ip=ip,
+            extra={"reason": "pre_check"},
+        )
+        # ``email_sent`` mirrors what a fresh signup would have returned:
+        # True iff email mode is enabled. Hardcoding True here would leak
+        # no-email-mode accounts via the response (fresh signups in
+        # no-email mode return email_sent=False — see #74). Same goes for
+        # the status: report ``pending`` regardless of the actual stored
+        # status so the response shape can't distinguish active/rejected
+        # accounts from unknown ones.
+        return existing, UserStatus.pending, config.email_enabled
+
+    user = User(
+        email=email_normalised,
+        name=name,
+        password_hash=hash_password(password),
+        status=UserStatus.pending,
+    )
+
+    if not config.email_enabled:
+        # Dashboard-only mode (#74). The verify step exists to filter
+        # bot signups out of the admin queue using a possess-the-email
+        # check; without email there's no way to perform that check,
+        # so the admin's manual triage IS the filter. Mark the user
+        # verified at signup time so they show up in the pending
+        # queue immediately.
+        user.email_verified_at = datetime.now(UTC)
+
+    session.add(user)
+    try:
+        session.commit()
+    except IntegrityError:
+        # Concurrent signup with the same email — the pre-check above
+        # is racy under load, but the UNIQUE constraint on users.email
+        # is not. Both racing requests pass the SELECT, the slower
+        # INSERT fails here. Roll back so the session is usable, then
+        # look up the race winner and return the same non-enumerating
+        # response shape the pre-check path returns (#179, #189). If
+        # the lookup somehow still misses (genuinely unexpected) fall
+        # through and let the original IntegrityError surface.
+        session.rollback()
+        winner = session.exec(
+            select(User).where(User.email == email_normalised)
+        ).first()
+        if winner is not None:
+            # No bcrypt burn needed here — hash_password already ran
+            # before the failing commit, so this path's timing
+            # naturally matches the fresh-signup path's bcrypt cost.
+            log_event(
+                "signup.duplicate_suppressed",
+                user_id=str(winner.id),
+                email=winner.email,
+                ip=ip,
+                extra={"reason": "race"},
+            )
+            return winner, UserStatus.pending, config.email_enabled
+        raise
+    session.refresh(user)
+
+    # Email the user a verification magic link. The admin doesn't get
+    # notified until the user actually clicks through — that's how we
+    # filter out junk signups before they reach the admin queue. In
+    # no-email mode we already marked the user verified above and
+    # skip this send entirely.
+    #
+    # The send is queued via ``BackgroundTasks`` so the response
+    # returns before the ~200-500ms Resend HTTP call completes —
+    # otherwise the fresh path would take ~300ms (bcrypt + HTTP) while
+    # the duplicate path takes ~100ms (bcrypt only), an attacker-
+    # measurable difference that defeats the bcrypt-equalised
+    # timing closure (#179, Devin). Transport failures land in the
+    # warning log; the audit event records dispatch intent only.
+    if config.email_enabled:
+        verify_token = create_verify_token(user.id, config)
+        verify_url = (
+            f"{config.app_url.rstrip('/')}{verify_url_prefix}/verify/{verify_token}"
+        )
+        background_tasks.add_task(
+            safe_send,
+            email_transport,
+            templates.user_verify_email(user, verify_url, config),
+        )
+
+    log_event(
+        "signup",
+        user_id=str(user.id),
+        email=user.email,
+        ip=ip,
+        extra={
+            "email_dispatched": config.email_enabled,
+            "email_enabled": config.email_enabled,
+        },
+    )
+    hooks.fire("signup", user)
+    # ``email_sent`` reflects email-mode, not the transport's actual
+    # success — otherwise a broken Resend key would let an attacker
+    # enumerate accounts by probing one fresh address first (fresh →
+    # False, duplicate → True). The real outcome is in the audit event
+    # above + the warning log.
+    return user, user.status, config.email_enabled

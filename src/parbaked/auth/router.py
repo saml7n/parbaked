@@ -23,7 +23,6 @@ from fastapi import (
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from slowapi import Limiter
-from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from parbaked._clientip import client_ip
@@ -32,14 +31,13 @@ from parbaked.auth.deps import make_current_user
 from parbaked.auth.jwt import create_jwt
 from parbaked.auth.models import User, UserStatus
 from parbaked.auth.passwords import hash_password, verify_password
-from parbaked.auth.service import approve_user, reject_user, safe_send
+from parbaked.auth.service import approve_user, reject_user, safe_send, signup_user
 from parbaked.auth.tokens import (
     InvalidApprovalToken,
     InvalidPasswordResetToken,
     InvalidVerifyToken,
     create_approval_token,
     create_password_reset_token,
-    create_verify_token,
     verify_approval_token,
     verify_password_reset_token,
     verify_verify_token,
@@ -411,145 +409,18 @@ def build_auth_router(
         background_tasks: BackgroundTasks,
         session: Session = Depends(get_session),
     ) -> SignupResponse:
-        # bcrypt truncates past 72 bytes — reject before hashing so a
-        # long passphrase doesn't silently drop entropy (#167).
-        _reject_if_too_long_for_bcrypt(body.password)
-
-        # Normalise email at signup so case variants of the same address
-        # ("Foo@x.com" and "foo@x.com") can't both create accounts (#164).
-        # All lookup sites (login, forgot-password, etc.) also lower-case
-        # their query, so a user signing up as "FOO@x.com" can log in with
-        # "foo@x.com".
-        email_normalised = body.email.lower()
-
-        # Duplicate-email branch: return the SAME response shape as a fresh
-        # signup so an attacker probing /auth/signup with arbitrary addresses
-        # can't tell which ones already have accounts (#179). We don't re-send
-        # a verify email and don't touch the existing row — legitimate users
-        # who already signed up recover their account via forgot-password.
-        # The "duplicate suppressed" event is recorded in the audit log
-        # (visible to admins) but never echoed in the response body.
-        existing = session.exec(
-            select(User).where(User.email == email_normalised)
-        ).first()
-        if existing is not None:
-            # Burn a bcrypt hash so the duplicate-email response time matches
-            # the fresh-signup path (which hashes at line 414). Without this,
-            # the duplicate branch returns in <1ms while the fresh path takes
-            # ~100ms in bcrypt — an attacker measuring response time can still
-            # enumerate registered emails despite the identical response shape
-            # (#179, mirrors the login _DUMMY_PASSWORD_HASH burn at #133).
-            hash_password(body.password)
-            log_event(
-                "signup.duplicate_suppressed",
-                user_id=str(existing.id),
-                email=existing.email,
-                ip=client_ip(request, config),
-                extra={"reason": "pre_check"},
-            )
-            # ``email_sent`` mirrors what a fresh signup would have returned:
-            # True iff email mode is enabled. Hardcoding True here would leak
-            # no-email-mode accounts via the response (fresh signups in
-            # no-email mode return email_sent=False — see #74).
-            return SignupResponse(
-                user_id=str(existing.id),
-                status=UserStatus.pending,
-                email_sent=config.email_enabled,
-            )
-
-        user = User(
-            email=email_normalised,
-            name=body.name,
-            password_hash=hash_password(body.password),
-            status=UserStatus.pending,
-        )
-
-        if not config.email_enabled:
-            # Dashboard-only mode (#74). The verify step exists to filter
-            # bot signups out of the admin queue using a possess-the-email
-            # check; without email there's no way to perform that check,
-            # so the admin's manual triage IS the filter. Mark the user
-            # verified at signup time so they show up in the pending
-            # queue immediately.
-            user.email_verified_at = datetime.now(UTC)
-
-        session.add(user)
-        try:
-            session.commit()
-        except IntegrityError:
-            # Concurrent signup with the same email — the pre-check above
-            # is racy under load, but the UNIQUE constraint on users.email
-            # is not. Both racing requests pass the SELECT, the slower
-            # INSERT fails here. Roll back so the session is usable, then
-            # look up the race winner and return the same non-enumerating
-            # response shape the pre-check path returns (#179, #189). If
-            # the lookup somehow still misses (genuinely unexpected) fall
-            # through and let the original IntegrityError surface.
-            session.rollback()
-            winner = session.exec(
-                select(User).where(User.email == email_normalised)
-            ).first()
-            if winner is not None:
-                # No bcrypt burn needed here — hash_password already ran at
-                # line 414 before the failing commit, so this path's timing
-                # naturally matches the fresh-signup path's bcrypt cost.
-                log_event(
-                    "signup.duplicate_suppressed",
-                    user_id=str(winner.id),
-                    email=winner.email,
-                    ip=client_ip(request, config),
-                    extra={"reason": "race"},
-                )
-                return SignupResponse(
-                    user_id=str(winner.id),
-                    status=UserStatus.pending,
-                    email_sent=config.email_enabled,
-                )
-            raise
-        session.refresh(user)
-
-        # Email the user a verification magic link. The admin doesn't get
-        # notified until the user actually clicks through — that's how we
-        # filter out junk signups before they reach the admin queue. In
-        # no-email mode we already marked the user verified above and
-        # skip this send entirely.
-        #
-        # The send is queued via ``BackgroundTasks`` so the response
-        # returns before the ~200-500ms Resend HTTP call completes —
-        # otherwise the fresh path would take ~300ms (bcrypt + HTTP) while
-        # the duplicate path takes ~100ms (bcrypt only), an attacker-
-        # measurable difference that defeats the bcrypt-equalised
-        # timing closure (#179, Devin). Transport failures land in the
-        # warning log; the audit event records dispatch intent only.
-        if config.email_enabled:
-            verify_token = create_verify_token(user.id, config)
-            verify_url = f"{config.app_url.rstrip('/')}{prefix}/verify/{verify_token}"
-            background_tasks.add_task(
-                safe_send,
-                email,
-                templates.user_verify_email(user, verify_url, config),
-            )
-
-        log_event(
-            "signup",
-            user_id=str(user.id),
-            email=user.email,
+        user, reported_status, email_sent = signup_user(
+            body.email, body.name, body.password,
+            session=session, config=config, email_transport=email,
+            templates=templates, hooks=hooks,
+            background_tasks=background_tasks,
+            verify_url_prefix=prefix,
             ip=client_ip(request, config),
-            extra={
-                "email_dispatched": config.email_enabled,
-                "email_enabled": config.email_enabled,
-            },
         )
-        hooks.fire("signup", user)
-        # ``email_sent`` in the response reflects email-mode, not the
-        # transport's actual success — otherwise a broken Resend key
-        # would let an attacker enumerate accounts by probing one fresh
-        # address first (fresh → False, duplicate → True). The real
-        # outcome is in the audit event above + the warning log.
         return SignupResponse(
             user_id=str(user.id),
-            status=user.status,
-            email_sent=config.email_enabled,
+            status=reported_status,
+            email_sent=email_sent,
         )
 
     # ----- verify email ---------------------------------------------
