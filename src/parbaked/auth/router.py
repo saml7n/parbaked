@@ -31,8 +31,7 @@ from parbaked.auth.deps import make_current_user
 from parbaked.auth.jwt import create_jwt
 from parbaked.auth.models import User, UserStatus
 from parbaked.auth.passwords import hash_password, verify_password
-from parbaked.auth.service import approve_user, reject_user
-from parbaked.auth.service import safe_send as _safe_send
+from parbaked.auth.service import approve_user, reject_user, safe_send
 from parbaked.auth.tokens import (
     InvalidApprovalToken,
     InvalidPasswordResetToken,
@@ -504,7 +503,7 @@ def build_auth_router(
             verify_token = create_verify_token(user.id, config)
             verify_url = f"{config.app_url.rstrip('/')}{prefix}/verify/{verify_token}"
             background_tasks.add_task(
-                _safe_send,
+                safe_send,
                 email,
                 templates.user_verify_email(user, verify_url, config),
             )
@@ -573,7 +572,7 @@ def build_auth_router(
             reject = create_approval_token(user.id, "reject", config)
             approve_url = f"{config.app_url.rstrip('/')}{prefix}/approve/{approve}"
             reject_url = f"{config.app_url.rstrip('/')}{prefix}/reject/{reject}"
-            _safe_send(
+            safe_send(
                 email,
                 templates.admin_approval_request(user, approve_url, reject_url, config),
             )
@@ -810,7 +809,7 @@ def build_auth_router(
 
         reset_token = create_password_reset_token(user.id, user.password_hash, config)
         reset_url = f"{config.app_url.rstrip('/')}{prefix}/reset/{reset_token}"
-        _safe_send(email, templates.password_reset(user, reset_url, config))
+        safe_send(email, templates.password_reset(user, reset_url, config))
         log_event(
             "password_reset.request",
             user_id=str(user.id),
