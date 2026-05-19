@@ -144,7 +144,7 @@ def _validate_frontend_inside_project_root(config: ParbakedConfig) -> None:
         )
 
 
-def _write_dockerignore_if_missing() -> Path | None:
+def write_dockerignore_if_missing() -> Path | None:
     """Write a ``.dockerignore`` at the project root (the docker build
     context) if one isn't already there.
 
@@ -156,6 +156,10 @@ def _write_dockerignore_if_missing() -> Path | None:
 
     Returns the written path, or ``None`` if a user-owned ``.dockerignore``
     already existed.
+
+    Called from the deploy path only — ``eject`` deliberately doesn't
+    invoke this so its "leave the project root untouched" contract
+    holds (#248 Devin follow-up).
     """
     target = Path(".dockerignore")
     if target.exists():
@@ -169,9 +173,10 @@ def _write_dockerignore_if_missing() -> Path | None:
 def generate(target_dir: Path, config: ParbakedConfig) -> tuple[Path, Path]:
     """Render Dockerfile + fly.toml into ``target_dir`` from ``config``.
 
-    Also writes ``.dockerignore`` to the project root (docker build
-    context) if one doesn't already exist — required to keep the user's
-    host ``.venv/`` out of ``COPY . .`` (#248).
+    Does NOT write ``.dockerignore`` — callers that need it (i.e. the
+    deploy path) must call :func:`write_dockerignore_if_missing`
+    explicitly. ``eject`` shares this function but must not touch the
+    project root (#248 Devin follow-up).
 
     Returns ``(dockerfile_path, fly_toml_path)``. Overwrites existing
     files in the target dir — this is the parbaked-owned build cache,
@@ -232,8 +237,6 @@ def generate(target_dir: Path, config: ParbakedConfig) -> tuple[Path, Path]:
 
     fly_toml_path = target_dir / "fly.toml"
     fly_toml_path.write_text(_render(_read_template("fly.toml.tpl"), mapping))
-
-    _write_dockerignore_if_missing()
 
     return dockerfile_path, fly_toml_path
 

@@ -24,6 +24,7 @@ from parbaked.cli.deploy_gen import (
     BUILD_DIR,
     generate,
     user_owns_deploy_files,
+    write_dockerignore_if_missing,
 )
 from parbaked.cli.main import app as cli_app
 from parbaked.config import FrontendConfig
@@ -47,7 +48,24 @@ def test_generate_writes_dockerfile_and_fly_toml(tmp_path: Path) -> None:
     assert fly_toml.exists()
 
 
-def test_generate_writes_dockerignore_to_build_context_root(tmp_path: Path) -> None:
+def test_generate_does_not_touch_project_root_dockerignore(tmp_path: Path) -> None:
+    """#248 Devin follow-up: ``generate()`` is shared by deploy AND eject.
+    Eject's contract is "leave the consumer's project root untouched."
+    So ``generate()`` must NOT write ``.dockerignore`` to CWD — that's
+    the deploy-specific caller's job (see
+    ``test_write_dockerignore_if_missing_*``).
+    """
+    cfg = ParbakedConfig(app_name="testapp")
+    generate(tmp_path / "build", cfg)
+    assert not (tmp_path / ".dockerignore").exists(), (
+        "generate() must not write .dockerignore — call "
+        "write_dockerignore_if_missing() from the deploy path only"
+    )
+
+
+def test_write_dockerignore_if_missing_writes_to_build_context_root(
+    tmp_path: Path,
+) -> None:
     """#248: ``.dockerignore`` MUST land at the docker build-context root
     (CWD), not next to the Dockerfile in BUILD_DIR — Docker reads it from
     the build context. Without it, ``COPY . .`` clobbers the container's
@@ -56,25 +74,26 @@ def test_generate_writes_dockerignore_to_build_context_root(tmp_path: Path) -> N
 
     Must list ``.venv/`` and ``.parbaked.json`` at minimum.
     """
-    cfg = ParbakedConfig(app_name="testapp")
-    generate(tmp_path / "build", cfg)
-    dockerignore = tmp_path / ".dockerignore"
-    assert dockerignore.exists(), "deploy_gen.generate() must write .dockerignore at CWD"
-    body = dockerignore.read_text()
+    path = write_dockerignore_if_missing()
+    assert path is not None
+    assert path == Path(".dockerignore")
+    body = path.read_text()
     assert ".venv/" in body, ".dockerignore must exclude .venv/ to fix #248"
     assert ".parbaked.json" in body, ".dockerignore must keep secrets out of the image"
 
 
-def test_generate_preserves_user_owned_dockerignore(tmp_path: Path) -> None:
-    """If the user has a hand-written ``.dockerignore`` at CWD, ``generate()``
+def test_write_dockerignore_if_missing_preserves_user_owned_file(
+    tmp_path: Path,
+) -> None:
+    """If the user has a hand-written ``.dockerignore`` at CWD, the helper
     must leave it untouched — overwriting their customisations on every
     deploy is the wrong default. They own the file once it exists.
     """
     user_content = "# my custom dockerignore\nfoo/\n"
-    (tmp_path / ".dockerignore").write_text(user_content)
-    cfg = ParbakedConfig(app_name="testapp")
-    generate(tmp_path / "build", cfg)
-    assert (tmp_path / ".dockerignore").read_text() == user_content
+    Path(".dockerignore").write_text(user_content)
+    result = write_dockerignore_if_missing()
+    assert result is None, "must return None when a user file already exists"
+    assert Path(".dockerignore").read_text() == user_content
 
 
 def test_generated_dockerfile_uses_kernel_runtime() -> None:
