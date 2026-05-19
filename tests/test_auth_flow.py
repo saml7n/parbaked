@@ -162,6 +162,40 @@ def test_signup_with_duplicate_email_always_returns_pending_status(client, engin
         )
 
 
+def test_signup_duplicate_branch_burns_bcrypt_to_equalize_timing(
+    client, monkeypatch
+) -> None:
+    """#179 (Devin BUG #2): the fresh-signup path spends ~100ms in bcrypt
+    (``hash_password``); the duplicate-email path must spend the same so an
+    attacker can't enumerate registered emails by measuring response time.
+    This mirrors the ``_DUMMY_PASSWORD_HASH`` burn in the login handler (#133).
+    """
+    from parbaked.auth import router as router_module
+
+    real_hash = router_module.hash_password
+    calls: list[str] = []
+
+    def tracking_hash(password: str) -> str:
+        calls.append(password)
+        return real_hash(password)
+
+    _signup(client, email="known@example.com")
+    monkeypatch.setattr(router_module, "hash_password", tracking_hash)
+
+    r = client.post(
+        "/auth/signup",
+        json={
+            "email": "known@example.com",
+            "name": "X",
+            "password": "anotherlongpassword",
+        },
+    )
+    assert r.status_code == 201, r.text
+    assert calls == ["anotherlongpassword"], (
+        f"duplicate-signup path did not burn bcrypt — timing side-channel: {calls}"
+    )
+
+
 def test_signup_rejects_case_variant_of_existing_email(client) -> None:
     """#164 + #179: ``Foo@x.com`` and ``foo@x.com`` are the same account,
     not two — and the duplicate branch returns the no-enumeration response

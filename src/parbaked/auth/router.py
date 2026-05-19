@@ -395,6 +395,13 @@ def build_auth_router(
             select(User).where(User.email == email_normalised)
         ).first()
         if existing is not None:
+            # Burn a bcrypt hash so the duplicate-email response time matches
+            # the fresh-signup path (which hashes at line 414). Without this,
+            # the duplicate branch returns in <1ms while the fresh path takes
+            # ~100ms in bcrypt — an attacker measuring response time can still
+            # enumerate registered emails despite the identical response shape
+            # (#179, mirrors the login _DUMMY_PASSWORD_HASH burn at #133).
+            hash_password(body.password)
             log_event(
                 "signup.duplicate_suppressed",
                 user_id=str(existing.id),
@@ -442,6 +449,9 @@ def build_auth_router(
                 select(User).where(User.email == email_normalised)
             ).first()
             if winner is not None:
+                # No bcrypt burn needed here — hash_password already ran at
+                # line 414 before the failing commit, so this path's timing
+                # naturally matches the fresh-signup path's bcrypt cost.
                 log_event(
                     "signup.duplicate_suppressed",
                     user_id=str(winner.id),
