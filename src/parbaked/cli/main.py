@@ -191,7 +191,11 @@ def new(
     skip_onboarding: bool = typer.Option(
         False,
         "--skip-onboarding",
-        help="With ``--deploy``: scaffold only, don't run the wizard.",
+        help=(
+            "Requires ``--deploy``. Scaffolds the project but skips the "
+            "deploy wizard. Passing this without ``--deploy`` is a usage "
+            "error and exits non-zero."
+        ),
     ),
     open_browser: bool = typer.Option(
         False,
@@ -218,6 +222,17 @@ def new(
     working signup + admin approval at http://localhost:8000.
     """
     _validate_app_name(name)
+    # ``--skip-onboarding`` only makes sense in tandem with ``--deploy`` —
+    # without the deploy wizard there's nothing to skip. Typer can't express
+    # this conditional in its option declarations, so we validate at command
+    # entry. Without this guard, ``parbaked new myapp --skip-onboarding``
+    # silently behaved as if the flag weren't there (#178/3).
+    if skip_onboarding and not deploy:
+        raise typer.BadParameter(
+            "--skip-onboarding requires --deploy (the flag suppresses the "
+            "post-scaffold deploy wizard; without --deploy there's no wizard "
+            "to skip)."
+        )
     target = (parent / name).resolve()
     if target.exists() and not force:
         typer.echo(f"✗ {target} already exists. Use --force to overwrite.", err=True)

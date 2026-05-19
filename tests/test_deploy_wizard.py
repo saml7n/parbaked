@@ -837,6 +837,28 @@ def test_new_without_deploy_does_not_run_wizard(
     assert result.exit_code == 0, result.output
 
 
+def test_skip_onboarding_without_deploy_is_rejected(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``--skip-onboarding`` without ``--deploy`` used to silently no-op —
+    the flag only suppresses the deploy wizard, which doesn't run without
+    ``--deploy`` anyway (#178/3). Validate up front instead so the user
+    learns about the mistake immediately.
+    """
+    monkeypatch.setattr(
+        "parbaked.cli.deploy_wizard.run_wizard",
+        lambda *a, **kw: pytest.fail("wizard should not have run"),
+    )
+    result = runner.invoke(
+        cli_app,
+        ["new", "myapp", "--parent", str(tmp_path), "--skip-onboarding"],
+    )
+    assert result.exit_code != 0
+    assert "--skip-onboarding requires --deploy" in result.output
+    # Scaffold must not have been created when the args are rejected.
+    assert not (tmp_path / "myapp").exists()
+
+
 # -------------------- parbaked init --------------------
 
 
