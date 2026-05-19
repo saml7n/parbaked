@@ -205,6 +205,122 @@ def test_dev_falls_back_to_uv_run_when_uvicorn_not_on_path(runner, tmp_path, mon
     assert captured["cmd"][:3] == ["uv", "run", "uvicorn"]
 
 
+# -------------------- dev: port-in-use pre-flight (#315) --------------------
+#
+# Before exec-ing uvicorn, ``parbaked dev`` probes the bind port with
+# ``socket.connect_ex``. If something's already listening, we surface a
+# friendly message (with PID + process name when ``lsof`` is available)
+# and exit 1 — never letting uvicorn boot just to dump a bare OSError
+# traceback + a "coroutine ... was never awaited" warning.
+
+
+def _fake_socket(connect_ex_returns: int) -> type:
+    """Build a context-manager socket stub whose ``connect_ex`` returns a
+    pinned value. ``0`` = listener present, non-zero = port free."""
+    class _FakeSocket:
+        def __init__(self, *args, **kwargs) -> None: pass
+        def __enter__(self): return self
+        def __exit__(self, *exc) -> None: pass
+        def settimeout(self, _t) -> None: pass
+        def connect_ex(self, _addr) -> int: return connect_ex_returns
+    return _FakeSocket
+
+
+def test_dev_exits_with_friendly_error_when_port_in_use(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """Port already bound → exit 1 with a friendly message that names the
+    holder (parsed from lsof) and suggests both ``kill`` and ``--port``."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+
+    lsof_stdout = (
+        "COMMAND  PID USER   FD   TYPE  DEVICE SIZE/OFF NODE NAME\n"
+        "Python  4823  sam    3u  IPv4  0x123      0t0  TCP  *:8000 (LISTEN)\n"
+    )
+
+    def fake_lsof_run(cmd, *args, **kwargs):
+        # Only the lsof probe should fire — uvicorn must never launch.
+        assert cmd[0] == "lsof", f"unexpected subprocess: {cmd!r}"
+        class _R:
+            returncode = 0
+            stdout = lsof_stdout
+            stderr = ""
+        return _R()
+
+    with patch("parbaked.cli.ops.socket.socket", _fake_socket(0)), \
+         patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_lsof_run):
+        result = runner.invoke(app, ["dev"])
+    assert result.exit_code == 1, result.output
+    assert "✗" in result.output
+    assert "already in use" in result.output
+    assert "4823" in result.output  # PID surfaced
+    assert "Python" in result.output  # process name surfaced
+    assert "kill 4823" in result.output
+    assert "--port" in result.output
+    # No Python traceback / "coroutine was never awaited" leak.
+    assert "Traceback" not in result.output
+    assert "never awaited" not in result.output
+
+
+def test_dev_port_in_use_without_lsof_still_friendly(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """Minimal Linux images / Windows boxes don't ship ``lsof``. When the
+    subprocess call raises ``FileNotFoundError``, we MUST still surface a
+    friendly message — just without the PID/process-name details."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+
+    def fake_run(cmd, *args, **kwargs):
+        assert cmd[0] == "lsof"
+        raise FileNotFoundError("lsof not installed")
+
+    with patch("parbaked.cli.ops.socket.socket", _fake_socket(0)), \
+         patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(app, ["dev"])
+    assert result.exit_code == 1, result.output
+    assert "✗" in result.output
+    assert "already in use" in result.output
+    # No PID claim made up when we can't actually identify the holder —
+    # the message must degrade gracefully.
+    assert "pid" not in result.output.lower()
+    assert "kill " not in result.output
+    assert "--port" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_dev_port_free_proceeds_to_uvicorn(runner, tmp_path, monkeypatch) -> None:
+    """When ``connect_ex`` returns a non-zero errno (ECONNREFUSED — nothing
+    listening), uvicorn must launch as before. The pre-flight check is a
+    fast-path bypass, NOT a new permanent failure mode."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    # 61 == ECONNREFUSED on macOS, 111 on Linux — any non-zero is fine.
+    captured: dict = {}
+
+    def fake_which(name: str) -> str | None:
+        # Pin uvicorn-only resolution so the test exercises the direct
+        # ``uvicorn`` invocation path (not the ``uv run uvicorn`` wrapper).
+        return "/x/uvicorn" if name == "uvicorn" else None
+
+    def fake_run(cmd, env=None, check=False, stdin=None):
+        captured["cmd"] = cmd
+        class _R:
+            returncode = 0
+        return _R()
+
+    with patch("parbaked.cli.ops.socket.socket", _fake_socket(61)), \
+         patch("parbaked.cli.ops.shutil.which", side_effect=fake_which), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(app, ["dev"])
+    assert result.exit_code == 0, result.output
+    # uvicorn argv was built — pre-flight didn't short-circuit.
+    assert captured["cmd"][:2] == ["uvicorn", "parbaked.runtime:create_app"]
+
+
 # -------------------- dev: kernel-mode autodetect (#46) --------------------
 #
 # In v0.9, ``parbaked dev`` switches to the kernel runtime when the cwd
