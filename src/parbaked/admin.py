@@ -231,17 +231,6 @@ def _render_email_login_form(
     )
 
 
-def _render_simple_row(user: User) -> str:
-    when = (user.approved_at or user.created_at).strftime("%Y-%m-%d %H:%M")
-    return f"""\
-      <tr>
-        <td>{_esc(user.name)}</td>
-        <td>{_esc(user.email)}</td>
-        <td>{when}</td>
-        <td><span class="badge {user.status.value}">{user.status.value}</span></td>
-      </tr>"""
-
-
 def _render_action_row(
     user: User,
     prefix: str,
