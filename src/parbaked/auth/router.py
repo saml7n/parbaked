@@ -392,7 +392,13 @@ def build_auth_router(
             )
         if outcome is VerifyOutcome.user_not_found:
             return _err_page("User no longer exists", "The signup may have been deleted.", 404)
-        assert user is not None  # type narrow — verified / already_verified
+        # Service contract: ``verified`` and ``already_verified`` outcomes
+        # always carry a non-None user. Use an explicit guard instead of
+        # ``assert`` so this isn't stripped under ``python -O`` (#261 item 3).
+        if user is None:
+            raise RuntimeError(
+                f"verify_email returned {outcome!r} without a user — service contract violated"
+            )
         if outcome is VerifyOutcome.already_verified:
             return _ok_page(
                 "Already verified", f"{user.email} is already verified — awaiting approval."
@@ -569,7 +575,14 @@ def build_auth_router(
                 "Request a new password-reset email and try again.",
                 400,
             )
-        assert user is not None  # type narrow — every other outcome has a user
+        # Service contract: every non-invalid_token outcome carries a
+        # resolved user. Use an explicit guard instead of ``assert`` so
+        # this survives ``python -O`` stripping (#261 item 3).
+        if user is None:
+            raise RuntimeError(
+                f"complete_password_reset returned {outcome!r} without a user "
+                "— service contract violated"
+            )
         if outcome is ResetOutcome.password_mismatch:
             return HTMLResponse(
                 _render_reset_form(
