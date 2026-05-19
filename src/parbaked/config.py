@@ -15,15 +15,19 @@ file values so secrets stay out of git in prod. Existing v0.7 projects with no
 
 from __future__ import annotations
 
+import logging
+import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
     SettingsConfigDict,
     TomlConfigSettingsSource,
 )
+
+logger = logging.getLogger("parbaked.config")
 
 Environment = Literal["development", "production"]
 
@@ -151,6 +155,60 @@ class EmailSubjects(BaseModel):
     admin_approval_request: str | None = None
     password_reset: str | None = None
     admin_signin: str | None = None
+
+    # Known placeholder set per template (#212). Mirrors the
+    # ``_subject_for`` call sites in :mod:`parbaked.email.templates` —
+    # every renderer passes ``app_name`` plus zero or more per-template
+    # placeholders. Keep this dict in sync if a new renderer grows a
+    # placeholder, or the typo-warning will misfire.
+    _KNOWN_PLACEHOLDERS: dict[str, frozenset[str]] = {
+        "user_verify": frozenset({"app_name", "user_name"}),
+        "admin_approval_request": frozenset(
+            {"app_name", "user_name", "user_email"}
+        ),
+        "user_approved": frozenset({"app_name", "user_name"}),
+        "user_rejected": frozenset({"app_name", "user_name"}),
+        "password_reset": frozenset({"app_name", "user_name"}),
+        "admin_signin": frozenset({"app_name"}),
+    }
+
+    _PLACEHOLDER_RE = re.compile(r"\{([a-z_][a-z0-9_]*)\}")
+
+    @model_validator(mode="after")
+    def _warn_unknown_placeholders(self) -> EmailSubjects:
+        """Warn at config-load when an override uses an unknown placeholder.
+
+        ``_SafePlaceholders`` (in :mod:`parbaked.email.templates`)
+        deliberately renders unknown ``{keys}`` verbatim so a typo
+        doesn't blow up the entire email send — that's a forward-compat
+        feature, not a bug. But it means a dev typo'ing ``{user_emial}``
+        only finds out when their own verify email arrives with the
+        literal placeholder in the subject.
+
+        Catch it at boot instead: walk every user-supplied subject and
+        log a WARNING if it references a placeholder that doesn't exist
+        for that template. Don't raise — silent-fallback is the point.
+
+        Also catches the case where a real placeholder is used in the
+        wrong template (e.g. ``{user_email}`` is admin_approval_request-
+        only; using it in ``user_verify`` will render verbatim).
+        """
+        for field_name, allowed in self._KNOWN_PLACEHOLDERS.items():
+            value = getattr(self, field_name, None)
+            if not value:
+                continue
+            used = set(self._PLACEHOLDER_RE.findall(value))
+            unknown = used - allowed
+            if unknown:
+                logger.warning(
+                    "email.subjects.%s references unknown placeholder(s) %s "
+                    "— they'll render verbatim in the email subject. "
+                    "Valid placeholders for this template: %s.",
+                    field_name,
+                    sorted(unknown),
+                    sorted(allowed),
+                )
+        return self
 
 
 class _EmailConfig(BaseModel):
