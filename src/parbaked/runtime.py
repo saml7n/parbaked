@@ -300,6 +300,21 @@ def create_app(
     # the table never exists. See issue #122.
     _autoload_consumer_models()
 
+    # Auto-discover lifecycle hooks from ``hooks.py`` at the project
+    # root (#288). Without this, ``parbaked dev`` users have no way to
+    # wire hooks since ``parbaked dev`` invokes ``create_app()`` with no
+    # kwargs — the documented surface (``on_signup`` / ``on_verify`` /
+    # ``on_approve`` / ``on_reject`` / ``on_delete``) becomes
+    # unreachable. Explicit kwargs in ``create_app(on_signup=...)``
+    # still win (precedence: explicit kwargs > hooks.py); tests and
+    # advanced wiring keep the direct-kwarg path.
+    hooks_kwargs = _autoload_consumer_hooks(Path.cwd())
+    # Merge so explicit ``parbaked_kwargs`` overrides ``hooks.py``-
+    # discovered callables for the same hook name. This lets
+    # ``create_app(on_signup=mock)`` in a test fixture trump a stale
+    # ``hooks.py`` that the test workspace happens to have on disk.
+    merged_kwargs = {**hooks_kwargs, **parbaked_kwargs}
+
     # Set OpenAPI title/version/description from config + parbaked version
     # so ``/openapi.json`` shows the consumer's app_name and the kernel
     # version rather than FastAPI's default "FastAPI" / "0.1.0" (#186).
@@ -340,7 +355,7 @@ def create_app(
     # ``_discover_routes`` as a safety net — that masked the convention
     # and was removed; if you need a route-defined table to exist, move
     # it to ``models.py``.
-    pb = Parbaked(app, config=config, **parbaked_kwargs)
+    pb = Parbaked(app, config=config, **merged_kwargs)
     _active = pb
 
     resolved_routes_dir = (
@@ -396,6 +411,83 @@ def _autoload_consumer_models() -> None:
         if added:
             with contextlib.suppress(ValueError):
                 sys.path.remove(cwd)
+
+
+#: Lifecycle hook names auto-discovered from ``hooks.py`` (#288). Mirrors
+#: the surface ``Parbaked.__init__`` accepts and matches the dataclass
+#: fields on :class:`parbaked.hooks.Hooks`. Keep in sync if a new hook
+#: lands.
+_KNOWN_HOOK_NAMES = ("on_signup", "on_verify", "on_approve", "on_reject", "on_delete")
+
+
+def _autoload_consumer_hooks(project_root: Path) -> dict[str, Any]:
+    """Import ``hooks.py`` from ``project_root`` if it exists; return a
+    dict of hook name → callable suitable for forwarding to
+    :class:`Parbaked` via ``create_app``'s ``**parbaked_kwargs`` (#288).
+
+    Looks for module-level names matching the hook API:
+    ``on_signup`` / ``on_verify`` / ``on_approve`` / ``on_reject`` /
+    ``on_delete``. Missing names are silently fine — consumers wire only
+    the events they care about. Anything else in the module (helper
+    functions, constants, imports) is ignored.
+
+    Missing ``hooks.py`` → silent no-op (returns ``{}``), exactly like
+    the ``_autoload_consumer_models`` ``no models.py`` branch — a
+    consumer who hasn't written any hooks shouldn't see noise.
+
+    Broken ``hooks.py`` (syntax error, ImportError) → loud ``RuntimeError``
+    naming the file, mirroring the ``_autoload_consumer_models`` contract
+    from #181. Silently swallowing the failure would leave the consumer
+    with documented-but-non-firing hooks — a worse debug experience than
+    a clear boot stop.
+
+    Non-callable hook symbols (e.g. ``on_signup = "literal"``) → log a
+    WARNING naming the offending symbol and skip it. The module imported
+    fine, the typo is recoverable, and crashing boot for a stale symbol
+    a dev forgot to delete would feel punishing.
+    """
+    hooks_file = project_root / "hooks.py"
+    if not hooks_file.exists():
+        return {}
+
+    module_name = "parbaked_consumer_hooks"
+    # Pop any cached module from a prior boot (test scenarios that
+    # build multiple parbaked apps in one process — same pattern as the
+    # models autoload).
+    sys.modules.pop(module_name, None)
+    try:
+        spec = importlib.util.spec_from_file_location(module_name, hooks_file)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot build import spec for {hooks_file}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+    except Exception as exc:
+        # Drop the half-imported module so a later retry doesn't pick
+        # up a partially-initialised module object.
+        sys.modules.pop(module_name, None)
+        raise RuntimeError(
+            f"Failed to import hooks file {hooks_file}: {exc!r}. "
+            "Fix the import error above — leaving it in place would "
+            "let boot succeed but produce silently-non-firing lifecycle "
+            "hooks the consumer has documented in hooks.py."
+        ) from exc
+
+    discovered: dict[str, Any] = {}
+    for name in _KNOWN_HOOK_NAMES:
+        candidate = getattr(module, name, None)
+        if candidate is None:
+            continue
+        if not callable(candidate):
+            logger.warning(
+                "hooks.py exposes %r but it is not callable (got %r) — "
+                "skipping. Lifecycle hooks must be module-level functions.",
+                name,
+                type(candidate).__name__,
+            )
+            continue
+        discovered[name] = candidate
+    return discovered
 
 
 def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:

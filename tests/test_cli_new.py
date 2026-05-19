@@ -28,6 +28,7 @@ def test_new_creates_kernel_layout(tmp_path: Path) -> None:
         ".env.example",
         "README.md",
         "models.py",
+        "hooks.py",              # #288 — auto-discovered lifecycle hooks
         "parbaked.toml",
         "pyproject.toml",
         "routes/_example.py",   # leading _ → discovery skips it; rename to mount
