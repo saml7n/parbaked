@@ -39,6 +39,18 @@ promises a CHANGELOG migration recipe for every breaking change.
   password too. `.env`-sourced values are NOT mirrored (single source
   of truth stays in `.env`); pre-existing `.parbaked.json` contents are
   preserved (merge, not overwrite). #284.
+- `parbaked eject` now exports consumer-defined tables (the ones from
+  the project's `models.py`) alongside parbaked-owned tables. Pre-fix
+  the export contained only `users.csv` + `_parbaked_schema_version.csv`
+  — a marginalia app's `highlights`, a fairshare app's `expenses`, etc.
+  were silently dropped, breaking the "walk away with your data"
+  off-boarding promise. The new `_PARBAKED_OWNED_TABLES` frozenset is
+  the single source of truth for parbaked-vs-consumer; everything else
+  in `SQLModel.metadata.tables` that exists in the live DB gets a CSV
+  and a `CREATE TABLE` in `schema.sql` (SQLite dialect). MANIFEST.md
+  splits parbaked-owned vs consumer sections explicitly. Tables
+  declared in metadata but not yet materialised in the DB are skipped
+  with a warning rather than crashing the export. #287.
 
 ## [1.3.0a5] — 2026-05-19
 

@@ -16,15 +16,28 @@ from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
+from sqlmodel import SQLModel
 from typer.testing import CliRunner
 
 from parbaked import ParbakedConfig
 from parbaked.app import Parbaked
 from parbaked.cli.main import app as cli_app
-from parbaked.eject import eject
+from parbaked.eject import _PARBAKED_OWNED_TABLES, eject
 from parbaked.email import ConsoleEmail
 
 runner = CliRunner()
+
+
+def _clear_consumer_tables() -> None:
+    """Drop any consumer SQLModel registrations leaked in by a prior test.
+
+    SQLModel's metadata is a global registry — tables declared in one
+    test would otherwise persist into the next and affect eject's
+    metadata-walk (#287).
+    """
+    for name in list(SQLModel.metadata.tables):
+        if name not in _PARBAKED_OWNED_TABLES:
+            SQLModel.metadata.remove(SQLModel.metadata.tables[name])
 
 
 @pytest.fixture(autouse=True)
@@ -33,6 +46,9 @@ def _isolated(tmp_path: Path, monkeypatch):
     for k in list(os.environ):
         if k.startswith("PARBAKED_") or k == "DATABASE_URL":
             monkeypatch.delenv(k, raising=False)
+    _clear_consumer_tables()
+    yield
+    _clear_consumer_tables()
 
 
 def _seed_db(tmp_path: Path) -> ParbakedConfig:
@@ -271,3 +287,139 @@ def test_manifest_explains_no_audit_table(tmp_path: Path) -> None:
     manifest = (out / "MANIFEST.md").read_text()
     assert "stdout" in manifest.lower() or "log" in manifest.lower()
     assert (out / "data" / "audit_events.csv").exists() is False
+
+
+# -------------------- consumer tables (#287) --------------------
+
+
+def _seed_db_with_highlight_table(tmp_path: Path) -> ParbakedConfig:
+    """Bring up parbaked with a consumer ``Highlight`` table declared,
+    sign up a user, insert 2 highlights, and return the live config so
+    eject can read from the same DB.
+
+    Mirrors the marginalia repro in #287: a per-user side-table keyed
+    on ``users.id`` that the framework knows nothing about.
+    """
+    from sqlmodel import Field, Session, create_engine
+
+    class Highlight(SQLModel, table=True):
+        __tablename__ = "highlights"
+
+        id: int | None = Field(default=None, primary_key=True)
+        user_id: str
+        body: str
+
+    app = FastAPI()
+    db_path = tmp_path / "parbaked.db"
+    pb = Parbaked(
+        app,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{db_path}",
+        admin_password="testadmin",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    from fastapi.testclient import TestClient
+
+    client = TestClient(app)
+    client.post(
+        "/auth/signup",
+        json={
+            "email": "alice@example.com",
+            "name": "Alice",
+            "password": "longenoughpassword",
+        },
+    )
+
+    # Insert 2 highlights directly — consumers normally do this via their
+    # own routes; the test just needs rows in the table.
+    engine = create_engine(f"sqlite:///{db_path}")
+    with Session(engine) as session:
+        session.add(Highlight(user_id="alice", body="first highlight"))
+        session.add(Highlight(user_id="alice", body="second highlight"))
+        session.commit()
+    return pb.config
+
+
+def test_parbaked_owned_tables_is_frozenset_with_known_members() -> None:
+    """The owned-tables set is the single source of truth for the
+    parbaked-vs-consumer split (#287). Pin its identity so a future
+    refactor can't silently demote a parbaked-owned table to a
+    consumer table (and dump its rows as if they were user data) or
+    promote a consumer table to parbaked-owned (and silently strip
+    it from the export)."""
+    assert isinstance(_PARBAKED_OWNED_TABLES, frozenset)
+    assert "users" in _PARBAKED_OWNED_TABLES
+    assert "_parbaked_schema_version" in _PARBAKED_OWNED_TABLES
+    assert "_parbaked_admin_signin_nonce" in _PARBAKED_OWNED_TABLES
+
+
+def test_eject_exports_consumer_table_rows_and_schema(tmp_path: Path) -> None:
+    """The fix for #287 — consumer tables defined in ``models.py``
+    (or otherwise registered against ``SQLModel.metadata``) must land
+    in the export alongside parbaked-owned tables:
+
+      - ``data/<tablename>.csv`` with the rows, same UTF-8 + quoted
+        encoding as ``users.csv``.
+      - ``schema.sql`` includes a ``CREATE TABLE`` for the consumer
+        table.
+
+    Without this, the "walk away with your data" promise excludes the
+    user's actual data (highlights, expenses, bookmarks — whatever the
+    consumer's app is about).
+    """
+    config = _seed_db_with_highlight_table(tmp_path)
+    out = eject(tmp_path / "export", config=config)
+
+    # CSV exists with the right rows.
+    csv_path = out / "data" / "highlights.csv"
+    assert csv_path.exists(), "highlights.csv missing from export"
+    with csv_path.open(newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 2
+    bodies = {row["body"] for row in rows}
+    assert bodies == {"first highlight", "second highlight"}
+
+    # schema.sql contains a CREATE TABLE highlights statement.
+    ddl = (out / "schema.sql").read_text()
+    assert "CREATE TABLE highlights" in ddl, ddl
+
+    # Parbaked-owned export is still intact.
+    assert (out / "data" / "users.csv").exists()
+    assert (out / "data" / "_parbaked_schema_version.csv").exists()
+
+
+def test_manifest_lists_consumer_table_by_name(tmp_path: Path) -> None:
+    """The MANIFEST.md must mention the consumer table by name so an
+    operator skimming the export sees their data is in fact in there
+    (#287). The misleading 'one CSV per parbaked table' phrasing is
+    gone — replaced with explicit parbaked-vs-consumer sections."""
+    config = _seed_db_with_highlight_table(tmp_path)
+    out = eject(tmp_path / "export", config=config)
+    manifest = (out / "MANIFEST.md").read_text()
+    assert "highlights" in manifest
+    # The misleading phrase that hid the gap is gone.
+    assert "one CSV per parbaked table" not in manifest
+
+
+def test_eject_skips_consumer_tables_not_in_live_db(tmp_path: Path) -> None:
+    """If a consumer table is declared in metadata but not yet
+    materialised in the live DB (e.g. the consumer added a model and
+    hasn't booted ``parbaked dev`` since), eject must skip it with a
+    warning rather than crash. The export always succeeds (#287)."""
+    from sqlmodel import Field
+
+    # Seed the DB before declaring the phantom table — so the table is
+    # in metadata but never made it into the SQLite file.
+    config = _seed_db(tmp_path)
+
+    class PhantomTable(SQLModel, table=True):
+        __tablename__ = "phantom"
+
+        id: int | None = Field(default=None, primary_key=True)
+        body: str
+
+    # Should not raise.
+    out = eject(tmp_path / "export", config=config)
+    assert (out / "MANIFEST.md").exists()
+    assert not (out / "data" / "phantom.csv").exists()
