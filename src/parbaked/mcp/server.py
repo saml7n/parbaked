@@ -594,6 +594,58 @@ def tool_users_issue_reset(email: str) -> dict[str, Any]:
     return response
 
 
+def tool_admin_signin() -> dict[str, Any]:
+    """Mint a one-shot admin sign-in URL — break-glass recovery (#280).
+
+    Mirrors ``parbaked admin signin``. Uses the project's local JWT
+    secret via :func:`parbaked.auth.tokens.create_admin_signin_token`
+    so the running app verifies the URL without any additional state.
+
+    After #205, the token is bound to the current per-admin nonce
+    stored in ``_parbaked_admin_signin_nonce``; the first verify
+    rotates the nonce, so the URL is genuinely one-shot — any second
+    use (or any peer URL minted off the same prior nonce) fails the
+    rotation check.
+
+    Returns ``{"ok": True, "url": "...", "valid_minutes": 15}``. The
+    URL carries the signin token by design — same security shape as
+    the CLI command. Anyone holding the URL becomes admin until exp
+    (or until another signin burns the nonce).
+    """
+    if not _in_parbaked_project():
+        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+    from sqlmodel import Session
+
+    from parbaked.auth.tokens import (
+        _ADMIN_SIGNIN_TTL_MINUTES,
+        create_admin_signin_token,
+    )
+    from parbaked.cli._db import load_config, open_engine
+
+    config = load_config()
+    if not config.effective_approval_secret():
+        return {
+            "ok": False,
+            "error": (
+                "No JWT / approval-token secret configured. Set "
+                "PARBAKED_JWT_SECRET (or PARBAKED_APPROVAL_TOKEN_SECRET) "
+                "and try again."
+            ),
+        }
+
+    engine = open_engine()
+    with Session(engine) as session:
+        token = create_admin_signin_token(config, session)
+    base_url = config.app_url.rstrip("/")
+    url = f"{base_url}/auth/admin/signin/{token}"
+
+    return {
+        "ok": True,
+        "url": url,
+        "valid_minutes": _ADMIN_SIGNIN_TTL_MINUTES,
+    }
+
+
 def tool_email_setup_status() -> dict[str, Any]:
     """Report whether Resend is configured and which email mode is active."""
     if not _in_parbaked_project():
@@ -967,6 +1019,14 @@ TOOLS: dict[str, tuple[str, Callable[..., dict[str, Any]]]] = {
         "channel. Bound to the user's current password_hash, so any "
         "successful reset invalidates outstanding links (#280).",
         tool_users_issue_reset,
+    ),
+    "admin_signin": (
+        "Mint a one-shot admin sign-in URL — break-glass recovery "
+        "(mirrors `parbaked admin signin`). Uses the local JWT "
+        "secret + the DB-backed admin nonce (#205) so the link is "
+        "genuinely one-shot — first verify burns the nonce, peer "
+        "URLs minted off the same prior nonce stop working (#280).",
+        tool_admin_signin,
     ),
     "email_setup_status": ("Report current email transport mode", tool_email_setup_status),
     "deploy_status": ("Whether the project has been deployed to fly.io", tool_deploy_status),

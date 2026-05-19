@@ -727,6 +727,74 @@ def test_users_issue_reset_outside_project_fails(tmp_path: Path) -> None:
     assert "parbaked.toml" in result["error"]
 
 
+# -------------------- admin_signin (#280) --------------------
+
+
+def test_admin_signin_returns_a_one_shot_url(tmp_path: Path, monkeypatch) -> None:
+    """Tier-2 MCP counterpart to ``parbaked admin signin`` (#280):
+    mint a break-glass admin sign-in URL using the local JWT secret.
+
+    Per #205 the URL must verify exactly once. Pin both halves:
+    first verify succeeds (burns the nonce); second verify raises
+    InvalidAdminSigninToken.
+    """
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
+    monkeypatch.setenv("PARBAKED_ADMIN_EMAIL", "ops@example.com")
+
+    result = mcp.tool_admin_signin()
+    assert result["ok"] is True
+    assert result["url"].startswith("http://testserver/auth/admin/signin/")
+    assert result["valid_minutes"] == 15
+
+    # Extract the token and verify it against the same engine the
+    # tool wrote against. First verify succeeds — second raises. That
+    # IS the #205 one-shot contract.
+    from sqlmodel import Session
+
+    from parbaked.auth.tokens import (
+        InvalidAdminSigninToken,
+        verify_admin_signin_token,
+    )
+    from parbaked.cli._db import load_config, open_engine
+
+    token = result["url"].rsplit("/", 1)[-1]
+    config = load_config()
+    engine = open_engine()
+    with Session(engine) as session:
+        # First verify — burns the nonce.
+        verify_admin_signin_token(token, config, session)
+        # Second verify — same token, must now fail.
+        with pytest.raises(InvalidAdminSigninToken):
+            verify_admin_signin_token(token, config, session)
+
+
+def test_admin_signin_errors_when_no_secret_configured(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Mirrors the CLI's check (`parbaked admin signin` exits 1 with
+    a clear message when no JWT / approval-token secret is set).
+    Without the secret nothing can be signed — surface a structured
+    error rather than crashing on the create_admin_signin_token
+    RuntimeError."""
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    # Deliberately don't set PARBAKED_JWT_SECRET / PARBAKED_APPROVAL_TOKEN_SECRET.
+
+    result = mcp.tool_admin_signin()
+    assert result["ok"] is False
+    assert "secret" in result["error"].lower()
+
+
+def test_admin_signin_outside_project_fails(tmp_path: Path) -> None:
+    """No parbaked.toml → friendly error, not a crash."""
+    result = mcp.tool_admin_signin()
+    assert result["ok"] is False
+    assert "parbaked.toml" in result["error"]
+
+
 # -------------------- email_setup_status --------------------
 
 
