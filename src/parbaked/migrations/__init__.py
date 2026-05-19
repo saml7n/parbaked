@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from parbaked.migrations._001_v08_columns import up as _001
 from parbaked.migrations._002_is_admin import up as _002
+from parbaked.migrations._003_email_lowercase import up as _003
 from parbaked.migrations._runner import LATEST_VERSION, apply_migrations
 
 # Index in the list = migration version number.
@@ -33,6 +34,10 @@ from parbaked.migrations._runner import LATEST_VERSION, apply_migrations
 # stability contract in ``docs/data-format-guarantees.md`` is forward-
 # only / additive, and dropping the column would require a major-version
 # bump. Same precedent as the v1.1 ``google_sub`` orphan in _001.
-MIGRATIONS = [_001, _002]
+#
+# _003 (#261) lower-cases every stored email and re-creates the unique
+# email index with ``COLLATE NOCASE`` so the DB itself enforces the
+# case-insensitivity that #164 introduced at the application layer.
+MIGRATIONS = [_001, _002, _003]
 
 __all__ = ["MIGRATIONS", "LATEST_VERSION", "apply_migrations"]

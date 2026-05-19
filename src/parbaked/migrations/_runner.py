@@ -97,8 +97,16 @@ def apply_migrations(engine: Engine) -> None:
         latest = _latest_version_const()
 
         if was_fresh and current == 0:
-            # Brand-new DB — create_all gave us the latest schema. Mark
-            # the version row directly; migrations would be no-ops anyway.
+            # Brand-new DB — create_all gave us the latest schema. Most
+            # migrations would be no-ops, but ``_003`` (email
+            # COLLATE NOCASE) DOES need to run: ``create_all`` builds the
+            # email index without the collation clause, and we want fresh
+            # v1.3+ DBs to have the same case-insensitive uniqueness
+            # guarantee as upgraded ones (#261 item 5). The migration is
+            # idempotent (DROP INDEX IF EXISTS + CREATE UNIQUE INDEX),
+            # so calling it here is safe. Other migrations stay skipped
+            # to preserve the v1.3 orphan-column contract (_002).
+            _run_fresh_db_post_create_steps(engine)
             _set_version(session, latest)
             return
 
@@ -112,6 +120,29 @@ def apply_migrations(engine: Engine) -> None:
             with engine.begin() as conn:
                 migration(conn)
             _set_version(session, idx + 1)
+
+
+def _run_fresh_db_post_create_steps(engine: Engine) -> None:
+    """Idempotent migrations that must apply even when ``create_all``
+    just produced the latest schema.
+
+    ``create_all`` honours SQLModel field declarations but cannot
+    express SQLite's per-index ``COLLATE NOCASE`` clause without leaking
+    a SQLite-only column collation into the model (which breaks the
+    Postgres-compatible eject DDL — #165). So the COLLATE clause lives
+    in migration _003, and we call it here so fresh DBs get the same
+    case-insensitive uniqueness guarantee as upgraded ones.
+
+    Other migrations (_001 revoked_at, _002 is_admin) are deliberately
+    NOT invoked on fresh DBs: _001 is subsumed by ``create_all``, and
+    _002 would add an orphan ``is_admin`` column to a fresh v1.3+ DB
+    that the User model no longer maps (the orphan contract is "kept on
+    upgrade, absent on fresh" — see #157 / migrations.__init__).
+    """
+    from parbaked.migrations._003_email_lowercase import up as _003
+
+    with engine.begin() as conn:
+        _003(conn)
 
 
 # Re-export for tests + the parbaked admin migrate CLI.
