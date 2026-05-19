@@ -37,12 +37,15 @@ from sqlmodel import Session, select
 from parbaked._clientip import client_ip
 from parbaked._form_css import _FORM_CSS
 from parbaked.auth.models import User, UserStatus
-from parbaked.auth.service import approve_user, reject_user, safe_send
+from parbaked.auth.service import (
+    admin_signin_request,
+    approve_user,
+    reject_user,
+)
 from parbaked.auth.tokens import (
     InvalidAdminSession,
     InvalidAdminSigninToken,
     create_admin_session_token,
-    create_admin_signin_token,
     verify_admin_session_token,
     verify_admin_signin_token,
 )
@@ -412,46 +415,14 @@ def build_admin_router(
             # link is the credential. We respond with the same "check
             # your inbox" page regardless of whether the address
             # matches — same no-enumeration discipline the
-            # forgot-password endpoint has used since v0.8.
-            submitted = (email_addr or "").strip().lower()
-            expected = (
-                str(config.admin_email).strip().lower()
-                if config.admin_email
-                else ""
+            # forgot-password endpoint has used since v0.8. The
+            # matched-flag returned by the service is for the audit
+            # log; we deliberately don't surface it in the response.
+            admin_signin_request(
+                email_addr,
+                config=config, email_transport=email, templates=templates,
+                signin_url_prefix=prefix, ip=ip,
             )
-            matched = bool(expected) and _secrets.compare_digest(submitted, expected)
-            if matched:
-                token = create_admin_signin_token(config)
-                signin_url = (
-                    f"{config.app_url.rstrip('/')}{prefix}/signin/{token}"
-                )
-                # ``safe_send`` returns False when the transport raises
-                # (Resend 403, bad key, network blip). Without threading
-                # that return value through, the audit log would record
-                # ``success=True`` on a request where no email ever left
-                # the building — invisible to the operator reading logs
-                # later (#206 item 4). Mirrors the email_sent shape the
-                # signup endpoint records for #88. Note: the user-facing
-                # response is unchanged ("If that's the admin address, a
-                # sign-in link is on its way.") — no enumeration. The
-                # real outcome lives in the audit event.
-                sent = safe_send(email, templates.admin_signin(signin_url, config))
-                log_event(
-                    "admin.signin.request",
-                    ip=ip,
-                    success=sent,
-                    extra={"matched": True, "email_sent": sent},
-                )
-            else:
-                # Don't leak which email is configured. Don't send a
-                # magic link to whoever the operator typed in either —
-                # only the address baked into config gets messages.
-                log_event(
-                    "admin.signin.request",
-                    ip=ip,
-                    success=False,
-                    extra={"reason": "no_match"},
-                )
             csrf = _mint_csrf()
             response = HTMLResponse(
                 _render_email_login_form(

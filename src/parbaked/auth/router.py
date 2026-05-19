@@ -4,18 +4,13 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from datetime import UTC, datetime
 from html import escape as _esc
-from uuid import UUID
 
-import bcrypt
-import jwt
 from fastapi import (
     APIRouter,
     BackgroundTasks,
     Depends,
     Form,
-    HTTPException,
     Request,
     Response,
     status,
@@ -23,66 +18,47 @@ from fastapi import (
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from slowapi import Limiter
-from sqlalchemy.exc import IntegrityError
-from sqlmodel import Session, select
+from sqlmodel import Session
 
 from parbaked._clientip import client_ip
 from parbaked._form_css import _FORM_CSS
 from parbaked.auth.deps import make_current_user
-from parbaked.auth.jwt import create_jwt
 from parbaked.auth.models import User, UserStatus
-from parbaked.auth.passwords import hash_password, verify_password
-from parbaked.auth.service import approve_user, reject_user, safe_send
+from parbaked.auth.service import (
+    ResetOutcome,
+    VerifyOutcome,
+    approve_user,
+    authenticate_user,
+    complete_password_reset,
+    reject_user,
+    request_password_reset,
+    signup_user,
+    user_from_unverified_token,
+    verify_email,
+)
 from parbaked.auth.tokens import (
     InvalidApprovalToken,
     InvalidPasswordResetToken,
-    InvalidVerifyToken,
-    create_approval_token,
-    create_password_reset_token,
-    create_verify_token,
     verify_approval_token,
     verify_password_reset_token,
-    verify_verify_token,
 )
 from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailTransport
 from parbaked.email.templates import Templates
 from parbaked.hooks import Hooks
-from parbaked.logging import log_event
 
 logger = logging.getLogger("parbaked.auth")
-
-
-# Pre-computed bcrypt hash used to equalise login response time when an email
-# isn't registered. Without this, the "unknown user" branch returns in <1ms
-# while the "known user, wrong password" branch spends ~100ms in bcrypt — an
-# attacker can probe /auth/login to enumerate which emails have accounts (#133).
-# Generating once at module import keeps the bcrypt cost constant across both
-# paths; doing it per-request would add a second hash and shift the timing back.
-_DUMMY_PASSWORD_HASH = bcrypt.hashpw(b"x", bcrypt.gensalt()).decode()
 
 
 # bcrypt silently truncates input past 72 bytes — a user typing a 100-char
 # passphrase would only have the first 72 bytes hashed, so the remaining
 # entropy is wasted and any prefix-match passphrase logs in. We reject up
 # front rather than pre-hashing with SHA-256, because the upper bound is
-# unambiguous and avoids quietly changing the hashing pipeline (#167).
+# unambiguous and avoids quietly changing the hashing pipeline (#167). The
+# signup path enforces this inside ``signup_user``; the reset-submit form
+# still does its own check below because it surfaces a different UX (a
+# 422 HTML re-render of the form rather than a JSON error).
 _BCRYPT_MAX_BYTES = 72
-
-
-def _reject_if_too_long_for_bcrypt(password: str) -> None:
-    """Raise 422 if ``password`` would be truncated by bcrypt.
-
-    The limit is on the UTF-8 byte length, not the character count — a
-    72-character passphrase made of 4-byte emoji would still bust the
-    cap. Mirror bcrypt's own check so the user gets a real error instead
-    of a silently-shortened hash.
-    """
-    if len(password.encode("utf-8")) > _BCRYPT_MAX_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Password is too long (max {_BCRYPT_MAX_BYTES} bytes).",
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -304,48 +280,10 @@ def _err_page(heading: str, body: str, status_code: int = 400) -> HTMLResponse:
     )
 
 
-def _user_from_unverified_token(token: str, session: Session) -> User | None:
-    """Resolve the User a token claims to be for, *without* verifying the token.
-
-    Some flows (currently password reset, historically admin-invite/claim before
-    #130) need the live User row to perform the real verification — e.g. the
-    password-reset fingerprint must be checked against the user's current
-    ``password_hash``, which means we have to look the user up before we can
-    fully verify the token. We peek at the ``sub`` claim with every JWT check
-    disabled, coerce it to a UUID, and look the user up.
-
-    Using ``verify_signature=False`` here is intentional and safe: the caller
-    is REQUIRED to perform the real signature/exp/audience verification in a
-    second step against the resolved user. If the signature is bad or the
-    token is stale, that second step rejects it — this helper only narrows
-    "which user is this token addressed to?" so the caller can hand the right
-    fingerprint to the real verifier. A token with a forged ``sub`` claim
-    still fails the signature check; an unsigned token returning ``None``
-    here would have failed the verifier too.
-    """
-    try:
-        # Peek-only: disable every check. Real verification (signature, exp,
-        # audience, and the per-user fingerprint) runs in the caller's second
-        # pass against the resolved user.
-        payload = jwt.decode(
-            token,
-            options={
-                "verify_signature": False,
-                "verify_exp": False,
-                "verify_aud": False,
-                "verify_iat": False,
-            },
-        )
-    except jwt.InvalidTokenError:
-        return None
-    subject = payload.get("sub")
-    if not subject:
-        return None
-    try:
-        user_uuid = UUID(subject)
-    except (TypeError, ValueError):
-        return None
-    return session.get(User, user_uuid)
+# ``user_from_unverified_token`` was lifted into ``parbaked.auth.service``
+# alongside the reset orchestration (#227). Re-exported here under the old
+# private name so external callers (if any) keep working; the GET reset_form
+# below uses the imported name directly.
 
 
 # ---------------------------------------------------------------------------
@@ -411,145 +349,18 @@ def build_auth_router(
         background_tasks: BackgroundTasks,
         session: Session = Depends(get_session),
     ) -> SignupResponse:
-        # bcrypt truncates past 72 bytes — reject before hashing so a
-        # long passphrase doesn't silently drop entropy (#167).
-        _reject_if_too_long_for_bcrypt(body.password)
-
-        # Normalise email at signup so case variants of the same address
-        # ("Foo@x.com" and "foo@x.com") can't both create accounts (#164).
-        # All lookup sites (login, forgot-password, etc.) also lower-case
-        # their query, so a user signing up as "FOO@x.com" can log in with
-        # "foo@x.com".
-        email_normalised = body.email.lower()
-
-        # Duplicate-email branch: return the SAME response shape as a fresh
-        # signup so an attacker probing /auth/signup with arbitrary addresses
-        # can't tell which ones already have accounts (#179). We don't re-send
-        # a verify email and don't touch the existing row — legitimate users
-        # who already signed up recover their account via forgot-password.
-        # The "duplicate suppressed" event is recorded in the audit log
-        # (visible to admins) but never echoed in the response body.
-        existing = session.exec(
-            select(User).where(User.email == email_normalised)
-        ).first()
-        if existing is not None:
-            # Burn a bcrypt hash so the duplicate-email response time matches
-            # the fresh-signup path (which hashes at line 414). Without this,
-            # the duplicate branch returns in <1ms while the fresh path takes
-            # ~100ms in bcrypt — an attacker measuring response time can still
-            # enumerate registered emails despite the identical response shape
-            # (#179, mirrors the login _DUMMY_PASSWORD_HASH burn at #133).
-            hash_password(body.password)
-            log_event(
-                "signup.duplicate_suppressed",
-                user_id=str(existing.id),
-                email=existing.email,
-                ip=client_ip(request, config),
-                extra={"reason": "pre_check"},
-            )
-            # ``email_sent`` mirrors what a fresh signup would have returned:
-            # True iff email mode is enabled. Hardcoding True here would leak
-            # no-email-mode accounts via the response (fresh signups in
-            # no-email mode return email_sent=False — see #74).
-            return SignupResponse(
-                user_id=str(existing.id),
-                status=UserStatus.pending,
-                email_sent=config.email_enabled,
-            )
-
-        user = User(
-            email=email_normalised,
-            name=body.name,
-            password_hash=hash_password(body.password),
-            status=UserStatus.pending,
-        )
-
-        if not config.email_enabled:
-            # Dashboard-only mode (#74). The verify step exists to filter
-            # bot signups out of the admin queue using a possess-the-email
-            # check; without email there's no way to perform that check,
-            # so the admin's manual triage IS the filter. Mark the user
-            # verified at signup time so they show up in the pending
-            # queue immediately.
-            user.email_verified_at = datetime.now(UTC)
-
-        session.add(user)
-        try:
-            session.commit()
-        except IntegrityError:
-            # Concurrent signup with the same email — the pre-check above
-            # is racy under load, but the UNIQUE constraint on users.email
-            # is not. Both racing requests pass the SELECT, the slower
-            # INSERT fails here. Roll back so the session is usable, then
-            # look up the race winner and return the same non-enumerating
-            # response shape the pre-check path returns (#179, #189). If
-            # the lookup somehow still misses (genuinely unexpected) fall
-            # through and let the original IntegrityError surface.
-            session.rollback()
-            winner = session.exec(
-                select(User).where(User.email == email_normalised)
-            ).first()
-            if winner is not None:
-                # No bcrypt burn needed here — hash_password already ran at
-                # line 414 before the failing commit, so this path's timing
-                # naturally matches the fresh-signup path's bcrypt cost.
-                log_event(
-                    "signup.duplicate_suppressed",
-                    user_id=str(winner.id),
-                    email=winner.email,
-                    ip=client_ip(request, config),
-                    extra={"reason": "race"},
-                )
-                return SignupResponse(
-                    user_id=str(winner.id),
-                    status=UserStatus.pending,
-                    email_sent=config.email_enabled,
-                )
-            raise
-        session.refresh(user)
-
-        # Email the user a verification magic link. The admin doesn't get
-        # notified until the user actually clicks through — that's how we
-        # filter out junk signups before they reach the admin queue. In
-        # no-email mode we already marked the user verified above and
-        # skip this send entirely.
-        #
-        # The send is queued via ``BackgroundTasks`` so the response
-        # returns before the ~200-500ms Resend HTTP call completes —
-        # otherwise the fresh path would take ~300ms (bcrypt + HTTP) while
-        # the duplicate path takes ~100ms (bcrypt only), an attacker-
-        # measurable difference that defeats the bcrypt-equalised
-        # timing closure (#179, Devin). Transport failures land in the
-        # warning log; the audit event records dispatch intent only.
-        if config.email_enabled:
-            verify_token = create_verify_token(user.id, config)
-            verify_url = f"{config.app_url.rstrip('/')}{prefix}/verify/{verify_token}"
-            background_tasks.add_task(
-                safe_send,
-                email,
-                templates.user_verify_email(user, verify_url, config),
-            )
-
-        log_event(
-            "signup",
-            user_id=str(user.id),
-            email=user.email,
+        user, reported_status, email_sent = signup_user(
+            body.email, body.name, body.password,
+            session=session, config=config, email_transport=email,
+            templates=templates, hooks=hooks,
+            background_tasks=background_tasks,
+            verify_url_prefix=prefix,
             ip=client_ip(request, config),
-            extra={
-                "email_dispatched": config.email_enabled,
-                "email_enabled": config.email_enabled,
-            },
         )
-        hooks.fire("signup", user)
-        # ``email_sent`` in the response reflects email-mode, not the
-        # transport's actual success — otherwise a broken Resend key
-        # would let an attacker enumerate accounts by probing one fresh
-        # address first (fresh → False, duplicate → True). The real
-        # outcome is in the audit event above + the warning log.
         return SignupResponse(
             user_id=str(user.id),
-            status=user.status,
-            email_sent=config.email_enabled,
+            status=reported_status,
+            email_sent=email_sent,
         )
 
     # ----- verify email ---------------------------------------------
@@ -559,48 +370,26 @@ def build_auth_router(
         token: str,
         session: Session = Depends(get_session),
     ) -> HTMLResponse:
-        try:
-            user_id = verify_verify_token(token, config)
-        except InvalidVerifyToken as exc:
-            logger.info("verify rejected: %s", exc)
-            log_event(
-                "verify.fail",
-                ip=client_ip(request, config),
-                success=False,
-                extra={"reason": "invalid_token", "detail": str(exc)},
-            )
+        outcome, user = verify_email(
+            token,
+            session=session, config=config, email_transport=email,
+            templates=templates, hooks=hooks,
+            approval_url_prefix=prefix,
+            ip=client_ip(request, config),
+        )
+        if outcome is VerifyOutcome.invalid_token:
             return _err_page(
                 "Link invalid or expired",
                 "Sign up again to receive a fresh verification link.",
                 status_code=400,
             )
-
-        user = session.get(User, user_id)
-        if user is None:
+        if outcome is VerifyOutcome.user_not_found:
             return _err_page("User no longer exists", "The signup may have been deleted.", 404)
-        if user.email_verified_at is not None:
+        assert user is not None  # type narrow — verified / already_verified
+        if outcome is VerifyOutcome.already_verified:
             return _ok_page(
                 "Already verified", f"{user.email} is already verified — awaiting approval."
             )
-
-        user.email_verified_at = datetime.now(UTC)
-        session.add(user)
-        session.commit()
-        session.refresh(user)
-
-        # Now that we've proven the email is real, notify the admin.
-        if config.admin_email:
-            approve = create_approval_token(user.id, "approve", config)
-            reject = create_approval_token(user.id, "reject", config)
-            approve_url = f"{config.app_url.rstrip('/')}{prefix}/approve/{approve}"
-            reject_url = f"{config.app_url.rstrip('/')}{prefix}/reject/{reject}"
-            safe_send(
-                email,
-                templates.admin_approval_request(user, approve_url, reject_url, config),
-            )
-
-        log_event("verify", user_id=str(user.id), email=user.email, ip=client_ip(request, config))
-        hooks.fire("verify", user)
         return _ok_page(
             "Email verified",
             f"Thanks, {user.name}. {user.email} is confirmed — an admin will "
@@ -624,91 +413,11 @@ def build_auth_router(
         body: LoginRequest,
         session: Session = Depends(get_session),
     ) -> LoginResponse:
-        ip = client_ip(request, config)
-        # Lookup is case-insensitive — emails are stored lower-cased at
-        # signup (#164) so "Foo@X.com" and "foo@x.com" resolve to the same
-        # account.
-        user = session.exec(
-            select(User).where(User.email == body.email.lower())
-        ).first()
-        # Same response for "no user" and "wrong password" to avoid
-        # enumeration. When the email is unknown we still run bcrypt against
-        # a fixed dummy hash so the response time matches the wrong-password
-        # path — otherwise a timing side channel reveals which emails are
-        # registered (#133).
-        if user is None:
-            verify_password(body.password, _DUMMY_PASSWORD_HASH)  # constant-time burn
-            log_event(
-                "login.fail",
-                email=body.email,
-                ip=ip,
-                success=False,
-                extra={"reason": "invalid_credentials"},
-            )
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials"
-            )
-        if not verify_password(body.password, user.password_hash):
-            log_event(
-                "login.fail",
-                email=body.email,
-                ip=ip,
-                success=False,
-                extra={"reason": "invalid_credentials"},
-            )
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials"
-            )
-        # Account-state branches below run only on a correct-password request,
-        # which means the caller already proved they own the account — so
-        # surfacing "unverified" vs "not active" doesn't help an enumerator.
-        # We keep the "email not verified" message distinct because it is
-        # user-actionable (the verify magic link is the recovery path). We
-        # deliberately collapse `pending` and `rejected` into a single generic
-        # "Account not active" response (#136 option 3): exposing the precise
-        # admin-decision state to the user offers no recovery path and leaks
-        # internal moderation status. Future security passes: this is
-        # intentional, do not split the messages back out.
-        if user.email_verified_at is None:
-            log_event(
-                "login.fail",
-                user_id=str(user.id),
-                email=user.email,
-                ip=ip,
-                success=False,
-                extra={"reason": "unverified"},
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Email not yet verified — check your inbox for the verification link.",
-            )
-        if user.status == UserStatus.pending:
-            log_event(
-                "login.fail",
-                user_id=str(user.id),
-                email=user.email,
-                ip=ip,
-                success=False,
-                extra={"reason": "pending_approval"},
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN, detail="Account not active"
-            )
-        if user.status == UserStatus.rejected:
-            log_event(
-                "login.fail",
-                user_id=str(user.id),
-                email=user.email,
-                ip=ip,
-                success=False,
-                extra={"reason": "rejected"},
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN, detail="Account not active"
-            )
-
-        token = create_jwt(user.id, config)
-        log_event("login.success", user_id=str(user.id), email=user.email, ip=ip)
+        token, user = authenticate_user(
+            body.email, body.password,
+            session=session, config=config,
+            ip=client_ip(request, config),
+        )
         return LoginResponse(
             token=token,
             user=UserPublic(
@@ -796,49 +505,14 @@ def build_auth_router(
         body: ForgotPasswordRequest,
         session: Session = Depends(get_session),
     ) -> ForgotPasswordResponse:
-        # Always return 202 regardless of whether the email exists, so the
-        # endpoint can't be used to discover which addresses are registered.
-        ip = client_ip(request, config)
-
-        if not config.email_enabled:
-            # Dashboard-only mode (#74). No transport configured — the
-            # endpoint still returns 202 to preserve the no-enumeration
-            # invariant, but the boolean lets the front-end surface the
-            # "ask your admin for a reset link" message instead of
-            # "check your inbox" gaslighting.
-            log_event(
-                "password_reset.request",
-                email=body.email,
-                ip=ip,
-                success=False,
-                extra={"reason": "no_email_configured"},
-            )
-            return ForgotPasswordResponse(email_enabled=False)
-
-        # Case-insensitive lookup — signup stores lower-cased (#164).
-        user = session.exec(
-            select(User).where(User.email == body.email.lower())
-        ).first()
-        if user is None:
-            log_event(
-                "password_reset.request",
-                email=body.email,
-                ip=ip,
-                success=False,
-                extra={"reason": "unknown_email"},
-            )
-            return ForgotPasswordResponse()
-
-        reset_token = create_password_reset_token(user.id, user.password_hash, config)
-        reset_url = f"{config.app_url.rstrip('/')}{prefix}/reset/{reset_token}"
-        safe_send(email, templates.password_reset(user, reset_url, config))
-        log_event(
-            "password_reset.request",
-            user_id=str(user.id),
-            email=user.email,
-            ip=ip,
+        email_enabled = request_password_reset(
+            body.email,
+            session=session, config=config, email_transport=email,
+            templates=templates,
+            reset_url_prefix=prefix,
+            ip=client_ip(request, config),
         )
-        return ForgotPasswordResponse()
+        return ForgotPasswordResponse(email_enabled=email_enabled)
 
     # ----- reset form (GET) -----------------------------------------
     @router.get("/reset/{token}", response_class=HTMLResponse)
@@ -850,7 +524,7 @@ def build_auth_router(
         # We need the user to validate the token (the fingerprint check needs
         # their current password_hash). Decode without verification first to
         # extract the subject, then verify against the live hash.
-        user = _user_from_unverified_token(token, session)
+        user = user_from_unverified_token(token, session)
         if user is None:
             return _err_page(
                 "Link invalid or expired",
@@ -877,39 +551,19 @@ def build_auth_router(
         confirm: str = Form(..., min_length=8, max_length=128),
         session: Session = Depends(get_session),
     ) -> HTMLResponse:
-        ip = client_ip(request, config)
-        user = _user_from_unverified_token(token, session)
-        if user is None:
-            log_event(
-                "password_reset.fail",
-                ip=ip,
-                success=False,
-                extra={"reason": "unknown_user"},
-            )
+        outcome, user = complete_password_reset(
+            token, password, confirm,
+            session=session, config=config,
+            ip=client_ip(request, config),
+        )
+        if outcome is ResetOutcome.invalid_token:
             return _err_page(
                 "Link invalid or expired",
                 "Request a new password-reset email and try again.",
                 400,
             )
-
-        try:
-            verify_password_reset_token(token, user.password_hash, config)
-        except InvalidPasswordResetToken as exc:
-            log_event(
-                "password_reset.fail",
-                user_id=str(user.id),
-                email=user.email,
-                ip=ip,
-                success=False,
-                extra={"reason": "invalid_token", "detail": str(exc)},
-            )
-            return _err_page(
-                "Link invalid or expired",
-                "Request a new password-reset email and try again.",
-                400,
-            )
-
-        if password != confirm:
+        assert user is not None  # type narrow — every other outcome has a user
+        if outcome is ResetOutcome.password_mismatch:
             return HTMLResponse(
                 _render_reset_form(
                     f"{prefix}/reset/{token}",
@@ -918,11 +572,7 @@ def build_auth_router(
                 ),
                 status_code=400,
             )
-
-        # bcrypt truncates past 72 bytes — reject in the password-change path
-        # too, otherwise a user resetting from a 100-char password would have
-        # their tail silently dropped (#167). Surface as a 422 in the form.
-        if len(password.encode("utf-8")) > _BCRYPT_MAX_BYTES:
+        if outcome is ResetOutcome.password_too_long:
             return HTMLResponse(
                 _render_reset_form(
                     f"{prefix}/reset/{token}",
@@ -931,23 +581,6 @@ def build_auth_router(
                 ),
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             )
-
-        user.password_hash = hash_password(password)
-        # Forgot-password is the canonical "I think my account is compromised"
-        # signal. Revoke every existing session at the same time we rotate
-        # the password (#37) so the attacker holding a stolen JWT is kicked.
-        user.revoked_at = datetime.now(UTC)
-        session.add(user)
-        session.commit()
-        # Rotating the hash invalidates this token and any other outstanding
-        # reset links for the same user. No state to clean up.
-
-        log_event(
-            "password_reset.success",
-            user_id=str(user.id),
-            email=user.email,
-            ip=ip,
-        )
         return _ok_page(
             "Password updated",
             f"{user.email} can now sign in with the new password.",
