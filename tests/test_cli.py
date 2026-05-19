@@ -22,6 +22,12 @@ from parbaked.email import ConsoleEmail
 
 runner = CliRunner()
 
+# ANSI escape stripper — rich/typer line-wrap output on Python 3.11 CI
+# and inject SGR codes for colour even when stdout isn't a TTY. Define
+# once at module scope so both the #334 exit-code tests and the #317
+# version-flag tests can share it. Used via :func:`_strip_ansi`.
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
 
 @pytest.fixture
 def project_dir(tmp_path: Path, monkeypatch) -> Path:
@@ -163,9 +169,31 @@ def test_users_show_existing(project_dir: Path) -> None:
     assert "verified:" in result.output
 
 
-def test_users_show_missing_user_exits_1(project_dir: Path) -> None:
-    result = runner.invoke(cli_app, ["users", "show", "nobody@example.com"])
-    assert result.exit_code == 1
+# -------------------- exit code on user-not-found (#334) --------------------
+#
+# Every ``parbaked users <cmd> <email>`` that prints "✗ no user with
+# email ..." must exit non-zero so shell-chained commands and CI scripts
+# can detect the failure (``parbaked users show nope && do_thing``
+# previously ran ``do_thing`` regardless).
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["users", "show", "nobody@example.com"],
+        ["users", "approve", "nobody@example.com", "--no-email"],
+        ["users", "reject", "nobody@example.com", "--no-email"],
+        ["users", "issue-reset", "nobody@example.com"],
+    ],
+    ids=["show", "approve", "reject", "issue-reset"],
+)
+def test_users_missing_user_exits_nonzero(project_dir: Path, argv: list[str]) -> None:
+    result = runner.invoke(cli_app, argv)
+    assert result.exit_code == 1, result.output
+    combined = _ANSI_RE.sub(
+        "", result.output + (result.stderr if hasattr(result, "stderr") else "")
+    )
+    assert "no user with email" in combined
 
 
 # -------------------- users approve --------------------
@@ -251,6 +279,161 @@ def test_users_approve_does_not_claim_email_sent_when_transport_fails(
     assert "welcome email failed" in combined or "email failed" in combined
 
 
+# -------------------- CLI fires consumer hooks (#332) --------------------
+#
+# The HTTP path bakes the autoloaded ``hooks.py`` into the ``Parbaked``
+# instance via ``runtime.create_app``. The CLI runs in a separate process
+# and would otherwise instantiate an empty ``Hooks()``, silently dropping
+# the consumer's lifecycle callbacks. These tests pin the CLI-side
+# autoload so AGENTS.md's "CLI ≡ admin UI" contract holds.
+
+
+@pytest.mark.parametrize(
+    ("subcommand", "hook_name"),
+    [("approve", "on_approve"), ("reject", "on_reject")],
+)
+def test_users_cli_fires_consumer_hook(
+    project_dir: Path, subcommand: str, hook_name: str
+) -> None:
+    sentinel = project_dir / f"{hook_name}_fired.txt"
+    (project_dir / "hooks.py").write_text(
+        "from pathlib import Path\n"
+        "\n"
+        f"def {hook_name}(user):\n"
+        f"    Path({str(sentinel)!r}).write_text(user.email)\n"
+    )
+
+    result = runner.invoke(
+        cli_app, ["users", subcommand, "alice@example.com", "--no-email"]
+    )
+    assert result.exit_code == 0, result.output
+    assert sentinel.exists(), (
+        f"{hook_name} did NOT fire on the CLI path — autoload missing, "
+        "consumer hooks silently dropped (#332)."
+    )
+    assert sentinel.read_text() == "alice@example.com"
+
+
+def test_users_approve_cli_no_hooks_py_does_not_crash(project_dir: Path) -> None:
+    """Missing ``hooks.py`` is a silent no-op — approve still succeeds
+    (pins the empty-kwargs branch of ``_autoload_consumer_hooks`` on the
+    CLI path).
+    """
+    assert not (project_dir / "hooks.py").exists()
+    result = runner.invoke(
+        cli_app, ["users", "approve", "alice@example.com", "--no-email"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "approved alice@example.com" in result.output
+
+
+def test_users_approve_cli_hook_exception_does_not_crash(project_dir: Path) -> None:
+    """A raising consumer hook is swallowed + logged (same defensive
+    behaviour the HTTP path has via ``Hooks.fire``); the DB transition
+    still commits.
+    """
+    (project_dir / "hooks.py").write_text(
+        "def on_approve(user):\n"
+        "    raise RuntimeError('consumer hook is broken')\n"
+    )
+
+    result = runner.invoke(
+        cli_app, ["users", "approve", "alice@example.com", "--no-email"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "approved alice@example.com" in result.output
+
+    show = runner.invoke(cli_app, ["users", "show", "alice@example.com"])
+    assert "status:       active" in show.output
+
+
+# -------------------- duplicate-state transitions (#336) --------------------
+#
+# Symmetric to the service-layer tests in test_approve_service.py: assert
+# the CLI surface treats a second ``approve``/``reject`` of an
+# already-in-state user as informational (exit 0, no email re-send, no
+# duplicate audit / hook). #334 fixes the unrelated unknown-user exit code
+# to 1 but explicitly carves out this case: "already active" /
+# "already rejected" is informational, exit 0.
+
+
+def test_users_approve_already_active_is_informational_no_email(
+    project_dir: Path, monkeypatch
+) -> None:
+    """#336: a second ``parbaked users approve <already-active>`` must not
+    re-send the welcome email.
+
+    Recording transport pins the assertion at the CLI surface — the
+    service-layer test in test_approve_service.py pins the same thing one
+    level down. We need both: the service-layer guard is the actual
+    defence, but a future CLI rewrite that grew its own email send before
+    calling the service would slip past the service-level test.
+    """
+    sent: list = []
+
+    class _Recording:
+        def send(self, message) -> None:
+            sent.append(message)
+
+    import parbaked.cli.users as users_mod
+
+    monkeypatch.setattr(users_mod, "make_email_transport", lambda config: _Recording())
+
+    # First approve: transitions pending → active and sends the welcome.
+    first = runner.invoke(cli_app, ["users", "approve", "alice@example.com"])
+    assert first.exit_code == 0, first.output
+    assert "approved alice@example.com" in first.output
+    assert len(sent) == 1, "first approve should send one welcome email"
+
+    # Second approve: row is already active. Informational message, no
+    # second send. ``info()`` writes to stdout — same convention #334
+    # carves out for the "is already X" no-op branch.
+    second = runner.invoke(cli_app, ["users", "approve", "alice@example.com"])
+    assert second.exit_code == 0, second.output
+    assert "already active" in second.output
+    assert "approved alice@example.com" not in second.output
+    assert len(sent) == 1, (
+        "duplicate approve must NOT re-send the welcome email "
+        f"(got {len(sent)} sends, expected 1)"
+    )
+
+
+def test_users_reject_already_rejected_is_informational_no_email(
+    project_dir: Path, monkeypatch
+) -> None:
+    """#336: a second ``parbaked users reject <already-rejected>`` must not
+    re-send the rejection email. Symmetric to the approve case above.
+    """
+    sent: list = []
+
+    class _Recording:
+        def send(self, message) -> None:
+            sent.append(message)
+
+    import parbaked.cli.users as users_mod
+
+    monkeypatch.setattr(users_mod, "make_email_transport", lambda config: _Recording())
+
+    first = runner.invoke(cli_app, ["users", "reject", "alice@example.com"])
+    assert first.exit_code == 0, first.output
+    assert "rejected alice@example.com" in first.output
+    assert len(sent) == 1, "first reject should send one rejection email"
+
+    second = runner.invoke(cli_app, ["users", "reject", "alice@example.com"])
+    assert second.exit_code == 0, second.output
+    assert "already rejected" in second.output
+    assert "rejected alice@example.com" not in (
+        # Only match the success line; the "already rejected" message
+        # legitimately contains the email after a different word.
+        "\n".join(
+            line for line in second.output.splitlines() if "✓" in line
+        )
+    )
+    assert len(sent) == 1, (
+        "duplicate reject must NOT re-send the rejection email "
+        f"(got {len(sent)} sends, expected 1)"
+    )
+
 # -------------------- admin reset-password --------------------
 
 
@@ -262,8 +445,34 @@ def test_admin_reset_password_writes_new_value(project_dir: Path) -> None:
     assert result.exit_code == 0, result.output
     new = json.loads(secrets_file.read_text())["admin_password"]
     assert new and new != old
-    # Password should appear in the output (so the user can copy it)
-    assert new in result.output
+
+
+def test_admin_reset_password_does_not_print_password_to_stdout(
+    project_dir: Path,
+) -> None:
+    """#337: the new password must NEVER appear in command output.
+
+    Printing it to stdout leaks the credential to terminal scrollback,
+    tmux/screen capture buffers, asciinema/script recordings, and
+    pair-programming screenshots. The user reads it back from
+    ``.parbaked.json`` instead.
+    """
+    secrets_file = project_dir / ".parbaked.json"
+
+    result = runner.invoke(cli_app, ["admin", "reset-password"])
+    assert result.exit_code == 0, result.output
+
+    new_password = json.loads(secrets_file.read_text())["admin_password"]
+    assert new_password, "fixture sanity: a password was actually written"
+    assert new_password not in result.output, (
+        "admin reset-password leaked the new password to stdout — "
+        "this is the #337 regression. The password must only land in "
+        f".parbaked.json, never in command output. Got: {result.output!r}"
+    )
+    # The user still needs to know WHERE to read it from.
+    assert ".parbaked.json" in result.output
+    # And HOW to read it (no guessing the jq incantation).
+    assert "jq" in result.output and "admin_password" in result.output
 
 
 def test_admin_reset_password_preserves_other_secrets(project_dir: Path) -> None:
@@ -344,3 +553,354 @@ def test_no_help_output_leaks_github_issue_numbers() -> None:
         if match:
             leaks.append((" ".join(argv), match.group(0)))
     assert not leaks, f"Issue refs leaked into --help: {leaks}"
+
+
+# -------------------- --version / -V (#317) --------------------
+#
+# ``parbaked --version`` / ``-V`` is the de-facto Unix convention (git,
+# python, node, uv, ruff, …). Before #317 the only way to read the
+# version was the ``parbaked version`` subcommand — the flag form
+# crashed with "No such option". These tests pin the flag *and* preserve
+# the existing subcommand.
+#
+# CI gotcha: rich/typer wraps long output at the terminal width, so
+# version output may contain ANSI escapes / line-wrapping whitespace.
+# We strip ANSI and collapse whitespace before asserting.
+
+def _flatten(text: str) -> str:
+    """Strip ANSI escapes and collapse whitespace for terminal-width-safe
+    assertions."""
+    return " ".join(_ANSI_RE.sub("", text).split())
+
+
+def test_version_flag_long_prints_version_and_exits_zero() -> None:
+    """``parbaked --version`` prints ``parbaked <version>`` and exits 0."""
+    from parbaked import __version__
+
+    result = runner.invoke(cli_app, ["--version"])
+    assert result.exit_code == 0, result.output
+    assert f"parbaked {__version__}" in _flatten(result.output)
+
+
+def test_version_flag_short_prints_version_and_exits_zero() -> None:
+    """``parbaked -V`` matches ``--version`` (#317)."""
+    from parbaked import __version__
+
+    result = runner.invoke(cli_app, ["-V"])
+    assert result.exit_code == 0, result.output
+    assert f"parbaked {__version__}" in _flatten(result.output)
+
+
+def test_version_subcommand_still_works() -> None:
+    """The existing ``parbaked version`` subcommand stays as-is — the
+    --version flag is additive, not a replacement.
+    """
+    from parbaked import __version__
+
+    result = runner.invoke(cli_app, ["version"])
+    assert result.exit_code == 0, result.output
+    assert __version__ in _flatten(result.output)
+
+
+def test_version_flag_listed_in_root_help() -> None:
+    """``parbaked --help`` advertises ``--version`` / ``-V`` under
+    root-level Options — agents and humans scanning ``--help`` should
+    discover it without falling back to the subcommand.
+    """
+    result = runner.invoke(cli_app, ["--help"])
+    assert result.exit_code == 0
+    flat = _flatten(result.output)
+    assert "--version" in flat
+    assert "-V" in flat
+
+
+# -------------------- .parbaked/dev_port port detection (#333) --------------------
+#
+# Bug: ``parbaked dev --port 8765`` set uvicorn's bind port but
+# ``parbaked admin signin`` in another shell still pointed at
+# ``http://localhost:8000/...`` (the ``config.app_url`` default).
+# Fix: ``parbaked dev`` writes its pid + bound port to
+# ``.parbaked/dev_port``; URL-minting CLI commands (``admin signin``,
+# ``users issue-reset``) read it and substitute the actual port into
+# the localhost URL. Explicit user-set ``app_url`` still wins.
+
+
+def _project_with_secrets(tmp_path: Path) -> None:
+    """Minimal project layout the URL-minting commands need: a
+    parbaked.toml so cwd is recognised as a project, and a .parbaked.json
+    holding the JWT secret so ``create_admin_signin_token`` doesn't bail.
+    """
+    (tmp_path / "parbaked.toml").write_text('app_name = "demo"\n')
+    (tmp_path / ".parbaked.json").write_text(json.dumps({
+        "jwt_secret": "x" * 32,
+        "approval_token_secret": "x" * 32,
+    }))
+
+
+def _seed_dev_port_file(tmp_path: Path, port: int, pid: int | None = None) -> None:
+    """Write ``.parbaked/dev_port`` as the running ``parbaked dev`` would.
+
+    Defaults to this test process's pid so the read-side liveness check
+    treats the entry as live. Pass an explicit pid to simulate a
+    crashed dev (use a definitely-dead value).
+    """
+    import os as _os
+
+    (tmp_path / ".parbaked").mkdir(exist_ok=True)
+    (tmp_path / ".parbaked" / "dev_port").write_text(
+        f"{pid if pid is not None else _os.getpid()}\n{port}\n"
+    )
+
+
+def test_admin_signin_uses_dev_port_file_when_set(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """`parbaked dev --port 8765` + `parbaked admin signin` (other shell)
+    must produce a URL at ``:8765``, not the ``:8000`` default — #333.
+    """
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    # Clean env so no PARBAKED_APP_URL leaks in from the test runner.
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+
+    _project_with_secrets(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+
+    # Boot a Parbaked instance just to materialise the DB schema —
+    # ``create_admin_signin_token`` reads the per-admin nonce row.
+    app = FastAPI()
+    Parbaked(
+        app,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="x",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+
+    _seed_dev_port_file(tmp_path, 8765)
+
+    result = runner.invoke(cli_app, ["admin", "signin"])
+    assert result.exit_code == 0, result.output
+    # The URL must carry the dev-server's actual port, not 8000.
+    assert ":8765/" in result.output, (
+        f"admin signin URL missed dev_port file (#333):\n{result.output}"
+    )
+    assert ":8000/" not in result.output
+
+
+def test_admin_signin_explicit_app_url_beats_dev_port_file(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """An explicit ``PARBAKED_APP_URL`` (env / .env / parbaked.toml)
+    always wins — the dev_port file is only a fallback when the user
+    didn't say which URL to use.
+    """
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+
+    _project_with_secrets(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    # User has explicitly set app_url — never override.
+    monkeypatch.setenv("PARBAKED_APP_URL", "https://prod.example.com")
+
+    app = FastAPI()
+    Parbaked(
+        app,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="x",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+
+    _seed_dev_port_file(tmp_path, 8765)
+
+    result = runner.invoke(cli_app, ["admin", "signin"])
+    assert result.exit_code == 0, result.output
+    assert "https://prod.example.com/auth/admin/signin/" in result.output
+    assert ":8765/" not in result.output
+
+
+def test_admin_signin_falls_back_to_app_url_when_dev_port_file_absent(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """No dev_port file (no `parbaked dev` running) → URL uses
+    ``config.app_url`` — the pre-#333 behaviour stays intact when the
+    user hasn't started a dev server.
+    """
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+
+    _project_with_secrets(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+
+    app = FastAPI()
+    Parbaked(
+        app,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="x",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+
+    assert not (tmp_path / ".parbaked" / "dev_port").exists()
+
+    result = runner.invoke(cli_app, ["admin", "signin"])
+    assert result.exit_code == 0, result.output
+    # ``config.app_url`` defaults to ``http://localhost:8000`` when not
+    # set anywhere.
+    assert "http://localhost:8000/auth/admin/signin/" in result.output
+
+
+def test_admin_signin_ignores_stale_dev_port_file_when_pid_dead(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A ``.parbaked/dev_port`` whose pid is dead (e.g. SIGKILL'd dev,
+    leftover from a previous run) must be ignored. Otherwise the user
+    gets a URL targeting a port no server is listening on.
+    """
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+
+    _project_with_secrets(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+
+    app = FastAPI()
+    Parbaked(
+        app,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="x",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+
+    # Find a definitely-dead pid: pid 2**31 - 1 has never been a real
+    # process on a normal box. Cross-platform safe — os.kill(pid, 0)
+    # raises ProcessLookupError everywhere for a non-existent pid.
+    dead_pid = 2**31 - 1
+    _seed_dev_port_file(tmp_path, 8765, pid=dead_pid)
+
+    result = runner.invoke(cli_app, ["admin", "signin"])
+    assert result.exit_code == 0, result.output
+    # Stale dev_port file is ignored — fall back to config.app_url.
+    assert ":8765/" not in result.output
+    assert "http://localhost:8000/auth/admin/signin/" in result.output
+
+
+def test_users_issue_reset_uses_dev_port_file_when_set(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``parbaked users issue-reset`` mirrors ``admin signin``: it must
+    target the running dev server's port when known (#333).
+    """
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+
+    _project_with_secrets(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    # ``create_password_reset_token`` reads the approval-token secret.
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    app = FastAPI()
+    pb = Parbaked(
+        app,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="x",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    # Seed a user via the public signup flow.
+    client = TestClient(app)
+    client.post(
+        "/auth/signup",
+        json={
+            "email": "carol@example.com",
+            "name": "Carol",
+            "password": "longenoughpassword",
+        },
+    )
+    del pb  # silence unused-var; we only needed the side-effect
+
+    _seed_dev_port_file(tmp_path, 8765)
+
+    result = runner.invoke(cli_app, ["users", "issue-reset", "carol@example.com"])
+    assert result.exit_code == 0, result.output
+    assert ":8765/auth/reset/" in result.output, (
+        f"users issue-reset URL missed dev_port file (#333):\n{result.output}"
+    )
+    # The pre-#333 warning ("set PARBAKED_APP_URL=...") shouldn't appear
+    # when we've successfully auto-detected the dev port — the operator
+    # has nothing to do.
+    combined = result.output + (getattr(result, "stderr", "") or "")
+    assert "PARBAKED_APP_URL" not in combined
+
+
+def test_dev_writes_and_removes_dev_port_file(tmp_path: Path, monkeypatch) -> None:
+    """``parbaked dev`` writes ``.parbaked/dev_port`` before exec'ing
+    uvicorn and removes it on exit. The file content is ``<pid>\\n<port>``.
+    """
+    import os
+    from unittest.mock import patch as _patch
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "demo"\n')
+    (tmp_path / "routes").mkdir()
+
+    port_file = tmp_path / ".parbaked" / "dev_port"
+    seen_content: dict[str, str] = {}
+
+    def fake_run(cmd, env=None, check=False, stdin=None):
+        # While uvicorn is "running", the port file must exist with our
+        # pid + bound port. The post-exit cleanup happens in the finally
+        # block after this returns.
+        if port_file.exists():
+            seen_content["content"] = port_file.read_text()
+        class _R:
+            returncode = 0
+        return _R()
+
+    with _patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         _patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(cli_app, ["dev", "--port", "8765"])
+    assert result.exit_code == 0, result.output
+
+    # The file was present during the run with this pid + the bound port.
+    assert "content" in seen_content, (
+        ".parbaked/dev_port not present while uvicorn was running"
+    )
+    lines = [ln for ln in seen_content["content"].splitlines() if ln.strip()]
+    assert lines == [str(os.getpid()), "8765"], (
+        f"unexpected dev_port file content: {seen_content['content']!r}"
+    )
+    # And it was cleaned up after exit.
+    assert not port_file.exists(), (
+        ".parbaked/dev_port leaked past dev exit"
+    )

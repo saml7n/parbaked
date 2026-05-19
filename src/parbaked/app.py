@@ -468,8 +468,9 @@ class Parbaked:
     def _print_banner(self) -> None:
         from parbaked import __version__
 
-        admin_url = f"{self.config.app_url.rstrip('/')}/auth/admin"
-        signup_url = f"{self.config.app_url.rstrip('/')}/auth/signup"
+        base_url = self.config.app_url.rstrip("/")
+        admin_url = f"{base_url}/auth/admin"
+        app_url = f"{base_url}/"
         if not self.config.email_enabled:
             email_status = "disabled (dashboard-only)"
         elif isinstance(self.email, ConsoleEmail):
@@ -493,10 +494,25 @@ class Parbaked:
         # Build the label/value rows first so we can size the box around
         # the longest content. Each entry is the body text rendered inside
         # the "║  ...║" frame.
-        rows: list[str] = [
-            f"{'Sign up at:':<14}{signup_url}",
-            f"{'Admin panel:':<14}{admin_url}",
-        ]
+        #
+        # Banner shape (#328): URLs are grouped by audience so an indie
+        # dev's first 30 seconds doesn't mix a consumer-facing SPA mount
+        # with the operator-only admin UI. The previous "Sign up at:
+        # /auth/signup" row pointed at a POST JSON endpoint that 405s in
+        # a browser — first click, lost trust.
+        rows: list[str] = []
+        has_frontend = self.config.frontend is not None
+        if has_frontend:
+            # Section header is left-aligned without indentation; the row
+            # under it is indented to match the existing "Admin email:" /
+            # "Database:" rows.
+            rows.append("Frontend:")
+            rows.append(f"  {'App:':<12}{app_url}")
+            # Blank spacer between sections — rendered as a row of
+            # padding inside the box border so the box stays rectangular.
+            rows.append("")
+        rows.append("Backend:")
+        rows.append(f"  {'Admin UI:':<12}{admin_url}")
         # Per-mode admin badge (#130): in email mode the admin's inbox
         # IS the badge — print the address so the operator knows where
         # the sign-in link will go. In no-email mode fall back to the
@@ -507,11 +523,11 @@ class Parbaked:
         # with resend_key (for user mail) but no admin_email still uses the
         # password gate. Devin Review on #180.
         if bool(self.config.admin_email):
-            rows.append(f"{'Admin email:':<14}{self.config.admin_email}")
+            rows.append(f"  {'Admin email:':<12}{self.config.admin_email}")
         elif not is_prod:
-            rows.append(f"{'Admin pass:':<14}{self.admin_password}")
-        rows.append(f"{'Email out:':<14}{email_status}")
-        rows.append(f"{'Database:':<14}{self.database_url}")
+            rows.append(f"  {'Admin pass:':<12}{self.admin_password}")
+        rows.append(f"  {'Email out:':<12}{email_status}")
+        rows.append(f"  {'Database:':<12}{self.database_url}")
 
         # Optional "Discovered:" block (#306). Only rendered when at
         # least one of ``models.py`` / ``hooks.py`` / ``routes/*.py``

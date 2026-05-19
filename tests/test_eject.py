@@ -560,3 +560,76 @@ def test_eject_skips_consumer_tables_not_in_live_db(tmp_path: Path) -> None:
     out = eject(tmp_path / "export", config=config)
     assert (out / "MANIFEST.md").exists()
     assert not (out / "data" / "phantom.csv").exists()
+
+
+# -------------------- never-booted project (#349) --------------------
+
+
+def test_eject_on_freshly_scaffolded_never_booted_project(tmp_path: Path) -> None:
+    """Regression for #349. ``parbaked new x && cd x && parbaked eject``
+    used to crash with ``sqlite3.OperationalError: no such table: users``
+    because the migration runner only ran on first ``create_app()`` —
+    a fresh project's SQLite file didn't exist and the CSV dump tripped
+    over the missing ``users`` table.
+
+    The fix: eject runs ``apply_migrations`` against the live engine
+    before dumping, so the parbaked-owned schema is materialised
+    on-demand. Idempotent on already-migrated DBs (the post-dev path
+    stays a no-op).
+
+    Pin the never-booted shape: no DB file, no parbaked.toml shenanigans,
+    just a config pointing at a not-yet-existent SQLite path. Eject must
+    succeed end-to-end and produce an empty (header-only) users.csv.
+    """
+    db_path = tmp_path / "parbaked.db"
+    # Pre-condition: the DB file genuinely does not exist yet — this is
+    # the "never booted" repro from the issue, not a "DB exists but is
+    # empty" variant.
+    assert not db_path.exists()
+
+    config = ParbakedConfig(
+        database_url=f"sqlite:///{db_path}",
+        app_name="freshtest",
+    )
+
+    # Must not raise.
+    out = eject(tmp_path / "export", config=config)
+
+    # Headline acceptance: users.csv exists and is empty (header only).
+    users_csv = out / "data" / "users.csv"
+    assert users_csv.exists(), "users.csv must be created on a fresh project"
+
+    with users_csv.open(newline="") as fh:
+        rows = list(csv.reader(fh))
+    # One row: the column header. No data rows on a never-booted project.
+    assert len(rows) == 1, f"expected header-only users.csv, got {rows!r}"
+    assert "email" in rows[0]
+    assert "password_hash" in rows[0]
+
+    # The rest of the export landed too — the "scaffold → eject" smoke
+    # test in #349's acceptance criteria.
+    assert (out / "schema.sql").exists()
+    assert (out / "MANIFEST.md").exists()
+    assert (out / "Dockerfile").exists()
+    assert (out / ".env.example").exists()
+    # schema.sql contains the full parbaked-owned schema.
+    ddl = (out / "schema.sql").read_text()
+    assert "CREATE TABLE users" in ddl
+    assert "CREATE TABLE _parbaked_schema_version" in ddl
+
+
+def test_eject_apply_migrations_is_idempotent_after_dev(tmp_path: Path) -> None:
+    """The migration-on-eject fix (#349) must not break the post-dev
+    path: a project that's been booted, has users in it, and is ejected
+    should produce exactly the same export it always did. The migration
+    runner is forward-only + idempotent, so a second pass should be a
+    no-op against an up-to-date DB.
+    """
+    config = _seed_db(tmp_path)
+    out = eject(tmp_path / "export", config=config)
+
+    # The seeded user is still in the export.
+    with (out / "data" / "users.csv").open(newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 1
+    assert rows[0]["email"] == "alice@example.com"

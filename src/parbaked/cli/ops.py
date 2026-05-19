@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -105,6 +106,113 @@ def _user_set_app_url() -> bool:
     return False
 
 
+# Path the running ``parbaked dev`` writes its bound port to so URL-minting
+# commands in OTHER shells (``parbaked admin signin``, ``parbaked users
+# issue-reset``) can target the actual server rather than the
+# ``config.app_url`` default (#333). Written on dev startup, removed on
+# exit (best-effort — a SIGKILL'd dev leaves a stale file behind, hence
+# the read-side staleness check via ``os.kill(pid, 0)``).
+_DEV_PORT_FILE = Path(".parbaked/dev_port")
+
+
+def _read_dev_port() -> int | None:
+    """Return the port a sibling ``parbaked dev`` is bound to, if any.
+
+    Reads ``.parbaked/dev_port`` written by ``dev`` on startup. The file
+    contains ``<pid>\\n<port>`` so we can also check the process is still
+    alive — a SIGKILL'd dev or a crashed reload leaves the file behind.
+
+    Returns ``None`` when:
+    - the file doesn't exist (no dev running, or pre-#333 dev),
+    - the file is malformed,
+    - the pid in the file is no longer a live process on this machine.
+
+    Caller falls back to ``config.app_url`` when ``None``.
+
+    Process-liveness check is best-effort cross-platform: ``os.kill(pid,
+    0)`` raises ``ProcessLookupError`` for dead pids and
+    ``PermissionError`` for live-but-not-ours (treat as live — same user
+    typically, and false-positive "live" just means we use the cached
+    port, which is the right behaviour). On Windows, ``os.kill(pid, 0)``
+    also raises ``ProcessLookupError`` for dead pids via the underlying
+    ``TerminateProcess`` shim.
+    """
+    if not _DEV_PORT_FILE.exists():
+        return None
+    try:
+        raw = _DEV_PORT_FILE.read_text().strip()
+    except OSError:
+        return None
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        # Pre-#333 (or hand-written) port-only file — still honour it
+        # since we have no pid to liveness-check anyway.
+        if len(lines) == 1 and lines[0].isdigit():
+            port = int(lines[0])
+            if 1 <= port <= 65535:
+                return port
+        return None
+    pid_str, port_str = lines[0], lines[1]
+    if not pid_str.isdigit() or not port_str.isdigit():
+        return None
+    pid, port = int(pid_str), int(port_str)
+    if not (1 <= port <= 65535):
+        return None
+    # Liveness: signal 0 is a no-op probe.
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except (PermissionError, OSError):
+        # Live but owned by another user (PermissionError), or the OS
+        # rejected the probe for an unrelated reason. Trust the file —
+        # the wrong call here is to ignore a still-running dev server.
+        pass
+    return port
+
+
+def _write_dev_port(port: int) -> Path | None:
+    """Record this dev process's bound port for sibling CLI commands (#333).
+
+    Writes ``<pid>\\n<port>\\n`` to ``.parbaked/dev_port``. Returns the
+    path written (so the caller can delete it on exit) or ``None`` if
+    the write failed — a missing port file just degrades to the
+    pre-#333 ``config.app_url`` behaviour, never crashes ``dev``.
+    """
+    try:
+        _DEV_PORT_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _DEV_PORT_FILE.write_text(f"{os.getpid()}\n{port}\n")
+    except OSError:
+        return None
+    return _DEV_PORT_FILE
+
+
+def resolved_localhost_base_url(config) -> str:  # noqa: ANN001 — duck-typed
+    """Return the base URL URL-minting CLI commands should use (#333).
+
+    Precedence:
+    1. ``PARBAKED_APP_URL`` env (or ``.env`` / ``parbaked.toml`` ``app_url``)
+       — the user has been explicit, never override.
+    2. ``.parbaked/dev_port`` written by a running ``parbaked dev`` in
+       this project — substitute its actual port into ``localhost``.
+    3. ``config.app_url`` default (``http://localhost:8000``).
+
+    Used by ``parbaked admin signin``, ``parbaked users issue-reset``,
+    and their MCP siblings — every shell-minted URL routes through here
+    so the ``parbaked dev --port 8765`` case yields URLs that actually
+    resolve to the running server.
+    """
+    base = config.app_url.rstrip("/")
+    if _user_set_app_url():
+        # User has been explicit somewhere parbaked respects — never
+        # override even when we could detect a different running port.
+        return base
+    port = _read_dev_port()
+    if port is None:
+        return base
+    return f"http://localhost:{port}"
+
+
 def _start_cloudflared(port: int) -> tuple[subprocess.Popen, str]:
     """Spawn ``cloudflared tunnel --url http://localhost:<port>`` and wait
     for it to print its ``*.trycloudflare.com`` URL.
@@ -176,6 +284,78 @@ def _start_cloudflared(port: int) -> tuple[subprocess.Popen, str]:
     return proc, tunnel_url[0]
 
 
+def _port_in_use(host: str, port: int) -> bool:
+    """Return ``True`` if something is already listening on ``host:port`` (#315).
+
+    Pre-flight check before we hand control to uvicorn. We use
+    ``connect_ex`` rather than ``bind`` because ``bind`` on a non-loopback
+    interface (e.g. ``0.0.0.0``) can succeed for a fleeting moment on
+    macOS even when another process already holds the port via SO_REUSEPORT
+    games, and we'd then race uvicorn to the same error. ``connect_ex``
+    asks "is there a listener?" directly and is the same probe industry
+    tools (Vite, Streamlit) use.
+
+    ``host=0.0.0.0`` means "all interfaces", which isn't a valid connect
+    target — substitute the loopback so the probe asks "is anyone
+    listening on the local box at this port?". That's the right
+    question: uvicorn's bind on 0.0.0.0 would conflict with a listener
+    on 127.0.0.1 just as much as with one on 0.0.0.0.
+    """
+    probe_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(0.5)
+            return sock.connect_ex((probe_host, port)) == 0
+    except OSError:
+        # IPv6 hosts (``::``, ``::1``) raise ``socket.gaierror`` against
+        # an ``AF_INET`` socket — also any other "we can't probe this
+        # safely" error. Returning False means "we couldn't determine
+        # the port was in use" which lets uvicorn handle its own
+        # binding errors as a fallback rather than blocking a valid
+        # config (#315 Devin).
+        return False
+
+
+def _identify_port_holder(port: int) -> tuple[int | None, str | None]:
+    """Best-effort: return ``(pid, process_name)`` of the listener on ``port``.
+
+    Tries ``lsof -i :PORT -sTCP:LISTEN -P -n`` and parses the first
+    matching line. Defensive: ``lsof`` is not installed on every box
+    (some minimal Linux images, all stock Windows) — we swallow the
+    ``FileNotFoundError`` and return ``(None, None)`` so the caller
+    can still surface a useful "port in use" error without the PID.
+
+    Output format (whitespace-aligned columns):
+
+        COMMAND  PID  USER  FD  TYPE  DEVICE  SIZE/OFF  NODE  NAME
+        Python  4823  sam   3u  IPv4  …       0t0       TCP   *:8000 (LISTEN)
+
+    We pull the second token (PID) and the first (COMMAND). The header
+    row is skipped by matching only lines whose second token is an
+    integer.
+    """
+    try:
+        result = subprocess.run(
+            ["lsof", "-i", f":{port}", "-sTCP:LISTEN", "-P", "-n"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=2.0,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return (None, None)
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        try:
+            pid = int(parts[1])
+        except ValueError:
+            continue
+        return (pid, parts[0])
+    return (None, None)
+
+
 def dev(
     port: int = typer.Option(8000, "--port", "-p", help="Port to bind"),
     host: str = typer.Option(
@@ -229,6 +409,29 @@ def dev(
     # despite passing --tunnel — confusing and wrong.
     if tunnel:
         _require("cloudflared", _CLOUDFLARED_INSTALL_HINT)
+    # Pre-flight port check (#315). Without this, uvicorn boots, fails
+    # with a bare ``[Errno 48] Address already in use``, and dumps a
+    # Python traceback + a ``coroutine ... was never awaited`` warning.
+    # Probe the port ourselves, identify the holder via lsof when we can,
+    # and surface a friendly message before uvicorn ever runs.
+    if _port_in_use(host, port):
+        pid, name = _identify_port_holder(port)
+        if pid is not None:
+            holder = f"{name} (pid {pid})" if name else f"pid {pid}"
+            error(
+                f"Port {port} is already in use by {holder}.\n"
+                f"  Stop it with: kill {pid}\n"
+                f"  Or pick a different port: parbaked dev --port {port + 1}"
+            )
+        else:
+            # lsof missing / unparseable (Windows, minimal Linux images).
+            # Skip the holder identification but still give the operator
+            # an actionable next step.
+            error(
+                f"Port {port} is already in use.\n"
+                f"  Pick a different port: parbaked dev --port {port + 1}"
+            )
+        raise typer.Exit(1)
     app = "parbaked.runtime:create_app"
 
     cmd = ["uvicorn", app, "--port", str(port), "--host", host, "--factory"]
@@ -283,6 +486,17 @@ def dev(
         display_host = "localhost" if host in ("127.0.0.1", "0.0.0.0") else host
         env["PARBAKED_APP_URL"] = f"http://{display_host}:{port}"
 
+    # Record the bound port so sibling CLI shells (``parbaked admin
+    # signin``, ``parbaked users issue-reset``) can mint URLs that
+    # actually resolve to this server instead of the
+    # ``http://localhost:8000`` default (#333). Skip when ``--tunnel`` is
+    # active — the public trycloudflare URL is what those commands
+    # should target then, and ``env["PARBAKED_APP_URL"]`` already wins
+    # over the dev-port path via ``_user_set_app_url``.
+    port_file: Path | None = None
+    if not tunnel:
+        port_file = _write_dev_port(port)
+
     try:
         rc = _run(cmd, env=env)
     finally:
@@ -292,11 +506,28 @@ def dev(
                 cloudflared_proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 cloudflared_proc.kill()
+        # Best-effort cleanup. A SIGKILL'd ``dev`` can't run this — the
+        # read side's pid-liveness check (``_read_dev_port``) is the
+        # braces for that case.
+        if port_file is not None:
+            import contextlib as _contextlib
+
+            with _contextlib.suppress(OSError):
+                port_file.unlink()
     raise typer.Exit(rc)
 
 
 def tunnel(
-    port: int = typer.Option(8000, "--port", "-p", help="Local port to expose"),
+    port: int | None = typer.Option(
+        None,
+        "--port",
+        "-p",
+        help=(
+            "Local port to expose. Defaults to the port a sibling "
+            "``parbaked dev`` is bound to (via ``.parbaked/dev_port``), "
+            "falling back to 8000."
+        ),
+    ),
 ) -> None:
     """Expose http://localhost:<port> via a cloudflared quick tunnel.
 
@@ -312,8 +543,23 @@ def tunnel(
     *should* be started with that env var too. We can't reach across to
     the user's already-running ``parbaked dev`` to flip it, so we surface
     a reminder in the boot banner instead.
+
+    Port resolution (#333):
+    1. ``--port`` if passed,
+    2. the port from a running sibling ``parbaked dev`` (``.parbaked/dev_port``),
+    3. ``8000`` as the legacy default.
+
+    So ``parbaked dev --port 8765`` + ``parbaked tunnel`` in another shell
+    Just Works without manually re-passing the port.
     """
     _require("cloudflared", _CLOUDFLARED_INSTALL_HINT)
+    if port is None:
+        detected = _read_dev_port()
+        if detected is not None:
+            port = detected
+            info(f"Auto-detected `parbaked dev` on port {port}.")
+        else:
+            port = 8000
     info(
         "Tunnel starting — copy the trycloudflare.com URL and set "
         "PARBAKED_APP_URL to it."
@@ -328,12 +574,32 @@ def tunnel(
     )
     env = os.environ.copy()
     env["PARBAKED_TRUST_PROXY_HEADERS"] = "true"
-    raise typer.Exit(
-        _run(
-            ["cloudflared", "tunnel", "--url", f"http://localhost:{port}"],
-            env=env,
-        )
+    # #342: spawn cloudflared as a managed subprocess so Ctrl-C from the
+    # parent reliably tears the child down. Using ``_run`` (which wraps
+    # ``subprocess.run``) leaked orphans on some platforms — the child
+    # didn't always see the SIGINT, and the python parent exited while
+    # cloudflared kept running with a live ``*.trycloudflare.com`` URL
+    # pointing at localhost. Wrap Popen with try/finally: on
+    # KeyboardInterrupt, terminate; if the child doesn't exit within 5s,
+    # kill -9. This matches the pattern already used for ``--tunnel``
+    # bundled mode in ``dev()``.
+    proc = subprocess.Popen(  # noqa: S603 — argv is hard-coded
+        ["cloudflared", "tunnel", "--url", f"http://localhost:{port}"],
+        env=env,
     )
+    try:
+        rc = proc.wait()
+    except KeyboardInterrupt:
+        rc = 0  # user-initiated stop is a clean exit
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+    raise typer.Exit(rc)
 
 
 def _require_onboarded(action: str) -> None:
@@ -456,7 +722,18 @@ def logs() -> None:
     # ``fly logs`` would surface a cryptic "no app specified" error. Point
     # at the right next command instead.
     _require_onboarded("logs")
-    raise typer.Exit(_run(["fly", "logs"]))
+    # #339: pass ``-a <fly_app_name>`` explicitly. flyctl otherwise looks
+    # for ``fly.toml`` in cwd to derive the app name, but parbaked's
+    # generated fly.toml lives at ``.parbaked/build/fly.toml`` — flyctl
+    # can't find it and bails with "Error: the config for your app is
+    # missing an app name." Read the cached app name from the same
+    # ``.parbaked/deploy.json`` the wizard wrote (which ``_require_onboarded``
+    # has already proven exists), so this keeps working even if
+    # ``.parbaked/build`` was cleaned.
+    from parbaked.cli.deploy_wizard import load_state
+
+    fly_app_name = load_state().get("fly_app_name")
+    raise typer.Exit(_run(["fly", "logs", "-a", fly_app_name]))
 
 
 def secrets(
@@ -479,12 +756,24 @@ def secrets(
         )
         raise typer.Exit(1)
 
+    # #340: pass ``-a <fly_app_name>`` explicitly — same root cause as
+    # #339 (logs). flyctl looks for ``fly.toml`` in cwd to derive the app
+    # name, but parbaked's fly.toml is at ``.parbaked/build/fly.toml``,
+    # so flyctl errors with "Error: the config for your app is missing
+    # an app name." Read the cached app name from
+    # ``.parbaked/deploy.json`` — ``_require_onboarded`` has already
+    # proven it exists.
+    from parbaked.cli.deploy_wizard import load_state
+
+    fly_app_name = load_state().get("fly_app_name")
     info(f"Pushing {env_file} → fly secrets…")
     # `fly secrets import` reads from stdin
     try:
         with env_file.open("rb") as fh:
             rc = subprocess.run(
-                ["fly", "secrets", "import"], stdin=fh, check=False
+                ["fly", "secrets", "import", "-a", fly_app_name],
+                stdin=fh,
+                check=False,
             ).returncode
     except KeyboardInterrupt:
         rc = 130

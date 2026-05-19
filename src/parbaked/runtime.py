@@ -412,6 +412,26 @@ _PARBAKED_OWNED_TABLES = frozenset({
 })
 
 
+#: URL prefixes the SPA fallback must refuse — anything under these is a
+#: documented backend surface (#331). ``/auth/*`` is parbaked's own auth
+#: API, ``/api/*`` is the consumer's API namespace (``routes/api/*.py``),
+#: ``/webhooks/*`` is the consumer's webhook surface. A typo'd path
+#: under any of these (``/auth/loginz``, ``/api/userz``) must return the
+#: natural FastAPI 404 JSON, not get silently rewritten to a 200 + HTML
+#: ``index.html`` body — that would make a JSON consumer think their
+#: request succeeded and is part of the wider "SPA mount eats API
+#: 404s" family of bugs (#132 fixed the bare-path JSON-consumer case;
+#: #304 fixed the static-asset case; this fixes the prefix case).
+_BACKEND_PREFIXES = ("/auth/", "/api/", "/webhooks/")
+
+#: Exact-match backend paths the SPA fallback must refuse alongside the
+#: prefix set above. ``/health`` is parbaked-owned and the route resolves
+#: before the SPA mount in normal operation — this guard is a
+#: belt-and-suspenders so even if a future refactor reorders mounts the
+#: fallback can't silently hand back ``index.html`` for it.
+_BACKEND_EXACT = frozenset({"/health"})
+
+
 def _autoload_consumer_models() -> list[str]:
     """Import ``models`` from cwd if it exists, so consumer SQLModel
     tables register with metadata before Parbaked's create_all runs.
@@ -581,6 +601,13 @@ def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
     earlier auth/user routers also didn't claim) serves ``index.html``
     so HTML5 history routing works for React Router / Vue Router /
     etc. without server changes.
+
+    Replacing the starter ``web/index.html`` with your own framework?
+    The starter quietly satisfies a contract with the auth API (CSP
+    nonce on inline scripts, label-for pairing, ``autocomplete=``
+    tokens password managers expect, 422 detail array rendering, the
+    three-state ``/auth/me`` machine, etc.). See AGENTS.md →
+    "Replacing the starter — what you take on" for the full list (#316).
     """
     if not config.frontend or not config.frontend.source_dir:
         return
@@ -677,6 +704,30 @@ def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
             return ext not in ("html", "htm")
 
         @staticmethod
+        def _path_is_backend_reserved(scope) -> bool:
+            """True if the request URL targets a documented backend
+            surface — anything under ``/auth/``, ``/api/``, ``/webhooks/``
+            or the exact ``/health`` route (#331).
+
+            The SPA fallback must refuse to rewrite 404s for these
+            paths: ``/auth/loginz`` is a typo'd parbaked auth route,
+            ``/api/userz`` is a typo'd consumer API route, and the
+            JSON consumer that issued the request expects a 4xx JSON
+            body — handing them ``index.html`` and a 200 silently
+            corrupts the API contract.
+
+            We read the URL path off the scope rather than the
+            normalised ``path`` argument ``StaticFiles`` produces
+            (which has stripped its leading ``/`` and applied OS
+            separators). Keeping the prefix list in real-URL shape
+            (``"/auth/"``) keeps it greppable next to the docs.
+            """
+            url_path = scope.get("path", "") or ""
+            if url_path in _BACKEND_EXACT:
+                return True
+            return any(url_path.startswith(p) for p in _BACKEND_PREFIXES)
+
+        @staticmethod
         def _accepts_html(scope) -> bool:
             accept = ""
             for raw_key, raw_value in scope.get("headers", []):
@@ -759,10 +810,16 @@ def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
                 #     request (#304 — a missing /favicon.ico should
                 #     404, not get handed index.html and rendered as a
                 #     broken icon)
+                #   - the URL path isn't under a documented backend
+                #     prefix (#331 — a typo'd /auth/loginz or
+                #     /api/userz must surface as 404 JSON, not get
+                #     rewritten to a 200 + index.html and silently
+                #     break the JSON-API contract for consumers)
                 if (
                     exc.status_code == 404
                     and self._accepts_html(scope)
                     and not self._path_looks_like_static_asset(path)
+                    and not self._path_is_backend_reserved(scope)
                 ):
                     response = await super().get_response("index.html", scope)
                 else:

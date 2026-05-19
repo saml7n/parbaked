@@ -9,6 +9,8 @@ Useful when:
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import typer
 from rich.markup import escape as _rich_escape
 from rich.table import Table
@@ -33,6 +35,23 @@ def _find_user(session, email: str) -> User:
         error(f"no user with email {email!r}")
         raise typer.Exit(1)
     return user
+
+
+def _load_consumer_hooks() -> Hooks:
+    """Build a :class:`Hooks` instance pre-wired with the consumer's
+    ``hooks.py`` callables (#332).
+
+    ``runtime.create_app`` does this on the HTTP path; the CLI runs in a
+    separate process and would otherwise instantiate an empty ``Hooks()``
+    that silently drops the consumer's ``on_approve`` / ``on_reject``.
+
+    Lazy import: ``parbaked.runtime`` drags in FastAPI/uvicorn, so we
+    defer it to the command that actually mutates user state rather than
+    paying the cost on every ``parbaked --help`` invocation.
+    """
+    from parbaked.runtime import _autoload_consumer_hooks
+
+    return Hooks(**_autoload_consumer_hooks(Path.cwd()))
 
 
 @users_app.command("list")
@@ -130,7 +149,7 @@ def approve(
     changed = approve_user(
         user, session,
         config=config, email=recorder,
-        templates=Templates(), hooks=Hooks(), via="cli",
+        templates=Templates(), hooks=_load_consumer_hooks(), via="cli",
     )
     if not changed:
         # ``·`` bullet has no color semantic — render as plain info.
@@ -165,26 +184,27 @@ def issue_reset(
     that the reset email bounced; let me hand them a link directly."
     """
     from parbaked.auth.tokens import create_password_reset_token
-    from parbaked.cli.ops import _user_set_app_url
+    from parbaked.cli.ops import (
+        _read_dev_port,
+        _user_set_app_url,
+        resolved_localhost_base_url,
+    )
 
     config = load_config()
     session = next(open_session())
     user = _find_user(session, email)
 
     reset_token = create_password_reset_token(user.id, user.password_hash, config)
-    base_url = config.app_url.rstrip("/")
+    # ``resolved_localhost_base_url`` first prefers an explicit user-set
+    # ``app_url``, then a sibling ``parbaked dev``'s actual bound port
+    # via ``.parbaked/dev_port`` (#333) — covers the
+    # ``parbaked dev --port 8765`` case automatically. Only warn when
+    # NEITHER an explicit ``app_url`` nor a running dev is detectable
+    # (the operator's link target is genuinely ambiguous then).
+    base_url = resolved_localhost_base_url(config)
     reset_url = f"{base_url}/auth/reset/{reset_token}"
 
-    # ``parbaked dev --port N`` sets ``PARBAKED_APP_URL`` on the uvicorn
-    # child process, but this CLI invocation runs in a separate shell
-    # whose env doesn't carry the override. If the operator runs
-    # ``parbaked dev --port 8765`` in one terminal and ``parbaked users
-    # issue-reset`` in another, the link printed here points at
-    # ``http://localhost:8000`` (the default) and 404s. We can't sniff
-    # the dev server's port, so warn loudly when the operator hasn't
-    # set ``app_url`` anywhere — env, ``.env``, or ``parbaked.toml``
-    # all count (``_user_set_app_url`` checks all three).
-    if not _user_set_app_url():
+    if not _user_set_app_url() and _read_dev_port() is None:
         # Yellow ! prefix — same intent as the old typer.secho yellow.
         stderr_console.print(
             f"[yellow]  ! Generating reset URL for {base_url}. If your dev server is "
@@ -223,7 +243,7 @@ def reject(
     changed = reject_user(
         user, session,
         config=config, email=recorder,
-        templates=Templates(), hooks=Hooks(), via="cli",
+        templates=Templates(), hooks=_load_consumer_hooks(), via="cli",
     )
     if not changed:
         info(f"  · {user.email} is already rejected")

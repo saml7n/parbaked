@@ -126,6 +126,132 @@ def test_starter_html_has_jwt_localstorage_note(tmp_path: Path) -> None:
     assert "xss-stealable" in lower or "httponly" in lower, body
 
 
+def test_pending_screen_has_refresh_and_back_affordances(tmp_path: Path) -> None:
+    """The ``#pending`` block used to be a dead-end: no way forward, no
+    way back, only a browser reload to escape — and a reload dumps the
+    user back at the signup form, not login (#296). Pin the two
+    affordances that fix the dead-end:
+
+      1. A "Refresh status" button that re-invokes the existing
+         ``refresh()`` path so a user approved out-of-band lands on
+         ``#me`` without a reload.
+      2. A "Back to sign in" link that transitions to ``#anon`` with
+         the login tab active — the escape hatch for a stale tab that
+         landed here by mistake.
+    """
+    body = _scaffold(tmp_path)
+
+    # Slice the pending block.
+    start = body.index('id="pending"')
+    end = body.index("</div>", start)
+    pending = body[start:end]
+
+    # Refresh button must exist with a stable id so the JS can wire to it.
+    assert re.search(r'<button[^>]*id="pending-refresh"', pending), pending
+    # And a "Back to sign in" anchor — must look like a link (anchor), not
+    # a button, per #296's framing as a navigation affordance.
+    assert re.search(r'<a[^>]*id="pending-back"', pending), pending
+    # Surface copy: both affordances must be discoverable to a user, not
+    # just stable selectors.
+    assert "Refresh status" in pending, pending
+    assert "Back to sign in" in pending, pending
+
+    # And the JS must wire click handlers for both. Match either single-
+    # or double-quoted IDs for robustness.
+    assert re.search(
+        r"pending-refresh['\"]\)\.addEventListener\(['\"]click['\"]", body
+    ), body
+    assert re.search(
+        r"pending-back['\"]\)\.addEventListener\(['\"]click['\"]", body
+    ), body
+
+
+def test_me_view_is_not_placeholder(tmp_path: Path) -> None:
+    """The signed-in ``#me`` view used to read as a literal "edit this
+    file" placeholder — the climax of a 5-step onboarding flow was a
+    message telling the user to leave the app (#295). Pin that the
+    dashboard now renders the user's identity (name + email + signed-in
+    timestamp) as the primary content, with the framework-handoff prose
+    demoted to a subordinate footer note.
+    """
+    body = _scaffold(tmp_path)
+
+    # Slice out just the #me block.
+    start = body.index('id="me"')
+    end = body.index("</div>", start)
+    me = body[start:end]
+
+    # User identity surfaces — name, email, and a signed-in-since
+    # timestamp render as the main content, all wired to /auth/me.
+    assert "me-name" in me, me
+    assert "me-email" in me, me
+    assert "me-since" in me, me
+
+    # The framework-handoff prose still ships (we don't want to drop the
+    # hint entirely), but it lives inside a <small> tag — visually
+    # subordinate — rather than as the only paragraph in the block.
+    assert "edit" in me.lower(), me
+    assert "<small>" in me and "web/index.html" in me, me
+
+    # And the JS must populate the timestamp on refresh — otherwise the
+    # placeholder ellipsis stays. toLocaleString() is the canonical call.
+    assert "me-since" in body
+    assert "toLocaleString" in body, body
+
+
+def test_logout_button_has_secondary_class(tmp_path: Path) -> None:
+    """The logout button must be styled as a secondary action, not a
+    primary CTA (#297).
+
+    The pre-#297 starter rendered logout with the same solid-black fill
+    as Sign in / Create account / Send reset link — making it the
+    visually dominant action on the signed-in dashboard where it should
+    be tertiary. Pin both the class wiring on the element AND the
+    presence of a matching CSS rule so a future refactor that drops
+    either one fails loudly rather than silently regressing.
+    """
+    body = _scaffold(tmp_path)
+
+    # The logout button must carry the secondary class.
+    assert re.search(
+        r'<button[^>]*id="logout"[^>]*class="[^"]*\bsecondary\b',
+        body,
+    ) or re.search(
+        r'<button[^>]*class="[^"]*\bsecondary\b[^"]*"[^>]*id="logout"',
+        body,
+    ), body
+
+    # And the CSS rule must actually exist — without it the class is a
+    # no-op and the button still renders as a primary CTA.
+    assert "button.secondary" in body, body
+    # The visual contract is "not solid-black fill": transparent or
+    # similar low-weight background. Pin the keyword so a future restyle
+    # can't accidentally re-apply background:#111 to .secondary.
+    assert re.search(r"button\.secondary\s*{[^}]*background:\s*transparent", body), body
+
+
+def test_starter_html_no_stale_todo_marker(tmp_path: Path) -> None:
+    """The JWT-in-localStorage advisory used to carry a ``(TODO: replace
+    with the follow-up issue ...)`` bracketed marker pointing at #171,
+    which has since been closed. The TODO promised a successor issue that
+    was never filed (#298). Drop the marker but keep the security note
+    itself — a future re-introduction of a dangling TODO would re-raise
+    the same problem.
+    """
+    body = _scaffold(tmp_path)
+
+    # The security note must survive.
+    lower = body.lower()
+    assert "xss-stealable" in lower or "httponly" in lower, body
+    # The bracketed TODO marker must be gone — both the literal "TODO:" /
+    # "TODO " token next to the security note and any link back to the
+    # closed parent #171. Matching just "TODO" is too coarse (could appear
+    # legitimately in some future comment), so anchor on the historical
+    # phrasing.
+    assert "TODO: replace with the follow-up issue" not in body, body
+    assert "issues/171" not in body, body
+
+
 def test_signup_pending_copy_branches_on_email_sent(tmp_path: Path) -> None:
     """Post-signup copy must branch on ``SignupResponse.email_sent`` (#88).
 

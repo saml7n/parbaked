@@ -64,6 +64,38 @@ def test_doc_page_covers_required_sections() -> None:
         assert heading in body, f"missing section: {heading}"
 
 
+def test_agents_md_documents_starter_replacement_contract() -> None:
+    """AGENTS.md must spell out the frontend contract the starter ``web/index.html``
+    satisfies invisibly (#316) — replacing the starter without knowing those
+    contracts silently breaks credential autofill, accessibility, CSP, and 422
+    error rendering (the fairshare regression that prompted the issue).
+
+    Pins the section heading + the load-bearing contract names so the next agent
+    that edits AGENTS.md can't quietly delete pieces of the list without the
+    test going red.
+    """
+    body = (REPO_ROOT / "AGENTS.md").read_text()
+    assert "## Replacing the starter — what you take on" in body, (
+        "AGENTS.md is missing the starter-replacement contract section (#316)"
+    )
+    # Each contract the section enumerates — keep this list in sync with the
+    # bolded lead-in of every paragraph under the heading.
+    for contract in (
+        "CSP nonce",
+        "Label-for pairing",
+        "autocomplete=",
+        "FastAPI 422 `detail`",
+        "JWT storage",
+        "ARIA tablist",
+        "/auth/forgot-password",
+        "Pending / signed-in / anon",
+    ):
+        assert contract in body, (
+            f"AGENTS.md 'Replacing the starter' section is missing the "
+            f"{contract!r} contract (#316)"
+        )
+
+
 def test_password_hash_matches_documented_format() -> None:
     """The docs commit to bcrypt 2b at cost 12. If we ever silently
     switch implementations (argon2, scrypt, different cost), this
