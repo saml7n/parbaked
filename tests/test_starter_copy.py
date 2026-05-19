@@ -340,9 +340,12 @@ def test_starter_html_drops_stacked_hr_between_auth_forms(tmp_path: Path) -> Non
     # Slice out just the #anon block so we don't false-positive on a
     # decorative <hr> elsewhere in the document (e.g. inside #me).
     start = body.index('id="anon"')
-    # The #anon block ends at the first top-level </div> followed by a
-    # blank line; everything between is the anonymous-state markup.
-    end = body.index("</div>\n\n", start)
+    # Anchor on the next sibling block's HTML comment marker so we
+    # capture both `<section role="tabpanel">` blocks — the prior
+    # ``</div>\n\n`` anchor matched the INNER tablist `</div>` and
+    # vacuously sliced only the header, missing the panels where a
+    # regression <hr> would actually appear (#293 Devin).
+    end = body.index("</div>\n\n<!-- Pending", start)
     anon = body[start:end]
     assert "<hr" not in anon, anon
 
