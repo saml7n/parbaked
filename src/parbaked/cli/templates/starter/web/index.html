@@ -25,6 +25,13 @@
   button { padding: 0.5rem 1rem; background: #111; color: white;
            border: 0; border-radius: 4px; font: inherit; cursor: pointer; }
   button:disabled { opacity: 0.5; cursor: wait; }
+  /* Secondary buttons: tertiary actions that should be findable but not
+     encouraging to click (logout, resend, status refresh). Same shape as
+     the primary button so it still reads as a button, but transparent
+     fill + thin border drops the visual weight (#297). */
+  button.secondary { background: transparent; color: #111;
+                     border: 1px solid #d1d5db; }
+  button.secondary:hover { background: #f4f4f4; }
   .err { color: #b00; font-size: 0.875rem; margin: 0.5rem 0; min-height: 1.25rem; }
   .hidden { display: none; }
   hr { border: 0; border-top: 1px solid #eee; margin: 2rem 0; }
@@ -120,22 +127,43 @@
 <!-- Pending: signup succeeded, awaiting admin approval.
      Copy is mode-aware: branches on the signup response's email_sent
      flag (#88) so no-email-mode users aren't told to "check their
-     inbox". -->
+     inbox". The pending block also carries refresh + back-to-login
+     affordances (#296) so a user who landed here by mistake (stale
+     tab, already approved) isn't a dead-end. -->
 <div id="pending" class="hidden">
   <h2>Account created</h2>
   <p id="pending-msg">Your account is pending approval. You'll be able to sign in once
   an admin has approved it.</p>
+
+  <!-- Refresh: re-runs the same /auth/me check refresh() uses on page
+       load. If an admin approved the user in another channel since the
+       pending screen rendered, this transitions them to #me without a
+       reload. If the user has no token (the common case — signup
+       doesn't issue one), the call drops them on #anon. Either way
+       beats a dead-end (#296). -->
+  <p style="margin-top: 1.5rem;">
+    <button id="pending-refresh" class="secondary" type="button">Refresh status</button>
+  </p>
+  <p style="font-size: 0.875rem;">
+    <a href="#" id="pending-back">Back to sign in</a>
+  </p>
 </div>
 
-<!-- Signed in -->
+<!-- Signed in: lands after the full onboarding flow. The "edit this file"
+     prose alone reads as an empty dashboard to anyone the user demos
+     this to (#295), so render a small useful default — name, email,
+     signed-in-since — and demote the framework-handoff hint to a
+     subordinate footer note. -->
 <div id="me" class="hidden">
   <h2>Hello, <span id="me-name">…</span></h2>
   <p><small>Signed in as <span id="me-email">…</span></small></p>
-  <button id="logout">Log out</button>
+  <p><small>Signed in since <span id="me-since">…</span></small></p>
+  <button id="logout" class="secondary">Log out</button>
   <hr>
-  <p>This is where your app starts. Edit <code>web/index.html</code> or
-  replace it with the framework of your choice — parbaked has no
-  opinion on what lives in <code>web/</code>.</p>
+  <p><small>This is where your app starts. Edit
+  <code>web/index.html</code> or replace it with the framework of your
+  choice — parbaked has no opinion on what lives in
+  <code>web/</code>.</small></p>
 </div>
 
 <!--
@@ -148,9 +176,10 @@
 -->
 <script nonce="{{__CSP_NONCE__}}">
 // Note: parbaked stores the JWT in localStorage for simplicity — this is
-// XSS-stealable. For higher-stakes PoCs swap to an httponly cookie via a
-// custom routes/auth/login.py. See https://github.com/saml7n/parbaked/issues/171
-// (TODO: replace with the follow-up issue tracking the cookie-session escape hatch).
+// XSS-stealable but adequate for the PoC scope this framework targets.
+// For higher-stakes apps, swap to an httponly cookie by overriding
+// routes/auth/login.py to Set-Cookie on the response and reading from
+// request.cookies in your current_user dep.
 const $ = (id) => document.getElementById(id);
 const show = (id) => {
   for (const el of ['anon', 'pending', 'me']) $(el).classList.add('hidden');
@@ -205,6 +234,11 @@ async function refresh() {
   const u = await r.json();
   $('me-name').textContent = u.name;
   $('me-email').textContent = u.email;
+  // Signed-in-since: client-side timestamp captured the moment /auth/me
+  // returns. Not authoritative — just a small useful default so the
+  // dashboard reads as a real surface instead of an empty placeholder
+  // (#295). toLocaleString() respects the user's locale.
+  $('me-since').textContent = new Date().toLocaleString();
   show('me');
 }
 
@@ -298,6 +332,30 @@ $('forgot-link').addEventListener('click', (e) => {
   e.preventDefault();
   $('forgot-form').classList.remove('hidden');
   $('forgot-link').parentElement.classList.add('hidden');
+});
+
+// Pending-screen affordances (#296). Refresh re-runs the same /auth/me
+// probe the page-load path uses — if an admin approved the user since
+// the pending screen rendered, refresh() transitions them to #me.
+// Back-to-sign-in is the escape hatch for a stale tab: drops the user
+// on the anon view with the login tab active so they can re-enter the
+// flow without a browser reload.
+$('pending-refresh').addEventListener('click', async () => {
+  // Mirror the login/signup/forgot-password handlers in this file:
+  // any failed fetch (network down, CORS) is caught so the user sees
+  // no console-only error. The button is informational — silent
+  // best-effort on failure is the right shape here (#296 Devin).
+  try {
+    await refresh();
+  } catch {
+    // Intentionally swallow: refresh() is best-effort; a transient
+    // network blip shouldn't surface as an unhandled-rejection.
+  }
+});
+$('pending-back').addEventListener('click', (e) => {
+  e.preventDefault();
+  showAuthTab('login');
+  show('anon');
 });
 
 $('forgot-form').addEventListener('submit', async (e) => {
