@@ -51,22 +51,21 @@ def test_signup_emails_user_a_verify_link(client, email_buffer) -> None:
 def test_signup_with_duplicate_email_returns_same_shape_as_fresh_signup(
     client, email_buffer, caplog
 ) -> None:
-    """#179: signup with an existing email must return the SAME response
-    shape as a fresh signup so the API doesn't leak which addresses already
-    have accounts. We don't re-send a verify email and don't touch the
-    existing row — legitimate duplicate-signers find their account via
-    forgot-password. The duplicate-suppressed event is recorded in the
-    audit log (admin-visible) but never echoed in the response body.
+    """#179 + #314: signup with an existing email must return the SAME
+    response shape as a fresh signup so the API doesn't leak which
+    addresses already have accounts. Under #314 we DO re-send the verify
+    link to a still-pending+unverified user (turning the "forgot I
+    signed up, see 'Check your inbox' with no email arriving" wart into
+    a feature) — but the response shape is byte-identical to a fresh
+    signup so the resend doesn't re-introduce enumeration. The
+    duplicate-suppressed event is recorded in the audit log with reason
+    ``pre_check_pending_resend`` for admin observability (#314).
     """
     import logging
 
     caplog.set_level(logging.INFO, logger="parbaked.audit")
 
     first = _signup(client)
-    # Snapshot the email buffer position + audit-record count so we can
-    # prove the duplicate branch dispatches no new verify email and emits
-    # no new "signup" event.
-    email_len_after_first = len(email_buffer.getvalue())
     pre_duplicate_records = [
         rec.event for rec in caplog.records if rec.name == "parbaked.audit"
     ]
@@ -92,30 +91,285 @@ def test_signup_with_duplicate_email_returns_same_shape_as_fresh_signup(
     assert body["user_id"] == first["user_id"]
     assert body["status"] == first["status"]
 
-    # 2. email_sent=True even though no email was actually dispatched.
+    # 2. email_sent=True (same as fresh).
     assert body["email_sent"] is True
 
-    # 3. No "already exists" or "duplicate" hint in the response body.
+    # 3. No "already exists" or "duplicate" hint in the response body —
+    # the only signal an attacker could observe is the response payload,
+    # which is byte-identical to a fresh signup.
     text = r.text.lower()
     assert "already" not in text
     assert "duplicate" not in text
     assert "exists" not in text
+    assert "resent" not in text
+    assert "resend" not in text
 
-    # 4. No second verify email was actually sent — buffer is unchanged.
-    assert len(email_buffer.getvalue()) == email_len_after_first
-
-    # 5. No second ``user.signup`` audit event for the duplicate — only
+    # 4. No second ``user.signup`` audit event for the duplicate — only
     # one "signup" event total (from the original) and a separate
     # admin-visible "signup.duplicate_suppressed" event for the second.
+    # The reason field distinguishes the resend case (#314) from the
+    # active/rejected no-op case for admin observability.
     post_records = [
-        rec.event for rec in caplog.records if rec.name == "parbaked.audit"
+        (rec.event, getattr(rec, "reason", None))
+        for rec in caplog.records
+        if rec.name == "parbaked.audit"
     ]
-    assert post_records.count("signup") == 1, (
+    signup_count = sum(1 for ev, _ in post_records if ev == "signup")
+    assert signup_count == 1, (
         f"duplicate signup emitted a second 'signup' event: {post_records}"
     )
     new_events = post_records[len(pre_duplicate_records):]
-    assert new_events == ["signup.duplicate_suppressed"], (
-        f"unexpected audit events from duplicate branch: {new_events}"
+    assert new_events == [
+        ("signup.duplicate_suppressed", "pre_check_pending_resend"),
+    ], f"unexpected audit events from duplicate branch: {new_events}"
+
+
+def test_signup_duplicate_against_pending_user_resends_verify_email(
+    client, email_buffer
+) -> None:
+    """#314: a duplicate signup against a still-pending + unverified user
+    re-mints + re-sends the verify link, fixing the "forgot I signed up,
+    retry, see 'Check your inbox' with no email" wart.
+
+    The original signup already put a verify email in the buffer; the
+    duplicate must add a SECOND one addressed to the same user. The send
+    must run via BackgroundTasks (asserted in a sibling test) so timing
+    matches the fresh path.
+    """
+    _signup(client, email="forgot@example.com", name="Forgot")
+    # Snapshot after the fresh signup. The verify template renders the
+    # link in both the plain-text and HTML bodies of the message, so the
+    # link count is 2 per email — the meaningful assertion below is that
+    # the count DOUBLES after the duplicate resend.
+    first_buffer = email_buffer.getvalue()
+    first_count = first_buffer.count("/auth/verify/")
+    assert first_count >= 1, f"no verify link in initial signup: {first_buffer}"
+    assert "forgot@example.com" in first_buffer
+
+    r = client.post(
+        "/auth/signup",
+        json={
+            "email": "forgot@example.com",
+            "name": "Forgot",
+            "password": "anotherlongpassword",
+        },
+    )
+    assert r.status_code == 201, r.text
+
+    full_buffer = email_buffer.getvalue()
+    # The verify link count must double — a second verify email was sent
+    # to the same recipient.
+    assert full_buffer.count("/auth/verify/") == first_count * 2, (
+        f"expected the verify-link count to double after duplicate-pending "
+        f"resend (first={first_count}); got buffer:\n{full_buffer}"
+    )
+    # Both verify mails went to the same user.
+    assert full_buffer.count("forgot@example.com") >= 2
+
+
+def test_signup_duplicate_against_active_user_does_not_resend_verify(
+    client, email_buffer, engine
+) -> None:
+    """#314: a duplicate signup against an already-verified + active
+    account must NOT re-send a verify email — they don't need one. The
+    response shape stays identical to fresh / pending-resend so the
+    no-enumeration property is preserved.
+    """
+    from datetime import UTC, datetime
+
+    from sqlmodel import Session, select
+
+    from parbaked.auth.models import User, UserStatus
+
+    _signup(client, email="active@example.com", name="Active")
+    # Promote to active+verified directly. The verify magic link path
+    # would also work but this is shorter and the only state that matters
+    # for #314 is the resulting row.
+    with Session(engine) as s:
+        u = s.exec(select(User).where(User.email == "active@example.com")).first()
+        u.email_verified_at = datetime.now(UTC)
+        u.status = UserStatus.active
+        s.add(u)
+        s.commit()
+
+    # Snapshot buffer after the initial fresh-signup verify email.
+    buffer_before = email_buffer.getvalue()
+
+    r = client.post(
+        "/auth/signup",
+        json={
+            "email": "active@example.com",
+            "name": "Active",
+            "password": "anotherlongpassword",
+        },
+    )
+    assert r.status_code == 201, r.text
+    # Response shape mirrors the fresh-signup path — same no-enumeration
+    # invariant as before.
+    body = r.json()
+    assert body["status"] == "pending"
+    assert body["email_sent"] is True
+
+    # No new verify email was sent.
+    assert email_buffer.getvalue() == buffer_before, (
+        "duplicate signup against an active user re-sent a verify email — "
+        "active users already verified, the resend is pointless and would "
+        "leak a difference vs. unknown-email signups via inbox observation."
+    )
+
+
+def test_signup_duplicate_against_rejected_user_does_not_resend_verify(
+    client, email_buffer, engine
+) -> None:
+    """#314: a duplicate signup against a rejected account must NOT
+    re-send a verify email — admins explicitly declined this address,
+    the user should contact the admin. Response stays indistinguishable.
+    """
+    from sqlmodel import Session, select
+
+    from parbaked.auth.models import User, UserStatus
+
+    _signup(client, email="rejected@example.com", name="Rejected")
+    with Session(engine) as s:
+        u = s.exec(
+            select(User).where(User.email == "rejected@example.com")
+        ).first()
+        u.status = UserStatus.rejected
+        s.add(u)
+        s.commit()
+
+    buffer_before = email_buffer.getvalue()
+
+    r = client.post(
+        "/auth/signup",
+        json={
+            "email": "rejected@example.com",
+            "name": "Rejected",
+            "password": "anotherlongpassword",
+        },
+    )
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["status"] == "pending"
+    assert body["email_sent"] is True
+
+    assert email_buffer.getvalue() == buffer_before, (
+        "duplicate signup against a rejected user re-sent a verify email — "
+        "rejected accounts must stay rejected; the resend would re-engage "
+        "the user with a working verify link the admin already turned away."
+    )
+
+
+def test_signup_duplicate_against_verified_pending_user_does_not_resend(
+    client, email_buffer
+) -> None:
+    """#314: a ``pending`` user who already verified their email (i.e.
+    they're awaiting admin approval) must NOT get a fresh verify link —
+    their first email got through (they clicked it), and a second link
+    would only confuse them about which link to click. The resend
+    targets the "never received the first email" UX, not the "waiting
+    on admin" UX.
+    """
+    _signup_and_verify(client, email_buffer)
+    buffer_before = email_buffer.getvalue()
+
+    r = client.post(
+        "/auth/signup",
+        json={
+            "email": "alice@example.com",
+            "name": "Alice",
+            "password": "anotherlongpassword",
+        },
+    )
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["status"] == "pending"
+    assert body["email_sent"] is True
+
+    assert email_buffer.getvalue() == buffer_before, (
+        "duplicate signup against a verified-but-pending user re-sent a "
+        "verify email; the gate must require email_verified_at IS None."
+    )
+
+
+def test_signup_duplicate_resend_uses_background_tasks(
+    client, monkeypatch
+) -> None:
+    """#314 + #179: the duplicate-pending resend must ride the SAME
+    BackgroundTasks queue as the fresh-signup verify dispatch. A
+    synchronous Resend call on the duplicate hot path would push its
+    response time from ~100ms (bcrypt only) to ~300ms (bcrypt + HTTP),
+    leaking the "pending+unverified" branch via timing — exactly the
+    side channel #179 closed.
+    """
+    from fastapi import BackgroundTasks
+
+    _signup(client, email="forgot@example.com", name="Forgot")
+
+    # Spy on BackgroundTasks.add_task from this point on.
+    add_task_calls: list[object] = []
+    real_add_task = BackgroundTasks.add_task
+
+    def tracking_add_task(self, func, *args, **kwargs):
+        add_task_calls.append(func)
+        return real_add_task(self, func, *args, **kwargs)
+
+    monkeypatch.setattr(BackgroundTasks, "add_task", tracking_add_task)
+
+    r = client.post(
+        "/auth/signup",
+        json={
+            "email": "forgot@example.com",
+            "name": "Forgot",
+            "password": "anotherlongpassword",
+        },
+    )
+    assert r.status_code == 201, r.text
+
+    # Exactly one add_task call from the duplicate-resend path. The
+    # closure ultimately drives ``safe_send``; the previous "buffer
+    # doubled" assertion in the sibling test proves the send actually
+    # ran. Here we structurally pin the dispatch mechanism.
+    assert len(add_task_calls) == 1, (
+        f"duplicate-pending resend must queue exactly one BackgroundTasks "
+        f"call (mirrors the fresh-signup dispatch). Got: {add_task_calls}"
+    )
+
+
+def test_signup_duplicate_resend_response_byte_identical_to_fresh(client) -> None:
+    """#314 + #179: the response of a duplicate-pending-resend must be
+    byte-identical (modulo user_id) to a fresh signup against an unknown
+    address. Adding a flag like ``email_resent`` to distinguish the cases
+    would re-open the no-enumeration hole.
+    """
+    fresh = client.post(
+        "/auth/signup",
+        json={
+            "email": "new@example.com",
+            "name": "New",
+            "password": "correcthorsebatterystaple",
+        },
+    )
+    assert fresh.status_code == 201
+
+    duplicate = client.post(
+        "/auth/signup",
+        json={
+            "email": "new@example.com",
+            "name": "New",
+            "password": "correcthorsebatterystaple",
+        },
+    )
+    assert duplicate.status_code == 201
+
+    fresh_body = fresh.json()
+    dup_body = duplicate.json()
+    # Same key set, same value set modulo user_id (which is per-row).
+    assert set(fresh_body.keys()) == set(dup_body.keys())
+    assert fresh_body["status"] == dup_body["status"]
+    assert fresh_body["email_sent"] == dup_body["email_sent"]
+    assert dup_body["user_id"] == fresh_body["user_id"], (
+        "duplicate-signup must surface the existing row's id, not mint a new one."
     )
 
 

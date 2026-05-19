@@ -10,6 +10,28 @@ promises a CHANGELOG migration recipe for every breaking change.
 ## [Unreleased]
 
 ### Added
+- **Duplicate signup re-sends the verify link to pending users**
+  (#314): under #179 a duplicate-email signup returned the same
+  `201 + email_sent: true` response shape as a fresh signup
+  (anti-enumeration) but never actually sent another verify mail. The
+  legitimate "I forgot I'd signed up, retry, see 'Check your inbox'
+  with nothing arriving" user was stuck. Email-mode duplicate signups
+  against a still-`pending` + unverified account now re-mint the
+  verify token and queue the send via the same `BackgroundTasks` path
+  the fresh-signup branch uses — turning the no-enumeration wart into
+  a feature. The response shape stays byte-identical (no
+  `email_resent` flag, which would re-introduce enumeration). Resends
+  are gated on `status == pending AND email_verified_at IS None`:
+  active and rejected accounts never get a re-mail, and
+  `pending`-but-already-verified users (waiting on admin approval)
+  don't either. The send rides the existing signup rate limit
+  (5/min default). The audit log records the new
+  `signup.duplicate_suppressed` reasons `pre_check_pending_resend` /
+  `race_pending_resend` so admins can see when a resend actually
+  fired vs. the no-op case. Out of scope for this change: the active-
+  user "you already have an account" recovery email and the rejected-
+  user copy variants the issue describes — they keep the same no-send
+  no-enumeration behaviour the post-#179 code shipped with.
 - **`parbaked --version` / `-V` flag** (#317): the de-facto Unix
   convention (git, python, node, uv, ruff, …) now works on parbaked too.
   Prints `parbaked <version>` and exits 0. The existing

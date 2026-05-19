@@ -150,7 +150,7 @@ Shell access IS the recovery path; there is no shadow password.
 What protects you from a bill:
 
 - **Per-IP rate limits** on signup, login, and password reset (slowapi).
-- **No email enumeration** — signup with an existing email returns the same 201 + "check your inbox" response as a fresh signup (no email is actually sent), and login with a wrong password returns the same generic 401 as an unknown email.
+- **No email enumeration** — signup with an existing email returns the same 201 + "check your inbox" response as a fresh signup; if the existing account is still pending verification, parbaked re-sends the verify link so a "forgot I signed up" user can actually log in (#314) without the response shape leaking which addresses are registered. Login with a wrong password returns the same generic 401 as an unknown email.
 - **Approval gate** — even if someone gets past the rate limit, they can't do anything until you click approve.
 - **bcrypt** for passwords, **HS256 JWT** for sessions, **audience-scoped JWT** for magic links so a session token can never be replayed as approval (and vice versa).
 - **CSRF double-submit cookies** on every admin POST.
