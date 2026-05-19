@@ -1,25 +1,23 @@
 # parbaked
 
-**A par-baked starter for FastAPI PoCs.** Signup with admin approval, rate limiting, an admin dashboard, and a [published off-boarding contract](docs/data-format-guarantees.md) — set up in two commands.
+**The Python Pocketbase for invite-only apps. Auth, admin, and deploy in one command.**
+
+[![PyPI](https://img.shields.io/pypi/v/parbaked?label=parbaked)](https://pypi.org/project/parbaked/) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE) [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/downloads/)
+
+Signup with admin approval, rate limiting, an admin dashboard, and a [published off-boarding contract](docs/data-format-guarantees.md) — set up in two commands.
 
 > If you ship PoCs on fly.io, two things eventually bite you: anyone on the internet can spin up accounts in a loop (and run up your bill), and you write the same auth boilerplate every time. parbaked is the slice between "I have an idea" and "this is safe to put online."
 
 ## 30-second quickstart
 
 ```bash
-uv tool install parbaked --prerelease=allow --refresh
+uv tool install parbaked
 parbaked new myapp
 cd myapp
 parbaked dev
 ```
 
-(See [Install](#install) for the rationale behind `--prerelease=allow --refresh` while parbaked is on the 1.3 alpha track.)
-
-`parbaked new` scaffolds the project and runs `uv sync` so the first `parbaked dev` is instant. Open `http://localhost:8000/auth/admin` and paste the password from the terminal banner. The admin dashboard, signup/login REST API, and rate-limit middleware are already wired. Drop more `.py` files in `routes/` and they auto-mount.
-
-Once you set `PARBAKED_ADMIN_EMAIL`, the admin login form switches to a one-time magic-link flow that mails sign-in links to that inbox — no shared password to remember. See [Admin auth](#admin-auth).
-
-You now have a working PoC with:
+## What you get
 
 - Signup + login + JWT sessions
 - Admin-approval gate (nobody gets in until you click approve)
@@ -27,6 +25,10 @@ You now have a working PoC with:
 - Per-IP rate limiting (5/min signup, 10/min login by default)
 - SQLite DB on a fly volume (persists across machine restarts)
 - Secrets auto-generated on first run, never committed
+
+`parbaked new` scaffolds the project and runs `uv sync` so the first `parbaked dev` is instant. Open `http://localhost:8000/auth/admin` and paste the password from the terminal banner. The admin dashboard, signup/login REST API, and rate-limit middleware are already wired. Drop more `.py` files in `routes/` and they auto-mount.
+
+Once you set `PARBAKED_ADMIN_EMAIL`, the admin login form switches to a one-time magic-link flow that mails sign-in links to that inbox — no shared password to remember. See [Admin auth](#admin-auth).
 
 ## What `parbaked new` scaffolds
 
@@ -174,20 +176,32 @@ Then `gunicorn -k uvicorn.workers.UvicornWorker wsgi:app --workers 4`. See [AGEN
 The CLI is a uv tool (one-shot scaffold/dev/deploy):
 
 ```bash
-uv tool install parbaked --prerelease=allow --refresh
+uv tool install parbaked
 ```
-
-`--prerelease=allow` is required while parbaked is on the **1.3 alpha** track (you'll get `1.3.0a*`). `--refresh` bypasses uv's index cache so you pick up a freshly published version immediately rather than the prior cached one. Once 1.3.0 stable ships, both flags can be dropped.
 
 If you'd rather embed parbaked as a library dependency in an existing project:
 
 ```bash
+uv add parbaked
+# or
+pip install parbaked
+```
+
+Requires Python 3.11+.
+
+### Tracking pre-releases
+
+If you want to pull an in-flight alpha or release-candidate (e.g. to test an upcoming `1.4.0a*` before it ships stable), opt in with `--prerelease=allow` and bypass uv's index cache with `--refresh`:
+
+```bash
+uv tool install parbaked --prerelease=allow --refresh
+# or
 uv add parbaked --prerelease=allow
 # or
 pip install --pre parbaked
 ```
 
-Requires Python 3.11+.
+These flags are not needed on the stable channel — vanilla `uv tool install parbaked` is the recommended path.
 
 ## Develop / contribute
 

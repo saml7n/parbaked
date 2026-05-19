@@ -23,6 +23,16 @@ promises a CHANGELOG migration recipe for every breaking change.
   configuration, not a code change, so it isn't in this commit.
 
 ### Changed
+- **Docs: 1.3.0 stable positioning pass** (#323): the README headline is
+  now "The Python Pocketbase for invite-only apps" (vs the prior
+  "par-baked starter for FastAPI PoCs" pun) and the quickstart command
+  is `uv tool install parbaked` with no `--prerelease=allow` flag — the
+  stable channel is the default install path. AGENTS.md gains a
+  pinned-at-top "What parbaked is / isn't" block so an agent or
+  evaluator-in-IDE knows in the first screen whether parbaked fits the
+  app they're building (invite-only Python, single-instance, SQLite-
+  scale) — saving a wrong-tool migration later for B2B SaaS,
+  public-signup consumer apps, or anything that needs Postgres.
 
 ### Fixed
 - **`/auth/login` re-exposes `token` as a deprecated alias for
