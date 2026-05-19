@@ -487,6 +487,161 @@ def test_admin_reset_password_preserves_other_secrets(project_dir: Path) -> None
     assert after["admin_password"] != before.get("admin_password")
 
 
+# -------------------- email status (#338) --------------------
+#
+# ``parbaked email status`` mirrors the MCP ``email_setup_status`` tool
+# via the shared :mod:`parbaked.operations.email_status` op. The CLI
+# prints a human-readable summary by default; ``--json`` emits the
+# exact dict the MCP tool returns so the two surfaces stay in lockstep.
+
+
+@pytest.fixture
+def email_project(tmp_path: Path, monkeypatch) -> Path:
+    """A minimal parbaked project root — just ``parbaked.toml``.
+
+    The ``status`` command only needs ``ParbakedConfig`` + cwd
+    detection; no DB / schema work required.
+    """
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    # Strip any inherited PARBAKED_* env vars so each test controls the
+    # exact env it cares about (the CI runner sometimes carries
+    # PARBAKED_ADMIN_EMAIL from earlier tests).
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    return tmp_path
+
+
+def test_email_status_without_parbaked_toml_errors(tmp_path: Path, monkeypatch) -> None:
+    """Outside a parbaked project the command must fail with a clear
+    pointer rather than crashing on a missing ``parbaked.toml``.
+    """
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(cli_app, ["email", "status"])
+    assert result.exit_code == 1, result.output
+    # error() prints to stderr in real terminals but CliRunner mixes
+    # them by default — check the combined output.
+    combined = result.output + (result.stderr if hasattr(result, "stderr") else "")
+    assert "No parbaked.toml" in combined or "parbaked.toml" in combined
+
+
+def test_email_status_reports_disabled(email_project: Path) -> None:
+    """No resend_key + no admin_email = dashboard-only mode."""
+    result = runner.invoke(cli_app, ["email", "status"])
+    assert result.exit_code == 0, result.output
+    assert "disabled" in result.output.lower()
+    # The next-step hint is the whole reason this command exists.
+    assert "parbaked email setup" in result.output
+
+
+def test_email_status_reports_console_when_admin_email_set(
+    email_project: Path, monkeypatch
+) -> None:
+    """admin_email but no resend_key = console transport."""
+    monkeypatch.setenv("PARBAKED_ADMIN_EMAIL", "ops@example.com")
+    result = runner.invoke(cli_app, ["email", "status"])
+    assert result.exit_code == 0, result.output
+    assert "Console" in result.output
+    # Hint points operator toward real delivery setup.
+    assert "parbaked email setup" in result.output
+
+
+def test_email_status_reports_resend_when_key_set(
+    email_project: Path, monkeypatch
+) -> None:
+    """resend_key set = Resend transport. With the default mail_from
+    that's the sandbox sender — the hint must call that out.
+    """
+    monkeypatch.setenv("PARBAKED_RESEND_KEY", "re_xxx")
+    result = runner.invoke(cli_app, ["email", "status"])
+    assert result.exit_code == 0, result.output
+    assert "Resend" in result.output
+    assert "sandbox" in result.output.lower()
+
+
+def test_email_status_no_sandbox_hint_when_mail_from_set(
+    email_project: Path, monkeypatch
+) -> None:
+    """A non-default ``PARBAKED_MAIL_FROM`` flips off the sandbox flag —
+    the operator has presumably verified a domain at this point.
+    """
+    monkeypatch.setenv("PARBAKED_RESEND_KEY", "re_xxx")
+    monkeypatch.setenv("PARBAKED_MAIL_FROM", "hello@mydomain.com")
+    result = runner.invoke(cli_app, ["email", "status"])
+    assert result.exit_code == 0, result.output
+    assert "hello@mydomain.com" in result.output
+    # When configured for a real domain we don't want the sandbox
+    # warning to fire — it would be misleading.
+    assert "Resend sandbox sender" not in result.output
+
+
+def test_email_status_never_prints_resend_key(
+    email_project: Path, monkeypatch
+) -> None:
+    """The key value itself must NOT appear in human output, only
+    whether one is configured. Admin tooling that prints secrets is
+    how secrets end up in shell history.
+    """
+    monkeypatch.setenv("PARBAKED_RESEND_KEY", "re_supersecret_must_not_leak_1234")
+    result = runner.invoke(cli_app, ["email", "status"])
+    assert result.exit_code == 0, result.output
+    assert "supersecret_must_not_leak" not in result.output
+    assert "re_supersecret" not in result.output
+
+
+def test_email_status_json_matches_mcp_tool_shape(
+    email_project: Path, monkeypatch
+) -> None:
+    """``--json`` emits the exact dict the MCP tool returns — the two
+    surfaces share :func:`parbaked.operations.email_status.email_status_dict`
+    so an agent can read the CLI's JSON output without re-learning a
+    second schema.
+    """
+    monkeypatch.setenv("PARBAKED_RESEND_KEY", "re_xxx")
+    monkeypatch.setenv("PARBAKED_MAIL_FROM", "hello@mydomain.com")
+    result = runner.invoke(cli_app, ["email", "status", "--json"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["ok"] is True
+    assert payload["mode"] == "resend"
+    assert payload["transport"] == "Resend"
+    assert payload["enabled"] is True
+    assert payload["from"] == "hello@mydomain.com"
+    assert payload["sandbox_sender"] is False
+    assert payload["key_configured"] is True
+
+
+def test_email_status_json_never_includes_resend_key_value(
+    email_project: Path, monkeypatch
+) -> None:
+    """Same secret-leak discipline as the human output: the JSON
+    payload must not carry the raw key, only the ``key_configured``
+    boolean.
+    """
+    monkeypatch.setenv("PARBAKED_RESEND_KEY", "re_supersecret_must_not_leak_1234")
+    result = runner.invoke(cli_app, ["email", "status", "--json"])
+    assert result.exit_code == 0, result.output
+    assert "supersecret_must_not_leak" not in result.output
+
+
+def test_email_status_json_disabled_payload_has_no_secrets_or_from(
+    email_project: Path,
+) -> None:
+    """In disabled mode the payload should not advertise a fake
+    sender — the CLI human output skips the row too.
+    """
+    result = runner.invoke(cli_app, ["email", "status", "--json"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["mode"] == "disabled"
+    assert payload["enabled"] is False
+    assert payload["key_configured"] is False
+    assert "from" not in payload  # disabled mode has no sender
+
+
 # -------------------- --help surface (doc-vs-reality fixes #148) --------------------
 
 
@@ -544,6 +699,7 @@ def test_no_help_output_leaks_github_issue_numbers() -> None:
         ["admin", "invite", "--help"],
         ["admin", "migrate", "--help"],
         ["email", "--help"],
+        ["email", "status", "--help"],
     ]
     leaks: list[tuple[str, str]] = []
     for argv in targets:
