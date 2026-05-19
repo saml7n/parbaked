@@ -274,7 +274,7 @@ The `Parbaked` class at `parbaked.app.Parbaked` still exists but is no longer pa
 
 ## Testing-only surface (stable but not public)
 
-The following are **stable for tests** but **not** part of the application public API. Application code should use `create_app()` and the public surface above; reach for these only from test setup or internal CLI plumbing. They're listed in `parbaked.__test_api__` for discoverability. We won't break them without a CHANGELOG note.
+The following are **stable for tests** but **not** part of the application public API. Application code should use `create_app()` and the public surface above; reach for these only from test setup or internal CLI plumbing. The importable symbols (rows 1–2 of the table below) are listed in `parbaked.__test_api__` for discoverability; row 3 is a behaviour pattern, not a re-exported symbol, so it isn't in the tuple. We won't break any of them without a CHANGELOG note.
 
 | Symbol | Module | What it's for |
 |---|---|---|
