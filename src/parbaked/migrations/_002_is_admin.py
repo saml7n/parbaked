@@ -10,14 +10,11 @@ from __future__ import annotations
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
-
-def _existing_columns(conn: Connection) -> set[str]:
-    rows = conn.execute(text("PRAGMA table_info(users)")).fetchall()
-    return {row[1] for row in rows}
+from parbaked.migrations._runner import existing_columns
 
 
 def up(conn: Connection) -> None:
-    cols = _existing_columns(conn)
+    cols = existing_columns(conn)
     if "is_admin" not in cols:
         # SQLite ALTER TABLE only takes literal defaults — ``0`` for boolean.
         conn.execute(

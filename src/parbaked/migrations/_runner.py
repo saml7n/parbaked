@@ -20,8 +20,23 @@ partially-migrated DB.
 from __future__ import annotations
 
 from sqlalchemy import text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 from sqlmodel import Session, SQLModel, select
+
+
+def existing_columns(conn: Connection) -> set[str]:
+    """Return the column names of the ``users`` table.
+
+    PRAGMA-based — used by migrations to guard ``ALTER TABLE ADD
+    COLUMN`` calls so they're idempotent against DBs where
+    ``create_all`` already added the column (fresh v0.9+ installs) and
+    DBs where a prior boot already ran the migration.
+
+    Lives here rather than in each migration module so every
+    PRAGMA-guarded migration shares one helper.
+    """
+    rows = conn.execute(text("PRAGMA table_info(users)")).fetchall()
+    return {row[1] for row in rows}
 
 
 def _latest_version_const() -> int:
