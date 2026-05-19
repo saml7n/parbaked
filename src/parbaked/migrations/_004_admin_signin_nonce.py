@@ -1,4 +1,4 @@
-"""Migration 0003: add ``_parbaked_admin_signin_nonce`` (#205).
+"""Migration 0004: add ``_parbaked_admin_signin_nonce`` (#205).
 
 The admin sign-in magic-link from #130 was advertised as "one-shot"
 in three docstrings and in the email body — but the implementation
