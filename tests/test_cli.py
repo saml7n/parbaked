@@ -406,3 +406,295 @@ def test_version_flag_listed_in_root_help() -> None:
     flat = _flatten(result.output)
     assert "--version" in flat
     assert "-V" in flat
+
+
+# -------------------- .parbaked/dev_port port detection (#333) --------------------
+#
+# Bug: ``parbaked dev --port 8765`` set uvicorn's bind port but
+# ``parbaked admin signin`` in another shell still pointed at
+# ``http://localhost:8000/...`` (the ``config.app_url`` default).
+# Fix: ``parbaked dev`` writes its pid + bound port to
+# ``.parbaked/dev_port``; URL-minting CLI commands (``admin signin``,
+# ``users issue-reset``) read it and substitute the actual port into
+# the localhost URL. Explicit user-set ``app_url`` still wins.
+
+
+def _project_with_secrets(tmp_path: Path) -> None:
+    """Minimal project layout the URL-minting commands need: a
+    parbaked.toml so cwd is recognised as a project, and a .parbaked.json
+    holding the JWT secret so ``create_admin_signin_token`` doesn't bail.
+    """
+    (tmp_path / "parbaked.toml").write_text('app_name = "demo"\n')
+    (tmp_path / ".parbaked.json").write_text(json.dumps({
+        "jwt_secret": "x" * 32,
+        "approval_token_secret": "x" * 32,
+    }))
+
+
+def _seed_dev_port_file(tmp_path: Path, port: int, pid: int | None = None) -> None:
+    """Write ``.parbaked/dev_port`` as the running ``parbaked dev`` would.
+
+    Defaults to this test process's pid so the read-side liveness check
+    treats the entry as live. Pass an explicit pid to simulate a
+    crashed dev (use a definitely-dead value).
+    """
+    import os as _os
+
+    (tmp_path / ".parbaked").mkdir(exist_ok=True)
+    (tmp_path / ".parbaked" / "dev_port").write_text(
+        f"{pid if pid is not None else _os.getpid()}\n{port}\n"
+    )
+
+
+def test_admin_signin_uses_dev_port_file_when_set(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """`parbaked dev --port 8765` + `parbaked admin signin` (other shell)
+    must produce a URL at ``:8765``, not the ``:8000`` default — #333.
+    """
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    # Clean env so no PARBAKED_APP_URL leaks in from the test runner.
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+
+    _project_with_secrets(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+
+    # Boot a Parbaked instance just to materialise the DB schema —
+    # ``create_admin_signin_token`` reads the per-admin nonce row.
+    app = FastAPI()
+    Parbaked(
+        app,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="x",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+
+    _seed_dev_port_file(tmp_path, 8765)
+
+    result = runner.invoke(cli_app, ["admin", "signin"])
+    assert result.exit_code == 0, result.output
+    # The URL must carry the dev-server's actual port, not 8000.
+    assert ":8765/" in result.output, (
+        f"admin signin URL missed dev_port file (#333):\n{result.output}"
+    )
+    assert ":8000/" not in result.output
+
+
+def test_admin_signin_explicit_app_url_beats_dev_port_file(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """An explicit ``PARBAKED_APP_URL`` (env / .env / parbaked.toml)
+    always wins — the dev_port file is only a fallback when the user
+    didn't say which URL to use.
+    """
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+
+    _project_with_secrets(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    # User has explicitly set app_url — never override.
+    monkeypatch.setenv("PARBAKED_APP_URL", "https://prod.example.com")
+
+    app = FastAPI()
+    Parbaked(
+        app,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="x",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+
+    _seed_dev_port_file(tmp_path, 8765)
+
+    result = runner.invoke(cli_app, ["admin", "signin"])
+    assert result.exit_code == 0, result.output
+    assert "https://prod.example.com/auth/admin/signin/" in result.output
+    assert ":8765/" not in result.output
+
+
+def test_admin_signin_falls_back_to_app_url_when_dev_port_file_absent(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """No dev_port file (no `parbaked dev` running) → URL uses
+    ``config.app_url`` — the pre-#333 behaviour stays intact when the
+    user hasn't started a dev server.
+    """
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+
+    _project_with_secrets(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+
+    app = FastAPI()
+    Parbaked(
+        app,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="x",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+
+    assert not (tmp_path / ".parbaked" / "dev_port").exists()
+
+    result = runner.invoke(cli_app, ["admin", "signin"])
+    assert result.exit_code == 0, result.output
+    # ``config.app_url`` defaults to ``http://localhost:8000`` when not
+    # set anywhere.
+    assert "http://localhost:8000/auth/admin/signin/" in result.output
+
+
+def test_admin_signin_ignores_stale_dev_port_file_when_pid_dead(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A ``.parbaked/dev_port`` whose pid is dead (e.g. SIGKILL'd dev,
+    leftover from a previous run) must be ignored. Otherwise the user
+    gets a URL targeting a port no server is listening on.
+    """
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+
+    _project_with_secrets(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+
+    app = FastAPI()
+    Parbaked(
+        app,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="x",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+
+    # Find a definitely-dead pid: pid 2**31 - 1 has never been a real
+    # process on a normal box. Cross-platform safe — os.kill(pid, 0)
+    # raises ProcessLookupError everywhere for a non-existent pid.
+    dead_pid = 2**31 - 1
+    _seed_dev_port_file(tmp_path, 8765, pid=dead_pid)
+
+    result = runner.invoke(cli_app, ["admin", "signin"])
+    assert result.exit_code == 0, result.output
+    # Stale dev_port file is ignored — fall back to config.app_url.
+    assert ":8765/" not in result.output
+    assert "http://localhost:8000/auth/admin/signin/" in result.output
+
+
+def test_users_issue_reset_uses_dev_port_file_when_set(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``parbaked users issue-reset`` mirrors ``admin signin``: it must
+    target the running dev server's port when known (#333).
+    """
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+
+    _project_with_secrets(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    # ``create_password_reset_token`` reads the approval-token secret.
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    app = FastAPI()
+    pb = Parbaked(
+        app,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="x",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    # Seed a user via the public signup flow.
+    client = TestClient(app)
+    client.post(
+        "/auth/signup",
+        json={
+            "email": "carol@example.com",
+            "name": "Carol",
+            "password": "longenoughpassword",
+        },
+    )
+    del pb  # silence unused-var; we only needed the side-effect
+
+    _seed_dev_port_file(tmp_path, 8765)
+
+    result = runner.invoke(cli_app, ["users", "issue-reset", "carol@example.com"])
+    assert result.exit_code == 0, result.output
+    assert ":8765/auth/reset/" in result.output, (
+        f"users issue-reset URL missed dev_port file (#333):\n{result.output}"
+    )
+    # The pre-#333 warning ("set PARBAKED_APP_URL=...") shouldn't appear
+    # when we've successfully auto-detected the dev port — the operator
+    # has nothing to do.
+    combined = result.output + (getattr(result, "stderr", "") or "")
+    assert "PARBAKED_APP_URL" not in combined
+
+
+def test_dev_writes_and_removes_dev_port_file(tmp_path: Path, monkeypatch) -> None:
+    """``parbaked dev`` writes ``.parbaked/dev_port`` before exec'ing
+    uvicorn and removes it on exit. The file content is ``<pid>\\n<port>``.
+    """
+    import os
+    from unittest.mock import patch as _patch
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "demo"\n')
+    (tmp_path / "routes").mkdir()
+
+    port_file = tmp_path / ".parbaked" / "dev_port"
+    seen_content: dict[str, str] = {}
+
+    def fake_run(cmd, env=None, check=False, stdin=None):
+        # While uvicorn is "running", the port file must exist with our
+        # pid + bound port. The post-exit cleanup happens in the finally
+        # block after this returns.
+        if port_file.exists():
+            seen_content["content"] = port_file.read_text()
+        class _R:
+            returncode = 0
+        return _R()
+
+    with _patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         _patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(cli_app, ["dev", "--port", "8765"])
+    assert result.exit_code == 0, result.output
+
+    # The file was present during the run with this pid + the bound port.
+    assert "content" in seen_content, (
+        ".parbaked/dev_port not present while uvicorn was running"
+    )
+    lines = [ln for ln in seen_content["content"].splitlines() if ln.strip()]
+    assert lines == [str(os.getpid()), "8765"], (
+        f"unexpected dev_port file content: {seen_content['content']!r}"
+    )
+    # And it was cleaned up after exit.
+    assert not port_file.exists(), (
+        ".parbaked/dev_port leaked past dev exit"
+    )
