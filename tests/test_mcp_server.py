@@ -507,6 +507,62 @@ def test_deploy_refuses_before_onboarding(tmp_path: Path) -> None:
     assert "parbaked init" in result["error"]
 
 
+def test_deploy_calls_run_deploy_not_parbaked_binary(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Regression for #228: pre-refactor, ``tool_deploy`` shelled out to
+    the ``parbaked`` binary (``subprocess.run(["parbaked", "deploy"])``)
+    because the operations layer didn't exist as Python. After #228 the
+    tool calls :func:`parbaked.operations.deploy.run_deploy` directly.
+    Pin the new contract so the cross-surface duplication can't sneak
+    back in.
+    """
+    (tmp_path / "parbaked.toml").write_text('app_name = "demo"\n')
+    (tmp_path / ".parbaked").mkdir()
+    (tmp_path / ".parbaked" / "deploy.json").write_text(
+        '{"fly_app_name": "demo-abcde",'
+        ' "first_deploy_at": "2026-05-18T00:00:00+00:00"}\n'
+    )
+    # Pretend flyctl is on PATH for the precondition check.
+    monkeypatch.setattr(mcp.shutil, "which", lambda b: f"/x/{b}")
+
+    captured: dict[str, object] = {"run_deploy_called": False}
+
+    def fake_run_deploy(config):
+        captured["run_deploy_called"] = True
+        captured["config_type"] = type(config).__name__
+        return 0
+
+    # Patch the operation at its source — both ``operations.deploy`` and
+    # the MCP tool import it.
+    monkeypatch.setattr(
+        "parbaked.operations.deploy.run_deploy", fake_run_deploy
+    )
+
+    # ``tool_deploy`` must NEVER invoke a ``parbaked`` subprocess.
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and cmd and cmd[0] == "parbaked":
+            raise AssertionError(
+                "tool_deploy must not shell out to the parbaked CLI — "
+                f"got cmd={cmd!r}. The #228 refactor closed this smell."
+            )
+
+        class _R:
+            returncode = 0
+
+        return _R()
+
+    monkeypatch.setattr(mcp.subprocess, "run", fake_subprocess_run)
+
+    result = mcp.tool_deploy()
+
+    assert captured["run_deploy_called"] is True
+    assert captured["config_type"] == "ParbakedConfig"
+    assert result["ok"] is True
+    assert result["fly_app_name"] == "demo-abcde"
+    assert result["url"] == "https://demo-abcde.fly.dev"
+
+
 # -------------------- build_server --------------------
 
 

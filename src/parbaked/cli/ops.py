@@ -359,6 +359,12 @@ def deploy() -> None:
     If you have a hand-written ``Dockerfile`` or ``fly.toml`` at project root
     (v0.7-era projects, or post-eject custom setups), parbaked defers to your
     files — never clobbers them.
+
+    Orchestration lives in ``parbaked.operations.deploy.run_deploy``;
+    this command is the typer wrapper that prints progress banners and
+    translates exceptions to ``typer.Exit``. The MCP ``tool_deploy``
+    tool calls the same operation directly so the two surfaces don't
+    drift.
     """
     _require(
         "fly",
@@ -366,14 +372,9 @@ def deploy() -> None:
         "(or `brew install flyctl` on macOS).",
     )
 
-    from parbaked.cli.deploy_gen import (
-        BUILD_DIR,
-        ensure_volume,
-        generate,
-        user_owns_deploy_files,
-        write_dockerignore_if_missing,
-    )
+    from parbaked.cli.deploy_gen import user_owns_deploy_files
     from parbaked.config import ParbakedConfig
+    from parbaked.operations.deploy import generate_deploy_files
 
     if user_owns_deploy_files():
         typer.echo("Using your Dockerfile / fly.toml at project root.")
@@ -395,38 +396,36 @@ def deploy() -> None:
     # is a fly error and their conclusion is "parbaked deploy is broken."
     _require_onboarded("deploy")
 
-    # Wrap the rest of the deploy in a single ``ValueError`` handler (#193).
-    # Both ``ParbakedConfig()`` (unknown toml keys) and
-    # ``generate()`` (``frontend.source_dir`` outside project root, #121)
-    # raise ``ValueError`` with a friendly message body — but without a
-    # catch, typer/Python prints the raw traceback and the friendly text
-    # gets buried under stack frames. Mirror the err-echo + Exit(1) UX
-    # the rest of this file uses for failure paths.
+    # ``ParbakedConfig()`` (unknown toml keys) and
+    # ``generate_deploy_files()`` (``frontend.source_dir`` outside
+    # project root, #121) raise ``ValueError`` with a friendly message
+    # body — but without a catch, typer/Python prints the raw traceback
+    # and the friendly text gets buried under stack frames. Mirror the
+    # err-echo + Exit(1) UX the rest of this file uses for failure paths
+    # (#193).
     try:
         config = ParbakedConfig()
-        dockerfile, fly_toml = generate(BUILD_DIR, config)
+        files = generate_deploy_files(config)
     except ValueError as exc:
         typer.echo(f"✗ {exc}", err=True)
         raise typer.Exit(1) from None
 
-    typer.echo(f"Generated {dockerfile}")
-    typer.echo(f"Generated {fly_toml}")
-    # ``.dockerignore`` lands at the build-context root (CWD), not in
-    # BUILD_DIR. Only the deploy path needs this — ``eject`` shares
-    # ``generate`` but must not touch the project root (#248 Devin).
-    if (ignore_path := write_dockerignore_if_missing()) is not None:
-        typer.echo(f"Generated {ignore_path}")
-
-    # Ensure the SQLite volume exists. Non-fatal if this fails — fly itself
-    # will surface a clearer error when the deploy hits the missing volume.
-    if ensure_volume(config):
+    typer.echo(f"Generated {files.dockerfile}")
+    typer.echo(f"Generated {files.fly_toml}")
+    if files.dockerignore_written is not None:
+        typer.echo(f"Generated {files.dockerignore_written}")
+    if files.volume_ready:
         typer.echo(f"✓ fly volume parbaked_data ({config.fly_region}) ready")
 
-    raise typer.Exit(_run([
-        "fly", "deploy",
-        "--config", str(fly_toml),
-        "--dockerfile", str(dockerfile),
-    ]))
+    raise typer.Exit(
+        _run(
+            [
+                "fly", "deploy",
+                "--config", str(files.fly_toml),
+                "--dockerfile", str(files.dockerfile),
+            ]
+        )
+    )
 
 
 def logs() -> None:

@@ -465,9 +465,16 @@ def tool_dev(port: int = 8000) -> dict[str, Any]:
 
 
 def tool_deploy() -> dict[str, Any]:
-    """Run ``parbaked deploy`` synchronously. Returns the live URL on
+    """Run the deploy operation synchronously. Returns the live URL on
     success. This is the "ship it" tool — assumes ``parbaked init`` has
-    already onboarded the project to fly."""
+    already onboarded the project to fly.
+
+    Pre-#228 this tool shelled out to the CLI binary
+    (``subprocess.run(["parbaked", "deploy"])``) because there was no
+    Python entry point for "deploy". Now both surfaces call
+    :func:`parbaked.operations.deploy.run_deploy` directly so the MCP
+    and CLI surfaces can't drift.
+    """
     if not _in_parbaked_project():
         return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
     # Reuse the wizard's state to grab the fly app name.
@@ -482,9 +489,28 @@ def tool_deploy() -> dict[str, Any]:
                 "the MCP model (it opens a browser, prompts for input)."
             ),
         }
-    rc = subprocess.run(["parbaked", "deploy"], check=False).returncode
+    if shutil.which("fly") is None:
+        return {
+            "ok": False,
+            "error": (
+                "flyctl is not installed. Install it from "
+                "https://fly.io/docs/flyctl/install/ "
+                "(or `brew install flyctl` on macOS) and try again."
+            ),
+        }
+    from parbaked.cli._db import load_config
+    from parbaked.operations.deploy import run_deploy
+
+    try:
+        config = load_config()
+        rc = run_deploy(config)
+    except ValueError as exc:
+        # Friendly-error path mirrors the CLI: ``ParbakedConfig()`` /
+        # ``generate_deploy_files()`` raise ``ValueError`` with a human
+        # message body (#121, #193) — surface that, not a stack trace.
+        return {"ok": False, "error": str(exc)}
     if rc != 0:
-        return {"ok": False, "error": f"parbaked deploy exited {rc}"}
+        return {"ok": False, "error": f"fly deploy exited {rc}"}
     state = _load_state()
     app_name = state.get("fly_app_name", "")
     return {
