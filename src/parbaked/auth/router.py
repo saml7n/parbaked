@@ -450,7 +450,6 @@ def build_auth_router(
             # so the admin's manual triage IS the filter. Mark the user
             # verified at signup time so they show up in the pending
             # queue immediately.
-            from datetime import UTC, datetime
             user.email_verified_at = datetime.now(UTC)
 
         session.add(user)
