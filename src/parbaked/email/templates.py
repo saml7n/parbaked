@@ -279,8 +279,11 @@ def render_admin_signin(signin_url: str, config: ParbakedConfig) -> EmailMessage
     """Magic sign-in link sent to ``config.admin_email`` in email mode.
 
     Whoever reads the admin inbox is the admin. The link is short-lived
-    (15 minutes by default) and one-click — landing on the GET route
-    sets the admin session cookie and redirects to the dashboard.
+    (15 minutes by default) and genuinely one-shot — landing on the GET
+    route verifies the token, rotates the per-admin signin nonce (#205),
+    sets the admin session cookie, and redirects to the dashboard. A
+    second click of the same URL fails the rotated-nonce check and
+    bounces with a 400.
     """
     if config.admin_email is None:
         raise RuntimeError(

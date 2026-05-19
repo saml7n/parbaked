@@ -205,9 +205,8 @@ def test_signin_url_is_single_audience(email_mode_app) -> None:
 
     _, pb, _ = email_mode_app
     session_token = create_admin_session_token(pb.config, ttl_hours=12)
-    with Session(pb.engine) as s:
-        with pytest.raises(InvalidAdminSigninToken):
-            verify_admin_signin_token(session_token, pb.config, s)
+    with Session(pb.engine) as s, pytest.raises(InvalidAdminSigninToken):
+        verify_admin_signin_token(session_token, pb.config, s)
 
 
 def test_signin_garbled_token_is_rejected_with_400(email_mode_app) -> None:
