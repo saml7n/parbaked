@@ -10,6 +10,17 @@ promises a CHANGELOG migration recipe for every breaking change.
 ## [Unreleased]
 
 ### Added
+- **`SECURITY.md` + GitHub private vulnerability reporting** (#368):
+  the repo now ships a security policy at the root and exposes the
+  "Report a vulnerability" button on the GitHub Security tab.
+  Reporters get a private channel into a GitHub Security Advisory
+  rather than filing a public issue. Scope statement makes the
+  framework-vs-consumer-app boundary explicit: a SQL-injectable
+  consumer route is the consumer's bug; auth-bypass / privilege-
+  escalation / RCE / path-traversal in the kernel surface is in
+  scope. The private-vulnerability-reporting toggle is enabled in
+  the repo settings as a one-time admin action — that's a repo
+  configuration, not a code change, so it isn't in this commit.
 
 ### Changed
 

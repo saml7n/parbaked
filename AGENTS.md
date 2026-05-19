@@ -473,6 +473,8 @@ Every format parbaked stores is documented in [`docs/data-format-guarantees.md`]
 
 **Every release tag must add a section to [`CHANGELOG.md`](CHANGELOG.md).** The stability contract promises a migration recipe per breaking change — that recipe lives in the CHANGELOG, not in a PR body or Slack thread. When you cut a release, update the `[Unreleased]` heading to the new version + date and start a fresh `[Unreleased]` section above it.
 
+**Security disclosure policy lives in [`SECURITY.md`](SECURITY.md) at the repo root** — scope statement, private-vulnerability-reporting channel, and response SLAs. Point researchers and triagers at it instead of inventing a contact path.
+
 ## Public API surface (v1.0)
 
 This is the **only** thing you should import:
