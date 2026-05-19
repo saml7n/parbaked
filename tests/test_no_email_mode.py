@@ -116,6 +116,32 @@ def test_signup_still_emails_when_admin_email_set(tmp_path: Path) -> None:
     assert "/auth/verify/" in buf.getvalue()
 
 
+def test_duplicate_signup_in_no_email_mode_matches_fresh_email_sent_flag(
+    tmp_path: Path,
+) -> None:
+    """#179 (Devin BUG): in no-email mode a fresh signup returns
+    ``email_sent=False`` but the duplicate-email branch used to hardcode
+    ``True`` — directly enumerable. Both branches must mirror
+    ``config.email_enabled`` so no-email-mode responses are indistinguishable
+    between fresh-vs-existing accounts.
+    """
+    client, _ = _make_app(tmp_path)
+    payload = {
+        "email": "dup@example.com",
+        "name": "Dup",
+        "password": "longenoughpassword",
+    }
+    first = client.post("/auth/signup", json=payload)
+    assert first.status_code == 201, first.text
+    assert first.json()["email_sent"] is False
+
+    second = client.post("/auth/signup", json=payload)
+    assert second.status_code == 201, second.text
+    assert second.json()["email_sent"] is False, (
+        f"duplicate signup leaked no-email mode: {second.json()}"
+    )
+
+
 # -------------------- forgot-password --------------------
 
 

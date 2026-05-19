@@ -409,10 +409,14 @@ def build_auth_router(
                 ip=client_ip(request, config),
                 extra={"reason": "pre_check"},
             )
+            # ``email_sent`` mirrors what a fresh signup would have returned:
+            # True iff email mode is enabled. Hardcoding True here would leak
+            # no-email-mode accounts via the response (fresh signups in
+            # no-email mode return email_sent=False — see #74).
             return SignupResponse(
                 user_id=str(existing.id),
                 status=UserStatus.pending,
-                email_sent=True,
+                email_sent=config.email_enabled,
             )
 
         user = User(
@@ -462,7 +466,7 @@ def build_auth_router(
                 return SignupResponse(
                     user_id=str(winner.id),
                     status=UserStatus.pending,
-                    email_sent=True,
+                    email_sent=config.email_enabled,
                 )
             raise
         session.refresh(user)
