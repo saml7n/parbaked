@@ -581,6 +581,13 @@ def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
     earlier auth/user routers also didn't claim) serves ``index.html``
     so HTML5 history routing works for React Router / Vue Router /
     etc. without server changes.
+
+    Replacing the starter ``web/index.html`` with your own framework?
+    The starter quietly satisfies a contract with the auth API (CSP
+    nonce on inline scripts, label-for pairing, ``autocomplete=``
+    tokens password managers expect, 422 detail array rendering, the
+    three-state ``/auth/me`` machine, etc.). See AGENTS.md →
+    "Replacing the starter — what you take on" for the full list (#316).
     """
     if not config.frontend or not config.frontend.source_dir:
         return

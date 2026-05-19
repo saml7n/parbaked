@@ -142,6 +142,38 @@ WebSockets are not supported. The browser's `WebSocket` API can't set arbitrary 
 
 If you genuinely need bidirectional realtime (multiplayer game, collaborative editor), eject — parbaked's HTTP-shaped auth doesn't map cleanly to WS, and the right shape depends on whether you want the JWT in a subprotocol (`Sec-WebSocket-Protocol`), a query param, or a first-message handshake. FastAPI's [WebSocket docs](https://fastapi.tiangolo.com/advanced/websockets/) cover the mechanics; parsing the token yourself out of `Sec-WebSocket-Protocol` is the usual escape hatch, but it's out of scope for parbaked. File an issue with the use case and we'll triage.
 
+## Replacing the starter — what you take on
+
+parbaked has no opinion on what lives in `web/` — drop in React, Svelte, htmx, or a hand-rolled `index.html` and the kernel doesn't care. But the starter `web/index.html` quietly satisfies a frontend contract with the auth API and the kernel's security headers. When you replace it, those contracts come with you. This section enumerates them so you know what you're inheriting (#316).
+
+Routes the kernel renders itself — `/auth/admin`, `/auth/admin/login`, `/auth/admin/signin/{token}`, `/auth/reset/{token}`, `/auth/me/email/verify/{token}` — are not part of this contract. They're parbaked's HTML and you can't replace them without forking; the aesthetic mismatch with your starter is filed at #294. Everything else below is yours to re-implement.
+
+**CSP nonce on inline scripts.** parbaked's default Content-Security-Policy refuses inline `<script>` blocks unless they carry the per-response nonce. The runtime substitutes `{{__CSP_NONCE__}}` into served HTML at request time (see `parbaked/security_headers.py` and #262); the starter's `<script nonce="{{__CSP_NONCE__}}">` is what makes the bundled JS run at all. Replacements have two clean options: keep the placeholder on every inline script you author, or serve external `.js` files (which satisfy `'self'` in the default CSP and need no nonce). A bundler that emits external scripts is the path of least resistance.
+
+**Label-for pairing on every input.** Each `<label for="...">` in the starter targets the exact `id` of the input below it (`login-email`, `login-password`, `signup-name`, etc.). Implicit wrapping (`<label>Email <input></label>`) is *not* enough — some assistive-tech stacks drop the association, and mobile tap-to-focus breaks (#241). If you're using a component library, verify it emits explicit `for=`/`id=` pairs, not just visual proximity.
+
+**`autocomplete=` hints that match what password managers expect.** 1Password, Bitwarden, Apple Keychain, and Chrome's built-in manager key off WHATWG `autocomplete` tokens to decide what to fill (#225). The starter pins these:
+
+- Login email → `autocomplete="username"` (not `"email"` — password managers pair the *username* token with the password field below it; `"email"` breaks the pairing).
+- Login password → `autocomplete="current-password"`.
+- Signup name → `autocomplete="name"`.
+- Signup email → `autocomplete="email"`.
+- Signup password → `autocomplete="new-password"` (so the manager offers to generate + save a fresh credential rather than auto-filling an existing one).
+
+If you replace the form, preserve those exact tokens or you'll silently break credential autofill for a substantial fraction of users.
+
+**FastAPI 422 `detail` is an array, not a string.** parbaked's own 4xxs return `{"detail": "<string>"}` and can be rendered verbatim. FastAPI/pydantic 422s return `{"detail": [{"loc": [...], "msg": "...", "type": "..."}, ...]}` — `String(detail)` on that array yields the literal `"[object Object]"` (#303). The starter has a `formatDetail` helper that branches on type: render strings as-is, join the `msg` field of each array entry, fall back to `JSON.stringify` for unknown shapes. Your replacement needs the same branching — and it needs to surface the server's `detail` verbatim rather than substituting a hardcoded "Invalid email or password", because the server already distinguishes 401 (bad credentials) from 403 (`"Email not yet verified"` / `"Account not active"`) and those messages are the user's only recovery path.
+
+**JWT storage.** The starter stores the token under `localStorage.parbaked_token` and sends it as `Authorization: Bearer <token>` on every protected call. The kernel only reads the `Authorization` header — it has no opinion on where the client stashed the token. localStorage is XSS-stealable; for higher-stakes deployments the escape hatch is an HttpOnly cookie set by a custom `routes/auth/login.py` that wraps the kernel's login service (see `parbaked.auth.service`). If you swap storage backends, keep the rule "401 on `/auth/me` → clear the stored token, render anon" — otherwise stale tokens leave users stuck on a signed-in shell that 401s every API call.
+
+**ARIA tablist for login-first / signup toggle.** The starter defaults to the login panel (#293) and tucks signup behind a real `role="tablist"` with `role="tab"` buttons and `role="tabpanel"` sections. The toggle updates `aria-selected` and `aria-hidden` in lockstep with the visual `.hidden` class so screen readers stay in sync with the displayed panel. If you swap to a different toggle pattern (segmented control, two separate routes, single combined form), do whichever — but don't ship a toggle that's visual-only with no ARIA semantics; that's the regression #293 fixed.
+
+**`POST /auth/forgot-password` always returns 202.** The endpoint never tells the caller whether the email exists (no enumeration). The response body carries `email_enabled: bool` so the UI can branch copy between "we sent you a reset link" (email mode) and "ask your admin for a reset link" (no-email mode) — but both branches must preserve the "if your account exists" framing. After the user clicks the emailed link, *parbaked* renders the reset form at `/auth/reset/{token}` and the "Password updated" page; your UI sees nothing in between.
+
+**Pending / signed-in / anon are three exclusive states driven by `GET /auth/me`.** The starter has three top-level sections — `#anon`, `#pending`, `#me` — and a `show(id)` helper that hides the other two. On page load, `/auth/me` with the stored token returns 200 (render `#me`) or 401 (clear the token, render `#anon`). After a successful signup, the response's `email_sent: bool` decides the `#pending` copy ("check your inbox" vs "awaiting admin approval", per #88). The kernel also exposes a `rejected` status, but the starter collapses pending + rejected into the same "Account not active" 403 on login (#136) so the UI doesn't have to distinguish them. Your replacement needs the same three-state machine — anything that tries to render "signed in" without first probing `/auth/me` will flash signed-in content for users whose tokens have just been revoked.
+
+The `parbaked.runtime._mount_frontend` docstring points at this section; the starter `web/index.html` header comment does too. If you're reading the kernel source to understand what `web/` is allowed to be, you've found the canonical doc.
+
 ## Wiring a per-user table
 
 Define your tables in `models.py` — parbaked picks them up at boot. parbaked owns the `users` table — **don't extend it**. Add a related table keyed on `users.id`:
