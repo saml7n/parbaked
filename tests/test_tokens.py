@@ -157,6 +157,42 @@ def test_admin_signin_expired_token_is_rejected() -> None:
         verify_admin_signin_token(token, cfg)
 
 
+def test_verify_and_approval_tokens_share_the_documented_ttl_knob() -> None:
+    """Pin the documented conflation in ``approval_token_expiry_hours``.
+
+    Both ``create_approval_token`` and ``create_verify_token`` read the
+    same config field for their ``exp`` claim — the field docstring on
+    ``approval_token_expiry_hours`` calls this out. If a future refactor
+    splits the two semantics, this test should fail and force a real
+    decision rather than silently changing one TTL without the other.
+    """
+    import jwt as pyjwt
+
+    from parbaked.auth.tokens import create_verify_token
+
+    cfg = _cfg(approval_token_expiry_hours=11)
+    uid = uuid4()
+    secret = cfg.effective_approval_secret()
+
+    approval = create_approval_token(uid, "approve", cfg)
+    verify = create_verify_token(uid, cfg)
+
+    approval_claims = pyjwt.decode(
+        approval, secret, algorithms=["HS256"], audience="parbaked-approval"
+    )
+    verify_claims = pyjwt.decode(
+        verify, secret, algorithms=["HS256"], audience="parbaked-verify"
+    )
+
+    # Both TTLs are derived from the same knob — exp - iat should match,
+    # modulo the sub-second drift between the two ``datetime.now()`` calls
+    # inside the create_* functions.
+    approval_ttl = approval_claims["exp"] - approval_claims["iat"]
+    verify_ttl = verify_claims["exp"] - verify_claims["iat"]
+    assert approval_ttl == verify_ttl
+    assert approval_ttl == 11 * 3600
+
+
 def test_resolve_secret_caches_ephemeral_value() -> None:
     """When no ``jwt_secret`` is configured, ``_resolve_secret`` mints one
     and reuses it for the lifetime of the process — otherwise every JWT

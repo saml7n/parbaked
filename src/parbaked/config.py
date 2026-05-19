@@ -252,7 +252,20 @@ class ParbakedConfig(BaseSettings):
             "``jwt_secret`` if unset, but a separate secret is recommended."
         ),
     )
-    approval_token_expiry_hours: int = Field(default=72)
+    approval_token_expiry_hours: int = Field(
+        default=72,
+        description=(
+            "Shared TTL for two distinct magic links: the admin "
+            "approve/reject email (``create_approval_token``) AND the "
+            "user-facing email-verification link (``create_verify_token``). "
+            "The name predates the verify flow; both audiences live on the "
+            "same knob today because their threat models are near-identical "
+            "(intercepted-inbox replay over a bounded window). If you ever "
+            "need different TTLs for the two, split this into "
+            "``verify_token_expiry_hours`` + a renamed approval field — "
+            "``password_reset_expiry_hours`` is the precedent."
+        ),
+    )
     password_reset_expiry_hours: int = Field(
         default=1,
         description=(
