@@ -306,7 +306,7 @@ $('login-form').addEventListener('submit', async (e) => {
       $('login-err').textContent = detail;
       return;
     }
-    localStorage.setItem('parbaked_token', (await r.json()).token);
+    localStorage.setItem('parbaked_token', (await r.json()).access_token);
     await refresh();
   } catch (_) {
     // Fetch itself failed (network down, CORS, etc.) — surface as inline

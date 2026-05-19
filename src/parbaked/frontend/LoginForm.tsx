@@ -3,8 +3,17 @@ import { FormEvent, useState } from "react";
 export interface LoginFormProps {
   /** URL of the parbaked login endpoint. Default: "/auth/login". */
   apiUrl?: string;
-  /** Called with `{ token, user }` on success. You decide where the token lives. */
-  onSuccess?: (data: { token: string; user: { id: string; email: string; name: string; status: string } }) => void;
+  /**
+   * Called with the OAuth2 login response on success (#358). You decide
+   * where the access token lives — localStorage, an HttpOnly cookie set
+   * by a custom login proxy, in-memory + refresh-on-reload, etc.
+   */
+  onSuccess?: (data: {
+    access_token: string;
+    token_type: string;
+    expires_in: number;
+    user: { id: string; email: string; name: string; status: string };
+  }) => void;
 }
 
 export function LoginForm({ apiUrl = "/auth/login", onSuccess }: LoginFormProps) {

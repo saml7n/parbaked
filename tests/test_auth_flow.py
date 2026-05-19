@@ -785,8 +785,12 @@ def test_approve_link_activates_user_and_emails_them(client, email_buffer) -> No
         json={"email": "alice@example.com", "password": "correcthorsebatterystaple"},
     )
     assert login.status_code == 200, login.text
-    assert "token" in login.json()
-    assert login.json()["user"]["status"] == "active"
+    body = login.json()
+    # OAuth2 shape (#358): access_token / token_type / expires_in.
+    assert "access_token" in body
+    assert body["token_type"] == "Bearer"
+    assert body["expires_in"] > 0
+    assert body["user"]["status"] == "active"
     assert "You're in" in email_buffer.getvalue()
 
 
@@ -850,7 +854,7 @@ def test_me_returns_user_for_valid_jwt(client, email_buffer) -> None:
         json={"email": "alice@example.com", "password": "correcthorsebatterystaple"},
     ).json()
 
-    r = client.get("/auth/me", headers={"Authorization": f"Bearer {login['token']}"})
+    r = client.get("/auth/me", headers={"Authorization": f"Bearer {login['access_token']}"})
     assert r.status_code == 200
     assert r.json()["email"] == "alice@example.com"
 
@@ -870,7 +874,7 @@ def test_login_jwt_omits_email_and_name_yet_me_still_resolves_them(
         "/auth/login",
         json={"email": "alice@example.com", "password": "correcthorsebatterystaple"},
     ).json()
-    token = login["token"]
+    token = login["access_token"]
 
     # Decode without verification — we just want to inspect what a third
     # party would see if they peeked at the bearer token.

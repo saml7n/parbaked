@@ -83,7 +83,7 @@ def _login(client: TestClient, email: str) -> str:
         json={"email": email, "password": "longenoughpassword"},
     )
     assert r.status_code == 200, r.text
-    return r.json()["token"]
+    return r.json()["access_token"]
 
 
 def _auth(token: str) -> dict:
