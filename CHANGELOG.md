@@ -9,7 +9,39 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ## [Unreleased]
 
+### Added
+- **Boot banner reports what got autoloaded** (#306): a new
+  "Discovered:" block lists the number of consumer tables in
+  `models.py`, the hook callbacks picked up from `hooks.py`, and the
+  route file count with per-subdirectory breakdown (e.g.
+  `routes 5 (/api × 3, /webhooks × 2)`). The block is suppressed when
+  nothing autoloaded so fresh `parbaked new` projects stay as terse as
+  before. Collapses the "did my hook actually wire up?" and "did my
+  webhook get mounted?" debugging loops into a glance at the banner.
+
+### Changed
+- **Kernel-rendered HTML now matches the starter aesthetic** (#294):
+  the password-reset form, admin-approve confirmation page, magic-link
+  signin landing, and verify-email confirmation page all use the same
+  `system-ui, -apple-system, sans-serif` font, `#111` body text,
+  `#b00` error red, and `#111` button as `web/index.html`. A user
+  clicking a magic link in their inbox no longer lands on a visibly
+  different-looking page from the one they signed up on.
+
 ### Fixed
+- **MCP `add_model` writes a `models.py` that boots** (#301): the
+  prior string-match check for "is `from sqlmodel ...` already in
+  this file?" matched the commented-out example block in the starter
+  template, so a fresh project's first `tool_add_model` call produced
+  a `class Foo(SQLModel, ...)` referencing names that were never
+  imported. The dev server's reload then crashed with `NameError:
+  name 'SQLModel' is not defined`. Detection now walks the AST
+  instead — comments don't count, and the tool inserts only the
+  imports the rendered class actually needs (no `UUID` for
+  `per_user=False` tables, no duplicates on the second call). The
+  generated source is compile-checked via `ast.parse` before writing;
+  on a malformed result the tool returns `{"ok": False, ...}` rather
+  than a "success" lie.
 - **Eject CLI now exports consumer tables** (#302): `parbaked eject`
   (and `tool_eject`) autoload `models.py` so the consumer's
   SQLModel-defined tables make it into `schema.sql` and `data/`. The
@@ -18,6 +50,36 @@ promises a CHANGELOG migration recipe for every breaking change.
   `eject()` and silently dropped the consumer's actual data. A broken
   `models.py` now warns instead of crashing the framework-tables
   export.
+- **Starter inline auth errors no longer render `[object Object]`** (#303):
+  FastAPI returns a `422 Unprocessable Content` with an array-shaped
+  `detail` body for pydantic validation failures (e.g. an invalid signup
+  email). The pre-fix signup/login handlers assigned that array straight
+  into `textContent`, stringifying it to the literal `[object Object]`.
+  A small `formatDetail` helper now joins the per-field `.msg` values so
+  the user sees the actual validation copy ("value is not a valid email
+  address: …"). String-shaped `detail` from parbaked's own 400s still
+  renders verbatim.
+- **SPA fallback no longer rewrites `/favicon.ico` (or any static-
+  asset request) to `index.html`** (#304). The fallback that makes
+  `/dashboard/settings` serve the SPA's `index.html` was also catching
+  `/favicon.ico`, `/robots.txt`, `/apple-touch-icon.png`, etc., handing
+  the browser 10KB of HTML labelled `text/html` in place of the asset
+  it asked for. The browser silently failed to render HTML as a
+  favicon — no console error, just a broken tab icon and `favicon.ico
+  → text/html` in the Network tab. The runtime now skips the SPA
+  fallback for any path ending in a non-`.html` file extension; paths
+  with no extension (real client-side routes like `/profile`) still
+  fall back to `index.html`.
+- **`POST /auth/me/email` no longer lies about a verify email in
+  dashboard-only mode** (#305): in no-email mode (neither `resend_key`
+  nor `admin_email` configured) the endpoint used to return
+  `{"status": "verify_sent", ...}` — but no email transport existed, so
+  the verify link only landed on the dev server's stdout, not the
+  user's inbox. The endpoint now refuses with `409 Conflict` and a
+  clear pointer to the admin path (`parbaked users` CLI / direct row
+  edit). Unlike forgot-password, email-change has no honest fallback:
+  the verify-the-new-inbox proof IS the flow. Existing email-mode
+  behaviour is unchanged.
 
 ## [1.3.0a6] — 2026-05-19
 

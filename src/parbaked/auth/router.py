@@ -254,6 +254,15 @@ def _render_reset_form(action_url: str, email: str, error: str | None = None) ->
 # Confirmation pages (admin click-through)
 # ---------------------------------------------------------------------------
 
+# Confirmation pages (verify-email, admin-approve, password-updated,
+# email-change) share the starter's visual tokens — same system-ui font,
+# same ``#111`` body text, same ``#b00`` red — wrapped in the same
+# card-on-``#f6f7f9`` layout as ``_FORM_CSS`` so the inbox-click handoff
+# is visually seamless (#294). ``.ok`` / ``.nope`` keep semantic green /
+# red on the heading itself because these pages are *all* status pages
+# and the colour-as-feedback is the point. The starter ``.err`` red
+# (``#b00``) is reused for ``.nope`` so the two reds match across the
+# kernel surface.
 _PAGE_SHELL = """\
 <!doctype html>
 <html lang="en">
@@ -261,17 +270,24 @@ _PAGE_SHELL = """\
 <meta charset="utf-8">
 <title>{title}</title>
 <style>
-  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-          max-width: 32rem; margin: 4rem auto; padding: 0 1.5rem; color: #1a1a1a; }}
-  h1 {{ font-size: 1.5rem; margin-bottom: 0.5rem; }}
-  p  {{ line-height: 1.5; color: #444; }}
-  .ok    {{ color: #15803d; }}
-  .nope  {{ color: #b91c1c; }}
+  body {{ font-family: system-ui, -apple-system, sans-serif;
+          background: #f6f7f9; color: #111; margin: 0; padding: 0;
+          min-height: 100vh; display: flex; align-items: center;
+          justify-content: center; line-height: 1.5; }}
+  .card {{ background: white; padding: 32px; border-radius: 8px;
+           border: 1px solid #e5e7eb; max-width: 24rem; width: 100%;
+           box-sizing: border-box; }}
+  h1 {{ font-size: 1.5rem; margin: 0 0 0.5rem 0; }}
+  p  {{ margin: 0; color: #555; }}
+  .ok    {{ color: #166534; }}
+  .nope  {{ color: #b00; }}
 </style>
 </head>
 <body>
-  <h1 class="{cls}">{heading}</h1>
-  <p>{body}</p>
+  <div class="card">
+    <h1 class="{cls}">{heading}</h1>
+    <p>{body}</p>
+  </div>
 </body>
 </html>
 """
@@ -678,7 +694,13 @@ def build_auth_router(
             },
             status.HTTP_401_UNAUTHORIZED: _UNAUTHORIZED_RESPONSE,
             status.HTTP_409_CONFLICT: {
-                "description": "Another user already owns this email.",
+                "description": (
+                    "Another user already owns this email, OR the deployment "
+                    "is in dashboard-only / no-email mode and the verify-new-"
+                    "inbox round-trip can't be completed (#305) — the admin "
+                    "must rotate the email via the ``parbaked users`` CLI or "
+                    "by editing the row directly."
+                ),
                 "model": ErrorResponse,
             },
         },
@@ -702,6 +724,20 @@ def build_auth_router(
             change_url_prefix=prefix,
             ip=client_ip(request, config),
         )
+        if outcome is EmailChangeOutcome.email_disabled:
+            # Pre-#305 this path returned ``status: verify_sent`` even
+            # though no transport existed to send the verify-new-inbox
+            # email through. See EmailChangeOutcome.email_disabled for
+            # why there's no honest fallback.
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    "Email change requires email mode; this deployment is "
+                    "running dashboard-only. Ask your admin to rotate the "
+                    "email via the ``parbaked users`` CLI or by editing the "
+                    "row directly."
+                ),
+            )
         if outcome is EmailChangeOutcome.same_email:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,

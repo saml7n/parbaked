@@ -374,3 +374,119 @@ def test_spa_fallback_serves_html_when_no_accept_header(tmp_path: Path) -> None:
         )
         is False
     )
+
+
+# -------------------- SPA fallback static-asset gating (#304) --------------------
+#
+# A browser asking for /favicon.ico, /robots.txt, /apple-touch-icon.png,
+# etc. should get a real 404 when the file is absent — NOT the SPA's
+# index.html body served as text/html. The browser silently fails to
+# render 10KB of HTML as a favicon and the developer sees "favicon.ico
+# served as text/html" in their Network tab with no console error.
+
+
+def test_favicon_returns_404_when_missing_not_index_html(tmp_path: Path) -> None:
+    """``GET /favicon.ico`` against a frontend with no favicon.ico must
+    return 404, not 200 + index.html body (#304). Browsers request
+    /favicon.ico unsolicited on every page load; serving HTML for it is
+    the silent-broken-favicon footgun from the issue repro."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get("/favicon.ico")
+    assert r.status_code == 404
+    assert "SPA root" not in r.text
+
+
+def test_robots_txt_returns_404_when_missing_not_index_html(tmp_path: Path) -> None:
+    """Same shape as favicon — crawlers fetch /robots.txt and getting
+    HTML back makes parbaked look like it's misconfigured."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get("/robots.txt")
+    assert r.status_code == 404
+    assert "SPA root" not in r.text
+    # Content-type must not advertise HTML for what is conventionally a
+    # text/plain asset request.
+    assert "text/html" not in r.headers.get("content-type", "").lower()
+
+
+def test_static_asset_paths_return_404_when_missing(tmp_path: Path) -> None:
+    """The fix is path-extension-based: any non-``.html`` extension is
+    treated as a static-asset request and gets a real 404 if missing.
+    Covers the conventional browser-asset set (#304) plus arbitrary
+    deep paths like ``/static/main.abc123.js`` so the SPA fallback
+    can't hide a missing JS bundle behind the HTML shell."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    for asset_path in (
+        "/favicon.ico",
+        "/apple-touch-icon.png",
+        "/manifest.json",
+        "/robots.txt",
+        "/sitemap.xml",
+        "/logo.svg",
+        "/hero.webp",
+        "/photo.jpg",
+        "/static/main.abc123.js",
+        "/static/styles.css",
+    ):
+        r = client.get(asset_path)
+        assert r.status_code == 404, f"{asset_path} should 404, got {r.status_code}"
+        assert "SPA root" not in r.text, f"{asset_path} leaked index.html"
+
+
+def test_spa_fallback_still_serves_index_for_extensionless_routes(
+    tmp_path: Path,
+) -> None:
+    """The static-asset gate must NOT regress the SPA fallback for
+    real client-side routes (no file extension). React Router /
+    Vue Router rely on this for ``/dashboard``, ``/profile/edit``,
+    etc."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    for spa_path in ("/dashboard", "/profile", "/profile/edit", "/some/deep/route"):
+        r = client.get(spa_path)
+        assert r.status_code == 200, f"{spa_path} should fall back to SPA"
+        assert "SPA root" in r.text, f"{spa_path} did not get index.html"
+
+
+def test_html_extension_still_falls_back_to_spa(tmp_path: Path) -> None:
+    """Paths ending in ``.html`` (e.g. a developer mid-migration with
+    bookmarks pointing at ``/about.html``) should still fall back to
+    the SPA, because the SPA is itself HTML — the fallback isn't lying
+    about the content type."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get("/about.html")
+    assert r.status_code == 200
+    assert "SPA root" in r.text
+
+
+def test_path_looks_like_static_asset_helper(tmp_path: Path) -> None:
+    """Pin the helper's decision table — easier to grep than reading
+    the integration tests above and the cheapest regression net for
+    future asset-type changes."""
+    app = _spa_app(tmp_path)
+    spa_mount = next(r for r in app.routes if getattr(r, "name", None) == "frontend")
+    spa_app = spa_mount.app  # type: ignore[attr-defined]
+    looks = spa_app._path_looks_like_static_asset
+    # Static-asset paths (extension that isn't .html) → True
+    assert looks("favicon.ico") is True
+    assert looks("robots.txt") is True
+    assert looks("apple-touch-icon.png") is True
+    assert looks("manifest.json") is True
+    assert looks("static/main.js") is True
+    assert looks("static/build/main.abc123.js") is True
+    # SPA-route paths (no extension) → False
+    assert looks("") is False
+    assert looks("dashboard") is False
+    assert looks("profile/edit") is False
+    # Path with a dot in a non-final segment but no extension on the
+    # final segment is still a route, not an asset (rare but real:
+    # ``/v1.2/dashboard``).
+    assert looks("v1.2/dashboard") is False
+    # HTML extensions are treated as routes — the SPA itself is HTML.
+    assert looks("about.html") is False
+    assert looks("about.htm") is False
+    # Trailing-dot edge case (``foo.``) — no real extension, treat as route.
+    assert looks("foo.") is False

@@ -24,64 +24,89 @@
   small { color: #888; }
   code { background: #f4f4f4; padding: 0.125rem 0.25rem; border-radius: 3px;
          font-size: 0.85em; }
+  /* Auth tabs — same palette as the rest of the page (#111 / #555 / #eee),
+     just arranged horizontally. The inactive tab is a muted ghost button;
+     the active tab inherits the page's primary text colour and gets an
+     underline so the eye lands on the form below it. */
+  [role="tablist"] { display: flex; gap: 0.25rem; margin: 0 0 1rem;
+                     border-bottom: 1px solid #eee; }
+  [role="tab"] { padding: 0.5rem 1rem; background: transparent;
+                 color: #555; border: 0; border-bottom: 2px solid transparent;
+                 border-radius: 0; font: inherit; cursor: pointer; }
+  [role="tab"][aria-selected="true"] { color: #111; border-bottom-color: #111; }
 </style>
 </head>
 <body>
 <h1>{{APP_NAME}}</h1>
 
-<!-- Anonymous: signup + login -->
+<!-- Anonymous: login (default) + signup behind a tab toggle.
+     The persona here is a returning user, not a fresh visitor — so we
+     default to the login panel and put signup one click away. Tabs use
+     a real ARIA tablist for screen-reader users (#293). -->
 <div id="anon">
-  <h2>Sign up</h2>
-  <!--
-    Every <label> carries an explicit for=<input id> so tapping the label
-    text focuses the input on mobile (and screen readers announce the
-    pairing). Wrapping isn't enough — the implicit association breaks in
-    some assistive-tech stacks. See #241.
-  -->
-  <form id="signup-form">
-    <label for="signup-name">Name</label>
-    <input id="signup-name" name="name" autocomplete="name" required>
-    <label for="signup-email">Email</label>
-    <input id="signup-email" name="email" type="email" autocomplete="email" required>
-    <label for="signup-password">Password</label>
-    <input id="signup-password" name="password" type="password" autocomplete="new-password" minlength="8" required>
-    <button type="submit">Create account</button>
-  </form>
-  <p class="err" id="signup-err"></p>
+  <div role="tablist" aria-label="Authentication">
+    <button role="tab" id="tab-login" aria-controls="panel-login"
+            aria-selected="true" type="button">Log in</button>
+    <button role="tab" id="tab-signup" aria-controls="panel-signup"
+            aria-selected="false" type="button">Sign up</button>
+  </div>
 
-  <hr>
+  <!-- Login panel: visible by default. Same persona reasoning as Gmail /
+       Notion / Linear / GitHub — most arrivals at "/" are returning users. -->
+  <section role="tabpanel" id="panel-login" aria-labelledby="tab-login">
+    <form id="login-form">
+      <!--
+        Every <label> carries an explicit for=<input id> so tapping the
+        label text focuses the input on mobile (and screen readers
+        announce the pairing). Wrapping isn't enough — the implicit
+        association breaks in some assistive-tech stacks. See #241.
 
-  <h2>Log in</h2>
-  <form id="login-form">
-    <!--
-      Login email uses autocomplete="username" per the WHATWG spec, even
-      when the field is type="email" — password managers key off
-      "username" to match a stored credential to the password field
-      below. Using "email" here breaks 1Password / Bitwarden auto-fill.
-    -->
-    <label for="login-email">Email</label>
-    <input id="login-email" name="email" type="email" autocomplete="username" required>
-    <label for="login-password">Password</label>
-    <input id="login-password" name="password" type="password" autocomplete="current-password" required>
-    <button type="submit">Sign in</button>
-  </form>
-  <p class="err" id="login-err"></p>
-  <p style="font-size: 0.875rem; margin-top: 0.5rem;">
-    <a href="#" id="forgot-link">Forgot password?</a>
-  </p>
+        Login email uses autocomplete="username" per the WHATWG spec, even
+        when the field is type="email" — password managers key off
+        "username" to match a stored credential to the password field
+        below. Using "email" here breaks 1Password / Bitwarden auto-fill.
+      -->
+      <label for="login-email">Email</label>
+      <input id="login-email" name="email" type="email" autocomplete="username" required>
+      <label for="login-password">Password</label>
+      <input id="login-password" name="password" type="password" autocomplete="current-password" required>
+      <button type="submit">Sign in</button>
+    </form>
+    <p class="err" id="login-err"></p>
+    <p style="font-size: 0.875rem; margin-top: 0.5rem;">
+      <a href="#" id="forgot-link">Forgot password?</a>
+    </p>
 
-  <!-- Inline forgot-password form: revealed when the link above is clicked.
-       POSTs to /auth/forgot-password which mails a reset link in email
-       mode and silently no-ops in no-email mode (#74). The endpoint
-       always 202s (no enumeration); the response body's email_enabled
-       flag tells us which copy to show below. -->
-  <form id="forgot-form" class="hidden" style="margin-top: 0.5rem;">
-    <label for="forgot-email">Email for password reset</label>
-    <input id="forgot-email" name="email" type="email" required>
-    <button type="submit">Send reset link</button>
-  </form>
-  <p class="err" id="forgot-err"></p>
-  <p id="forgot-ok" class="hidden" style="font-size: 0.875rem; color: #555;"></p>
+    <!-- Inline forgot-password form: revealed when the link above is clicked.
+         POSTs to /auth/forgot-password which mails a reset link in email
+         mode and silently no-ops in no-email mode (#74). The endpoint
+         always 202s (no enumeration); the response body's email_enabled
+         flag tells us which copy to show below. -->
+    <form id="forgot-form" class="hidden" style="margin-top: 0.5rem;">
+      <label for="forgot-email">Email for password reset</label>
+      <input id="forgot-email" name="email" type="email" required>
+      <button type="submit">Send reset link</button>
+    </form>
+    <p class="err" id="forgot-err"></p>
+    <p id="forgot-ok" class="hidden" style="font-size: 0.875rem; color: #555;"></p>
+  </section>
+
+  <!-- Signup panel: hidden by default. aria-hidden + the .hidden class
+       keep it out of both the visual layout and the accessibility tree
+       until the user clicks the Sign up tab. -->
+  <section role="tabpanel" id="panel-signup" aria-labelledby="tab-signup"
+           aria-hidden="true" class="hidden">
+    <form id="signup-form">
+      <label for="signup-name">Name</label>
+      <input id="signup-name" name="name" autocomplete="name" required>
+      <label for="signup-email">Email</label>
+      <input id="signup-email" name="email" type="email" autocomplete="email" required>
+      <label for="signup-password">Password</label>
+      <input id="signup-password" name="password" type="password" autocomplete="new-password" minlength="8" required>
+      <button type="submit">Create account</button>
+    </form>
+    <p class="err" id="signup-err"></p>
+  </section>
 </div>
 
 <!-- Pending: signup succeeded, awaiting admin approval.
@@ -123,6 +148,43 @@ const show = (id) => {
   for (const el of ['anon', 'pending', 'me']) $(el).classList.add('hidden');
   $(id).classList.remove('hidden');
 };
+
+// Normalise a FastAPI/parbaked error body's `detail` into renderable copy.
+// Two shapes flow through here:
+//   - parbaked's own 400s (`auth/router.py`) return `{"detail": "<string>"}`
+//     — render verbatim.
+//   - FastAPI/pydantic 422s return `{"detail": [{loc, msg, type, ...}, ...]}`
+//     — join the `msg` fields so the inline error reads like a real
+//     validation message ("value is not a valid email address: …") instead
+//     of the literal "[object Object]" you get from `String(arr)` (#303).
+// Fallback to JSON.stringify so an unknown shape still surfaces *something*
+// useful in DevTools rather than a silent empty `<p>`.
+const formatDetail = (detail, fallback) => {
+  if (detail == null) return fallback;
+  if (typeof detail === 'string') return detail;
+  if (Array.isArray(detail)) {
+    return detail
+      .map((e) => (e && typeof e === 'object' && e.msg) ? e.msg : JSON.stringify(e))
+      .join('; ');
+  }
+  return JSON.stringify(detail);
+};
+
+// Auth tab toggle: login is the default; clicking a tab swaps which
+// panel is visible and updates aria-selected / aria-hidden so screen
+// readers stay in sync. Plain DOM API, no framework (#293).
+const showAuthTab = (which) => {
+  const tabs = { login: 'tab-login', signup: 'tab-signup' };
+  const panels = { login: 'panel-login', signup: 'panel-signup' };
+  for (const key of ['login', 'signup']) {
+    const active = key === which;
+    $(tabs[key]).setAttribute('aria-selected', active ? 'true' : 'false');
+    $(panels[key]).setAttribute('aria-hidden', active ? 'false' : 'true');
+    $(panels[key]).classList.toggle('hidden', !active);
+  }
+};
+$('tab-login').addEventListener('click', () => showAuthTab('login'));
+$('tab-signup').addEventListener('click', () => showAuthTab('signup'));
 
 async function refresh() {
   const token = localStorage.getItem('parbaked_token');
@@ -167,8 +229,10 @@ $('signup-form').addEventListener('submit', async (e) => {
     // and bail rather than throwing. Duplicate emails no longer return
     // 409 (#179: no enumeration) — they hit the 201 branch above and
     // see the same "check your inbox" copy as a fresh signup.
+    // 422s carry an array-shaped `detail` (FastAPI/pydantic) — `formatDetail`
+    // joins the per-field messages so we never render literal "[object Object]" (#303).
     let detail = 'Signup failed';
-    try { detail = (await r.json()).detail || detail; } catch (_) { /* non-JSON body */ }
+    try { detail = formatDetail((await r.json()).detail, detail); } catch (_) { /* non-JSON body */ }
     $('signup-err').textContent = detail;
   } catch (_) {
     $('signup-err').textContent = 'Signup failed';
@@ -193,8 +257,10 @@ $('login-form').addEventListener('submit', async (e) => {
     // Show the server's message inline; do NOT throw — an unhandled
     // rejection here would print a red [ERROR] in DevTools console.
     if (!r.ok) {
+      // 422s carry an array-shaped `detail` (FastAPI/pydantic) — normalise
+      // through `formatDetail` so we never render "[object Object]" (#303).
       let detail = 'Login failed';
-      try { detail = (await r.json()).detail || detail; } catch (_) { /* non-JSON body */ }
+      try { detail = formatDetail((await r.json()).detail, detail); } catch (_) { /* non-JSON body */ }
       $('login-err').textContent = detail;
       return;
     }
