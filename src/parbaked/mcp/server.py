@@ -68,7 +68,8 @@ def tool_scaffold(name: str, parent: str = ".") -> dict[str, Any]:
     """
     import typer as _typer
 
-    from parbaked.cli.main import _scaffold_into, _validate_app_name
+    from parbaked.cli.main import _validate_app_name
+    from parbaked.operations.scaffold import scaffold_project
 
     try:
         _validate_app_name(name)
@@ -90,10 +91,10 @@ def tool_scaffold(name: str, parent: str = ".") -> dict[str, Any]:
         }
 
     target.mkdir(parents=True)
-    # Shared with the CLI ``new`` command (#188 item 3) — one implementation
-    # of the rename map / .tpl stripping / template render lives in
-    # cli/main.py:_scaffold_into.
-    _scaffold_into(target, name)
+    # Shared with the CLI ``new`` command (#188 item 3, #228) — one
+    # implementation of the rename map / .tpl stripping / template render
+    # lives in ``parbaked.operations.scaffold.scaffold_project``.
+    scaffold_project(target, name)
 
     return {
         "ok": True,
