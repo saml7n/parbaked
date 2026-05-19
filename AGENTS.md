@@ -349,6 +349,8 @@ This is the **only** thing you should import:
 | `UserStatus` | `parbaked` | Enum: `pending` / `active` / `rejected`. |
 | `eject` | `parbaked` | Off-boarding operation. Writes `parbaked-export/` (schema.sql + CSVs + Dockerfile + fly.toml + .env.example + MANIFEST.md). Callable from Python, MCP, or scheduled jobs — `parbaked eject` is the CLI wrapper. |
 | `BackgroundTasks` | `parbaked` | Re-exported `fastapi.BackgroundTasks` for fire-and-forget side effects from route handlers (#274). See "Background work" above. |
+| `webhook` | `parbaked` | Decorator for HMAC-verified service-to-service callback handlers (GitHub, Stripe, Twilio, ...). See "Receiving webhooks" above. |
+| `verify_hmac` | `parbaked` | Helper exposing the constant-time HMAC verification used by `webhook` — for callers that want the check without the decorator wrapping. |
 | `ConsoleEmail` | `parbaked.email` | Dev — prints to stdout. The default. |
 | `ResendEmail` | `parbaked.email` | Prod — Resend HTTP API. Auto-selected when `PARBAKED_RESEND_KEY` is set. |
 | `EmailTransport` | `parbaked.email` | Protocol — implement for a different provider. |
