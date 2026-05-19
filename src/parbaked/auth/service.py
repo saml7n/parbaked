@@ -14,6 +14,7 @@ exceptions just carry the status / detail consistently across surfaces.
 
 from __future__ import annotations
 
+import enum
 import logging
 from datetime import UTC, datetime
 
@@ -24,7 +25,12 @@ from sqlmodel import Session, select
 
 from parbaked.auth.models import User, UserStatus
 from parbaked.auth.passwords import hash_password
-from parbaked.auth.tokens import create_verify_token
+from parbaked.auth.tokens import (
+    InvalidVerifyToken,
+    create_approval_token,
+    create_verify_token,
+    verify_verify_token,
+)
 from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailMessage, EmailTransport
 from parbaked.email.templates import Templates
@@ -339,3 +345,81 @@ def signup_user(
     # False, duplicate → True). The real outcome is in the audit event
     # above + the warning log.
     return user, user.status, config.email_enabled
+
+
+class VerifyOutcome(enum.StrEnum):
+    """Result of :func:`verify_email` — what page/response the caller should render.
+
+    The orchestration lives in the service; HTML rendering / JSON
+    formatting is the caller's job. Each variant maps 1:1 to the
+    branches the old route handler emitted directly.
+    """
+
+    invalid_token = "invalid_token"
+    user_not_found = "user_not_found"
+    already_verified = "already_verified"
+    verified = "verified"
+
+
+def verify_email(
+    token: str,
+    *,
+    session: Session,
+    config: ParbakedConfig,
+    email_transport: EmailTransport,
+    templates: Templates,
+    hooks: Hooks,
+    approval_url_prefix: str,
+    ip: str | None = None,
+) -> tuple[VerifyOutcome, User | None]:
+    """Verify a signup-token. Returns ``(outcome, user)``.
+
+    ``user`` is the User row on the ``already_verified`` and
+    ``verified`` outcomes (so callers can name them in the response
+    page), and ``None`` on the failure outcomes.
+
+    On a fresh verification, the user's ``email_verified_at`` is set
+    and the admin is notified out-of-band via the approval-request
+    email (#130). Tokens that don't decode, don't match a live user,
+    or were already burned each have a distinct outcome so the caller
+    can render the right message — but no flow leaks "this email is
+    registered" because callers funnel both invalid_token and
+    user_not_found into the same generic error UX.
+    """
+    try:
+        user_id = verify_verify_token(token, config)
+    except InvalidVerifyToken as exc:
+        logger.info("verify rejected: %s", exc)
+        log_event(
+            "verify.fail",
+            ip=ip,
+            success=False,
+            extra={"reason": "invalid_token", "detail": str(exc)},
+        )
+        return VerifyOutcome.invalid_token, None
+
+    user = session.get(User, user_id)
+    if user is None:
+        return VerifyOutcome.user_not_found, None
+    if user.email_verified_at is not None:
+        return VerifyOutcome.already_verified, user
+
+    user.email_verified_at = datetime.now(UTC)
+    session.add(user)
+    session.commit()
+    session.refresh(user)
+
+    # Now that we've proven the email is real, notify the admin.
+    if config.admin_email:
+        approve = create_approval_token(user.id, "approve", config)
+        reject = create_approval_token(user.id, "reject", config)
+        approve_url = f"{config.app_url.rstrip('/')}{approval_url_prefix}/approve/{approve}"
+        reject_url = f"{config.app_url.rstrip('/')}{approval_url_prefix}/reject/{reject}"
+        safe_send(
+            email_transport,
+            templates.admin_approval_request(user, approve_url, reject_url, config),
+        )
+
+    log_event("verify", user_id=str(user.id), email=user.email, ip=ip)
+    hooks.fire("verify", user)
+    return VerifyOutcome.verified, user

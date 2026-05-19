@@ -19,7 +19,8 @@ from sqlmodel import Session, SQLModel
 from parbaked import ParbakedConfig
 from parbaked.app import Parbaked
 from parbaked.auth.models import User, UserStatus
-from parbaked.auth.service import signup_user
+from parbaked.auth.service import VerifyOutcome, signup_user, verify_email
+from parbaked.auth.tokens import create_verify_token
 from parbaked.email import ConsoleEmail
 from parbaked.email.templates import Templates
 from parbaked.hooks import Hooks
@@ -167,3 +168,78 @@ def test_signup_user_in_no_email_mode_marks_verified_and_reports_email_sent_fals
 
     assert email_sent is False
     assert user.email_verified_at is not None  # auto-verified in no-email mode
+
+
+# -------------------- verify_email --------------------
+
+
+def test_verify_email_marks_user_verified_and_fires_hook(pb) -> None:
+    instance, config = pb
+    fired = []
+    hooks = Hooks(on_verify=lambda u: fired.append(u.email))
+
+    with Session(instance.engine) as s:
+        user, _, _ = signup_user(
+            "v@example.com", "V", "correcthorsebatterystaple",
+            session=s, config=config, email_transport=instance.email,
+            templates=Templates(), hooks=Hooks(),
+            background_tasks=BackgroundTasks(),
+            verify_url_prefix="/auth",
+        )
+        user_id = user.id
+
+    token = create_verify_token(user_id, config)
+    with Session(instance.engine) as s:
+        outcome, returned_user = verify_email(
+            token,
+            session=s, config=config, email_transport=instance.email,
+            templates=Templates(), hooks=hooks,
+            approval_url_prefix="/auth",
+        )
+
+    assert outcome is VerifyOutcome.verified
+    assert returned_user is not None
+    assert fired == ["v@example.com"]
+
+    with Session(instance.engine) as s:
+        u = s.get(User, user_id)
+        assert u.email_verified_at is not None
+
+
+def test_verify_email_already_verified_is_idempotent(pb) -> None:
+    instance, config = pb
+    with Session(instance.engine) as s:
+        user, _, _ = signup_user(
+            "v2@example.com", "V", "correcthorsebatterystaple",
+            session=s, config=config, email_transport=instance.email,
+            templates=Templates(), hooks=Hooks(),
+            background_tasks=BackgroundTasks(),
+            verify_url_prefix="/auth",
+        )
+        user_id = user.id
+
+    token = create_verify_token(user_id, config)
+    with Session(instance.engine) as s:
+        verify_email(
+            token, session=s, config=config, email_transport=instance.email,
+            templates=Templates(), hooks=Hooks(), approval_url_prefix="/auth",
+        )
+    with Session(instance.engine) as s:
+        outcome, returned_user = verify_email(
+            token, session=s, config=config, email_transport=instance.email,
+            templates=Templates(), hooks=Hooks(), approval_url_prefix="/auth",
+        )
+    assert outcome is VerifyOutcome.already_verified
+    assert returned_user is not None
+
+
+def test_verify_email_invalid_token_returns_outcome(pb) -> None:
+    instance, config = pb
+    with Session(instance.engine) as s:
+        outcome, returned_user = verify_email(
+            "not-a-real-token",
+            session=s, config=config, email_transport=instance.email,
+            templates=Templates(), hooks=Hooks(), approval_url_prefix="/auth",
+        )
+    assert outcome is VerifyOutcome.invalid_token
+    assert returned_user is None

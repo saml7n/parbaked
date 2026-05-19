@@ -31,16 +31,20 @@ from parbaked.auth.deps import make_current_user
 from parbaked.auth.jwt import create_jwt
 from parbaked.auth.models import User, UserStatus
 from parbaked.auth.passwords import hash_password, verify_password
-from parbaked.auth.service import approve_user, reject_user, safe_send, signup_user
+from parbaked.auth.service import (
+    VerifyOutcome,
+    approve_user,
+    reject_user,
+    safe_send,
+    signup_user,
+    verify_email,
+)
 from parbaked.auth.tokens import (
     InvalidApprovalToken,
     InvalidPasswordResetToken,
-    InvalidVerifyToken,
-    create_approval_token,
     create_password_reset_token,
     verify_approval_token,
     verify_password_reset_token,
-    verify_verify_token,
 )
 from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailTransport
@@ -430,48 +434,26 @@ def build_auth_router(
         token: str,
         session: Session = Depends(get_session),
     ) -> HTMLResponse:
-        try:
-            user_id = verify_verify_token(token, config)
-        except InvalidVerifyToken as exc:
-            logger.info("verify rejected: %s", exc)
-            log_event(
-                "verify.fail",
-                ip=client_ip(request, config),
-                success=False,
-                extra={"reason": "invalid_token", "detail": str(exc)},
-            )
+        outcome, user = verify_email(
+            token,
+            session=session, config=config, email_transport=email,
+            templates=templates, hooks=hooks,
+            approval_url_prefix=prefix,
+            ip=client_ip(request, config),
+        )
+        if outcome is VerifyOutcome.invalid_token:
             return _err_page(
                 "Link invalid or expired",
                 "Sign up again to receive a fresh verification link.",
                 status_code=400,
             )
-
-        user = session.get(User, user_id)
-        if user is None:
+        if outcome is VerifyOutcome.user_not_found:
             return _err_page("User no longer exists", "The signup may have been deleted.", 404)
-        if user.email_verified_at is not None:
+        assert user is not None  # type narrow — verified / already_verified
+        if outcome is VerifyOutcome.already_verified:
             return _ok_page(
                 "Already verified", f"{user.email} is already verified — awaiting approval."
             )
-
-        user.email_verified_at = datetime.now(UTC)
-        session.add(user)
-        session.commit()
-        session.refresh(user)
-
-        # Now that we've proven the email is real, notify the admin.
-        if config.admin_email:
-            approve = create_approval_token(user.id, "approve", config)
-            reject = create_approval_token(user.id, "reject", config)
-            approve_url = f"{config.app_url.rstrip('/')}{prefix}/approve/{approve}"
-            reject_url = f"{config.app_url.rstrip('/')}{prefix}/reject/{reject}"
-            safe_send(
-                email,
-                templates.admin_approval_request(user, approve_url, reject_url, config),
-            )
-
-        log_event("verify", user_id=str(user.id), email=user.email, ip=client_ip(request, config))
-        hooks.fire("verify", user)
         return _ok_page(
             "Email verified",
             f"Thanks, {user.name}. {user.email} is confirmed — an admin will "
