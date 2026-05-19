@@ -144,11 +144,19 @@ def test_new_routes_directory_ships_example_stub(tmp_path: Path) -> None:
 
 
 def test_new_models_py_is_empty_with_guidance(tmp_path: Path) -> None:
-    """models.py ships as a one-line docstring + a commented-out
-    example. Commented code (vs. a docstring example) is faster to
-    copy/paste in any editor: select the lines, hit the uncomment
-    keybind, edit. Premature schema is still worse than empty, so
-    nothing executes at boot."""
+    """models.py ships as a docstring + a commented-out example.
+    Commented code (vs. a docstring example) is faster to copy/paste
+    in any editor: select the lines, hit the uncomment keybind, edit.
+    Premature schema is still worse than empty, so nothing executes
+    at boot.
+
+    The docstring also states the user-extension convention up front
+    (#361): parbaked owns the ``users`` table, and per-user data
+    belongs in a related table keyed on ``users.id``. Without this,
+    a dev landing in ``models.py`` first wouldn't know the rule
+    (it was documented only at AGENTS.md "Wiring a per-user table")
+    and might try to edit the vendored ``User`` model or drop
+    parbaked thinking it didn't support custom user data."""
     result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install"])
     assert result.exit_code == 0, result.output
     body = (tmp_path / "myapp" / "models.py").read_text()
@@ -170,11 +178,30 @@ def test_new_models_py_is_empty_with_guidance(tmp_path: Path) -> None:
     assert "# class Note(SQLModel, table=True):" in body
     assert "# from sqlmodel import Field, SQLModel" in body
     assert 'foreign_key="users.id"' in body
-    # Make sure the previous docstring-only example shape is gone — the
-    # old file embedded the class definition inside a docstring literal,
-    # which is harder to uncomment than commented source lines.
-    assert docstring.count("\n") < 2, (
-        "docstring should be a single-line pointer, not an embedded example"
+    # #361: the user-extension convention is stated inline in the
+    # docstring — not just at AGENTS.md "Wiring a per-user table".
+    # A dev who lands in models.py first must see the rule without
+    # leaving the file. Pin both the "owns the users table" framing
+    # and the "don't try to extend" phrasing so a future rewrite
+    # can't soften it into a vague aside.
+    assert "owns the ``users`` table" in docstring, docstring
+    assert "don't try to extend" in docstring, docstring
+    # And the commented example carries an inline pointer to the
+    # related-to-users pattern *above* the user_id FK line — that's
+    # the moment a reader pauses on the FK and wants to know "why
+    # not just add a column to users?".
+    assert "Related-to-users pattern" in body, body
+    # The pointer must sit *above* the user_id line, not below it —
+    # readers scan top-down and the FK is the trigger for the question.
+    body_lines = body.splitlines()
+    pattern_idx = next(
+        i for i, line in enumerate(body_lines) if "Related-to-users pattern" in line
+    )
+    user_id_idx = next(
+        i for i, line in enumerate(body_lines) if "user_id: UUID" in line
+    )
+    assert pattern_idx < user_id_idx, (
+        "Pattern comment must sit above the user_id FK line, not below it"
     )
 
 
