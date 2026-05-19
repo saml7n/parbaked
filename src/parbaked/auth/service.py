@@ -785,6 +785,7 @@ def complete_password_reset(
 
 def admin_signin_request(
     submitted_email: str | None,
+    session: Session,
     *,
     config: ParbakedConfig,
     email_transport: EmailTransport,
@@ -805,6 +806,10 @@ def admin_signin_request(
     Only a matching address ever triggers a token mint + email send.
     The configured admin email is the *only* destination; we never mail
     whatever the operator typed in.
+
+    ``session`` is threaded through to :func:`create_admin_signin_token`
+    so the minted token embeds the current per-admin signin nonce — see
+    #205 and the model docstring for the one-shot mechanics.
     """
     submitted = (submitted_email or "").strip().lower()
     expected = (
@@ -812,7 +817,7 @@ def admin_signin_request(
     )
     matched = bool(expected) and _secrets.compare_digest(submitted, expected)
     if matched:
-        token = create_admin_signin_token(config)
+        token = create_admin_signin_token(config, session)
         signin_url = f"{config.app_url.rstrip('/')}{signin_url_prefix}/signin/{token}"
         # ``safe_send`` returns False when the transport raises (Resend
         # 403, bad key, network blip). Thread that result into the audit

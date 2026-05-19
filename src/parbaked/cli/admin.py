@@ -70,10 +70,18 @@ def signin() -> None:
       path; there is no shadow password.
 
     The token uses the configured secret so it's verifiable by the
-    running app without any additional state.
+    running app without any additional state. It also embeds the
+    current per-admin signin nonce from the project's DB (#205); the
+    first verify of the printed URL rotates that nonce, invalidating
+    the URL for any future replay. Re-running ``parbaked admin
+    signin`` mints a fresh URL bound to the same nonce — outstanding
+    URLs minted earlier this session still work UNTIL one of them is
+    used, at which point all peers are invalidated together.
     """
+    from sqlmodel import Session
+
     from parbaked.auth.tokens import create_admin_signin_token
-    from parbaked.cli._db import load_config
+    from parbaked.cli._db import load_config, open_engine
 
     config = load_config()
     if not config.effective_approval_secret():
@@ -84,7 +92,9 @@ def signin() -> None:
         )
         raise typer.Exit(1)
 
-    token = create_admin_signin_token(config)
+    engine = open_engine()
+    with Session(engine) as session:
+        token = create_admin_signin_token(config, session)
     base = config.app_url.rstrip("/")
     url = f"{base}/auth/admin/signin/{token}"
     info("One-time admin sign-in URL (valid 15 minutes):")

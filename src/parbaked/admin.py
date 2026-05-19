@@ -405,6 +405,7 @@ def build_admin_router(
         csrf_token: str = Form(..., alias="_csrf"),
         password: str | None = Form(default=None),
         email_addr: str | None = Form(default=None, alias="email"),
+        session: Session = Depends(get_session),
     ) -> Response:
         _check_csrf(request, csrf_token)
         ip = client_ip(request, config)
@@ -419,7 +420,7 @@ def build_admin_router(
             # matched-flag returned by the service is for the audit
             # log; we deliberately don't surface it in the response.
             admin_signin_request(
-                email_addr,
+                email_addr, session,
                 config=config, email_transport=email, templates=templates,
                 signin_url_prefix=prefix, ip=ip,
             )
@@ -461,7 +462,11 @@ def build_admin_router(
         return response
 
     @router.get("/signin/{token}")
-    def signin(request: Request, token: str) -> Response:
+    def signin(
+        request: Request,
+        token: str,
+        session: Session = Depends(get_session),
+    ) -> Response:
         """Land the admin from an emailed magic link (#130).
 
         Verifies the audience-scoped token, sets the admin session
@@ -469,10 +474,15 @@ def build_admin_router(
         but only minted by the email-mode login submit (and by the
         ``parbaked admin signin`` break-glass CLI). A stale or forged
         link bounces back to the login form with an explanation.
+
+        The verify rotates the per-admin signin nonce on success (#205),
+        burning the just-used token and any peers. A second click of
+        the same URL lands here again, fails the nonce check, and gets
+        the same "invalid or expired" page.
         """
         ip = client_ip(request, config)
         try:
-            verify_admin_signin_token(token, config)
+            verify_admin_signin_token(token, config, session)
         except InvalidAdminSigninToken as exc:
             log_event(
                 "admin.signin.fail",

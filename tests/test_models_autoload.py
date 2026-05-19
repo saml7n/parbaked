@@ -27,7 +27,11 @@ from parbaked.email import ConsoleEmail
 # the SQLAlchemy global registry). Strip leaked tables on entry AND
 # exit so each test sees a clean slate; #181's loud-error path makes
 # stale registrations crash a re-import of the same class name.
-_PARBAKED_TABLES = {"users", "_parbaked_schema_version"}
+_PARBAKED_TABLES = {
+    "users",
+    "_parbaked_schema_version",
+    "_parbaked_admin_signin_nonce",
+}
 
 
 def _clear_consumer_tables() -> None:
