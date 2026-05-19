@@ -273,6 +273,22 @@ def _kernel_project(tmp_path):
     (tmp_path / "routes").mkdir(exist_ok=True)
 
 
+def _onboard(tmp_path, fly_app_name: str = "demo-abcde") -> None:
+    """Seed ``.parbaked/deploy.json`` so ``already_onboarded()`` returns True.
+
+    #193 added an onboarding-state precondition to ``logs`` /
+    ``push-secrets`` / ``destroy`` (and tightened the existing one on
+    ``deploy``). Tests that exercise the post-onboarding happy paths
+    need to seed the state file so the precondition doesn't short-circuit.
+    """
+    import json as _json
+
+    (tmp_path / ".parbaked").mkdir(exist_ok=True)
+    (tmp_path / ".parbaked" / "deploy.json").write_text(
+        _json.dumps({"fly_app_name": fly_app_name})
+    )
+
+
 def test_dev_injects_app_url_with_default_port(runner, tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
@@ -608,10 +624,71 @@ def test_deploy_works_with_user_owned_files(runner, tmp_path, monkeypatch) -> No
     assert "parbaked init" not in result.output
 
 
+# -------------------- deploy: friendly errors for parbaked.toml issues (#193) --------------------
+#
+# Both ``ParbakedConfig()`` (unknown keys) and ``generate()``
+# (``frontend.source_dir`` outside project root, #121) raise ``ValueError``
+# with a friendly message body. Without the catch in ``ops.deploy()``,
+# typer / Python prints the raw traceback and the friendly text gets
+# buried under stack frames. Pin: the user sees a typer-style "✗" error
+# and no Python traceback.
+
+
+def test_deploy_friendly_error_when_frontend_source_dir_escapes_root(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """``frontend.source_dir = "../foo"`` is a monorepo layout that
+    ``parbaked.cli.deploy_gen._validate_frontend_inside_project_root``
+    rejects with a ValueError (#121). ``ops.deploy()`` must catch that
+    and surface it as a typer-style error — not a Python traceback (#193).
+
+    Mocks the wizard's onboarding state so the precondition passes,
+    so the test exercises the ``generate()`` validation path."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text(
+        'app_name = "demo"\n'
+        "\n"
+        "[frontend]\n"
+        'source_dir = "../web"\n'
+    )
+    _onboard(tmp_path, fly_app_name="demo-xyzab")
+    fly_called: dict = {"count": 0}
+
+    def fake_run(cmd, env=None, check=False, stdin=None):
+        if cmd[:1] == ["fly"]:
+            fly_called["count"] += 1
+        class _R:
+            returncode = 0
+            stdout = "[]"
+            stderr = ""
+        return _R()
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
+         patch("parbaked.cli.deploy_gen.subprocess.run", side_effect=fake_run), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(app, ["deploy"])
+
+    assert result.exit_code == 1
+    # Friendly typer-style error — the ✗ prefix is the project's house style.
+    assert "✗" in result.output
+    # The message body from deploy_gen makes it to stderr (CliRunner mixes).
+    assert "source_dir" in result.output
+    assert "outside the project root" in result.output
+    # And critically: no Python traceback. The whole point of the wrap is
+    # to keep the friendly message above the fold rather than buried.
+    assert "Traceback" not in result.output
+    assert "raise ValueError" not in result.output
+    # Must NOT have shelled out to ``fly deploy`` — the validation fires
+    # inside ``generate()`` before any fly invocation.
+    assert fly_called["count"] == 0
+
+
 # -------------------- logs --------------------
 
 
-def test_logs_invokes_fly_logs(runner) -> None:
+def test_logs_invokes_fly_logs(runner, tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    _onboard(tmp_path)
     captured: dict = {}
 
     def fake_run(cmd, env=None, check=False, stdin=None):
@@ -627,10 +704,35 @@ def test_logs_invokes_fly_logs(runner) -> None:
     assert captured["cmd"] == ["fly", "logs"]
 
 
+def test_logs_errors_without_onboarding(runner, tmp_path, monkeypatch) -> None:
+    """#193: before ``parbaked init`` there's no fly app — ``parbaked logs``
+    must point at ``parbaked init`` instead of falling through to fly's
+    cryptic "no app specified" error. And it must NOT shell out to fly."""
+    monkeypatch.chdir(tmp_path)
+    fly_called: dict = {"count": 0}
+
+    def fake_run(cmd, env=None, check=False, stdin=None):
+        if cmd[:1] == ["fly"]:
+            fly_called["count"] += 1
+        class _R:
+            returncode = 0
+        return _R()
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(app, ["logs"])
+    assert result.exit_code == 1
+    assert "parbaked init" in result.output
+    assert "first" in result.output
+    assert fly_called["count"] == 0
+
+
 # -------------------- push-secrets (#150 rename of `secrets`) --------------------
 
 
-def test_push_secrets_errors_when_env_file_missing(runner, tmp_path: Path) -> None:
+def test_push_secrets_errors_when_env_file_missing(runner, tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    _onboard(tmp_path)
     nope = tmp_path / "no.env"
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"):
         result = runner.invoke(app, ["push-secrets", "--env-file", str(nope)])
@@ -638,7 +740,11 @@ def test_push_secrets_errors_when_env_file_missing(runner, tmp_path: Path) -> No
     assert "not found" in result.output
 
 
-def test_push_secrets_pipes_env_file_to_fly_secrets_import(runner, tmp_path: Path) -> None:
+def test_push_secrets_pipes_env_file_to_fly_secrets_import(
+    runner, tmp_path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _onboard(tmp_path)
     env = tmp_path / ".env"
     env.write_text("PARBAKED_RESEND_KEY=re_xxx\nPARBAKED_ADMIN_PASSWORD=secret\n")
     captured: dict = {}
@@ -668,6 +774,30 @@ def test_push_secrets_errors_when_fly_missing(runner, tmp_path: Path) -> None:
     assert "fly not found" in result.output
 
 
+def test_push_secrets_errors_without_onboarding(runner, tmp_path, monkeypatch) -> None:
+    """#193: before ``parbaked init`` there's no fly app to push secrets
+    to — point at the right next command instead of letting fly error
+    with "no app specified". Must NOT shell out to fly."""
+    monkeypatch.chdir(tmp_path)
+    env = tmp_path / ".env"
+    env.write_text("PARBAKED_RESEND_KEY=re_xxx\n")
+    fly_called: dict = {"count": 0}
+
+    def fake_run(cmd, env=None, check=False, stdin=None):
+        if cmd[:1] == ["fly"]:
+            fly_called["count"] += 1
+        class _R:
+            returncode = 0
+        return _R()
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(app, ["push-secrets", "--env-file", str(env)])
+    assert result.exit_code == 1
+    assert "parbaked init" in result.output
+    assert fly_called["count"] == 0
+
+
 def test_push_secrets_help_lists_command(runner) -> None:
     """The new verb-first command must be discoverable via ``--help``."""
     result = runner.invoke(app, ["push-secrets", "--help"])
@@ -677,12 +807,14 @@ def test_push_secrets_help_lists_command(runner) -> None:
 
 
 def test_secrets_alias_still_works_with_deprecation_notice(
-    runner, tmp_path: Path
+    runner, tmp_path: Path, monkeypatch
 ) -> None:
     """#150: ``parbaked secrets`` is kept as a hidden alias that prints
     a deprecation notice on stderr and forwards to push-secrets, so any
     tutorial / script using the old name keeps working for one release.
     """
+    monkeypatch.chdir(tmp_path)
+    _onboard(tmp_path)
     env = tmp_path / ".env"
     env.write_text("PARBAKED_RESEND_KEY=re_xxx\n")
     captured: dict = {}

@@ -7,6 +7,7 @@ The last lifecycle command. Pins:
 - bad confirmation refuses + leaves things untouched
 - missing fly CLI surfaces the install hint
 - empty project + no --app errors cleanly
+- (#193) onboarding-state precondition when no ``--app`` flag is passed
 """
 
 from __future__ import annotations
@@ -39,6 +40,20 @@ def _capture_run(captured: dict):
     return fake_run
 
 
+def _onboard(tmp_path: Path, fly_app_name: str = "onboarded-app") -> None:
+    """Seed ``.parbaked/deploy.json`` so ``already_onboarded()`` returns True.
+
+    #193 added an onboarding-state precondition to ``parbaked destroy``
+    (when no ``--app`` flag is passed). Tests for the existing happy
+    paths / confirmation gate / fly-failure behaviour seed the state
+    file so the precondition doesn't short-circuit them.
+    """
+    (tmp_path / ".parbaked").mkdir(exist_ok=True)
+    (tmp_path / ".parbaked" / "deploy.json").write_text(
+        json.dumps({"fly_app_name": fly_app_name})
+    )
+
+
 # -------------------- happy paths --------------------
 
 
@@ -61,11 +76,23 @@ def test_destroy_reads_app_name_from_deploy_state(tmp_path: Path) -> None:
 
 
 def test_destroy_falls_back_to_parbaked_toml(tmp_path: Path) -> None:
-    """No deploy state → use parbaked.toml's app_name."""
+    """Deploy state present (onboarded) but missing the ``fly_app_name``
+    key → fall back to parbaked.toml's ``app_name``.
+
+    The onboarding precondition (#193) is independent of the app-name
+    resolution fallback chain: an onboarded project may have a state
+    file that doesn't (yet) carry ``fly_app_name`` (e.g. partial wizard
+    state); in that edge case ``destroy`` should still fall back to
+    parbaked.toml. We patch ``already_onboarded`` to True so the
+    precondition passes — that's the only way to exercise the
+    toml-fallback branch when ``fly_app_name`` isn't in deploy.json.
+    """
     (tmp_path / "parbaked.toml").write_text('app_name = "from-toml"\n')
     captured: dict = {}
     runner = CliRunner()
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
+    with patch(
+        "parbaked.cli.deploy_wizard.already_onboarded", return_value=True
+    ), patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
          patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
         result = runner.invoke(cli_app, ["destroy"], input="from-toml\n")
     assert result.exit_code == 0, result.output
@@ -76,7 +103,9 @@ def test_destroy_falls_back_to_parbaked_toml(tmp_path: Path) -> None:
 def test_destroy_honours_app_flag_over_project_files(tmp_path: Path) -> None:
     """`--app NAME` is the escape hatch for orphan cleanup. It must win
     over any project-file source so the user can clean up a fly app
-    whose project folder is long gone."""
+    whose project folder is long gone. The onboarding precondition (#193)
+    is intentionally skipped here too — the explicit flag IS the
+    override."""
     (tmp_path / "parbaked.toml").write_text('app_name = "project-app"\n')
     captured: dict = {}
     runner = CliRunner()
@@ -115,6 +144,7 @@ def test_destroy_cleans_wizard_state_on_success(tmp_path: Path) -> None:
 def test_destroy_refuses_when_confirmation_doesnt_match(tmp_path: Path) -> None:
     """Wrong name typed → no fly call at all, exit 1."""
     (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    _onboard(tmp_path, fly_app_name="myapp")
     captured: dict = {}
     runner = CliRunner()
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
@@ -128,6 +158,7 @@ def test_destroy_refuses_when_confirmation_doesnt_match(tmp_path: Path) -> None:
 def test_destroy_refuses_blank_confirmation(tmp_path: Path) -> None:
     """Just pressing enter without typing → refuse."""
     (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    _onboard(tmp_path, fly_app_name="myapp")
     captured: dict = {}
     runner = CliRunner()
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
@@ -152,17 +183,44 @@ def test_destroy_errors_without_fly_cli(tmp_path: Path) -> None:
 
 
 def test_destroy_errors_when_no_app_name_resolvable(tmp_path: Path) -> None:
-    """No parbaked.toml, no deploy.json, no --app → clean error."""
+    """No parbaked.toml, no deploy.json, no --app → clean error.
+
+    Without an onboarded project, the #193 precondition fires first and
+    points at ``parbaked init`` — also a clean error (still exit 1)."""
     runner = CliRunner()
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"):
         result = runner.invoke(cli_app, ["destroy"])
     assert result.exit_code == 1
-    assert "--app" in result.output or "parbaked project" in result.output
+    # Either "couldn't determine the app" (old behaviour) or
+    # "parbaked init" (#193 precondition) — both are friendly errors.
+    assert (
+        "--app" in result.output
+        or "parbaked project" in result.output
+        or "parbaked init" in result.output
+    )
+
+
+def test_destroy_errors_without_onboarding(tmp_path: Path) -> None:
+    """#193: ``parbaked destroy`` without ``--app`` on a not-yet-onboarded
+    project must surface the friendly "run ``parbaked init`` first"
+    pointer instead of letting fly error with a cryptic "could not find
+    app". Must NOT shell out to fly."""
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    captured: dict = {}
+    runner = CliRunner()
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(cli_app, ["destroy"])
+    assert result.exit_code == 1
+    assert "parbaked init" in result.output
+    # No fly invocation — the precondition fires before any subprocess.
+    assert not any(c[:1] == ["fly"] for c in captured.get("cmds", []))
 
 
 def test_destroy_propagates_fly_failure(tmp_path: Path) -> None:
     """If fly itself fails, surface its exit code."""
     (tmp_path / "parbaked.toml").write_text('app_name = "x"\n')
+    _onboard(tmp_path, fly_app_name="x")
 
     def fake_run(cmd, *args, **kwargs):
         class _R:
@@ -177,13 +235,20 @@ def test_destroy_propagates_fly_failure(tmp_path: Path) -> None:
 
 
 def test_destroy_handles_corrupt_deploy_state(tmp_path: Path) -> None:
-    """Corrupt deploy.json → fall through to parbaked.toml, don't crash."""
+    """Corrupt deploy.json → fall through to parbaked.toml, don't crash.
+
+    Note: a corrupt deploy.json reads as ``{}``, which means
+    ``already_onboarded()`` returns False and the #193 precondition fires
+    first. We patch around the precondition to keep this test focused on
+    the toml-fallback behaviour it was originally written for."""
     (tmp_path / "parbaked.toml").write_text('app_name = "from-toml"\n')
     (tmp_path / ".parbaked").mkdir()
     (tmp_path / ".parbaked" / "deploy.json").write_text("not json")
     captured: dict = {}
     runner = CliRunner()
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
+    with patch(
+        "parbaked.cli.deploy_wizard.already_onboarded", return_value=True
+    ), patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
          patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
         result = runner.invoke(cli_app, ["destroy"], input="from-toml\n")
     assert result.exit_code == 0, result.output
