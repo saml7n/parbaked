@@ -5,10 +5,25 @@ Slack notifications, etc.). Callbacks are invoked synchronously after the
 database has been updated; exceptions are logged and swallowed so user code
 can't break the auth flow.
 
+**Hooks run on the request path.** A 200ms network call inside ``on_signup``
+adds 200ms to every signup response. Keep hooks fast (in-process state
+updates, lightweight queue dispatches) or fire-and-forget. For genuinely
+async work — analytics, notifications — push the event to a queue inside the
+hook and process it elsewhere, or wrap the network call in
+``threading.Thread(target=..., daemon=True).start()``. "Exceptions are
+swallowed" means your hook can't crash the auth flow; it does **not** mean
+your hook is decoupled from response latency.
+
 Example::
 
     def notify_slack(user):
-        requests.post(SLACK_URL, json={"text": f"{user.email} signed up"})
+        # Fire-and-forget so signup doesn't wait on Slack.
+        threading.Thread(
+            target=lambda: requests.post(
+                SLACK_URL, json={"text": f"{user.email} signed up"}
+            ),
+            daemon=True,
+        ).start()
 
     parbaked = Parbaked(app, on_signup=notify_slack)
 """
