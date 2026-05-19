@@ -89,6 +89,20 @@ promises a CHANGELOG migration recipe for every breaking change.
   fallback for any path ending in a non-`.html` file extension; paths
   with no extension (real client-side routes like `/profile`) still
   fall back to `index.html`.
+- **SPA fallback no longer hides typo'd backend routes behind
+  `index.html`** (#331). The Accept-header gate from #132 caught the
+  JSON-explicit case (`Accept: application/json`) and the static-asset
+  gate from #304 caught the `/favicon.ico` case, but a browser
+  (`Accept: text/html,…`) hitting a typo'd `/auth/loginz`, `/api/userz`,
+  or `/webhooks/missing` still got a 200 + SPA shell. That's the wider
+  form of #132 — a JSON consumer or agent debugging an API endpoint
+  sees "request succeeded" with a webpage as the body. The SPA
+  fallback now also refuses to rewrite 404s under the documented
+  backend prefixes (`/auth/`, `/api/`, `/webhooks/`) and the
+  parbaked-owned `/health` route, so consumers and agents get the
+  natural FastAPI `{"detail":"Not Found"}` JSON they expect. Real
+  client-side routes (`/dashboard/settings`, anything outside the
+  reserved set) still fall back to `index.html`.
 - **`POST /auth/me/email` no longer lies about a verify email in
   dashboard-only mode** (#305): in no-email mode (neither `resend_key`
   nor `admin_email` configured) the endpoint used to return

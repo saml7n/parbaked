@@ -462,6 +462,138 @@ def test_html_extension_still_falls_back_to_spa(tmp_path: Path) -> None:
     assert "SPA root" in r.text
 
 
+# -------------------- SPA fallback backend-prefix gating (#331) --------------------
+#
+# Unmatched paths under documented backend prefixes (/auth/, /api/,
+# /webhooks/) and the parbaked-owned /health must surface as the natural
+# FastAPI 404 JSON, NOT get silently rewritten to a 200 + index.html
+# body. This is the wider form of #132: a JSON-API consumer typo-ing a
+# parbaked or consumer endpoint (e.g. ``/auth/loginz``) gets HTML back
+# and a 200 status — the request looks like it succeeded but the
+# response body is a webpage. Browsers send ``Accept: text/html`` so the
+# #132 Accept-header gate doesn't catch this case; the fix needs an
+# explicit prefix-based gate.
+
+
+def test_spa_fallback_refuses_auth_prefix(tmp_path: Path) -> None:
+    """``/auth/nonsense`` → 404 JSON, not 200 + SPA index.html (#331).
+
+    Browsers (Accept: text/html) used to get the SPA shell for any
+    typo'd /auth/* path because the SPA mount is registered last. The
+    backend-prefix gate now refuses the rewrite for documented API
+    namespaces so the natural FastAPI 404 JSON surfaces."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get(
+        "/auth/nonsense",
+        headers={
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        },
+    )
+    assert r.status_code == 404
+    assert "SPA root" not in r.text
+    assert "application/json" in r.headers.get("content-type", "").lower()
+    assert r.json() == {"detail": "Not Found"}
+
+
+def test_spa_fallback_refuses_api_prefix(tmp_path: Path) -> None:
+    """``/api/bogus`` → 404 JSON. Consumer's ``routes/api/*.py`` mounts
+    live under this prefix; a typo must not get the SPA shell."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get(
+        "/api/bogus",
+        headers={
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        },
+    )
+    assert r.status_code == 404
+    assert "SPA root" not in r.text
+    assert "application/json" in r.headers.get("content-type", "").lower()
+    assert r.json() == {"detail": "Not Found"}
+
+
+def test_spa_fallback_refuses_webhooks_prefix(tmp_path: Path) -> None:
+    """``/webhooks/missing`` → 404 JSON. Consumer webhook surface; a
+    third-party POST-ing to a typo'd path needs a real failure response,
+    not 200 HTML."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get(
+        "/webhooks/missing",
+        headers={
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        },
+    )
+    assert r.status_code == 404
+    assert "SPA root" not in r.text
+    assert "application/json" in r.headers.get("content-type", "").lower()
+    assert r.json() == {"detail": "Not Found"}
+
+
+def test_health_route_preserved(tmp_path: Path) -> None:
+    """``/health`` is a parbaked-owned route — the backend-prefix gate
+    on the SPA mount must not break it (the route resolves before the
+    SPA mount sees the request, but pin the existing 200 behaviour)."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get("/health")
+    assert r.status_code == 200
+
+
+def test_spa_fallback_still_serves_for_non_backend_prefixes(
+    tmp_path: Path,
+) -> None:
+    """The backend-prefix gate must NOT regress client-side routing for
+    paths outside the reserved set. ``/dashboard/settings`` (no
+    extension, no backend prefix) is a legitimate SPA route and still
+    falls back to ``index.html`` so React Router / Vue Router work."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get(
+        "/dashboard/settings",
+        headers={
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        },
+    )
+    assert r.status_code == 200
+    assert "SPA root" in r.text
+
+
+def test_path_is_backend_reserved_helper(tmp_path: Path) -> None:
+    """Pin the helper's decision table — cheaper regression net than
+    the integration tests above and the obvious thing to grep when the
+    next backend prefix lands."""
+    app = _spa_app(tmp_path)
+    spa_mount = next(r for r in app.routes if getattr(r, "name", None) == "frontend")
+    spa_app = spa_mount.app  # type: ignore[attr-defined]
+    reserved = spa_app._path_is_backend_reserved
+    # Backend prefixes → True
+    assert reserved({"path": "/auth/loginz"}) is True
+    assert reserved({"path": "/auth/admin/anything"}) is True
+    assert reserved({"path": "/api/userz"}) is True
+    assert reserved({"path": "/api/v1/things"}) is True
+    assert reserved({"path": "/webhooks/stripe"}) is True
+    # /health exact match → True
+    assert reserved({"path": "/health"}) is True
+    # Non-backend paths → False (SPA fallback still applies)
+    assert reserved({"path": "/dashboard"}) is False
+    assert reserved({"path": "/dashboard/settings"}) is False
+    assert reserved({"path": "/profile/edit"}) is False
+    assert reserved({"path": "/"}) is False
+    # Lookalike paths that AREN'T backend prefixes (no trailing slash on
+    # the segment boundary) must NOT be reserved. ``/authentic`` is a
+    # consumer's marketing page, not an auth route.
+    assert reserved({"path": "/authentic"}) is False
+    assert reserved({"path": "/apidocs"}) is False
+    assert reserved({"path": "/webhookservice"}) is False
+    # /health must match exactly — ``/healthcheck`` is a legitimate SPA
+    # route name a consumer might claim.
+    assert reserved({"path": "/healthcheck"}) is False
+    # Missing path key (defensive) → False, not a crash.
+    assert reserved({}) is False
+
+
 def test_path_looks_like_static_asset_helper(tmp_path: Path) -> None:
     """Pin the helper's decision table — easier to grep than reading
     the integration tests above and the cheapest regression net for
