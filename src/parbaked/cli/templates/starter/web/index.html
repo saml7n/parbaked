@@ -119,11 +119,26 @@
 <!-- Pending: signup succeeded, awaiting admin approval.
      Copy is mode-aware: branches on the signup response's email_sent
      flag (#88) so no-email-mode users aren't told to "check their
-     inbox". -->
+     inbox". The pending block also carries refresh + back-to-login
+     affordances (#296) so a user who landed here by mistake (stale
+     tab, already approved) isn't a dead-end. -->
 <div id="pending" class="hidden">
   <h2>Account created</h2>
   <p id="pending-msg">Your account is pending approval. You'll be able to sign in once
   an admin has approved it.</p>
+
+  <!-- Refresh: re-runs the same /auth/me check refresh() uses on page
+       load. If an admin approved the user in another channel since the
+       pending screen rendered, this transitions them to #me without a
+       reload. If the user has no token (the common case — signup
+       doesn't issue one), the call drops them on #anon. Either way
+       beats a dead-end (#296). -->
+  <p style="margin-top: 1.5rem;">
+    <button id="pending-refresh" class="secondary" type="button">Refresh status</button>
+  </p>
+  <p style="font-size: 0.875rem;">
+    <a href="#" id="pending-back">Back to sign in</a>
+  </p>
 </div>
 
 <!-- Signed in: lands after the full onboarding flow. The "edit this file"
@@ -309,6 +324,21 @@ $('forgot-link').addEventListener('click', (e) => {
   e.preventDefault();
   $('forgot-form').classList.remove('hidden');
   $('forgot-link').parentElement.classList.add('hidden');
+});
+
+// Pending-screen affordances (#296). Refresh re-runs the same /auth/me
+// probe the page-load path uses — if an admin approved the user since
+// the pending screen rendered, refresh() transitions them to #me.
+// Back-to-sign-in is the escape hatch for a stale tab: drops the user
+// on the anon view with the login tab active so they can re-enter the
+// flow without a browser reload.
+$('pending-refresh').addEventListener('click', () => {
+  refresh();
+});
+$('pending-back').addEventListener('click', (e) => {
+  e.preventDefault();
+  showAuthTab('login');
+  show('anon');
 });
 
 $('forgot-form').addEventListener('submit', async (e) => {

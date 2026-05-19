@@ -126,6 +126,46 @@ def test_starter_html_has_jwt_localstorage_note(tmp_path: Path) -> None:
     assert "xss-stealable" in lower or "httponly" in lower, body
 
 
+def test_pending_screen_has_refresh_and_back_affordances(tmp_path: Path) -> None:
+    """The ``#pending`` block used to be a dead-end: no way forward, no
+    way back, only a browser reload to escape — and a reload dumps the
+    user back at the signup form, not login (#296). Pin the two
+    affordances that fix the dead-end:
+
+      1. A "Refresh status" button that re-invokes the existing
+         ``refresh()`` path so a user approved out-of-band lands on
+         ``#me`` without a reload.
+      2. A "Back to sign in" link that transitions to ``#anon`` with
+         the login tab active — the escape hatch for a stale tab that
+         landed here by mistake.
+    """
+    body = _scaffold(tmp_path)
+
+    # Slice the pending block.
+    start = body.index('id="pending"')
+    end = body.index("</div>", start)
+    pending = body[start:end]
+
+    # Refresh button must exist with a stable id so the JS can wire to it.
+    assert re.search(r'<button[^>]*id="pending-refresh"', pending), pending
+    # And a "Back to sign in" anchor — must look like a link (anchor), not
+    # a button, per #296's framing as a navigation affordance.
+    assert re.search(r'<a[^>]*id="pending-back"', pending), pending
+    # Surface copy: both affordances must be discoverable to a user, not
+    # just stable selectors.
+    assert "Refresh status" in pending, pending
+    assert "Back to sign in" in pending, pending
+
+    # And the JS must wire click handlers for both. Match either single-
+    # or double-quoted IDs for robustness.
+    assert re.search(
+        r"pending-refresh['\"]\)\.addEventListener\(['\"]click['\"]", body
+    ), body
+    assert re.search(
+        r"pending-back['\"]\)\.addEventListener\(['\"]click['\"]", body
+    ), body
+
+
 def test_me_view_is_not_placeholder(tmp_path: Path) -> None:
     """The signed-in ``#me`` view used to read as a literal "edit this
     file" placeholder — the climax of a 5-step onboarding flow was a
