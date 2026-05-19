@@ -317,6 +317,102 @@ def render_admin_signin(signin_url: str, config: ParbakedConfig) -> EmailMessage
 
 
 # ---------------------------------------------------------------------------
+# 7. Email change verify — sent to NEW address when user requests an email
+#    change (#275, GDPR Article 16). Going to the new address (not the old)
+#    is the GDPR-correct flow: prove you can read the destination inbox
+#    before we move the account onto it.
+# ---------------------------------------------------------------------------
+
+
+def render_email_change_verify(
+    user: User, new_email: str, verify_url: str, config: ParbakedConfig
+) -> EmailMessage:
+    subject = _subject_for(
+        config,
+        "email_change_verify",
+        "Confirm your new email",
+        user_name=user.name,
+    )
+    hours = config.password_reset_expiry_hours
+    hour_unit = "hour" if hours == 1 else "hours"
+    body = (
+        f"Hi {user.name},\n\n"
+        f"You asked to change the email on your {config.app_name} account to "
+        f"{new_email}. Click the link below to confirm — until you do, your "
+        "account stays on the current address.\n\n"
+        f"  {verify_url}\n\n"
+        f"This link expires in {hours} {hour_unit} and can only be used "
+        "once.\n\n"
+        "If you didn't request this, you can safely ignore this email — no "
+        "change happens until the link is clicked.\n"
+    )
+    html = _shell(
+        title=f"Confirm your new email — {_esc(config.app_name)}",
+        heading="Confirm your new email",
+        app_name=_esc(config.app_name),
+        content=(
+            f'<p style="margin:0 0 12px 0;line-height:1.5;color:#374151;">'
+            f"Hi {_esc(user.name)}, you asked to change the email on your "
+            f"{_esc(config.app_name)} account to "
+            f"<strong>{_esc(new_email)}</strong>. Click the button below to "
+            "confirm."
+            "</p>"
+            + _BUTTON.format(url=_esc(verify_url, quote=True), label="Confirm new email")
+            + f'<p style="margin:24px 0 0 0;line-height:1.5;color:#6b7280;font-size:13px;">'
+            f"This link expires in {hours} {hour_unit} "
+            "and can only be used once. If you didn't request this, you can "
+            "safely ignore this email."
+            "</p>"
+        ),
+    )
+    return EmailMessage(to=new_email, subject=subject, body=body, html=html)
+
+
+# ---------------------------------------------------------------------------
+# 8. Email change notice — sent to the OLD address after the swap completes
+#    (#275). Courtesy notification so the previous-inbox owner notices an
+#    unauthorised change and can contact the admin.
+# ---------------------------------------------------------------------------
+
+
+def render_email_changed_notice(
+    user: User, old_email: str, new_email: str, config: ParbakedConfig
+) -> EmailMessage:
+    subject = _subject_for(
+        config,
+        "email_changed_notice",
+        "Your email address was changed",
+        user_name=user.name,
+    )
+    body = (
+        f"Hi {user.name},\n\n"
+        f"The email address on your {config.app_name} account was just "
+        f"changed to {new_email}. Your existing sessions have been signed "
+        "out as a precaution.\n\n"
+        "If this wasn't you, contact your admin right away — they can "
+        "freeze the account.\n"
+    )
+    html = _shell(
+        title=f"Your email was changed — {_esc(config.app_name)}",
+        heading="Your email address was changed",
+        app_name=_esc(config.app_name),
+        content=(
+            f'<p style="margin:0 0 12px 0;line-height:1.5;color:#374151;">'
+            f"Hi {_esc(user.name)}, the email address on your "
+            f"{_esc(config.app_name)} account was just changed to "
+            f"<strong>{_esc(new_email)}</strong>. Your existing sessions have "
+            "been signed out as a precaution."
+            "</p>"
+            f'<p style="margin:24px 0 0 0;line-height:1.5;color:#6b7280;font-size:13px;">'
+            "If this wasn't you, contact your admin right away — they can "
+            "freeze the account."
+            "</p>"
+        ),
+    )
+    return EmailMessage(to=old_email, subject=subject, body=body, html=html)
+
+
+# ---------------------------------------------------------------------------
 # 4. User rejected — sent to user when admin rejects
 # ---------------------------------------------------------------------------
 
@@ -371,4 +467,10 @@ class Templates:
     )
     admin_signin: Callable[[str, ParbakedConfig], EmailMessage] = field(
         default=render_admin_signin
+    )
+    email_change_verify: Callable[[User, str, str, ParbakedConfig], EmailMessage] = field(
+        default=render_email_change_verify
+    )
+    email_changed_notice: Callable[[User, str, str, ParbakedConfig], EmailMessage] = field(
+        default=render_email_changed_notice
     )

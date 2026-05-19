@@ -59,6 +59,89 @@ def submit(email: str, background_tasks: BackgroundTasks):
 
 `BackgroundTasks` is re-exported from `parbaked` so route files don't need to import directly from FastAPI. It IS suitable for fire-and-forget under 1 second; it is NOT a substitute for retry, durability, or cross-machine fan-out — if you need those, `parbaked eject` and move to a real job framework.
 
+## Receiving webhooks
+
+The inverse of `current_user` is `@webhook`: service-to-service callbacks have no user context, just a shared secret and an HMAC signature. parbaked owns the verification (constant-time compare, replay-window check, 401-on-mismatch); your handler runs only on signed-and-fresh requests.
+
+Drop the route file in `routes/webhooks/` — conventional location, mirrors `routes/api/`. The path-to-prefix rule applies: `routes/webhooks/github.py` mounts at `/webhooks/github`.
+
+### GitHub (`sha256=<hex>`)
+
+```python
+# routes/webhooks/github.py
+from fastapi import APIRouter, Request
+from parbaked import webhook
+
+router = APIRouter()
+
+@router.post("")
+@webhook(
+    secret_env="GITHUB_WEBHOOK_SECRET",
+    signature_header="X-Hub-Signature-256",
+)
+async def github_webhook(request: Request):
+    payload = await request.json()
+    return {"received": payload.get("zen", "ok")}
+```
+
+Sign your secret into GitHub's webhook settings; parbaked verifies via `HMAC-SHA256(secret, body)` and 401s on mismatch with `{"detail": "invalid signature"}`.
+
+### Stripe (`t=<ts>,v1=<hex>` with replay window)
+
+```python
+# routes/webhooks/stripe.py
+from fastapi import APIRouter, Request
+from parbaked import webhook
+
+router = APIRouter()
+
+@router.post("")
+@webhook(
+    secret_env="STRIPE_WEBHOOK_SECRET",
+    signature_header="Stripe-Signature",
+    max_age_seconds=300,  # default; 0 disables
+)
+async def stripe_webhook(request: Request):
+    event = await request.json()
+    return {"event_id": event["id"]}
+```
+
+The Stripe header carries `t=<timestamp>,v1=<digest>`. parbaked auto-detects the comma-separated shape, signs `f"{ts}.{body}"` (Stripe's spec), and rejects signatures whose `t=` is more than `max_age_seconds` from wall-clock — that's the replay-window check.
+
+### Boot-time crash on missing secret
+
+`@webhook(secret_env="…")` reads the env var at decoration time. If unset, the route file fails to import — `create_app()` aborts startup naming the offending file. That's deliberate: a silent 401-on-every-request is much worse to debug than a clear boot crash.
+
+### Just the primitive: `verify_hmac()`
+
+If you need the check outside a route (background job, CLI tool), `parbaked.verify_hmac(body, signature_header_value, secret)` is the same constant-time compare. Returns `True`/`False`; raises only on malformed inputs (non-bytes body, unknown algorithm).
+
+## Realtime: use Server-Sent Events, not WebSockets
+
+parbaked's auth dependency (`current_user`) reads `Authorization: Bearer <jwt>` from the request headers. That works for any HTTP route — including **Server-Sent Events** (SSE), which is plain HTTP that the server keeps open and streams down. SSE is the supported pattern for "show signups appearing live" style UIs: it inherits `current_user` auth seamlessly and needs no protocol-level workarounds.
+
+```python
+# routes/live.py
+import asyncio
+from fastapi import APIRouter, Depends
+from sse_starlette.sse import EventSourceResponse
+from parbaked import current_user
+
+router = APIRouter()
+
+@router.get("/live")
+async def live(user = Depends(current_user)):
+    async def stream():
+        while True:
+            yield {"event": "ping", "data": user.email}
+            await asyncio.sleep(5)
+    return EventSourceResponse(stream())
+```
+
+WebSockets are not supported. The browser's `WebSocket` API can't set arbitrary headers on the upgrade request, so the `Authorization: Bearer <jwt>` pattern `current_user` uses doesn't apply to WS handshakes — and Starlette/FastAPI WebSocket dependencies don't run the same auth code path as HTTP dependencies. Defining a `@router.websocket(...)` route will auto-discover (FastAPI's `APIRouter` accepts it), but `Depends(current_user)` won't work and there's no parbaked-blessed alternative.
+
+If you genuinely need bidirectional realtime (multiplayer game, collaborative editor), eject — parbaked's HTTP-shaped auth doesn't map cleanly to WS, and the right shape depends on whether you want the JWT in a subprotocol (`Sec-WebSocket-Protocol`), a query param, or a first-message handshake. FastAPI's [WebSocket docs](https://fastapi.tiangolo.com/advanced/websockets/) cover the mechanics; parsing the token yourself out of `Sec-WebSocket-Protocol` is the usual escape hatch, but it's out of scope for parbaked. File an issue with the use case and we'll triage.
+
 ## Wiring a per-user table
 
 Define your tables in `models.py` — parbaked picks them up at boot. parbaked owns the `users` table — **don't extend it**. Add a related table keyed on `users.id`:
@@ -77,6 +160,44 @@ class Note(SQLModel, table=True):
 `create_app()` imports `models.py` before running `SQLModel.metadata.create_all` against parbaked's engine, so any tables declared there are created automatically on boot. The forward-only migration runner (`parbaked.migrations`) handles parbaked's own schema; your tables are created via `SQLModel.metadata.create_all`.
 
 **Tables defined inside route files won't be created automatically.** `create_app()` runs `create_all` *before* route discovery (so the kernel's auth router has its `users` table ready when imports happen). Declaring `class Foo(SQLModel, table=True)` inside `routes/foo.py` will leave the table un-created and the first query will hit `no such table`. Keep table definitions in `models.py` and import them from route files (`from models import Foo`).
+
+## GDPR account self-service
+
+`DELETE /auth/me` (Article 17, right to erasure) and `POST /auth/me/email` + `GET /auth/me/email/verify/{token}` (Article 16, right to rectification) are exposed unconditionally — every parbaked deployment is one EU user away from needing them.
+
+`DELETE /auth/me` **soft-deletes** the parbaked-owned `users` row. The UUID stays so foreign keys onto `users.id` from consumer tables don't orphan; everything else is scrubbed:
+
+| Column | After |
+|---|---|
+| `email` | `deleted-{uuid}@parbaked.invalid` |
+| `name` | `""` |
+| `password_hash` | `"!deleted!"` (bcrypt rejects non-2b hashes, so no password verifies) |
+| `status` | `rejected` |
+| `revoked_at` | `now()` (kills outstanding JWTs) |
+
+> **Consumer table responsibility.** `DELETE /auth/me` scrubs the parbaked-owned `users` row. Your tables keyed on `users.id` are your responsibility. Register an `on_delete` hook to cascade-delete (or anonymize) your own rows, or run a cascade DELETE in your own handler. parbaked never touches your tables.
+
+```python
+# main.py / wherever you wire create_app
+from parbaked.runtime import create_app
+from sqlmodel import Session, select
+from models import Note  # your per-user table
+
+
+def on_delete(user):
+    # Same engine the auth router uses — see "Wiring a per-user table".
+    from parbaked.runtime import _get_active
+    pb = _get_active()
+    with Session(pb.engine) as session:
+        for note in session.exec(select(Note).where(Note.user_id == user.id)).all():
+            session.delete(note)
+        session.commit()
+
+
+app = create_app(on_delete=on_delete)
+```
+
+`POST /auth/me/email` mints a verify link bound to (user_id, new_email, password_hash fingerprint) and **emails it to the new address** — GDPR-correct flow: prove you can read the destination inbox before parbaked moves the account onto it. The current email is unchanged until the user clicks through. Clicking the verify link swaps the email, revokes outstanding JWTs, and sends a courtesy "your email was changed" notice to the old address.
 
 ## Single-instance contract
 
@@ -102,6 +223,9 @@ The kernel runtime mounts these without you doing anything:
 - `GET /auth/approve/{token}` / `GET /auth/reject/{token}` — admin magic links from the approval email.
 - `POST /auth/forgot-password` — always 202 (no email enumeration); emails a reset link if the address is on file.
 - `GET /auth/reset/{token}` / `POST /auth/reset/{token}` — set a new password; token bound to current `password_hash` so it's single-use.
+- `DELETE /auth/me` — soft-delete the current user (GDPR Article 17, #275). Returns 204. Scrubs the parbaked-owned `users` row (`email`, `name`, `password_hash`), flips `status` to `rejected`, sets `revoked_at` so outstanding JWTs are killed. The row stays so foreign keys onto `users.id` from consumer tables don't orphan. Audit event `user.deleted` fires; an optional `on_delete` hook fires after with the scrubbed user (see "GDPR account self-service" below).
+- `POST /auth/me/email` — request an email change (GDPR Article 16, #275). Returns 202. Mints a verify link bound to the user's current `password_hash`, sends it to the **new** address (prove inbox access before we move), and returns. The current email doesn't change until the user clicks through. 409 if another user owns the address; 400 if the new email matches the user's current one.
+- `GET /auth/me/email/verify/{token}` — landing route for the email-change verify link. Swaps the user's email to the new address, revokes outstanding JWTs, sends a courtesy notice to the **old** address. Audit event `user.email_changed` records both addresses.
 - `GET /auth/admin/login` / `POST /auth/admin/login` — admin sign-in form. Per-mode: in **email mode** (`PARBAKED_ADMIN_EMAIL` set) the form asks for the admin email and submitting the matching address sends a 15-minute magic link to that inbox. In **no-email mode** the form asks for the shared `PARBAKED_ADMIN_PASSWORD`. Either way a signed HttpOnly session cookie (12h) is set on success.
 - `GET /auth/admin/signin/{token}` — landing route for the email-mode magic link; verifies the token, sets the session cookie, redirects to `/auth/admin`.
 - `GET /auth/admin` — pending / active / rejected dashboard, gated by the admin cookie. Includes Suspend / Restore buttons.
@@ -294,6 +418,8 @@ This is the **only** thing you should import:
 | `UserStatus` | `parbaked` | Enum: `pending` / `active` / `rejected`. |
 | `eject` | `parbaked` | Off-boarding operation. Writes `parbaked-export/` (schema.sql + CSVs + Dockerfile + fly.toml + .env.example + MANIFEST.md). Callable from Python, MCP, or scheduled jobs — `parbaked eject` is the CLI wrapper. |
 | `BackgroundTasks` | `parbaked` | Re-exported `fastapi.BackgroundTasks` for fire-and-forget side effects from route handlers (#274). See "Background work" above. |
+| `webhook` | `parbaked` | Decorator for HMAC-verified service-to-service callback handlers (GitHub, Stripe, Twilio, ...). See "Receiving webhooks" above. |
+| `verify_hmac` | `parbaked` | Helper exposing the constant-time HMAC verification used by `webhook` — for callers that want the check without the decorator wrapping. |
 | `ConsoleEmail` | `parbaked.email` | Dev — prints to stdout. The default. |
 | `ResendEmail` | `parbaked.email` | Prod — Resend HTTP API. Auto-selected when `PARBAKED_RESEND_KEY` is set. |
 | `EmailTransport` | `parbaked.email` | Protocol — implement for a different provider. |

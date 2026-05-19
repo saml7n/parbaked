@@ -9,6 +9,26 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ## [Unreleased]
 
+### Added
+- `DELETE /auth/me` — soft-delete the current user (GDPR Article 17,
+  right to erasure). Scrubs the parbaked-owned `users` row (`email` →
+  `deleted-{uuid}@parbaked.invalid`, `name` → `""`, `password_hash` →
+  poisoned), flips `status` to `rejected`, sets `revoked_at` so
+  outstanding JWTs are killed. UUID is preserved so consumer tables
+  keyed on `users.id` don't orphan. New `on_delete: UserCallback` hook
+  on `Hooks` / `create_app` for consumers to cascade their own tables.
+  Emits a `user.deleted` audit event. See `AGENTS.md` "GDPR account
+  self-service" for the consumer-table contract. Closes #275.
+- `POST /auth/me/email` + `GET /auth/me/email/verify/{token}` — change
+  the authenticated user's email (GDPR Article 16, right to
+  rectification). Mints a verify link bound to the user's current
+  `password_hash`, sends it to the **new** address (GDPR-correct: prove
+  inbox access before we move the account), and only swaps on click.
+  On verify the old email gets a courtesy "your email was changed"
+  notice and outstanding JWTs are revoked. Audit events
+  `user.email_change.request`, `user.email_change.fail`,
+  `user.email_changed`. Closes #275.
+
 ### Fixed
 - `parbaked init` now writes generated secrets (`PARBAKED_JWT_SECRET`,
   `PARBAKED_APPROVAL_TOKEN_SECRET`, `PARBAKED_ADMIN_PASSWORD`) to
@@ -102,6 +122,13 @@ intermediate tag). Highlights:
   null or a stale pre-reject value). Closes #220.
 
 ### Added
+- New `parbaked.webhook(secret_env, signature_header, ...)` route
+  decorator + `parbaked.verify_hmac(...)` helper for HMAC-verified
+  service-to-service callbacks (GitHub, Stripe, Twilio, …). Constant-time
+  compare via stdlib `hmac.compare_digest`, optional replay-window check,
+  401-on-mismatch with `{"detail": "invalid signature"}`. Handlers go in
+  `routes/webhooks/` by convention (e.g. `routes/webhooks/github.py` →
+  `/webhooks/github`). No external crypto dependency. Closes #273.
 - `parbaked.email` logger now emits a one-shot `INFO` line on boot
   whenever Resend is the active transport
   (`Resend transport active, sending from <addr>`). The banner already
