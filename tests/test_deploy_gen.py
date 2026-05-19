@@ -47,6 +47,36 @@ def test_generate_writes_dockerfile_and_fly_toml(tmp_path: Path) -> None:
     assert fly_toml.exists()
 
 
+def test_generate_writes_dockerignore_to_build_context_root(tmp_path: Path) -> None:
+    """#248: ``.dockerignore`` MUST land at the docker build-context root
+    (CWD), not next to the Dockerfile in BUILD_DIR — Docker reads it from
+    the build context. Without it, ``COPY . .`` clobbers the container's
+    just-built ``.venv/`` with the host's wrong-platform venv and the CMD
+    becomes a wrong-arch binary.
+
+    Must list ``.venv/`` and ``.parbaked.json`` at minimum.
+    """
+    cfg = ParbakedConfig(app_name="testapp")
+    generate(tmp_path / "build", cfg)
+    dockerignore = tmp_path / ".dockerignore"
+    assert dockerignore.exists(), "deploy_gen.generate() must write .dockerignore at CWD"
+    body = dockerignore.read_text()
+    assert ".venv/" in body, ".dockerignore must exclude .venv/ to fix #248"
+    assert ".parbaked.json" in body, ".dockerignore must keep secrets out of the image"
+
+
+def test_generate_preserves_user_owned_dockerignore(tmp_path: Path) -> None:
+    """If the user has a hand-written ``.dockerignore`` at CWD, ``generate()``
+    must leave it untouched — overwriting their customisations on every
+    deploy is the wrong default. They own the file once it exists.
+    """
+    user_content = "# my custom dockerignore\nfoo/\n"
+    (tmp_path / ".dockerignore").write_text(user_content)
+    cfg = ParbakedConfig(app_name="testapp")
+    generate(tmp_path / "build", cfg)
+    assert (tmp_path / ".dockerignore").read_text() == user_content
+
+
 def test_generated_dockerfile_uses_kernel_runtime() -> None:
     """The CMD must invoke ``parbaked.runtime:create_app --factory`` so
     v1.0 kernel projects (no main.py) boot under uvicorn correctly.

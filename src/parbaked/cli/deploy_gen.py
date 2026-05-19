@@ -144,8 +144,34 @@ def _validate_frontend_inside_project_root(config: ParbakedConfig) -> None:
         )
 
 
+def _write_dockerignore_if_missing() -> Path | None:
+    """Write a ``.dockerignore`` at the project root (the docker build
+    context) if one isn't already there.
+
+    Docker reads ``.dockerignore`` from the build context root, not from
+    next to the Dockerfile — so this MUST land at CWD, not in BUILD_DIR.
+    Without it, ``COPY . .`` ships the user's host-platform ``.venv/``
+    into the image and overwrites the freshly built Linux ``.venv/``,
+    making the CMD a wrong-arch binary (#248).
+
+    Returns the written path, or ``None`` if a user-owned ``.dockerignore``
+    already existed.
+    """
+    target = Path(".dockerignore")
+    if target.exists():
+        return None
+    # Template is named ``dockerignore.tpl`` to avoid dotfile-packaging
+    # surprises with hatch's wheel target; written as ``.dockerignore``.
+    target.write_text(_read_template("dockerignore.tpl"))
+    return target
+
+
 def generate(target_dir: Path, config: ParbakedConfig) -> tuple[Path, Path]:
     """Render Dockerfile + fly.toml into ``target_dir`` from ``config``.
+
+    Also writes ``.dockerignore`` to the project root (docker build
+    context) if one doesn't already exist — required to keep the user's
+    host ``.venv/`` out of ``COPY . .`` (#248).
 
     Returns ``(dockerfile_path, fly_toml_path)``. Overwrites existing
     files in the target dir — this is the parbaked-owned build cache,
@@ -206,6 +232,8 @@ def generate(target_dir: Path, config: ParbakedConfig) -> tuple[Path, Path]:
 
     fly_toml_path = target_dir / "fly.toml"
     fly_toml_path.write_text(_render(_read_template("fly.toml.tpl"), mapping))
+
+    _write_dockerignore_if_missing()
 
     return dockerfile_path, fly_toml_path
 
