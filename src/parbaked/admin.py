@@ -231,30 +231,6 @@ def _render_email_login_form(
     )
 
 
-def _render_pending_row(user: User, prefix: str, csrf: str) -> str:
-    # user.name and user.email are user-controlled at signup — must escape.
-    # prefix and user.id are parbaked-controlled (UUID has a safe alphabet) but
-    # we escape defensively.
-    safe_prefix = _esc(prefix, quote=True)
-    safe_csrf = _esc(csrf, quote=True)
-    return f"""\
-      <tr>
-        <td>{_esc(user.name)}</td>
-        <td>{_esc(user.email)}</td>
-        <td>{user.created_at.strftime("%Y-%m-%d %H:%M")}</td>
-        <td class="actions">
-          <form method="post" action="{safe_prefix}/{user.id}/approve" style="display: inline">
-            <input type="hidden" name="_csrf" value="{safe_csrf}">
-            <button class="approve" type="submit">Approve</button>
-          </form>
-          <form method="post" action="{safe_prefix}/{user.id}/reject" style="display: inline">
-            <input type="hidden" name="_csrf" value="{safe_csrf}">
-            <button class="reject" type="submit">Reject</button>
-          </form>
-        </td>
-      </tr>"""
-
-
 def _render_simple_row(user: User) -> str:
     when = (user.approved_at or user.created_at).strftime("%Y-%m-%d %H:%M")
     return f"""\
@@ -266,48 +242,44 @@ def _render_simple_row(user: User) -> str:
       </tr>"""
 
 
-def _render_active_row(user: User, prefix: str, csrf: str) -> str:
-    """Active row with a 'Suspend' button (flips to rejected via the existing
-    reject endpoint — same audit event + ``revoked_at`` write)."""
-    safe_prefix = _esc(prefix, quote=True)
-    safe_csrf = _esc(csrf, quote=True)
-    when = (user.approved_at or user.created_at).strftime("%Y-%m-%d %H:%M")
-    return f"""\
-      <tr>
-        <td>{_esc(user.name)}</td>
-        <td>{_esc(user.email)}</td>
-        <td>{when}</td>
-        <td class="actions">
-          <form method="post" action="{safe_prefix}/{user.id}/reject" style="display: inline">
-            <input type="hidden" name="_csrf" value="{safe_csrf}">
-            <button class="reject" type="submit">Suspend</button>
-          </form>
-        </td>
-      </tr>"""
+def _render_action_row(
+    user: User,
+    prefix: str,
+    csrf: str,
+    *,
+    when: str,
+    actions: list[tuple[str, str, str]],
+) -> str:
+    """Render a dashboard row with one or more action-form buttons.
 
+    ``actions`` is a list of ``(path_suffix, button_class, button_label)``
+    tuples — each tuple becomes one ``<form>`` posting to
+    ``<prefix>/<user.id>/<path_suffix>``. ``when`` is the pre-formatted
+    timestamp cell (callers pick the right field — ``created_at`` for
+    pending, ``approved_at`` for active, ``revoked_at`` for rejected; see
+    #220).
 
-def _render_rejected_row(user: User, prefix: str, csrf: str) -> str:
-    """Rejected row with a 'Restore' button (flips to active via the existing
-    approve endpoint — same audit event, ``revoked_at`` deliberately untouched
-    so any prior-issued JWT still fails the revocation check).
-
-    The timestamp column shows ``revoked_at`` (when reject set the
-    revocation) — not ``approved_at``, which would be either null (never
-    approved) or stale (approved-then-rejected). See #220.
+    Escaping: ``user.name`` and ``user.email`` are user-controlled at
+    signup so they must be HTML-escaped; ``prefix`` and ``csrf`` come
+    from parbaked but are escaped defensively. ``user.id`` is a UUID
+    (safe alphabet) and the action triple is hard-coded by the caller.
     """
     safe_prefix = _esc(prefix, quote=True)
     safe_csrf = _esc(csrf, quote=True)
-    when = (user.revoked_at or user.created_at).strftime("%Y-%m-%d %H:%M")
+    forms = "\n          ".join(
+        f'<form method="post" action="{safe_prefix}/{user.id}/{path}" style="display: inline">\n'
+        f'            <input type="hidden" name="_csrf" value="{safe_csrf}">\n'
+        f'            <button class="{cls}" type="submit">{label}</button>\n'
+        f'          </form>'
+        for path, cls, label in actions
+    )
     return f"""\
       <tr>
         <td>{_esc(user.name)}</td>
         <td>{_esc(user.email)}</td>
         <td>{when}</td>
         <td class="actions">
-          <form method="post" action="{safe_prefix}/{user.id}/approve" style="display: inline">
-            <input type="hidden" name="_csrf" value="{safe_csrf}">
-            <button class="approve" type="submit">Restore</button>
-          </form>
+          {forms}
         </td>
       </tr>"""
 
@@ -615,15 +587,45 @@ def build_admin_router(
         rejected = [u for u in all_users if u.status == UserStatus.rejected]
 
         pending_table = _table(
-            [_render_pending_row(u, actions_prefix, csrf) for u in verified_pending],
+            [
+                _render_action_row(
+                    u,
+                    actions_prefix,
+                    csrf,
+                    when=u.created_at.strftime("%Y-%m-%d %H:%M"),
+                    actions=[
+                        ("approve", "approve", "Approve"),
+                        ("reject", "reject", "Reject"),
+                    ],
+                )
+                for u in verified_pending
+            ],
             ["Name", "Email", "Signed up", ""],
         )
         active_table = _table(
-            [_render_active_row(u, actions_prefix, csrf) for u in active],
+            [
+                _render_action_row(
+                    u,
+                    actions_prefix,
+                    csrf,
+                    when=(u.approved_at or u.created_at).strftime("%Y-%m-%d %H:%M"),
+                    actions=[("reject", "reject", "Suspend")],
+                )
+                for u in active
+            ],
             ["Name", "Email", "Approved", ""],
         )
         rejected_table = _table(
-            [_render_rejected_row(u, actions_prefix, csrf) for u in rejected],
+            [
+                _render_action_row(
+                    u,
+                    actions_prefix,
+                    csrf,
+                    when=(u.revoked_at or u.created_at).strftime("%Y-%m-%d %H:%M"),
+                    actions=[("approve", "approve", "Restore")],
+                )
+                for u in rejected
+            ],
             ["Name", "Email", "Rejected at", ""],
         )
 
