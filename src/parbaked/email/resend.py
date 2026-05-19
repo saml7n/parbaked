@@ -31,7 +31,14 @@ class ResendEmail:
 
     def __init__(self, config: ParbakedConfig) -> None:
         if not config.resend_key:
-            raise ValueError(
+            # ``ParbakedConfigError`` subclasses ``ValueError`` so any
+            # existing ``except ValueError`` callers still work (#221).
+            # Email transport init is a configuration concern: a real
+            # transport was requested but the env var that drives it
+            # wasn't set.
+            from parbaked.exceptions import ParbakedConfigError
+
+            raise ParbakedConfigError(
                 "ResendEmail requires PARBAKED_RESEND_KEY. "
                 "Get a free key at https://resend.com/api-keys, or run "
                 "`parbaked email setup` for an interactive walkthrough."

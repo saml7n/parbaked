@@ -84,10 +84,11 @@ def generate_deploy_files(
     to the Dockerfile — but leaves a user-owned ``.dockerignore``
     untouched (#248).
 
-    May raise :class:`ValueError` if ``parbaked.toml`` is malformed or
+    May raise :class:`parbaked.exceptions.ParbakedDeployError` if
     ``frontend.source_dir`` resolves outside the project root (#121);
     the caller translates that to its native error format (typer-style
-    err-echo, MCP ``{"ok": False}`` dict, etc.).
+    err-echo, MCP ``{"ok": False}`` dict, etc.). The exception subclasses
+    ``ValueError`` so legacy ``except ValueError`` clauses keep working.
     """
     dockerfile, fly_toml = generate(build_dir, config)
     # ``.dockerignore`` lands at the build-context root (CWD), not in
@@ -123,9 +124,12 @@ def run_deploy(config: ParbakedConfig) -> int:
     out to the CLI and inherited this check; centralising it here is
     the fix).
 
-    May raise :class:`ValueError` from :func:`generate_deploy_files`
-    (malformed ``parbaked.toml`` / out-of-context frontend source dir,
-    #121, #193). The caller is also responsible for preconditions like
+    May raise :class:`parbaked.exceptions.ParbakedDeployError` (or
+    :class:`parbaked.exceptions.ParbakedConfigError`) from
+    :func:`generate_deploy_files` — malformed ``parbaked.toml`` /
+    out-of-context frontend source dir (#121, #193, #221). Both subclass
+    ``ValueError``, so legacy ``except ValueError`` clauses still
+    catch them. The caller is also responsible for preconditions like
     "``parbaked init`` has been run" — operations do the operation;
     surfaces decide the policy / UX.
     """

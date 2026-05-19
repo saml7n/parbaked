@@ -506,15 +506,18 @@ def tool_deploy() -> dict[str, Any]:
             ),
         }
     from parbaked.cli._db import load_config
+    from parbaked.exceptions import ParbakedError
     from parbaked.operations.deploy import run_deploy
 
     try:
         config = load_config()
         rc = run_deploy(config)
-    except ValueError as exc:
-        # Friendly-error path mirrors the CLI: ``ParbakedConfig()`` /
-        # ``generate_deploy_files()`` raise ``ValueError`` with a human
-        # message body (#121, #193) — surface that, not a stack trace.
+    except ParbakedError as exc:
+        # Friendly-error path mirrors the CLI: ``ParbakedConfig()``
+        # raises ``ParbakedConfigError`` and ``generate_deploy_files()``
+        # raises ``ParbakedDeployError`` — both subclass ``ParbakedError``
+        # (which subclasses ``ValueError`` for back-compat) and carry a
+        # human-friendly message body (#121, #193, #221).
         return {"ok": False, "error": str(exc)}
     if rc != 0:
         return {"ok": False, "error": f"fly deploy exited {rc}"}

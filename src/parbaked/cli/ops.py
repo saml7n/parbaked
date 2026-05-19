@@ -409,17 +409,19 @@ def deploy() -> None:
     # is a fly error and their conclusion is "parbaked deploy is broken."
     _require_onboarded("deploy")
 
-    # ``ParbakedConfig()`` (unknown toml keys) and
-    # ``generate_deploy_files()`` (``frontend.source_dir`` outside
-    # project root, #121) raise ``ValueError`` with a friendly message
-    # body — but without a catch, typer/Python prints the raw traceback
-    # and the friendly text gets buried under stack frames. Mirror the
-    # err-echo + Exit(1) UX the rest of this file uses for failure paths
-    # (#193).
+    # ``ParbakedConfig()`` (unknown toml keys) raises
+    # ``ParbakedConfigError``; ``generate_deploy_files()``
+    # (``frontend.source_dir`` outside project root, #121) raises
+    # ``ParbakedDeployError``. Both subclass ``ValueError`` so callers
+    # from before #221 still work, but the specific catch documents the
+    # contract — without a catch, typer/Python prints the raw traceback
+    # and the friendly text gets buried under stack frames (#193).
+    from parbaked.exceptions import ParbakedError
+
     try:
         config = ParbakedConfig()
         files = generate_deploy_files(config)
-    except ValueError as exc:
+    except ParbakedError as exc:
         error(str(exc))
         raise typer.Exit(1) from None
 

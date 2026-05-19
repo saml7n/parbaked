@@ -38,10 +38,18 @@ __version__ = "1.3.0a4"
 from parbaked.auth.models import User, UserStatus
 from parbaked.config import ParbakedConfig
 from parbaked.eject import eject
+from parbaked.exceptions import (
+    ParbakedConfigError,
+    ParbakedDeployError,
+    ParbakedError,
+)
 from parbaked.runtime import create_app, current_user, get_session
 
 __all__ = [
     "ParbakedConfig",
+    "ParbakedConfigError",
+    "ParbakedDeployError",
+    "ParbakedError",
     "User",
     "UserStatus",
     "create_app",

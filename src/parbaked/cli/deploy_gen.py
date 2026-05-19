@@ -129,7 +129,13 @@ def _validate_frontend_inside_project_root(config: ParbakedConfig) -> None:
     project_root = Path.cwd().resolve()
     resolved = (project_root / config.frontend.source_dir).resolve()
     if not resolved.is_relative_to(project_root):
-        raise ValueError(
+        # ``ParbakedDeployError`` subclasses ``ValueError`` so the
+        # existing ``except ValueError`` clauses in the CLI deploy
+        # command + MCP ``tool_deploy`` keep catching this (#193,
+        # #221).
+        from parbaked.exceptions import ParbakedDeployError
+
+        raise ParbakedDeployError(
             f"parbaked deploy: frontend.source_dir = "
             f"{config.frontend.source_dir!r} resolves to {resolved}, "
             f"which is outside the project root {project_root}. The "
