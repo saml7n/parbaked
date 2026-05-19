@@ -332,7 +332,10 @@ def test_suspend_flips_active_to_rejected_and_revokes_sessions(setup) -> None:
         json={"email": "u@example.com", "password": "longenoughpassword"},
     )
     assert login.status_code == 200
-    token = login.json()["access_token"]
+    body = login.json()
+    token = body["access_token"]
+    # #366: ``token`` alias parity — same value as ``access_token``.
+    assert body["token"] == token
     me = client.get("/auth/me", headers={"Authorization": f"Bearer {token}"})
     assert me.status_code == 200
 

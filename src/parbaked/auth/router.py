@@ -16,7 +16,7 @@ from fastapi import (
     status,
 )
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, computed_field, field_validator
 from slowapi import Limiter
 from sqlmodel import Session
 
@@ -155,6 +155,21 @@ class LoginResponse(BaseModel):
     token_type: str = "Bearer"
     expires_in: int
     user: UserPublic
+
+    # Deprecated alias (#366). v1.3.0a7's #358 swap was implemented as a
+    # hard rename rather than the Option-B non-breaking alias the issue
+    # asked for — every consumer reading ``data.token`` (parbaked's own
+    # pre-a7 starter, fairshare, fairshare2, …) silently broke on
+    # upgrade: login returned 200, ``data.token`` was undefined, no
+    # session established. We re-expose ``token`` as a serialiser-only
+    # mirror of ``access_token`` so the old code paths keep working; new
+    # consumers should read ``access_token`` (OAuth2-conformant). The
+    # alias is scheduled for removal in parbaked 1.4.0.
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def token(self) -> str:
+        """Deprecated: use ``access_token``. Removed in parbaked 1.4.0."""
+        return self.access_token
 
 
 class ChangeEmailRequest(BaseModel):

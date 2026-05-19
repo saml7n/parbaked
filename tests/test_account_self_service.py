@@ -125,7 +125,10 @@ def _sign_up_and_get_token(
         "/auth/login", json={"email": email, "password": password}
     )
     assert r.status_code == 200, r.text
-    token = r.json()["access_token"]
+    body = r.json()
+    # #366: ``token`` alias parity — same value as ``access_token``.
+    assert body["token"] == body["access_token"]
+    token = body["access_token"]
     return user_id, token
 
 
@@ -592,7 +595,10 @@ def _sign_up_and_get_token_no_email_mode(
         "/auth/login", json={"email": email, "password": password}
     )
     assert r.status_code == 200, r.text
-    return r.json()["access_token"]
+    body = r.json()
+    # #366: ``token`` alias parity — same value as ``access_token``.
+    assert body["token"] == body["access_token"]
+    return body["access_token"]
 
 
 def test_change_email_refused_in_no_email_mode(setup_no_email_mode) -> None:
