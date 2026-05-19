@@ -424,12 +424,32 @@ def tunnel(
     )
     env = os.environ.copy()
     env["PARBAKED_TRUST_PROXY_HEADERS"] = "true"
-    raise typer.Exit(
-        _run(
-            ["cloudflared", "tunnel", "--url", f"http://localhost:{port}"],
-            env=env,
-        )
+    # #342: spawn cloudflared as a managed subprocess so Ctrl-C from the
+    # parent reliably tears the child down. Using ``_run`` (which wraps
+    # ``subprocess.run``) leaked orphans on some platforms — the child
+    # didn't always see the SIGINT, and the python parent exited while
+    # cloudflared kept running with a live ``*.trycloudflare.com`` URL
+    # pointing at localhost. Wrap Popen with try/finally: on
+    # KeyboardInterrupt, terminate; if the child doesn't exit within 5s,
+    # kill -9. This matches the pattern already used for ``--tunnel``
+    # bundled mode in ``dev()``.
+    proc = subprocess.Popen(  # noqa: S603 — argv is hard-coded
+        ["cloudflared", "tunnel", "--url", f"http://localhost:{port}"],
+        env=env,
     )
+    try:
+        rc = proc.wait()
+    except KeyboardInterrupt:
+        rc = 0  # user-initiated stop is a clean exit
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+    raise typer.Exit(rc)
 
 
 def _require_onboarded(action: str) -> None:
@@ -552,7 +572,18 @@ def logs() -> None:
     # ``fly logs`` would surface a cryptic "no app specified" error. Point
     # at the right next command instead.
     _require_onboarded("logs")
-    raise typer.Exit(_run(["fly", "logs"]))
+    # #339: pass ``-a <fly_app_name>`` explicitly. flyctl otherwise looks
+    # for ``fly.toml`` in cwd to derive the app name, but parbaked's
+    # generated fly.toml lives at ``.parbaked/build/fly.toml`` — flyctl
+    # can't find it and bails with "Error: the config for your app is
+    # missing an app name." Read the cached app name from the same
+    # ``.parbaked/deploy.json`` the wizard wrote (which ``_require_onboarded``
+    # has already proven exists), so this keeps working even if
+    # ``.parbaked/build`` was cleaned.
+    from parbaked.cli.deploy_wizard import load_state
+
+    fly_app_name = load_state().get("fly_app_name")
+    raise typer.Exit(_run(["fly", "logs", "-a", fly_app_name]))
 
 
 def secrets(
@@ -575,12 +606,24 @@ def secrets(
         )
         raise typer.Exit(1)
 
+    # #340: pass ``-a <fly_app_name>`` explicitly — same root cause as
+    # #339 (logs). flyctl looks for ``fly.toml`` in cwd to derive the app
+    # name, but parbaked's fly.toml is at ``.parbaked/build/fly.toml``,
+    # so flyctl errors with "Error: the config for your app is missing
+    # an app name." Read the cached app name from
+    # ``.parbaked/deploy.json`` — ``_require_onboarded`` has already
+    # proven it exists.
+    from parbaked.cli.deploy_wizard import load_state
+
+    fly_app_name = load_state().get("fly_app_name")
     info(f"Pushing {env_file} → fly secrets…")
     # `fly secrets import` reads from stdin
     try:
         with env_file.open("rb") as fh:
             rc = subprocess.run(
-                ["fly", "secrets", "import"], stdin=fh, check=False
+                ["fly", "secrets", "import", "-a", fly_app_name],
+                stdin=fh,
+                check=False,
             ).returncode
     except KeyboardInterrupt:
         rc = 130

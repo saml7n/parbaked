@@ -145,10 +145,12 @@ def test_dev_builds_uvicorn_argv(runner, tmp_path, monkeypatch) -> None:
     def fake_which(name: str) -> str | None:
         return "/usr/bin/uvicorn" if name == "uvicorn" else None
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", side_effect=fake_which), \
@@ -170,10 +172,12 @@ def test_dev_disables_reload_when_no_reload_passed(runner, tmp_path, monkeypatch
     _kernel_project(tmp_path)
     captured: dict = {}
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
@@ -192,10 +196,12 @@ def test_dev_falls_back_to_uv_run_when_uvicorn_not_on_path(runner, tmp_path, mon
         # uvicorn missing, uv present
         return "/usr/bin/uv" if name == "uv" else None
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", side_effect=fake_which), \
@@ -306,10 +312,12 @@ def test_dev_port_free_proceeds_to_uvicorn(runner, tmp_path, monkeypatch) -> Non
         # ``uvicorn`` invocation path (not the ``uv run uvicorn`` wrapper).
         return "/x/uvicorn" if name == "uvicorn" else None
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.socket.socket", _fake_socket(61)), \
@@ -371,11 +379,13 @@ def test_dev_without_parbaked_toml_errors_with_scaffold_hint(
 
 
 def _capture_run(captured: dict):
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
         captured["env"] = env
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
     return fake_run
 
@@ -546,19 +556,66 @@ def test_dev_malformed_toml_does_not_crash(runner, tmp_path, monkeypatch) -> Non
 
 
 # -------------------- tunnel --------------------
+#
+# #342: ``parbaked tunnel`` spawns cloudflared via ``subprocess.Popen``
+# (NOT ``subprocess.run``) so we can attach a try/finally and tear the
+# child down on Ctrl-C. Tests patch ``Popen`` and provide a fake handle
+# whose ``wait`` either returns cleanly or raises KeyboardInterrupt.
+
+
+class _FakeCloudflaredProc:
+    """Stand-in for the ``Popen`` returned by ``subprocess.Popen``.
+
+    ``wait`` defaults to a clean return-code-0 exit. Override per-test
+    when you need a KeyboardInterrupt or a timeout simulation.
+    """
+
+    def __init__(
+        self,
+        *,
+        wait_raises: BaseException | None = None,
+        first_wait_timeout: bool = False,
+    ) -> None:
+        self._wait_raises = wait_raises
+        self._first_wait_timeout = first_wait_timeout
+        self._wait_calls = 0
+        self.terminated = False
+        self.killed = False
+        self._returncode: int | None = None
+
+    def wait(self, timeout: float | None = None) -> int:
+        self._wait_calls += 1
+        if self._wait_raises is not None and self._wait_calls == 1:
+            raise self._wait_raises
+        if self._first_wait_timeout and self._wait_calls == 1:
+            # Simulate a child that ignored SIGTERM — the first wait
+            # times out, prompting the caller to escalate to kill().
+            import subprocess as _sp
+            raise _sp.TimeoutExpired(cmd=["cloudflared"], timeout=timeout)
+        self._returncode = 0
+        return 0
+
+    def poll(self) -> int | None:
+        return self._returncode
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+    def kill(self) -> None:
+        self.killed = True
+        self._returncode = -9
 
 
 def test_tunnel_invokes_cloudflared_with_default_port(runner) -> None:
     captured: dict = {}
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_popen(cmd, env=None, **kwargs):
         captured["cmd"] = cmd
-        class _R:
-            returncode = 0
-        return _R()
+        captured["env"] = env
+        return _FakeCloudflaredProc()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+         patch("parbaked.cli.ops.subprocess.Popen", side_effect=fake_popen):
         result = runner.invoke(app, ["tunnel"])
     assert result.exit_code == 0
     assert captured["cmd"] == [
@@ -569,14 +626,12 @@ def test_tunnel_invokes_cloudflared_with_default_port(runner) -> None:
 def test_tunnel_honours_custom_port(runner) -> None:
     captured: dict = {}
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_popen(cmd, env=None, **kwargs):
         captured["cmd"] = cmd
-        class _R:
-            returncode = 0
-        return _R()
+        return _FakeCloudflaredProc()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+         patch("parbaked.cli.ops.subprocess.Popen", side_effect=fake_popen):
         result = runner.invoke(app, ["tunnel", "--port", "4242"])
     assert result.exit_code == 0
     assert captured["cmd"][-1] == "http://localhost:4242"
@@ -600,15 +655,13 @@ def test_tunnel_sets_trust_proxy_headers_env(runner) -> None:
     request would share one rate-limit bucket."""
     captured: dict = {}
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_popen(cmd, env=None, **kwargs):
         captured["cmd"] = cmd
         captured["env"] = env
-        class _R:
-            returncode = 0
-        return _R()
+        return _FakeCloudflaredProc()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+         patch("parbaked.cli.ops.subprocess.Popen", side_effect=fake_popen):
         result = runner.invoke(app, ["tunnel"])
     assert result.exit_code == 0
     assert captured["env"] is not None
@@ -616,6 +669,75 @@ def test_tunnel_sets_trust_proxy_headers_env(runner) -> None:
     # The reminder must reach the operator — they need to set the env var
     # on their separately-running parbaked dev process.
     assert "PARBAKED_TRUST_PROXY_HEADERS" in result.output
+
+
+# -------------------- tunnel: signal propagation (#342) --------------------
+#
+# Before #342, ``parbaked tunnel`` spawned cloudflared via ``subprocess.run``,
+# which on Ctrl-C left the child running as an orphan in some shells / OSes.
+# Each Ctrl-C-then-retry cycle leaked another ``*.trycloudflare.com`` URL
+# pointing at localhost — a resource and security leak. The fix wraps the
+# child Popen in a try/finally that ``proc.terminate()`` on KeyboardInterrupt
+# and escalates to ``proc.kill()`` if the child ignores SIGTERM after 5s.
+
+
+def test_tunnel_terminates_cloudflared_on_ctrl_c(runner) -> None:
+    """Ctrl-C while ``parbaked tunnel`` is running must SIGTERM the
+    cloudflared child — no orphan left behind (#342)."""
+    proc = _FakeCloudflaredProc(wait_raises=KeyboardInterrupt())
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
+         patch("parbaked.cli.ops.subprocess.Popen", return_value=proc):
+        result = runner.invoke(app, ["tunnel"])
+
+    # User-initiated stop is a clean exit.
+    assert result.exit_code == 0, result.output
+    assert proc.terminated, "cloudflared should have been terminated on Ctrl-C"
+    assert not proc.killed, "SIGKILL should only fire after SIGTERM times out"
+
+
+def test_tunnel_kills_cloudflared_if_terminate_times_out(runner) -> None:
+    """If cloudflared ignores SIGTERM (timeout=5s), escalate to SIGKILL.
+    Without this, a hung child still leaks the trycloudflare URL."""
+    import subprocess as _sp
+
+    # Hand-rolled fake: wait call 1 raises KeyboardInterrupt (the Ctrl-C),
+    # wait call 2 (the post-terminate grace wait) raises TimeoutExpired
+    # (cloudflared ignored SIGTERM), wait call 3 (after SIGKILL) returns
+    # cleanly. Tracks terminate/kill so we can assert escalation order.
+    class _StubbornProc:
+        def __init__(self) -> None:
+            self.terminated = False
+            self.killed = False
+            self._wait_calls = 0
+            self._returncode: int | None = None
+
+        def wait(self, timeout: float | None = None) -> int:
+            self._wait_calls += 1
+            if self._wait_calls == 1:
+                raise KeyboardInterrupt()
+            if self._wait_calls == 2:
+                raise _sp.TimeoutExpired(cmd=["cloudflared"], timeout=timeout)
+            self._returncode = -9
+            return -9
+
+        def poll(self) -> int | None:
+            return self._returncode
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def kill(self) -> None:
+            self.killed = True
+
+    proc = _StubbornProc()
+    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
+         patch("parbaked.cli.ops.subprocess.Popen", return_value=proc):
+        result = runner.invoke(app, ["tunnel"])
+
+    assert result.exit_code == 0, result.output
+    assert proc.terminated, "SIGTERM must have been attempted first"
+    assert proc.killed, "must escalate to SIGKILL when child ignores SIGTERM"
 
 
 # -------------------- dev --tunnel (#212) --------------------
@@ -648,11 +770,13 @@ def test_dev_tunnel_wires_app_url_and_trust_proxy(runner, tmp_path, monkeypatch)
         captured["cloudflared_port"] = port
         return _FakeProc(), "https://example-tunnel.trycloudflare.com"
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
         captured["env"] = env
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
@@ -683,9 +807,11 @@ def test_dev_tunnel_uses_custom_port(runner, tmp_path, monkeypatch) -> None:
         captured["cloudflared_port"] = port
         return _FakeProc(), "https://x.trycloudflare.com"
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
@@ -720,9 +846,11 @@ def test_dev_without_tunnel_skips_cloudflared(runner, tmp_path, monkeypatch) -> 
         cloudflared_called["n"] += 1
         raise AssertionError("cloudflared started without --tunnel")
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/uvicorn"), \
@@ -775,9 +903,11 @@ def test_dev_tunnel_tears_down_cloudflared_on_uvicorn_failure(
     def fake_start(port: int):
         return _FakeProc(), "https://x.trycloudflare.com"
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         class _R:
             returncode = 7  # uvicorn died
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
@@ -800,10 +930,12 @@ def test_deploy_invokes_fly_deploy(runner, tmp_path, monkeypatch) -> None:
     (tmp_path / "Dockerfile").write_text("FROM python:3.12-slim\n")
     captured: dict = {}
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/usr/local/bin/fly"), \
@@ -839,11 +971,13 @@ def test_deploy_errors_without_init(runner, tmp_path, monkeypatch) -> None:
     (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
     fly_called: dict = {"count": 0}
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         if cmd[:1] == ["fly"]:
             fly_called["count"] += 1
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
@@ -900,10 +1034,12 @@ def test_deploy_works_with_user_owned_files(runner, tmp_path, monkeypatch) -> No
     (tmp_path / "fly.toml").write_text('app = "myapp"\n')
     captured: list[list[str]] = []
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured.append(list(cmd))
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
@@ -945,7 +1081,7 @@ def test_deploy_friendly_error_when_frontend_source_dir_escapes_root(
     _onboard(tmp_path, fly_app_name="demo-xyzab")
     fly_called: dict = {"count": 0}
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         if cmd[:1] == ["fly"]:
             fly_called["count"] += 1
         class _R:
@@ -990,7 +1126,7 @@ def test_deploy_friendly_error_on_malformed_parbaked_toml(
     )
     _onboard(tmp_path, fly_app_name="demo-xyzab")
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         class _R:
             returncode = 0
             stdout = "[]"
@@ -1013,21 +1149,28 @@ def test_deploy_friendly_error_on_malformed_parbaked_toml(
 
 
 def test_logs_invokes_fly_logs(runner, tmp_path, monkeypatch) -> None:
+    """#339: ``fly logs`` MUST be invoked with ``-a <fly_app_name>``.
+    Without it, flyctl looks for ``fly.toml`` in cwd to derive the app
+    name — and parbaked's generated fly.toml lives at
+    ``.parbaked/build/fly.toml``, not project root, so flyctl errors with
+    "Error: the config for your app is missing an app name."""
     monkeypatch.chdir(tmp_path)
-    _onboard(tmp_path)
+    _onboard(tmp_path, fly_app_name="demo-vqa28")
     captured: dict = {}
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
          patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
         result = runner.invoke(app, ["logs"])
     assert result.exit_code == 0
-    assert captured["cmd"] == ["fly", "logs"]
+    assert captured["cmd"] == ["fly", "logs", "-a", "demo-vqa28"]
 
 
 def test_logs_errors_without_onboarding(runner, tmp_path, monkeypatch) -> None:
@@ -1037,11 +1180,13 @@ def test_logs_errors_without_onboarding(runner, tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     fly_called: dict = {"count": 0}
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         if cmd[:1] == ["fly"]:
             fly_called["count"] += 1
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
@@ -1069,24 +1214,30 @@ def test_push_secrets_errors_when_env_file_missing(runner, tmp_path, monkeypatch
 def test_push_secrets_pipes_env_file_to_fly_secrets_import(
     runner, tmp_path, monkeypatch
 ) -> None:
+    """#340: ``fly secrets import`` MUST be invoked with ``-a
+    <fly_app_name>``. Same root cause as #339 — flyctl can't auto-derive
+    the app from cwd because parbaked's fly.toml lives at
+    ``.parbaked/build/fly.toml``, not project root."""
     monkeypatch.chdir(tmp_path)
-    _onboard(tmp_path)
+    _onboard(tmp_path, fly_app_name="demo-vqa28")
     env = tmp_path / ".env"
     env.write_text("PARBAKED_RESEND_KEY=re_xxx\nPARBAKED_ADMIN_PASSWORD=secret\n")
     captured: dict = {}
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
         captured["stdin_bytes"] = stdin.read() if stdin else None
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
          patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
         result = runner.invoke(app, ["push-secrets", "--env-file", str(env)])
     assert result.exit_code == 0
-    assert captured["cmd"] == ["fly", "secrets", "import"]
+    assert captured["cmd"] == ["fly", "secrets", "import", "-a", "demo-vqa28"]
     assert b"PARBAKED_RESEND_KEY=re_xxx" in captured["stdin_bytes"]
     assert b"PARBAKED_ADMIN_PASSWORD=secret" in captured["stdin_bytes"]
 
@@ -1109,11 +1260,13 @@ def test_push_secrets_errors_without_onboarding(runner, tmp_path, monkeypatch) -
     env.write_text("PARBAKED_RESEND_KEY=re_xxx\n")
     fly_called: dict = {"count": 0}
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         if cmd[:1] == ["fly"]:
             fly_called["count"] += 1
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
@@ -1145,10 +1298,12 @@ def test_secrets_alias_still_works_with_deprecation_notice(
     env.write_text("PARBAKED_RESEND_KEY=re_xxx\n")
     captured: dict = {}
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     # CliRunner mixes stdout + stderr by default; pass mix_stderr=False
@@ -1162,9 +1317,10 @@ def test_secrets_alias_still_works_with_deprecation_notice(
          patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
         result = sep_runner.invoke(app, ["secrets", "--env-file", str(env)])
 
-    # The forward worked (exit 0, fly secrets import got invoked)
+    # The forward worked (exit 0, fly secrets import got invoked with -a)
     assert result.exit_code == 0, result.output
-    assert captured["cmd"] == ["fly", "secrets", "import"]
+    assert captured["cmd"][:3] == ["fly", "secrets", "import"]
+    assert "-a" in captured["cmd"]
 
     # The deprecation notice reached the operator. We check both stderr
     # (preferred path) and the combined output (fallback for runners
