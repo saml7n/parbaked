@@ -392,6 +392,118 @@ def test_users_list_returns_structured_rows(tmp_path: Path, monkeypatch) -> None
     assert "is_admin" not in user
 
 
+# -------------------- users_show (#279) --------------------
+
+
+def test_users_show_returns_user_when_found(tmp_path: Path, monkeypatch) -> None:
+    """#279: a single-row lookup returns the same per-user fields
+    users_list does, plus the approved_at / revoked_at lifecycle
+    timestamps a caller looking at one user typically needs."""
+    _make_project(tmp_path)
+    from fastapi.testclient import TestClient
+
+    from parbaked.runtime import create_app
+    runtime_app = create_app(
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="x",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    TestClient(runtime_app).post(
+        "/auth/signup",
+        json={"email": "alice@example.com", "name": "Alice", "password": "longenoughpassword"},
+    )
+
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    result = mcp.tool_users_show("alice@example.com")
+    assert result["ok"] is True
+    user = result["user"]
+    assert user["email"] == "alice@example.com"
+    assert user["name"] == "Alice"
+    assert user["status"] == "pending"
+    assert "id" in user
+    assert "created_at" in user
+    # Lifecycle timestamps surface for the single-user view even when
+    # they haven't fired yet — the caller needs to be able to read
+    # ``None`` and tell "not approved yet" from "key missing".
+    assert "approved_at" in user
+    assert user["approved_at"] is None
+    assert "revoked_at" in user
+    assert user["revoked_at"] is None
+
+
+def test_users_show_case_insensitive_lookup(tmp_path: Path, monkeypatch) -> None:
+    """Emails store lower-cased (#164); the caller can pass any case."""
+    _make_project(tmp_path)
+    from fastapi.testclient import TestClient
+
+    from parbaked.runtime import create_app
+    runtime_app = create_app(
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="x",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    TestClient(runtime_app).post(
+        "/auth/signup",
+        json={"email": "alice@example.com", "name": "Alice", "password": "longenoughpassword"},
+    )
+
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    result = mcp.tool_users_show("ALICE@EXAMPLE.COM")
+    assert result["ok"] is True
+    assert result["user"]["email"] == "alice@example.com"
+
+
+def test_users_show_returns_error_when_not_found(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Miss returns ``{ok: False, error: ...}`` — the same shape
+    tool_users_approve uses for the same scenario, so the agent's
+    error-handling branch is uniform across user tools."""
+    _make_project(tmp_path)
+
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    result = mcp.tool_users_show("ghost@example.com")
+    assert result["ok"] is False
+    assert "no user with email" in result["error"]
+    assert "ghost@example.com" in result["error"]
+
+
+def test_users_show_outside_project_fails(tmp_path: Path) -> None:
+    """No parbaked.toml → friendly error, not a crash."""
+    result = mcp.tool_users_show("nobody@example.com")
+    assert result["ok"] is False
+    assert "parbaked.toml" in result["error"]
+
+
+def test_users_show_friendly_error_when_db_not_initialised(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Mirrors users_list (#154): a scaffolded-but-never-run project
+    has no users table — surface a hint instead of a SQLAlchemy
+    traceback."""
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    result = mcp.tool_users_show("anyone@example.com")
+    assert result["ok"] is False
+    assert "not initialized" in result["error"]
+
+
 # -------------------- email_setup_status --------------------
 
 

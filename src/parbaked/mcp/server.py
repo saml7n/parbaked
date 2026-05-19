@@ -367,6 +367,70 @@ def tool_users_list() -> dict[str, Any]:
     }
 
 
+def tool_users_show(email: str) -> dict[str, Any]:
+    """Look up one user by email. Mirrors ``parbaked users show``.
+
+    Returns the same per-row fields ``tool_users_list`` does — id,
+    email, name, status, email_verified, created_at, plus the
+    ``approved_at`` / ``revoked_at`` lifecycle timestamps callers
+    inspecting a single user typically care about (#279). On miss
+    returns ``{"ok": False, "error": "no user with email ..."}``.
+
+    Saves the round trip of ``users_list`` + client-side filter when
+    the agent already knows the address.
+    """
+    if not _in_parbaked_project():
+        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+    from sqlalchemy.exc import OperationalError
+    from sqlmodel import select
+
+    from parbaked.auth.models import User
+    from parbaked.cli._db import open_session
+
+    session = next(open_session())
+    try:
+        # Emails are stored lower-cased at signup (#164); lower-case
+        # the caller's argument so case variants resolve to the same
+        # row — same discipline as tool_users_approve.
+        user = session.exec(select(User).where(User.email == email.lower())).first()
+    except OperationalError as exc:
+        # Same friendly-hint translation as tool_users_list — a fresh
+        # project that's never been booted has no users table yet.
+        if "no such table" in str(exc).lower():
+            return {
+                "ok": False,
+                "error": (
+                    "users table not initialized — run `parbaked dev` once "
+                    "to apply migrations"
+                ),
+            }
+        raise
+    if user is None:
+        return {"ok": False, "error": f"no user with email {email}"}
+    return {
+        "ok": True,
+        "user": {
+            "id": str(user.id),
+            "email": user.email,
+            "name": user.name,
+            "status": user.status.value,
+            "email_verified": user.email_verified_at is not None,
+            "email_verified_at": (
+                user.email_verified_at.isoformat()
+                if user.email_verified_at is not None
+                else None
+            ),
+            "created_at": user.created_at.isoformat(),
+            "approved_at": (
+                user.approved_at.isoformat() if user.approved_at is not None else None
+            ),
+            "revoked_at": (
+                user.revoked_at.isoformat() if user.revoked_at is not None else None
+            ),
+        },
+    }
+
+
 def tool_users_approve(email: str) -> dict[str, Any]:
     """Wraps ``parbaked users approve``. Returns whether the row
     transitioned (False = was already active)."""
@@ -624,6 +688,12 @@ TOOLS: dict[str, tuple[str, Callable[..., dict[str, Any]]]] = {
     ),
     "dev": ("Start the local dev server in the background; returns the URL", tool_dev),
     "users_list": ("Every parbaked user as structured JSON", tool_users_list),
+    "users_show": (
+        "Look up a single user by email — same fields users_list returns "
+        "for that row, plus approved_at / revoked_at lifecycle timestamps "
+        "(#279).",
+        tool_users_show,
+    ),
     "users_approve": ("Approve a pending user by email", tool_users_approve),
     "email_setup_status": ("Report current email transport mode", tool_email_setup_status),
     "deploy_status": ("Whether the project has been deployed to fly.io", tool_deploy_status),
