@@ -659,25 +659,33 @@ def tool_admin_signin() -> dict[str, Any]:
     }
 
 
-def tool_eject(target_dir: str | None = None) -> dict[str, Any]:
+def tool_eject(
+    target_dir: str | None = None,
+    *,
+    force: bool = False,
+) -> dict[str, Any]:
     """Run ``parbaked eject`` and return the produced artifact list (#280).
 
     Mirrors the CLI command — calls :func:`parbaked.eject` (lifted to
     the public surface per #229) to produce a self-contained
     off-boarding export: schema.sql + data/*.csv + Dockerfile +
-    fly.toml + .env.example + MANIFEST.md. Idempotent — overwrites
-    the target directory if it already exists, same as the CLI.
+    fly.toml + .env.example + MANIFEST.md.
 
     ``target_dir`` defaults to ``./parbaked-export`` (the same default
-    the CLI uses). The path must stay inside cwd — eject writes the
-    whole tree, so an unbounded path lets a misbehaving agent stomp
-    on arbitrary directories. Same containment discipline as
-    ``tool_scaffold`` (#152).
+    the CLI uses). The path must stay inside cwd — defence-in-depth
+    from #285. Same containment discipline as ``tool_scaffold`` (#152).
+
+    Eject refuses to write into a non-empty directory unless either
+    (a) the directory already contains a prior parbaked-export
+    MANIFEST.md, or (b) ``force=True`` is passed. Eject does NOT
+    ``shutil.rmtree`` the target — files are overwritten by name, so
+    unrelated artifacts in the target survive (#290).
 
     Returns ``{"ok": True, "target": "<abs path>", "files": [...]}``
-    with ``files`` listing the export's artifacts in repository
-    order — schema/Dockerfile/fly.toml/.env.example/MANIFEST.md plus
-    each data CSV. The agent can then read MANIFEST.md or the CSVs
+    on success, ``{"ok": False, "error": "..."}`` on a refused
+    overwrite. ``files`` lists the export's artifacts —
+    schema/Dockerfile/fly.toml/.env.example/MANIFEST.md plus each
+    data CSV. The agent can then read MANIFEST.md or the CSVs
     directly if it wants to verify the dump shape.
     """
     if not _in_parbaked_project():
@@ -686,6 +694,7 @@ def tool_eject(target_dir: str | None = None) -> dict[str, Any]:
     from parbaked.cli._db import load_config
     from parbaked.eject import DEFAULT_OUTPUT
     from parbaked.eject import eject as _eject
+    from parbaked.exceptions import EjectError
 
     target_path = (
         DEFAULT_OUTPUT if target_dir is None else Path(target_dir).expanduser()
@@ -701,26 +710,30 @@ def tool_eject(target_dir: str | None = None) -> dict[str, Any]:
         else (Path.cwd() / target_path)
     ).resolve()
     cwd = Path.cwd().resolve()
-    # Eject is DESTRUCTIVE — ``parbaked.eject._eject`` runs
-    # ``shutil.rmtree(output_dir)`` before populating the export tree
-    # (#229). ``target_abs == cwd`` would wipe the entire project
-    # (parbaked.toml, routes/, models.py, .parbaked.json, DB) — refuse
-    # cwd itself, not just paths outside it. The scaffold tool's
+    # Containment stays as defence-in-depth even though eject no longer
+    # rmtree's the target (#290): an agent invoking ``tool_eject`` with
+    # ``target_dir="."`` and ``force=True`` would otherwise scatter
+    # schema.sql / Dockerfile / fly.toml / .env.example / MANIFEST.md
+    # into the project root, clobbering live files. The scaffold tool's
     # containment check intentionally allows ``parent == cwd`` because
     # scaffold creates a subdirectory; eject's contract is different.
-    # (#280 Devin — critical data-loss vector.)
+    # (#280 Devin — critical-vector belt; #290 — refuse-or-overwrite is
+    # the braces.)
     if target_abs == cwd or not target_abs.is_relative_to(cwd):
         return {
             "ok": False,
             "error": (
                 "eject target_dir must be a STRICT subdirectory of the "
                 "current working directory — pointing at cwd itself would "
-                "delete the project tree."
+                "scatter export files across the project tree."
             ),
         }
 
     config = load_config()
-    out = _eject(target_abs, config=config)
+    try:
+        out = _eject(target_abs, config=config, force=force)
+    except EjectError as exc:
+        return {"ok": False, "error": str(exc)}
 
     # List the artifacts written so the agent can read / iterate without
     # an extra directory walk. Sort for determinism — the agent shouldn't
@@ -1123,10 +1136,13 @@ TOOLS: dict[str, tuple[str, Callable[..., dict[str, Any]]]] = {
     "eject": (
         "Run `parbaked eject` — produce a self-contained "
         "off-boarding export (schema.sql + CSVs + Dockerfile + "
-        "fly.toml + .env.example + MANIFEST.md). Idempotent; "
-        "target_dir defaults to ./parbaked-export and must stay "
-        "inside cwd. Returns the artifact list so the agent can "
-        "read MANIFEST.md or the CSVs directly (#280).",
+        "fly.toml + .env.example + MANIFEST.md). target_dir "
+        "defaults to ./parbaked-export and must stay inside cwd. "
+        "Refuses to overwrite a non-empty directory unless it's a "
+        "prior parbaked-export or force=True is passed; eject "
+        "never rmtrees the target (#290). Returns the artifact "
+        "list so the agent can read MANIFEST.md or the CSVs "
+        "directly (#280).",
         tool_eject,
     ),
     "email_setup_status": ("Report current email transport mode", tool_email_setup_status),

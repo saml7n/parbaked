@@ -363,7 +363,20 @@ def eject_cmd(
     output: Path = typer.Option(
         Path("parbaked-export"),
         "--output", "-o",
-        help="Directory to write the export into. Overwrites if it exists.",
+        help=(
+            "Directory to write the export into. Refuses to overwrite "
+            "a non-empty directory unless it's a prior parbaked-export "
+            "or --force is passed."
+        ),
+    ),
+    force: bool = typer.Option(
+        False,
+        "--force",
+        help=(
+            "Overwrite a non-empty output directory even when it isn't "
+            "a prior parbaked-export. Files are still written by name "
+            "(no rmtree)."
+        ),
     ),
 ) -> None:
     """Produce a self-contained export the operator can take anywhere.
@@ -372,17 +385,26 @@ def eject_cmd(
     + MANIFEST.md. The MANIFEST points at the Data Format Guarantees
     doc — the contract every byte in the export is built against.
 
-    Idempotent — running ``parbaked eject`` again replaces the prior
-    output directory.     """
+    Idempotent over a prior export — running ``parbaked eject`` again
+    against the default ``parbaked-export/`` directory recognises the
+    prior MANIFEST.md sentinel and overwrites in place. Pointing at a
+    non-empty arbitrary directory is refused unless you pass
+    ``--force`` (#290).
+    """
     from parbaked.config import ParbakedConfig
     from parbaked.eject import eject as _eject
+    from parbaked.exceptions import EjectError
 
     if not Path("parbaked.toml").exists():
         error("No parbaked.toml found. parbaked eject must run at the project root.")
         raise typer.Exit(1)
 
     config = ParbakedConfig()
-    out = _eject(output, config=config)
+    try:
+        out = _eject(output, config=config, force=force)
+    except EjectError as exc:
+        error(str(exc))
+        raise typer.Exit(1) from exc
     success(f"exported parbaked data to {out}")
     info("")
     info("Read MANIFEST.md inside for the file map + format details.")

@@ -120,13 +120,21 @@ def test_eject_requires_parbaked_toml(tmp_path: Path) -> None:
 
 
 def test_eject_overwrites_prior_export(tmp_path: Path) -> None:
-    """Re-running eject replaces the prior output dir — no leftovers."""
+    """Re-running eject over a prior export overwrites in place. Stale
+    CSVs from removed tables get cleaned (bounded to data/ + the prior
+    MANIFEST's table list), but unrelated files dropped into the export
+    directory survive — eject doesn't rmtree (#290)."""
     config = _seed_db(tmp_path)
     out = tmp_path / "export"
     eject(out, config=config)
+    # A non-parbaked file the user kept alongside the export.
     (out / "stale.txt").write_text("old")
     eject(out, config=config)
-    assert not (out / "stale.txt").exists()
+    # The sentinel-detected re-eject overwrites the parbaked-owned files
+    # in place; unrelated artifacts are preserved (no rmtree).
+    assert (out / "stale.txt").exists(), (
+        "eject must not rmtree the output dir — unrelated files have to survive"
+    )
     assert (out / "MANIFEST.md").exists()
 
 
