@@ -1150,7 +1150,27 @@ def complete_email_change(
     # have to re-login.
     user.revoked_at = datetime.now(UTC)
     session.add(user)
-    session.commit()
+    try:
+        session.commit()
+    except IntegrityError:
+        # TOCTOU: another user grabbed the destination email between
+        # the pre-check SELECT above and this commit. The DB UNIQUE
+        # constraint won the race; return the same 409 outcome the
+        # pre-check would have produced (mirrors signup_user's pattern
+        # for the same race — #275 Devin).
+        session.rollback()
+        log_event(
+            "user.email_change.fail",
+            user_id=str(user.id),
+            email=old_email,
+            ip=ip,
+            success=False,
+            extra={
+                "reason": "conflict_race",
+                "new_email": normalised_new,
+            },
+        )
+        return EmailChangeCompleteOutcome.conflict, user
     session.refresh(user)
 
     # Courtesy notification to the OLD inbox so the previous-address
