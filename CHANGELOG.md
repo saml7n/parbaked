@@ -9,6 +9,40 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ## [Unreleased]
 
+## [1.3.0a6] — 2026-05-19
+
+GDPR + safety release. Headline:
+
+- **GDPR self-service** (#275): `DELETE /auth/me` soft-deletes the
+  current user (scrubs email + name, poisons hash, revokes JWTs,
+  fires new `on_delete` hook), `POST /auth/me/email` + verify
+  changes email with a verify-the-new-inbox round-trip.
+- **Safer eject** (#290): `parbaked eject` no longer `shutil.rmtree`s
+  user-supplied paths. Refuses non-empty dirs unless the MANIFEST
+  sentinel proves it's a prior eject or `--force` is passed. Bounded
+  stale-CSV sweep when overwriting.
+- **Eject exports consumer tables** (#287): the export now includes
+  every consumer-defined table from `models.py`, not just parbaked-
+  owned ones. The "walk away with your data" promise is real now.
+- **Hooks autoload** (#288): drop a `hooks.py` at the project root
+  and `parbaked dev` picks it up. Was previously documented but
+  unreachable from the kernel-runtime entry point.
+- **MCP tier-1 + tier-2** (#279, #280): added `status`, `users_show`,
+  `users_reject`, `users_issue_reset`, `admin_signin`, `eject` tools,
+  plus `add_model(per_user=False)`. Critical eject-cwd data-loss
+  vector caught by Devin Review (#285).
+- **Webhooks** (#273): new `parbaked.webhook(...)` decorator +
+  `verify_hmac()` helper, `routes/webhooks/` auto-discovery, GitHub
+  and Stripe examples.
+- **Background work** (#274): `BackgroundTasks` re-exported from
+  `parbaked` top-level; AGENTS.md grew a "Background work" section.
+- **Realtime docs** (#278): SSE-is-the-supported-path, WebSockets-
+  need-eject — documented in AGENTS.md.
+- **Wizard persists secrets** (#284): `parbaked init` now writes
+  generated `PARBAKED_JWT_SECRET` / `PARBAKED_APPROVAL_TOKEN_SECRET`
+  / `PARBAKED_ADMIN_PASSWORD` to `.parbaked.json` so the operator
+  can read the admin password without `fly ssh`.
+
 ### Changed
 - **Breaking (eject):** `parbaked eject` no longer runs `shutil.rmtree`
   on the output directory. It refuses to write into a non-empty
