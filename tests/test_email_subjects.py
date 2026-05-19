@@ -334,6 +334,70 @@ def test_empty_email_subjects_block_still_loads(tmp_path: Path) -> None:
     assert cfg.email.subjects.admin_signin is None
 
 
+# -------------------- #212: unknown placeholders warn at boot --------------------
+
+
+def test_unknown_placeholder_in_subject_warns(tmp_path: Path, caplog) -> None:
+    """A typo'd placeholder (``{user_emial}`` instead of ``{user_name}``)
+    must fire a WARNING at config-load. ``_SafePlaceholders`` still
+    renders the literal placeholder verbatim — that's a forward-compat
+    feature — but boot-time logging gives the operator a chance to
+    notice the typo before users start receiving broken-looking
+    emails. #212."""
+    _write_toml(
+        tmp_path,
+        "\n".join([
+            'app_name = "Acme"',
+            "",
+            "[email.subjects]",
+            'user_verify = "Verify {user_emial}"',
+        ]),
+    )
+    with caplog.at_level("WARNING", logger="parbaked.config"):
+        ParbakedConfig()
+    # Warning must name the field, the offending placeholder, and the
+    # valid alternatives so the fix is one glance away.
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("user_verify" in m and "user_emial" in m for m in msgs), msgs
+
+
+def test_known_placeholder_in_wrong_template_warns(tmp_path: Path, caplog) -> None:
+    """``{user_email}`` is exposed by ``admin_approval_request`` only —
+    using it in ``user_verify`` is technically a typo (the renderer
+    won't substitute it). #212 catches this at boot."""
+    _write_toml(
+        tmp_path,
+        "\n".join([
+            'app_name = "Acme"',
+            "",
+            "[email.subjects]",
+            'user_verify = "Verify {user_email}"',
+        ]),
+    )
+    with caplog.at_level("WARNING", logger="parbaked.config"):
+        ParbakedConfig()
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("user_verify" in m and "user_email" in m for m in msgs), msgs
+
+
+def test_valid_placeholders_do_not_warn(tmp_path: Path, caplog) -> None:
+    """Sanity check: a subject that uses only the documented placeholders
+    must not trigger the warning. Otherwise the signal is useless."""
+    _write_toml(
+        tmp_path,
+        "\n".join([
+            'app_name = "Acme"',
+            "",
+            "[email.subjects]",
+            'user_verify = "Welcome {user_name} to {app_name}"',
+            'admin_approval_request = "[{app_name}] {user_name} <{user_email}>"',
+        ]),
+    )
+    with caplog.at_level("WARNING", logger="parbaked.config"):
+        ParbakedConfig()
+    assert not [r for r in caplog.records if "placeholder" in r.getMessage()]
+
+
 def test_unknown_email_subjects_env_var_raises(tmp_path: Path, monkeypatch) -> None:
     """The same DX problem at the env-var layer (#203 bonus): a typo'd
     ``PARBAKED_EMAIL_SUBJECTS_VRIFY`` must also fail loudly — pydantic-

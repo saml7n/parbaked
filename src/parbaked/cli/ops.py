@@ -8,12 +8,30 @@ ship on Windows by default, so we don't use it anywhere — the same
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
+import threading
+import time
 import tomllib
 from pathlib import Path
 
 import typer
+
+# Match the ``https://*.trycloudflare.com`` quick-tunnel URLs cloudflared
+# prints on stdout/stderr a few seconds after launch. The URL goes into a
+# bordered "panel" that includes leading whitespace and surrounding text —
+# anchor on the scheme so we capture the URL regardless of decoration.
+_TRYCLOUDFLARE_URL_RE = re.compile(
+    r"https://[a-z0-9-]+\.trycloudflare\.com"
+)
+
+_CLOUDFLARED_INSTALL_HINT = (
+    "Install cloudflared:\n"
+    "  macOS:    brew install cloudflared\n"
+    "  Windows:  winget install --id Cloudflare.cloudflared\n"
+    "  Linux:    https://github.com/cloudflare/cloudflared/releases"
+)
 
 
 def _require(binary: str, install_hint: str) -> None:
@@ -77,6 +95,76 @@ def _user_set_app_url() -> bool:
     return False
 
 
+def _start_cloudflared(port: int) -> tuple[subprocess.Popen, str]:
+    """Spawn ``cloudflared tunnel --url http://localhost:<port>`` and wait
+    for it to print its ``*.trycloudflare.com`` URL.
+
+    Returns the running ``Popen`` handle and the captured tunnel URL. The
+    caller is responsible for terminating the process when done — usually
+    in a try/finally around the uvicorn run.
+
+    cloudflared prints the tunnel URL on stderr inside a bordered panel a
+    few seconds after launch; we tail combined stdout/stderr from a thread
+    and scan each line for the URL. Output is mirrored back to the user's
+    terminal so they still see cloudflared's startup logs (handy when DNS
+    or signature checks fail and we'd otherwise eat the error).
+
+    Raises ``typer.Exit(1)`` if cloudflared dies before printing a URL, or
+    if we time out waiting (~30s — generous for slow CI / first-launch
+    cert fetch but short enough that a misconfigured local network surfaces
+    quickly rather than hanging forever).
+    """
+    proc = subprocess.Popen(  # noqa: S603 — argv is hard-coded
+        ["cloudflared", "tunnel", "--url", f"http://localhost:{port}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+
+    tunnel_url: list[str | None] = [None]
+
+    def _tail() -> None:
+        # Drain cloudflared's combined output: mirror every line back to the
+        # operator's stderr (so they see startup progress / errors) AND scan
+        # for the trycloudflare URL the moment it lands.
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            typer.echo(line.rstrip(), err=True)
+            if tunnel_url[0] is None:
+                match = _TRYCLOUDFLARE_URL_RE.search(line)
+                if match:
+                    tunnel_url[0] = match.group(0)
+
+    tail = threading.Thread(target=_tail, daemon=True)
+    tail.start()
+
+    # Poll for the URL. cloudflared usually prints within 2-5s; cap at 30s
+    # to keep CI / debug-loop pain bounded.
+    deadline = time.monotonic() + 30.0
+    while tunnel_url[0] is None and time.monotonic() < deadline:
+        if proc.poll() is not None:
+            typer.echo(
+                "✗ cloudflared exited before printing a tunnel URL. "
+                "See the output above for the reason.",
+                err=True,
+            )
+            raise typer.Exit(1)
+        time.sleep(0.1)
+
+    if tunnel_url[0] is None:
+        proc.terminate()
+        typer.echo(
+            "✗ Timed out (30s) waiting for cloudflared to print its "
+            "trycloudflare.com URL. Try `parbaked tunnel` standalone "
+            "to debug.",
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    return proc, tunnel_url[0]
+
+
 def dev(
     port: int = typer.Option(8000, "--port", "-p", help="Port to bind"),
     host: str = typer.Option(
@@ -86,6 +174,16 @@ def dev(
     ),
     reload: bool = typer.Option(
         True, "--reload/--no-reload", help="Auto-reload on source changes (default on)"
+    ),
+    tunnel: bool = typer.Option(
+        False,
+        "--tunnel",
+        help=(
+            "Expose the app via a cloudflared quick tunnel and pre-wire "
+            "PARBAKED_APP_URL + PARBAKED_TRUST_PROXY_HEADERS for you. "
+            "Replaces the four-step ``parbaked tunnel`` + env-var dance "
+            "with a single command. Requires cloudflared on PATH."
+        ),
     ),
 ) -> None:
     """Run the app locally with uvicorn auto-reload.
@@ -97,6 +195,14 @@ def dev(
     vestigial backdoor (its own help text described it as "for unusual
     layouts"). Devs needing custom ASGI plumbing point their own server
     at a 2-line ``wsgi.py`` instead — see AGENTS.md "Advanced".
+
+    ``--tunnel`` bundles cloudflared + uvicorn into one terminal: parbaked
+    starts cloudflared as a subprocess, captures the
+    ``https://*.trycloudflare.com`` URL it prints, sets
+    ``PARBAKED_APP_URL`` + ``PARBAKED_TRUST_PROXY_HEADERS=true`` for the
+    uvicorn child, and runs the server in the foreground. Ctrl-C tears
+    down both. ``parbaked tunnel`` stays as the tunnel-only path for
+    when uvicorn already runs somewhere else.
     """
     # Kernel runtime is the canonical (and only) entry point.
     if not Path("parbaked.toml").exists():
@@ -107,6 +213,12 @@ def dev(
             err=True,
         )
         raise typer.Exit(1)
+    # ``--tunnel`` precondition (#212): check cloudflared exists before we
+    # touch uvicorn / spawn anything. Without this, the uvicorn-missing
+    # branch below fires first and the operator sees "uvicorn not found"
+    # despite passing --tunnel — confusing and wrong.
+    if tunnel:
+        _require("cloudflared", _CLOUDFLARED_INSTALL_HINT)
     app = "parbaked.runtime:create_app"
 
     cmd = ["uvicorn", app, "--port", str(port), "--host", host, "--factory"]
@@ -134,10 +246,38 @@ def dev(
     # Only set when the user hasn't configured app_url elsewhere — never
     # clobber an explicit env / .env / parbaked.toml value.
     env = os.environ.copy()
-    if not _user_set_app_url():
+
+    # ``--tunnel``: start cloudflared first, capture its URL, then point the
+    # uvicorn child at it via PARBAKED_APP_URL + flip the trust-proxy header
+    # flag (#212). cloudflared keeps running in the background; we tear it
+    # down once uvicorn exits.
+    cloudflared_proc: subprocess.Popen | None = None
+    if tunnel:
+        cloudflared_proc, tunnel_url = _start_cloudflared(port)
+        typer.echo("")
+        typer.echo(f"✓ Tunnel ready: {tunnel_url}")
+        typer.echo("")
+        # Tunnel URL beats the localhost default AND any user-configured
+        # PARBAKED_APP_URL — the operator passed --tunnel because they want
+        # the public hostname in their emails / banner, not whatever was in
+        # .env. If they'd wanted .env to win they'd run dev + tunnel
+        # separately.
+        env["PARBAKED_APP_URL"] = tunnel_url
+        env["PARBAKED_TRUST_PROXY_HEADERS"] = "true"
+    elif not _user_set_app_url():
         display_host = "localhost" if host in ("127.0.0.1", "0.0.0.0") else host
         env["PARBAKED_APP_URL"] = f"http://{display_host}:{port}"
-    raise typer.Exit(_run(cmd, env=env))
+
+    try:
+        rc = _run(cmd, env=env)
+    finally:
+        if cloudflared_proc is not None:
+            cloudflared_proc.terminate()
+            try:
+                cloudflared_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                cloudflared_proc.kill()
+    raise typer.Exit(rc)
 
 
 def tunnel(
@@ -158,16 +298,14 @@ def tunnel(
     the user's already-running ``parbaked dev`` to flip it, so we surface
     a reminder in the boot banner instead.
     """
-    install_hint = (
-        "Install cloudflared:\n"
-        "  macOS:    brew install cloudflared\n"
-        "  Windows:  winget install --id Cloudflare.cloudflared\n"
-        "  Linux:    https://github.com/cloudflare/cloudflared/releases"
-    )
-    _require("cloudflared", install_hint)
+    _require("cloudflared", _CLOUDFLARED_INSTALL_HINT)
     typer.echo(
         "Tunnel starting — copy the trycloudflare.com URL and set "
         "PARBAKED_APP_URL to it."
+    )
+    typer.echo(
+        "  Tip: `parbaked dev --tunnel` bundles both in one terminal "
+        "(#212) — no env-var copy-paste needed."
     )
     typer.echo(
         "  Tip: restart `parbaked dev` with PARBAKED_TRUST_PROXY_HEADERS=true "
