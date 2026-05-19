@@ -159,70 +159,15 @@ def test_malformed_toml_raises_parbaked_config_error(tmp_path: Path) -> None:
     assert isinstance(exc_info.value.__cause__, tomllib.TOMLDecodeError)
 
 
-def test_malformed_toml_cli_exits_clean_no_traceback(tmp_path: Path) -> None:
-    """End-to-end #335: a CLI surface that loads ``ParbakedConfig`` must
-    exit non-zero with the clean error and no ``Traceback (most recent
-    call last):`` in its combined stdout/stderr.
-
-    Drives ``parbaked deploy`` — the canonical config-load surface that
-    already catches ``ParbakedError`` / ``ValueError`` from
-    ``ParbakedConfig()`` and translates to ``typer.Exit(1)`` (#193).
-    ``parbaked dev`` goes via uvicorn (which adds its own traceback
-    framing on factory errors and is harder to assert against), but the
-    underlying fix is at the loader, not the CLI command — once the
-    deploy path is clean, every other in-process caller is too.
-
-    Uses ``runpy`` to invoke the CLI in-process so the .venv parbaked
-    being tested matches the one we just edited (not a stale install).
-    """
-    import io
-    import os
-    import runpy
-    import sys
-    from contextlib import redirect_stderr, redirect_stdout
-
-    # Pre-stage a ``.parbaked/deploy.json`` so ``_require_onboarded``
-    # passes — otherwise deploy exits before ever touching the toml.
-    parbaked_dir = tmp_path / ".parbaked"
-    parbaked_dir.mkdir()
-    (parbaked_dir / "deploy.json").write_text('{"fly_app_name": "x-test"}\n')
-
-    _write_toml(tmp_path, "not valid toml [[[[\n")
-
-    prev_cwd = os.getcwd()
-    os.chdir(tmp_path)
-    captured = io.StringIO()
-    exit_code: int | None = None
-    try:
-        with redirect_stdout(captured), redirect_stderr(captured):
-            try:
-                # ``parbaked.cli.main:app`` is the typer entrypoint.
-                # Inject sys.argv so typer dispatches to ``deploy``.
-                prev_argv = sys.argv
-                sys.argv = ["parbaked", "deploy"]
-                try:
-                    runpy.run_module(
-                        "parbaked.cli.main", run_name="__main__"
-                    )
-                except SystemExit as e:
-                    exit_code = int(e.code) if e.code is not None else 0
-                finally:
-                    sys.argv = prev_argv
-            finally:
-                pass
-    finally:
-        os.chdir(prev_cwd)
-    combined = captured.getvalue()
-    # Non-zero exit code — the broken config refused to boot.
-    assert exit_code is not None and exit_code != 0, (
-        f"expected non-zero exit, got {exit_code}: {combined!r}"
-    )
-    # No raw Python traceback in the operator-facing output.
-    assert "Traceback (most recent call last):" not in combined, combined
-    # Names the file + carries the tomllib message so the operator can
-    # find the line/column of the typo.
-    assert "parbaked.toml" in combined
-    assert "TOMLDecodeError" in combined or "Expected '='" in combined
+# NOTE: an end-to-end CLI test for #335 was intentionally dropped — the
+# direct-construction test ``test_malformed_toml_raises_parbaked_config_error``
+# above already pins the loader's behaviour (named file + ``TOMLDecodeError``
+# message + ``Fix the TOML syntax`` pedagogy + ``__cause__`` chain), and every
+# in-process CLI / MCP caller goes through that same loader. A CLI-level
+# test added a layer of brittleness (different subcommands pre-flight for
+# different external binaries — ``deploy`` needs ``flyctl`` on PATH, which
+# isn't installed on CI runners) without testing anything the loader test
+# doesn't already cover.
 
 
 # -------------------- backwards compat: v0.7 projects without parbaked.toml --------------------
