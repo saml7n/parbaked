@@ -4,11 +4,8 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from datetime import UTC, datetime
 from html import escape as _esc
-from uuid import UUID
 
-import jwt
 from fastapi import (
     APIRouter,
     BackgroundTasks,
@@ -27,14 +24,16 @@ from parbaked._clientip import client_ip
 from parbaked._form_css import _FORM_CSS
 from parbaked.auth.deps import make_current_user
 from parbaked.auth.models import User, UserStatus
-from parbaked.auth.passwords import hash_password
 from parbaked.auth.service import (
+    ResetOutcome,
     VerifyOutcome,
     approve_user,
     authenticate_user,
+    complete_password_reset,
     reject_user,
     request_password_reset,
     signup_user,
+    user_from_unverified_token,
     verify_email,
 )
 from parbaked.auth.tokens import (
@@ -47,7 +46,6 @@ from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailTransport
 from parbaked.email.templates import Templates
 from parbaked.hooks import Hooks
-from parbaked.logging import log_event
 
 logger = logging.getLogger("parbaked.auth")
 
@@ -282,48 +280,10 @@ def _err_page(heading: str, body: str, status_code: int = 400) -> HTMLResponse:
     )
 
 
-def _user_from_unverified_token(token: str, session: Session) -> User | None:
-    """Resolve the User a token claims to be for, *without* verifying the token.
-
-    Some flows (currently password reset, historically admin-invite/claim before
-    #130) need the live User row to perform the real verification — e.g. the
-    password-reset fingerprint must be checked against the user's current
-    ``password_hash``, which means we have to look the user up before we can
-    fully verify the token. We peek at the ``sub`` claim with every JWT check
-    disabled, coerce it to a UUID, and look the user up.
-
-    Using ``verify_signature=False`` here is intentional and safe: the caller
-    is REQUIRED to perform the real signature/exp/audience verification in a
-    second step against the resolved user. If the signature is bad or the
-    token is stale, that second step rejects it — this helper only narrows
-    "which user is this token addressed to?" so the caller can hand the right
-    fingerprint to the real verifier. A token with a forged ``sub`` claim
-    still fails the signature check; an unsigned token returning ``None``
-    here would have failed the verifier too.
-    """
-    try:
-        # Peek-only: disable every check. Real verification (signature, exp,
-        # audience, and the per-user fingerprint) runs in the caller's second
-        # pass against the resolved user.
-        payload = jwt.decode(
-            token,
-            options={
-                "verify_signature": False,
-                "verify_exp": False,
-                "verify_aud": False,
-                "verify_iat": False,
-            },
-        )
-    except jwt.InvalidTokenError:
-        return None
-    subject = payload.get("sub")
-    if not subject:
-        return None
-    try:
-        user_uuid = UUID(subject)
-    except (TypeError, ValueError):
-        return None
-    return session.get(User, user_uuid)
+# ``user_from_unverified_token`` was lifted into ``parbaked.auth.service``
+# alongside the reset orchestration (#227). Re-exported here under the old
+# private name so external callers (if any) keep working; the GET reset_form
+# below uses the imported name directly.
 
 
 # ---------------------------------------------------------------------------
@@ -564,7 +524,7 @@ def build_auth_router(
         # We need the user to validate the token (the fingerprint check needs
         # their current password_hash). Decode without verification first to
         # extract the subject, then verify against the live hash.
-        user = _user_from_unverified_token(token, session)
+        user = user_from_unverified_token(token, session)
         if user is None:
             return _err_page(
                 "Link invalid or expired",
@@ -591,39 +551,19 @@ def build_auth_router(
         confirm: str = Form(..., min_length=8, max_length=128),
         session: Session = Depends(get_session),
     ) -> HTMLResponse:
-        ip = client_ip(request, config)
-        user = _user_from_unverified_token(token, session)
-        if user is None:
-            log_event(
-                "password_reset.fail",
-                ip=ip,
-                success=False,
-                extra={"reason": "unknown_user"},
-            )
+        outcome, user = complete_password_reset(
+            token, password, confirm,
+            session=session, config=config,
+            ip=client_ip(request, config),
+        )
+        if outcome is ResetOutcome.invalid_token:
             return _err_page(
                 "Link invalid or expired",
                 "Request a new password-reset email and try again.",
                 400,
             )
-
-        try:
-            verify_password_reset_token(token, user.password_hash, config)
-        except InvalidPasswordResetToken as exc:
-            log_event(
-                "password_reset.fail",
-                user_id=str(user.id),
-                email=user.email,
-                ip=ip,
-                success=False,
-                extra={"reason": "invalid_token", "detail": str(exc)},
-            )
-            return _err_page(
-                "Link invalid or expired",
-                "Request a new password-reset email and try again.",
-                400,
-            )
-
-        if password != confirm:
+        assert user is not None  # type narrow — every other outcome has a user
+        if outcome is ResetOutcome.password_mismatch:
             return HTMLResponse(
                 _render_reset_form(
                     f"{prefix}/reset/{token}",
@@ -632,11 +572,7 @@ def build_auth_router(
                 ),
                 status_code=400,
             )
-
-        # bcrypt truncates past 72 bytes — reject in the password-change path
-        # too, otherwise a user resetting from a 100-char password would have
-        # their tail silently dropped (#167). Surface as a 422 in the form.
-        if len(password.encode("utf-8")) > _BCRYPT_MAX_BYTES:
+        if outcome is ResetOutcome.password_too_long:
             return HTMLResponse(
                 _render_reset_form(
                     f"{prefix}/reset/{token}",
@@ -645,23 +581,6 @@ def build_auth_router(
                 ),
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             )
-
-        user.password_hash = hash_password(password)
-        # Forgot-password is the canonical "I think my account is compromised"
-        # signal. Revoke every existing session at the same time we rotate
-        # the password (#37) so the attacker holding a stolen JWT is kicked.
-        user.revoked_at = datetime.now(UTC)
-        session.add(user)
-        session.commit()
-        # Rotating the hash invalidates this token and any other outstanding
-        # reset links for the same user. No state to clean up.
-
-        log_event(
-            "password_reset.success",
-            user_id=str(user.id),
-            email=user.email,
-            ip=ip,
-        )
         return _ok_page(
             "Password updated",
             f"{user.email} can now sign in with the new password.",

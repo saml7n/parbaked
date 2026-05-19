@@ -20,13 +20,15 @@ from parbaked import ParbakedConfig
 from parbaked.app import Parbaked
 from parbaked.auth.models import User, UserStatus
 from parbaked.auth.service import (
+    ResetOutcome,
     VerifyOutcome,
     authenticate_user,
+    complete_password_reset,
     request_password_reset,
     signup_user,
     verify_email,
 )
-from parbaked.auth.tokens import create_verify_token
+from parbaked.auth.tokens import create_password_reset_token, create_verify_token
 from parbaked.email import ConsoleEmail
 from parbaked.email.templates import Templates
 from parbaked.hooks import Hooks
@@ -419,3 +421,69 @@ def test_request_password_reset_returns_false_in_no_email_mode(tmp_path: Path) -
             templates=Templates(), reset_url_prefix="/auth",
         )
     assert email_enabled is False
+
+
+# -------------------- complete_password_reset --------------------
+
+
+def _mint_user_with_reset_token(pb, email: str) -> tuple[str, str]:
+    """Create a user, return ``(token, original_password_hash)``."""
+    instance, config = pb
+    _signup_and_approve(pb, email)
+    with Session(instance.engine) as s:
+        from sqlmodel import select as _select
+        u = s.exec(_select(User).where(User.email == email)).first()
+        token = create_password_reset_token(u.id, u.password_hash, config)
+        return token, u.password_hash
+
+
+def test_complete_password_reset_rotates_hash_and_revokes(pb) -> None:
+    instance, config = pb
+    token, original_hash = _mint_user_with_reset_token(pb, "rotate@example.com")
+    with Session(instance.engine) as s:
+        outcome, user = complete_password_reset(
+            token, "newgoodpassword", "newgoodpassword",
+            session=s, config=config,
+        )
+    assert outcome is ResetOutcome.success
+    assert user is not None
+    with Session(instance.engine) as s:
+        from sqlmodel import select as _select
+        u = s.exec(_select(User).where(User.email == "rotate@example.com")).first()
+        assert u.password_hash != original_hash
+        assert u.revoked_at is not None  # #37 invariant
+
+
+def test_complete_password_reset_password_mismatch_returns_outcome(pb) -> None:
+    instance, config = pb
+    token, _ = _mint_user_with_reset_token(pb, "mismatch@example.com")
+    with Session(instance.engine) as s:
+        outcome, user = complete_password_reset(
+            token, "newgoodpassword", "totallydifferent",
+            session=s, config=config,
+        )
+    assert outcome is ResetOutcome.password_mismatch
+    assert user is not None
+
+
+def test_complete_password_reset_oversize_password_returns_outcome(pb) -> None:
+    instance, config = pb
+    token, _ = _mint_user_with_reset_token(pb, "huge@example.com")
+    over = "a" * 73
+    with Session(instance.engine) as s:
+        outcome, user = complete_password_reset(
+            token, over, over, session=s, config=config,
+        )
+    assert outcome is ResetOutcome.password_too_long
+    assert user is not None
+
+
+def test_complete_password_reset_invalid_token_returns_outcome(pb) -> None:
+    instance, config = pb
+    with Session(instance.engine) as s:
+        outcome, user = complete_password_reset(
+            "not.a.real.token", "newpass", "newpass",
+            session=s, config=config,
+        )
+    assert outcome is ResetOutcome.invalid_token
+    assert user is None

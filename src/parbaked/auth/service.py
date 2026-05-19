@@ -17,8 +17,10 @@ from __future__ import annotations
 import enum
 import logging
 from datetime import UTC, datetime
+from uuid import UUID
 
 import bcrypt
+import jwt
 from fastapi import BackgroundTasks, status
 from fastapi.exceptions import HTTPException
 from sqlalchemy.exc import IntegrityError
@@ -28,10 +30,12 @@ from parbaked.auth.jwt import create_jwt
 from parbaked.auth.models import User, UserStatus
 from parbaked.auth.passwords import hash_password, verify_password
 from parbaked.auth.tokens import (
+    InvalidPasswordResetToken,
     InvalidVerifyToken,
     create_approval_token,
     create_password_reset_token,
     create_verify_token,
+    verify_password_reset_token,
     verify_verify_token,
 )
 from parbaked.config import ParbakedConfig
@@ -73,6 +77,50 @@ def _reject_if_too_long_for_bcrypt(password: str) -> None:
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"Password is too long (max {_BCRYPT_MAX_BYTES} bytes).",
         )
+
+
+def user_from_unverified_token(token: str, session: Session) -> User | None:
+    """Resolve the User a token claims to be for, *without* verifying the token.
+
+    Some flows (currently password reset, historically admin-invite/claim before
+    #130) need the live User row to perform the real verification — e.g. the
+    password-reset fingerprint must be checked against the user's current
+    ``password_hash``, which means we have to look the user up before we can
+    fully verify the token. We peek at the ``sub`` claim with every JWT check
+    disabled, coerce it to a UUID, and look the user up.
+
+    Using ``verify_signature=False`` here is intentional and safe: the caller
+    is REQUIRED to perform the real signature/exp/audience verification in a
+    second step against the resolved user. If the signature is bad or the
+    token is stale, that second step rejects it — this helper only narrows
+    "which user is this token addressed to?" so the caller can hand the right
+    fingerprint to the real verifier. A token with a forged ``sub`` claim
+    still fails the signature check; an unsigned token returning ``None``
+    here would have failed the verifier too.
+    """
+    try:
+        # Peek-only: disable every check. Real verification (signature, exp,
+        # audience, and the per-user fingerprint) runs in the caller's second
+        # pass against the resolved user.
+        payload = jwt.decode(
+            token,
+            options={
+                "verify_signature": False,
+                "verify_exp": False,
+                "verify_aud": False,
+                "verify_iat": False,
+            },
+        )
+    except jwt.InvalidTokenError:
+        return None
+    subject = payload.get("sub")
+    if not subject:
+        return None
+    try:
+        user_uuid = UUID(subject)
+    except (TypeError, ValueError):
+        return None
+    return session.get(User, user_uuid)
 
 
 def safe_send(email: EmailTransport, message: EmailMessage) -> bool:
@@ -610,3 +658,92 @@ def request_password_reset(
         ip=ip,
     )
     return True
+
+
+class ResetOutcome(enum.StrEnum):
+    """Result of :func:`complete_password_reset` — what the caller should render.
+
+    Mirrors the branches the old route emitted directly: a bad
+    token / unknown user goes to the generic "Link invalid or expired"
+    error page; a password-mismatch or oversize-password re-renders the
+    form with an inline error; the happy path updates the hash, kicks
+    every JWT (#37), and returns ``success``.
+    """
+
+    invalid_token = "invalid_token"
+    password_mismatch = "password_mismatch"
+    password_too_long = "password_too_long"
+    success = "success"
+
+
+def complete_password_reset(
+    token: str,
+    password: str,
+    confirm: str,
+    *,
+    session: Session,
+    config: ParbakedConfig,
+    ip: str | None = None,
+) -> tuple[ResetOutcome, User | None]:
+    """Verify a password-reset token and rotate the user's password.
+
+    Returns ``(outcome, user)``. ``user`` is the resolved row on every
+    outcome where one was identified (mismatch / too_long / success) so
+    the caller can re-render the reset form with the user's email
+    pre-filled. On ``invalid_token`` ``user`` may still be ``None`` if
+    the token didn't even decode to a known sub.
+
+    Forgot-password is the canonical "I think my account is
+    compromised" signal — on success we rotate the hash AND set
+    ``revoked_at`` to now() so every outstanding JWT is invalidated
+    server-side (#37).
+    """
+    user = user_from_unverified_token(token, session)
+    if user is None:
+        log_event(
+            "password_reset.fail",
+            ip=ip,
+            success=False,
+            extra={"reason": "unknown_user"},
+        )
+        return ResetOutcome.invalid_token, None
+
+    try:
+        verify_password_reset_token(token, user.password_hash, config)
+    except InvalidPasswordResetToken as exc:
+        log_event(
+            "password_reset.fail",
+            user_id=str(user.id),
+            email=user.email,
+            ip=ip,
+            success=False,
+            extra={"reason": "invalid_token", "detail": str(exc)},
+        )
+        return ResetOutcome.invalid_token, user
+
+    if password != confirm:
+        return ResetOutcome.password_mismatch, user
+
+    # bcrypt truncates past 72 bytes — reject in the password-change path
+    # too, otherwise a user resetting from a 100-char password would have
+    # their tail silently dropped (#167).
+    if len(password.encode("utf-8")) > _BCRYPT_MAX_BYTES:
+        return ResetOutcome.password_too_long, user
+
+    user.password_hash = hash_password(password)
+    # Forgot-password is the canonical "I think my account is compromised"
+    # signal. Revoke every existing session at the same time we rotate
+    # the password (#37) so the attacker holding a stolen JWT is kicked.
+    user.revoked_at = datetime.now(UTC)
+    session.add(user)
+    session.commit()
+    # Rotating the hash invalidates this token and any other outstanding
+    # reset links for the same user. No state to clean up.
+
+    log_event(
+        "password_reset.success",
+        user_id=str(user.id),
+        email=user.email,
+        ip=ip,
+    )
+    return ResetOutcome.success, user
