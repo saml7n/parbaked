@@ -391,7 +391,13 @@ def _looks_like_prior_eject(output_dir: Path) -> bool:
             first_line = fh.readline().rstrip("\n")
     except OSError:
         return False
-    return first_line.startswith("# parbaked-export")
+    # Accept the new ``# parbaked-export (v1)`` sentinel AND the old
+    # ``# parbaked export manifest`` heading from pre-#290 exports —
+    # without this, an upgrade re-eject over an existing
+    # ``parbaked-export/`` would be refused (#290 Devin).
+    return first_line.startswith("# parbaked-export") or first_line.startswith(
+        "# parbaked export manifest"
+    )
 
 
 def _prior_table_names(output_dir: Path) -> list[str]:
