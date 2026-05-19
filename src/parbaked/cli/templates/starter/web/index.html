@@ -140,9 +140,10 @@
 -->
 <script nonce="{{__CSP_NONCE__}}">
 // Note: parbaked stores the JWT in localStorage for simplicity — this is
-// XSS-stealable. For higher-stakes PoCs swap to an httponly cookie via a
-// custom routes/auth/login.py. See https://github.com/saml7n/parbaked/issues/171
-// (TODO: replace with the follow-up issue tracking the cookie-session escape hatch).
+// XSS-stealable but adequate for the PoC scope this framework targets.
+// For higher-stakes apps, swap to an httponly cookie by overriding
+// routes/auth/login.py to Set-Cookie on the response and reading from
+// request.cookies in your current_user dep.
 const $ = (id) => document.getElementById(id);
 const show = (id) => {
   for (const el of ['anon', 'pending', 'me']) $(el).classList.add('hidden');

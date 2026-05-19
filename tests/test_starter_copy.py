@@ -126,6 +126,28 @@ def test_starter_html_has_jwt_localstorage_note(tmp_path: Path) -> None:
     assert "xss-stealable" in lower or "httponly" in lower, body
 
 
+def test_starter_html_no_stale_todo_marker(tmp_path: Path) -> None:
+    """The JWT-in-localStorage advisory used to carry a ``(TODO: replace
+    with the follow-up issue ...)`` bracketed marker pointing at #171,
+    which has since been closed. The TODO promised a successor issue that
+    was never filed (#298). Drop the marker but keep the security note
+    itself — a future re-introduction of a dangling TODO would re-raise
+    the same problem.
+    """
+    body = _scaffold(tmp_path)
+
+    # The security note must survive.
+    lower = body.lower()
+    assert "xss-stealable" in lower or "httponly" in lower, body
+    # The bracketed TODO marker must be gone — both the literal "TODO:" /
+    # "TODO " token next to the security note and any link back to the
+    # closed parent #171. Matching just "TODO" is too coarse (could appear
+    # legitimately in some future comment), so anchor on the historical
+    # phrasing.
+    assert "TODO: replace with the follow-up issue" not in body, body
+    assert "issues/171" not in body, body
+
+
 def test_signup_pending_copy_branches_on_email_sent(tmp_path: Path) -> None:
     """Post-signup copy must branch on ``SignupResponse.email_sent`` (#88).
 
