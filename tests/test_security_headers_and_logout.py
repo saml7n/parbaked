@@ -170,6 +170,57 @@ def test_spa_mount_substitutes_csp_nonce_placeholder_on_html(tmp_path: Path) -> 
         runtime._reset_for_tests()
 
 
+def test_spa_mount_disables_cache_on_nonce_rewritten_html(tmp_path: Path) -> None:
+    """#262 (Devin): the nonce-rewritten HTML's body differs on every
+    request, so the FileResponse's stat-derived ETag / Last-Modified
+    headers would trigger conditional-request 304s that pin the nonce
+    to whatever value was minted on first fetch — defeating per-request
+    rotation. ``cache-control: no-store`` must be set, and the
+    file-stat headers must NOT be forwarded.
+    """
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "index.html").write_text(
+        '<!doctype html><html><body>'
+        '<script nonce="{{__CSP_NONCE__}}">console.log("x");</script>'
+        '</body></html>'
+    )
+    runtime._reset_for_tests()
+    try:
+        app = runtime.create_app(
+            config=ParbakedConfig(
+                app_name="x",
+                jwt_secret="x" * 32,
+                approval_token_secret="x" * 32,
+                frontend=FrontendConfig(source_dir=str(web)),
+            ),
+            secrets_file=tmp_path / ".parbaked.json",
+            database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+            admin_password="x" * 16,
+            email=ConsoleEmail(buffer=StringIO()),
+            banner=False,
+        )
+        client = TestClient(app)
+        r = client.get("/", headers={"Accept": "text/html"})
+        assert r.status_code == 200
+        # Nonce-rewritten HTML MUST be uncacheable, otherwise the nonce
+        # gets pinned across responses.
+        assert r.headers.get("cache-control") == "no-store", (
+            f"nonce-rewritten HTML must not be cacheable: "
+            f"cache-control={r.headers.get('cache-control')!r}"
+        )
+        # Stat-derived headers must not leak through onto the
+        # nonce-rewritten body.
+        assert "etag" not in {k.lower() for k in r.headers}, (
+            "ETag must not be forwarded — it would enable nonce-pinning 304s"
+        )
+        assert "last-modified" not in {k.lower() for k in r.headers}, (
+            "Last-Modified must not be forwarded — same reason as ETag"
+        )
+    finally:
+        runtime._reset_for_tests()
+
+
 def test_starter_template_uses_nonce_placeholder() -> None:
     """The shipped starter ``web/index.html`` must carry the CSP-nonce
     placeholder on its inline ``<script>`` — otherwise the SPA mount's

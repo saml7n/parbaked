@@ -523,17 +523,20 @@ def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
             rewritten = body.replace(
                 CSP_NONCE_PLACEHOLDER.encode(), nonce.encode()
             )
-            # Preserve the status code and any cache headers the
-            # FileResponse already set (ETag/Last-Modified are content-
-            # derived and remain valid against the on-disk source).
             html_response = HTMLResponse(
                 rewritten, status_code=response.status_code
             )
-            for header_name in ("etag", "last-modified", "cache-control"):
-                if header_name in response.headers:
-                    html_response.headers[header_name] = response.headers[
-                        header_name
-                    ]
+            # The body changes on every response because the substituted
+            # nonce is per-request. The FileResponse's ETag /
+            # Last-Modified are stat-derived (inode, mtime, size) and
+            # would tell the browser "the response hasn't changed" —
+            # triggering a 304 on conditional requests and pinning the
+            # nonce to whatever was minted at first fetch. That would
+            # collapse per-request rotation back to a static value,
+            # making the nonce equivalent to ``'unsafe-inline'`` for
+            # return visitors (#262, Devin). Force ``no-store`` so the
+            # browser always re-fetches and gets a fresh nonce.
+            html_response.headers["cache-control"] = "no-store"
             return html_response
 
         async def get_response(self, path, scope):
