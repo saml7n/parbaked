@@ -563,6 +563,19 @@ def tool_users_issue_reset(email: str) -> dict[str, Any]:
     from parbaked.cli.ops import _user_set_app_url
 
     config = load_config()
+    # Mirror tool_admin_signin's guard: without a signing secret,
+    # ``create_password_reset_token`` raises ``RuntimeError`` and the
+    # MCP call surfaces as an unhandled crash instead of a structured
+    # error response (#280 Devin).
+    if not config.effective_approval_secret():
+        return {
+            "ok": False,
+            "error": (
+                "No JWT / approval-token secret configured. Set "
+                "PARBAKED_JWT_SECRET (or PARBAKED_APPROVAL_TOKEN_SECRET) "
+                "and try again."
+            ),
+        }
     session = next(open_session())
     # Emails are stored lower-cased at signup (#164); lower-case the
     # caller's input so case variants resolve to the same row — same
