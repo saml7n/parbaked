@@ -2,6 +2,19 @@
 
 You're an AI coding agent (Claude Code, Cursor, Aider, …) and a developer has asked you to add signup + admin approval to their app. parbaked is a kernel-style framework: scaffold once, drop routes in `routes/`, ship to fly. Read this. It's everything you need.
 
+## What parbaked is
+
+parbaked is for **invite-only Python apps with a small known audience**. Specifically: PoCs, internal tools, agent-built private utilities — apps where signups go through admin approval, where one fly.io machine is enough, and where SQLite covers the data needs. Two-command scaffold to a working app with auth, admin dashboard, and a deploy story. The MCP server lets AI agents extend a parbaked app without learning the framework first.
+
+## What parbaked isn't
+
+- **Not for public-signup consumer SaaS** — pick Lovable, v0, or a clone-and-own template.
+- **Not for B2B SaaS with organisations / teams / Stripe** — Clerk + WorkOS + a JS frontend will serve you better.
+- **Not for multi-instance horizontal scale** — single-process is a load-bearing opinion. `WEB_CONCURRENCY > 1` is logged as critical.
+- **Not for Postgres / async DB / Celery / Redis** — if you need any of those, parbaked will fight you. `parbaked eject` exists for exactly this transition.
+
+If the app you're building is none of those, parbaked is probably for you. If it's one of them, save yourself the migration cost and pick a different tool.
+
 ## The kernel mental model
 
 There is **one** way to use parbaked:
