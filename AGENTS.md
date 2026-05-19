@@ -36,6 +36,112 @@ That mounts at `/profile/`. The path-to-prefix rule: `routes/api/users.py` → `
 
 `current_user` returns `401` for missing/invalid/revoked tokens, `403` for non-active accounts. A token is revoked when the user's row has a `revoked_at` timestamp ≥ the token's `iat` — set on admin reject and successful password reset.
 
+## Background work
+
+parbaked routes can take `background_tasks: BackgroundTasks` and queue post-response side effects (email sends, audit follow-ups, sub-second housekeeping). They run AFTER the response is sent but BEFORE the request worker is free for the next request — suitable for fire-and-forget that finishes in well under a second. For anything slower (third-party API calls with retries, scheduled jobs, cross-request fan-out): eject — parbaked stays single-instance and intentionally doesn't ship a persistent job queue.
+
+```python
+# routes/contact.py
+from fastapi import APIRouter
+from parbaked import BackgroundTasks
+
+router = APIRouter()
+
+def send_followup_email(email: str) -> None:
+    # in-process, sub-second; no retry, no durability
+    ...
+
+@router.post("/")
+def submit(email: str, background_tasks: BackgroundTasks):
+    background_tasks.add_task(send_followup_email, email)
+    return {"ok": True}
+```
+
+`BackgroundTasks` is re-exported from `parbaked` so route files don't need to import directly from FastAPI. It IS suitable for fire-and-forget under 1 second; it is NOT a substitute for retry, durability, or cross-machine fan-out — if you need those, `parbaked eject` and move to a real job framework.
+
+## Receiving webhooks
+
+The inverse of `current_user` is `@webhook`: service-to-service callbacks have no user context, just a shared secret and an HMAC signature. parbaked owns the verification (constant-time compare, replay-window check, 401-on-mismatch); your handler runs only on signed-and-fresh requests.
+
+Drop the route file in `routes/webhooks/` — conventional location, mirrors `routes/api/`. The path-to-prefix rule applies: `routes/webhooks/github.py` mounts at `/webhooks/github`.
+
+### GitHub (`sha256=<hex>`)
+
+```python
+# routes/webhooks/github.py
+from fastapi import APIRouter, Request
+from parbaked import webhook
+
+router = APIRouter()
+
+@router.post("")
+@webhook(
+    secret_env="GITHUB_WEBHOOK_SECRET",
+    signature_header="X-Hub-Signature-256",
+)
+async def github_webhook(request: Request):
+    payload = await request.json()
+    return {"received": payload.get("zen", "ok")}
+```
+
+Sign your secret into GitHub's webhook settings; parbaked verifies via `HMAC-SHA256(secret, body)` and 401s on mismatch with `{"detail": "invalid signature"}`.
+
+### Stripe (`t=<ts>,v1=<hex>` with replay window)
+
+```python
+# routes/webhooks/stripe.py
+from fastapi import APIRouter, Request
+from parbaked import webhook
+
+router = APIRouter()
+
+@router.post("")
+@webhook(
+    secret_env="STRIPE_WEBHOOK_SECRET",
+    signature_header="Stripe-Signature",
+    max_age_seconds=300,  # default; 0 disables
+)
+async def stripe_webhook(request: Request):
+    event = await request.json()
+    return {"event_id": event["id"]}
+```
+
+The Stripe header carries `t=<timestamp>,v1=<digest>`. parbaked auto-detects the comma-separated shape, signs `f"{ts}.{body}"` (Stripe's spec), and rejects signatures whose `t=` is more than `max_age_seconds` from wall-clock — that's the replay-window check.
+
+### Boot-time crash on missing secret
+
+`@webhook(secret_env="…")` reads the env var at decoration time. If unset, the route file fails to import — `create_app()` aborts startup naming the offending file. That's deliberate: a silent 401-on-every-request is much worse to debug than a clear boot crash.
+
+### Just the primitive: `verify_hmac()`
+
+If you need the check outside a route (background job, CLI tool), `parbaked.verify_hmac(body, signature_header_value, secret)` is the same constant-time compare. Returns `True`/`False`; raises only on malformed inputs (non-bytes body, unknown algorithm).
+
+## Realtime: use Server-Sent Events, not WebSockets
+
+parbaked's auth dependency (`current_user`) reads `Authorization: Bearer <jwt>` from the request headers. That works for any HTTP route — including **Server-Sent Events** (SSE), which is plain HTTP that the server keeps open and streams down. SSE is the supported pattern for "show signups appearing live" style UIs: it inherits `current_user` auth seamlessly and needs no protocol-level workarounds.
+
+```python
+# routes/live.py
+import asyncio
+from fastapi import APIRouter, Depends
+from sse_starlette.sse import EventSourceResponse
+from parbaked import current_user
+
+router = APIRouter()
+
+@router.get("/live")
+async def live(user = Depends(current_user)):
+    async def stream():
+        while True:
+            yield {"event": "ping", "data": user.email}
+            await asyncio.sleep(5)
+    return EventSourceResponse(stream())
+```
+
+WebSockets are not supported. The browser's `WebSocket` API can't set arbitrary headers on the upgrade request, so the `Authorization: Bearer <jwt>` pattern `current_user` uses doesn't apply to WS handshakes — and Starlette/FastAPI WebSocket dependencies don't run the same auth code path as HTTP dependencies. Defining a `@router.websocket(...)` route will auto-discover (FastAPI's `APIRouter` accepts it), but `Depends(current_user)` won't work and there's no parbaked-blessed alternative.
+
+If you genuinely need bidirectional realtime (multiplayer game, collaborative editor), eject — parbaked's HTTP-shaped auth doesn't map cleanly to WS, and the right shape depends on whether you want the JWT in a subprotocol (`Sec-WebSocket-Protocol`), a query param, or a first-message handshake. FastAPI's [WebSocket docs](https://fastapi.tiangolo.com/advanced/websockets/) cover the mechanics; parsing the token yourself out of `Sec-WebSocket-Protocol` is the usual escape hatch, but it's out of scope for parbaked. File an issue with the use case and we'll triage.
+
 ## Wiring a per-user table
 
 Define your tables in `models.py` — parbaked picks them up at boot. parbaked owns the `users` table — **don't extend it**. Add a related table keyed on `users.id`:
@@ -309,6 +415,9 @@ This is the **only** thing you should import:
 | `User` | `parbaked` | The SQLModel User class. Use as a type hint on protected routes. |
 | `UserStatus` | `parbaked` | Enum: `pending` / `active` / `rejected`. |
 | `eject` | `parbaked` | Off-boarding operation. Writes `parbaked-export/` (schema.sql + CSVs + Dockerfile + fly.toml + .env.example + MANIFEST.md). Callable from Python, MCP, or scheduled jobs — `parbaked eject` is the CLI wrapper. |
+| `BackgroundTasks` | `parbaked` | Re-exported `fastapi.BackgroundTasks` for fire-and-forget side effects from route handlers (#274). See "Background work" above. |
+| `webhook` | `parbaked` | Decorator for HMAC-verified service-to-service callback handlers (GitHub, Stripe, Twilio, ...). See "Receiving webhooks" above. |
+| `verify_hmac` | `parbaked` | Helper exposing the constant-time HMAC verification used by `webhook` — for callers that want the check without the decorator wrapping. |
 | `ConsoleEmail` | `parbaked.email` | Dev — prints to stdout. The default. |
 | `ResendEmail` | `parbaked.email` | Prod — Resend HTTP API. Auto-selected when `PARBAKED_RESEND_KEY` is set. |
 | `EmailTransport` | `parbaked.email` | Protocol — implement for a different provider. |

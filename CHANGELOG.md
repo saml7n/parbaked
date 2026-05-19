@@ -29,6 +29,31 @@ promises a CHANGELOG migration recipe for every breaking change.
   `user.email_change.request`, `user.email_change.fail`,
   `user.email_changed`. Closes #275.
 
+## [1.3.0a5] — 2026-05-19
+
+This release bundles ~25 PRs landed since 1.3.0a3 (1.3.0a4 was a stale
+intermediate tag). Highlights:
+
+- **Security**: per-response CSP nonce for inline scripts (#262);
+  admin signin tokens are now genuinely one-shot via DB-backed nonce
+  rotation (#205); signup no longer leaks account existence via
+  response shape, timing, transport-result flag, or no-email-mode
+  flag (#179, 5 Devin rounds); module-level bcrypt-on-import removed
+  (#261).
+- **Architecture**: orchestration lifted from route handlers into
+  `auth/service.py` (#227); new `parbaked/operations/` package so
+  HTTP / CLI / MCP stop sharing logic by coincidence (#228); MCP
+  TOOLS dedup'd into single source of truth (#263); single-instance
+  contract documented in AGENTS.md (#230).
+- **Deploy**: generated Dockerfile actually builds — corrected uv
+  image tag, fixed invalid `--frozen` on `uv pip install`, new
+  `.dockerignore` so host `.venv/` doesn't clobber container's (#247).
+- **CLI**: rich-based output (#221); friendly errors for malformed
+  toml + onboarding preconditions on logs/secrets/destroy (#193);
+  `parbaked dev --tunnel` bundled cloudflared flow (#212).
+- **Polish**: 8-item code-smell sweep (#219); polish bundles 2-4
+  (#178, #188, #206, #212).
+
 ### Security
 - `/auth/signup` and `POST /auth/reset/{token}` reject passwords whose
   UTF-8 encoding exceeds 72 bytes (bcrypt's hard input cap) with HTTP
@@ -86,6 +111,13 @@ promises a CHANGELOG migration recipe for every breaking change.
   null or a stale pre-reject value). Closes #220.
 
 ### Added
+- New `parbaked.webhook(secret_env, signature_header, ...)` route
+  decorator + `parbaked.verify_hmac(...)` helper for HMAC-verified
+  service-to-service callbacks (GitHub, Stripe, Twilio, …). Constant-time
+  compare via stdlib `hmac.compare_digest`, optional replay-window check,
+  401-on-mismatch with `{"detail": "invalid signature"}`. Handlers go in
+  `routes/webhooks/` by convention (e.g. `routes/webhooks/github.py` →
+  `/webhooks/github`). No external crypto dependency. Closes #273.
 - `parbaked.email` logger now emits a one-shot `INFO` line on boot
   whenever Resend is the active transport
   (`Resend transport active, sending from <addr>`). The banner already

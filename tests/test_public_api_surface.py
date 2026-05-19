@@ -65,6 +65,14 @@ def test_generated_fly_toml_has_no_empty_build_section(tmp_path: Path) -> None:
     assert "[build]" not in body
 
 
+def test_background_tasks_is_re_exported_at_top_level() -> None:
+    """#274: indie devs shouldn't need to import from fastapi directly."""
+    import parbaked
+    from parbaked import BackgroundTasks  # noqa: F401
+
+    assert "BackgroundTasks" in parbaked.__all__
+
+
 def test_test_api_surface_is_pinned() -> None:
     """#232: ``Parbaked`` (the class behind ``create_app()``) and
     ``SchemaVersion`` (the migration marker) are the **test API** —

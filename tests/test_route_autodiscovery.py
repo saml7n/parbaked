@@ -110,6 +110,31 @@ def test_nested_route_file_uses_path_prefix(tmp_path: Path) -> None:
     assert r.json() == [{"id": 1}]
 
 
+def test_webhooks_subdir_mounts_under_webhooks_prefix(tmp_path: Path) -> None:
+    """#273: ``routes/webhooks/github.py`` auto-discovers at
+    ``/webhooks/github``. This is the same generic ``_path_to_prefix``
+    behaviour that already serves ``routes/api/foo.py`` → ``/api/foo``;
+    the test pins the contract so the conventional ``routes/webhooks/``
+    location stays a documented mount point.
+    """
+    routes = tmp_path / "routes"
+    _write(
+        routes / "webhooks" / "github.py",
+        """
+        from fastapi import APIRouter
+        router = APIRouter()
+
+        @router.post("")
+        def receive():
+            return {"received": True}
+        """,
+    )
+    app = _build_app(tmp_path, routes_dir=routes)
+    r = TestClient(app).post("/webhooks/github")
+    assert r.status_code == 200
+    assert r.json() == {"received": True}
+
+
 def test_index_py_mounts_at_root(tmp_path: Path) -> None:
     routes = tmp_path / "routes"
     _write(

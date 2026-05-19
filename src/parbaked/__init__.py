@@ -33,7 +33,9 @@ and "Testing-only surface", and ``docs/data-format-guarantees.md``):
 3. **Internal** — every other module. May change without notice.
 """
 
-__version__ = "1.3.0a4"
+__version__ = "1.3.0a5"
+
+from fastapi import BackgroundTasks
 
 from parbaked.auth.models import User, UserStatus
 from parbaked.config import ParbakedConfig
@@ -44,8 +46,10 @@ from parbaked.exceptions import (
     ParbakedError,
 )
 from parbaked.runtime import create_app, current_user, get_session
+from parbaked.webhook import verify_hmac, webhook
 
 __all__ = [
+    "BackgroundTasks",
     "ParbakedConfig",
     "ParbakedConfigError",
     "ParbakedDeployError",
@@ -56,6 +60,8 @@ __all__ = [
     "current_user",
     "eject",
     "get_session",
+    "verify_hmac",
+    "webhook",
 ]
 
 #: Dotted paths to the **Test API** — stable for tests, but **not** part
