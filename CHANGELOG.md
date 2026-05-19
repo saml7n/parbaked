@@ -19,6 +19,30 @@ promises a CHANGELOG migration recipe for every breaking change.
   before. Collapses the "did my hook actually wire up?" and "did my
   webhook get mounted?" debugging loops into a glance at the banner.
 
+### Fixed
+- **MCP `add_model` writes a `models.py` that boots** (#301): the
+  prior string-match check for "is `from sqlmodel ...` already in
+  this file?" matched the commented-out example block in the starter
+  template, so a fresh project's first `tool_add_model` call produced
+  a `class Foo(SQLModel, ...)` referencing names that were never
+  imported. The dev server's reload then crashed with `NameError:
+  name 'SQLModel' is not defined`. Detection now walks the AST
+  instead — comments don't count, and the tool inserts only the
+  imports the rendered class actually needs (no `UUID` for
+  `per_user=False` tables, no duplicates on the second call). The
+  generated source is compile-checked via `ast.parse` before writing;
+  on a malformed result the tool returns `{"ok": False, ...}` rather
+  than a "success" lie.
+- **Starter inline auth errors no longer render `[object Object]`** (#303):
+  FastAPI returns a `422 Unprocessable Content` with an array-shaped
+  `detail` body for pydantic validation failures (e.g. an invalid signup
+  email). The pre-fix signup/login handlers assigned that array straight
+  into `textContent`, stringifying it to the literal `[object Object]`.
+  A small `formatDetail` helper now joins the per-field `.msg` values so
+  the user sees the actual validation copy ("value is not a valid email
+  address: …"). String-shaped `detail` from parbaked's own 400s still
+  renders verbatim.
+
 ### Changed
 - **Kernel-rendered HTML now matches the starter aesthetic** (#294):
   the password-reset form, admin-approve confirmation page, magic-link
