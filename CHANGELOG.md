@@ -14,8 +14,28 @@ promises a CHANGELOG migration recipe for every breaking change.
 ### Changed
 
 ### Fixed
+- **`examples/*/pyproject.toml` re-pinned to `1.3.0a7`** (release
+  hygiene): the v1.3.0a7 cut bumped `parbaked.__version__` but missed
+  the in-tree example projects, which still pinned `parbaked==1.3.0a6`.
+  `tests/test_examples.py` (the lockstep check) went red on `main` for
+  every PR opened against it. Two process gaps caused this to ship: the
+  release commit went direct to `main` with no PR — so CI never ran on
+  it — and `release.yml` builds + publishes without running the test
+  suite. Examples bumped here; CHANGELOG note kept so the gap is in the
+  record. Process fixes (PR-gated version bumps + a `pytest` step in
+  `release.yml`) tracked separately.
+- **`test_dev_*` tests no longer fail when the dev machine actually has
+  port 8000 listening** (release hygiene): the happy-path test_dev_*
+  cases relied on `socket.socket.connect_ex` reporting "port free" at
+  test time. If a stale `parbaked dev` (or anything else) was holding
+  port 8000 locally, `_port_in_use` returned True for real, the lsof
+  code path fired, and the fake `subprocess.run` stub crashed on the
+  unexpected `capture_output=True` kwarg. Tests now patch
+  `parbaked.cli.ops.socket.socket` to a free-port stub by default (via
+  an autouse fixture in `test_cli_ops.py` and an inline patch in
+  `test_cli.py`); the two tests that exercise the friendly-error path
+  still override with `_fake_socket(0)`.
 
-## [1.3.0a7] — 2026-05-19
 
 ### Added
 - **Duplicate signup re-sends the verify link to pending users**
