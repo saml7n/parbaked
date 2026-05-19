@@ -35,8 +35,10 @@ def _find_user(session, email: str) -> User:
 @users_app.command("list")
 def list_users() -> None:
     """Print every user with status + verification + signup time."""
+    from parbaked.operations.users import list_users as _list_users
+
     session = next(open_session())
-    rows = session.exec(select(User).order_by(User.created_at.desc())).all()
+    rows = _list_users(session)
     if not rows:
         typer.echo("(no users yet)")
         return

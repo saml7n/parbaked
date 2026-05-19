@@ -68,7 +68,8 @@ def tool_scaffold(name: str, parent: str = ".") -> dict[str, Any]:
     """
     import typer as _typer
 
-    from parbaked.cli.main import _scaffold_into, _validate_app_name
+    from parbaked.cli.main import _validate_app_name
+    from parbaked.operations.scaffold import scaffold_project
 
     try:
         _validate_app_name(name)
@@ -90,10 +91,10 @@ def tool_scaffold(name: str, parent: str = ".") -> dict[str, Any]:
         }
 
     target.mkdir(parents=True)
-    # Shared with the CLI ``new`` command (#188 item 3) — one implementation
-    # of the rename map / .tpl stripping / template render lives in
-    # cli/main.py:_scaffold_into.
-    _scaffold_into(target, name)
+    # Shared with the CLI ``new`` command (#188 item 3, #228) — one
+    # implementation of the rename map / .tpl stripping / template render
+    # lives in ``parbaked.operations.scaffold.scaffold_project``.
+    scaffold_project(target, name)
 
     return {
         "ok": True,
@@ -289,18 +290,24 @@ def tool_add_model(name: str, fields: dict[str, str]) -> dict[str, Any]:
 
 def tool_users_list() -> dict[str, Any]:
     """Return every user as structured JSON. Wraps ``parbaked users list``
-    but skips the formatted text — returns the same data raw."""
+    but skips the formatted text — returns the same data raw.
+
+    Shares the underlying query with the CLI surface via
+    :func:`parbaked.operations.users.list_users` (#228). This tool's
+    job is JSON-formatting + translating the "no users table yet"
+    ``OperationalError`` into a friendly hint; the actual query lives
+    in the operations layer.
+    """
     if not _in_parbaked_project():
         return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
     from sqlalchemy.exc import OperationalError
-    from sqlmodel import select
 
-    from parbaked.auth.models import User
     from parbaked.cli._db import open_session
+    from parbaked.operations.users import list_users
 
     session = next(open_session())
     try:
-        rows = session.exec(select(User).order_by(User.created_at.desc())).all()
+        rows = list_users(session)
     except OperationalError as exc:
         # Fresh project that's never been booted has no schema yet —
         # surface a friendly hint instead of a raw SQLAlchemy traceback.
@@ -464,9 +471,16 @@ def tool_dev(port: int = 8000) -> dict[str, Any]:
 
 
 def tool_deploy() -> dict[str, Any]:
-    """Run ``parbaked deploy`` synchronously. Returns the live URL on
+    """Run the deploy operation synchronously. Returns the live URL on
     success. This is the "ship it" tool — assumes ``parbaked init`` has
-    already onboarded the project to fly."""
+    already onboarded the project to fly.
+
+    Pre-#228 this tool shelled out to the CLI binary
+    (``subprocess.run(["parbaked", "deploy"])``) because there was no
+    Python entry point for "deploy". Now both surfaces call
+    :func:`parbaked.operations.deploy.run_deploy` directly so the MCP
+    and CLI surfaces can't drift.
+    """
     if not _in_parbaked_project():
         return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
     # Reuse the wizard's state to grab the fly app name.
@@ -481,9 +495,28 @@ def tool_deploy() -> dict[str, Any]:
                 "the MCP model (it opens a browser, prompts for input)."
             ),
         }
-    rc = subprocess.run(["parbaked", "deploy"], check=False).returncode
+    if shutil.which("fly") is None:
+        return {
+            "ok": False,
+            "error": (
+                "flyctl is not installed. Install it from "
+                "https://fly.io/docs/flyctl/install/ "
+                "(or `brew install flyctl` on macOS) and try again."
+            ),
+        }
+    from parbaked.cli._db import load_config
+    from parbaked.operations.deploy import run_deploy
+
+    try:
+        config = load_config()
+        rc = run_deploy(config)
+    except ValueError as exc:
+        # Friendly-error path mirrors the CLI: ``ParbakedConfig()`` /
+        # ``generate_deploy_files()`` raise ``ValueError`` with a human
+        # message body (#121, #193) — surface that, not a stack trace.
+        return {"ok": False, "error": str(exc)}
     if rc != 0:
-        return {"ok": False, "error": f"parbaked deploy exited {rc}"}
+        return {"ok": False, "error": f"fly deploy exited {rc}"}
     state = _load_state()
     app_name = state.get("fly_app_name", "")
     return {
