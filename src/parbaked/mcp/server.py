@@ -68,7 +68,7 @@ def tool_scaffold(name: str, parent: str = ".") -> dict[str, Any]:
     """
     import typer as _typer
 
-    from parbaked.cli.main import _render_template, _starter_templates_dir, _validate_app_name
+    from parbaked.cli.main import _scaffold_into, _validate_app_name
 
     try:
         _validate_app_name(name)
@@ -89,30 +89,11 @@ def tool_scaffold(name: str, parent: str = ".") -> dict[str, Any]:
             "path": str(target),
         }
 
-    src = _starter_templates_dir()
     target.mkdir(parents=True)
-
-    rename_map = {".tpl": ""}
-    renamed = {
-        "gitignore.tpl": ".gitignore",
-        "pyproject.toml.tpl": "pyproject.toml",
-        "parbaked.toml.tpl": "parbaked.toml",
-    }
-    for src_path in src.rglob("*"):
-        if src_path.is_dir():
-            continue
-        rel = src_path.relative_to(src)
-        if rel.name in renamed:
-            out_rel = rel.parent / renamed[rel.name]
-        else:
-            out_name = rel.name
-            for old, new in rename_map.items():
-                if out_name.endswith(old):
-                    out_name = out_name[: -len(old)] + new
-            out_rel = rel.parent / out_name
-        out_path = target / out_rel
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(_render_template(src_path.read_text(), name))
+    # Shared with the CLI ``new`` command (#188 item 3) — one implementation
+    # of the rename map / .tpl stripping / template render lives in
+    # cli/main.py:_scaffold_into.
+    _scaffold_into(target, name)
 
     return {
         "ok": True,

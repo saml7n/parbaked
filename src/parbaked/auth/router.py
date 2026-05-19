@@ -27,6 +27,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from parbaked._clientip import client_ip
+from parbaked._form_css import _FORM_CSS
 from parbaked.auth.deps import make_current_user
 from parbaked.auth.jwt import create_jwt
 from parbaked.auth.models import User, UserStatus
@@ -186,29 +187,17 @@ _FORBIDDEN_RESPONSE = {
     "description": "Authenticated but the account is not eligible.",
     "model": ErrorResponse,
 }
-_RESET_FORM_HTML = """\
+_RESET_FORM_HTML = (
+    """\
 <!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <title>Reset your password</title>
 <style>
-  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-          background: #f6f7f9; color: #111; margin: 0; padding: 0;
-          min-height: 100vh; display: flex; align-items: center;
-          justify-content: center; }}
-  .card {{ background: white; padding: 32px; border-radius: 8px;
-           border: 1px solid #e5e7eb; max-width: 360px; width: 100%; }}
-  h1 {{ margin: 0 0 6px 0; font-size: 18px; }}
-  .sub {{ margin: 0 0 24px 0; font-size: 13px; color: #6b7280; }}
-  label {{ display: block; font-size: 13px; margin-bottom: 4px;
-           margin-top: 12px; color: #374151; }}
-  input {{ width: 100%; padding: 10px 12px; border: 1px solid #d1d5db;
-           border-radius: 6px; font-size: 14px; box-sizing: border-box; }}
-  button {{ width: 100%; padding: 10px; background: #111; color: white;
-            border: 0; border-radius: 6px; font-weight: 500;
-            font-size: 14px; cursor: pointer; margin-top: 16px; }}
-  .err {{ color: #b91c1c; font-size: 13px; margin: 8px 0 0 0; }}
+"""
+    + _FORM_CSS
+    + """
 </style>
 </head>
 <body>
@@ -225,6 +214,7 @@ _RESET_FORM_HTML = """\
 </body>
 </html>
 """
+)
 
 
 def _render_reset_form(action_url: str, email: str, error: str | None = None) -> str:
@@ -293,18 +283,29 @@ def _err_page(heading: str, body: str, status_code: int = 400) -> HTMLResponse:
     )
 
 
-def _user_for_reset_token(token: str, session: Session) -> User | None:
-    """Resolve the User a reset token claims to be for, *without* verifying.
+def _user_from_unverified_token(token: str, session: Session) -> User | None:
+    """Resolve the User a token claims to be for, *without* verifying the token.
 
-    Validation happens in a second step against the user's live password_hash
-    (see :func:`verify_password_reset_token`). We peek at the subject claim
-    first to find the user, then verify; if the signature is bad both halves
-    fail.
+    Some flows (currently password reset, historically admin-invite/claim before
+    #130) need the live User row to perform the real verification — e.g. the
+    password-reset fingerprint must be checked against the user's current
+    ``password_hash``, which means we have to look the user up before we can
+    fully verify the token. We peek at the ``sub`` claim with every JWT check
+    disabled, coerce it to a UUID, and look the user up.
+
+    Using ``verify_signature=False`` here is intentional and safe: the caller
+    is REQUIRED to perform the real signature/exp/audience verification in a
+    second step against the resolved user. If the signature is bad or the
+    token is stale, that second step rejects it — this helper only narrows
+    "which user is this token addressed to?" so the caller can hand the right
+    fingerprint to the real verifier. A token with a forged ``sub`` claim
+    still fails the signature check; an unsigned token returning ``None``
+    here would have failed the verifier too.
     """
     try:
         # Peek-only: disable every check. Real verification (signature, exp,
-        # audience, and the per-user fingerprint) runs in the second pass via
-        # verify_password_reset_token.
+        # audience, and the per-user fingerprint) runs in the caller's second
+        # pass against the resolved user.
         payload = jwt.decode(
             token,
             options={
@@ -828,7 +829,7 @@ def build_auth_router(
         # We need the user to validate the token (the fingerprint check needs
         # their current password_hash). Decode without verification first to
         # extract the subject, then verify against the live hash.
-        user = _user_for_reset_token(token, session)
+        user = _user_from_unverified_token(token, session)
         if user is None:
             return _err_page(
                 "Link invalid or expired",
@@ -856,7 +857,7 @@ def build_auth_router(
         session: Session = Depends(get_session),
     ) -> HTMLResponse:
         ip = client_ip(request, config)
-        user = _user_for_reset_token(token, session)
+        user = _user_from_unverified_token(token, session)
         if user is None:
             log_event(
                 "password_reset.fail",
