@@ -531,6 +531,69 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
     }
 
 
+def tool_users_issue_reset(email: str) -> dict[str, Any]:
+    """Mint a one-shot password-reset URL for a user. Mirrors
+    ``parbaked users issue-reset`` (#280).
+
+    Useful when the app is running in dashboard-only mode (no email
+    transport), or when the real reset email bounced and the admin
+    needs to hand the link to the user over a trusted channel. The
+    token is bound to the user's current ``password_hash`` (via
+    :func:`parbaked.auth.tokens.create_password_reset_token`) — once
+    the password changes, every outstanding reset URL for that
+    account fails verification.
+
+    Returns ``{"ok": True, "url": "...", "valid_for_hours": N}``. The
+    URL carries the reset token by design — that's how a magic link
+    works. The agent hands the URL to the user out-of-band.
+
+    Mirrors the CLI's ``PARBAKED_APP_URL`` warning: if the base URL
+    isn't configured anywhere parbaked respects (env, ``.env``, or
+    ``parbaked.toml``) we include a ``warning`` field so the caller
+    can surface it. The link is generated against ``config.app_url``
+    either way — same shape as the CLI.
+    """
+    if not _in_parbaked_project():
+        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+    from sqlmodel import select
+
+    from parbaked.auth.models import User
+    from parbaked.auth.tokens import create_password_reset_token
+    from parbaked.cli._db import load_config, open_session
+    from parbaked.cli.ops import _user_set_app_url
+
+    config = load_config()
+    session = next(open_session())
+    # Emails are stored lower-cased at signup (#164); lower-case the
+    # caller's input so case variants resolve to the same row — same
+    # discipline as tool_users_approve / tool_users_reject.
+    user = session.exec(select(User).where(User.email == email.lower())).first()
+    if user is None:
+        return {"ok": False, "error": f"no user with email {email}"}
+
+    reset_token = create_password_reset_token(user.id, user.password_hash, config)
+    base_url = config.app_url.rstrip("/")
+    reset_url = f"{base_url}/auth/reset/{reset_token}"
+
+    response: dict[str, Any] = {
+        "ok": True,
+        "email": user.email,
+        "url": reset_url,
+        "valid_for_hours": config.password_reset_expiry_hours,
+    }
+    # Same hazard as the CLI (#182): if PARBAKED_APP_URL isn't set
+    # anywhere, the link points at the default ``http://localhost:8000``
+    # which may not match the actual dev server. Surface the warning
+    # as a structured field so the agent can relay it.
+    if not _user_set_app_url():
+        response["warning"] = (
+            f"Generated reset URL for {base_url}. If your dev server is "
+            "running on a different host/port, set "
+            "PARBAKED_APP_URL=http://localhost:<port> before calling this tool."
+        )
+    return response
+
+
 def tool_email_setup_status() -> dict[str, Any]:
     """Report whether Resend is configured and which email mode is active."""
     if not _in_parbaked_project():
@@ -896,6 +959,14 @@ TOOLS: dict[str, tuple[str, Callable[..., dict[str, Any]]]] = {
         "Reject a user by email — symmetric to users_approve. Idempotent; "
         "returns changed=False if the user is already rejected (#279).",
         tool_users_reject,
+    ),
+    "users_issue_reset": (
+        "Mint a one-shot password-reset URL for a user (mirrors "
+        "`parbaked users issue-reset`). The URL carries the reset "
+        "token by design — hand it to the user over a trusted "
+        "channel. Bound to the user's current password_hash, so any "
+        "successful reset invalidates outstanding links (#280).",
+        tool_users_issue_reset,
     ),
     "email_setup_status": ("Report current email transport mode", tool_email_setup_status),
     "deploy_status": ("Whether the project has been deployed to fly.io", tool_deploy_status),

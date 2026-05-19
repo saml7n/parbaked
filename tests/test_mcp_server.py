@@ -634,6 +634,99 @@ def test_users_reject_outside_project_fails(tmp_path: Path) -> None:
     assert "parbaked.toml" in result["error"]
 
 
+# -------------------- users_issue_reset (#280) --------------------
+
+
+def test_users_issue_reset_returns_a_usable_reset_url(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The MCP tier-2 counterpart to ``parbaked users issue-reset``
+    (#280): mint a one-shot reset URL the agent can hand to the user
+    out of band. The URL must verify against the user's current
+    password_hash (i.e. clicking the link lands on the reset form)."""
+    _seed_user_and_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
+
+    result = mcp.tool_users_issue_reset("alice@example.com")
+    assert result["ok"] is True
+    assert result["url"].startswith("http://testserver/auth/reset/")
+    assert result["email"] == "alice@example.com"
+    # valid_for_hours is the same config knob the CLI prints — surface
+    # it so the agent can quote a TTL when handing over the link.
+    assert isinstance(result["valid_for_hours"], int)
+    assert result["valid_for_hours"] > 0
+
+    # The token in the URL must verify against the user's current
+    # password_hash (proves the link is genuinely usable — "click"
+    # lands on the reset form rather than 404'ing).
+    from sqlmodel import Session, select
+
+    from parbaked.auth.models import User
+    from parbaked.auth.tokens import verify_password_reset_token
+    from parbaked.cli._db import load_config, open_engine
+
+    token = result["url"].rsplit("/", 1)[-1]
+    engine = open_engine()
+    with Session(engine) as session:
+        user = session.exec(
+            select(User).where(User.email == "alice@example.com")
+        ).first()
+        assert user is not None
+        # Doesn't raise → the token verifies cleanly.
+        user_id = verify_password_reset_token(token, user.password_hash, load_config())
+        assert user_id == user.id
+
+
+def test_users_issue_reset_unknown_email_returns_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Same miss shape as the other user tools — uniform error
+    branching for the agent."""
+    _seed_user_and_env(tmp_path, monkeypatch)
+
+    result = mcp.tool_users_issue_reset("ghost@example.com")
+    assert result["ok"] is False
+    assert "no user with email" in result["error"]
+    assert "ghost@example.com" in result["error"]
+
+
+def test_users_issue_reset_case_insensitive_lookup(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Emails store lower-cased (#164); the caller can pass any case."""
+    _seed_user_and_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
+
+    result = mcp.tool_users_issue_reset("ALICE@EXAMPLE.COM")
+    assert result["ok"] is True
+    assert result["email"] == "alice@example.com"
+
+
+def test_users_issue_reset_warns_when_app_url_unset(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#182: when PARBAKED_APP_URL is not configured anywhere, the
+    URL points at the default ``http://localhost:8000``. The CLI
+    warns loudly; the MCP tool surfaces a structured ``warning``
+    field so the agent can pass it on."""
+    _seed_user_and_env(tmp_path, monkeypatch)
+    # _seed_user_and_env does not set PARBAKED_APP_URL — verify and
+    # make sure no .env / parbaked.toml app_url leaked in either.
+    monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
+
+    result = mcp.tool_users_issue_reset("alice@example.com")
+    assert result["ok"] is True
+    assert "warning" in result
+    assert "PARBAKED_APP_URL" in result["warning"]
+
+
+def test_users_issue_reset_outside_project_fails(tmp_path: Path) -> None:
+    """No parbaked.toml → friendly error, not a crash."""
+    result = mcp.tool_users_issue_reset("nobody@example.com")
+    assert result["ok"] is False
+    assert "parbaked.toml" in result["error"]
+
+
 # -------------------- email_setup_status --------------------
 
 
