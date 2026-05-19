@@ -23,6 +23,15 @@ promises a CHANGELOG migration recipe for every breaking change.
   generated source is compile-checked via `ast.parse` before writing;
   on a malformed result the tool returns `{"ok": False, ...}` rather
   than a "success" lie.
+- **Starter inline auth errors no longer render `[object Object]`** (#303):
+  FastAPI returns a `422 Unprocessable Content` with an array-shaped
+  `detail` body for pydantic validation failures (e.g. an invalid signup
+  email). The pre-fix signup/login handlers assigned that array straight
+  into `textContent`, stringifying it to the literal `[object Object]`.
+  A small `formatDetail` helper now joins the per-field `.msg` values so
+  the user sees the actual validation copy ("value is not a valid email
+  address: …"). String-shaped `detail` from parbaked's own 400s still
+  renders verbatim.
 
 ### Changed
 - **Kernel-rendered HTML now matches the starter aesthetic** (#294):
