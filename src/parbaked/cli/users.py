@@ -9,8 +9,6 @@ Useful when:
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import typer
 from rich.markup import escape as _rich_escape
 from rich.table import Table
@@ -21,7 +19,7 @@ from parbaked.auth.service import approve_user, reject_user
 from parbaked.cli._console import console, error, info, stderr_console
 from parbaked.cli._db import load_config, make_email_transport, open_session
 from parbaked.email.templates import Templates
-from parbaked.hooks import Hooks
+from parbaked.hooks import load_consumer_hooks as _load_consumer_hooks
 
 users_app = typer.Typer(help="Inspect and manage users.", no_args_is_help=True)
 
@@ -35,23 +33,6 @@ def _find_user(session, email: str) -> User:
         error(f"no user with email {email!r}")
         raise typer.Exit(1)
     return user
-
-
-def _load_consumer_hooks() -> Hooks:
-    """Build a :class:`Hooks` instance pre-wired with the consumer's
-    ``hooks.py`` callables (#332).
-
-    ``runtime.create_app`` does this on the HTTP path; the CLI runs in a
-    separate process and would otherwise instantiate an empty ``Hooks()``
-    that silently drops the consumer's ``on_approve`` / ``on_reject``.
-
-    Lazy import: ``parbaked.runtime`` drags in FastAPI/uvicorn, so we
-    defer it to the command that actually mutates user state rather than
-    paying the cost on every ``parbaked --help`` invocation.
-    """
-    from parbaked.runtime import _autoload_consumer_hooks
-
-    return Hooks(**_autoload_consumer_hooks(Path.cwd()))
 
 
 @users_app.command("list")

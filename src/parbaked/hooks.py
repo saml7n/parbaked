@@ -34,6 +34,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
 from parbaked.auth.models import User
 
@@ -90,3 +91,29 @@ class Hooks:
                 "Lifecycle hook on_%s raised; swallowed so parbaked can continue.",
                 event,
             )
+
+
+def load_consumer_hooks(project_root: Path | None = None) -> Hooks:
+    """Build a :class:`Hooks` instance pre-wired with the consumer's
+    ``hooks.py`` callables (#332, #356).
+
+    ``runtime.create_app`` does this on the HTTP path; surfaces that run
+    in a separate process (the CLI ``parbaked users approve|reject``
+    commands, the MCP ``tool_users_approve`` / ``tool_users_reject``
+    tools) would otherwise instantiate an empty :class:`Hooks` and
+    silently drop the consumer's ``on_approve`` / ``on_reject``.
+
+    Lazy import: :mod:`parbaked.runtime` drags in FastAPI/uvicorn, so we
+    defer it to the command that actually mutates user state rather than
+    paying the cost on every ``parbaked --help`` invocation or every
+    ``parbaked mcp`` boot when no project is loaded.
+
+    Shared by :mod:`parbaked.cli.users` and :mod:`parbaked.mcp.server`
+    so the CLI and MCP surfaces fire hooks identically — fixing one
+    surface without the other (the #356 regression after #332) can't
+    happen by construction now that there's one helper.
+    """
+    from parbaked.runtime import _autoload_consumer_hooks
+
+    root = project_root if project_root is not None else Path.cwd()
+    return Hooks(**_autoload_consumer_hooks(root))

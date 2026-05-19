@@ -59,6 +59,21 @@ promises a CHANGELOG migration recipe for every breaking change.
   different-looking page from the one they signed up on.
 
 ### Fixed
+- **MCP `users_approve` / `users_reject` fire consumer hooks** (#356):
+  #332 fixed the CLI surface to autoload `hooks.py` so manual
+  `parbaked users approve` invocations fired the consumer's `on_approve`
+  — but the parallel MCP path (`tool_users_approve` /
+  `tool_users_reject`) was missed and kept passing an empty `Hooks()`.
+  An agent calling the MCP tool from Claude Desktop / Cursor silently
+  dropped the consumer's lifecycle callback (analytics, Slack pings,
+  side-table provisioning), while the same operation from the admin UI
+  or CLI fired it correctly — a confusing surface-specific divergence
+  on parbaked's headline agent-native interface. The `_load_consumer_hooks`
+  helper from #332 has been lifted to `parbaked.hooks.load_consumer_hooks`
+  so both surfaces share one implementation and a future MCP-or-CLI
+  hook addition can't drift again by construction. Lazy-imports
+  `parbaked.runtime` so `parbaked mcp` boot still avoids the FastAPI
+  cost when no tool needs it.
 - **URL-minting CLI commands honour `parbaked dev --port`** (#333):
   `parbaked admin signin`, `parbaked users issue-reset`, and their MCP
   siblings used to hard-code `config.app_url` (default

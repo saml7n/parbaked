@@ -618,7 +618,7 @@ def tool_users_approve(email: str) -> dict[str, Any]:
     from parbaked.auth.service import approve_user
     from parbaked.cli._db import load_config, open_session
     from parbaked.email.templates import Templates
-    from parbaked.hooks import Hooks
+    from parbaked.hooks import load_consumer_hooks
 
     config = load_config()
     transport, preview_buffer = _mcp_safe_email_transport(config)
@@ -628,10 +628,15 @@ def tool_users_approve(email: str) -> dict[str, Any]:
     user = session.exec(select(User).where(User.email == email.lower())).first()
     if user is None:
         return {"ok": False, "error": f"no user with email {email}"}
+    # Autoload the consumer's ``hooks.py`` so ``on_approve`` fires on the
+    # MCP path too — fix for #356, the regression-after-#332 where the
+    # CLI was patched but the MCP surface was missed. ``load_consumer_hooks``
+    # lazy-imports ``parbaked.runtime`` so the FastAPI cost only lands when
+    # an MCP tool actually needs it (boot stays slim).
     changed = approve_user(
         user, session,
         config=config, email=transport,
-        templates=Templates(), hooks=Hooks(), via="mcp",
+        templates=Templates(), hooks=load_consumer_hooks(), via="mcp",
     )
     response: dict[str, Any] = {
         "ok": True,
@@ -679,7 +684,7 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
     from parbaked.cli._db import load_config, open_session
     from parbaked.email.base import EmailTransport
     from parbaked.email.templates import Templates
-    from parbaked.hooks import Hooks
+    from parbaked.hooks import load_consumer_hooks
 
     config = load_config()
     transport: EmailTransport
@@ -702,10 +707,12 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
     user = session.exec(select(User).where(User.email == email.lower())).first()
     if user is None:
         return {"ok": False, "error": f"no user with email {email}"}
+    # Autoload the consumer's ``hooks.py`` so ``on_reject`` fires on the
+    # MCP path too — symmetric with the approve fix above (#356).
     changed = reject_user(
         user, session,
         config=config, email=transport,
-        templates=Templates(), hooks=Hooks(), via="mcp",
+        templates=Templates(), hooks=load_consumer_hooks(), via="mcp",
     )
     response: dict[str, Any] = {
         "ok": True,
