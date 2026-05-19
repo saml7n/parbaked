@@ -145,10 +145,12 @@ def test_dev_builds_uvicorn_argv(runner, tmp_path, monkeypatch) -> None:
     def fake_which(name: str) -> str | None:
         return "/usr/bin/uvicorn" if name == "uvicorn" else None
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", side_effect=fake_which), \
@@ -170,10 +172,12 @@ def test_dev_disables_reload_when_no_reload_passed(runner, tmp_path, monkeypatch
     _kernel_project(tmp_path)
     captured: dict = {}
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
@@ -192,10 +196,12 @@ def test_dev_falls_back_to_uv_run_when_uvicorn_not_on_path(runner, tmp_path, mon
         # uvicorn missing, uv present
         return "/usr/bin/uv" if name == "uv" else None
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", side_effect=fake_which), \
@@ -306,10 +312,12 @@ def test_dev_port_free_proceeds_to_uvicorn(runner, tmp_path, monkeypatch) -> Non
         # ``uvicorn`` invocation path (not the ``uv run uvicorn`` wrapper).
         return "/x/uvicorn" if name == "uvicorn" else None
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.socket.socket", _fake_socket(61)), \
@@ -371,11 +379,13 @@ def test_dev_without_parbaked_toml_errors_with_scaffold_hint(
 
 
 def _capture_run(captured: dict):
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
         captured["env"] = env
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
     return fake_run
 
@@ -760,11 +770,13 @@ def test_dev_tunnel_wires_app_url_and_trust_proxy(runner, tmp_path, monkeypatch)
         captured["cloudflared_port"] = port
         return _FakeProc(), "https://example-tunnel.trycloudflare.com"
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
         captured["env"] = env
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
@@ -795,9 +807,11 @@ def test_dev_tunnel_uses_custom_port(runner, tmp_path, monkeypatch) -> None:
         captured["cloudflared_port"] = port
         return _FakeProc(), "https://x.trycloudflare.com"
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
@@ -832,9 +846,11 @@ def test_dev_without_tunnel_skips_cloudflared(runner, tmp_path, monkeypatch) -> 
         cloudflared_called["n"] += 1
         raise AssertionError("cloudflared started without --tunnel")
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/uvicorn"), \
@@ -887,9 +903,11 @@ def test_dev_tunnel_tears_down_cloudflared_on_uvicorn_failure(
     def fake_start(port: int):
         return _FakeProc(), "https://x.trycloudflare.com"
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         class _R:
             returncode = 7  # uvicorn died
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
@@ -912,10 +930,12 @@ def test_deploy_invokes_fly_deploy(runner, tmp_path, monkeypatch) -> None:
     (tmp_path / "Dockerfile").write_text("FROM python:3.12-slim\n")
     captured: dict = {}
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/usr/local/bin/fly"), \
@@ -951,11 +971,13 @@ def test_deploy_errors_without_init(runner, tmp_path, monkeypatch) -> None:
     (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
     fly_called: dict = {"count": 0}
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         if cmd[:1] == ["fly"]:
             fly_called["count"] += 1
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
@@ -1012,10 +1034,12 @@ def test_deploy_works_with_user_owned_files(runner, tmp_path, monkeypatch) -> No
     (tmp_path / "fly.toml").write_text('app = "myapp"\n')
     captured: list[list[str]] = []
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured.append(list(cmd))
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
@@ -1057,7 +1081,7 @@ def test_deploy_friendly_error_when_frontend_source_dir_escapes_root(
     _onboard(tmp_path, fly_app_name="demo-xyzab")
     fly_called: dict = {"count": 0}
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         if cmd[:1] == ["fly"]:
             fly_called["count"] += 1
         class _R:
@@ -1102,7 +1126,7 @@ def test_deploy_friendly_error_on_malformed_parbaked_toml(
     )
     _onboard(tmp_path, fly_app_name="demo-xyzab")
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         class _R:
             returncode = 0
             stdout = "[]"
@@ -1134,10 +1158,12 @@ def test_logs_invokes_fly_logs(runner, tmp_path, monkeypatch) -> None:
     _onboard(tmp_path, fly_app_name="demo-vqa28")
     captured: dict = {}
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
@@ -1154,11 +1180,13 @@ def test_logs_errors_without_onboarding(runner, tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     fly_called: dict = {"count": 0}
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         if cmd[:1] == ["fly"]:
             fly_called["count"] += 1
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
@@ -1196,11 +1224,13 @@ def test_push_secrets_pipes_env_file_to_fly_secrets_import(
     env.write_text("PARBAKED_RESEND_KEY=re_xxx\nPARBAKED_ADMIN_PASSWORD=secret\n")
     captured: dict = {}
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
         captured["stdin_bytes"] = stdin.read() if stdin else None
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
@@ -1230,11 +1260,13 @@ def test_push_secrets_errors_without_onboarding(runner, tmp_path, monkeypatch) -
     env.write_text("PARBAKED_RESEND_KEY=re_xxx\n")
     fly_called: dict = {"count": 0}
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         if cmd[:1] == ["fly"]:
             fly_called["count"] += 1
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
@@ -1266,10 +1298,12 @@ def test_secrets_alias_still_works_with_deprecation_notice(
     env.write_text("PARBAKED_RESEND_KEY=re_xxx\n")
     captured: dict = {}
 
-    def fake_run(cmd, env=None, check=False, stdin=None):
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
         class _R:
             returncode = 0
+            stdout = ""
+            stderr = ""
         return _R()
 
     # CliRunner mixes stdout + stderr by default; pass mix_stderr=False
