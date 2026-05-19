@@ -94,6 +94,22 @@ promises a CHANGELOG migration recipe for every breaking change.
   hook addition can't drift again by construction. Lazy-imports
   `parbaked.runtime` so `parbaked mcp` boot still avoids the FastAPI
   cost when no tool needs it.
+- **`parbaked new` honours git-URL install when pinning scaffolded
+  dependencies** (#355): when the parbaked CLI itself was installed
+  from a git URL (e.g. `uv tool install parbaked[mcp] @
+  git+https://github.com/saml7n/parbaked.git@main`), `parbaked new`
+  used to write `parbaked[mcp]==<self-version>` into the scaffolded
+  `pyproject.toml` regardless — so the consumer's project venv
+  silently pulled parbaked from PyPI even though the CLI was N
+  commits ahead. Users testing pre-release fixes on `main` got a
+  confusing half-and-half experience: new CLI flags worked
+  (CLI-on-`main`), but the banner / runtime behaviour came from the
+  named PyPI version. The scaffolder now reads parbaked's PEP 610
+  `direct_url.json`; if a `vcs_info` block is present it pins the
+  scaffolded project to the same git URL + resolved commit SHA, so
+  `parbaked dev` after `parbaked new` runs the same code the CLI
+  came from. PyPI installs (no `direct_url.json`) and editable
+  installs (`dir_info` block) continue to pin to the PyPI version.
 - **URL-minting CLI commands honour `parbaked dev --port`** (#333):
   `parbaked admin signin`, `parbaked users issue-reset`, and their MCP
   siblings used to hard-code `config.app_url` (default

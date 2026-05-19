@@ -14,6 +14,8 @@ work (deploy wizard, ``uv sync``). This function only renders the tree.
 
 from __future__ import annotations
 
+import importlib.metadata
+import json
 from importlib import resources
 from pathlib import Path
 
@@ -28,9 +30,68 @@ def _starter_templates_dir() -> Path:
     return Path(str(pkg / "starter"))
 
 
+def _parbaked_install_spec() -> str:
+    """Return the dependency spec to pin in the scaffolded ``pyproject.toml``.
+
+    Default is ``parbaked[mcp]==<self-version>`` — pins the deployed
+    image to the same parbaked the CLI came from when that CLI was
+    installed from PyPI (#187).
+
+    When parbaked itself was installed from a git URL (e.g.
+    ``uv tool install ... @ git+https://github.com/saml7n/parbaked.git@main``),
+    the PyPI pin lies: the CLI has commits that aren't in the named PyPI
+    release, but the scaffolded project's venv would pull stale code from
+    PyPI and the deployed app diverges from the developer's local install
+    (#355). We detect that case via the PEP 610 ``direct_url.json`` that
+    pip / uv write alongside the dist-info — if it has a ``vcs_info``
+    block we pin to the same git URL + ref instead.
+
+    Editable installs (``dir_info.editable == True``) and plain local-dir
+    installs fall back to the PyPI pin — there's no remotely-installable
+    spec we can write into the consumer's pyproject for those, and
+    silently writing a local path would make the scaffold non-portable.
+    """
+    try:
+        dist = importlib.metadata.distribution("parbaked")
+    except importlib.metadata.PackageNotFoundError:
+        # Running from a non-installed checkout (unusual, but possible
+        # under ``python -m parbaked`` from a source tree). Fall back to
+        # the PyPI pin — the version string is still authoritative.
+        return f"parbaked[mcp]=={__version__}"
+
+    raw = dist.read_text("direct_url.json")
+    if raw:
+        try:
+            info = json.loads(raw)
+        except (ValueError, TypeError):
+            info = None
+        if isinstance(info, dict):
+            url = info.get("url")
+            vcs = info.get("vcs_info")
+            if vcs and isinstance(vcs, dict) and url:
+                # Prefer the resolved commit SHA — it's the only ref that
+                # can't drift. Fall back to the requested branch / tag if
+                # the installer didn't record a commit (older pip), and
+                # finally to ``main`` if even that's missing.
+                ref = (
+                    vcs.get("commit_id")
+                    or vcs.get("requested_revision")
+                    or "main"
+                )
+                return f"parbaked[mcp] @ git+{url}@{ref}"
+
+    return f"parbaked[mcp]=={__version__}"
+
+
 def _render_template(content: str, app_name: str) -> str:
-    return content.replace("{{APP_NAME}}", app_name).replace(
-        "{{PARBAKED_VERSION}}", __version__
+    return (
+        content.replace("{{APP_NAME}}", app_name)
+        .replace("{{PARBAKED_DEP}}", _parbaked_install_spec())
+        # ``{{PARBAKED_VERSION}}`` kept for any consumer template that
+        # wants the bare version string (e.g. README badges). The
+        # ``pyproject.toml`` dependency line uses ``{{PARBAKED_DEP}}``
+        # so #355's git-install pinning works.
+        .replace("{{PARBAKED_VERSION}}", __version__)
     )
 
 
