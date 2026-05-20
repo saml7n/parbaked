@@ -16,6 +16,27 @@ promises a CHANGELOG migration recipe for every breaking change.
 ### Security
 
 ### Fixed
+
+## [1.3.1a5] — 2026-05-20
+
+Fifth alpha on the 1.3.1 patch line. Two DX/regression fixes against
+1.3.1a4:
+
+- **#408 → #411**: `parbaked dev` now loads `.env` into `os.environ`
+  before exec'ing the uvicorn child, so module-level
+  `os.environ[...]` reads in consumer routes / webhooks (e.g.
+  `@webhook(secret=os.environ["WEBHOOK_SECRET"])`,
+  `sentry_sdk.init(dsn=os.environ["SENTRY_DSN"])`) see the values.
+  Env > .env precedence preserved — pre-set env values are never
+  clobbered.
+- **#409 → #412**: CLI / MCP `hooks.py` autoload puts the project
+  root on `sys.path` so `hooks.py` bodies can import sibling modules
+  (`from utils import slack_ping`) — the common pattern that
+  silently no-op'd in a4 because the loader resolved `hooks.py` via
+  `spec_from_file_location` but transitive imports inside hook
+  callables still went through `sys.path`.
+
+### Fixed
 - **CLI / MCP `hooks.py` autoload now puts the project root on
   `sys.path` so consumer hooks can import sibling modules** (#409,
   incomplete #332 / #356 fix): the `load_consumer_hooks` helper added
