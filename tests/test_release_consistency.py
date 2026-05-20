@@ -24,6 +24,7 @@ heading.
 from __future__ import annotations
 
 import re
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -39,6 +40,20 @@ EXAMPLES_DIR = REPO_ROOT / "examples"
 # Versions with these substrings are pre-release / dev — they're allowed
 # to ship without a CHANGELOG heading.
 _PRERELEASE_RE = re.compile(r"(a|b|rc|dev)\d*", re.IGNORECASE)
+
+# PEP 440 post-release: ``X.Y.Z.postN``. Used by
+# ``test_post_release_has_no_behavioural_diff_vs_parent_stable`` to derive
+# the parent stable tag (``1.3.2.post1`` → ``v1.3.2``) — see #441 and
+# feedback_post_releases_branch_off_tag.md for the motivating incident.
+_POST_RE = re.compile(r"^(\d+\.\d+\.\d+)\.post\d+$")
+
+
+def _parent_stable_tag(version: str) -> str | None:
+    """Return the parent stable tag for a post-release version
+    (``1.3.2.post1`` → ``v1.3.2``), or None if ``version`` is not a
+    PEP 440 post-release."""
+    m = _POST_RE.match(version)
+    return f"v{m.group(1)}" if m else None
 
 
 def _is_prerelease(version: str) -> bool:
@@ -120,4 +135,72 @@ def test_changelog_has_heading_for_current_version() -> None:
     assert pattern.search(text), (
         f"CHANGELOG.md is missing a ## [{__version__}] — <date> heading. "
         "Add the release section before tagging."
+    )
+
+
+def test_post_release_has_no_behavioural_diff_vs_parent_stable() -> None:
+    """PEP 440 post-releases must be metadata-only off the parent stable
+    tag. Diff the current commit against ``v<parent>`` and assert every
+    changed file is in the allowlist (version metadata, classifiers,
+    CHANGELOG entry, README marker, server.json — all things that affect
+    the wheel's metadata-rendered surface but not its behaviour).
+
+    Any file outside the allowlist is a contamination signal — the
+    post-release was cut from the wrong base. See
+    ``feedback_post_releases_branch_off_tag.md`` and the v1.3.2.post1
+    near-miss for the motivating incident. Mechanical PEP 440
+    enforcement; pairs with the workflow_dispatch tag-creation gate
+    tracked separately in #375.
+
+    Skipped for stable, alpha, beta, rc, and dev versions — only fires
+    on ``X.Y.Z.postN``.
+    """
+    parent = _parent_stable_tag(__version__)
+    if parent is None:
+        pytest.skip(f"{__version__} is not a post-release; nothing to check")
+
+    # ``git diff --name-only <parent> HEAD`` — files changed since the
+    # parent stable tag.
+    try:
+        result = subprocess.run(
+            ["git", "diff", "--name-only", parent, "HEAD"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+    except subprocess.CalledProcessError as exc:
+        pytest.skip(
+            f"Couldn't diff against {parent} (tag not fetched locally? "
+            f"shallow clone?): {exc.stderr}"
+        )
+    except FileNotFoundError:
+        pytest.skip("git binary not available — running outside a checkout")
+
+    changed = {line for line in result.stdout.splitlines() if line.strip()}
+    if not changed:
+        return  # no diff — trivially passes
+
+    allowed = {
+        "pyproject.toml",
+        "src/parbaked/__init__.py",
+        "CHANGELOG.md",
+        "README.md",
+        "server.json",
+    }
+    # examples/*/pyproject.toml — six per repo, all version-pin-only files.
+    allowed |= {
+        str(p.relative_to(REPO_ROOT))
+        for p in (REPO_ROOT / "examples").glob("*/pyproject.toml")
+    }
+
+    extraneous = changed - allowed
+    assert not extraneous, (
+        f"Post-release {__version__} has unexpected diffs vs parent "
+        f"stable tag {parent}:\n  " + "\n  ".join(sorted(extraneous))
+        + f"\n\nPEP 440 post-releases must be metadata-only off the "
+        f"parent stable. Cut from a hotfix branch off {parent}, NOT "
+        f"off main. See feedback_post_releases_branch_off_tag.md and "
+        f"#441."
     )
