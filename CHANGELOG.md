@@ -16,6 +16,16 @@ promises a CHANGELOG migration recipe for every breaking change.
 ### Security
 
 ### Fixed
+- **Non-finite floats in `/auth/*` JSON bodies return 422 instead of
+  500** (#430, same class as #414): a payload like `{"name": NaN, ...}`
+  reached pydantic (Python's stdlib `json` parser accepts `NaN` /
+  `Infinity` / `-Infinity` by default), pydantic echoed the float back
+  in `exc.errors()["input"]`, and FastAPI's `JSONResponse` then tripped
+  the stdlib encoder's `allow_nan=False` enforcement — 500 + traceback
+  on every request. Public DoS lever identical to #414. The sanitizing
+  `RequestValidationError` handler from #414 now substitutes non-finite
+  floats with `null` before render, alongside the existing surrogate
+  scrub.
 
 ## [1.3.2a1] — 2026-05-20
 
