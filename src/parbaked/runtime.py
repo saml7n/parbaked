@@ -391,10 +391,16 @@ def create_app(
     _verbosity = _os.environ.get("PARBAKED_VERBOSITY", "").strip().lower()
     if _verbosity == "quiet":
         show_banner = False
+    pb = Parbaked(app, config=config, banner=False, **merged_kwargs)
+    # Set the parbaked logger level AFTER ``Parbaked.__init__`` runs —
+    # its ``configure_logging()`` call resets the logger to INFO on the
+    # first invocation in this process (the uvicorn child is fresh).
+    # Setting it before would be silently overridden. ``show_banner`` is
+    # set earlier because it's a local variable, not a logger level.
+    if _verbosity == "quiet":
         logging.getLogger("parbaked").setLevel(logging.WARNING)
     elif _verbosity == "verbose":
         logging.getLogger("parbaked").setLevel(logging.DEBUG)
-    pb = Parbaked(app, config=config, banner=False, **merged_kwargs)
     _active = pb
 
     resolved_routes_dir = (
