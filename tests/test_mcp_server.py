@@ -197,6 +197,34 @@ def test_add_route_rejects_collapsing_paths(tmp_path: Path) -> None:
     assert not routes.exists() or not any(routes.iterdir())
 
 
+def test_add_route_rejects_trailing_index_segment(tmp_path: Path) -> None:
+    """``/index`` would write ``routes/index.py`` which the autoloader's
+    ``_path_to_prefix`` mounts at ``/`` with an empty router prefix —
+    the same crash the root-path rejection prevents. Nested
+    ``/api/index`` ends up mounted at ``/api`` with the response's
+    ``mounted_at`` field lying about the actual location. Reject both
+    up front so operators pick a leaf name with accurate semantics
+    (Devin caught — #416 review)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    # Top-level /index → would mount at /, claims /index.
+    result = mcp.tool_add_route("/index")
+    assert result["ok"] is False
+    assert "/index" in result["error"]
+    assert "mount at '/'" in result["error"]
+    # Nested /api/index → would mount at /api, claims /api/index.
+    result = mcp.tool_add_route("/api/index")
+    assert result["ok"] is False
+    assert "/index" in result["error"]
+    assert "/api" in result["error"]
+    # Filesystem is untouched.
+    routes = tmp_path / "routes"
+    assert not routes.exists() or not any(routes.iterdir())
+    # Non-trailing 'index' segment (e.g. /index/foo) is fine — only
+    # the LAST segment triggers _path_to_prefix's index-stripping.
+    result = mcp.tool_add_route("/index/foo")
+    assert result["ok"] is True
+
+
 @pytest.mark.parametrize(
     "bad_path",
     [

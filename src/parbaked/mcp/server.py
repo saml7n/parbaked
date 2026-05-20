@@ -153,6 +153,26 @@ def tool_add_route(
                 "like '/api/foo'."
             ),
         }
+    # ``/index`` (and ``/api/index``, etc.) would write a file the
+    # autoloader's ``_path_to_prefix`` strips ``index`` from to derive
+    # the URL prefix — so a path like ``/index`` ends up mounted at
+    # ``/`` (the same crash the root-path rejection above is preventing),
+    # and ``/api/index`` ends up mounted at ``/api`` (the response's
+    # ``mounted_at`` field would lie). Reject any trailing ``index``
+    # segment up front so the operator picks a leaf name that produces
+    # an accurate mount (Devin caught this — #416 review).
+    if parts[-1] == "index":
+        mounted_at = "/" if len(parts) == 1 else "/" + "/".join(parts[:-1])
+        return {
+            "ok": False,
+            "error": (
+                f"Cannot add a route ending in '/index' (got '{path}'). "
+                "The autoloader strips trailing 'index' from filenames, "
+                f"so the file would mount at '{mounted_at}', not the "
+                "path you typed. Pick a different leaf name (e.g. "
+                "'home', 'main') or write the route file by hand."
+            ),
+        }
     # Each segment must be a valid Python module name — the autoloader
     # imports route files via ``importlib`` and derives module names
     # from path segments. Reject ``/?bad``, ``/foo bar``, ``/foo.bar``
