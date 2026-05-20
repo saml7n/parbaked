@@ -16,6 +16,14 @@ promises a CHANGELOG migration recipe for every breaking change.
 ### Security
 
 ### Fixed
+- **MCP `tool_add_model` refuses to append a duplicate class to
+  `models.py`** (#415): calling `tool_add_model(name="Note", ...)`
+  twice used to silently append a second `class Note(SQLModel, ...):`
+  block. The next `parbaked dev` boot crashed with SQLAlchemy's
+  class-registry collision error. Now the second call returns
+  `{"ok": False, "error": "models.py already defines a class named
+  'Note'. ..."}` and leaves the file untouched. Mirrors the AST-walk
+  precedent set by #301 for import deduplication.
 
 ## [1.3.1.post1] — 2026-05-20
 
