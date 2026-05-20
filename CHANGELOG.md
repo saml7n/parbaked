@@ -10,6 +10,20 @@ promises a CHANGELOG migration recipe for every breaking change.
 ## [Unreleased]
 
 ### Added
+
+### Changed
+
+### Fixed
+
+## [1.3.1a2] — 2026-05-20
+
+Second alpha on the 1.3.1 patch line. Three PRs land here, all
+advancing the #318 CLI Unix-convention sweep toward closure: structured
+JSON output on the last three `status` surfaces, plus the global
+verbosity flags. After this alpha, only the empty-list-to-stderr
+cosmetic remains under #318.
+
+### Added
 - **`--quiet/-q` and `--verbose/-v` global CLI flags** (#318 partial):
   the de-facto Unix convention for log-level control on every CLI
   (git, docker, fly, uv) now works on parbaked too. `-q` suppresses
@@ -19,13 +33,9 @@ promises a CHANGELOG migration recipe for every breaking change.
   `parbaked deploy status`** (#318 partial): mirrors the MCP
   `tool_email_setup_status` and `tool_deploy_status` envelope shapes
   (`{"ok": true, ...}` success, `{"ok": false, "error": "..."}` to
-  stderr for failure). Together with #384's `--quiet/-v` flags, these
+  stderr for failure). Together with the `--quiet/-v` flags, these
   close the final non-trivial surgical items under #318 — only the
   empty-list-to-stderr cosmetic stays open.
-
-### Changed
-
-### Fixed
 
 ## [1.3.1a1] — 2026-05-20
 
