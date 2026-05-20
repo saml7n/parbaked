@@ -46,11 +46,15 @@ def test_signup_lone_surrogate_in_name_returns_422(client) -> None:
     # field-targeted message instead of a generic "bad request".
     assert any(e["loc"][-1] == "name" for e in detail), detail
     # No lone surrogate survives in the response body — the handler
-    # scrubs them to U+FFFD before encoding. The raw response text
-    # being a valid UTF-8 string is the load-bearing assertion here:
-    # if a surrogate had leaked through, ``r.text`` would have raised
-    # in TestClient's decode step.
+    # scrubs them to U+FFFD (the Unicode replacement character) before
+    # encoding. The raw response text being a valid UTF-8 string is the
+    # load-bearing assertion: if a surrogate had leaked through,
+    # ``r.text`` would have raised in TestClient's decode step. We also
+    # pin the substitute glyph explicitly so a future encoder swap can't
+    # silently change the rendered character (Devin caught this on the
+    # first pass — encode-with-replace uses "?", not "�").
     assert "\ud800" not in r.text
+    assert "�" in r.text  # U+FFFD, as the docstring promises
 
 
 def test_signup_lone_surrogate_in_password_returns_422(client) -> None:

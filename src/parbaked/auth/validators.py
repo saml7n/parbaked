@@ -97,14 +97,21 @@ def _scrub_surrogates(obj: Any) -> Any:
     quoting the raw bytes.
     """
     if isinstance(obj, str):
-        # ``encode("utf-8", "replace")`` substitutes any un-encodable
-        # code point (lone surrogates among them) with U+FFFD, then
-        # decode brings us back to a clean str. Fast-path the common
-        # case so the substitute work is paid only on bad input.
+        # Fast-path: if the string encodes cleanly, no work to do. Pay
+        # the per-character substitute cost only on bad input.
         try:
             obj.encode("utf-8")
         except UnicodeEncodeError:
-            return obj.encode("utf-8", "replace").decode("utf-8")
+            # ``encode("utf-8", "replace")`` substitutes with ``"?"``
+            # (U+003F) — not U+FFFD as Python's docs reserve the
+            # latter for the DECODE direction (Devin caught this —
+            # #414 review). Walk the string explicitly so the
+            # observable substitute matches the documented glyph
+            # (``"�"`` / ``�``).
+            return "".join(
+                "�" if "\ud800" <= ch <= "\udfff" else ch
+                for ch in obj
+            )
         return obj
     if isinstance(obj, dict):
         return {_scrub_surrogates(k): _scrub_surrogates(v) for k, v in obj.items()}
