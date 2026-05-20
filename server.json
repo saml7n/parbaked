@@ -12,7 +12,7 @@
   "packages": [
     {
       "registryType": "pypi",
-      "identifier": "parbaked",
+      "identifier": "parbaked[mcp]",
       "version": "1.4.0a1",
       "transport": {
         "type": "stdio"
