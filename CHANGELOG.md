@@ -21,6 +21,13 @@ promises a CHANGELOG migration recipe for every breaking change.
   directory` error every other long-running command uses (`dev`,
   `init`, `deploy`, etc.) — no more secrets written into arbitrary
   shells.
+- **`parbaked dev --port` validates range before the port-in-use
+  check** (#391): previously, an out-of-range value (`--port 99999`,
+  `--port -5`) dumped a raw `OverflowError` stack from the
+  `socket.connect_ex` call inside `_port_in_use`, exposing internal
+  source lines. Now ports outside 1-65535 are rejected at argv-parse
+  time with a clean message; same validation applied to every
+  parbaked subcommand that takes a `--port` flag.
 
 - **`--quiet/-q` + `--verbose/-v` now fully propagate to long-running
   commands** (#387, fix for #384 regression): the flags shipped in

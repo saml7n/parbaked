@@ -353,6 +353,74 @@ def test_dev_port_free_proceeds_to_uvicorn(runner, tmp_path, monkeypatch) -> Non
     assert captured["cmd"][:2] == ["uvicorn", "parbaked.runtime:create_app"]
 
 
+# -------------------- dev: --port range validation (#391) --------------------
+#
+# ``socket.connect_ex`` raises ``OverflowError`` (not ``OSError``) for ports
+# outside 0-65535, and the port-in-use pre-flight only caught ``OSError``
+# pre-#391 — so ``parbaked dev --port 99999`` used to dump a raw Python
+# traceback exposing internal source lines. We now gate the value at command
+# entry: 1-65535 inclusive, anything else exits 1 with a clean message.
+
+
+@pytest.mark.parametrize("bad_port", ["99999", "-5", "0"])
+def test_dev_rejects_out_of_range_port(
+    runner, tmp_path, monkeypatch, bad_port
+) -> None:
+    """Out-of-range ports must exit non-zero with a clean message — never
+    surface the ``OverflowError`` from ``socket.connect_ex``. Covers the
+    issue #391 repro values plus 0 (valid int, not a valid bind port)."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run") as run_mock:
+        result = runner.invoke(app, ["dev", "--port", bad_port])
+    assert result.exit_code != 0
+    # Message names the offending value AND the valid range, so the operator
+    # can fix the typo without digging through docs.
+    assert "port" in result.output.lower()
+    assert bad_port in result.output
+    assert "1-65535" in result.output
+    # No raw Python traceback leak — that's the whole point of the fix.
+    assert "Traceback" not in result.output
+    assert "OverflowError" not in result.output
+    # We must short-circuit BEFORE shelling out — uvicorn never runs.
+    assert run_mock.call_count == 0
+
+
+@pytest.mark.parametrize("boundary_port", ["1", "65535"])
+def test_dev_accepts_boundary_ports(
+    runner, tmp_path, monkeypatch, boundary_port
+) -> None:
+    """The boundary values 1 and 65535 are inside the valid range — must
+    proceed to uvicorn without complaint. Guards against off-by-one in the
+    range check."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev", "--port", boundary_port])
+    assert result.exit_code == 0, result.output
+    assert "--port" in captured["cmd"]
+    assert boundary_port in captured["cmd"]
+
+
+@pytest.mark.parametrize("bad_port", ["99999", "-5", "0"])
+def test_tunnel_rejects_out_of_range_port(runner, bad_port) -> None:
+    """Same range validation on ``parbaked tunnel --port`` — issue #391
+    out-of-scope note explicitly called out this command's identical
+    ``connect_ex`` path. We gate before spawning cloudflared."""
+    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
+         patch("parbaked.cli.ops.subprocess.Popen") as popen_mock:
+        result = runner.invoke(app, ["tunnel", "--port", bad_port])
+    assert result.exit_code != 0
+    assert "port" in result.output.lower()
+    assert bad_port in result.output
+    assert "1-65535" in result.output
+    assert "Traceback" not in result.output
+    assert popen_mock.call_count == 0
+
+
 # -------------------- dev: kernel-mode autodetect (#46) --------------------
 #
 # In v0.9, ``parbaked dev`` switches to the kernel runtime when the cwd
