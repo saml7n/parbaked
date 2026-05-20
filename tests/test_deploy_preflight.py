@@ -395,9 +395,16 @@ def test_deploy_help_documents_skip_flag(runner) -> None:
     """The new ``--skip-frontend-preflight`` flag must appear in
     ``parbaked deploy --help`` so the operator can discover it without
     reading source / changelog (#407)."""
+    import re
+
     result = runner.invoke(app, ["deploy", "--help"])
     assert result.exit_code == 0
-    # Typer + rich wrap option help across multiple lines; strip line
-    # boundaries so the substring search is wrap-agnostic.
-    flat = " ".join(result.output.split())
-    assert "--skip-frontend-preflight" in flat
+    # Typer + rich wrap option help across multiple lines AND inject
+    # ANSI colour codes between option-name fragments (the long
+    # ``--skip-frontend-preflight`` renders as ``--skip\x1b[...]-frontend-preflight``
+    # so a naive substring match fails on coloured runners — verified
+    # on CI 3.12). Strip ANSI escapes + collapse whitespace before the
+    # substring search so the assertion is wrap-and-colour-agnostic.
+    stripped = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", result.output)
+    flat = " ".join(stripped.split())
+    assert "--skip-frontend-preflight" in flat, flat
