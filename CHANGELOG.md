@@ -18,6 +18,16 @@ promises a CHANGELOG migration recipe for every breaking change.
   default `[checks]` block can point at it. The route uses
   `SELECT 1` — sub-millisecond on SQLite, no schema dependencies.
 
+- **AGENTS.md "Cookie-session escape hatch" recipe** (#420): for
+  consumers who need HttpOnly cookie auth instead of the default
+  JWT-in-localStorage. Documents the trade-off (why localStorage is
+  the default for PoCs), the checklist for switching, and the
+  concrete swap recipe — server-side cookie issuance, a
+  `current_user_from_cookie` dependency, frontend changes, and the
+  CSRF tax that comes with it. Points at the existing
+  `parbaked.security.csrf` module rather than introducing new
+  primitives.
+
 ### Changed
 - **Breaking (`/auth/login`): the `token` alias on `LoginResponse`
   is removed** (#369): v1.3.0a7's OAuth2-shaped response (#358)

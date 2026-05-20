@@ -15,6 +15,8 @@ parbaked is for **invite-only Python apps with a small known audience**. Specifi
 
 If the app you're building is none of those, parbaked is probably for you. If it's one of them, save yourself the migration cost and pick a different tool.
 
+For tighter session-token protection than the default JWT-in-`localStorage` shape (apps with sensitive operations, user-uploaded rich content, or compliance review): see [Cookie sessions (advanced)](#cookie-sessions-advanced) for the swap recipe.
+
 ## The kernel mental model
 
 There is **one** way to use parbaked:
@@ -521,6 +523,106 @@ The following are **stable for tests** but **not** part of the application publi
 | `load_config()` returns a **mutable** `ParbakedConfig` | `parbaked.cli._db` | After construction, `load_config()` writes auto-generated secrets back onto the returned `ParbakedConfig` (`config.jwt_secret = stored["jwt_secret"]`) so the CLI subcommands see the same secrets the running app uses. Mutating a pydantic-settings object after construction is non-obvious; this pattern is intentional and the CLI subcommands depend on it. Don't refactor it away without auditing every `cli/` consumer. |
 
 If `parbaked.testing` ever lands (issue #232 option (b) — a proper test-helper module), this section retires. Until then, tests reach into these paths and that's by design.
+
+## Cookie sessions (advanced)
+
+parbaked's default session shape is **JWT in `localStorage`, sent as `Authorization: Bearer <token>`**. The starter's `web/index.html` does `localStorage.setItem('parbaked_token', …)` after `/auth/login` and adds the header on every fetch. That's the simplest workable thing — no CORS gymnastics, no double-submit cookie, no SameSite decisions — and matches what every static-served SPA tutorial assumes. For the PoC / internal-tool / agent-built-utility tier parbaked targets, it's the right default.
+
+The trade-off: any XSS gets the JWT. `document.cookie` with `HttpOnly` is unreadable from JS; `localStorage` is not. Issue #171 flagged this; Lovable's April 2026 incident demonstrated it in production. If your threat model warrants `HttpOnly` cookie sessions, this section is the copy-pasteable recipe. **parbaked won't ship cookie-sessions as a config flag** — the right shape (CSRF strategy, SameSite policy, refresh-token rotation) depends on your frontend and threat model, and we don't make that decision for you. Same posture as the `EmailTransport` protocol: the framework owns the contract, the consumer owns the implementation.
+
+### When to switch
+
+Cookie-sessions are worth the friction when any of these hold:
+
+- The app handles user-uploaded HTML, Markdown, or rich content — anywhere an XSS bug would land third-party content in your DOM.
+- Sensitive operations (financial, healthcare, multi-user data with strong isolation requirements) are gated by the session token, where an XSS bug would be catastrophic rather than embarrassing.
+- A compliance / security review requires `HttpOnly` session storage.
+- You can't audit every npm dep that touches the DOM, and the dependency surface is large enough that an XSS in any one of them would compromise sessions.
+
+If none of the above, the default is fine. Don't pay the CSRF tax for a threat that isn't yours.
+
+### The swap recipe
+
+**1. Server side — set the cookie on login.** Drop a route in `routes/` that wraps `/auth/login` and plants the cookie on the response. The JWT body is unchanged; only the transport differs.
+
+```python
+# routes/auth_cookie.py
+from fastapi import APIRouter, Depends, Response
+from parbaked import get_session, ParbakedConfig
+from parbaked.auth.service import authenticate_user
+
+router = APIRouter()
+config = ParbakedConfig()
+
+@router.post("/auth/login")  # shadows the kernel route — order matters
+def login_cookie(body: dict, response: Response, session=Depends(get_session)):
+    token, user = authenticate_user(body["email"], body["password"],
+                                    session=session, config=config, ip=None)
+    response.set_cookie(
+        key="parbaked_session",
+        value=token,
+        httponly=True,
+        secure=True,           # required in production; flip off only for localhost
+        samesite="lax",        # "strict" if you don't need cross-site magic links
+        max_age=config.jwt_expiry_days * 86400,
+    )
+    return {"ok": True}        # no token in the body — cookie carries it
+```
+
+**2. Server side — `current_user_from_cookie` dependency.** Same JWT decode/verify logic as `parbaked.auth.deps.make_current_user`, but reads the cookie instead of the `Authorization` header. Use this on routes that the SPA hits; keep the default `current_user` for any API-key / Bearer-token clients.
+
+```python
+# routes/_cookie_auth.py
+from uuid import UUID
+from fastapi import Depends, HTTPException, Request, status
+from parbaked import get_session, ParbakedConfig, User, UserStatus
+from parbaked.auth.jwt import InvalidTokenError, decode_jwt
+
+def current_user_from_cookie(
+    request: Request,
+    session=Depends(get_session),
+) -> User:
+    token = request.cookies.get("parbaked_session")
+    if not token:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Not authenticated")
+    try:
+        payload = decode_jwt(token, ParbakedConfig())
+        user = session.get(User, UUID(payload["sub"]))
+    except (InvalidTokenError, KeyError, ValueError, TypeError):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
+    if user is None or user.status != UserStatus.active:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "User not eligible")
+    return user
+```
+
+Mirror the revocation check from `parbaked.auth.deps` if your app uses the "log out everywhere" pattern.
+
+**3. Client side — drop the header, the cookie rides along.** In `web/index.html`, remove the `localStorage.setItem('parbaked_token', …)` after login and drop `Authorization: Bearer …` from every fetch. Add `credentials: 'include'` if your frontend is served from a different origin than the API (same-origin deployments don't need it).
+
+```js
+// before
+const r = await fetch('/auth/me', { headers: { Authorization: 'Bearer ' + token } });
+// after
+const r = await fetch('/auth/me', { credentials: 'same-origin' });
+```
+
+**4. CSRF tax — required for any state-changing endpoint.** Cookies auto-attach, so any `POST` / `PUT` / `DELETE` is now CSRF-reachable from a third-party page. Use the double-submit pattern the admin dashboard already uses: see `_mint_csrf` / `_check_csrf` / `_set_csrf_cookie` in `src/parbaked/admin.py` for the working implementation. Mint a token on first response, set it as a non-`HttpOnly` cookie, require the SPA to echo it back as an `X-CSRF-Token` header (or a `_csrf` form field), and `secrets.compare_digest` the two on the server. `SameSite=Lax` blocks the common cross-site-form-POST vector but does **not** cover same-site iframes or fetch-with-credentials from a compromised subdomain — the double-submit token is the belt to SameSite's braces.
+
+### Trade-offs you're accepting
+
+- **CORS gets harder.** `credentials: 'include'` everywhere, no wildcard `Access-Control-Allow-Origin`, every origin you serve from has to be enumerated.
+- **CSRF tokens have to be threaded through every form / fetch.** Every state-changing endpoint, every consumer route, no exceptions.
+- **`SameSite=Lax` breaks magic links served from a different origin.** Email-clicked verify / approve / reset links land on the same origin in parbaked's default setup, so this is usually fine — but if you serve magic links from a different domain (custom email-tracking subdomain, etc.) you'll need `SameSite=None; Secure` and accept that the cross-site default is now open.
+- **Refresh-token rotation isn't free.** Cookie sessions with long `Max-Age` widen the window an exfiltrated cookie is usable; short `Max-Age` means you need a refresh flow. parbaked doesn't ship one.
+
+You're trading XSS impact for development friction. Most apps don't make that trade well — that's why it's not the default.
+
+### What doesn't change
+
+- The JWT itself — same `sub` / `iat` / `exp` claims, same HS256 algorithm, same `PARBAKED_JWT_SECRET`. See [`docs/data-format-guarantees.md`](docs/data-format-guarantees.md#session-tokens).
+- The `users` table, user-extension tables, the audit-event JSON shape.
+- The `parbaked eject` contract — the export still works, the JWT is still validatable by any RFC 7519 library.
+- Magic-link flows (verify-email, approval, password reset) — they're already cookie-less single-use tokens with their own `aud` claim.
 
 ## Things to NOT do
 
