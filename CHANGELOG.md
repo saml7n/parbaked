@@ -16,6 +16,28 @@ promises a CHANGELOG migration recipe for every breaking change.
 ### Security
 
 ### Fixed
+
+## [1.3.2a1] — 2026-05-20
+
+First alpha on the 1.3.2 patch line. Three bug fixes filed by the
+deep-regression session against 1.3.1a5 (carried into 1.3.1 stable):
+
+- **#414 → #423**: lone-surrogate JSON bodies on `/auth/*` return
+  422 instead of 500 (public DoS lever closed; security-adjacent).
+- **#415 → #422**: MCP `tool_add_model` refuses to append a
+  duplicate class to `models.py` instead of silently corrupting
+  the next `parbaked dev` boot.
+- **#416 → #421**: MCP `tool_add_route` rejects `path='/'`,
+  `/index`-style mounts, and `//` collapsing paths before they
+  produce a route file that crashes boot.
+
+Two Devin-review rounds caught real defects in the first-pass
+fixes (`/index` bypassed the root-path check via the autoloader's
+trailing-`index` stripping, and the surrogate-scrub used
+`encode-replace` substituting `?` rather than the documented U+FFFD)
+— both resolved before merge.
+
+### Fixed
 - **MCP `tool_add_model` refuses to append a duplicate class to
   `models.py`** (#415): calling `tool_add_model(name="Note", ...)`
   twice used to silently append a second `class Note(SQLModel, ...):`
