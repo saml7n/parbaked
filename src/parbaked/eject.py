@@ -290,6 +290,14 @@ def _serialize_cell(value):
         return 1 if value else 0
     if isinstance(value, datetime):
         return value.isoformat()
+    # Numeric values must bypass the CSV-safe-cell prefix — ``str(-5)``
+    # starts with ``-`` which is a formula-trigger char, so the
+    # apostrophe prefix would mangle every negative number written by
+    # consumer tables (account balances, offsets, etc.). Numerics can't
+    # carry a formula payload to a spreadsheet app anyway (Devin caught
+    # this — #403 / #405).
+    if isinstance(value, (int, float)):
+        return value
     return _safe_csv_cell(str(value))
 
 

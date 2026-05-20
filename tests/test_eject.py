@@ -692,6 +692,35 @@ def test_safe_csv_cell_prefixes_formula_triggers() -> None:
     assert _safe_csv_cell("foo+bar") == "foo+bar"
 
 
+def test_serialize_cell_preserves_numeric_values_without_apostrophe() -> None:
+    """Numeric cells must NOT get the formula-trigger apostrophe
+    prefix — ``str(-5)`` starts with ``-`` (a formula char), so a
+    naive pass through :func:`_safe_csv_cell` would mangle every
+    negative number written by a consumer table (account balances,
+    offsets, temperature readings) into ``"'-5"``. Numeric values
+    can't carry a formula payload to a spreadsheet app anyway:
+    Excel / LibreOffice / Sheets recognise the cell as a number
+    via its type, not via leading-character inspection.
+
+    Regression for Devin's catch on #405 (the #403 fix's review).
+    """
+    from parbaked.eject import _serialize_cell
+
+    # Negative integers / floats round-trip as themselves.
+    assert _serialize_cell(-5) == -5
+    assert _serialize_cell(-3.14) == -3.14
+    assert _serialize_cell(0) == 0
+    assert _serialize_cell(42) == 42
+
+    # Booleans still go to 0/1 (subclass of int — order matters).
+    assert _serialize_cell(True) == 1
+    assert _serialize_cell(False) == 0
+
+    # String-shaped cells still get the OWASP prefix on formula chars.
+    assert _serialize_cell("=HYPERLINK(\"x\")") == "'=HYPERLINK(\"x\")"
+    assert _serialize_cell("Alice") == "Alice"
+
+
 def test_eject_csv_neutralises_formula_prefix_names(tmp_path: Path) -> None:
     """Regression for #403 (CSV injection via /auth/signup name).
 
