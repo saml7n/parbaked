@@ -14,6 +14,18 @@ promises a CHANGELOG migration recipe for every breaking change.
 ### Changed
 
 ### Fixed
+- **`parbaked new --force` no longer rmtree's user-added files inside
+  a parbaked scaffold** (#402, second iteration of #389): the #396
+  fix protected non-scaffold dirs but kept the `shutil.rmtree(target)`
+  call for the parbaked-scaffold branch — so `parbaked new <existing>
+  --force` still wiped any my-notes.md, scratch/, or hand-edited
+  files inside the project that weren't in the scaffold template
+  manifest. Now `--force` is non-destructive at the directory level:
+  it walks the template manifest and overwrites scaffold-owned files
+  in place (parbaked.toml, models.py, hooks.py, etc.). Anything the
+  user has added survives. The rmtree is gone from the `new` code
+  path entirely; the operator can still `rm -rf` manually if they
+  want a clean slate.
 
 ## [1.3.1a3] — 2026-05-20
 

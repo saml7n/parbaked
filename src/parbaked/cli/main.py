@@ -32,6 +32,7 @@ from parbaked.cli.users import users_app
 from parbaked.operations.scaffold import (
     _starter_templates_dir,
     scaffold_project,
+    scaffold_template_manifest,
 )
 
 
@@ -429,10 +430,13 @@ def new(
         "--force",
         "-f",
         help=(
-            "Overwrite an existing parbaked scaffold at the target path. "
+            "Overwrite scaffold-owned files in an existing parbaked "
+            "scaffold (parbaked.toml + the rest of the template manifest). "
+            "Files the user added that aren't in the template manifest "
+            "(notes, scratch dirs, custom modules) are preserved — "
+            "``--force`` is non-destructive at the directory level. "
             "Only honoured when the target contains a ``parbaked.toml`` "
-            "sentinel (i.e. it was created by a prior ``parbaked new``). "
-            "Refused on directories with non-scaffold user files."
+            "sentinel; refused on directories with non-scaffold files."
         ),
     ),
     deploy: bool = typer.Option(
@@ -490,26 +494,37 @@ def new(
             "to skip)."
         )
     target = (parent / name).resolve()
-    # Sentinel-or-force gating (#389), mirroring eject's #290 model.
+    # Sentinel-or-force gating (#389), mirroring eject's #290 model;
+    # extended in #402 to be non-destructive at the directory level.
     #
     # Three accepted shapes for the target directory:
     #
     #   1. target doesn't exist OR exists-but-empty → proceed without any
-    #      rmtree (scaffold writes directly into the path).
+    #      destructive call (scaffold writes directly into the path).
     #   2. target exists, has files, AND contains a ``parbaked.toml``
     #      sentinel → the path is owned by a previous parbaked scaffold.
-    #      ``--force`` rmtree-and-recreates it (legitimate re-scaffold
-    #      over a prior ``parbaked new``).
+    #      ``--force`` overwrites the scaffold-owned files in place
+    #      (parbaked.toml, models.py, hooks.py, routes/_example.py,
+    #      web/index.html, pyproject.toml, README.md, .gitignore,
+    #      .env.example) and leaves everything else alone. Files the
+    #      user has added — ``my-notes.md``, ``scratch/``, custom
+    #      modules — survive (#402).
     #   3. target exists, has files, but no ``parbaked.toml`` → refuse
     #      loudly regardless of ``--force``. The path holds the user's
-    #      own work, not a prior scaffold, and ``--force`` rmtree-ing it
-    #      is the v1.3.1a2 data-loss bug (#389) the implementation
-    #      did unconditionally.
+    #      own work, not a prior scaffold (#389 guard).
     #
-    # ``--force`` without the sentinel is the wrong-tool moment the issue
-    # describes: the operator typoed the project name into a directory
-    # that already had work in it. Refuse and point them at manual
-    # cleanup rather than silently destroying their files.
+    # ``--force`` without the sentinel is the wrong-tool moment from
+    # #389: the operator typoed the project name into a directory that
+    # already had work in it. Refuse and point them at manual cleanup.
+    #
+    # ``--force`` with the sentinel is the wrong-tool moment from #402:
+    # the operator wants to refresh the scaffold but has been editing
+    # files in the project. The #396 fix kept ``shutil.rmtree(target)``
+    # for this branch, which wiped any user-added files outside the
+    # template manifest. #402 drops the rmtree entirely — per-file
+    # render means anything outside the manifest survives. The operator
+    # can still ``rm -rf <dir>`` manually if they want a clean slate;
+    # ``--force`` no longer does the rm for them.
     if target.exists():
         if not target.is_dir():
             error(f"{target} exists but is not a directory.")
@@ -535,24 +550,43 @@ def new(
                 raise typer.Exit(1)
             if not sentinel_present:
                 # ``--force`` was set, but the directory holds non-scaffold
-                # files. Refuse rather than rmtree (#389).
+                # files. Refuse rather than overwrite (#389).
                 error(
                     f"Refusing to --force on {target}: contains files that "
                     "aren't from a parbaked scaffold (no parbaked.toml). "
                     "Delete it manually if you're sure."
                 )
                 raise typer.Exit(1)
+            # ``--force`` + sentinel present + non-empty: this is the
+            # #402 case. Print the list of scaffold-owned files we're
+            # about to overwrite — gives the operator a chance to
+            # ctrl-c before models.py / hooks.py get reset, while
+            # reassuring them that user-added files (notes, scratch
+            # dirs, custom modules) won't be touched. The list comes
+            # from the template manifest — same source the per-file
+            # render below uses, so the INFO line and the actual
+            # overwrites can't drift.
+            manifest_paths = [
+                str(p) for p in scaffold_template_manifest()
+                if (target / p).exists()
+            ]
+            if manifest_paths:
+                info(
+                    f"Overwriting scaffold files in {target}: "
+                    + ", ".join(sorted(manifest_paths))
+                )
 
     src = _starter_templates_dir()
     if not src.exists():
         error(f"Starter templates not found at {src}. parbaked install is broken?")
         raise typer.Exit(1)
 
-    # Only rmtree when the target is a prior scaffold (sentinel present).
-    # Empty / non-existent targets fall through to ``mkdir(exist_ok=True)``
-    # without any destructive call — see #389 for the reasoning.
-    if target.exists() and (target / "parbaked.toml").is_file():
-        shutil.rmtree(target)
+    # No rmtree (#402). The per-file render in ``scaffold_project``
+    # below overwrites scaffold-owned files in place and never touches
+    # anything outside the template manifest, so user-added files
+    # survive ``--force`` against a prior scaffold. Empty / non-existent
+    # targets just need the directory; ``mkdir(parents=True,
+    # exist_ok=True)`` is idempotent and non-destructive.
     target.mkdir(parents=True, exist_ok=True)
 
     # Template walk (#188 item 3, #228) — shared with mcp.tool_scaffold via

@@ -95,6 +95,47 @@ def _render_template(content: str, app_name: str) -> str:
     )
 
 
+def scaffold_template_manifest() -> list[Path]:
+    """Return the list of scaffold-owned output paths (relative to target).
+
+    Mirrors the rename logic in :func:`scaffold_project` so callers can
+    answer "which files would ``parbaked new`` write?" without actually
+    writing them. Used by the CLI ``new`` command (#402) to print the
+    list of scaffold-owned files about to be overwritten when
+    ``--force`` lands on a directory the operator has been working in
+    — gives them a chance to ctrl-c before scaffold-owned files like
+    ``models.py`` / ``hooks.py`` get reset, while reassuring them that
+    user-added files (``my-notes.md``, ``scratch/``, etc.) won't be
+    touched.
+
+    Keep in lockstep with :func:`scaffold_project`'s rename maps — both
+    walk the same packaged-templates tree.
+    """
+    src = _starter_templates_dir()
+    rename_map = {".tpl": ""}
+    renamed_files = {
+        "gitignore.tpl": ".gitignore",
+        "pyproject.toml.tpl": "pyproject.toml",
+        "parbaked.toml.tpl": "parbaked.toml",
+    }
+
+    manifest: list[Path] = []
+    for src_path in src.rglob("*"):
+        if src_path.is_dir():
+            continue
+        rel = src_path.relative_to(src)
+        if rel.name in renamed_files:
+            out_rel = rel.parent / renamed_files[rel.name]
+        else:
+            out_name = rel.name
+            for old, new in rename_map.items():
+                if out_name.endswith(old):
+                    out_name = out_name[: -len(old)] + new
+            out_rel = rel.parent / out_name
+        manifest.append(out_rel)
+    return manifest
+
+
 def scaffold_project(target: Path, name: str) -> None:
     """Render the starter templates into ``target`` with ``name`` baked in.
 
@@ -102,6 +143,14 @@ def scaffold_project(target: Path, name: str) -> None:
     and explicit-rename maps, and calls :func:`_render_template` on each
     file so ``{{APP_NAME}}`` / ``{{PARBAKED_VERSION}}`` placeholders
     resolve.
+
+    **Per-file render, no directory wipe** (#402): each scaffold-owned
+    file is written via :meth:`Path.write_text`, which overwrites in
+    place. The walk never touches files that aren't in the template
+    manifest — user-added files (``my-notes.md``, ``scratch/``,
+    custom modules the user dropped in alongside ``models.py``) survive
+    untouched. The caller does NOT need to rmtree the target first;
+    in fact doing so would be the v1.3.1a3 data-loss bug from #402.
 
     Extracted in #228 so the MCP ``tool_scaffold`` path and the CLI
     ``new`` command share one implementation of the walk (previously
@@ -122,6 +171,12 @@ def scaffold_project(target: Path, name: str) -> None:
         "parbaked.toml.tpl": "parbaked.toml",
     }
 
+    # safety: file-allowlist (scaffold template manifest)
+    # Per-file render — overwrites scaffold-owned files in place but
+    # never touches anything outside the manifest. Replaces the
+    # ``shutil.rmtree(target)`` + recreate dance that wiped user files
+    # in #402 (second iteration of the #389 data-loss bug). Convention
+    # comment per #397's destructive-call audit rule.
     for src_path in src.rglob("*"):
         if src_path.is_dir():
             continue
