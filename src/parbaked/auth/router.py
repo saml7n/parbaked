@@ -47,6 +47,7 @@ from parbaked.auth.tokens import (
     verify_approval_token,
     verify_password_reset_token,
 )
+from parbaked.auth.validators import reject_lone_surrogates
 from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailTransport
 from parbaked.email.templates import Templates
@@ -78,6 +79,21 @@ class SignupRequest(BaseModel):
     email: EmailStr = Field(max_length=254)
     name: str = Field(min_length=1, max_length=255)
     password: str = Field(min_length=8, max_length=128)
+
+    # Reject lone Unicode surrogates on every user-controlled string field
+    # before downstream str-to-bytes encoders see them (#414). A name or
+    # password containing ``"\ud800"`` (a lone surrogate) used to crash with
+    # ``UnicodeEncodeError: surrogates not allowed`` somewhere downstream
+    # (welcome-email template render, audit-log JSON write, or — most
+    # commonly — the validation-error JSON response builder echoing the bad
+    # input back). Surfaces as HTTP 500 + traceback in logs. The sanitizing
+    # :class:`RequestValidationError` handler in
+    # :mod:`parbaked.auth.validators` is the actual fix that prevents 500s
+    # for ANY field shape; this validator runs first to give a clearer,
+    # field-named 422 error in the common case.
+    _reject_lone_surrogates_name_password = field_validator(
+        "name", "password", mode="before"
+    )(reject_lone_surrogates)
 
     @field_validator("name")
     @classmethod
@@ -133,6 +149,14 @@ class SignupResponse(BaseModel):
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str
+
+    # Surrogate guard mirrors SignupRequest (#414). EmailStr-typed fields
+    # are covered by the sanitizing validation-error handler installed at
+    # the app level, so we only attach the validator to the user-typed
+    # str field here.
+    _reject_lone_surrogates_password = field_validator(
+        "password", mode="before"
+    )(reject_lone_surrogates)
 
 
 class UserPublic(BaseModel):

@@ -30,6 +30,7 @@ from sqlmodel import Session, SQLModel, create_engine
 from parbaked.admin import build_admin_router
 from parbaked.auth.deps import make_current_user
 from parbaked.auth.router import build_auth_router
+from parbaked.auth.validators import install_validation_error_handler
 from parbaked.body_limit import BodySizeLimitMiddleware
 from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailTransport
@@ -263,6 +264,18 @@ class Parbaked:
             BodySizeLimitMiddleware,
             max_bytes=self.config.max_body_kb * 1024,
         )
+
+        # Sanitizing replacement for FastAPI's default
+        # ``RequestValidationError`` handler (#414). A JSON body containing
+        # a lone Unicode surrogate (e.g. ``"\ud800"``) used to crash with
+        # HTTP 500 because the default handler echoes the bad input back
+        # in ``detail`` and :class:`JSONResponse.render` can't UTF-8-encode
+        # a lone surrogate. Public DoS lever — any unauthenticated client
+        # could trip the 500 + log spam. The replacement handler scrubs
+        # surrogates with U+FFFD before responding, so the same input gets
+        # the usual 422 + structured detail every other malformed body
+        # gets.
+        install_validation_error_handler(app)
 
         # Defence-in-depth response headers for HTML pages (#200). Wired
         # before the routers so it sits at the bottom of the middleware
