@@ -1879,6 +1879,81 @@ def test_deploy_calls_run_deploy_not_parbaked_binary(
     assert result["url"] == "https://demo-abcde.fly.dev"
 
 
+def test_deploy_runs_frontend_preflight_and_blocks_fly_on_build_fail(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Regression for the #450 review finding: pre-fix, the CLI inlined the
+    frontend pre-flight from #407 but ``tool_deploy`` called
+    ``run_deploy`` directly without it — so MCP-driven agents skipped the
+    safety check and got the old 30-60s fail-late Docker-upload error
+    instead of the 5s local one. The fix moved preflight into
+    :func:`parbaked.operations.deploy.run_deploy` (gated by
+    ``skip_frontend_preflight``); this pins the new contract end-to-end.
+
+    Sets up an onboarded project with a ``[frontend]`` block + a
+    ``package.json`` whose ``npm run build`` script will fail (rc=1).
+    The MCP tool must return ``{"ok": False}`` with an npm-build error
+    AND must never have shelled out to fly.
+    """
+    import json as _json
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text(
+        'app_name = "demo"\n\n[frontend]\nsource_dir = "web"\n'
+    )
+    (tmp_path / ".parbaked").mkdir()
+    (tmp_path / ".parbaked" / "deploy.json").write_text(
+        '{"fly_app_name": "demo-abcde",'
+        ' "first_deploy_at": "2026-05-18T00:00:00+00:00"}\n'
+    )
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "package.json").write_text(
+        _json.dumps({"name": "demo-frontend", "scripts": {"build": "false"}})
+    )
+    (web / "index.html").write_text("<!doctype html><html></html>\n")
+
+    # Pretend flyctl + npm are on PATH so we reach the preflight + fly
+    # branches. The preflight's own ``shutil.which("npm")`` lives in
+    # ``parbaked.operations.deploy`` since #450 — patch the binding
+    # both surfaces resolve.
+    import parbaked.operations.deploy as ops_deploy
+
+    monkeypatch.setattr(mcp.shutil, "which", lambda b: f"/x/{b}")
+    monkeypatch.setattr(ops_deploy.shutil, "which", lambda b: f"/x/{b}")
+
+    captured: list[list[str]] = []
+
+    def fake_subprocess_run(cmd, *args, **kwargs):
+        captured.append(list(cmd))
+
+        class _R:
+            # npm run build returns failure (the preflight's failure path).
+            # ``fly`` invocations short-circuit to 0 — but we assert below
+            # they never happen at all.
+            returncode = 1 if list(cmd)[:2] == ["npm", "run"] else 0
+            stdout = ""
+            stderr = ""
+
+        return _R()
+
+    # Patch subprocess on the operations module — that's where the
+    # preflight and the fly deploy both invoke it post-#450.
+    monkeypatch.setattr(ops_deploy.subprocess, "run", fake_subprocess_run)
+
+    result = mcp.tool_deploy()
+
+    assert result["ok"] is False, result
+    assert "frontend build failed" in result["error"].lower()
+    # The preflight ran (it's how we got the build-fail error)…
+    npm_calls = [c for c in captured if c[:2] == ["npm", "run"]]
+    assert npm_calls == [["npm", "run", "build"]]
+    # …and fly was NEVER invoked. The cost-savings contract from #407
+    # now applies to MCP-driven deploys too.
+    fly_calls = [c for c in captured if c[:1] == ["fly"]]
+    assert fly_calls == []
+
+
 # -------------------- build_server --------------------
 
 
