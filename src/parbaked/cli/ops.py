@@ -502,6 +502,15 @@ def dev(
     # lines follow the same knob.
     if verbosity != "normal":
         env["PARBAKED_VERBOSITY"] = verbosity
+    else:
+        # Don't let a stale ``PARBAKED_VERBOSITY`` from the parent shell
+        # (e.g. set by a CI wrapper or supervisord config) leak into the
+        # child when the operator explicitly chose normal verbosity by
+        # not passing ``--quiet`` / ``--verbose``. Without this pop, the
+        # uvicorn child would suppress the banner + lower the logger
+        # level while the parent CLI prints normally — surfaces drifting
+        # out of sync.
+        env.pop("PARBAKED_VERBOSITY", None)
 
     # ``--tunnel``: start cloudflared first, capture its URL, then point the
     # uvicorn child at it via PARBAKED_APP_URL + flip the trust-proxy header
