@@ -10,6 +10,13 @@ promises a CHANGELOG migration recipe for every breaking change.
 ## [Unreleased]
 
 ### Added
+- **`/health` endpoint with DB ping** (#419, originally #272 item 3):
+  unauthenticated, rate-limit-exempt liveness probe for load
+  balancers and uptime monitors. Returns `{"status": "ok", "db":
+  "ok"}` (HTTP 200) on success; `{"status": "fail", "db": "fail",
+  "error": "..."}` (HTTP 503) when the DB ping fails. Fly's
+  default `[checks]` block can point at it. The route uses
+  `SELECT 1` — sub-millisecond on SQLite, no schema dependencies.
 
 ### Changed
 - **Breaking (`/auth/login`): the `token` alias on `LoginResponse`

@@ -153,11 +153,15 @@ def test_banner_with_resend_email_does_not_crash(
 
 
 def test_health_endpoint(secrets_file: Path, db_url: str) -> None:
+    """Smoke test that the kernel mounts /health and returns the documented
+    success shape. End-to-end behaviour (DB-fail branch, rate-limit
+    exemption) lives in ``tests/test_health.py``.
+    """
     app, _ = _build(secrets_file, db_url)
     client = TestClient(app)
     r = client.get("/health")
     assert r.status_code == 200
-    assert r.json() == {"status": "ok"}
+    assert r.json() == {"status": "ok", "db": "ok"}
 
 
 def test_install_is_idempotent(secrets_file: Path, db_url: str) -> None:
