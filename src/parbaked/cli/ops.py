@@ -286,6 +286,26 @@ def _start_cloudflared(port: int) -> tuple[subprocess.Popen, str]:
     return proc, tunnel_url[0]
 
 
+def _validate_port_range(port: int) -> None:
+    """Reject out-of-range ports before any socket / connect_ex probe (#391).
+
+    ``socket.connect_ex`` raises ``OverflowError`` (not ``OSError``) when
+    handed a port outside 0-65535, and the previous pre-flight in
+    ``_port_in_use`` only caught ``OSError`` — so ``parbaked dev --port
+    99999`` and ``parbaked dev --port -5`` used to dump a raw Python
+    traceback exposing internal source lines. Gate the value at command
+    entry instead: ports must be 1-65535 (0 is a valid integer but not
+    a valid bind port — convention every dev server follows). Same
+    validation applied to every parbaked subcommand that takes a
+    ``--port`` flag.
+    """
+    if not 1 <= port <= 65535:
+        error(
+            f"Port {port} is out of range. Valid ports are 1-65535."
+        )
+        raise typer.Exit(1)
+
+
 def _port_in_use(host: str, port: int) -> bool:
     """Return ``True`` if something is already listening on ``host:port`` (#315).
 
@@ -397,6 +417,11 @@ def dev(
     down both. ``parbaked tunnel`` stays as the tunnel-only path for
     when uvicorn already runs somewhere else.
     """
+    # Validate port range BEFORE any socket probe (#391). connect_ex raises
+    # OverflowError (not OSError) for ports outside 0-65535, and the
+    # port-in-use pre-flight below only catches OSError — without this
+    # gate, ``parbaked dev --port 99999`` would dump a raw traceback.
+    _validate_port_range(port)
     # Kernel runtime is the canonical (and only) entry point.
     if not Path("parbaked.toml").exists():
         error(
@@ -612,6 +637,10 @@ def tunnel(
             info(f"Auto-detected `parbaked dev` on port {port}.")
         else:
             port = 8000
+    # Validate port range (#391). For ``tunnel``, --port is the local port
+    # we hand to cloudflared as ``http://localhost:<port>`` — same 1-65535
+    # rule, same friendly-error shape as ``dev``.
+    _validate_port_range(port)
     info(
         "Tunnel starting — copy the trycloudflare.com URL and set "
         "PARBAKED_APP_URL to it."
