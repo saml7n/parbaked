@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json as _json
+import sys as _sys
 from pathlib import Path
 
 import typer
@@ -169,7 +170,43 @@ def status(
     Never prints the Resend API key value, only whether one is
     configured — admin tooling that prints secrets is how secrets
     end up in shell history.
+
+    ``--json`` mode delegates to the MCP ``tool_email_setup_status``
+    function so the CLI JSON surface and the MCP tool surface can't
+    drift — same keys, same value types, byte-for-byte
+    interchangeable. On not-in-a-project ``--json`` writes the same
+    envelope shape the MCP tool does on error
+    (``{"ok": false, "error": "not in a parbaked project (no
+    parbaked.toml)"}``) to stderr with exit 1, keeping stdout empty so
+    ``parbaked email status --json | jq`` doesn't parse human prose by
+    accident. ANSI styling is suppressed in JSON mode.
     """
+    if as_json:
+        # Delegate to the canonical MCP tool implementation so the CLI
+        # JSON surface and the MCP tool surface stay lockstep — same
+        # keys, same value types, byte-for-byte interchangeable. Use
+        # plain ``print`` rather than ``console.print`` so rich's
+        # terminal-width line-wrapping doesn't insert newlines mid-
+        # string and break ``parbaked email status --json | jq`` on
+        # narrow terminals / CI.
+        from parbaked.mcp.server import (
+            tool_email_setup_status as _tool_email_setup_status,
+        )
+
+        payload = _tool_email_setup_status()
+        if not payload.get("ok"):
+            # Error envelope (``{"ok": false, "error": "..."}``) — same
+            # shape ``tool_email_setup_status`` returns on missing
+            # parbaked.toml, mirrored to stderr per the precedent set
+            # by ``users show --json`` (#380) and ``status --json``
+            # (#383): error payload to stderr, stdout empty, exit 1,
+            # so a consumer branching on ``payload["ok"]`` against
+            # either surface works.
+            print(_json.dumps(payload), file=_sys.stderr)
+            raise typer.Exit(1)
+        print(_json.dumps(payload, indent=2))
+        return
+
     if not Path("parbaked.toml").exists():
         error(
             "No parbaked.toml found. Run `parbaked email status` at your project root."
@@ -177,19 +214,9 @@ def status(
         raise typer.Exit(1)
 
     from parbaked.cli._db import load_config
-    from parbaked.operations.email_status import email_status_dict, get_email_status
+    from parbaked.operations.email_status import get_email_status
 
     config = load_config()
-
-    if as_json:
-        # The MCP tool returns the same dict — keep them lockstep so a
-        # consumer can swap between the surfaces freely. Use plain
-        # ``print`` rather than ``console.print`` so rich's terminal-
-        # width line-wrapping doesn't break ``parbaked email status
-        # --json | jq`` (the wrapping inserts newlines mid-string and
-        # breaks JSON parsing on narrow terminals / CI).
-        print(_json.dumps(email_status_dict(config), indent=2))
-        return
 
     status = get_email_status(config)
 

@@ -14,9 +14,14 @@ promises a CHANGELOG migration recipe for every breaking change.
   the de-facto Unix convention for log-level control on every CLI
   (git, docker, fly, uv) now works on parbaked too. `-q` suppresses
   INFO-level output; `-v` enables DEBUG-level. Mutually exclusive.
-  Default verbosity unchanged. Closes the last surgical item under
-  #318 — only the `-o` on `eject` follow-up (already done) and the
-  empty-list-to-stderr cosmetic stay open.
+  Default verbosity unchanged.
+- **`--json` output on `parbaked email setup status` and
+  `parbaked deploy status`** (#318 partial): mirrors the MCP
+  `tool_email_setup_status` and `tool_deploy_status` envelope shapes
+  (`{"ok": true, ...}` success, `{"ok": false, "error": "..."}` to
+  stderr for failure). Together with #384's `--quiet/-v` flags, these
+  close the final non-trivial surgical items under #318 — only the
+  empty-list-to-stderr cosmetic stays open.
 
 ### Changed
 
