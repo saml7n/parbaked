@@ -10,6 +10,46 @@ promises a CHANGELOG migration recipe for every breaking change.
 ## [Unreleased]
 
 ### Added
+
+### Changed
+
+### Security
+
+### Fixed
+
+## [1.4.0a2] — 2026-05-21
+
+Second alpha on the 1.4.0 line. Three feature drops + a docs / process
+batch. Highlights:
+
+- **JSON+Bearer admin API** (#359) — programmatic approve / reject /
+  list / show / reset-password against `/admin/api/*`. Third leg of
+  the CLI / MCP / HTTP triad. The reset-password route is on a
+  separate tighter rate-limit bucket
+  (`ratelimit_admin_reset`, default 10/hour) than the rest of the
+  admin API (`ratelimit_admin_login`, default 5/minute) because the
+  response body returns a full account-takeover URL.
+- **Frontend pre-flight before `fly deploy`** (#407) — runs
+  `npm run build` locally so build errors surface in ~5s instead of
+  30-60s into the Docker upload. Lives in the operations layer so
+  the MCP `tool_deploy` and CLI `parbaked deploy` exercise the same
+  check (a #450-review-caught surface drift; pre-fix, MCP skipped the
+  preflight entirely).
+- **Internal helper consolidation** (#428) — `_port_in_use` + the
+  `sys.path` autoload scaffolding moved to single shared locations
+  (`parbaked._net`, `parbaked._path_utils`). Pure refactor.
+- **AGENTS.md versioning policy** (#449) — codifies the
+  deprecation-cycle semver parbaked has been operating under
+  implicitly, with the `LoginResponse.token` arc as the worked
+  example.
+- **README lede rewrite** (#455) — pain-removal framing, drops the
+  "Python Pocketbase" lede that subordinated parbaked's brand.
+
+No breaking changes vs `1.4.0a1`. Two-alpha-test cycle expected before
+1.4.0 stable; the larger 1.4 items still to come (#308 durable jobs,
+refactor cluster #425/#426/#427) land in subsequent alphas.
+
+### Added
 - **`parbaked deploy` runs a local frontend-build pre-flight** (#407):
   before invoking `fly deploy`, parbaked now runs the consumer's
   `npm run build` (or whichever `build` script `web/package.json`
