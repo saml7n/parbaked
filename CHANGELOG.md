@@ -17,6 +17,20 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+## [1.3.2.post1] — 2026-05-20
+
+Metadata-only post-release. No code changes; same wheel artifacts as 1.3.2.
+
+### Changed
+
+- **PyPI `Development Status` classifier** bumped from `3 - Alpha` to
+  `4 - Beta` (#439). Unchanged since parbaked 0.4.0; misleading after
+  three stable releases (1.3.0, 1.3.1, 1.3.2), the published
+  off-boarding contract, and 145+ tracked issues. Matches what
+  FastAPI / SQLModel / typer / uvicorn / httpx declare. Holding off
+  `5 - Production/Stable` until the v1.4 / v1.5 kernel + MCP API
+  surface stops moving.
+
 ## [1.3.2] — 2026-05-20
 
 First stable cut of the 1.3.2 patch line. Two-alpha cycle (`1.3.2a1`
