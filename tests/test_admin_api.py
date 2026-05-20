@@ -1,0 +1,553 @@
+"""JSON+Bearer admin API tests (#359).
+
+Pins the contract that drove the issue:
+
+- 401 / 403 / 200 status-code discipline on every endpoint
+  (no Bearer → 401, user Bearer → 403, admin Bearer → 200).
+- Consumer ``hooks.py`` fires on approve / reject through the API path
+  the same way it does on the CLI (#332) and MCP (#356) paths — file
+  probe matches the CLI hook test.
+- Idempotent state transitions (#336): re-approving an already-active
+  user returns 200 with ``fired_hooks=[]`` and no welcome email is
+  re-sent.
+- Malformed JSON bodies surface as 422 (handled by the
+  surrogate-scrubbing handler from #414 / #430).
+- Rate limiting applies — same per-IP knob (``ratelimit_admin_login``)
+  the HTML admin login uses.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from io import StringIO
+from pathlib import Path
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlmodel import Session
+
+from parbaked import ParbakedConfig
+from parbaked.app import Parbaked
+from parbaked.auth.jwt import create_jwt
+from parbaked.auth.models import User, UserStatus
+from parbaked.auth.tokens import create_admin_session_token
+from parbaked.email import ConsoleEmail
+
+ADMIN_PASSWORD = "testadminpass"
+
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def setup(tmp_path: Path):
+    """Boot a Parbaked instance with a seeded pending user."""
+    config = ParbakedConfig(
+        app_url="http://testserver",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+        # Loose limits so most tests don't trip the per-IP cap; the
+        # dedicated rate-limit test rebuilds with a tight policy.
+        ratelimit_admin_login="1000/minute",
+        ratelimit_global="10000/minute",
+    )
+    app = FastAPI()
+    pb = Parbaked(
+        app,
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        admin_password=ADMIN_PASSWORD,
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    return TestClient(app), pb
+
+
+def _seed_pending(pb: Parbaked, email: str = "alice@example.com") -> User:
+    """Plant a pending+verified user directly via the DB so the test
+    doesn't have to thread the signup → verify flow."""
+    with Session(pb.engine) as s:
+        u = User(
+            email=email,
+            name="Alice",
+            password_hash="hashed",
+            status=UserStatus.pending,
+            email_verified_at=datetime.now(UTC),
+        )
+        s.add(u)
+        s.commit()
+        s.refresh(u)
+        return u
+
+
+def _admin_token(pb: Parbaked) -> str:
+    """Mint an admin Bearer token using the same secret the running
+    app verifies against. Mirrors the cookie-flow's
+    ``create_admin_session_token`` so the JSON surface is exercised
+    against a real token — not a test-only forgery."""
+    return create_admin_session_token(pb.config, ttl_hours=12)
+
+
+def _admin_headers(pb: Parbaked) -> dict[str, str]:
+    return {"Authorization": f"Bearer {_admin_token(pb)}"}
+
+
+def _user_token(pb: Parbaked, user: User) -> str:
+    """Mint a regular user JWT — same shape as the one ``/auth/login``
+    returns. Used to exercise the 403 "valid user, not admin" branch.
+    """
+    return create_jwt(user.id, pb.config)
+
+
+# ---------------------------------------------------------------------------
+# Auth gating — every endpoint
+# ---------------------------------------------------------------------------
+
+
+_PROTECTED_ENDPOINTS = [
+    ("GET", "/admin/api/users"),
+    ("GET", "/admin/api/users/alice@example.com"),
+    ("POST", "/admin/api/users/alice@example.com/approve"),
+    ("POST", "/admin/api/users/alice@example.com/reject"),
+    ("POST", "/admin/api/users/alice@example.com/reset-password"),
+]
+
+
+@pytest.mark.parametrize(("method", "path"), _PROTECTED_ENDPOINTS)
+def test_endpoint_401_without_bearer(setup, method: str, path: str) -> None:
+    """No Authorization header → 401, every endpoint."""
+    client, pb = setup
+    _seed_pending(pb)
+    r = client.request(method, path)
+    assert r.status_code == 401, (path, r.status_code, r.text)
+    assert r.json()["detail"] == "Not authenticated"
+
+
+@pytest.mark.parametrize(("method", "path"), _PROTECTED_ENDPOINTS)
+def test_endpoint_403_with_user_bearer(setup, method: str, path: str) -> None:
+    """A regular user JWT is a *valid* credential but not an admin
+    credential — must surface as 403, not 401. The distinction tells
+    the caller to swap the token, not refresh it (#359)."""
+    client, pb = setup
+    user = _seed_pending(pb)
+    headers = {"Authorization": f"Bearer {_user_token(pb, user)}"}
+    r = client.request(method, path, headers=headers)
+    assert r.status_code == 403, (path, r.status_code, r.text)
+    assert r.json()["detail"] == "Admin role required"
+
+
+@pytest.mark.parametrize(("method", "path"), _PROTECTED_ENDPOINTS)
+def test_endpoint_401_with_garbage_bearer(setup, method: str, path: str) -> None:
+    """Garbage / forged / wrong-secret tokens → 401."""
+    client, pb = setup
+    _seed_pending(pb)
+    r = client.request(
+        method, path, headers={"Authorization": "Bearer not.a.real.token"}
+    )
+    assert r.status_code == 401, (path, r.status_code, r.text)
+
+
+@pytest.mark.parametrize(("method", "path"), _PROTECTED_ENDPOINTS)
+def test_endpoint_200_with_admin_bearer(setup, method: str, path: str) -> None:
+    """Happy path: a valid admin Bearer token gets through every
+    endpoint and the body has the parbaked envelope shape
+    (``{"ok": true, ...}``)."""
+    client, pb = setup
+    _seed_pending(pb)
+    r = client.request(method, path, headers=_admin_headers(pb))
+    assert r.status_code == 200, (path, r.status_code, r.text)
+    assert r.json()["ok"] is True
+
+
+# ---------------------------------------------------------------------------
+# GET /users — list shape + filter
+# ---------------------------------------------------------------------------
+
+
+def test_users_list_returns_envelope_and_rows(setup) -> None:
+    """Envelope mirrors ``tool_users_list`` byte-for-byte: ``ok=True`` and
+    a ``users`` array of dicts with the documented six fields."""
+    client, pb = setup
+    _seed_pending(pb, "alice@example.com")
+    _seed_pending(pb, "bob@example.com")
+    r = client.get("/admin/api/users", headers=_admin_headers(pb))
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    emails = {u["email"] for u in body["users"]}
+    assert emails == {"alice@example.com", "bob@example.com"}
+    # Field shape matches the MCP / CLI surfaces.
+    sample = body["users"][0]
+    assert set(sample.keys()) == {
+        "id", "email", "name", "status", "email_verified", "created_at"
+    }
+
+
+def test_users_list_status_filter(setup) -> None:
+    """The ``status`` query param filters in the API layer — no need to
+    download every user just to grep for pending ones."""
+    client, pb = setup
+    pending = _seed_pending(pb, "pending@example.com")  # noqa: F841
+    # Plant an active user too so the filter has something to exclude.
+    with Session(pb.engine) as s:
+        s.add(User(
+            email="active@example.com", name="Act", password_hash="h",
+            status=UserStatus.active,
+            email_verified_at=datetime.now(UTC),
+            approved_at=datetime.now(UTC),
+        ))
+        s.commit()
+    r = client.get(
+        "/admin/api/users",
+        params={"status_filter": "pending"},
+        headers=_admin_headers(pb),
+    )
+    assert r.status_code == 200
+    emails = {u["email"] for u in r.json()["users"]}
+    assert emails == {"pending@example.com"}
+
+
+# ---------------------------------------------------------------------------
+# GET /users/{email} — single user shape
+# ---------------------------------------------------------------------------
+
+
+def test_users_show_returns_envelope(setup) -> None:
+    """Mirrors ``tool_users_show`` — same key set, same value types."""
+    client, pb = setup
+    _seed_pending(pb)
+    r = client.get(
+        "/admin/api/users/alice@example.com",
+        headers=_admin_headers(pb),
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    assert body["user"]["email"] == "alice@example.com"
+    # Full per-user shape includes the lifecycle timestamps that the
+    # list endpoint trims.
+    assert "approved_at" in body["user"]
+    assert "revoked_at" in body["user"]
+
+
+def test_users_show_404_on_unknown(setup) -> None:
+    client, pb = setup
+    r = client.get(
+        "/admin/api/users/nobody@example.com",
+        headers=_admin_headers(pb),
+    )
+    assert r.status_code == 404
+    assert "no user with email" in r.json()["detail"]
+
+
+def test_users_show_is_case_insensitive(setup) -> None:
+    """Emails are stored lower-cased at signup (#164) — the lookup
+    must match what the user typed at signup regardless of case."""
+    client, pb = setup
+    _seed_pending(pb, "alice@example.com")
+    r = client.get(
+        "/admin/api/users/Alice@Example.COM",
+        headers=_admin_headers(pb),
+    )
+    assert r.status_code == 200
+    assert r.json()["user"]["email"] == "alice@example.com"
+
+
+# ---------------------------------------------------------------------------
+# POST /users/{email}/approve
+# ---------------------------------------------------------------------------
+
+
+def test_approve_flips_status_and_lists_hook(setup) -> None:
+    """A fresh approve transitions the row + reports ``on_approve`` fired."""
+    client, pb = setup
+    _seed_pending(pb)
+    r = client.post(
+        "/admin/api/users/alice@example.com/approve",
+        headers=_admin_headers(pb),
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    assert body["user"]["status"] == "active"
+    assert body["fired_hooks"] == ["on_approve"]
+
+
+def test_approve_no_body_works(setup) -> None:
+    """Empty body should be accepted — POSTing with no JSON is the most
+    common CI-script shape ("just approve this user")."""
+    client, pb = setup
+    _seed_pending(pb)
+    r = client.post(
+        "/admin/api/users/alice@example.com/approve",
+        headers=_admin_headers(pb),
+    )
+    assert r.status_code == 200
+
+
+def test_approve_idempotent_no_double_fire(setup) -> None:
+    """Re-approve an already-active user → 200 but ``fired_hooks=[]``
+    and no second welcome email lands. Mirrors the CLI / dashboard
+    discipline pinned by #336."""
+    client, pb = setup
+    _seed_pending(pb)
+    headers = _admin_headers(pb)
+
+    # First approve transitions the row + sends one email.
+    r1 = client.post(
+        "/admin/api/users/alice@example.com/approve", headers=headers
+    )
+    assert r1.status_code == 200
+    assert r1.json()["fired_hooks"] == ["on_approve"]
+    first_sent = list(pb.email.sent)  # type: ignore[union-attr]
+    assert len(first_sent) == 1
+
+    # Second approve must be a no-op: same body shape but no hooks.
+    r2 = client.post(
+        "/admin/api/users/alice@example.com/approve", headers=headers
+    )
+    assert r2.status_code == 200
+    assert r2.json()["fired_hooks"] == []
+    # No second welcome email — the load-bearing assertion for #336 on
+    # the API path.
+    assert len(pb.email.sent) == 1  # type: ignore[union-attr]
+
+
+def test_approve_email_user_false_suppresses_send(setup) -> None:
+    """``email_user=False`` skips the user-facing send the same way the
+    CLI's ``--no-email`` does — but the hook still fires + the DB
+    still transitions."""
+    client, pb = setup
+    _seed_pending(pb)
+    r = client.post(
+        "/admin/api/users/alice@example.com/approve",
+        headers=_admin_headers(pb),
+        json={"email_user": False},
+    )
+    assert r.status_code == 200
+    assert r.json()["fired_hooks"] == ["on_approve"]
+    # No welcome email landed because we routed through _NullTransport.
+    assert pb.email.sent == []  # type: ignore[union-attr]
+
+
+# ---------------------------------------------------------------------------
+# POST /users/{email}/reject
+# ---------------------------------------------------------------------------
+
+
+def test_reject_flips_status_and_lists_hook(setup) -> None:
+    client, pb = setup
+    _seed_pending(pb)
+    r = client.post(
+        "/admin/api/users/alice@example.com/reject",
+        headers=_admin_headers(pb),
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["user"]["status"] == "rejected"
+    assert body["fired_hooks"] == ["on_reject"]
+
+
+def test_reject_idempotent_no_double_fire(setup) -> None:
+    """Symmetric to the approve idempotency test — re-rejecting must
+    not re-mail or re-fire (#336)."""
+    client, pb = setup
+    _seed_pending(pb)
+    headers = _admin_headers(pb)
+
+    client.post("/admin/api/users/alice@example.com/reject", headers=headers)
+    first_sent = list(pb.email.sent)  # type: ignore[union-attr]
+    assert len(first_sent) == 1
+
+    r2 = client.post(
+        "/admin/api/users/alice@example.com/reject", headers=headers
+    )
+    assert r2.status_code == 200
+    assert r2.json()["fired_hooks"] == []
+    assert len(pb.email.sent) == 1  # type: ignore[union-attr]
+
+
+# ---------------------------------------------------------------------------
+# Consumer hooks.py fires on the API path (#332 / #356 parity)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("verb", "hook_name"),
+    [("approve", "on_approve"), ("reject", "on_reject")],
+)
+def test_api_fires_consumer_hook(
+    tmp_path: Path, monkeypatch, verb: str, hook_name: str
+) -> None:
+    """The API path must fire the consumer's ``hooks.py`` callbacks the
+    same way the CLI (#332) and MCP (#356) paths do. File-probe
+    pattern matches the CLI hook test in ``tests/test_cli.py``.
+    """
+    # Build a project-shaped tmp_path with a ``hooks.py`` so the
+    # autoload picks it up at ``Parbaked`` boot.
+    sentinel = tmp_path / f"{hook_name}_fired.txt"
+    (tmp_path / "hooks.py").write_text(
+        "from pathlib import Path\n"
+        "\n"
+        f"def {hook_name}(user):\n"
+        f"    Path({str(sentinel)!r}).write_text(user.email)\n"
+    )
+    (tmp_path / "parbaked.toml").write_text('app_name = "testapp"\n')
+
+    # ``parbaked.runtime.create_app`` is the surface that autoloads
+    # ``hooks.py`` (the kernel boot path). Drive it directly so the
+    # API path inherits the consumer hooks the same way the HTML
+    # admin / auth surfaces do in a real ``parbaked dev`` boot.
+    #
+    # Use monkeypatch.chdir / setenv so the test teardown restores cwd
+    # and env vars — otherwise a tmp_path-rooted ``parbaked.toml`` keeps
+    # influencing ``ParbakedConfig()`` defaults in *unrelated* tests
+    # that run later in the same process (caught locally as the resend
+    # test suite flipping ``app_name`` from "My App" to "testapp").
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'test.db'}")
+    monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    from parbaked.runtime import create_app
+
+    app = create_app(banner=False)
+    # Pull the Parbaked instance off runtime state so we can seed
+    # a user + mint an admin token against the same secrets.
+    import parbaked.runtime as _runtime
+
+    pb = _runtime._active  # type: ignore[attr-defined]
+    assert pb is not None, "create_app() should have set the active instance"
+    _seed_pending(pb)
+
+    client = TestClient(app)
+    r = client.post(
+        f"/admin/api/users/alice@example.com/{verb}",
+        headers={"Authorization": f"Bearer {_admin_token(pb)}"},
+        json={"email_user": False},
+    )
+    assert r.status_code == 200, r.text
+    assert sentinel.exists(), (
+        f"{hook_name} did NOT fire on the API path — consumer hooks "
+        "silently dropped, three-surface parity broken (#332 / #356)."
+    )
+    assert sentinel.read_text() == "alice@example.com"
+
+
+# ---------------------------------------------------------------------------
+# POST /users/{email}/reset-password
+# ---------------------------------------------------------------------------
+
+
+def test_reset_password_returns_url(setup) -> None:
+    """Mints a one-shot reset URL bound to the user's current
+    ``password_hash`` — same shape as the CLI ``users issue-reset``
+    and MCP ``tool_users_issue_reset``."""
+    client, pb = setup
+    _seed_pending(pb)
+    r = client.post(
+        "/admin/api/users/alice@example.com/reset-password",
+        headers=_admin_headers(pb),
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    assert body["email"] == "alice@example.com"
+    assert body["reset_url"].startswith("http://testserver/auth/reset/")
+    assert isinstance(body["valid_for_hours"], int)
+
+
+def test_reset_password_404_on_unknown(setup) -> None:
+    client, pb = setup
+    r = client.post(
+        "/admin/api/users/nobody@example.com/reset-password",
+        headers=_admin_headers(pb),
+    )
+    assert r.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Malformed body handling (#414 / #430)
+# ---------------------------------------------------------------------------
+
+
+def test_approve_malformed_json_body_returns_422(setup) -> None:
+    """Bad JSON body → 422 via the sanitizing handler from #414 / #430,
+    not 500. The handler is wired by ``Parbaked.install``, so this
+    pins that the admin API benefits from the same defence the auth
+    router has."""
+    client, pb = setup
+    _seed_pending(pb)
+    r = client.post(
+        "/admin/api/users/alice@example.com/approve",
+        headers={
+            **_admin_headers(pb),
+            "Content-Type": "application/json",
+        },
+        # Truncated / malformed JSON — invalid syntax.
+        content=b'{"email_user": ',
+    )
+    assert r.status_code == 422, r.text
+
+
+def test_approve_wrong_type_body_returns_422(setup) -> None:
+    """A well-formed JSON body with the wrong shape (string where bool
+    expected) is also a 422 — pydantic surface."""
+    client, pb = setup
+    _seed_pending(pb)
+    r = client.post(
+        "/admin/api/users/alice@example.com/approve",
+        headers=_admin_headers(pb),
+        json={"email_user": "not-a-bool-but-not-coercible"},
+    )
+    # Pydantic v2 will accept "true"/"false" strings for bool, but
+    # an unrelated string fails. The router must not 500.
+    assert r.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# Rate limiting (shares the slowapi key with the HTML admin login)
+# ---------------------------------------------------------------------------
+
+
+def test_admin_api_rate_limit_applies(tmp_path: Path) -> None:
+    """The admin API endpoints inherit ``ratelimit_admin_login`` —
+    same per-IP knob the HTML form login uses. A leaked Bearer
+    can't be sprayed faster than the operator could click buttons.
+    """
+    config = ParbakedConfig(
+        app_url="http://testserver",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+        # Tight limit so the test trips it deterministically in a
+        # handful of requests rather than 999.
+        ratelimit_admin_login="2/minute",
+        ratelimit_global="10000/minute",
+    )
+    app = FastAPI()
+    pb = Parbaked(
+        app,
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        admin_password=ADMIN_PASSWORD,
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    _seed_pending(pb)
+    client = TestClient(app)
+    headers = _admin_headers(pb)
+
+    # Burn the two allowed requests; the third should 429.
+    r1 = client.get("/admin/api/users", headers=headers)
+    r2 = client.get("/admin/api/users", headers=headers)
+    r3 = client.get("/admin/api/users", headers=headers)
+
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    assert r3.status_code == 429, (r3.status_code, r3.text)
