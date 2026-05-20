@@ -17,6 +17,19 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+## [1.3.1.post1] — 2026-05-20
+
+Doc-only post-release. No code changes; same wheel artifacts as 1.3.1.
+
+### Fixed
+- **README links resolve when rendered on PyPI**: the `LICENSE`,
+  `docs/data-format-guarantees.md`, `CHANGELOG.md`, and `AGENTS.md`
+  links were relative paths, which 404 on PyPI (it renders the README
+  text but doesn't serve the repo tree). All file-target links now
+  point at absolute `https://github.com/saml7n/parbaked/blob/main/...`
+  URLs. In-page anchors (`#admin-auth`) stay as-is — they work in
+  both GitHub and PyPI rendering.
+
 ## [1.3.1] — 2026-05-20
 
 First stable cut of the 1.3.1 patch line. Five-alpha cycle (`1.3.1a1`

@@ -2,9 +2,9 @@
 
 **The Python Pocketbase for invite-only apps. Auth, admin, and deploy in one command.**
 
-[![PyPI](https://img.shields.io/pypi/v/parbaked?label=parbaked)](https://pypi.org/project/parbaked/) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE) [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/downloads/)
+[![PyPI](https://img.shields.io/pypi/v/parbaked?label=parbaked)](https://pypi.org/project/parbaked/) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/saml7n/parbaked/blob/main/LICENSE) [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/downloads/)
 
-Signup with admin approval, rate limiting, an admin dashboard, and a [published off-boarding contract](docs/data-format-guarantees.md) — set up in two commands.
+Signup with admin approval, rate limiting, an admin dashboard, and a [published off-boarding contract](https://github.com/saml7n/parbaked/blob/main/docs/data-format-guarantees.md) — set up in two commands.
 
 > If you ship PoCs on fly.io, two things eventually bite you: anyone on the internet can spin up accounts in a loop (and run up your bill), and you write the same auth boilerplate every time. parbaked is the slice between "I have an idea" and "this is safe to put online."
 
@@ -99,12 +99,12 @@ Every byte parbaked owns is in a public, importable format:
 
 - **Password hashes:** bcrypt 2b, cost 12 — verifiable with any bcrypt-compliant library.
 - **Session tokens:** RFC 7519 JWT, HS256 — decodable on jwt.io or any stdlib.
-- **Users table:** documented column-by-column in [`docs/data-format-guarantees.md`](docs/data-format-guarantees.md). Additive changes only between major versions.
+- **Users table:** documented column-by-column in [`docs/data-format-guarantees.md`](https://github.com/saml7n/parbaked/blob/main/docs/data-format-guarantees.md). Additive changes only between major versions.
 - **Audit events:** one JSON object per stdout line — ships to any log aggregator.
 
 When you outgrow parbaked, run `parbaked eject`. You get a `parbaked-export/` directory: PostgreSQL-compatible `schema.sql`, CSV data dumps, the generated `Dockerfile` + `fly.toml`, an `.env.example` listing the env-var contract, and a `MANIFEST.md` pointing back at the format docs. No vendor-specific decoders. No lobster trap.
 
-Every release adds a section to [`CHANGELOG.md`](CHANGELOG.md), and breaking changes ship a migration recipe there.
+Every release adds a section to [`CHANGELOG.md`](https://github.com/saml7n/parbaked/blob/main/CHANGELOG.md), and breaking changes ship a migration recipe there.
 
 ## Configuration
 
@@ -158,7 +158,7 @@ What protects you from a bill:
 - **CSRF double-submit cookies** on every admin POST.
 - **Production-mode tripwires** — `PARBAKED_ENV=production` refuses to boot if any required secret was auto-generated, warns on multi-instance setups, suppresses the admin password in the banner.
 
-parbaked assumes **one process, one machine** — see the [single-instance contract in AGENTS.md](AGENTS.md#single-instance-contract) for what breaks when you scale horizontally.
+parbaked assumes **one process, one machine** — see the [single-instance contract in AGENTS.md](https://github.com/saml7n/parbaked/blob/main/AGENTS.md#single-instance-contract) for what breaks when you scale horizontally.
 
 ## Running under a different ASGI server
 
@@ -169,7 +169,7 @@ from parbaked.runtime import create_app
 app = create_app()
 ```
 
-Then `gunicorn -k uvicorn.workers.UvicornWorker wsgi:app --workers 4`. See [AGENTS.md](AGENTS.md) for the full advanced section.
+Then `gunicorn -k uvicorn.workers.UvicornWorker wsgi:app --workers 4`. See [AGENTS.md](https://github.com/saml7n/parbaked/blob/main/AGENTS.md) for the full advanced section.
 
 ## Install
 
@@ -216,4 +216,4 @@ Issues and PRs welcome.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](https://github.com/saml7n/parbaked/blob/main/LICENSE).
