@@ -1,6 +1,6 @@
 # parbaked
 
-**The Python Pocketbase for invite-only apps. Auth, admin, and deploy in one command.**
+**The auth, admin dashboard, and fly.io deploy story you'd otherwise write by hand — done. For invite-only Python apps with a small, known audience.**
 
 [![PyPI](https://img.shields.io/pypi/v/parbaked?label=parbaked)](https://pypi.org/project/parbaked/) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/saml7n/parbaked/blob/main/LICENSE) [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/downloads/)
 
@@ -213,6 +213,10 @@ uv run pytest
 ```
 
 Issues and PRs welcome.
+
+## How does this compare to Pocketbase?
+
+Pocketbase is a single Go binary that ships its own auth, admin, realtime, and file storage — drop-and-run. parbaked is a Python scaffolding layer over FastAPI — same single-instance philosophy and admin-dashboard goal, but FastAPI-native (drop in any FastAPI route), no realtime / no file storage primitives, and the data layer is just SQLite + SQLModel so you can `parbaked eject` to real Postgres without parbaked-specific decoders.
 
 ## License
 
