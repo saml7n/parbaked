@@ -313,8 +313,9 @@ def test_new_force_refuses_on_dir_without_parbaked_toml(tmp_path: Path) -> None:
 
 def test_new_force_overwrites_prior_scaffold_with_sentinel(tmp_path: Path) -> None:
     """A directory containing a ``parbaked.toml`` is owned by a previous
-    parbaked scaffold, so ``--force`` is safe to rmtree-and-recreate.
-    Re-scaffolding over a prior ``parbaked new`` keeps working (#389)."""
+    parbaked scaffold, so ``--force`` re-renders the template manifest
+    in place. Re-scaffolding over a prior ``parbaked new`` keeps working
+    (#389)."""
     target = tmp_path / "myapp"
     target.mkdir()
     # Simulate a prior scaffold: parbaked.toml sentinel + scaffold files.
@@ -330,8 +331,100 @@ def test_new_force_overwrites_prior_scaffold_with_sentinel(tmp_path: Path) -> No
     # Fresh scaffold landed.
     assert (target / "parbaked.toml").exists()
     assert (target / "web" / "index.html").exists()
-    # The old scaffold content is gone (rmtree-and-recreate semantics).
+    # The old scaffold-owned content is reset to the template default
+    # (per-file overwrite — #402's non-destructive semantics).
     assert (target / "models.py").read_text() != "# old scaffold\n"
+
+
+def test_new_force_preserves_user_added_files(tmp_path: Path) -> None:
+    """#402 (data-loss iteration 2): ``--force`` on a prior parbaked
+    scaffold must reset scaffold-owned files (parbaked.toml, models.py,
+    hooks.py, routes/_example.py, etc.) WITHOUT destroying anything
+    the user has added outside the template manifest.
+
+    The #396 fix protected non-scaffold dirs but kept
+    ``shutil.rmtree(target)`` for the parbaked-scaffold branch — so
+    ``parbaked new <existing> --force`` still wiped any my-notes.md,
+    scratch/, or hand-edited extra modules that weren't in the
+    scaffold template. #402 drops the rmtree: per-file render means
+    user-added files survive.
+    """
+    target = tmp_path / "halfbaked"
+    target.mkdir()
+    # Scaffold-owned files (will be overwritten back to template defaults).
+    (target / "parbaked.toml").write_text('app_name = "halfbaked-old"\n')
+    (target / "models.py").write_text(
+        "# my custom edits\nclass MyCustomModel: pass\n"
+    )
+    # User-added files (NOT in the manifest — must survive).
+    (target / "my-notes.md").write_text("- design idea: thing\n- design idea: other thing\n")
+    (target / "notes").mkdir()
+    (target / "notes" / "scratch.txt").write_text("scratch work, must survive\n")
+
+    result = runner.invoke(
+        cli_app,
+        ["new", "halfbaked", "--parent", str(tmp_path), "--no-install", "--force"],
+    )
+    assert result.exit_code == 0, result.output
+
+    # Scaffold-owned files reset to template defaults.
+    assert (target / "parbaked.toml").exists()
+    parbaked_toml = (target / "parbaked.toml").read_text()
+    assert 'app_name = "halfbaked"' in parbaked_toml
+    assert "halfbaked-old" not in parbaked_toml
+    assert (target / "models.py").exists()
+    assert "MyCustomModel" not in (target / "models.py").read_text()
+
+    # User-added files preserved — the whole point of #402.
+    assert (target / "my-notes.md").exists()
+    assert (target / "my-notes.md").read_text() == (
+        "- design idea: thing\n- design idea: other thing\n"
+    )
+    assert (target / "notes" / "scratch.txt").exists()
+    assert (target / "notes" / "scratch.txt").read_text() == (
+        "scratch work, must survive\n"
+    )
+
+    # INFO line lists the scaffold-owned files about to be overwritten
+    # (the operator's ctrl-c chance). Output names a handful of the
+    # manifest entries that existed prior to the run.
+    assert "Overwriting scaffold files" in result.output
+    assert "parbaked.toml" in result.output
+    assert "models.py" in result.output
+
+
+def test_new_force_never_calls_rmtree(tmp_path: Path) -> None:
+    """#402: the ``--force`` code path must NEVER invoke
+    ``shutil.rmtree``. The #396 fix removed it for empty / non-existent
+    targets but kept it for the prior-scaffold branch — which is
+    exactly the data-loss path #402 reports. This test patches
+    ``shutil.rmtree`` to a sentinel that fails loudly on any call;
+    if a future change re-introduces an rmtree anywhere in the
+    ``--force`` code path, the test fails immediately.
+    """
+    from parbaked.cli import main as cli_main
+
+    target = tmp_path / "halfbaked"
+    target.mkdir()
+    (target / "parbaked.toml").write_text('app_name = "halfbaked"\n')
+    (target / "models.py").write_text("# user edits\n")
+    (target / "my-notes.md").write_text("user notes\n")
+
+    def _rmtree_sentinel(*args, **kwargs):  # noqa: ARG001
+        import pytest as _pytest
+
+        _pytest.fail(
+            f"shutil.rmtree called in --force code path: args={args!r}"
+        )
+
+    with patch.object(cli_main.shutil, "rmtree", side_effect=_rmtree_sentinel):
+        result = runner.invoke(
+            cli_app,
+            ["new", "halfbaked", "--parent", str(tmp_path), "--no-install", "--force"],
+        )
+    assert result.exit_code == 0, result.output
+    # Sanity: the run completed AND the user file survived.
+    assert (target / "my-notes.md").exists()
 
 
 def test_new_force_on_empty_dir_skips_rmtree(tmp_path: Path) -> None:
