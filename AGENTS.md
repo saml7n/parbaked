@@ -589,60 +589,60 @@ app.add_middleware(CookieIssuingMiddleware)
 
 This leaves the JWT in the response body as well, so any Bearer-token client (CLI, API integration) still works — but the SPA can ignore the body and rely on the cookie. If you want the body stripped, replace `content=body` with `content=b'{"ok":true}'` and adjust the JSON. The kernel's `/auth/login` stays the primary login surface; nothing about the existing starter's POST URL changes.
 
-**2. Server side — `current_user_from_cookie` dependency.** Same JWT decode/verify logic as `parbaked.auth.deps.make_current_user`, but reads the cookie instead of the `Authorization` header. Use this on routes that the SPA hits; keep the default `current_user` for any API-key / Bearer-token clients.
+**2. Server side — bridge the cookie to a Bearer header.** No custom dependency needed. The kernel's `current_user` (from `parbaked`) already decodes the JWT with the right secret (loaded from `.parbaked.json` in dev or `$PARBAKED_JWT_SECRET` in prod), checks `revoked_at`, and returns 401 vs 403 correctly. The recipe just needs to make `current_user` see the cookie. Add a one-way middleware that copies `parbaked_session` into `Authorization: Bearer …` before route dispatch:
 
 ```python
-# routes/_cookie_auth.py
-from uuid import UUID
-from fastapi import Depends, HTTPException, Request, status
-from parbaked import get_session, ParbakedConfig, User, UserStatus
-from parbaked.auth.jwt import InvalidTokenError, decode_jwt
+# routes/_cookie_middleware.py — add alongside CookieIssuingMiddleware
+from starlette.middleware.base import BaseHTTPMiddleware
 
-def current_user_from_cookie(
-    request: Request,
-    session=Depends(get_session),
-) -> User:
-    token = request.cookies.get("parbaked_session")
-    if not token:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Not authenticated")
-    try:
-        payload = decode_jwt(token, ParbakedConfig())
-        user_id = UUID(payload["sub"])
-        issued_at = int(payload["iat"])
-    except (InvalidTokenError, KeyError, ValueError, TypeError):
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
-    user = session.get(User, user_id)
-    if user is None:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "User no longer exists")
-    # Token revocation: refuse any token minted before the user's last
-    # revocation event (admin reject, password reset, future log-out-
-    # everywhere). SQLite returns naive datetimes — treat missing tzinfo
-    # as UTC, which is how parbaked always writes them.
-    if user.revoked_at is not None:
-        rev = user.revoked_at
-        if rev.tzinfo is None:
-            from datetime import UTC
-            rev = rev.replace(tzinfo=UTC)
-        if rev.timestamp() >= issued_at:
-            raise HTTPException(
-                status.HTTP_401_UNAUTHORIZED,
-                "Session was revoked — sign in again.",
+class CookieToBearerMiddleware(BaseHTTPMiddleware):
+    """Copy the ``parbaked_session`` cookie into the
+    ``Authorization: Bearer`` header so the kernel's existing
+    ``current_user`` dependency works without changes. Only fires
+    when the header isn't already set — Bearer-token API clients
+    (CLI, integration scripts) keep working unchanged.
+    """
+    async def dispatch(self, request, call_next):
+        cookie = request.cookies.get("parbaked_session")
+        if cookie and b"authorization" not in dict(request.scope["headers"]):
+            # Starlette exposes ``scope["headers"]`` as a mutable list
+            # of (name, value) byte-tuples; append rather than rebuild.
+            request.scope["headers"].append(
+                (b"authorization", f"Bearer {cookie}".encode())
             )
-    if user.status != UserStatus.active:
-        # 403, NOT 401 — the kernel's ``current_user`` makes the same
-        # distinction (``parbaked.auth.deps.make_current_user``): 401
-        # for missing / invalid / revoked tokens, 403 for "token is
-        # fine, account isn't active yet". The starter's 3-state
-        # machine (anon / pending / me) keys off the difference; 401
-        # would collapse pending/rejected into anon and break the
-        # "account not active" screen.
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN, f"Account is {user.status.value}"
-        )
-    return user
+        return await call_next(request)
 ```
 
-The revocation check above is not optional. `revoked_at` is bumped on **admin reject** and **password reset** — both core parbaked features — and on any future "log out everywhere" hook. Omitting it means a stolen cookie stays valid until the JWT's `exp` regardless of admin or self-service revocation. **Do not remove it.**
+Register it alongside the issuing middleware in `asgi.py`:
+
+```python
+# asgi.py
+from parbaked.runtime import create_app
+from routes._cookie_middleware import (
+    CookieIssuingMiddleware,
+    CookieToBearerMiddleware,
+)
+
+app = create_app()
+app.add_middleware(CookieIssuingMiddleware)   # sets the cookie on /auth/login response
+app.add_middleware(CookieToBearerMiddleware)  # copies cookie to header for inbound requests
+```
+
+Routes use the existing `current_user` from `parbaked` — no changes:
+
+```python
+# routes/api.py
+from fastapi import APIRouter, Depends
+from parbaked import current_user
+
+router = APIRouter()
+
+@router.get("/me")
+def me(user = Depends(current_user)):
+    return {"email": user.email}
+```
+
+The bridge is one-way (cookie → header) and only fires when no `Authorization` header is already present, so Bearer-token API clients keep working unchanged. The kernel's `current_user` then does the rest — JWT decode with the configured secret, `revoked_at` check (admin reject + password reset both bump it), 401 for missing / invalid / revoked tokens, 403 for "token is fine, account isn't active yet". The starter's anon / pending / me state machine keeps working because the kernel's status-code distinction is preserved.
 
 **3. Client side — drop the header, the cookie rides along.** In `web/index.html`, remove the `localStorage.setItem('parbaked_token', …)` after login and drop `Authorization: Bearer …` from every fetch. Add `credentials: 'include'` if your frontend is served from a different origin than the API (same-origin deployments don't need it).
 

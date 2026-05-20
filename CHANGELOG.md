@@ -22,17 +22,21 @@ promises a CHANGELOG migration recipe for every breaking change.
   consumers who need HttpOnly cookie auth instead of the default
   JWT-in-localStorage. Documents the trade-off (why localStorage is
   the default for PoCs), the checklist for switching, and the
-  concrete swap recipe — a Starlette middleware that intercepts the
-  kernel's `/auth/login` response and re-emits the JWT as an
-  HttpOnly cookie (the `/auth/*` subtree is reserved, so a
-  `routes/` file can't shadow the login endpoint), a
-  `current_user_from_cookie` dependency that mirrors the kernel's
-  `revoked_at` check (admin reject + password reset are core
-  features, the check is not optional), frontend changes, and the
-  CSRF tax that comes with it. Points at the existing
-  `_mint_csrf` / `_check_csrf` / `_set_csrf_cookie` helpers in
-  `src/parbaked/admin.py` (the admin dashboard already uses
-  double-submit cookies) rather than introducing new primitives.
+  concrete swap recipe — two Starlette middlewares on top of the
+  existing kernel auth: `CookieIssuingMiddleware` intercepts the
+  `/auth/login` response and re-emits the JWT as an HttpOnly
+  cookie (the `/auth/*` subtree is reserved, so a `routes/` file
+  can't shadow the login endpoint), and `CookieToBearerMiddleware`
+  copies the cookie into `Authorization: Bearer …` on inbound
+  requests so the kernel's existing `current_user` dependency
+  works without changes — no custom dep, no JWT-decode
+  duplication, the kernel's secret loading and `revoked_at` /
+  401-vs-403 logic stays in one place. Frontend changes and the
+  CSRF tax that comes with it are covered, pointing at the
+  existing `_mint_csrf` / `_check_csrf` / `_set_csrf_cookie`
+  helpers in `src/parbaked/admin.py` (the admin dashboard already
+  uses double-submit cookies) rather than introducing new
+  primitives.
 
 ### Changed
 - **Breaking (`/auth/login`): the `token` alias on `LoginResponse`
