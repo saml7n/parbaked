@@ -14,6 +14,32 @@ promises a CHANGELOG migration recipe for every breaking change.
 ### Changed
 
 ### Security
+
+### Fixed
+
+## [1.3.1a4] — 2026-05-20
+
+Fourth alpha on the 1.3.1 patch line. Three fixes against 1.3.1a3
+regressions found by deep regression testing:
+
+- **#402 → #406**: `parbaked new --force` no longer rmtree's
+  user-added files inside a scaffold (second iteration of the #389
+  data-loss fix). The directory wipe is gone entirely; `--force`
+  now overwrites only files in the scaffold template manifest, so
+  hand-edited modules, notes, and scratch dirs survive.
+- **#403 → #405**: CSV-cell sanitization in `parbaked eject`'s
+  users.csv against OWASP formula injection (security). Public
+  `/auth/signup` was the attacker entry point.
+- **#401 → #404**: `--quiet --verbose` mutex now applies to
+  eager-callback paths (`--version`, `--install-completion`,
+  `--show-completion`) and to combined short flags (`-qv`, `-vq`).
+
+Three Devin-review rounds caught real defects in the initial fixes
+that the in-flight tests missed (combined `-qv` short-flag bypass,
+numeric corruption from the safe-cell helper, Decimal-not-an-int
+subclass) — all resolved before merge.
+
+### Security
 - **`parbaked eject` users.csv now safe to open in spreadsheet apps**
   (#403, OWASP CSV Injection): a user signing up via the public
   `/auth/signup` endpoint with a name like
