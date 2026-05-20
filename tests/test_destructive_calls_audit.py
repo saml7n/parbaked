@@ -92,10 +92,15 @@ def _iter_destructive_calls(
             if pair in DESTRUCTIVE_MODULE_CALLS:
                 hits.append((node.lineno, f"{pair[0]}.{pair[1]}()"))
                 continue
-            # An ``os.unlink`` call gets handled above; skip the
-            # generic Path-method branch so we don't double-report.
-            if func.value.id == "os" and func.attr in PATH_DESTRUCTIVE_METHODS:
-                continue
+            # No ``os.*`` skip-branch — an earlier draft suppressed any
+            # ``os.<attr>`` call when ``<attr>`` was in
+            # ``PATH_DESTRUCTIVE_METHODS``, but that silently bypassed
+            # ``os.rmdir`` (not in ``DESTRUCTIVE_MODULE_CALLS`` because
+            # it only deletes empty dirs, but still worth auditing). The
+            # ``continue`` above already prevents double-reporting for
+            # ``os.unlink`` / ``os.remove``; anything else under ``os.*``
+            # falls through to the generic check (Devin caught this —
+            # #397 review).
 
         # ``<expr>.<attr>(...)`` where ``<attr>`` looks like a
         # destructive path method.
