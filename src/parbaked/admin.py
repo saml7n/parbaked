@@ -32,6 +32,7 @@ from uuid import UUID
 from fastapi import APIRouter, Cookie, Depends, Form, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from slowapi import Limiter
+from sqlalchemy import text
 from sqlmodel import Session, select
 
 from parbaked._clientip import client_ip
@@ -59,33 +60,76 @@ _COOKIE_NAME = "parbaked_admin_session"
 _CSRF_COOKIE = "parbaked_admin_csrf"
 _COOKIE_TTL_HOURS = 12
 
-# In-memory revocation set for admin session JWTs (#200). Maps ``jti`` →
-# token ``exp`` (unix seconds) so we can prune expired entries lazily.
+# Persistent revocation set for admin session JWTs (#200, persisted in
+# #424). Backed by the ``_parbaked_admin_revocations`` SQLite table
+# (see :class:`parbaked.auth.models.AdminRevocation`); each row maps a
+# ``jti`` → token ``exp`` (unix seconds).
 #
-# Why in-memory: parbaked is a single-instance kernel by design (see
+# Why persist: parbaked is a single-instance kernel by design (see
 # AGENTS.md + the production-safety check in app.py that warns on
-# WEB_CONCURRENCY > 1). A process-local set is correct under that
-# contract — when the process restarts every cookie is already invalid
-# because the JWT secret was either rotated or the boot has wiped the
-# session-cookie's iat/exp window in practice.
+# WEB_CONCURRENCY > 1), but the kernel restarts — deploys, machine
+# cycles, OS reboots. Pre-#424 the revocation set lived in module
+# memory, so a captured cookie became valid again after restart for
+# the remainder of its 12-hour TTL. Mirroring the
+# ``_parbaked_admin_signin_nonce`` precedent makes the contract
+# "logout invalidates the session" hold across restarts too.
 #
-# Growth is bounded by login-rate × max TTL: at one logout per minute and
-# a 12-hour TTL ceiling that's ~720 entries — well below any sane
-# memory budget. Pruning on add keeps it tighter.
-_revoked_jtis: dict[str, float] = {}
+# Growth is bounded by logout-rate × max TTL: at one logout per minute
+# and a 12-hour TTL ceiling that's ~720 rows — sub-millisecond PK
+# lookups on SQLite. Pruning on every check keeps it tighter.
 
 
-def _prune_expired_revocations(now: float | None = None) -> None:
-    """Drop entries whose token would have already expired anyway.
+def _prune_expired_revocations(
+    session: Session, *, now: float | None = None
+) -> None:
+    """Drop rows whose token would have already expired anyway.
 
-    Called from the logout handler before adding a new entry so the set
+    Called from :func:`_is_revoked` on every admin request so the table
     stays bounded by the *current* live-token population, not the
-    cumulative all-time logout count.
+    cumulative all-time logout count. The DELETE is cheap on a tiny
+    PK-indexed table (<100 rows in any realistic deploy).
     """
-    now = now if now is not None else time.time()
-    expired = [jti for jti, exp in _revoked_jtis.items() if exp <= now]
-    for jti in expired:
-        _revoked_jtis.pop(jti, None)
+    cutoff = now if now is not None else time.time()
+    session.exec(
+        text(
+            "DELETE FROM _parbaked_admin_revocations WHERE exp <= :now"
+        ).bindparams(now=cutoff)
+    )
+    session.commit()
+
+
+def _revoke_jti(session: Session, jti: str, exp_unix: float) -> None:
+    """Mark a JWT ``jti`` as revoked until its ``exp`` is reached.
+
+    Uses ``INSERT OR REPLACE`` so a re-logout of the same cookie (or a
+    racing duplicate request) is idempotent rather than raising on the
+    PK collision.
+    """
+    session.exec(
+        text(
+            "INSERT OR REPLACE INTO _parbaked_admin_revocations (jti, exp) "
+            "VALUES (:jti, :exp)"
+        ).bindparams(jti=jti, exp=float(exp_unix))
+    )
+    session.commit()
+
+
+def _is_revoked(session: Session, jti: str, *, now: float | None = None) -> bool:
+    """Return True if ``jti`` is in the live revocation set.
+
+    Prunes expired rows first — cheap on a tiny table and keeps the
+    table's row count proportional to live-token population. A row
+    whose ``exp`` is already past is functionally indistinguishable
+    from no row at all (the JWT's own ``exp`` validation already
+    rejected the cookie before we got here), so dropping it is safe.
+    """
+    _prune_expired_revocations(session, now=now)
+    row = session.exec(
+        text(
+            "SELECT 1 FROM _parbaked_admin_revocations WHERE jti = :jti"
+        ).bindparams(jti=jti)
+    ).first()
+    return row is not None
 
 
 def _mint_csrf() -> str:
@@ -350,18 +394,21 @@ def build_admin_router(
     def _require_admin(
         request: Request,
         session_cookie: str | None = Cookie(default=None, alias=_COOKIE_NAME),
+        session: Session = Depends(get_session),
     ) -> None:
         """Check the admin session cookie. Redirect to login if missing/invalid.
 
-        Tokens whose ``jti`` is in :data:`_revoked_jtis` (i.e. the admin
-        explicitly logged out) are rejected the same way an expired
-        token would be — even though the JWT's own ``exp`` may still be
-        in the future. This is the defence-in-depth half of #200.
+        Tokens whose ``jti`` is in the persistent ``_parbaked_admin_revocations``
+        table (i.e. the admin explicitly logged out) are rejected the
+        same way an expired token would be — even though the JWT's own
+        ``exp`` may still be in the future. This is the defence-in-depth
+        half of #200, made restart-safe in #424.
         """
         if session_cookie:
             try:
                 payload = verify_admin_session_token(session_cookie, config)
-                if payload.get("jti") not in _revoked_jtis:
+                jti = payload.get("jti")
+                if not jti or not _is_revoked(session, str(jti)):
                     return
             except InvalidAdminSession:
                 pass
@@ -517,20 +564,23 @@ def build_admin_router(
         request: Request,
         csrf_token: str = Form(..., alias="_csrf"),
         session_cookie: str | None = Cookie(default=None, alias=_COOKIE_NAME),
+        session: Session = Depends(get_session),
     ) -> Response:
         _check_csrf(request, csrf_token)
         # Server-side revoke: drop the current token's ``jti`` into the
-        # in-memory revocation set so a captured cookie can't be replayed
-        # after logout (#200). Best-effort — a logout request with no
-        # cookie or a forged cookie still clears the client-side state.
+        # persistent revocation table so a captured cookie can't be
+        # replayed after logout (#200), and so the rejection survives a
+        # parbaked restart (#424). Best-effort — a logout request with
+        # no cookie or a forged cookie still clears the client-side
+        # state.
         if session_cookie:
             try:
                 payload = verify_admin_session_token(session_cookie, config)
                 jti = payload.get("jti")
                 exp = payload.get("exp")
                 if jti and exp:
-                    _prune_expired_revocations()
-                    _revoked_jtis[str(jti)] = float(exp)
+                    _prune_expired_revocations(session)
+                    _revoke_jti(session, str(jti), float(exp))
             except InvalidAdminSession:
                 pass
         response = RedirectResponse(url=login_url, status_code=status.HTTP_303_SEE_OTHER)
