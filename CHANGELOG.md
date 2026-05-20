@@ -10,6 +10,27 @@ promises a CHANGELOG migration recipe for every breaking change.
 ## [Unreleased]
 
 ### Added
+
+### Changed
+
+### Security
+
+### Fixed
+
+## [1.4.0a1] — 2026-05-20
+
+First alpha on the 1.4.0 line. Marquee item is the **breaking change**
+that justifies the minor bump — drops the deprecated `token` alias on
+`/auth/login` that's been carried through the entire 1.3.x line. Plus
+two small additions: a `/health` endpoint with DB ping for fly's
+`[checks]` block, and a docs recipe for cookie-based sessions for
+consumers who need stronger XSS resistance than the default
+JWT-in-`localStorage` shape.
+
+Two-alpha-test cycle expected before 1.4.0 stable; the bigger 1.4
+items (#359 admin JSON API, #308 durable jobs, refactor cluster
+#425–#428) land in subsequent alphas.
+### Added
 - **`/health` endpoint with DB ping** (#419, originally #272 item 3):
   unauthenticated, rate-limit-exempt liveness probe for load
   balancers and uptime monitors. Returns `{"status": "ok", "db":
