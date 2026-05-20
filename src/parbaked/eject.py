@@ -15,6 +15,7 @@ import csv
 import logging
 import re
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 
 from sqlalchemy import Enum as SAEnum
@@ -190,11 +191,47 @@ def _render_schema_sql(consumer_tables: list | None = None) -> str:
     return "\n".join(chunks)
 
 
+# OWASP CSV Injection trigger characters (#403). A cell whose first
+# character is one of these is interpreted as a formula by Excel /
+# LibreOffice Calc / Google Sheets on open. The eject contract
+# explicitly tells operators to open users.csv, and the ``name`` field
+# is reachable from the public ``/auth/signup`` endpoint — so a malicious
+# signup ("=HYPERLINK(...)") would land in users.csv verbatim and
+# execute when the operator opened the file. Prefix-with-apostrophe is
+# OWASP's recommended mitigation; the apostrophe is consumed by the
+# spreadsheet app and renders as text-only.
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _safe_csv_cell(value: str) -> str:
+    """Prefix formula-trigger characters with a single quote so the
+    cell is treated as text, not a formula, when opened in Excel /
+    LibreOffice Calc / Google Sheets (#403, OWASP CSV Injection).
+
+    The single-quote prefix is consumed by the spreadsheet app and not
+    visible in the rendered cell — round-trips cleanly if the file is
+    re-imported by parbaked too (we strip leading apostrophes on a
+    'restore' path if/when that ships).
+
+    Applied to every cell the eject writer emits — not just the
+    user-controlled ``name`` field — for defence in depth. Other
+    fields (``email`` validated against RFC, role/status enums,
+    timestamps) shouldn't have formula prefixes in practice, but
+    a per-cell call costs nothing.
+    """
+    if value and value[0] in _CSV_FORMULA_PREFIXES:
+        return "'" + value
+    return value
+
+
 def _dump_table_csv(engine, model, csv_path: Path) -> int:
     """Write every row of ``model`` to ``csv_path``. Returns row count.
 
     Plain UTF-8 + quoted strings. Columns are listed in declaration
-    order so the file shape matches the schema DDL.
+    order so the file shape matches the schema DDL. Every cell is
+    passed through :func:`_safe_csv_cell` so formula-trigger
+    characters in user-controlled fields can't execute when the
+    operator opens the file in a spreadsheet app (#403).
     """
     column_names = [c.name for c in inspect(model.__table__).columns]
     csv_path.parent.mkdir(parents=True, exist_ok=True)
@@ -217,6 +254,10 @@ def _dump_consumer_table_csv(engine, table, csv_path: Path) -> int:
     ``Table`` (no ORM model class to ``select()`` against). Same
     UTF-8 + quoted-string encoding as ``users.csv`` so consumer data
     rides on exactly the same off-boarding format guarantees (#287).
+    Same per-cell CSV-injection sanitisation as the parbaked-owned
+    writer (#403) — consumer tables are an even larger surface area
+    for user-controlled text columns, so the mitigation must apply
+    globally.
     """
     column_names = [c.name for c in table.columns]
     csv_path.parent.mkdir(parents=True, exist_ok=True)
@@ -238,7 +279,11 @@ def _serialize_cell(value):
 
     datetimes go to ISO 8601 UTC strings (Postgres / SQLite both parse
     them on import). UUIDs go to canonical string form. Booleans stay
-    as 0/1 so the column-type stays integer-importable.
+    as 0/1 so the column-type stays integer-importable. String-shaped
+    cells (everything else) go through :func:`_safe_csv_cell` so any
+    formula-trigger leading character (``=``, ``+``, ``-``, ``@``,
+    ``\\t``, ``\\r``) is neutralised before the spreadsheet app sees
+    it (#403, OWASP CSV Injection).
     """
     if value is None:
         return ""
@@ -246,7 +291,18 @@ def _serialize_cell(value):
         return 1 if value else 0
     if isinstance(value, datetime):
         return value.isoformat()
-    return str(value)
+    # Numeric values must bypass the CSV-safe-cell prefix — ``str(-5)``
+    # starts with ``-`` which is a formula-trigger char, so the
+    # apostrophe prefix would mangle every negative number written by
+    # consumer tables (account balances, offsets, etc.). Numerics can't
+    # carry a formula payload to a spreadsheet app anyway (Devin caught
+    # this — #403 / #405). ``Decimal`` is the SQLAlchemy default for
+    # ``Numeric(p, s)`` columns (the standard type for financial data)
+    # and is NOT a subclass of ``int`` / ``float``, so it needs an
+    # explicit branch.
+    if isinstance(value, (int, float, Decimal)):
+        return value
+    return _safe_csv_cell(str(value))
 
 
 def _render_env_example(config: ParbakedConfig) -> str:

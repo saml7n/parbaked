@@ -633,3 +633,301 @@ def test_eject_apply_migrations_is_idempotent_after_dev(tmp_path: Path) -> None:
         rows = list(csv.DictReader(fh))
     assert len(rows) == 1
     assert rows[0]["email"] == "alice@example.com"
+
+
+# -------------------- CSV injection mitigation (#403) --------------------
+
+
+def _signup(client, name: str, email: str) -> None:
+    """Helper: hit the public /auth/signup endpoint with a chosen name.
+
+    Used by the CSV-injection tests to land formula-prefix names in
+    the live users table the exact same way an attacker would (the
+    issue #403 repro). Mirrors :func:`_seed_db`'s signup call.
+    """
+    resp = client.post(
+        "/auth/signup",
+        json={"email": email, "name": name, "password": "longenoughpassword"},
+    )
+    # The public endpoint accepts these names — there's no character-set
+    # restriction on ``name`` beyond non-whitespace + length. The fact
+    # that signup succeeds is what makes #403 a real vulnerability.
+    assert resp.status_code in (200, 201, 202), (
+        f"signup with name={name!r} failed: {resp.status_code} {resp.text}"
+    )
+
+
+def test_safe_csv_cell_prefixes_formula_triggers() -> None:
+    """Unit-test the helper directly: every OWASP formula-trigger
+    character gets an apostrophe prefix; everything else is verbatim.
+
+    The helper is the single point of truth for the CSV-injection
+    mitigation (#403) — pin its behaviour independently of the eject
+    integration so a future refactor (e.g. moving the writer to
+    pandas, or a different csv module) can't silently regress the
+    contract.
+    """
+    from parbaked.eject import _CSV_FORMULA_PREFIXES, _safe_csv_cell
+
+    # Every OWASP-listed prefix is rewritten.
+    for prefix in _CSV_FORMULA_PREFIXES:
+        cell = f"{prefix}HYPERLINK(\"http://evil\")"
+        assert _safe_csv_cell(cell) == "'" + cell, (
+            f"formula-trigger {prefix!r} not prefixed: {_safe_csv_cell(cell)!r}"
+        )
+
+    # Empty string passes through untouched (no IndexError on value[0]).
+    assert _safe_csv_cell("") == ""
+
+    # Non-formula leading characters are untouched.
+    for safe in ("Alice", "O'Brien", "José", "von der Leyen", "123abc", " leading-space"):
+        assert _safe_csv_cell(safe) == safe, (
+            f"non-formula value mutated: {safe!r} -> {_safe_csv_cell(safe)!r}"
+        )
+
+    # The mitigation only triggers on the FIRST character — a formula
+    # character in the middle is harmless (Excel doesn't interpret
+    # mid-cell ``=`` as a formula).
+    assert _safe_csv_cell("foo=bar") == "foo=bar"
+    assert _safe_csv_cell("foo+bar") == "foo+bar"
+
+
+def test_serialize_cell_preserves_numeric_values_without_apostrophe() -> None:
+    """Numeric cells must NOT get the formula-trigger apostrophe
+    prefix — ``str(-5)`` starts with ``-`` (a formula char), so a
+    naive pass through :func:`_safe_csv_cell` would mangle every
+    negative number written by a consumer table (account balances,
+    offsets, temperature readings) into ``"'-5"``. Numeric values
+    can't carry a formula payload to a spreadsheet app anyway:
+    Excel / LibreOffice / Sheets recognise the cell as a number
+    via its type, not via leading-character inspection.
+
+    Regression for Devin's catch on #405 (the #403 fix's review).
+    """
+    from parbaked.eject import _serialize_cell
+
+    # Negative integers / floats round-trip as themselves.
+    assert _serialize_cell(-5) == -5
+    assert _serialize_cell(-3.14) == -3.14
+    assert _serialize_cell(0) == 0
+    assert _serialize_cell(42) == 42
+
+    # Decimal (SQLAlchemy's default for ``Numeric(p, s)`` columns —
+    # the standard type for financial data) is NOT a subclass of
+    # int/float, so it needs its own bypass branch.
+    from decimal import Decimal
+
+    assert _serialize_cell(Decimal("-3.14")) == Decimal("-3.14")
+    assert _serialize_cell(Decimal("100.50")) == Decimal("100.50")
+    assert _serialize_cell(Decimal("0")) == Decimal("0")
+
+    # Booleans still go to 0/1 (subclass of int — order matters).
+    assert _serialize_cell(True) == 1
+    assert _serialize_cell(False) == 0
+
+    # String-shaped cells still get the OWASP prefix on formula chars.
+    assert _serialize_cell("=HYPERLINK(\"x\")") == "'=HYPERLINK(\"x\")"
+    assert _serialize_cell("Alice") == "Alice"
+
+
+def test_eject_csv_neutralises_formula_prefix_names(tmp_path: Path) -> None:
+    """Regression for #403 (CSV injection via /auth/signup name).
+
+    Sign up users whose names begin with each OWASP formula-trigger
+    character that the signup validator accepts (``=``, ``+``, ``-``,
+    ``@``). Tab + carriage-return are rejected upstream by the
+    name validator (#212) — those branches are covered by the
+    :func:`_safe_csv_cell` / :func:`_serialize_cell` unit tests
+    where they're the real risk for direct-DB-write paths
+    (consumer admin tools, migrations, future consumer-defined
+    string columns).
+
+    Eject the project; open the produced ``users.csv``. Every name
+    cell must start with a single-quote apostrophe — the
+    spreadsheet-app-safe rendering. Without the mitigation the raw
+    formula lands in the cell and Excel / LibreOffice Calc /
+    Google Sheets execute it on file open.
+    """
+    from fastapi.testclient import TestClient
+
+    app = FastAPI()
+    db_path = tmp_path / "parbaked.db"
+    # Loosen rate limits — we sign up five formula-prefix names
+    # back-to-back. The 5/min default would trip on signup #6 and
+    # mask the real assertion.
+    test_config = ParbakedConfig(
+        database_url=f"sqlite:///{db_path}",
+        ratelimit_signup="1000/minute",
+        ratelimit_login="1000/minute",
+        ratelimit_global="10000/minute",
+    )
+    pb = Parbaked(
+        app,
+        config=test_config,
+        secrets_file=tmp_path / ".parbaked.json",
+        admin_password="testadmin",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    client = TestClient(app)
+
+    # The four formula-trigger characters that pass the #212 name
+    # validator. Names mirror the issue #403 reproducer payloads.
+    payloads = [
+        ('=HYPERLINK("http://evil.example.com")', "csv1@example.com"),
+        ("=cmd|x", "csv2@example.com"),
+        ("@SUM(1+1)*cmd|x", "csv3@example.com"),
+        ("+x", "csv4@example.com"),
+        ("-y", "csv5@example.com"),
+    ]
+    for name, email in payloads:
+        _signup(client, name, email)
+
+    out = eject(tmp_path / "export", config=pb.config)
+
+    with (out / "data" / "users.csv").open(newline="") as fh:
+        rows = list(csv.DictReader(fh))
+
+    by_email = {r["email"]: r for r in rows}
+    for name, email in payloads:
+        row = by_email.get(email)
+        assert row is not None, f"signup for {email!r} missing from users.csv"
+        cell = row["name"]
+        assert cell.startswith("'"), (
+            f"name cell for {email!r} starts with {cell[:3]!r}, must start with "
+            "apostrophe to neutralise the formula-injection vector (#403). "
+            f"Full cell: {cell!r}"
+        )
+        # The apostrophe is the ONLY mutation — the rest of the name is
+        # preserved as text. (Pandas / csv-module readers see the
+        # apostrophe; a future ``parbaked restore`` strips it on read.)
+        expected = "'" + name
+        assert cell == expected, (
+            f"name cell for {email!r} mangled beyond the OWASP apostrophe: "
+            f"got {cell!r}, expected {expected!r}"
+        )
+
+
+def test_eject_csv_passes_non_formula_names_verbatim(tmp_path: Path) -> None:
+    """The mitigation only triggers on formula-prefix leading characters.
+
+    Ordinary names — including ones with apostrophes inside, unicode
+    accents, and leading spaces — must round-trip without an extra
+    apostrophe prefix. Pin this so a future over-eager helper change
+    can't start mangling every cell.
+    """
+    from fastapi.testclient import TestClient
+
+    app = FastAPI()
+    db_path = tmp_path / "parbaked.db"
+    test_config = ParbakedConfig(
+        database_url=f"sqlite:///{db_path}",
+        ratelimit_signup="1000/minute",
+        ratelimit_login="1000/minute",
+        ratelimit_global="10000/minute",
+    )
+    pb = Parbaked(
+        app,
+        config=test_config,
+        secrets_file=tmp_path / ".parbaked.json",
+        admin_password="testadmin",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    client = TestClient(app)
+
+    payloads = [
+        ("Alice", "safe1@example.com"),
+        ("O'Brien", "safe2@example.com"),
+        ("José", "safe3@example.com"),
+        ("von der Leyen", "safe4@example.com"),
+    ]
+    for name, email in payloads:
+        _signup(client, name, email)
+
+    out = eject(tmp_path / "export", config=pb.config)
+
+    with (out / "data" / "users.csv").open(newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    by_email = {r["email"]: r for r in rows}
+    for name, email in payloads:
+        row = by_email.get(email)
+        assert row is not None, f"signup for {email!r} missing from users.csv"
+        assert row["name"] == name, (
+            f"non-formula name {name!r} should round-trip verbatim "
+            f"(no apostrophe prefix); got {row['name']!r}"
+        )
+
+
+def test_eject_csv_mitigation_applies_to_all_cells_defence_in_depth() -> None:
+    """The helper is applied per-cell, not just to ``name``.
+
+    Even though the live signup endpoint validates ``email`` against
+    an RFC validator (so a ``=admin@...`` email can't land in the DB
+    via the public path), the eject writer must still neutralise
+    formula prefixes on every text-shaped cell — defence in depth
+    against future code paths that bypass signup validation
+    (consumer admin tools, direct DB writes from migrations,
+    consumer-defined tables with arbitrary string columns).
+
+    Exercise :func:`_serialize_cell` directly with a formula-prefix
+    string — this is the integration point every CSV writer goes
+    through, parbaked-owned and consumer-defined alike. Tab + CR
+    branches (rejected by the live signup validator) are covered
+    here too so the helper's full surface is locked in.
+    """
+    from parbaked.eject import _serialize_cell
+
+    # String-shaped cell with a formula prefix: apostrophe-prefixed.
+    assert _serialize_cell("=admin@x.com") == "'=admin@x.com"
+    assert _serialize_cell("+phone") == "'+phone"
+    assert _serialize_cell("-balance") == "'-balance"
+    assert _serialize_cell("@mention") == "'@mention"
+    assert _serialize_cell("\ttab") == "'\ttab"
+    assert _serialize_cell("\rcarriage") == "'\rcarriage"
+
+    # Non-string cell types are unaffected (no formula-injection risk
+    # in booleans, ints, datetimes, UUIDs — their serialisation never
+    # produces a formula-trigger prefix).
+    assert _serialize_cell(None) == ""
+    assert _serialize_cell(True) == 1
+    assert _serialize_cell(False) == 0
+
+
+def test_eject_csv_formula_prefix_roundtrips_through_csv_reader(tmp_path: Path) -> None:
+    """The csv module reads back exactly what the writer emitted.
+
+    The apostrophe-prefix is part of the serialised value as far as
+    Python is concerned — only the spreadsheet app consumes the
+    apostrophe on render. Pin that the csv module sees the
+    apostrophe verbatim on read so a future ``parbaked restore``
+    pipeline (or any consumer reader) has a deterministic shape to
+    strip the apostrophe from.
+    """
+    from fastapi.testclient import TestClient
+
+    app = FastAPI()
+    db_path = tmp_path / "parbaked.db"
+    test_config = ParbakedConfig(
+        database_url=f"sqlite:///{db_path}",
+        ratelimit_signup="1000/minute",
+        ratelimit_login="1000/minute",
+        ratelimit_global="10000/minute",
+    )
+    pb = Parbaked(
+        app,
+        config=test_config,
+        secrets_file=tmp_path / ".parbaked.json",
+        admin_password="testadmin",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    client = TestClient(app)
+    _signup(client, "=HYPERLINK(\"http://evil.example.com\")", "csv@example.com")
+
+    out = eject(tmp_path / "export", config=pb.config)
+    with (out / "data" / "users.csv").open(newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    # The csv reader receives the apostrophe-prefixed string — that's
+    # the contract a future restore-pipeline relies on.
+    assert rows[0]["name"] == "'=HYPERLINK(\"http://evil.example.com\")"
