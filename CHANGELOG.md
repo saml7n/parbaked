@@ -17,8 +17,13 @@ promises a CHANGELOG migration recipe for every breaking change.
   Vite config breakage, and missing-bundle issues before the
   multi-minute Docker image upload starts. Skipped automatically
   when there's no `web/` dir; `--skip-frontend-preflight` for the
-  "built on another machine" case. Pre-flight is idempotent: re-runs
-  only if the build output is older than any source file.
+  "built on another machine" case (or when using pnpm/yarn/bun with
+  no `npm` on PATH — the production build still runs through the
+  Dockerfile build stage). Pre-flight is idempotent: re-runs only if
+  the build output is older than any source file. Lives in the
+  operations layer (`parbaked.operations.deploy.frontend_preflight`)
+  so the MCP `tool_deploy` and the CLI `parbaked deploy` exercise the
+  exact same check — no surface drift.
 
 - **AGENTS.md "Versioning policy" section** (#449): codifies the
   deprecation-cycle semver parbaked has been operating under
