@@ -30,12 +30,19 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
 @pytest.fixture
-def project_dir(tmp_path: Path, monkeypatch) -> Path:
+def project_dir(tmp_path: Path, monkeypatch):
     """Spin up a tmp project with a parbaked DB and a few seeded users."""
+    import sys
+
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'parbaked.db'}")
     monkeypatch.setenv("PARBAKED_ADMIN_EMAIL", "admin@example.com")
     monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
+    # CliRunner runs in-process, so the project-root-on-sys.path
+    # mutation #409 added persists across tests. Snapshot now so the
+    # teardown can restore — otherwise a long test run accumulates
+    # stale tmp_path entries that could mask a future regression.
+    _sys_path_snapshot = list(sys.path)
     # Marker file — every long-running command (`status`, `dev`,
     # `init`, `deploy`, `admin reset-password`, …) refuses to run
     # without it. The fixture name says "project dir", so it should
@@ -71,7 +78,12 @@ def project_dir(tmp_path: Path, monkeypatch) -> Path:
     path = first_verify.group(0).replace("http://testserver", "")
     client.get(path)
 
-    return tmp_path
+    yield tmp_path
+
+    sys.path[:] = _sys_path_snapshot
+    # Drop the autoloaded hooks module so the next test gets a fresh
+    # exec_module — mirrors the test_hooks_autoload teardown.
+    sys.modules.pop("parbaked_consumer_hooks", None)
 
 
 # -------------------- users list --------------------
@@ -472,6 +484,48 @@ def test_users_approve_cli_hook_exception_does_not_crash(project_dir: Path) -> N
 
     show = runner.invoke(cli_app, ["users", "show", "alice@example.com"])
     assert "status:       active" in show.output
+
+
+def test_users_approve_cli_hook_can_import_project_root_siblings(
+    project_dir: Path,
+) -> None:
+    """#409: a hook that does ``from utils import slack_ping`` inside its
+    body must successfully resolve the sibling module — the project root
+    has to be on ``sys.path`` at hook-fire time. Without the fix the
+    hook fires, raises ``ModuleNotFoundError``, the traceback is
+    swallowed by ``Hooks.fire``, and the CLI prints ✓ approved with no
+    side-effects (the silent worst case #409 documents).
+
+    This is the exact-shape repro from the issue: lazy import inside the
+    callback body, not top-of-file.
+    """
+    # Use a unique helper-module name so collisions with anything
+    # else on PYTHONPATH can't hide a real regression.
+    helper_name = "cli_sibling_409_helper"
+    (project_dir / f"{helper_name}.py").write_text(
+        "def slack_ping(email):\n"
+        '    return f"pinged {email}"\n'
+    )
+    sentinel = project_dir / "sibling_fired.txt"
+    (project_dir / "hooks.py").write_text(
+        "from pathlib import Path\n"
+        "\n"
+        "def on_approve(user):\n"
+        f"    from {helper_name} import slack_ping\n"
+        f"    Path({str(sentinel)!r}).write_text(slack_ping(user.email))\n"
+    )
+
+    result = runner.invoke(
+        cli_app, ["users", "approve", "alice@example.com", "--no-email"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "approved alice@example.com" in result.output
+    assert sentinel.exists(), (
+        "on_approve's lazy ``from <sibling> import ...`` raised "
+        "ModuleNotFoundError inside Hooks.fire — #409 silent-fail. "
+        "Project root must be on sys.path at hook-fire time."
+    )
+    assert sentinel.read_text() == "pinged alice@example.com"
 
 
 # -------------------- duplicate-state transitions (#336) --------------------

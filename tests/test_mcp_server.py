@@ -24,10 +24,24 @@ from parbaked.mcp import server as mcp
 
 @pytest.fixture(autouse=True)
 def _isolated(tmp_path: Path, monkeypatch):
+    import sys
+
     monkeypatch.chdir(tmp_path)
     for k in list(os.environ):
         if k.startswith("PARBAKED_") or k == "DATABASE_URL":
             monkeypatch.delenv(k, raising=False)
+    yield
+    # The #409 fix adds the project root to sys.path inside the hooks
+    # autoload so consumer hooks can import sibling modules. The MCP
+    # tool_users_approve / tool_users_reject paths run that helper with
+    # ``Path.cwd()`` (== tmp_path) as the project root. Drop any leftover
+    # tmp_path entries so cross-test pollution doesn't grow sys.path or
+    # mask a future regression.
+    tmp_prefix = str(tmp_path.resolve())
+    sys.path[:] = [p for p in sys.path if not p.startswith(tmp_prefix)]
+    # Likewise drop the autoloaded hooks module so the next test gets
+    # a fresh exec_module — mirrors the test_hooks_autoload pattern.
+    sys.modules.pop("parbaked_consumer_hooks", None)
 
 
 def _make_project(tmp_path: Path) -> ParbakedConfig:
@@ -976,6 +990,44 @@ def test_users_mcp_no_hooks_py_does_not_crash(
     )
     assert result["ok"] is True, result
     assert result["changed"] is True
+
+
+def test_users_mcp_hook_can_import_project_root_siblings(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#409 on the MCP surface: same silent-fail shape as the CLI. A
+    consumer hook that does ``from utils import slack_ping`` (or any
+    project-root sibling import) inside its body must resolve when the
+    agent calls ``tool_users_approve`` via MCP. Without the fix the
+    ``ModuleNotFoundError`` was swallowed by ``Hooks.fire``, the MCP
+    response showed ``ok=True changed=True``, and the hook's side
+    effects silently never happened — the headline worst case."""
+    _seed_user_and_env(tmp_path, monkeypatch)
+
+    helper_name = "mcp_sibling_409_helper"
+    (tmp_path / f"{helper_name}.py").write_text(
+        "def slack_ping(email):\n"
+        '    return f"pinged {email}"\n'
+    )
+    sentinel = tmp_path / "mcp_sibling_fired.txt"
+    (tmp_path / "hooks.py").write_text(
+        "from pathlib import Path\n"
+        "\n"
+        "def on_approve(user):\n"
+        f"    from {helper_name} import slack_ping\n"
+        f"    Path({str(sentinel)!r}).write_text(slack_ping(user.email))\n"
+    )
+
+    result = mcp.tool_users_approve("alice@example.com")
+    assert result["ok"] is True, result
+    assert result["changed"] is True
+    assert sentinel.exists(), (
+        "on_approve's lazy ``from <sibling> import ...`` raised "
+        "ModuleNotFoundError inside Hooks.fire on the MCP path — "
+        "#409 silent-fail. Project root must be on sys.path at "
+        "hook-fire time."
+    )
+    assert sentinel.read_text() == "pinged alice@example.com"
 
 
 # -------------------- users_issue_reset (#280) --------------------

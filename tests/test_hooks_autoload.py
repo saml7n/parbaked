@@ -57,6 +57,13 @@ def _isolated(tmp_path: Path, monkeypatch):
     yield
     sys.modules.pop("parbaked_consumer_hooks", None)
     sys.modules.pop("hooks", None)
+    # #409 fix adds project_root to sys.path inside the autoload helper —
+    # if a test pointed the helper at a nested project dir under
+    # ``tmp_path`` it leaves a stale entry behind. Drop anything that
+    # still points into this test's tmp_path so the next test sees a
+    # clean sys.path.
+    tmp_prefix = str(tmp_path.resolve())
+    sys.path[:] = [p for p in sys.path if not p.startswith(tmp_prefix)]
     _clear_consumer_tables()
     runtime._reset_for_tests()
 
@@ -232,3 +239,154 @@ def test_hooks_py_import_error_names_the_file(tmp_path: Path) -> None:
     assert (
         "ModuleNotFoundError" in msg or "this_module_definitely_does_not_exist" in msg
     ), msg
+
+
+# -------------------- sibling-module imports inside hooks.py (#409) --------
+#
+# #332 wired the CLI to call hooks.py callbacks; #356 did the same for the
+# MCP path. But neither put the project root on ``sys.path`` at autoload
+# time, so a hook body that imports a project-root sibling
+# (``from models import Link``, ``from utils import slack_ping``) fired ✓
+# in the CLI summary but raised ``ModuleNotFoundError`` inside the
+# swallowed-traceback log — the silent-side-effect worst case #409
+# documents. The HTTP path got it for free via uvicorn's cwd-on-sys.path
+# default. These tests pin the fix on the underlying autoload helper:
+# ``_autoload_consumer_hooks(project_root)`` adds ``project_root`` to
+# ``sys.path`` so sibling imports resolve identically on every surface.
+
+
+def _isolated_project_root(tmp_path: Path) -> Path:
+    """Subdirectory of ``tmp_path`` that is NOT on ``sys.path``.
+
+    The autouse ``_isolated`` fixture prepends ``tmp_path`` to
+    ``sys.path`` so the autoload's side-effect imports work
+    (mirrors the models-autoload fixture). For #409 tests we
+    specifically want to assert that ``_autoload_consumer_hooks``
+    adds the project root itself — using the already-prepended
+    ``tmp_path`` would make the assertion trivially pass.
+    """
+    project = tmp_path / "isolated_project"
+    project.mkdir()
+    return project
+
+
+def test_hooks_py_top_level_sibling_import_resolves(tmp_path: Path) -> None:
+    """A ``hooks.py`` that does ``from utils import slack_ping`` at the
+    top of the file (very common pattern: hook delegates to a shared
+    helper module in the project) must import cleanly — not raise
+    ``ModuleNotFoundError`` because the project root isn't on
+    ``sys.path``. Headline #409 case."""
+    project = _isolated_project_root(tmp_path)
+    assert str(project.resolve()) not in sys.path  # belt-and-braces
+
+    (project / "utils.py").write_text(textwrap.dedent("""
+        def slack_ping(email):
+            return f"pinged {email}"
+    """).lstrip())
+    (project / "hooks.py").write_text(textwrap.dedent("""
+        from utils import slack_ping
+
+        def on_approve(user):
+            slack_ping(user.email)
+    """).lstrip())
+
+    discovered = runtime._autoload_consumer_hooks(project)
+    assert "on_approve" in discovered, (
+        "top-of-file sibling import in hooks.py should resolve via the "
+        "project-root-on-sys.path fix (#409); got empty discovery dict, "
+        "which means autoload raised silently — or the discovery wasn't "
+        "wired through. Check _autoload_consumer_hooks(project_root)."
+    )
+
+
+def test_hooks_py_lazy_sibling_import_resolves_at_fire_time(
+    tmp_path: Path,
+) -> None:
+    """The exact #409 repro: ``on_approve`` body lazy-imports a
+    project-root sibling at call time. Without the project root on
+    ``sys.path`` the import raises ``ModuleNotFoundError`` inside
+    ``Hooks.fire``'s exception-swallow, the hook is silently broken,
+    and the CLI prints ✓ approved with no side-effects."""
+    project = _isolated_project_root(tmp_path)
+
+    # Unique module name so we can't accidentally pick up a sibling
+    # already on the path from another test run / from the parbaked
+    # source tree itself.
+    helper_name = "lazy_409_helper"
+    (project / f"{helper_name}.py").write_text(textwrap.dedent("""
+        def slack_ping(email):
+            return f"pinged {email}"
+    """).lstrip())
+    sentinel = project / "lazy_fired.txt"
+    (project / "hooks.py").write_text(textwrap.dedent(f"""
+        from pathlib import Path
+
+        def on_approve(user):
+            # Lazy import — fires at hook-call time, not at module load.
+            # This is the exact #409 shape: a hook body imports a
+            # project-root sibling at call time.
+            from {helper_name} import slack_ping
+            Path({str(sentinel)!r}).write_text(slack_ping(user.email))
+    """).lstrip())
+
+    discovered = runtime._autoload_consumer_hooks(project)
+    on_approve = discovered["on_approve"]
+
+    # Fire the hook against a fake user — we just need .email.
+    class _U:
+        email = "alice@example.com"
+
+    on_approve(_U())  # must not raise ModuleNotFoundError
+
+    assert sentinel.exists(), (
+        "Lazy sibling import inside on_approve raised silently — the "
+        "exact #409 silent-fail. Project root must stay on sys.path "
+        "long enough for hook bodies to resolve their lazy imports."
+    )
+    assert sentinel.read_text() == "pinged alice@example.com"
+
+
+def test_hooks_autoload_does_not_duplicate_sys_path_entry(
+    tmp_path: Path,
+) -> None:
+    """Repeated calls (test scenarios; the MCP server can re-load hooks
+    on subsequent tool calls if cwd changes; defensive belt) must not
+    push duplicate copies of the project root onto ``sys.path``.
+    Idempotent guard prevents sys.path growing without bound across
+    long-lived processes."""
+    project = _isolated_project_root(tmp_path)
+    (project / "hooks.py").write_text("def on_approve(user): pass\n")
+
+    # First call should add the entry; second and third must be no-ops
+    # at the sys.path level (the path is already there).
+    for _ in range(3):
+        runtime._autoload_consumer_hooks(project)
+
+    root_str = str(project.resolve())
+    occurrences = sum(1 for entry in sys.path if entry == root_str)
+    assert occurrences == 1, (
+        f"Expected exactly one copy of {root_str!r} on sys.path after "
+        f"repeated autoload calls; found {occurrences}. The autoload "
+        "should be idempotent — check the ``if root_str not in sys.path`` "
+        "guard in _autoload_consumer_hooks."
+    )
+
+
+def test_no_hooks_py_does_not_touch_sys_path(tmp_path: Path) -> None:
+    """The missing-hooks.py branch is a true no-op — sys.path must
+    not be mutated when there's nothing to load. (Preserves the #332
+    no-op contract; we don't want to start adding random tmp paths to
+    sys.path just because someone ran the CLI in a parbaked-toml-less
+    directory.)"""
+    project = _isolated_project_root(tmp_path)
+    assert not (project / "hooks.py").exists()
+    sys_path_before = list(sys.path)
+
+    result = runtime._autoload_consumer_hooks(project)
+
+    assert result == {}
+    assert sys.path == sys_path_before, (
+        "No hooks.py present → autoload must not mutate sys.path. "
+        f"Diff: added={set(sys.path) - set(sys_path_before)} "
+        f"removed={set(sys_path_before) - set(sys.path)}"
+    )
