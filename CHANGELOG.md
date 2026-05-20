@@ -17,6 +17,35 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+## [1.3.2.post2] — 2026-05-20
+
+MCP Server Registry prep (#320). Two artifacts added so
+`registry.modelcontextprotocol.io` can publish parbaked, plus one
+dependency-graph tightening to make the registry submission canonical.
+
+### Changed
+
+- **`mcp>=1.0` promoted from optional extra to hard dependency**
+  (#320): the live MCP Server Registry has no precedent for
+  `pkg[extra]` syntax across the first 200 servers checked, so
+  shipping `identifier: "parbaked[mcp]"` would have made parbaked the
+  outlier (and an unverified one). Promoting `mcp>=1.0` keeps the
+  registry submission canonical (`identifier: "parbaked"`) and
+  matches parbaked's agent-native positioning — gating MCP behind an
+  opt-in extra was at odds with that. `[project.optional-dependencies].mcp`
+  is kept as an empty alias so existing `pip install parbaked[mcp]`
+  scripts / scaffolded pyproject pins keep resolving cleanly.
+
+### Added
+
+- **`server.json` + `mcp-name` marker in README** (#320): the two
+  artifacts the MCP Server Registry needs to verify ownership and
+  list parbaked. `server.json` declares stdio transport + `mcp`
+  positional runtime argument so clients know to launch
+  `uvx parbaked mcp`; the README's invisible
+  `<!-- mcp-name: io.github.saml7n/parbaked -->` marker proves PyPI
+  ownership when the Registry greps the long-description.
+
 ## [1.3.2.post1] — 2026-05-20
 
 Metadata-only post-release. No code changes; same wheel artifacts as 1.3.2.
