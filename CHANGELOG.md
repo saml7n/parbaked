@@ -30,6 +30,7 @@ JWT-in-`localStorage` shape.
 Two-alpha-test cycle expected before 1.4.0 stable; the bigger 1.4
 items (#359 admin JSON API, #308 durable jobs, refactor cluster
 #425–#428) land in subsequent alphas.
+
 ### Added
 - **`/health` endpoint with DB ping** (#419, originally #272 item 3):
   unauthenticated, rate-limit-exempt liveness probe for load
