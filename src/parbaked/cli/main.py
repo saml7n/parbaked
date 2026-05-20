@@ -13,6 +13,7 @@ Commands:
 from __future__ import annotations
 
 import contextlib
+import os
 import re
 import shutil
 import sys
@@ -24,6 +25,7 @@ from parbaked import __version__
 from parbaked.cli import ops
 from parbaked.cli._console import console, error, info, set_verbosity, success, warn
 from parbaked.cli.admin import admin_app
+from parbaked.cli.completions import _VALID_SHELLS
 from parbaked.cli.completions import completions as _completions
 from parbaked.cli.email import email_app
 from parbaked.cli.users import users_app
@@ -72,21 +74,147 @@ _ensure_utf8_stdout()
 # gh, ruff). Typer/click ships this for free; we just had to enable it
 # (#318 partial).
 #
-# ``add_completion=True`` flips on Typer's built-in
-# ``--install-completion`` / ``--show-completion`` callbacks — they
-# generate bash / zsh / fish / powershell completion scripts and install
-# them into the right rc-file location for the user's shell. Agent
-# integrations (Neovim typer-completion, fish autoload) discover
-# subcommand names via these hooks (#318 partial).
+# ``add_completion=False`` because we replace typer's built-in
+# ``--install-completion`` / ``--show-completion`` callbacks with our
+# own (#392): typer's detection relies on ``shellingham``, which on
+# many setups can't see the parent shell (``$SHELL=/bin/zsh`` is set
+# but the process tree doesn't reveal it) and falls back to ``None``
+# — so the flags would print the infamous ``Shell None is not
+# supported.`` error from #392. Our callbacks read ``$SHELL`` directly,
+# basename it (``/bin/zsh`` → ``zsh``), and map to the canonical
+# ``bash`` / ``zsh`` / ``fish`` / ``powershell`` keys that typer's
+# script generator accepts. On unrecognised / missing ``$SHELL`` we
+# print a friendly error pointing at ``parbaked completions <shell>``
+# (the dedicated subcommand added in #381) rather than leaking
+# typer's internal ``None``.
 _HELP_OPTION_NAMES = ["-h", "--help"]
 
 app = typer.Typer(
     name="parbaked",
     help="Signup + admin approval + fly.io deploy for indie FastAPI PoCs. Agent-friendly.",
-    add_completion=True,
+    add_completion=False,
     no_args_is_help=True,
     context_settings={"help_option_names": _HELP_OPTION_NAMES},
 )
+
+
+# Shell-basename mapping (#392). ``$SHELL`` on macOS / Linux is a full
+# path like ``/bin/zsh`` or ``/usr/local/bin/fish``; typer's script
+# generator only accepts the bare names. ``pwsh`` is the Linux/macOS
+# binary name of PowerShell Core — both alias to typer's
+# ``powershell`` script.
+_SHELL_BASENAME_TO_CANONICAL: dict[str, str] = {
+    "bash": "bash",
+    "zsh": "zsh",
+    "fish": "fish",
+    "powershell": "powershell",
+    "pwsh": "powershell",
+}
+
+
+def _detect_shell_from_env() -> str | None:
+    """Return the canonical shell name parsed from ``$SHELL``, or ``None``.
+
+    ``$SHELL`` on macOS / Linux is the user's login shell as a full
+    path (e.g. ``/bin/zsh``, ``/usr/local/bin/fish``). We take the
+    basename and map it through ``_SHELL_BASENAME_TO_CANONICAL`` — so
+    ``/bin/zsh`` becomes ``zsh`` (the key typer's script generator
+    accepts). Returns ``None`` when ``$SHELL`` is unset, empty, or
+    points at a shell we don't generate scripts for (e.g. ``csh``,
+    ``tcsh``, ``ksh``) so the caller can print a friendly error
+    instead of leaking ``None`` into the output the way typer's
+    built-in detection did in #392.
+    """
+    raw = os.environ.get("SHELL", "").strip()
+    if not raw:
+        return None
+    basename = os.path.basename(raw).lower()
+    return _SHELL_BASENAME_TO_CANONICAL.get(basename)
+
+
+def _shell_detection_error() -> str:
+    """Friendly error for ``--install-completion`` / ``--show-completion``
+    when we can't auto-detect the user's shell from ``$SHELL`` (#392).
+
+    Points the user at the dedicated ``parbaked completions <shell>``
+    subcommand added in #381 — which takes the shell name explicitly
+    and so works regardless of environment.
+    """
+    return (
+        "Cannot auto-detect your shell from $SHELL. "
+        "Run `parbaked completions <shell>` with your shell name "
+        f"({', '.join(_VALID_SHELLS)}) — see `parbaked completions --help`."
+    )
+
+
+def _show_completion_callback(value: bool) -> None:
+    """Print the shell completion script for the user's current shell.
+
+    Replaces typer's built-in ``show_callback`` (#392). Reads
+    ``$SHELL`` via :func:`_detect_shell_from_env` instead of relying
+    on ``shellingham`` (which silently returns ``None`` in many
+    sandboxed / nested-shell environments and produces the
+    ``Shell  not supported`` error from the bug report).
+
+    Delegates the actual script generation to typer's
+    ``get_completion_script`` so the output is byte-for-byte
+    identical to ``parbaked completions <shell>``.
+    """
+    if not value:
+        return
+    shell = _detect_shell_from_env()
+    if shell is None:
+        error(_shell_detection_error())
+        raise typer.Exit(1)
+    from typer.completion import get_completion_script
+
+    script = get_completion_script(
+        prog_name="parbaked",
+        complete_var="_PARBAKED_COMPLETE",
+        shell=shell,
+    )
+    typer.echo(script)
+    raise typer.Exit(0)
+
+
+def _install_completion_callback(value: bool) -> None:
+    """Install the shell completion script for the user's current shell.
+
+    Replaces typer's built-in ``install_callback`` (#392). Same
+    detection path as :func:`_show_completion_callback`: read
+    ``$SHELL``, basename, canonicalise. On unrecognised shell we
+    print a friendly error pointing at
+    ``parbaked completions <shell>`` rather than leaking typer's
+    ``Shell None is not supported`` error.
+
+    The actual install (write completion script + append source line
+    to the user's rc-file) is delegated to typer's
+    ``_completion_shared.install`` so we share install logic with the
+    upstream — only the shell-detection layer differs.
+    """
+    if not value:
+        return
+    shell = _detect_shell_from_env()
+    if shell is None:
+        error(_shell_detection_error())
+        raise typer.Exit(1)
+    # typer's ``install()`` knows where each shell's rc file lives and
+    # how to source the completion script. We pass the canonicalised
+    # shell name so its internal dispatch ("if shell == 'bash': …")
+    # works.
+    from typer._completion_shared import install
+
+    installed_shell, installed_path = install(
+        shell=shell,
+        prog_name="parbaked",
+        complete_var="_PARBAKED_COMPLETE",
+    )
+    typer.secho(
+        f"{installed_shell} completion installed in {installed_path}",
+        fg=typer.colors.GREEN,
+    )
+    typer.echo("Completion will take effect once you restart the terminal")
+    raise typer.Exit(0)
 
 
 def _version_callback(value: bool) -> None:
@@ -115,6 +243,28 @@ def _root_callback(
         callback=_version_callback,
         is_eager=True,
         help="Show the parbaked version and exit.",
+    ),
+    install_completion: bool = typer.Option(  # noqa: ARG001 — eager callback
+        False,
+        "--install-completion",
+        callback=_install_completion_callback,
+        is_eager=True,
+        help=(
+            "Install shell tab-completion for parbaked. Auto-detects the "
+            "shell from $SHELL (bash, zsh, fish, powershell). If "
+            "detection fails, use `parbaked completions <shell>` instead."
+        ),
+    ),
+    show_completion: bool = typer.Option(  # noqa: ARG001 — eager callback
+        False,
+        "--show-completion",
+        callback=_show_completion_callback,
+        is_eager=True,
+        help=(
+            "Print the shell completion script to stdout. Auto-detects "
+            "the shell from $SHELL (bash, zsh, fish, powershell). If "
+            "detection fails, use `parbaked completions <shell>` instead."
+        ),
     ),
     quiet: bool = typer.Option(
         False,
