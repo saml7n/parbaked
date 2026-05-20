@@ -677,6 +677,10 @@ def dev(
         if port_file is not None:
             import contextlib as _contextlib
 
+            # Convention per #397's destructive-call audit rule.
+            # ``port_file`` is the ``.parbaked/dev_port`` artifact
+            # this same ``dev`` invocation wrote a few lines above.
+            # safety: lifetime — file we created in this command.
             with _contextlib.suppress(OSError):
                 port_file.unlink()
     raise typer.Exit(rc)
@@ -1037,5 +1041,9 @@ def destroy(
     # re-runs the wizard (otherwise it'd point at the now-gone app).
     state_path = Path(".parbaked/deploy.json")
     if state_path.exists():
+        # Gated by the ``typer.prompt`` above that required the
+        # operator to type the fly app name to confirm destruction;
+        # also a fixed, parbaked-owned path. Convention per #397.
+        # safety: user-confirm + fixed path (``.parbaked/deploy.json``).
         state_path.unlink()
     success(f"destroyed fly app `{target}`")

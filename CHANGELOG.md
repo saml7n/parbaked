@@ -11,6 +11,20 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Added
 
+- **CI-time audit: destructive calls in CLI/operations require a
+  safety comment** (#397, process hardening from #389 / #402): a
+  new test in `tests/test_destructive_calls_audit.py` walks the
+  AST of every `.py` file under `src/parbaked/cli/` and
+  `src/parbaked/operations/`, finds calls to `shutil.rmtree`,
+  `os.unlink`, `os.remove`, and `Path.unlink`, and asserts each
+  has a `# safety: ...` comment within 3 lines above naming the
+  guard (sentinel / lifetime / confirm / sandbox). Mechanical
+  reviewer that catches the #389-class data-loss bug pattern
+  (the bug lives in the *absence* of a guard, not the presence
+  of bad code, so static review alone doesn't reliably catch it).
+  Devin still does the semantic review; this is the static-check
+  belt-and-braces layer.
+
 ### Changed
 
 ### Security
