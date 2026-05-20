@@ -15,6 +15,17 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **`--quiet/-q` + `--verbose/-v` now fully propagate to long-running
+  commands** (#387, fix for #384 regression): the flags shipped in
+  v1.3.1a2 muted the parbaked CLI's own `info()` helpers but didn't
+  reach the `parbaked dev` boot banner, the uvicorn child's INFO log
+  stream, or the `parbaked.runtime` logger — so `parbaked --quiet dev`
+  still emitted 6+ lines per restart. Now `dev` skips the banner under
+  `--quiet`, passes `--log-level=warning` to uvicorn, and lowers the
+  `parbaked.runtime` logger level. Symmetric `--log-level=debug` +
+  DEBUG logger on `--verbose`. `parbaked logs` and `parbaked tunnel`
+  honour the same quieting where they have their own wrapper output.
+
 ## [1.3.1a2] — 2026-05-20
 
 Second alpha on the 1.3.1 patch line. Three PRs land here, all

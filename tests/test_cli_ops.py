@@ -942,6 +942,155 @@ def test_dev_tunnel_tears_down_cloudflared_on_uvicorn_failure(
     assert captured["terminated"] is True
 
 
+# -------------------- dev: --quiet / --verbose propagation (#387) --------------------
+#
+# v1.3.1a2 (#384) shipped global ``--quiet/-q`` and ``--verbose/-v`` flags
+# that flipped a module-level verbosity sentinel honoured by the parbaked
+# CLI's own ``info()`` helpers. But the long-running ``parbaked dev``
+# command spawns uvicorn as a child process that re-imports parbaked from
+# scratch — the sentinel didn't survive the boundary, so the boot banner,
+# uvicorn's INFO log stream, and the ``parbaked.runtime`` logger all kept
+# printing. These tests pin the propagation: ``--quiet`` adds
+# ``--log-level warning`` to the uvicorn argv and exports
+# ``PARBAKED_VERBOSITY=quiet`` into the child env so the runtime can
+# suppress the banner; ``--verbose`` is symmetric.
+
+
+def test_dev_quiet_passes_log_level_warning_to_uvicorn(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """``parbaked --quiet dev``: uvicorn argv must include
+    ``--log-level warning`` so the child's INFO chatter
+    (``Uvicorn running on …``, reloader logs, access log) is suppressed.
+    Also: ``PARBAKED_VERBOSITY=quiet`` must reach the child env so the
+    runtime can skip its own boot banner.
+    """
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["--quiet", "dev", "--port", "8786"])
+    assert result.exit_code == 0, result.output
+    # Tokens accepted in either ``--log-level warning`` (two-token) or a
+    # ``--log-level=warning`` (one-token) form; uvicorn accepts both. Our
+    # implementation uses the two-token form for argv hygiene.
+    assert "--log-level" in captured["cmd"]
+    idx = captured["cmd"].index("--log-level")
+    assert captured["cmd"][idx + 1] == "warning"
+    # Env propagation so the uvicorn child can suppress the banner.
+    assert captured["env"]["PARBAKED_VERBOSITY"] == "quiet"
+    # Banner suppression check: under --quiet, the parbaked CLI must not
+    # have printed any banner box-drawing of its own. The boot banner is
+    # printed by the uvicorn child (which we mocked), but if a future
+    # refactor moved that into the CLI process we'd want the assertion
+    # here to catch it.
+    assert "╔" not in result.output
+
+
+def test_dev_verbose_passes_log_level_debug_to_uvicorn(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """``parbaked --verbose dev``: uvicorn argv must include
+    ``--log-level debug`` so the operator sees the full firehose.
+    ``PARBAKED_VERBOSITY=verbose`` must reach the child env so the
+    runtime can bump the ``parbaked.runtime`` logger to DEBUG. The
+    banner still prints under --verbose (more output, not less)."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["--verbose", "dev"])
+    assert result.exit_code == 0, result.output
+    assert "--log-level" in captured["cmd"]
+    idx = captured["cmd"].index("--log-level")
+    assert captured["cmd"][idx + 1] == "debug"
+    assert captured["env"]["PARBAKED_VERBOSITY"] == "verbose"
+
+
+def test_dev_default_verbosity_preserves_pre_387_uvicorn_argv(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """``parbaked dev`` (no flag): no ``--log-level`` token in the uvicorn
+    argv, and ``PARBAKED_VERBOSITY`` env var unset. The default-behaviour
+    contract must not regress for existing scripts / tutorials."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev"])
+    assert result.exit_code == 0, result.output
+    assert "--log-level" not in captured["cmd"]
+    # Either unset, or pass-through from the parent (test runner) — the
+    # contract is "we don't inject one ourselves when verbosity is normal".
+    assert captured["env"].get("PARBAKED_VERBOSITY") is None
+
+
+def test_quiet_and_verbose_mutually_exclusive_on_dev(runner, tmp_path, monkeypatch) -> None:
+    """Pre-existing #384 contract: ``parbaked -q -v dev`` is a usage error
+    (typer exit code 2). Re-asserted on the ``dev`` path because that's
+    where the propagation lives and a regression here would be the most
+    user-visible."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    result = runner.invoke(app, ["--quiet", "--verbose", "dev"])
+    assert result.exit_code != 0
+
+
+# -------------------- logs / tunnel: --quiet wrapper-output suppression (#387) -------
+
+
+def test_quiet_logs_suppresses_wrapper_info_output(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """``parbaked --quiet logs``: no parbaked-CLI wrapper INFO output in
+    stdout (the actual ``fly logs`` content is the user's intended output
+    and passes through the inherited stdio of the subprocess, but the
+    parbaked process itself must stay quiet under --quiet)."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    _onboard(tmp_path)
+    captured: dict = {}
+
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
+        captured["cmd"] = cmd
+        class _R:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+        return _R()
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/local/bin/fly"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(app, ["--quiet", "logs"])
+    assert result.exit_code == 0, result.output
+    # fly logs argv built — pre-flight didn't short-circuit.
+    assert captured["cmd"][:2] == ["fly", "logs"]
+    # No banner-box characters in our wrapper output.
+    assert "╔" not in result.output
+
+
+def test_quiet_tunnel_suppresses_wrapper_info_tips(runner) -> None:
+    """``parbaked --quiet tunnel`` must suppress the three wrapper
+    ``info()`` tip lines parbaked prints before exec'ing cloudflared.
+    The cloudflared subprocess output is the user's intended payload
+    (it ships the trycloudflare.com URL); we only quieten our own
+    chatter so a CI / process-manager log doesn't get spammed with the
+    parbaked tips on every restart."""
+    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
+         patch("parbaked.cli.ops.subprocess.Popen", return_value=_FakeCloudflaredProc()):
+        result = runner.invoke(app, ["--quiet", "tunnel"])
+    assert result.exit_code == 0, result.output
+    # The wrapper "Tunnel starting" / "Tip:" lines must be absent. The
+    # PARBAKED_TRUST_PROXY_HEADERS reminder is one of the suppressed tips,
+    # so we can use it as a sentinel: if it shows up, info() suppression
+    # didn't reach the tunnel command.
+    assert "Tunnel starting" not in result.output
+    assert "Tip:" not in result.output
+
+
 # -------------------- deploy --------------------
 
 

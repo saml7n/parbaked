@@ -122,7 +122,9 @@ def _root_callback(
         "-q",
         help=(
             "Suppress INFO-level CLI output; only WARN/ERROR survive. "
-            "Mutually exclusive with --verbose."
+            "On long-running commands (`dev`, `tunnel`, `logs`) also "
+            "skips the boot banner and passes `--log-level=warning` to "
+            "the uvicorn child. Mutually exclusive with --verbose."
         ),
     ),
     verbose: bool = typer.Option(
@@ -131,7 +133,9 @@ def _root_callback(
         "-v",
         help=(
             "Emit DEBUG-level CLI output for diagnosing obscure issues. "
-            "Mutually exclusive with --quiet."
+            "On `dev` also passes `--log-level=debug` to uvicorn and "
+            "bumps the `parbaked.runtime` logger to DEBUG. Mutually "
+            "exclusive with --quiet."
         ),
     ),
 ) -> None:

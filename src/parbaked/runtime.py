@@ -376,7 +376,31 @@ def create_app(
     # output whether ``routes/webhooks/foo.py`` was actually picked up.
     # The caller's ``banner=False`` request (if any) still wins.
     show_banner = merged_kwargs.pop("banner", True)
+
+    # ``parbaked --quiet dev`` exports ``PARBAKED_VERBOSITY=quiet`` into
+    # the uvicorn child process so the banner + ``parbaked.runtime``
+    # INFO logs that the parent's ``set_verbosity`` adjusted can't
+    # reach this re-imported process (#387, fix for #384 regression).
+    # We honour the env var here so the same suppression lands whether
+    # ``create_app`` is invoked by ``parbaked dev`` or directly from a
+    # consumer's ``wsgi.py``. ``--verbose`` symmetrically bumps the
+    # ``parbaked`` logger to DEBUG. Default (env unset, or set to
+    # ``"normal"``) preserves pre-#387 behaviour exactly — banner on,
+    # logger at INFO.
+    import os as _os
+    _verbosity = _os.environ.get("PARBAKED_VERBOSITY", "").strip().lower()
+    if _verbosity == "quiet":
+        show_banner = False
     pb = Parbaked(app, config=config, banner=False, **merged_kwargs)
+    # Set the parbaked logger level AFTER ``Parbaked.__init__`` runs —
+    # its ``configure_logging()`` call resets the logger to INFO on the
+    # first invocation in this process (the uvicorn child is fresh).
+    # Setting it before would be silently overridden. ``show_banner`` is
+    # set earlier because it's a local variable, not a logger level.
+    if _verbosity == "quiet":
+        logging.getLogger("parbaked").setLevel(logging.WARNING)
+    elif _verbosity == "verbose":
+        logging.getLogger("parbaked").setLevel(logging.DEBUG)
     _active = pb
 
     resolved_routes_dir = (
