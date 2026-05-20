@@ -25,14 +25,8 @@ promises a CHANGELOG migration recipe for every breaking change.
   'Note'. ..."}` and leaves the file untouched. Mirrors the AST-walk
   precedent set by #301 for import deduplication.
 
-- **MCP `tool_add_route` rejects `path='/'`** (#416): the autoloader's
-  filename convention has no slot for the root path — the SPA
-  fallback (or `web/index.html`) covers `/`. Pre-#416, the tool
-  wrote a route file that crashed the next `parbaked dev` boot.
-  Now the call fails fast with `{"ok": False, "error": "Cannot add
-  a route at '/'. Edit web/index.html ..."}` and leaves the
-  filesystem untouched. Also rejects other path values that would
-  produce invalid filenames (`//`, `/?`-style, etc.).
+- **MCP `tool_add_route` rejects `path='/'` and `/index`-style mounts** (#416): the autoloader strips trailing `index` from filenames, so `/index` → `routes/index.py` would mount at `/` with both prefix and path empty (the same crash the `/` rejection prevents); `/api/index` claimed `/api/index` but actually mounted at `/api`. Now both are rejected up front with a clear "pick a different leaf name" message. `/`, `//`, non-identifier segments still rejected as before.
+- **Lone surrogates in `/auth/*` JSON bodies return 422 instead of 500** (#414): a name or password containing a lone Unicode surrogate used to crash with `UnicodeEncodeError: surrogates not allowed` inside FastAPI's default `RequestValidationError` handler — pydantic echoed the bad input back inside `exc.errors()`, FastAPI handed that to `JSONResponse`, and Starlette's renderer couldn't UTF-8-encode it. Result: HTTP 500 + traceback in logs on every request — public DoS lever. Now caught by two layers: a pydantic `field_validator` on every user-controlled `str` field rejects the request with a 422 + clear "lone surrogate" message, and a sanitizing `RequestValidationError` handler scrubs surrogates with U+FFFD (`ï¿½`) before any response renders. Covers signup, login, password-reset, email-change.
 
 ## [1.3.1.post1] — 2026-05-20
 

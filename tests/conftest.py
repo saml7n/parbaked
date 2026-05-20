@@ -13,6 +13,7 @@ from sqlmodel.pool import StaticPool
 
 from parbaked import ParbakedConfig
 from parbaked.auth import build_auth_router
+from parbaked.auth.validators import install_validation_error_handler
 from parbaked.email import ConsoleEmail
 from parbaked.ratelimit import install_rate_limiting
 
@@ -67,6 +68,10 @@ def email(email_buffer: StringIO) -> ConsoleEmail:
 def app(config: ParbakedConfig, session_factory, email: ConsoleEmail) -> FastAPI:
     app = FastAPI()
     limiter = install_rate_limiting(app, config)
+    # Mirror what ``Parbaked.install`` does in production so the test app
+    # has the same defence against lone-surrogate inputs as the real one
+    # (#414).
+    install_validation_error_handler(app)
     app.include_router(
         build_auth_router(config, session_factory, email, limiter=limiter)
     )
