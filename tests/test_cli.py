@@ -892,6 +892,195 @@ def test_status_json_outside_project_exits_nonzero_with_json_error(
     assert "parbaked.toml" in err_payload["error"]
 
 
+def test_email_status_json_strips_ansi(email_project: Path) -> None:
+    """``--json`` mode must not emit ANSI escape codes — the whole
+    point is feeding the output to ``jq`` or another parser.
+    """
+    result = runner.invoke(cli_app, ["email", "status", "--json"])
+    assert result.exit_code == 0, result.output
+    assert "\x1b[" not in result.stdout
+
+
+def test_email_status_json_outside_project_exits_nonzero_with_json_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Outside a parbaked project in ``--json`` mode: stdout must be
+    empty (so ``jq`` doesn't try to parse human prose), stderr carries
+    a JSON error object, exit 1 — mirroring the precedent set by
+    ``users show --json`` for the not-found path (#380) and
+    ``status --json`` for the not-in-a-project path (#383).
+
+    The module-level ``runner`` is a default ``CliRunner()`` which on
+    click 8.x mixes stderr into stdout (and raises ``ValueError`` on
+    ``result.stderr``). To validate the stream separation contract we
+    need a dedicated runner with ``mix_stderr=False`` — falling back
+    to a default-constructed runner on click 8.2+ where the kwarg is
+    gone and stderr is always separate.
+    """
+    monkeypatch.chdir(tmp_path)
+    try:
+        split_runner = CliRunner(mix_stderr=False)
+    except TypeError:
+        split_runner = CliRunner()
+    result = split_runner.invoke(cli_app, ["email", "status", "--json"])
+    assert result.exit_code == 1, result.output
+    assert result.stdout == ""
+    # The stderr payload must itself be valid JSON — an agent watching
+    # both streams should be able to ``json.loads`` either.
+    err_payload = json.loads(result.stderr)
+    # Error envelope mirrors the MCP ``tool_email_setup_status`` error
+    # shape so a consumer branching on ``payload["ok"]`` works against
+    # either surface — KeyError-on-error would break that contract.
+    assert err_payload["ok"] is False
+    assert "parbaked.toml" in err_payload["error"]
+
+
+# -------------------- parbaked deploy status --json (#318 partial) --------------------
+#
+# ``--json`` on ``parbaked deploy status`` emits the same dict the MCP
+# ``tool_deploy_status`` returns — same field names, same value types,
+# byte-for-byte interchangeable. ANSI styling is stripped, and the
+# not-in-a-project error path emits a JSON envelope to stderr with
+# stdout empty and exit 1 (mirrors the precedent set by #380 for
+# ``users show --json`` and #383 for ``status --json``).
+
+
+@pytest.fixture
+def deployed_project(tmp_path: Path, monkeypatch) -> Path:
+    """A minimal parbaked project root with a cached deploy state — the
+    shape ``parbaked init`` writes on first successful deploy.
+    """
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+    (tmp_path / "parbaked.toml").write_text('app_name = "demo"\n')
+    (tmp_path / ".parbaked").mkdir()
+    (tmp_path / ".parbaked" / "deploy.json").write_text(
+        json.dumps({
+            "fly_app_name": "demo-abc12",
+            "first_deploy_at": "2025-01-01T00:00:00Z",
+        })
+    )
+    return tmp_path
+
+
+def test_deploy_status_json_matches_mcp_tool_shape(deployed_project: Path) -> None:
+    """``parbaked deploy status --json`` from inside a deployed project
+    must emit the same dict ``tool_deploy_status`` returns — same keys,
+    same value types, byte-for-byte interchangeable with the MCP surface.
+    """
+    result = runner.invoke(cli_app, ["deploy", "status", "--json"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    # Envelope shape mirrors ``tool_deploy_status`` exactly:
+    # ``{"ok": true, "deployed": true, ...}`` — the CLI and MCP surfaces
+    # are interchangeable so a consumer's ``jq`` query works against
+    # either.
+    assert payload["ok"] is True
+    assert payload["deployed"] is True
+    assert payload["fly_app_name"] == "demo-abc12"
+    assert payload["url"] == "https://demo-abc12.fly.dev"
+    assert payload["first_deploy_at"] == "2025-01-01T00:00:00Z"
+
+
+def test_deploy_status_json_not_yet_deployed(tmp_path: Path, monkeypatch) -> None:
+    """In a parbaked project that hasn't run ``parbaked init`` yet,
+    ``--json`` must still emit ``{"ok": true, "deployed": false}`` —
+    no error envelope, just the structural answer to "is it deployed?"
+    """
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+    (tmp_path / "parbaked.toml").write_text('app_name = "demo"\n')
+    result = runner.invoke(cli_app, ["deploy", "status", "--json"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload == {"ok": True, "deployed": False}
+
+
+def test_deploy_status_json_strips_ansi(deployed_project: Path) -> None:
+    """``--json`` mode must not emit ANSI escape codes — the whole
+    point is feeding the output to ``jq`` or another parser.
+    """
+    result = runner.invoke(cli_app, ["deploy", "status", "--json"])
+    assert result.exit_code == 0, result.output
+    assert "\x1b[" not in result.stdout
+
+
+def test_deploy_status_json_outside_project_exits_nonzero_with_json_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Outside a parbaked project in ``--json`` mode: stdout must be
+    empty (so ``jq`` doesn't try to parse human prose), stderr carries
+    a JSON error object, exit 1 — mirroring the precedent set by
+    ``users show --json`` for the not-found path (#380) and
+    ``status --json`` for the not-in-a-project path (#383).
+    """
+    monkeypatch.chdir(tmp_path)
+    try:
+        split_runner = CliRunner(mix_stderr=False)
+    except TypeError:
+        split_runner = CliRunner()
+    result = split_runner.invoke(cli_app, ["deploy", "status", "--json"])
+    assert result.exit_code == 1, result.output
+    assert result.stdout == ""
+    # The stderr payload must itself be valid JSON — an agent watching
+    # both streams should be able to ``json.loads`` either.
+    err_payload = json.loads(result.stderr)
+    # Error envelope mirrors the MCP ``tool_deploy_status`` error shape
+    # so a consumer branching on ``payload["ok"]`` works against either
+    # surface — KeyError-on-error would break that contract.
+    assert err_payload["ok"] is False
+    assert "parbaked.toml" in err_payload["error"]
+
+
+def test_deploy_status_human_reports_deployed(deployed_project: Path) -> None:
+    """Default (no ``--json``) output is human-readable rows. The fly
+    app name + url must appear so the operator can copy-paste them.
+    """
+    result = runner.invoke(cli_app, ["deploy", "status"])
+    assert result.exit_code == 0, result.output
+    assert "demo-abc12" in result.output
+    assert "https://demo-abc12.fly.dev" in result.output
+
+
+def test_deploy_no_subcommand_still_invokes_deploy(tmp_path: Path, monkeypatch) -> None:
+    """``parbaked deploy`` (no subcommand) must keep delegating to the
+    underlying ``fly deploy`` orchestration — converting ``deploy`` into
+    a typer group with a ``status`` subcommand must not break the
+    headline verb. The project has no parbaked.toml so the deploy bails
+    early with the friendly "no parbaked.toml" message — exit 1 but
+    via the deploy code path, not click's "missing subcommand" error.
+    """
+    monkeypatch.chdir(tmp_path)
+    # ``ops.deploy`` shells out to ``fly`` after the parbaked.toml
+    # check. Without parbaked.toml the command fails early with our own
+    # friendly message — proving ``parbaked deploy`` still routes
+    # through ``ops.deploy`` and not click's "missing subcommand" path.
+    result = runner.invoke(cli_app, ["deploy"])
+    assert result.exit_code == 1, result.output
+    combined = result.output + (result.stderr if hasattr(result, "stderr") else "")
+    # The deploy code path can fail at one of three pre-flight checks:
+    #   - parbaked.toml missing (local dev with no project)
+    #   - Dockerfile missing (project exists but never deployed)
+    #   - fly not found (CI runners without flyctl installed)
+    # Any of the three proves the deploy command was actually invoked
+    # (vs click's "missing subcommand" error, which is what we're
+    # explicitly testing isn't happening).
+    assert (
+        "parbaked.toml" in combined
+        or "Dockerfile" in combined
+        or "fly not found" in combined
+    ), combined
+
+
+
 # -------------------- --help surface (doc-vs-reality fixes #148) --------------------
 
 
@@ -950,6 +1139,7 @@ def test_no_help_output_leaks_github_issue_numbers() -> None:
         ["admin", "migrate", "--help"],
         ["email", "--help"],
         ["email", "status", "--help"],
+        ["deploy", "status", "--help"],
     ]
     leaks: list[tuple[str, str]] = []
     for argv in targets:

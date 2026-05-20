@@ -45,16 +45,20 @@ def test_top_level_help_lists_new_commands(runner) -> None:
 
 def test_help_command_order(runner) -> None:
     """#150: top-level verbs render in user-journey order — ``new``
-    first, then dev / init / deploy / logs / push-secrets / tunnel /
-    destroy / eject / status, then mcp / version. Typer respects
-    definition order for ``@app.command``-registered functions.
+    first, then dev / init / logs / push-secrets / tunnel / destroy /
+    eject / status, then mcp / version. Typer respects definition order
+    for ``@app.command``-registered functions.
 
     Note: Typer always renders ``app.add_typer(...)`` subcommand groups
     AFTER plain commands (see typer.main.get_group_from_info — commands
-    are added to the dict before sub-groups). So users / admin / email
-    appear at the bottom of --help regardless of registration order.
-    That's still the right UX — the journey-verb section is what the
-    user scans first.
+    are added to the dict before sub-groups). So users / admin / email /
+    deploy appear at the bottom of --help regardless of registration
+    order. ``deploy`` grew a ``status`` subcommand mirroring the MCP
+    ``tool_deploy_status`` (#318), so it's now a typer group too —
+    ``parbaked deploy`` (no args) keeps running the deploy via
+    ``invoke_without_command``. That's still the right UX — the
+    journey-verb section is what the user scans first, and ``deploy``
+    is still discoverable in the group section.
 
     We test the ordering relationships rather than an exact list so new
     additions in the middle don't bring this assertion down."""
@@ -72,11 +76,14 @@ def test_help_command_order(runner) -> None:
 
     # Journey order — earlier in the list = earlier index. ``new`` MUST
     # be first; the other verbs must follow in the documented order.
+    # ``deploy`` was a plain command in pre-#318 layouts, but adding
+    # ``deploy status`` turned it into a typer group — typer always
+    # renders groups after plain commands, so ``deploy`` now lives in
+    # the bottom section alongside users / admin / email.
     expected = [
         "new",
         "dev",
         "init",
-        "deploy",
         "logs",
         "push-secrets",
         "tunnel",
@@ -87,7 +94,10 @@ def test_help_command_order(runner) -> None:
         "version",
         # Subcommand groups always come after plain commands in Typer's
         # output, but their relative order amongst themselves still
-        # matches our registration: users, admin, email.
+        # matches our registration: deploy (the converted-to-group
+        # headline verb) lands first because it's wired in earlier than
+        # users / admin / email.
+        "deploy",
         "users",
         "admin",
         "email",
