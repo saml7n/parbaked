@@ -463,7 +463,13 @@ def eject_cmd(
 
 
 @app.command()
-def status() -> None:
+def status(
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit the same JSON structure the MCP `tool_status` returns.",
+    ),
+) -> None:
     """Print a one-screen summary of the current parbaked project .
 
     Pulls config + deploy state + migration status + secrets presence into
@@ -472,12 +478,44 @@ def status() -> None:
     MCP server's ``email_setup_status`` / ``deploy_status`` tools return,
     so the human read-out matches what the agent sees.
 
+    Default output is human-readable rows. ``--json`` emits the exact
+    dict the MCP ``tool_status`` returns — same field names, same value
+    types — so shell pipelines and agents that don't speak MCP can read
+    parbaked deploy / runtime state structurally. On
+    not-in-a-project ``--json`` writes the same envelope shape the MCP
+    tool does on error (``{"ok": false, "error": "not in a parbaked
+    project (no parbaked.toml)"}``) to stderr with exit 1, keeping
+    stdout empty so ``parbaked status --json | jq`` doesn't parse human
+    prose by accident. ANSI styling is suppressed in JSON mode.
+
     Names of secrets in ``.parbaked.json`` are listed, but values are
     never printed — even partial values give attackers a head start on
     brute-forcing the rest, and admin tooling that prints secrets is
     how secrets leak into shell history / screenshots / pair sessions.
     """
     import json as _json
+
+    if as_json:
+        # Delegate to the canonical MCP tool implementation so the CLI
+        # JSON surface and the MCP tool surface can't drift — same keys,
+        # same value types, byte-for-byte interchangeable. Use ``print``
+        # rather than ``console.print`` so rich's terminal-width
+        # line-wrapping doesn't insert newlines mid-string and break
+        # ``parbaked status --json | jq`` on narrow terminals / CI.
+        from parbaked.mcp.server import tool_status as _tool_status
+
+        payload = _tool_status()
+        if not payload.get("ok"):
+            # Error envelope (``{"ok": false, "error": "..."}``) — same
+            # shape ``tool_status`` returns on missing parbaked.toml,
+            # mirrored to stderr per the precedent set by
+            # ``users show --json`` (#380): error payload to stderr,
+            # stdout empty, exit 1, so a consumer branching on
+            # ``payload["ok"]`` against either surface works.
+            print(_json.dumps(payload), file=sys.stderr)
+            raise typer.Exit(1)
+        print(_json.dumps(payload, indent=2))
+        return
 
     if not Path("parbaked.toml").exists():
         error("No parbaked.toml found. Run `parbaked status` at your project root.")

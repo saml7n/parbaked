@@ -62,6 +62,13 @@ per-issue detail in the lists below.
   ANSI styling is stripped in JSON mode. `parbaked status`,
   `parbaked email setup status`, and `parbaked deploy status` — also
   called out in #318 — stay open for a follow-up.
+- **`--json` output on `parbaked status`** (#318 partial): mirrors the
+  MCP `tool_status` envelope (`{"ok": true, ...}` for success,
+  `{"ok": false, "error": "..."}` to stderr for failure) so shell
+  pipelines and agents that don't speak MCP can read parbaked deploy /
+  runtime state structurally. ANSI styling stripped in JSON mode.
+  `parbaked email setup status` and `parbaked deploy status` from #318
+  stay open for a follow-up.
 
 ### Changed
 - **Starter `models.py` calls out the user-extension pattern inline**
