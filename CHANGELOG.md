@@ -25,8 +25,9 @@ promises a CHANGELOG migration recipe for every breaking change.
   concrete swap recipe — server-side cookie issuance, a
   `current_user_from_cookie` dependency, frontend changes, and the
   CSRF tax that comes with it. Points at the existing
-  `parbaked.security.csrf` module rather than introducing new
-  primitives.
+  `_mint_csrf` / `_check_csrf` / `_set_csrf_cookie` helpers in
+  `src/parbaked/admin.py` (the admin dashboard already uses
+  double-submit cookies) rather than introducing new primitives.
 
 ### Changed
 - **Breaking (`/auth/login`): the `token` alias on `LoginResponse`
