@@ -563,8 +563,9 @@ def test_revoked_admin_token_returns_401(setup) -> None:
     review).
     """
     import jwt as pyjwt
-    from parbaked.admin import _revoke_jti
     from sqlmodel import Session
+
+    from parbaked.admin import _revoke_jti
 
     client, pb = setup
     _seed_pending(pb)
