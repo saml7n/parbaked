@@ -31,6 +31,7 @@ _PARBAKED_TABLES = {
     "users",
     "_parbaked_schema_version",
     "_parbaked_admin_signin_nonce",
+    "_parbaked_admin_revocations",
 }
 
 

@@ -94,3 +94,39 @@ class AdminSigninNonce(SQLModel, table=True):
 
     id: int = Field(default=1, primary_key=True)
     nonce: str = Field(max_length=64)
+
+
+class AdminRevocation(SQLModel, table=True):
+    """Persistent JTI revocation set for admin session JWTs (#424).
+
+    Each row records that a specific admin-session ``jti`` was revoked
+    (via ``POST /auth/admin/logout``) and must not be honoured again
+    even though the token's ``exp`` claim may still be in the future.
+
+    Why persist (and not just hold it in module memory like pre-#424):
+    a parbaked restart (deploy, machine cycle, OS reboot) used to clear
+    the in-memory dict, so a previously-captured cookie could be
+    replayed for up to 12 hours after the legitimate operator logged
+    out. The single-instance contract still holds — this table doesn't
+    add multi-node support, it just makes single-node restart safe.
+
+    GC: rows whose ``exp`` is already in the past are deleted on every
+    ``_is_revoked`` lookup. That keeps the table tiny — bounded by the
+    live-token population (logout rate × 12-hour TTL ceiling), not the
+    cumulative all-time logout count.
+
+    Mirror of the ``_parbaked_admin_signin_nonce`` precedent: kernel-
+    internal table name prefixed with ``_parbaked_`` so it's visually
+    distinct from app-owned tables.
+    """
+
+    __tablename__ = "_parbaked_admin_revocations"
+
+    jti: str = Field(primary_key=True, max_length=64)
+    exp: float = Field(
+        description=(
+            "Unix-epoch seconds; the row is GC'd once ``exp`` has passed "
+            "because any cookie with this jti would already fail JWT exp "
+            "validation by then."
+        ),
+    )

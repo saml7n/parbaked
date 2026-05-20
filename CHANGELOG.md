@@ -29,6 +29,16 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+- **Admin JTI revocations now persist across process restarts**
+  (#424): the logout-revocation set lived in module-local memory,
+  so a parbaked restart (deploy, machine cycle, OS reboot) cleared
+  it — a previously-stolen cookie became valid again for up to 12
+  hours after the legitimate operator's logout. Now mirrors the
+  `_parbaked_admin_signin_nonce` precedent: revocations land in a
+  new `_parbaked_admin_revocations` SQLite table, GC'd on every
+  lookup once `exp` has passed. Same sub-millisecond lookup cost
+  on the per-request hot path.
+
 ### Fixed
 - **Non-finite floats in `/auth/*` JSON bodies return 422 instead of
   500** (#430, same class as #414): a payload like `{"name": NaN, ...}`
