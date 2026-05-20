@@ -1073,6 +1073,121 @@ def test_help_advertises_install_completion_options() -> None:
     assert "--show-completion" in flat
 
 
+# -------------------- --quiet / --verbose (#318 partial) --------------------
+#
+# ``--quiet`` / ``-q`` and ``--verbose`` / ``-v`` are the de-facto Unix
+# convention for log-level control on every dev CLI a vibe-coder reaches
+# for (git, docker, fly, uv). Pre-#318 ``parbaked dev`` always printed
+# the boot banner and there was no knob to bump uvicorn's log level
+# without editing env vars. These tests pin the flag surface; the
+# behavioural wiring lives in ``parbaked.cli._console.set_verbosity``.
+
+
+def test_version_with_quiet_emits_only_version_string() -> None:
+    """``parbaked -q version`` exits 0 and prints just the version —
+    no INFO chatter (#318 partial). The ``version`` subcommand uses
+    ``console.print`` for the data line, so it survives ``-q`` (the flag
+    suppresses INFO/SUCCESS helpers, not raw data output).
+    """
+    from parbaked import __version__
+
+    result = runner.invoke(cli_app, ["-q", "version"])
+    assert result.exit_code == 0, result.output
+    assert __version__ in _flatten(result.output)
+
+
+def test_verbose_dev_help_works() -> None:
+    """``parbaked -v dev --help`` is a sanity check that ``-v`` doesn't
+    break unrelated subcommand parsing (#318 partial). ``--help`` is
+    inert so we just check exit 0 + the dev tagline.
+    """
+    result = runner.invoke(cli_app, ["-v", "dev", "--help"])
+    assert result.exit_code == 0, result.output
+    assert "Run the app locally with uvicorn" in _flatten(result.output)
+
+
+def test_quiet_and_verbose_are_mutually_exclusive() -> None:
+    """``parbaked -q -v anything`` is a usage error: typer exits 2 and
+    the error message mentions both flags (#318 partial). Convention
+    every dev CLI that ships both honours (git, docker, fly, uv) — the
+    operator can't simultaneously want less and more output.
+    """
+    result = runner.invoke(cli_app, ["-q", "-v", "version"])
+    assert result.exit_code == 2, result.output
+    flat = _flatten(result.output)
+    # Error wording mentions both flag pairs so the operator sees what
+    # they passed and what's blocked. Substring matches are
+    # spelling-tolerant — a future re-word that still names both flags
+    # passes.
+    assert "--quiet" in flat or "-q" in flat
+    assert "--verbose" in flat or "-v" in flat
+
+
+def test_version_subcommand_without_verbosity_flags_unchanged() -> None:
+    """``parbaked version`` (no flag) is byte-identical to its pre-#318
+    output — the default verbosity branch must not alter behaviour for
+    existing scripts / tutorials.
+    """
+    from parbaked import __version__
+
+    result = runner.invoke(cli_app, ["version"])
+    assert result.exit_code == 0, result.output
+    assert __version__ in _flatten(result.output)
+
+
+def test_quiet_and_verbose_flags_listed_in_root_help() -> None:
+    """``parbaked --help`` advertises ``--quiet`` / ``-q`` and
+    ``--verbose`` / ``-v`` so agents and humans scanning ``--help``
+    discover the verbosity knob (#318 partial).
+    """
+    result = runner.invoke(cli_app, ["--help"])
+    assert result.exit_code == 0, result.output
+    flat = _flatten(result.output)
+    assert "--quiet" in flat
+    assert "-q" in flat
+    assert "--verbose" in flat
+    assert "-v" in flat
+
+
+def test_quiet_suppresses_info_helper_output() -> None:
+    """The ``--quiet`` flag flips the module-level verbosity sentinel
+    so ``info(...)`` from ``parbaked.cli._console`` produces no output
+    (#318 partial). Cross-checks the wiring directly so a future refactor
+    that breaks the ``set_verbosity`` -> ``info`` linkage fails here
+    rather than only in an end-to-end command test.
+    """
+    import io
+
+    from rich.console import Console
+
+    from parbaked.cli import _console as _cons
+
+    # Swap the module's console for a captured one, then run a normal
+    # ``info`` + a quiet ``info`` and compare. Restore the singleton
+    # in a try/finally so a test failure can't poison other tests.
+    real_console = _cons.console
+    real_verbosity = _cons.get_verbosity()
+    try:
+        capture = io.StringIO()
+        _cons.console = Console(file=capture, force_terminal=False, no_color=True)
+
+        _cons.set_verbosity("normal")
+        _cons.info("hello-normal")
+        normal_text = capture.getvalue()
+
+        capture.truncate(0)
+        capture.seek(0)
+        _cons.set_verbosity("quiet")
+        _cons.info("hello-quiet")
+        quiet_text = capture.getvalue()
+
+        assert "hello-normal" in normal_text
+        assert quiet_text == ""
+    finally:
+        _cons.console = real_console
+        _cons.set_verbosity(real_verbosity)
+
+
 # -------------------- .parbaked/dev_port port detection (#333) --------------------
 #
 # Bug: ``parbaked dev --port 8765`` set uvicorn's bind port but

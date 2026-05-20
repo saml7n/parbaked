@@ -10,6 +10,13 @@ promises a CHANGELOG migration recipe for every breaking change.
 ## [Unreleased]
 
 ### Added
+- **`--quiet/-q` and `--verbose/-v` global CLI flags** (#318 partial):
+  the de-facto Unix convention for log-level control on every CLI
+  (git, docker, fly, uv) now works on parbaked too. `-q` suppresses
+  INFO-level output; `-v` enables DEBUG-level. Mutually exclusive.
+  Default verbosity unchanged. Closes the last surgical item under
+  #318 — only the `-o` on `eject` follow-up (already done) and the
+  empty-list-to-stderr cosmetic stay open.
 
 ### Changed
 
