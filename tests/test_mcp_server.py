@@ -159,17 +159,66 @@ def test_add_route_refuses_overwrite(tmp_path: Path) -> None:
     assert result["ok"] is False
 
 
-def test_add_route_overwrite_error_mentions_user_path_not_filename(
-    tmp_path: Path,
-) -> None:
-    """#156: the root route collision used to leak ``routes/index.py``.
-    The error message should echo the path the caller supplied instead."""
+def test_add_route_rejects_root_path(tmp_path: Path) -> None:
+    """#416: ``add_route("/")`` used to write ``routes/index.py`` with
+    a ``@router.get("")`` body that crashed the next ``parbaked dev``
+    boot ("Prefix and path cannot be both empty"). The autoloader has
+    no slot for the root path — point the agent at ``web/index.html``
+    instead and don't touch the filesystem.
+
+    Subsumes the #156 "error message must echo the user's path, not
+    leak ``routes/index.py``" assertion — the message still mentions
+    ``'/'`` and never the internal filename.
+    """
     (tmp_path / "parbaked.toml").write_text("")
-    mcp.tool_add_route("/")
     result = mcp.tool_add_route("/")
     assert result["ok"] is False
+    # Error must mention the offending path and the SPA-fallback
+    # alternative so the agent knows where to go next.
     assert "'/'" in result["error"]
+    assert "web/index.html" in result["error"]
+    # No file written.
+    assert not (tmp_path / "routes" / "index.py").exists()
+    # And the leaked-filename failure mode (#156) stays fixed.
     assert "routes/index.py" not in result["error"]
+
+
+def test_add_route_rejects_collapsing_paths(tmp_path: Path) -> None:
+    """``//`` / ``///`` collapse to empty parts the same way ``/`` does
+    — same root-path rejection branch (#416)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    for path in ("//", "///"):
+        result = mcp.tool_add_route(path)
+        assert result["ok"] is False, path
+        assert "web/index.html" in result["error"], path
+    # The rejection branch never touches the filesystem, so routes/
+    # either doesn't exist or is empty.
+    routes = tmp_path / "routes"
+    assert not routes.exists() or not any(routes.iterdir())
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "/?bad",
+        "/foo bar",
+        "/foo.bar",
+        "/123",  # leading digit — not a valid identifier
+        "/class",  # reserved keyword
+        "/foo/bar baz",  # bad segment buried deeper
+    ],
+)
+def test_add_route_rejects_non_identifier_segments(
+    tmp_path: Path, bad_path: str
+) -> None:
+    """The autoloader derives module names from path segments; segments
+    that aren't valid Python identifiers leave a file on disk that
+    ``parbaked dev`` then refuses to import. Reject up-front so a
+    typo doesn't crash boot (#416)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route(bad_path)
+    assert result["ok"] is False, bad_path
+    assert "identifier" in result["error"], bad_path
 
 
 def test_add_route_nested_path(tmp_path: Path) -> None:
@@ -183,6 +232,31 @@ def test_add_route_rejects_unknown_http_method(tmp_path: Path) -> None:
     (tmp_path / "parbaked.toml").write_text("")
     result = mcp.tool_add_route("/foo", http_method="OPTIONS")
     assert result["ok"] is False
+
+
+def test_add_route_then_autoloader_mounts_without_crashing(tmp_path: Path) -> None:
+    """End-to-end smoke check (#416): after a successful add_route
+    call, the runtime's autoloader can mount the generated file
+    without raising the FastAPI "both empty" error. Pins that the
+    happy-path output is still importable + mountable, not just that
+    the rejection branches fire."""
+    from fastapi import FastAPI
+
+    from parbaked.runtime import _discover_routes
+
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route("/api/foo")
+    assert result["ok"] is True
+
+    app = FastAPI()
+    # No prior parbaked-owned paths means no collision check to fail —
+    # we're only after the "can FastAPI accept this router?" signal.
+    count, _ = _discover_routes(app, tmp_path / "routes")
+    assert count == 1
+    # And the route surfaces at the expected path.
+    assert any(
+        getattr(r, "path", None) == "/api/foo" for r in app.routes
+    ), [getattr(r, "path", None) for r in app.routes]
 
 
 # -------------------- add_route (#151: path traversal) --------------------
