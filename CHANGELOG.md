@@ -39,6 +39,13 @@ promises a CHANGELOG migration recipe for every breaking change.
   with a clear error pointing the operator at manual cleanup. No more
   silent data loss from a wrong-tool moment.
 
+- **`parbaked --install-completion` / `--show-completion` auto-detect
+  shell from `$SHELL`** (#392): the flags shipped in #376 leaked
+  typer's internal `None` value when `$SHELL` couldn't be mapped to a
+  canonical key (e.g. `/bin/zsh` vs. `zsh`). Now they basename
+  `$SHELL` and map to bash/zsh/fish/powershell; if auto-detect fails,
+  the error message points the user at the explicit
+  `parbaked completions <shell>` subcommand added in #381.
 - **`--quiet/-q` + `--verbose/-v` now fully propagate to long-running
   commands** (#387, fix for #384 regression): the flags shipped in
   v1.3.1a2 muted the parbaked CLI's own `info()` helpers but didn't

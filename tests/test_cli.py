@@ -1359,6 +1359,137 @@ def test_help_advertises_install_completion_options() -> None:
     assert "--show-completion" in flat
 
 
+# -------------------- --install/show-completion $SHELL auto-detect (#392) --------------------
+#
+# v1.3.1a2 wired ``add_completion=True`` on the root Typer (#376), which
+# delegated shell detection to typer's bundled ``shellingham`` path. On
+# many real environments shellingham can't see the parent shell (CI,
+# sandboxed subprocesses, ``uv tool run``, nested invocations) and
+# silently returns ``None`` — so ``parbaked --install-completion``
+# would print the infamous ``Shell None is not supported.`` and exit 1
+# with no actionable hint. #392 replaces typer's detection with a
+# ``$SHELL``-basename lookup: ``/bin/zsh`` → ``zsh``,
+# ``/usr/local/bin/fish`` → ``fish``. Unrecognised / missing ``$SHELL``
+# now prints a friendly error pointing at the dedicated
+# ``parbaked completions <shell>`` subcommand instead of leaking the
+# internal ``None`` value.
+
+
+def test_show_completion_auto_detects_zsh_from_shell_env(monkeypatch) -> None:
+    """``parbaked --show-completion`` with ``$SHELL=/bin/zsh`` prints
+    the zsh completion script and exits 0 (#392). Pins the basename
+    parse: ``/bin/zsh`` must canonicalise to ``zsh``."""
+    monkeypatch.setenv("SHELL", "/bin/zsh")
+    result = runner.invoke(cli_app, ["--show-completion"])
+    assert result.exit_code == 0, result.output
+    # ``#compdef parbaked`` is the zsh-specific marker in typer's
+    # template — same assertion the ``parbaked completions zsh`` test
+    # uses, so the auto-detect path and the explicit-shell path stay
+    # in lockstep.
+    assert "#compdef parbaked" in result.output
+    assert "_PARBAKED_COMPLETE" in result.output
+
+
+def test_show_completion_auto_detects_fish_from_full_path(monkeypatch) -> None:
+    """``parbaked --show-completion`` with
+    ``$SHELL=/usr/local/bin/fish`` (homebrew fish location on macOS)
+    prints the fish completion script (#392). Pins that basename
+    extraction handles deep paths, not just ``/bin/<shell>``."""
+    monkeypatch.setenv("SHELL", "/usr/local/bin/fish")
+    result = runner.invoke(cli_app, ["--show-completion"])
+    assert result.exit_code == 0, result.output
+    assert "_PARBAKED_COMPLETE" in result.output
+    # ``complete`` is the fish-completion built-in that typer's
+    # template emits; combined with the env-var marker above, this
+    # uniquely identifies the fish script.
+    assert "complete" in result.output
+
+
+def test_show_completion_auto_detects_bash(monkeypatch) -> None:
+    """``parbaked --show-completion`` with ``$SHELL=/bin/bash`` prints
+    the bash completion script (#392)."""
+    monkeypatch.setenv("SHELL", "/bin/bash")
+    result = runner.invoke(cli_app, ["--show-completion"])
+    assert result.exit_code == 0, result.output
+    assert "_parbaked_completion" in result.output
+    assert "complete -o default -F _parbaked_completion parbaked" in result.output
+
+
+def test_show_completion_unset_shell_prints_friendly_error(monkeypatch) -> None:
+    """``parbaked --show-completion`` with ``$SHELL`` unset exits 1
+    with a friendly error pointing at ``parbaked completions <shell>``
+    — instead of leaking typer's ``Shell None is not supported`` (the
+    #392 bug)."""
+    monkeypatch.delenv("SHELL", raising=False)
+    result = runner.invoke(cli_app, ["--show-completion"])
+    assert result.exit_code == 1, result.output
+    # The error must mention the explicit-shell escape hatch AND list
+    # every supported shell, so the user can fix the typo without
+    # re-reading the manpage. We never want to print the literal
+    # string "None" — that's the #392 regression itself.
+    combined = result.output + (result.stderr if result.stderr_bytes else "")
+    assert "None" not in combined, combined
+    assert "parbaked completions" in combined
+    for valid in ("bash", "zsh", "fish", "powershell"):
+        assert valid in combined, f"missing valid shell {valid!r} in error: {combined!r}"
+
+
+def test_show_completion_unsupported_shell_prints_friendly_error(monkeypatch) -> None:
+    """``parbaked --show-completion`` with ``$SHELL=/bin/csh`` (a
+    shell typer's renderer doesn't support) exits 1 with the same
+    friendly error as the unset case — not the leaky ``Shell None is
+    not supported`` (#392). csh / tcsh / ksh / nushell all land here."""
+    monkeypatch.setenv("SHELL", "/bin/csh")
+    result = runner.invoke(cli_app, ["--show-completion"])
+    assert result.exit_code == 1, result.output
+    combined = result.output + (result.stderr if result.stderr_bytes else "")
+    assert "None" not in combined, combined
+    assert "parbaked completions" in combined
+    # The supported-shell list must surface so the operator knows
+    # what canonical name to feed ``parbaked completions``.
+    for valid in ("bash", "zsh", "fish", "powershell"):
+        assert valid in combined, f"missing valid shell {valid!r} in error: {combined!r}"
+
+
+def test_install_completion_auto_detects_shell(monkeypatch, tmp_path) -> None:
+    """``parbaked --install-completion`` with ``$SHELL=/bin/zsh``
+    installs the zsh completion script into a discoverable
+    rc-file-adjacent location and exits 0 (#392). Uses a tmp ``$HOME``
+    so the test doesn't touch the developer's real dotfiles.
+
+    The exact file path is typer's concern — we just assert
+    (a) something got written under ``$HOME``, and (b) the success
+    banner identifies the shell, so a future typer refactor that
+    moves the install location doesn't false-fail this test."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("SHELL", "/bin/zsh")
+    result = runner.invoke(cli_app, ["--install-completion"])
+    assert result.exit_code == 0, result.output
+    assert "zsh" in result.output
+    # ``installed in`` is the human-readable confirmation typer emits
+    # — pinning the substring guards against silent regressions to
+    # ``Shell None is not supported`` (the #392 bug).
+    assert "installed in" in result.output
+    # At least one file under the tmp HOME — exact path is typer's
+    # decision but ``--install-completion`` MUST actually write
+    # somewhere, otherwise the success banner is a lie.
+    written = list(tmp_path.rglob("*"))
+    assert written, f"--install-completion didn't write anything under {tmp_path}"
+
+
+def test_install_completion_unset_shell_prints_friendly_error(monkeypatch) -> None:
+    """``parbaked --install-completion`` with ``$SHELL`` unset exits
+    1 with the same friendly error as ``--show-completion`` — both
+    flags must fail equivalently, otherwise users hit the #392 bug
+    from a different angle."""
+    monkeypatch.delenv("SHELL", raising=False)
+    result = runner.invoke(cli_app, ["--install-completion"])
+    assert result.exit_code == 1, result.output
+    combined = result.output + (result.stderr if result.stderr_bytes else "")
+    assert "None" not in combined, combined
+    assert "parbaked completions" in combined
+
+
 # -------------------- --quiet / --verbose (#318 partial) --------------------
 #
 # ``--quiet`` / ``-q`` and ``--verbose`` / ``-v`` are the de-facto Unix
