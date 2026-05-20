@@ -22,8 +22,13 @@ promises a CHANGELOG migration recipe for every breaking change.
   consumers who need HttpOnly cookie auth instead of the default
   JWT-in-localStorage. Documents the trade-off (why localStorage is
   the default for PoCs), the checklist for switching, and the
-  concrete swap recipe — server-side cookie issuance, a
-  `current_user_from_cookie` dependency, frontend changes, and the
+  concrete swap recipe — a Starlette middleware that intercepts the
+  kernel's `/auth/login` response and re-emits the JWT as an
+  HttpOnly cookie (the `/auth/*` subtree is reserved, so a
+  `routes/` file can't shadow the login endpoint), a
+  `current_user_from_cookie` dependency that mirrors the kernel's
+  `revoked_at` check (admin reject + password reset are core
+  features, the check is not optional), frontend changes, and the
   CSRF tax that comes with it. Points at the existing
   `_mint_csrf` / `_check_csrf` / `_set_csrf_cookie` helpers in
   `src/parbaked/admin.py` (the admin dashboard already uses
