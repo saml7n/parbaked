@@ -1196,8 +1196,28 @@ def _argv_check_verbosity_mutex() -> None:
     except ValueError:
         end = len(argv)
     head = argv[:end]
-    has_q = any(a in ("-q", "--quiet") for a in head)
-    has_v = any(a in ("-v", "--verbose") for a in head)
+    has_q = False
+    has_v = False
+    for token in head:
+        if token in ("--quiet", "-q"):
+            has_q = True
+        elif token in ("--verbose", "-v"):
+            has_v = True
+        elif (
+            len(token) >= 2
+            and token.startswith("-")
+            and not token.startswith("--")
+        ):
+            # Combined short flags (Devin caught — #401 review): click
+            # parses ``-qv`` as ``-q -v``, but as a single argv token
+            # neither equality check above matches. Scan the
+            # character set so ``-qv`` / ``-vq`` / ``-qvh`` trip the
+            # mutex like the spaced form. Skip the leading ``-``.
+            chars = set(token[1:])
+            if "q" in chars:
+                has_q = True
+            if "v" in chars:
+                has_v = True
     if has_q and has_v:
         # Match typer's ``BadParameter`` user-visible shape (``Error:
         # ...\n`` on stderr, exit 2) so the behaviour is byte-identical

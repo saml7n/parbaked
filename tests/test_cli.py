@@ -1617,6 +1617,30 @@ def test_argv_mutex_helper_passes_when_only_verbose(monkeypatch) -> None:
     cli_main._argv_check_verbosity_mutex()  # no exception expected
 
 
+def test_argv_mutex_helper_catches_combined_short_flags(monkeypatch, capsys) -> None:
+    """Combined short flags (``-qv``, ``-vq``, ``-qvh``) trigger the mutex
+    (Devin caught — #401 review). Click parses a single argv token
+    ``-qv`` as ``-q -v``, so the equality-check scan over argv tokens
+    misses it. The helper now scans the character set of any short-flag
+    cluster.
+    """
+    import sys as _sys
+
+    from parbaked.cli import main as cli_main
+
+    for combined in ("-qv", "-vq", "-qvh", "-hqv"):
+        monkeypatch.setattr(_sys, "argv", ["parbaked", combined, "--version"])
+        with pytest.raises(SystemExit) as exc:
+            cli_main._argv_check_verbosity_mutex()
+        assert exc.value.code == 2, combined
+        err = capsys.readouterr().err
+        assert "mutually exclusive" in err, (combined, err)
+
+    # ``-qh`` (only quiet + help) → no exception.
+    monkeypatch.setattr(_sys, "argv", ["parbaked", "-qh"])
+    cli_main._argv_check_verbosity_mutex()
+
+
 def test_argv_mutex_helper_honours_double_dash_separator(monkeypatch) -> None:
     """Tokens after the POSIX ``--`` separator are positional values,
     not options, so the helper must not scan them (#401). Without this
