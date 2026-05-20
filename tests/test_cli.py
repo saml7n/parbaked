@@ -1066,7 +1066,18 @@ def test_deploy_no_subcommand_still_invokes_deploy(tmp_path: Path, monkeypatch) 
     result = runner.invoke(cli_app, ["deploy"])
     assert result.exit_code == 1, result.output
     combined = result.output + (result.stderr if hasattr(result, "stderr") else "")
-    assert "parbaked.toml" in combined or "Dockerfile" in combined
+    # The deploy code path can fail at one of three pre-flight checks:
+    #   - parbaked.toml missing (local dev with no project)
+    #   - Dockerfile missing (project exists but never deployed)
+    #   - fly not found (CI runners without flyctl installed)
+    # Any of the three proves the deploy command was actually invoked
+    # (vs click's "missing subcommand" error, which is what we're
+    # explicitly testing isn't happening).
+    assert (
+        "parbaked.toml" in combined
+        or "Dockerfile" in combined
+        or "fly not found" in combined
+    ), combined
 
 
 
