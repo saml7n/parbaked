@@ -18,6 +18,26 @@ promises a CHANGELOG migration recipe for every breaking change.
   default `[checks]` block can point at it. The route uses
   `SELECT 1` — sub-millisecond on SQLite, no schema dependencies.
 
+- **AGENTS.md "Cookie-session escape hatch" recipe** (#420): for
+  consumers who need HttpOnly cookie auth instead of the default
+  JWT-in-localStorage. Documents the trade-off (why localStorage is
+  the default for PoCs), the checklist for switching, and the
+  concrete swap recipe — two Starlette middlewares on top of the
+  existing kernel auth: `CookieIssuingMiddleware` intercepts the
+  `/auth/login` response and re-emits the JWT as an HttpOnly
+  cookie (the `/auth/*` subtree is reserved, so a `routes/` file
+  can't shadow the login endpoint), and `CookieToBearerMiddleware`
+  copies the cookie into `Authorization: Bearer …` on inbound
+  requests so the kernel's existing `current_user` dependency
+  works without changes — no custom dep, no JWT-decode
+  duplication, the kernel's secret loading and `revoked_at` /
+  401-vs-403 logic stays in one place. Frontend changes and the
+  CSRF tax that comes with it are covered, pointing at the
+  existing `_mint_csrf` / `_check_csrf` / `_set_csrf_cookie`
+  helpers in `src/parbaked/admin.py` (the admin dashboard already
+  uses double-submit cookies) rather than introducing new
+  primitives.
+
 ### Changed
 - **Breaking (`/auth/login`): the `token` alias on `LoginResponse`
   is removed** (#369): v1.3.0a7's OAuth2-shaped response (#358)

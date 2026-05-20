@@ -15,6 +15,8 @@ parbaked is for **invite-only Python apps with a small known audience**. Specifi
 
 If the app you're building is none of those, parbaked is probably for you. If it's one of them, save yourself the migration cost and pick a different tool.
 
+For tighter session-token protection than the default JWT-in-`localStorage` shape (apps with sensitive operations, user-uploaded rich content, or compliance review): see [Cookie sessions (advanced)](#cookie-sessions-advanced) for the swap recipe.
+
 ## The kernel mental model
 
 There is **one** way to use parbaked:
@@ -521,6 +523,153 @@ The following are **stable for tests** but **not** part of the application publi
 | `load_config()` returns a **mutable** `ParbakedConfig` | `parbaked.cli._db` | After construction, `load_config()` writes auto-generated secrets back onto the returned `ParbakedConfig` (`config.jwt_secret = stored["jwt_secret"]`) so the CLI subcommands see the same secrets the running app uses. Mutating a pydantic-settings object after construction is non-obvious; this pattern is intentional and the CLI subcommands depend on it. Don't refactor it away without auditing every `cli/` consumer. |
 
 If `parbaked.testing` ever lands (issue #232 option (b) — a proper test-helper module), this section retires. Until then, tests reach into these paths and that's by design.
+
+## Cookie sessions (advanced)
+
+parbaked's default session shape is **JWT in `localStorage`, sent as `Authorization: Bearer <token>`**. The starter's `web/index.html` does `localStorage.setItem('parbaked_token', …)` after `/auth/login` and adds the header on every fetch. That's the simplest workable thing — no CORS gymnastics, no double-submit cookie, no SameSite decisions — and matches what every static-served SPA tutorial assumes. For the PoC / internal-tool / agent-built-utility tier parbaked targets, it's the right default.
+
+The trade-off: any XSS gets the JWT. `document.cookie` with `HttpOnly` is unreadable from JS; `localStorage` is not. Issue #171 flagged this; Lovable's April 2026 incident demonstrated it in production. If your threat model warrants `HttpOnly` cookie sessions, this section is the copy-pasteable recipe. **parbaked won't ship cookie-sessions as a config flag** — the right shape (CSRF strategy, SameSite policy, refresh-token rotation) depends on your frontend and threat model, and we don't make that decision for you. Same posture as the `EmailTransport` protocol: the framework owns the contract, the consumer owns the implementation.
+
+### When to switch
+
+Cookie-sessions are worth the friction when any of these hold:
+
+- The app handles user-uploaded HTML, Markdown, or rich content — anywhere an XSS bug would land third-party content in your DOM.
+- Sensitive operations (financial, healthcare, multi-user data with strong isolation requirements) are gated by the session token, where an XSS bug would be catastrophic rather than embarrassing.
+- A compliance / security review requires `HttpOnly` session storage.
+- You can't audit every npm dep that touches the DOM, and the dependency surface is large enough that an XSS in any one of them would compromise sessions.
+
+If none of the above, the default is fine. Don't pay the CSRF tax for a threat that isn't yours.
+
+### The swap recipe
+
+**1. Server side — issue the cookie via middleware.** You can't shadow `/auth/login` from a `routes/` file: parbaked's discovery converts `routes/auth_cookie.py` to the prefix `/auth_cookie` (so the route would mount at `/auth_cookie/auth/login`), and the collision detector (`_collides_with_parbaked` in `src/parbaked/runtime.py`) reserves the entire `/auth/*` subtree so no user route can land there. Use **middleware** instead — intercept the kernel's `/auth/login` response, extract the JWT, and re-emit it as an `HttpOnly` cookie. The JWT body is unchanged; only the transport differs.
+
+```python
+# routes/_cookie_middleware.py
+import json
+from fastapi import Request
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import Response
+
+class CookieIssuingMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        response = await call_next(request)
+        if request.url.path == "/auth/login" and response.status_code == 200:
+            body = b""
+            async for chunk in response.body_iterator:
+                body += chunk
+            payload = json.loads(body)
+            response = Response(
+                content=body,
+                status_code=200,
+                media_type="application/json",
+            )
+            response.set_cookie(
+                key="parbaked_session",
+                value=payload["access_token"],
+                httponly=True,
+                secure=True,         # required in production; flip off only for localhost
+                samesite="lax",      # "strict" if you don't need cross-site magic links
+                max_age=payload["expires_in"],
+            )
+        return response
+```
+
+Register it by wrapping `create_app` in an `asgi.py` (or `wsgi.py`) at your project root — `parbaked.toml`'s `hooks.py` only auto-discovers user-lifecycle callables (`on_signup` / `on_verify` / `on_approve` / `on_reject` / `on_delete`), not middleware, so the wiring lives one level up:
+
+```python
+# asgi.py — point your ASGI server / `parbaked dev`'s factory here
+from parbaked.runtime import create_app
+from routes._cookie_middleware import CookieIssuingMiddleware
+
+app = create_app()
+app.add_middleware(CookieIssuingMiddleware)
+```
+
+This leaves the JWT in the response body as well, so any Bearer-token client (CLI, API integration) still works — but the SPA can ignore the body and rely on the cookie. If you want the body stripped, replace `content=body` with `content=b'{"ok":true}'` and adjust the JSON. The kernel's `/auth/login` stays the primary login surface; nothing about the existing starter's POST URL changes.
+
+**2. Server side — bridge the cookie to a Bearer header.** No custom dependency needed. The kernel's `current_user` (from `parbaked`) already decodes the JWT with the right secret (loaded from `.parbaked.json` in dev or `$PARBAKED_JWT_SECRET` in prod), checks `revoked_at`, and returns 401 vs 403 correctly. The recipe just needs to make `current_user` see the cookie. Add a one-way middleware that copies `parbaked_session` into `Authorization: Bearer …` before route dispatch:
+
+```python
+# routes/_cookie_middleware.py — add alongside CookieIssuingMiddleware
+from starlette.middleware.base import BaseHTTPMiddleware
+
+class CookieToBearerMiddleware(BaseHTTPMiddleware):
+    """Copy the ``parbaked_session`` cookie into the
+    ``Authorization: Bearer`` header so the kernel's existing
+    ``current_user`` dependency works without changes. Only fires
+    when the header isn't already set — Bearer-token API clients
+    (CLI, integration scripts) keep working unchanged.
+    """
+    async def dispatch(self, request, call_next):
+        cookie = request.cookies.get("parbaked_session")
+        if cookie and b"authorization" not in dict(request.scope["headers"]):
+            # Starlette exposes ``scope["headers"]`` as a mutable list
+            # of (name, value) byte-tuples; append rather than rebuild.
+            request.scope["headers"].append(
+                (b"authorization", f"Bearer {cookie}".encode())
+            )
+        return await call_next(request)
+```
+
+Register it alongside the issuing middleware in `asgi.py`:
+
+```python
+# asgi.py
+from parbaked.runtime import create_app
+from routes._cookie_middleware import (
+    CookieIssuingMiddleware,
+    CookieToBearerMiddleware,
+)
+
+app = create_app()
+app.add_middleware(CookieIssuingMiddleware)   # sets the cookie on /auth/login response
+app.add_middleware(CookieToBearerMiddleware)  # copies cookie to header for inbound requests
+```
+
+Routes use the existing `current_user` from `parbaked` — no changes:
+
+```python
+# routes/api.py
+from fastapi import APIRouter, Depends
+from parbaked import current_user
+
+router = APIRouter()
+
+@router.get("/me")
+def me(user = Depends(current_user)):
+    return {"email": user.email}
+```
+
+The bridge is one-way (cookie → header) and only fires when no `Authorization` header is already present, so Bearer-token API clients keep working unchanged. The kernel's `current_user` then does the rest — JWT decode with the configured secret, `revoked_at` check (admin reject + password reset both bump it), 401 for missing / invalid / revoked tokens, 403 for "token is fine, account isn't active yet". The starter's anon / pending / me state machine keeps working because the kernel's status-code distinction is preserved.
+
+**3. Client side — drop the header, the cookie rides along.** In `web/index.html`, remove the `localStorage.setItem('parbaked_token', …)` after login and drop `Authorization: Bearer …` from every fetch. Add `credentials: 'include'` if your frontend is served from a different origin than the API (same-origin deployments don't need it).
+
+```js
+// before
+const r = await fetch('/auth/me', { headers: { Authorization: 'Bearer ' + token } });
+// after
+const r = await fetch('/auth/me', { credentials: 'same-origin' });
+```
+
+**4. CSRF tax — required for any state-changing endpoint.** Cookies auto-attach, so any `POST` / `PUT` / `DELETE` is now CSRF-reachable from a third-party page. Use the double-submit pattern the admin dashboard already uses: see `_mint_csrf` / `_check_csrf` / `_set_csrf_cookie` in `src/parbaked/admin.py` for the working implementation. Mint a token on first response, set it as a non-`HttpOnly` cookie, require the SPA to echo it back as an `X-CSRF-Token` header (or a `_csrf` form field), and `secrets.compare_digest` the two on the server. `SameSite=Lax` blocks the common cross-site-form-POST vector but does **not** cover same-site iframes or fetch-with-credentials from a compromised subdomain — the double-submit token is the belt to SameSite's braces.
+
+### Trade-offs you're accepting
+
+- **CORS gets harder.** `credentials: 'include'` everywhere, no wildcard `Access-Control-Allow-Origin`, every origin you serve from has to be enumerated.
+- **CSRF tokens have to be threaded through every form / fetch.** Every state-changing endpoint, every consumer route, no exceptions.
+- **`SameSite=Lax` breaks magic links served from a different origin.** Email-clicked verify / approve / reset links land on the same origin in parbaked's default setup, so this is usually fine — but if you serve magic links from a different domain (custom email-tracking subdomain, etc.) you'll need `SameSite=None; Secure` and accept that the cross-site default is now open.
+- **Refresh-token rotation isn't free.** Cookie sessions with long `Max-Age` widen the window an exfiltrated cookie is usable; short `Max-Age` means you need a refresh flow. parbaked doesn't ship one.
+
+You're trading XSS impact for development friction. Most apps don't make that trade well — that's why it's not the default.
+
+### What doesn't change
+
+- The JWT itself — same `sub` / `iat` / `exp` claims, same HS256 algorithm, same `PARBAKED_JWT_SECRET`. See [`docs/data-format-guarantees.md`](docs/data-format-guarantees.md#session-tokens).
+- The `users` table, user-extension tables, the audit-event JSON shape.
+- The `parbaked eject` contract — the export still works, the JWT is still validatable by any RFC 7519 library.
+- Magic-link flows (verify-email, approval, password reset) — they're already cookie-less single-use tokens with their own `aud` claim.
 
 ## Things to NOT do
 

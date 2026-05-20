@@ -57,6 +57,8 @@ A `current_user`-protected request rejects a JWT when:
 
 You can validate any parbaked session JWT externally with the public claim format and the shared secret — there's nothing parbaked-specific in the structure.
 
+The default starter stores the JWT in browser `localStorage` and sends it as `Authorization: Bearer <token>`. Consumers who want `HttpOnly` cookie sessions instead (XSS-resistant transport, CSRF tax in exchange) can swap to a cookie-based shape without changing the JWT body — see [Cookie sessions (advanced)](../AGENTS.md#cookie-sessions-advanced) in AGENTS.md for the recipe.
+
 ## Users table
 
 The `users` table is part of parbaked's public API.
