@@ -39,6 +39,21 @@ promises a CHANGELOG migration recipe for every breaking change.
   `parbaked.runtime` logger level. Symmetric `--log-level=debug` +
   DEBUG logger on `--verbose`. `parbaked logs` and `parbaked tunnel`
   honour the same quieting where they have their own wrapper output.
+- **`parbaked version --json`** (#393 part 2): mirrors the JSON
+  envelope pattern from `parbaked status --json` (#383) / `email
+  setup status --json` (#385) / `deploy status --json` (#385) —
+  emits `{"ok": true, "parbaked_version": "...", "python_version":
+  "...", "install_path": "..."}` for shell pipelines and CI / agent
+  consumers that want to verify the install structurally rather than
+  parsing the human-readable `parbaked --version` string.
+- **`parbaked new -leading-hyphen` now emits a clear rules-cite**
+  (#393 part 3): typer/click parsed the leading-hyphen token as the
+  short flag `-l`, so the error was the cryptic `No such option
+  '-l'.` instead of the project-name rules. A pre-flight argv check
+  fires before typer dispatches and emits the same lowercase /
+  leading-letter rules `_validate_app_name` would, plus a POSIX `--`
+  separator hint (`parbaked new -- '-leading-hyphen'`) for operators
+  who really wanted to pass the name literally.
 
 ## [1.3.1a2] — 2026-05-20
 

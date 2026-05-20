@@ -1244,6 +1244,68 @@ def test_version_flag_listed_in_root_help() -> None:
     assert "-V" in flat
 
 
+# -------------------- version --json (#393 part 2) --------------------
+#
+# ``parbaked version --json`` mirrors the JSON envelope pattern from
+# ``parbaked status --json`` (#383) / ``email setup status --json``
+# (#385) / ``deploy status --json`` (#385) so shell pipelines and
+# agents that want to verify the install structurally have a
+# byte-stable surface rather than parsing the human-readable
+# ``parbaked --version`` string. The payload is a single line of
+# pretty-printed JSON with ``ok``, ``parbaked_version``,
+# ``python_version``, and ``install_path``.
+
+
+def test_version_subcommand_json_emits_envelope() -> None:
+    """``parbaked version --json`` exits 0 and emits a parseable JSON
+    document with the documented keys (#393 part 2). The CLI surface
+    mirrors the MCP-style ``{"ok": true, ...}`` envelope used elsewhere
+    so consumers can branch on ``payload["ok"]`` uniformly.
+    """
+    from parbaked import __version__
+
+    result = runner.invoke(cli_app, ["version", "--json"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["ok"] is True
+    assert payload["parbaked_version"] == __version__
+    # ``python_version`` is a dotted string like ``3.14.2`` —
+    # ``platform.python_version()`` always returns "X.Y.Z" so the
+    # leading digit / dot test is enough to pin the shape without
+    # tying the test to a specific interpreter version.
+    assert isinstance(payload["python_version"], str)
+    assert payload["python_version"][:1].isdigit()
+    assert "." in payload["python_version"]
+    # ``install_path`` is the on-disk path of the loaded ``parbaked``
+    # package — present whenever the package was loaded from a file
+    # (the only case we don't cover is a future zipapp / pyoxidizer
+    # build, where the key would be ``None``). In normal pytest /
+    # ``uv run`` invocations it's a non-empty string.
+    assert payload["install_path"] is None or isinstance(payload["install_path"], str)
+
+
+def test_version_subcommand_default_unchanged() -> None:
+    """``parbaked version`` without ``--json`` is byte-identical to its
+    pre-#393 output — just the bare version string. Pinned so adding
+    the ``--json`` branch can't regress the default surface.
+    """
+    from parbaked import __version__
+
+    result = runner.invoke(cli_app, ["version"])
+    assert result.exit_code == 0, result.output
+    assert __version__ in _flatten(result.output)
+
+
+def test_version_subcommand_help_advertises_json() -> None:
+    """``parbaked version --help`` lists the ``--json`` flag so
+    operators scanning ``--help`` discover the structured surface
+    without having to read the source (#393 part 2).
+    """
+    result = runner.invoke(cli_app, ["version", "--help"])
+    assert result.exit_code == 0, result.output
+    assert "--json" in _flatten(result.output)
+
+
 # -------------------- -h shortcut + --install-completion (#318 partial) --------------------
 #
 # ``-h`` as an alias for ``--help`` is the de-facto Unix convention every

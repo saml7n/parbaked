@@ -335,3 +335,106 @@ def test_parbaked_new_produces_uv_lock(tmp_path: Path, monkeypatch) -> None:
     assert calls and calls[0] == ["uv", "sync"]
     # The lockfile ends up on disk (either via uv sync or the fallback).
     assert (tmp_path / "myapp" / "uv.lock").exists()
+
+
+# -------------------- leading-hyphen project name (#393 part 3) --------------------
+#
+# Pre-#393, ``parbaked new "-leading-hyphen"`` crashed with the
+# unhelpful ``No such option '-l'.`` — typer/click parsed the
+# leading-hyphen token as a short flag long before
+# ``_validate_app_name`` got the chance to reject it on the
+# project-name rules. ``cli_entry`` pre-scans ``sys.argv`` so the
+# operator gets a rules-cite + a ``--`` escape-hatch hint instead.
+#
+# The pre-flight check reads ``sys.argv`` directly, so we exercise the
+# helper (``_argv_hint_leading_hyphen_name``) with monkeypatched
+# ``sys.argv`` rather than going through ``CliRunner.invoke`` (which
+# bypasses ``sys.argv``).
+
+
+def test_leading_hyphen_name_emits_rules_hint(monkeypatch, capsys) -> None:
+    """``parbaked new -leading-hyphen`` exits 2 with a clear project-name
+    rules-cite instead of the cryptic ``No such option '-l'.`` (#393
+    part 3).
+    """
+    import sys as _sys
+
+    from parbaked.cli import main as cli_main
+
+    monkeypatch.setattr(_sys, "argv", ["parbaked", "new", "-leading-hyphen"])
+    try:
+        cli_main._argv_hint_leading_hyphen_name()
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError("expected SystemExit(2)")
+    captured = capsys.readouterr()
+    # Error wording mentions the offending name + the ``--`` escape
+    # hatch. Substring matches are spelling-tolerant — a future
+    # re-word that keeps both signals passes.
+    err = captured.out + captured.err
+    assert "-leading-hyphen" in err
+    assert "--" in err
+    assert "lowercase" in err.lower() or "letter" in err.lower()
+
+
+def test_leading_hyphen_known_new_flag_is_not_flagged(monkeypatch) -> None:
+    """Known ``new`` flags like ``--parent`` and ``--no-install`` must
+    pass the pre-flight check unchanged — only bare-name leading-hyphen
+    tokens get the rules-cite, real flags fall through to typer (#393
+    part 3).
+    """
+    import sys as _sys
+
+    from parbaked.cli import main as cli_main
+
+    # ``--parent`` is a known new flag — pre-flight must not raise.
+    monkeypatch.setattr(_sys, "argv", ["parbaked", "new", "--parent", "/tmp"])
+    cli_main._argv_hint_leading_hyphen_name()  # no exception expected
+    # ``--no-install`` likewise.
+    monkeypatch.setattr(_sys, "argv", ["parbaked", "new", "--no-install", "ok"])
+    cli_main._argv_hint_leading_hyphen_name()
+
+
+def test_leading_hyphen_after_double_dash_separator_is_allowed(
+    monkeypatch,
+) -> None:
+    """The POSIX ``--`` separator is the documented escape hatch — once
+    the operator types it, the pre-flight check stays out of the way
+    and ``_validate_app_name`` (which still rejects the name) takes
+    over via typer's normal arg parsing (#393 part 3).
+    """
+    import sys as _sys
+
+    from parbaked.cli import main as cli_main
+
+    monkeypatch.setattr(
+        _sys, "argv", ["parbaked", "new", "--", "-leading-hyphen"]
+    )
+    cli_main._argv_hint_leading_hyphen_name()  # no exception expected
+
+
+def test_leading_hyphen_normal_name_is_not_flagged(monkeypatch) -> None:
+    """A normal project name (``myapp``) passes the pre-flight check
+    untouched — the guard fires only on tokens that *start with a
+    hyphen* (#393 part 3).
+    """
+    import sys as _sys
+
+    from parbaked.cli import main as cli_main
+
+    monkeypatch.setattr(_sys, "argv", ["parbaked", "new", "myapp"])
+    cli_main._argv_hint_leading_hyphen_name()  # no exception expected
+
+
+def test_leading_hyphen_no_new_subcommand_is_not_flagged(monkeypatch) -> None:
+    """If ``new`` isn't in argv at all, the pre-flight check is a
+    no-op — only the ``parbaked new <name>`` shape is the misparse
+    case (#393 part 3).
+    """
+    import sys as _sys
+
+    from parbaked.cli import main as cli_main
+
+    monkeypatch.setattr(_sys, "argv", ["parbaked", "version", "--json"])
+    cli_main._argv_hint_leading_hyphen_name()  # no exception expected
