@@ -43,6 +43,21 @@ def reset_password(
     *values* for the same reason — admin tooling exists to prevent
     secrets-in-terminal-output, not to commit it.
     """
+    # Project-context guard (#390): without this, running the command
+    # outside a parbaked project silently writes ``.parbaked.json``
+    # into the operator's cwd — leaking a fresh admin password into
+    # whatever directory they happened to be in (e.g. ``/tmp``) while
+    # the real project keeps the old password. Mirror the same guard
+    # every other long-running command uses (``dev``, ``init``,
+    # ``deploy``, ``status``, ``admin migrate``, …).
+    if not Path("parbaked.toml").exists():
+        error(
+            "No parbaked.toml in this directory.\n"
+            "  Run `parbaked new <name>` to scaffold a project, "
+            "or cd into one."
+        )
+        raise typer.Exit(1)
+
     data: dict = {}
     if secrets_file.exists():
         try:

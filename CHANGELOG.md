@@ -14,6 +14,13 @@ promises a CHANGELOG migration recipe for every breaking change.
 ### Changed
 
 ### Fixed
+- **`parbaked admin reset-password` requires `parbaked.toml`** (#390):
+  previously the command ran in any directory, silently creating a
+  `.parbaked.json` with a fresh admin password wherever cwd happened
+  to be. Now it refuses with the same `No parbaked.toml in this
+  directory` error every other long-running command uses (`dev`,
+  `init`, `deploy`, etc.) — no more secrets written into arbitrary
+  shells.
 
 - **`--quiet/-q` + `--verbose/-v` now fully propagate to long-running
   commands** (#387, fix for #384 regression): the flags shipped in
