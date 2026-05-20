@@ -744,6 +744,158 @@ def tunnel(
     raise typer.Exit(rc)
 
 
+# Files we never treat as "frontend sources" for the preflight idempotency
+# check (#407). Walking these would (a) be wildly slow on a typical Vite
+# project (``node_modules`` runs into hundreds of MB) and (b) miss the
+# point — they're not the inputs that influence the build output. The
+# build output directory itself is also excluded so a freshly built
+# ``dist/`` doesn't always count as "newer than itself" via filesystem
+# timestamp quirks.
+_FRONTEND_PREFLIGHT_IGNORED_DIRS: frozenset[str] = frozenset({
+    "node_modules", ".git", ".svelte-kit", ".next", ".vite", ".cache",
+})
+
+
+def _newest_mtime(root: Path, *, ignore_dirs: frozenset[str], skip: Path) -> float:
+    """Return the newest mtime under ``root`` (recursively), or 0.0 if empty.
+
+    Skips any directory whose name is in ``ignore_dirs`` (matched by
+    basename, not full path) and the entire subtree rooted at ``skip``.
+    Used by :func:`_frontend_preflight` to decide whether the build
+    output is fresh enough to short-circuit the local npm invocation.
+
+    Walking errors (permissions, broken symlinks) are non-fatal — we
+    treat the unreadable entry as "we can't prove fresh" and fall
+    through to a real build, which is the conservative choice.
+    """
+    newest = 0.0
+    skip_resolved = skip.resolve() if skip.exists() else skip
+    for dirpath, dirnames, filenames in os.walk(root):
+        # In-place mutate ``dirnames`` so os.walk doesn't descend into
+        # the ignored dirs. Cheaper than the post-hoc filter.
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in ignore_dirs
+            and (Path(dirpath) / d).resolve() != skip_resolved
+        ]
+        for name in filenames:
+            fp = Path(dirpath) / name
+            try:
+                mtime = fp.stat().st_mtime
+            except OSError:
+                continue
+            if mtime > newest:
+                newest = mtime
+    return newest
+
+
+def _frontend_preflight(config) -> None:  # noqa: ANN001 — duck-typed ParbakedConfig
+    """Run the consumer's frontend build locally before ``fly deploy`` (#407).
+
+    Catches `web/index.html` reference errors, Vite config breakage,
+    missing-bundle issues, and TS compile errors in ~5 seconds locally
+    rather than 30-60 seconds into the fly Docker upload. The diagnosis
+    in #407 was that ``parbaked deploy`` pushed the source to fly's
+    builder and only THEN ran the build inside the container image —
+    confusing failure mode at the container layer for issues that are
+    pure-frontend.
+
+    Skip conditions (any one short-circuits the preflight):
+
+    - No ``[frontend]`` block in ``parbaked.toml`` — backend-only
+      project, nothing to build.
+    - ``frontend.source_dir`` doesn't exist on disk — likely a misconfig
+      that ``generate_deploy_files`` will catch with a clearer error
+      anyway, so we don't double-report here.
+    - No ``package.json`` in the source dir — static-only frontend
+      (vanilla HTML, no Node build step). The runtime serves
+      ``source_dir`` as-is; nothing to pre-flight.
+    - Build output directory exists and every file in it is newer than
+      every source file (the idempotency check) — the operator just
+      ran the build, no point repeating it.
+
+    Raises ``typer.Exit(1)`` if the build command returns non-zero —
+    the caller (CLI / MCP) sees the error message above the fold,
+    not buried under 30s of Docker upload chatter.
+
+    Always invokes ``npm run build`` rather than parsing
+    ``config.frontend.build_command`` directly. The build script name
+    is the npm convention — every package.json that has a build step
+    declares it under ``scripts.build``, and that's the same script
+    the Dockerfile build stage runs in CI. We avoid shell-parsing
+    arbitrary commands (the issue body's ``shlex.split("npm ci &&
+    npm run build")`` would mis-feed the ``&&`` as an argv token to
+    ``npm`` and fail noisily for the wrong reason).
+    """
+    if config.frontend is None:
+        return
+    source_dir = Path(config.frontend.source_dir)
+    if not source_dir.is_dir():
+        # Generator will raise a clearer error — let it.
+        return
+    package_json = source_dir / "package.json"
+    if not package_json.is_file():
+        # Static-only frontend — no Node build step, nothing to verify.
+        return
+    # Idempotency: if the build output is newer than every source file,
+    # skip. Operators often run ``parbaked deploy`` after a local ``npm
+    # run dev`` cycle that already produced an up-to-date ``dist/``.
+    dist_subpath = config.frontend.dist_subpath or "dist"
+    dist_dir = source_dir / dist_subpath
+    if dist_dir.is_dir():
+        dist_newest = _newest_mtime(
+            dist_dir,
+            ignore_dirs=_FRONTEND_PREFLIGHT_IGNORED_DIRS,
+            skip=Path("/dev/null"),  # nothing to skip inside dist/
+        )
+        # Compare against the source tree EXCLUDING ``dist/`` itself —
+        # otherwise ``dist_newest`` would always equal ``source_newest``
+        # since dist is under source_dir.
+        source_newest = _newest_mtime(
+            source_dir,
+            ignore_dirs=_FRONTEND_PREFLIGHT_IGNORED_DIRS,
+            skip=dist_dir,
+        )
+        if dist_newest > 0 and dist_newest >= source_newest:
+            info(
+                f"Frontend pre-flight: {dist_dir} is up to date — "
+                "skipping local build."
+            )
+            return
+    _require(
+        "npm",
+        "Install Node.js (which ships npm): https://nodejs.org/ "
+        "(or use `nvm install --lts`). "
+        "Pass --skip-frontend-preflight to bypass if you built on another machine.",
+    )
+    info(
+        f"Frontend pre-flight: running `npm run build` in {source_dir}/ "
+        "to catch errors before the fly upload…"
+    )
+    # ``shell=False`` (default) — argv is fixed, no shell interpolation
+    # of the source_dir path. The build script's own internals run
+    # under the user's shell as usual via npm's child-process plumbing.
+    try:
+        rc = subprocess.run(
+            ["npm", "run", "build"],
+            cwd=str(source_dir),
+            check=False,
+        ).returncode
+    except KeyboardInterrupt:
+        # Ctrl-C during the build: treat as a clean abort, not a
+        # preflight failure. The user told the process to stop.
+        raise typer.Exit(130) from None
+    if rc != 0:
+        error(
+            f"Frontend build failed locally (npm run build exited {rc}). "
+            "See the npm output above for the specific error.\n"
+            "  Fix the build, or pass --skip-frontend-preflight to bypass "
+            "(e.g. if you built on another machine)."
+        )
+        raise typer.Exit(1)
+    success("frontend build passed locally — proceeding with fly deploy")
+
+
 def _require_onboarded(action: str) -> None:
     """Exit with a friendly pointer at ``parbaked init`` when the project
     hasn't been onboarded to fly.io yet (#193).
@@ -769,7 +921,7 @@ def _require_onboarded(action: str) -> None:
     raise typer.Exit(1)
 
 
-def deploy() -> None:
+def deploy(skip_frontend_preflight: bool = False) -> None:
     """Run ``fly deploy``, generating Dockerfile + fly.toml from parbaked.toml.
 
     v1.0 behaviour: if neither ``Dockerfile`` nor ``fly.toml`` exists at
@@ -781,6 +933,13 @@ def deploy() -> None:
     If you have a hand-written ``Dockerfile`` or ``fly.toml`` at project root
     (v0.7-era projects, or post-eject custom setups), parbaked defers to your
     files — never clobbers them.
+
+    When ``[frontend]`` is configured in ``parbaked.toml``, parbaked runs
+    the consumer's ``npm run build`` LOCALLY before invoking fly (#407) —
+    catches `web/index.html` reference errors, Vite config breakage, and
+    missing-bundle issues before the multi-minute Docker upload starts.
+    Pass ``skip_frontend_preflight=True`` (``--skip-frontend-preflight``
+    on the CLI) to bypass when the dist/ was built on another machine.
 
     Orchestration lives in ``parbaked.operations.deploy.run_deploy``;
     this command is the typer wrapper that prints progress banners and
@@ -828,6 +987,24 @@ def deploy() -> None:
 
     try:
         config = ParbakedConfig()
+    except (ParbakedError, ValueError) as exc:
+        # Malformed parbaked.toml / unknown keys — surface friendly
+        # error before we touch the frontend preflight or generator
+        # (#193, #221).
+        error(str(exc))
+        raise typer.Exit(1) from None
+
+    # Frontend pre-flight (#407): run ``npm run build`` locally so the
+    # build failure surfaces in ~5 seconds rather than 30-60s into the
+    # fly Docker upload. Idempotent (short-circuits when dist/ is fresh)
+    # and bypassable via ``--skip-frontend-preflight``. Must run BEFORE
+    # ``generate_deploy_files`` invokes the volume probe — the volume
+    # probe shells to fly and is part of the deploy machinery. The
+    # whole point of the preflight is "fail before we touch fly."
+    if not skip_frontend_preflight:
+        _frontend_preflight(config)
+
+    try:
         files = generate_deploy_files(config)
     except (ParbakedError, ValueError) as exc:
         # ``ValueError`` covers malformed parbaked.toml — pydantic-settings'

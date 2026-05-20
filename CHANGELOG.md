@@ -10,6 +10,15 @@ promises a CHANGELOG migration recipe for every breaking change.
 ## [Unreleased]
 
 ### Added
+- **`parbaked deploy` runs a local frontend-build pre-flight** (#407):
+  before invoking `fly deploy`, parbaked now runs the consumer's
+  `npm run build` (or whichever `build` script `web/package.json`
+  declares) locally — catching `web/index.html` reference errors,
+  Vite config breakage, and missing-bundle issues before the
+  multi-minute Docker image upload starts. Skipped automatically
+  when there's no `web/` dir; `--skip-frontend-preflight` for the
+  "built on another machine" case. Pre-flight is idempotent: re-runs
+  only if the build output is older than any source file.
 
 - **AGENTS.md "Versioning policy" section** (#449): codifies the
   deprecation-cycle semver parbaked has been operating under

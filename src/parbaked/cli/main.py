@@ -678,7 +678,18 @@ deploy_app = typer.Typer(
 
 
 @deploy_app.callback(invoke_without_command=True)
-def _deploy_callback(ctx: typer.Context) -> None:
+def _deploy_callback(
+    ctx: typer.Context,
+    skip_frontend_preflight: bool = typer.Option(
+        False,
+        "--skip-frontend-preflight",
+        help=(
+            "Skip the local `npm run build` pre-flight that catches "
+            "frontend build errors before the fly upload. Use when "
+            "you've already built `web/dist` on another machine or in CI."
+        ),
+    ),
+) -> None:
     """Run ``fly deploy``, generating Dockerfile + fly.toml from parbaked.toml.
 
     Running ``parbaked deploy`` with no subcommand runs the deploy itself.
@@ -695,13 +706,21 @@ def _deploy_callback(ctx: typer.Context) -> None:
     root (v0.7-era projects, or post-eject custom setups), parbaked defers
     to your files — never clobbers them.
 
+    Frontend build errors used to only surface 30-60s into the fly
+    upload, after the docker context had been shipped. ``parbaked
+    deploy`` now runs ``npm run build`` locally first whenever the
+    project carries a ``web/package.json`` (or whichever ``source_dir``
+    the ``[frontend]`` block names) — failures land in ~5s instead.
+    ``--skip-frontend-preflight`` bypasses this for the
+    "built on another machine" case.
+
     Orchestration lives in ``parbaked.operations.deploy.run_deploy``;
     this command is the typer wrapper that prints progress banners and
     translates exceptions to ``typer.Exit``. The MCP ``tool_deploy``
     tool calls the same operation directly so the two surfaces don't drift.
     """
     if ctx.invoked_subcommand is None:
-        ops.deploy()
+        ops.deploy(skip_frontend_preflight=skip_frontend_preflight)
 
 
 @deploy_app.command("status")
