@@ -55,6 +55,7 @@ from slowapi import Limiter
 from sqlmodel import Session, select
 
 from parbaked._clientip import client_ip
+
 # ``_is_revoked`` lives in ``parbaked.admin`` — same revocation table
 # (``_parbaked_admin_revocations``) the HTML admin and the cookie-
 # logout endpoint use. The leading underscore is a soft "internal"
