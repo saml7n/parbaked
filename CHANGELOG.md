@@ -17,6 +17,17 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **`parbaked dev` loads `.env` into `os.environ` before exec'ing the
+  uvicorn child** (#408): the consumer's `routes/` and `webhooks/`
+  modules read env vars at module import time
+  (`@webhook(secret=os.environ["WEBHOOK_SECRET"])`,
+  `sentry_sdk.init(dsn=os.environ["SENTRY_DSN"])`, etc.) but the
+  pydantic-settings `.env` load only populated the config object,
+  not `os.environ` — so common patterns crashed at boot. Now the
+  CLI parses `.env` and seeds `os.environ` before exec, with `env >
+  .env` precedence (pre-set env values are never clobbered by file
+  values). Same load runs in the uvicorn child env composition.
+
 ## [1.3.1a4] — 2026-05-20
 
 Fourth alpha on the 1.3.1 patch line. Three fixes against 1.3.1a3

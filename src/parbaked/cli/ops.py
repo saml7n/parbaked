@@ -70,6 +70,79 @@ def _run(cmd: list[str], *, env: dict[str, str] | None = None) -> int:
         return 0
 
 
+def _load_dotenv_into_environ() -> None:
+    """Load ``.env`` into ``os.environ`` (without overriding pre-set values)
+    so module-level ``os.environ[...]`` reads in consumer code see the
+    ``.env`` values when ``parbaked dev`` boots. Env > .env precedence.
+
+    Without this, common patterns like
+    ``@webhook(secret_env="WEBHOOK_SECRET")`` (which reads
+    ``os.environ[secret_env]`` at decoration time, i.e. route-module
+    import time) fail with ``KeyError`` / ``RuntimeError`` at boot —
+    because pydantic-settings' ``env_file=".env"`` only populates the
+    ``ParbakedConfig`` object's fields, not ``os.environ``. Consumer
+    code that reads ``os.environ`` directly (webhook secrets, third-
+    party API keys like ``STRIPE_SECRET_KEY`` / ``OPENAI_API_KEY``,
+    ``sentry_sdk.init(dsn=os.environ["SENTRY_DSN"])``, etc.) never sees
+    those values until the operator manually ``export``s them. ``.env``
+    is the documented location for env-var secrets (AGENTS.md
+    "Receiving webhooks"), so making this work is the bug fix for #408.
+
+    Pre-set values in ``os.environ`` are never clobbered — an operator
+    shell-exported ``WEBHOOK_SECRET=foo`` beats ``.env``'s ``=bar``,
+    matching pydantic-settings' own env > .env precedence. Comments,
+    blank lines, and quoted values are tolerated. Missing ``.env`` is
+    silently a no-op (the project may not have one yet).
+
+    We use a small inline parser rather than ``dotenv.load_dotenv`` to
+    avoid leaning on ``python-dotenv`` being a stable transitive of
+    ``pydantic-settings`` — the same conservative-deps stance the rest
+    of ``parbaked.cli.ops`` takes (see ``_user_set_app_url`` below,
+    which also inline-parses ``.env`` for the same reason).
+    """
+    env_path = Path(".env")
+    if not env_path.exists():
+        return
+    try:
+        contents = env_path.read_text()
+    except OSError:
+        # Unreadable .env is a non-fatal degradation — pydantic-settings
+        # will hit the same error and surface it through its own path.
+        # Better to let dev() continue than to abort startup with our
+        # own confusing message.
+        return
+    for raw in contents.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        # python-dotenv (the format we're nominally compatible with)
+        # accepts an optional ``export`` prefix — strip it so an
+        # ``export WEBHOOK_SECRET=...`` line works the same as the bare
+        # ``WEBHOOK_SECRET=...`` form. Mirrors the same handling in
+        # ``_user_set_app_url`` below.
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        # Strip optional surrounding quotes (single OR double). The
+        # ``.env`` format treats quoting as syntactic — the runtime
+        # value is the unquoted string, so ``WEBHOOK_SECRET="hunter2"``
+        # and ``WEBHOOK_SECRET=hunter2`` must both land in os.environ
+        # as ``hunter2`` (not ``"hunter2"``).
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        # Env > .env precedence: a value already set in the parent
+        # process (shell ``export``, CI runner, supervisord config)
+        # MUST beat the .env file. Same rule pydantic-settings uses
+        # for ParbakedConfig — keep them aligned so the os.environ and
+        # config-object views of "what is WEBHOOK_SECRET?" never drift.
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
 def _user_set_app_url() -> bool:
     """True if the user has configured ``app_url`` anywhere parbaked respects.
 
@@ -430,6 +503,21 @@ def dev(
             "or cd into one."
         )
         raise typer.Exit(1)
+    # Seed ``os.environ`` from ``.env`` BEFORE we copy it for the uvicorn
+    # child (#408). pydantic-settings already reads ``.env`` into the
+    # ``ParbakedConfig`` object, but consumer route modules that read
+    # ``os.environ`` at import time — the @webhook decorator does this
+    # (``parbaked.webhook`` reads ``os.environ[secret_env]`` at decoration
+    # time so missing-secret regressions surface at boot, not on first
+    # webhook delivery) — never see the values. Common patterns like
+    # ``@webhook(secret_env="WEBHOOK_SECRET")``, ``sentry_sdk.init(
+    # dsn=os.environ["SENTRY_DSN"])``, or any third-party-key read all
+    # blew up at boot pre-#408 even though the secret was in .env where
+    # AGENTS.md says to put it. Load .env here so both the parent dev
+    # process AND the uvicorn child (via ``env = os.environ.copy()``
+    # below) see the values. ``env > .env`` precedence — operator
+    # shell exports beat .env, matching pydantic-settings.
+    _load_dotenv_into_environ()
     # Verbosity propagation (#387, fix for the #384 regression):
     # ``parbaked --quiet dev`` muted the parbaked CLI's own ``info()``
     # helpers in v1.3.1a2 but didn't reach the long-running uvicorn
