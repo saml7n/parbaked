@@ -7,6 +7,7 @@ ship on Windows by default, so we don't use it anywhere — the same
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -22,6 +23,7 @@ import typer
 from parbaked.cli._console import (
     console,
     error,
+    get_verbosity,
     info,
     stderr_console,
     success,
@@ -403,6 +405,25 @@ def dev(
             "or cd into one."
         )
         raise typer.Exit(1)
+    # Verbosity propagation (#387, fix for the #384 regression):
+    # ``parbaked --quiet dev`` muted the parbaked CLI's own ``info()``
+    # helpers in v1.3.1a2 but didn't reach the long-running uvicorn
+    # child — the boot banner, uvicorn's own INFO log stream, and the
+    # ``parbaked.runtime`` logger all kept printing. Resolve all three
+    # here so ``--quiet`` actually collapses output to errors-only and
+    # ``--verbose`` opens the firehose for debug.
+    verbosity = get_verbosity()
+    # Parent-process logger level: ``set_verbosity`` already set the
+    # ``parbaked`` logger at root-callback time, but the runtime logger
+    # is a child of ``parbaked`` so it inherits — make the intent
+    # explicit here so a future refactor that breaks logger inheritance
+    # still keeps ``parbaked dev`` quiet/verbose under the flag.
+    if verbosity == "quiet":
+        logging.getLogger("parbaked.runtime").setLevel(logging.WARNING)
+    elif verbosity == "verbose":
+        logging.getLogger("parbaked.runtime").setLevel(logging.DEBUG)
+    else:
+        logging.getLogger("parbaked.runtime").setLevel(logging.INFO)
     # ``--tunnel`` precondition (#212): check cloudflared exists before we
     # touch uvicorn / spawn anything. Without this, the uvicorn-missing
     # branch below fires first and the operator sees "uvicorn not found"
@@ -435,6 +456,16 @@ def dev(
     app = "parbaked.runtime:create_app"
 
     cmd = ["uvicorn", app, "--port", str(port), "--host", host, "--factory"]
+    # Mirror the verbosity flag onto uvicorn's own log level so the
+    # child's INFO stream (``INFO: Uvicorn running on …``, the access
+    # log, the reloader chatter) follows the operator's intent (#387,
+    # fix for #384). Default verbosity leaves the flag off so uvicorn's
+    # default applies — no behaviour change for the pre-#387
+    # ``parbaked dev`` invocation.
+    if verbosity == "quiet":
+        cmd.extend(["--log-level", "warning"])
+    elif verbosity == "verbose":
+        cmd.extend(["--log-level", "debug"])
     if reload:
         cmd.append("--reload")
         # Default uvicorn reload only watches ``*.py``. Add the TOML so
@@ -459,6 +490,18 @@ def dev(
     # Only set when the user hasn't configured app_url elsewhere — never
     # clobber an explicit env / .env / parbaked.toml value.
     env = os.environ.copy()
+
+    # Propagate the verbosity choice into the uvicorn child via an env
+    # var (#387). The uvicorn process re-imports parbaked from scratch,
+    # so the parent's ``set_verbosity`` (which flipped the in-process
+    # ``_VERBOSITY`` sentinel + ``parbaked`` logger level) doesn't
+    # reach the child. ``parbaked.runtime.create_app`` reads this env
+    # var on boot and (a) suppresses the ASCII boot banner under
+    # ``"quiet"``, (b) sets the ``parbaked`` stdlib logger to WARNING
+    # (quiet) / DEBUG (verbose) so ``parbaked.runtime.info(...)`` log
+    # lines follow the same knob.
+    if verbosity != "normal":
+        env["PARBAKED_VERBOSITY"] = verbosity
 
     # ``--tunnel``: start cloudflared first, capture its URL, then point the
     # uvicorn child at it via PARBAKED_APP_URL + flip the trust-proxy header
