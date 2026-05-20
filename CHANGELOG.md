@@ -11,6 +11,27 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Added
 
+- **AGENTS.md "Versioning policy" section** (#449): codifies the
+  deprecation-cycle semver parbaked has been operating under
+  implicitly — patch upgrades are safe, minor upgrades may remove
+  anything deprecated for a full patch cycle, post-releases are
+  metadata-only per PEP 440. Lists what counts as public surface
+  (HTTP routes, JSON response shapes, top-level Python symbols, CLI
+  + MCP tool surfaces, kernel mental model, eject archive shape, DB
+  schema for parbaked-owned tables) and what explicitly isn't
+  (leading-underscore modules, `parbaked.cli._console`-style internal
+  helpers under public-namespace-looking paths). Cross-links to
+  `docs/data-format-guarantees.md` for the data-side equivalent.
+  Worked example points at the `LoginResponse.token` → `access_token`
+  arc already in this changelog (#358 → #366 → #369) — the mistake
+  (#358 dropped the field outright), the reversal (#366 re-added it
+  as a deprecated alias documented "removed in 1.4.0"), the patch
+  carry (1.3.1 / 1.3.2), and the eventual drop (#369, 1.4.0a1's
+  marquee `feat!:`). The motivation for writing this down was
+  consumers being ambushed by the 1.4.0a1 drop despite the full
+  patch-line notice; the policy now makes that notice the explicit
+  contract rather than implicit precedent.
+
 ### Changed
 
 ### Security
