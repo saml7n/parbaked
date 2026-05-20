@@ -17,6 +17,71 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+## [1.3.1] — 2026-05-20
+
+First stable cut of the 1.3.1 patch line. Five-alpha cycle (`1.3.1a1`
+→ `1.3.1a5`) closed: 15+ PRs across CLI polish, security hardening,
+and data-loss prevention. The `1.3.1a*` sections below preserve the
+per-alpha detail.
+
+### Launch highlights since 1.3.0
+
+- **`#318` CLI Unix-convention sweep — closed across a1+a2**:
+  `-h` shortcut for `--help`, `--install-completion` /
+  `--show-completion` (a1), `--json` output on `users list`,
+  `users show`, `status`, `email setup status`, `deploy status` (a1
+  + a2), `parbaked completions <shell>` subcommand (a1),
+  `--quiet/-q` / `--verbose/-v` global verbosity flags with
+  log-level propagation to `dev` / `tunnel` / `logs` (a2 + a3),
+  `parbaked version --json` (a3).
+- **`#335` friendly `parbaked.toml` parse error** (a1).
+- **`#360` `x-ratelimit-policy` response header** (a1).
+- **`#361` starter `models.py` user-extension pointer** (a1).
+- **`#387` `--quiet/-v` propagate to dev banner + uvicorn +
+  `parbaked.runtime` logger** (a3) — fix for the a2 regression.
+- **`#389` / `#402` `parbaked new --force` data-loss class bug**
+  (a3 + a4): two iterations to land a safe `--force`. Final shape:
+  no `shutil.rmtree` anywhere in the `new` code path; per-file
+  overwrites from the scaffold template manifest only; user-added
+  files survive.
+- **`#390` `admin reset-password` requires `parbaked.toml`** (a3) —
+  no more secrets written to arbitrary shells.
+- **`#391` `--port` range validated before `connect_ex`** (a3).
+- **`#392` `--install-completion` auto-detects from `$SHELL`** (a3).
+- **`#393` `--quiet --verbose` mutex on eager-callback + combined
+  short-flag paths** (a3 + a4).
+- **`#403` CSV cell sanitization in eject (OWASP CSV Injection)**
+  (a4, security).
+- **`#408` `parbaked dev` loads `.env` into `os.environ` before
+  exec** (a5) — `@webhook(secret=os.environ[...])` and similar
+  module-level patterns work.
+- **`#409` CLI / MCP `hooks.py` autoload puts project root on
+  `sys.path`** (a5) — `from utils import slack_ping` inside hook
+  bodies resolves at fire time.
+
+### Process improvements landed alongside the release
+
+- **`#322`'s pytest gate in `release.yml`** and the four-file
+  lockstep test (`tests/test_release_consistency.py`) caught
+  several version-drift attempts mid-cycle.
+- **`#367`'s branch-protection ruleset** (active since 1.3.0) made
+  every version bump go through a PR with CI + Devin review.
+- **`#368`'s `SECURITY.md` + private-vuln reporting** active for
+  the line — the #403 CSV-injection finding came in via the
+  intended channel.
+
+### Open follow-ups for 1.4 / post-1.4
+
+- **#369** drop `token` alias on `LoginResponse` (1.4.0, breaking).
+- **#359** JSON+Bearer admin API (1.4 candidate).
+- **#308** durable + retrying job processor (1.4 / later).
+- **#397** destructive-call audit rule (process hardening).
+- **#407** `parbaked deploy` local pre-flight against the frontend
+  build (DX enhancement).
+- **#321** 60-second demo screencast (non-code).
+- **#320** Register parbaked in MCP directories (external).
+- **#375** workflow_dispatch tag flow (post-1.4 release-engineering).
+
 ## [1.3.1a5] — 2026-05-20
 
 Fifth alpha on the 1.3.1 patch line. Two DX/regression fixes against
