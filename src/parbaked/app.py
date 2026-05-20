@@ -24,6 +24,8 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlmodel import Session, SQLModel, create_engine
 
@@ -306,12 +308,48 @@ class Parbaked:
         )
 
         # Health endpoint for fly.io / Cloudflare / k8s / any uptime probe.
-        # Intentionally simple — just confirms the process is running and the
-        # event loop is responsive. No DB ping (don't want to amplify upstream
-        # outages by failing the health check too).
+        # Confirms the request loop is alive AND the DB is reachable (one
+        # ``SELECT 1`` — constant-time on SQLite, sub-millisecond on Postgres,
+        # no schema dependencies). Without the DB ping, fly's health check
+        # greenlights a server whose SQLite file is missing/corrupt/locked
+        # while every real request 500s (#419, originally #272 item 3).
+        #
+        # No auth — load balancers and uptime monitors hit it without
+        # credentials. Exempted from slowapi so fly's polling (every few
+        # seconds) doesn't burn the global rate-limit bucket for the proxy
+        # IP and starve real traffic.
+        engine = self.engine
+
         @app.get("/health", include_in_schema=False)
-        async def _health() -> dict[str, str]:
-            return {"status": "ok"}
+        @limiter.exempt
+        def _health() -> JSONResponse:
+            # NOT ``async def``: the body does blocking DB I/O via
+            # ``engine.connect()`` + ``execute(text("SELECT 1"))``.
+            # An ``async`` endpoint runs directly on the event loop, so
+            # the worst-case DB-down path (SQLite busy lock → 5s default,
+            # pool exhaustion → up to 30s) would freeze *every other*
+            # request the server is serving. FastAPI runs sync defs in
+            # a threadpool executor — the blocking call now stays off
+            # the loop. Devin caught this on PR #438 review.
+            try:
+                with engine.connect() as conn:
+                    conn.execute(text("SELECT 1"))
+            except Exception as exc:
+                # Sanitise: surface the exception class name only, not the
+                # full repr — DSNs, file paths, and driver-specific error
+                # text can leak credentials or host details. Operators get
+                # enough signal ("OperationalError") to grep logs for the
+                # real traceback; uptime monitors get a stable, non-leaky
+                # payload.
+                return JSONResponse(
+                    {
+                        "status": "fail",
+                        "db": "fail",
+                        "error": type(exc).__name__,
+                    },
+                    status_code=503,
+                )
+            return JSONResponse({"status": "ok", "db": "ok"})
 
         self._installed = True
         if banner:
