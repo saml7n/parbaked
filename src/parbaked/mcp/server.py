@@ -229,6 +229,25 @@ def _is_safe_annotation(value: str) -> bool:
     )
 
 
+def _collect_top_level_class_names(source: str) -> set[str]:
+    """Return the set of top-level class names defined in ``source``.
+
+    Used by :func:`tool_add_model` to refuse appending a second
+    ``class Note(SQLModel, ...):`` when ``models.py`` already defines a
+    ``Note`` — calling ``add_model`` twice with the same name used to
+    silently produce two class blocks, and the next ``parbaked dev``
+    boot crashed with SQLAlchemy's class-registry collision error
+    (#415). Mirrors the AST-walk precedent set by #301 for import
+    deduplication: a string-match check would false-positive on a
+    commented example block.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return set()
+    return {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
+
+
 def _collect_imported_names(source: str) -> set[str]:
     """Return the set of names brought into module scope by top-level imports.
 
@@ -374,6 +393,22 @@ def tool_add_model(
 
     models_py = Path("models.py")
 
+    # Refuse to append a second ``class <name>(SQLModel, ...)`` when one
+    # already exists — the duplicate sneaks past the previous write logic
+    # and the next ``parbaked dev`` boot crashes with SQLAlchemy's
+    # class-registry collision error (#415). Mirrors the AST-walk
+    # precedent set by #301 for import deduplication; a string-match
+    # check would false-positive on a commented example block.
+    existing_source = models_py.read_text() if models_py.exists() else ""
+    if name in _collect_top_level_class_names(existing_source):
+        return {
+            "ok": False,
+            "error": (
+                f"models.py already defines a class named {name!r}. "
+                "Edit the existing definition or pick a different name."
+            ),
+        }
+
     field_lines = "\n".join(f"    {k}: {v}" for k, v in fields.items())
     if per_user:
         block = textwrap.dedent(f'''
@@ -407,13 +442,12 @@ def tool_add_model(
     if per_user:
         required_imports["UUID"] = "from uuid import UUID"
 
-    current = models_py.read_text() if models_py.exists() else ""
-    have = _collect_imported_names(current)
+    have = _collect_imported_names(existing_source)
     missing_statements = sorted({
         stmt for name_, stmt in required_imports.items() if name_ not in have
     })
 
-    new_source = _insert_imports(current, missing_statements) + block
+    new_source = _insert_imports(existing_source, missing_statements) + block
 
     # Compile-check before persisting — if the result isn't parseable
     # Python we surface a structured error rather than writing broken

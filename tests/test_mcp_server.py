@@ -515,6 +515,93 @@ def test_add_model_skips_sqlmodel_import_if_already_present(tmp_path: Path) -> N
     assert body.count("from uuid import UUID") == 1
 
 
+# -------------------- add_model (#415: duplicate class guard) --------------
+
+
+def test_add_model_refuses_duplicate_class_name(tmp_path: Path) -> None:
+    """#415: calling ``tool_add_model`` twice with the same name used to
+    silently append a second ``class Note(SQLModel, ...)`` block. The
+    next ``parbaked dev`` boot then crashed with SQLAlchemy's
+    class-registry collision error. The second call must refuse and
+    leave the file untouched."""
+    (tmp_path / "parbaked.toml").write_text("")
+    first = mcp.tool_add_model("Note", {"body": "str"})
+    assert first["ok"] is True
+    models_py = Path(first["file"])
+    body_after_first = models_py.read_text()
+
+    second = mcp.tool_add_model("Note", {"body": "str"})
+    assert second["ok"] is False
+    assert "Note" in second["error"]
+    assert "already" in second["error"].lower()
+    # File on disk is unchanged after the refused second call.
+    assert models_py.read_text() == body_after_first
+    # And only one class block exists.
+    assert body_after_first.count("class Note(SQLModel, table=True):") == 1
+
+
+def test_add_model_distinct_names_both_succeed(tmp_path: Path) -> None:
+    """The duplicate-class guard must not over-match — adding ``Note``
+    and then ``Tag`` are both legitimate calls and must both succeed
+    (#415)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    first = mcp.tool_add_model("Note", {"body": "str"})
+    assert first["ok"] is True
+    second = mcp.tool_add_model("Tag", {"label": "str"})
+    assert second["ok"] is True
+    body = Path(second["file"]).read_text()
+    assert body.count("class Note(SQLModel, table=True):") == 1
+    assert body.count("class Tag(SQLModel, table=True):") == 1
+    # And the resulting file still loads cleanly — no SQLAlchemy
+    # class-registry collision.
+    loaded = _load_models_module(Path(second["file"]))
+    assert not isinstance(loaded, Exception), f"models.py failed to import: {loaded!r}"
+    assert hasattr(loaded, "Note")
+    assert hasattr(loaded, "Tag")
+
+
+def test_add_model_detects_hand_edited_class_not_added_via_mcp(
+    tmp_path: Path,
+) -> None:
+    """If ``models.py`` already defines a class via a hand edit (not
+    through the MCP), ``tool_add_model`` with that name must still
+    detect the collision rather than appending a duplicate (#415)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    (tmp_path / "models.py").write_text(
+        '"""my models."""\n'
+        "\n"
+        "from sqlmodel import Field, SQLModel\n"
+        "from uuid import UUID\n"
+        "\n"
+        "\n"
+        "class Note(SQLModel, table=True):\n"
+        "    id: int | None = Field(default=None, primary_key=True)\n"
+        "    body: str\n"
+    )
+    original = (tmp_path / "models.py").read_text()
+    result = mcp.tool_add_model("Note", {"body": "str"})
+    assert result["ok"] is False
+    assert "Note" in result["error"]
+    # File on disk is unchanged.
+    assert (tmp_path / "models.py").read_text() == original
+
+
+def test_add_model_refused_duplicate_leaves_loadable_file(tmp_path: Path) -> None:
+    """Smoke test: after the refused duplicate call, ``models.py``
+    still imports cleanly — no SQLAlchemy "class registry collision"
+    boot crash (#415)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    first = mcp.tool_add_model("Note", {"body": "str"})
+    assert first["ok"] is True
+    second = mcp.tool_add_model("Note", {"body": "str"})
+    assert second["ok"] is False
+    loaded = _load_models_module(Path(first["file"]))
+    assert not isinstance(loaded, Exception), (
+        f"models.py failed to import after refused duplicate: {loaded!r}"
+    )
+    assert hasattr(loaded, "Note")
+
+
 # -------------------- users_list / users_approve --------------------
 
 
