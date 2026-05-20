@@ -26,6 +26,14 @@ promises a CHANGELOG migration recipe for every breaking change.
   user has added survives. The rmtree is gone from the `new` code
   path entirely; the operator can still `rm -rf` manually if they
   want a clean slate.
+- **`--quiet --verbose` mutex now applies to eager-callback paths too**
+  (#401, second iteration of #393 part 1): the #384 mutex check sat
+  in the root callback body, which means eager option callbacks like
+  `--version` / `--install-completion` short-circuited it. So
+  `parbaked --quiet --verbose --version` printed the version with
+  both flags accepted, despite the help text claim. The check moved
+  to a pre-`app()` argv scan that fires before any eager callback.
+  Combined short forms (`-qv`, `-vq`) also trip the mutex.
 
 ## [1.3.1a3] — 2026-05-20
 

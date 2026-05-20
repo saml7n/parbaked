@@ -1163,6 +1163,72 @@ def version(
 app.command(name="completions")(_completions)
 
 
+def _argv_check_verbosity_mutex() -> None:
+    """Pre-flight ``--quiet`` / ``--verbose`` mutex check (#401, second
+    iteration of #393 part 1).
+
+    The root callback already enforces the mutex (see
+    :func:`_root_callback`) — but eager option callbacks
+    (``--version``, ``--install-completion``, ``--show-completion``)
+    are wired with ``is_eager=True``, which means typer/click fires
+    them and calls ``raise typer.Exit(...)`` *before* the root callback
+    body runs. So pre-#401, ``parbaked --quiet --verbose --version``
+    printed the version with both flags accepted, contradicting the
+    help-text "mutually exclusive" claim.
+
+    Scanning ``sys.argv`` before ``app()`` makes the constraint a
+    real invariant rather than a per-callback dance: any future eager
+    flag inherits the check for free.
+
+    Caveat — false positives if ``-v`` appears as a *value* to some
+    other option (e.g. a hypothetical ``--name -v``). The POSIX ``--``
+    terminator is the operator's documented escape hatch and is
+    honoured here: tokens after ``--`` are not scanned. The
+    ``--flag=value`` form keeps the value glued to the flag with
+    ``=``, so it never appears as a bare ``-v`` / ``--verbose``
+    either.
+    """
+    argv = sys.argv[1:]
+    # ``--`` terminates option parsing per POSIX — everything after
+    # is a positional value, never an option, so we must not scan it.
+    try:
+        end = argv.index("--")
+    except ValueError:
+        end = len(argv)
+    head = argv[:end]
+    has_q = False
+    has_v = False
+    for token in head:
+        if token in ("--quiet", "-q"):
+            has_q = True
+        elif token in ("--verbose", "-v"):
+            has_v = True
+        elif (
+            len(token) >= 2
+            and token.startswith("-")
+            and not token.startswith("--")
+        ):
+            # Combined short flags (Devin caught — #401 review): click
+            # parses ``-qv`` as ``-q -v``, but as a single argv token
+            # neither equality check above matches. Scan the
+            # character set so ``-qv`` / ``-vq`` / ``-qvh`` trip the
+            # mutex like the spaced form. Skip the leading ``-``.
+            chars = set(token[1:])
+            if "q" in chars:
+                has_q = True
+            if "v" in chars:
+                has_v = True
+    if has_q and has_v:
+        # Match typer's ``BadParameter`` user-visible shape (``Error:
+        # ...\n`` on stderr, exit 2) so the behaviour is byte-identical
+        # to the existing root-callback path — the only difference is
+        # which code paths it now also covers.
+        sys.stderr.write(
+            "Error: --quiet/-q and --verbose/-v are mutually exclusive.\n"
+        )
+        sys.exit(2)
+
+
 def _argv_hint_leading_hyphen_name() -> None:
     """Pre-flight check for ``parbaked new -<…>`` (#393 part 3).
 
@@ -1228,15 +1294,26 @@ def _argv_hint_leading_hyphen_name() -> None:
 
 
 def cli_entry() -> None:
-    """Console-script entry point — wraps ``app()`` with #393 pre-flight.
+    """Console-script entry point — wraps ``app()`` with pre-flight guards.
 
     The ``parbaked`` console script (see ``pyproject.toml``) points
-    here rather than at ``app`` directly, so we can run the
-    leading-hyphen project-name guard (#393 part 3) before typer/click
-    starts dispatching. Everything else is identical to invoking
-    ``app()`` directly — the typer Typer object stays the
-    test-and-MCP-discoverable surface.
+    here rather than at ``app`` directly, so we can run argv-level
+    guards before typer/click starts dispatching:
+
+    - :func:`_argv_check_verbosity_mutex` (#401) — enforce
+      ``--quiet`` / ``--verbose`` mutex before any eager option
+      callback (``--version`` / ``--install-completion`` /
+      ``--show-completion``) gets a chance to short-circuit
+      ``raise typer.Exit(...)`` past the root callback's mutex check.
+    - :func:`_argv_hint_leading_hyphen_name` (#393 part 3) — emit
+      the project-name rules error for ``parbaked new -<bareword>``
+      before typer's parser misreads the leading-hyphen token as a
+      short flag and crashes with ``No such option '-l'``.
+
+    Everything else is identical to invoking ``app()`` directly — the
+    typer ``Typer`` object stays the test-and-MCP-discoverable surface.
     """
+    _argv_check_verbosity_mutex()
     _argv_hint_leading_hyphen_name()
     app()
 
