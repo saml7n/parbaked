@@ -309,9 +309,12 @@ def build_admin_api_router(
 
     # slowapi requires the decorator at definition time, so we resolve
     # to a no-op when no limiter is provided (tests, framework-internal
-    # callers). Re-uses the same ``ratelimit_admin_login`` knob the HTML
-    # admin login uses — a leaked Bearer token shouldn't be able to fire
-    # approve / reject faster than the HTML form would.
+    # callers). Approve / reject / list / show share ``ratelimit_admin_login``
+    # (default 5/minute) — a leaked Bearer token shouldn't be able to
+    # fire approve / reject faster than the HTML form would. Reset-password
+    # is special: its response body carries a full account-takeover URL,
+    # so it uses the tighter ``ratelimit_admin_reset`` (default 10/hour)
+    # bucket instead — see config doc for the asymmetry (#450 tester).
     def _limit(rule: str) -> Callable[[Callable], Callable]:
         if limiter is None:
             return lambda f: f
@@ -440,7 +443,7 @@ def build_admin_api_router(
         "/users/{email}/reset-password",
         dependencies=[Depends(require_admin)],
     )
-    @_limit(config.ratelimit_admin_login)
+    @_limit(config.ratelimit_admin_reset)
     def reset_password_route(
         request: Request,  # noqa: ARG001 — slowapi key
         response: Response,  # noqa: ARG001 — slowapi injects rate-limit headers

@@ -516,9 +516,11 @@ def test_approve_wrong_type_body_returns_422(setup) -> None:
 
 
 def test_admin_api_rate_limit_applies(tmp_path: Path) -> None:
-    """The admin API endpoints inherit ``ratelimit_admin_login`` —
+    """List / show / approve / reject share ``ratelimit_admin_login`` —
     same per-IP knob the HTML form login uses. A leaked Bearer
     can't be sprayed faster than the operator could click buttons.
+    Reset-password is special and tested separately
+    (:func:`test_reset_password_uses_tighter_rate_limit`).
     """
     config = ParbakedConfig(
         app_url="http://testserver",
@@ -551,6 +553,71 @@ def test_admin_api_rate_limit_applies(tmp_path: Path) -> None:
     assert r1.status_code == 200
     assert r2.status_code == 200
     assert r3.status_code == 429, (r3.status_code, r3.text)
+
+
+def test_reset_password_uses_tighter_rate_limit(tmp_path: Path) -> None:
+    """POST /admin/api/users/{email}/reset-password is on the tighter
+    ``ratelimit_admin_reset`` bucket (default 10/hour, vs 5/minute for
+    the rest of the admin API). Pre-#450 tester review, reset-password
+    shared ``ratelimit_admin_login`` — a leaked Bearer could drain
+    ~600 full-account-takeover URLs per hour at the default cap. The
+    asymmetry is justified by the response body: approve / reject /
+    list / show all return user state, reset-password returns a URL
+    that's itself a valid login credential.
+
+    Setup: hold ``ratelimit_admin_login`` loose (1000/minute) and
+    drop ``ratelimit_admin_reset`` to 2/whatever so we can trip it
+    in three requests. Burns 2 successful resets; the third must
+    429. List-users on the loose bucket must still succeed between
+    them — proves the buckets are independent (a noisy reset
+    pattern doesn't starve approve/reject).
+    """
+    config = ParbakedConfig(
+        app_url="http://testserver",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+        ratelimit_admin_login="1000/minute",
+        ratelimit_admin_reset="2/minute",  # tight for test determinism
+        ratelimit_global="10000/minute",
+    )
+    app = FastAPI()
+    pb = Parbaked(
+        app,
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        admin_password=ADMIN_PASSWORD,
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    user = _seed_pending(pb)
+    # Approve so reset-password has a settled active row to work against
+    # (reset on a pending user is allowed too, but matches the realistic
+    # operator-issued-reset shape).
+    with Session(pb.engine) as s:
+        u = s.get(User, user.id)
+        u.status = UserStatus.active
+        u.approved_at = datetime.now(UTC)
+        s.add(u)
+        s.commit()
+    client = TestClient(app)
+    headers = _admin_headers(pb)
+
+    reset_path = f"/admin/api/users/{user.email}/reset-password"
+    r1 = client.post(reset_path, headers=headers)
+    r2 = client.post(reset_path, headers=headers)
+    r3 = client.post(reset_path, headers=headers)
+
+    assert r1.status_code == 200, (r1.status_code, r1.text)
+    assert r2.status_code == 200, (r2.status_code, r2.text)
+    assert r3.status_code == 429, (r3.status_code, r3.text)
+
+    # The buckets are independent — list-users on the loose login
+    # bucket must still succeed even though the reset bucket is
+    # exhausted. Pre-fix, a single shared bucket would make a
+    # reset-flood block approve/reject entirely.
+    list_r = client.get("/admin/api/users", headers=headers)
+    assert list_r.status_code == 200, (list_r.status_code, list_r.text)
 
 
 def test_revoked_admin_token_returns_401(setup) -> None:
