@@ -126,8 +126,6 @@ def _sign_up_and_get_token(
     )
     assert r.status_code == 200, r.text
     body = r.json()
-    # #366: ``token`` alias parity — same value as ``access_token``.
-    assert body["token"] == body["access_token"]
     token = body["access_token"]
     return user_id, token
 
@@ -596,8 +594,6 @@ def _sign_up_and_get_token_no_email_mode(
     )
     assert r.status_code == 200, r.text
     body = r.json()
-    # #366: ``token`` alias parity — same value as ``access_token``.
-    assert body["token"] == body["access_token"]
     return body["access_token"]
 
 

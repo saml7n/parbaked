@@ -16,7 +16,7 @@ from fastapi import (
     status,
 )
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, EmailStr, Field, computed_field, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from slowapi import Limiter
 from sqlmodel import Session
 
@@ -175,25 +175,16 @@ class LoginResponse(BaseModel):
     # so the rename matches actual semantics. ``expires_in`` is reported in
     # seconds and is derived from ``config.jwt_expiry_days`` so consumers
     # don't have to introspect the JWT ``exp`` claim to schedule a refresh.
+    #
+    # The deprecated ``token`` alias that v1.3.0's #366 re-exposed for
+    # back-compat with pre-a7 consumers (fairshare, fairshare2, the
+    # pre-a7 starter) is gone in 1.4.0 (#369). The 1.3.x line carried
+    # the alias for a full patch cycle (1.3.0 → 1.3.2) so every consumer
+    # had time to migrate to ``access_token``.
     access_token: str
     token_type: str = "Bearer"
     expires_in: int
     user: UserPublic
-
-    # Deprecated alias (#366). v1.3.0a7's #358 swap was implemented as a
-    # hard rename rather than the Option-B non-breaking alias the issue
-    # asked for — every consumer reading ``data.token`` (parbaked's own
-    # pre-a7 starter, fairshare, fairshare2, …) silently broke on
-    # upgrade: login returned 200, ``data.token`` was undefined, no
-    # session established. We re-expose ``token`` as a serialiser-only
-    # mirror of ``access_token`` so the old code paths keep working; new
-    # consumers should read ``access_token`` (OAuth2-conformant). The
-    # alias is scheduled for removal in parbaked 1.4.0.
-    @computed_field  # type: ignore[prop-decorator]
-    @property
-    def token(self) -> str:
-        """Deprecated: use ``access_token``. Removed in parbaked 1.4.0."""
-        return self.access_token
 
 
 class ChangeEmailRequest(BaseModel):

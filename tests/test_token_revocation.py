@@ -84,8 +84,6 @@ def _login(client: TestClient, email: str) -> str:
     )
     assert r.status_code == 200, r.text
     body = r.json()
-    # #366: ``token`` alias parity — same value as ``access_token``.
-    assert body["token"] == body["access_token"]
     return body["access_token"]
 
 

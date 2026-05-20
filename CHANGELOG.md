@@ -12,6 +12,18 @@ promises a CHANGELOG migration recipe for every breaking change.
 ### Added
 
 ### Changed
+- **Breaking (`/auth/login`): the `token` alias on `LoginResponse`
+  is removed** (#369): v1.3.0a7's OAuth2-shaped response (#358)
+  shipped with `access_token` as the canonical field; v1.3.0's
+  #366 follow-up re-added `token` as a deprecated alias for
+  back-compat (parbaked's own fairshare/fairshare2/starter all
+  read `data.token`). The 1.3.x line carried the alias for a full
+  patch cycle (1.3.0 → 1.3.2) so every consumer had time to
+  migrate. 1.4.0 drops it. Migration recipe (same as #358's): any
+  client reading `data.token` becomes `data.access_token`;
+  consumers gain `token_type` (always `"Bearer"`) and
+  `expires_in` (seconds, derived from `config.jwt_expiry_days`)
+  if they hadn't already migrated.
 
 ### Security
 
