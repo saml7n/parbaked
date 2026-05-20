@@ -10,6 +10,7 @@ runtime — no main.py needed.
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import patch
 
 from typer.testing import CliRunner
 
@@ -286,17 +287,91 @@ def test_new_refuses_to_overwrite_without_force(tmp_path: Path) -> None:
     assert (target / "important.txt").exists()
 
 
-def test_new_overwrites_with_force(tmp_path: Path) -> None:
+def test_new_force_refuses_on_dir_without_parbaked_toml(tmp_path: Path) -> None:
+    """#389 (data-loss): ``--force`` on a directory whose files aren't a
+    prior parbaked scaffold (no ``parbaked.toml`` sentinel) must refuse
+    rather than ``shutil.rmtree``. The v1.3.1a2 implementation wiped any
+    user files at the path; this guard keeps the operator's work safe
+    when ``parbaked new --force`` is the wrong tool for the path."""
     target = tmp_path / "myapp"
     target.mkdir()
-    (target / "stale.txt").write_text("old")
+    (target / "userfile.txt").write_text("important user data")
+    (target / "important.dat").write_text("more user data")
     result = runner.invoke(
-        cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install", "--force"]
+        cli_app,
+        ["new", "myapp", "--parent", str(tmp_path), "--no-install", "--force"],
+    )
+    assert result.exit_code == 1, result.output
+    # Error message points at the missing sentinel so the operator knows
+    # why ``--force`` refused and how to recover.
+    assert "parbaked.toml" in result.output or "parbaked.toml" in result.stderr
+    # User files survive — the whole point of the guard.
+    assert (target / "userfile.txt").exists()
+    assert (target / "userfile.txt").read_text() == "important user data"
+    assert (target / "important.dat").exists()
+
+
+def test_new_force_overwrites_prior_scaffold_with_sentinel(tmp_path: Path) -> None:
+    """A directory containing a ``parbaked.toml`` is owned by a previous
+    parbaked scaffold, so ``--force`` is safe to rmtree-and-recreate.
+    Re-scaffolding over a prior ``parbaked new`` keeps working (#389)."""
+    target = tmp_path / "myapp"
+    target.mkdir()
+    # Simulate a prior scaffold: parbaked.toml sentinel + scaffold files.
+    (target / "parbaked.toml").write_text('app_name = "myapp"\n')
+    (target / "models.py").write_text("# old scaffold\n")
+    (target / "routes").mkdir()
+    (target / "routes" / "_example.py").write_text("# old route\n")
+    result = runner.invoke(
+        cli_app,
+        ["new", "myapp", "--parent", str(tmp_path), "--no-install", "--force"],
     )
     assert result.exit_code == 0, result.output
-    assert not (target / "stale.txt").exists()
-    # v1.3 layout: web/index.html is the user-visible signal "did this scaffold?"
+    # Fresh scaffold landed.
+    assert (target / "parbaked.toml").exists()
     assert (target / "web" / "index.html").exists()
+    # The old scaffold content is gone (rmtree-and-recreate semantics).
+    assert (target / "models.py").read_text() != "# old scaffold\n"
+
+
+def test_new_force_on_empty_dir_skips_rmtree(tmp_path: Path) -> None:
+    """An empty (or non-existent) target needs no rmtree — there's
+    nothing to destroy. Patch ``shutil.rmtree`` to prove it never gets
+    called for the empty case (#389): the implementation must not sneak
+    a destructive call in for paths that don't need one."""
+    from parbaked.cli import main as cli_main
+
+    target = tmp_path / "myapp"
+    target.mkdir()  # empty dir
+    with patch.object(cli_main.shutil, "rmtree") as mock_rmtree:
+        result = runner.invoke(
+            cli_app,
+            ["new", "myapp", "--parent", str(tmp_path), "--no-install", "--force"],
+        )
+    assert result.exit_code == 0, result.output
+    assert mock_rmtree.call_count == 0, (
+        "shutil.rmtree must not run when target is empty"
+    )
+    assert (target / "parbaked.toml").exists()
+
+
+def test_new_force_on_nonexistent_dir_skips_rmtree(tmp_path: Path) -> None:
+    """A non-existent target needs no rmtree — same argument as the
+    empty-dir case. Patch + assert never-called (#389)."""
+    from parbaked.cli import main as cli_main
+
+    target = tmp_path / "myapp"  # does not exist
+    assert not target.exists()
+    with patch.object(cli_main.shutil, "rmtree") as mock_rmtree:
+        result = runner.invoke(
+            cli_app,
+            ["new", "myapp", "--parent", str(tmp_path), "--no-install", "--force"],
+        )
+    assert result.exit_code == 0, result.output
+    assert mock_rmtree.call_count == 0, (
+        "shutil.rmtree must not run when target doesn't exist"
+    )
+    assert (target / "parbaked.toml").exists()
 
 
 def test_parbaked_new_produces_uv_lock(tmp_path: Path, monkeypatch) -> None:

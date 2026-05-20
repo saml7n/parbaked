@@ -271,7 +271,15 @@ def new(
         Path("."), "--parent", "-p", help="Parent directory for the new project"
     ),
     force: bool = typer.Option(
-        False, "--force", "-f", help="Overwrite an existing directory of the same name"
+        False,
+        "--force",
+        "-f",
+        help=(
+            "Overwrite an existing parbaked scaffold at the target path. "
+            "Only honoured when the target contains a ``parbaked.toml`` "
+            "sentinel (i.e. it was created by a prior ``parbaked new``). "
+            "Refused on directories with non-scaffold user files."
+        ),
     ),
     deploy: bool = typer.Option(
         False,
@@ -328,18 +336,57 @@ def new(
             "to skip)."
         )
     target = (parent / name).resolve()
-    if target.exists() and not force:
-        error(f"{target} already exists. Use --force to overwrite.")
-        raise typer.Exit(1)
+    # Sentinel-or-force gating (#389), mirroring eject's #290 model.
+    #
+    # Three accepted shapes for the target directory:
+    #
+    #   1. target doesn't exist OR exists-but-empty → proceed without any
+    #      rmtree (scaffold writes directly into the path).
+    #   2. target exists, has files, AND contains a ``parbaked.toml``
+    #      sentinel → the path is owned by a previous parbaked scaffold.
+    #      ``--force`` rmtree-and-recreates it (legitimate re-scaffold
+    #      over a prior ``parbaked new``).
+    #   3. target exists, has files, but no ``parbaked.toml`` → refuse
+    #      loudly regardless of ``--force``. The path holds the user's
+    #      own work, not a prior scaffold, and ``--force`` rmtree-ing it
+    #      is the v1.3.1a2 data-loss bug (#389) the implementation
+    #      did unconditionally.
+    #
+    # ``--force`` without the sentinel is the wrong-tool moment the issue
+    # describes: the operator typoed the project name into a directory
+    # that already had work in it. Refuse and point them at manual
+    # cleanup rather than silently destroying their files.
+    if target.exists():
+        if not target.is_dir():
+            error(f"{target} exists but is not a directory.")
+            raise typer.Exit(1)
+        is_empty = next(target.iterdir(), None) is None
+        if not is_empty:
+            sentinel_present = (target / "parbaked.toml").is_file()
+            if not force:
+                error(f"{target} already exists. Use --force to overwrite.")
+                raise typer.Exit(1)
+            if not sentinel_present:
+                # ``--force`` was set, but the directory holds non-scaffold
+                # files. Refuse rather than rmtree (#389).
+                error(
+                    f"Refusing to --force on {target}: contains files that "
+                    "aren't from a parbaked scaffold (no parbaked.toml). "
+                    "Delete it manually if you're sure."
+                )
+                raise typer.Exit(1)
 
     src = _starter_templates_dir()
     if not src.exists():
         error(f"Starter templates not found at {src}. parbaked install is broken?")
         raise typer.Exit(1)
 
-    if target.exists():
+    # Only rmtree when the target is a prior scaffold (sentinel present).
+    # Empty / non-existent targets fall through to ``mkdir(exist_ok=True)``
+    # without any destructive call — see #389 for the reasoning.
+    if target.exists() and (target / "parbaked.toml").is_file():
         shutil.rmtree(target)
-    target.mkdir(parents=True)
+    target.mkdir(parents=True, exist_ok=True)
 
     # Template walk (#188 item 3, #228) — shared with mcp.tool_scaffold via
     # ``parbaked.operations.scaffold.scaffold_project``.

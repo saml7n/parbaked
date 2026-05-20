@@ -28,6 +28,16 @@ promises a CHANGELOG migration recipe for every breaking change.
   source lines. Now ports outside 1-65535 are rejected at argv-parse
   time with a clean message; same validation applied to every
   parbaked subcommand that takes a `--port` flag.
+- **`parbaked new --force` no longer rmtree's arbitrary directories**
+  (#389): the v1.3.1a2 implementation called `shutil.rmtree` on the
+  target whenever `--force` was set, silently wiping any user files
+  that happened to be at the path. Now `--force` is gated by the same
+  sentinel-or-force model `parbaked eject` uses (#290): it only deletes
+  directories that contain a `parbaked.toml` (i.e. the path is owned
+  by a previous scaffold). Empty / non-existent paths are scaffolded
+  into directly. Non-scaffold directories with user files are refused
+  with a clear error pointing the operator at manual cleanup. No more
+  silent data loss from a wrong-tool moment.
 
 - **`--quiet/-q` + `--verbose/-v` now fully propagate to long-running
   commands** (#387, fix for #384 regression): the flags shipped in
