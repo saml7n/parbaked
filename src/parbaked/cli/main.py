@@ -100,15 +100,19 @@ app = typer.Typer(
 
 # Shell-basename mapping (#392). ``$SHELL`` on macOS / Linux is a full
 # path like ``/bin/zsh`` or ``/usr/local/bin/fish``; typer's script
-# generator only accepts the bare names. ``pwsh`` is the Linux/macOS
-# binary name of PowerShell Core — both alias to typer's
-# ``powershell`` script.
+# generator only accepts the bare names. ``pwsh`` (PowerShell Core's
+# Linux/macOS binary) is deliberately omitted: typer's
+# ``install_powershell`` shells out to a literal ``[shell, ...]``
+# subprocess, so mapping ``pwsh`` → ``"powershell"`` would crash with
+# ``FileNotFoundError`` on boxes where the binary is named ``pwsh``
+# (Devin caught the regression — #392, PR #399). Users running
+# PowerShell Core can still invoke
+# ``parbaked completions powershell > $PROFILE`` explicitly.
 _SHELL_BASENAME_TO_CANONICAL: dict[str, str] = {
     "bash": "bash",
     "zsh": "zsh",
     "fish": "fish",
     "powershell": "powershell",
-    "pwsh": "powershell",
 }
 
 
