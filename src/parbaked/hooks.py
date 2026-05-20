@@ -112,6 +112,14 @@ def load_consumer_hooks(project_root: Path | None = None) -> Hooks:
     so the CLI and MCP surfaces fire hooks identically — fixing one
     surface without the other (the #356 regression after #332) can't
     happen by construction now that there's one helper.
+
+    The underlying ``_autoload_consumer_hooks`` also adds
+    ``project_root`` to ``sys.path`` (#409 — incomplete #332/#356 fix)
+    so a consumer hook that does ``from models import Link`` or
+    ``from utils import slack_ping`` resolves the same way it does on
+    the HTTP path. Without that, the hook fires but raises
+    ``ModuleNotFoundError`` inside the swallowed traceback — the
+    silent-side-effect worst case that #409 documents.
     """
     from parbaked.runtime import _autoload_consumer_hooks
 

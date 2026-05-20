@@ -572,10 +572,30 @@ def _autoload_consumer_hooks(project_root: Path) -> dict[str, Any]:
     WARNING naming the offending symbol and skip it. The module imported
     fine, the typo is recoverable, and crashing boot for a stale symbol
     a dev forgot to delete would feel punishing.
+
+    Adds ``project_root`` to ``sys.path`` so hook bodies can resolve
+    sibling-module imports (``from models import Link``,
+    ``from utils import slack_ping``) regardless of caller surface
+    (#409). The HTTP path got this implicitly via uvicorn's cwd default;
+    the CLI / MCP surfaces (#332 / #356) did not, so hooks "fired" but
+    silently raised ``ModuleNotFoundError`` inside the swallowed
+    traceback. Idempotent on repeated calls.
     """
     hooks_file = project_root / "hooks.py"
     if not hooks_file.exists():
         return {}
+
+    # Unlike ``_autoload_consumer_models`` (which removes its sys.path
+    # entry once tables are registered), we deliberately leave the
+    # project root on sys.path: hook bodies can lazy-import siblings
+    # at fire time (#409 repro: ``from models import Link`` inside
+    # ``on_approve``), which happens after this helper returns. CLI /
+    # MCP processes exit shortly after the command runs and the HTTP
+    # path already has cwd on sys.path via uvicorn, so the mutation
+    # matches what every other surface already lives with.
+    root_str = str(project_root.resolve())
+    if root_str not in sys.path:
+        sys.path.insert(0, root_str)
 
     module_name = "parbaked_consumer_hooks"
     # Pop any cached module from a prior boot (test scenarios that

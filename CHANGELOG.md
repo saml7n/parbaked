@@ -16,6 +16,21 @@ promises a CHANGELOG migration recipe for every breaking change.
 ### Security
 
 ### Fixed
+- **CLI / MCP `hooks.py` autoload now puts the project root on
+  `sys.path` so consumer hooks can import sibling modules** (#409,
+  incomplete #332 / #356 fix): the `load_consumer_hooks` helper added
+  in #332 / #356 loaded `<cwd>/hooks.py` via
+  `importlib.util.spec_from_file_location`, but never put the project
+  root on `sys.path` — so a `hooks.py` whose body did
+  `from models import Link` or `from utils import slack_ping` (a very
+  common pattern: the hook delegates to a project-root helper module)
+  failed `ModuleNotFoundError` *inside* `Hooks.fire`'s exception
+  swallow. The CLI printed `✓ approved` and the MCP tool returned
+  `ok=True changed=True`; the hook's side effects silently never
+  happened. The HTTP path was unaffected because uvicorn already has
+  cwd on `sys.path`. The autoload now adds `project_root` to `sys.path`
+  on first call (idempotent on repeated calls) so every surface — HTTP,
+  CLI, MCP — resolves consumer-side sibling imports identically.
 
 - **`parbaked dev` loads `.env` into `os.environ` before exec'ing the
   uvicorn child** (#408): the consumer's `routes/` and `webhooks/`
