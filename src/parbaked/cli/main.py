@@ -363,8 +363,21 @@ def new(
         is_empty = next(target.iterdir(), None) is None
         if not is_empty:
             sentinel_present = (target / "parbaked.toml").is_file()
-            if not force:
+            if not force and sentinel_present:
+                # Prior scaffold present — ``--force`` is a real recovery
+                # path, so tell the user about it.
                 error(f"{target} already exists. Use --force to overwrite.")
+                raise typer.Exit(1)
+            if not force:
+                # Non-scaffold user files — pointing the user at ``--force``
+                # would send them into a retry loop, because the
+                # sentinel-or-force check below also refuses. Tell them
+                # the correct recovery directly.
+                error(
+                    f"{target} already exists and is not a parbaked scaffold "
+                    "(no parbaked.toml). Delete it manually if you're sure, "
+                    "or pick a different --parent / app name."
+                )
                 raise typer.Exit(1)
             if not sentinel_present:
                 # ``--force`` was set, but the directory holds non-scaffold
