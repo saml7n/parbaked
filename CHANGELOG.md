@@ -17,6 +17,50 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+## [1.3.2] — 2026-05-20
+
+First stable cut of the 1.3.2 patch line. Two-alpha cycle (`1.3.2a1`
+→ `1.3.2a2`) closed: six fixes across security, public-DoS levers,
+MCP tool hardening, and process hardening. The `1.3.2a*` sections
+below preserve the per-alpha detail.
+
+### Launch highlights since 1.3.1
+
+- **`#424` admin JTI revocation persistence** (a2, security): the
+  in-memory revocation set lost its state on every parbaked restart
+  — a stolen cookie was re-usable for up to 12 hours after the
+  legitimate logout if the process restarted in that window. Now
+  backed by a `_parbaked_admin_revocations` SQLite table.
+- **`#414` / `#430` public-API DoS levers closed** (a1 + a2): lone
+  surrogates and non-finite floats in JSON bodies on `/auth/*`
+  used to crash with HTTP 500 + traceback. Both classes now return
+  422 via a sanitizing `RequestValidationError` handler.
+- **`#415` / `#416` MCP tool hardening** (a1): `tool_add_model`
+  refuses to append a duplicate class; `tool_add_route` rejects
+  `/`, `/index`-style mounts, and any path that would crash the
+  next `parbaked dev` boot. Both used to silently corrupt the
+  project, then surface as cryptic boot errors.
+- **`#397` destructive-call audit** (a2, process): AST-time test
+  asserts every `shutil.rmtree` / `os.unlink` / `Path.unlink` in
+  `src/parbaked/cli/` or `src/parbaked/operations/` carries a
+  `# safety: ...` comment naming the guard. Belt-and-braces
+  defence against the #389 / #402 data-loss class.
+
+### Open follow-ups for 1.4 / post-1.4
+
+- **#369** drop `token` alias on `LoginResponse` (1.4.0, breaking).
+- **#359** JSON+Bearer admin API (1.4 candidate).
+- **#308** durable + retrying job processor (1.4 / later).
+- **#407** `parbaked deploy` local pre-flight against the frontend
+  build (DX enhancement).
+- **#419** `/health` with DB ping.
+- **#420** docs: cookie-session escape-hatch recipe.
+- **#425** / **#426** / **#427** / **#428** refactor cluster (split
+  big files, service-layer decoupling, operations/ consistency).
+- **#321** screencast (non-code).
+- **#320** Register parbaked in MCP directories (external).
+- **#375** workflow_dispatch tag flow (post-1.4 release-engineering).
+
 ## [1.3.2a2] — 2026-05-20
 
 Second alpha on the 1.3.2 patch line. Three fixes filed by regression
