@@ -322,7 +322,15 @@ class Parbaked:
 
         @app.get("/health", include_in_schema=False)
         @limiter.exempt
-        async def _health() -> JSONResponse:
+        def _health() -> JSONResponse:
+            # NOT ``async def``: the body does blocking DB I/O via
+            # ``engine.connect()`` + ``execute(text("SELECT 1"))``.
+            # An ``async`` endpoint runs directly on the event loop, so
+            # the worst-case DB-down path (SQLite busy lock → 5s default,
+            # pool exhaustion → up to 30s) would freeze *every other*
+            # request the server is serving. FastAPI runs sync defs in
+            # a threadpool executor — the blocking call now stays off
+            # the loop. Devin caught this on PR #438 review.
             try:
                 with engine.connect() as conn:
                     conn.execute(text("SELECT 1"))
