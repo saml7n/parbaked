@@ -1540,6 +1540,155 @@ def test_quiet_and_verbose_are_mutually_exclusive() -> None:
     assert "--verbose" in flat or "-v" in flat
 
 
+# -------------------- --quiet / --verbose mutex on eager-callback paths (#401) --------------------
+#
+# Pre-#401 (the second iteration of #393 part 1), the mutex check lived
+# only inside the root callback body — and ``--version`` /
+# ``--install-completion`` / ``--show-completion`` are wired with
+# ``is_eager=True``, so typer/click fires their callbacks and exits
+# *before* the root callback body runs. Net effect: ``parbaked --quiet
+# --verbose --version`` printed the version with both flags accepted,
+# directly contradicting the help text's "mutually exclusive" claim.
+#
+# The fix moves the check into a pre-``app()`` argv scan in
+# ``cli_entry`` so any eager flag inherits the constraint for free.
+# These tests pin both the helper's behaviour in isolation (monkeypatched
+# ``sys.argv``, called directly) and the end-to-end path through
+# ``cli_entry``.
+
+
+def test_argv_mutex_helper_exits_2_on_both_flags(monkeypatch, capsys) -> None:
+    """``_argv_check_verbosity_mutex`` exits 2 with a mutual-exclusion
+    message on stderr when both ``--quiet`` and ``--verbose`` are in
+    ``sys.argv`` (#401). Exercises the helper directly with
+    monkeypatched argv so the test doesn't depend on the typer dispatch
+    layer (which would short-circuit on ``--version`` before the
+    callback-body mutex check ever ran — that's the bug).
+    """
+    import sys as _sys
+
+    from parbaked.cli import main as cli_main
+
+    monkeypatch.setattr(_sys, "argv", ["parbaked", "--quiet", "--verbose", "--version"])
+    with pytest.raises(SystemExit) as excinfo:
+        cli_main._argv_check_verbosity_mutex()
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    assert "--quiet" in err or "-q" in err
+    assert "--verbose" in err or "-v" in err
+    assert "mutually exclusive" in err
+
+
+def test_argv_mutex_helper_exits_2_on_short_flags(monkeypatch, capsys) -> None:
+    """Short-flag combo ``-q -v`` is detected too (#401)."""
+    import sys as _sys
+
+    from parbaked.cli import main as cli_main
+
+    monkeypatch.setattr(_sys, "argv", ["parbaked", "-q", "-v", "--version"])
+    with pytest.raises(SystemExit) as excinfo:
+        cli_main._argv_check_verbosity_mutex()
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    assert "mutually exclusive" in err
+
+
+def test_argv_mutex_helper_passes_when_only_quiet(monkeypatch) -> None:
+    """Only ``--quiet`` (no ``--verbose``) — helper is a no-op (#401)."""
+    import sys as _sys
+
+    from parbaked.cli import main as cli_main
+
+    monkeypatch.setattr(_sys, "argv", ["parbaked", "--quiet", "--version"])
+    cli_main._argv_check_verbosity_mutex()  # no exception expected
+    monkeypatch.setattr(_sys, "argv", ["parbaked", "-q", "version"])
+    cli_main._argv_check_verbosity_mutex()  # no exception expected
+
+
+def test_argv_mutex_helper_passes_when_only_verbose(monkeypatch) -> None:
+    """Only ``--verbose`` (no ``--quiet``) — helper is a no-op (#401)."""
+    import sys as _sys
+
+    from parbaked.cli import main as cli_main
+
+    monkeypatch.setattr(_sys, "argv", ["parbaked", "--verbose", "--version"])
+    cli_main._argv_check_verbosity_mutex()  # no exception expected
+    monkeypatch.setattr(_sys, "argv", ["parbaked", "-v", "version"])
+    cli_main._argv_check_verbosity_mutex()  # no exception expected
+
+
+def test_argv_mutex_helper_honours_double_dash_separator(monkeypatch) -> None:
+    """Tokens after the POSIX ``--`` separator are positional values,
+    not options, so the helper must not scan them (#401). Without this
+    carve-out, a future ``parbaked some-cmd -- --quiet --verbose``
+    (passing the literal strings as positional args to some subcommand)
+    would falsely trigger the mutex error.
+    """
+    import sys as _sys
+
+    from parbaked.cli import main as cli_main
+
+    monkeypatch.setattr(
+        _sys, "argv", ["parbaked", "some-cmd", "--", "--quiet", "--verbose"]
+    )
+    cli_main._argv_check_verbosity_mutex()  # no exception expected
+
+
+def test_argv_mutex_caught_through_cli_entry_with_version_flag(
+    monkeypatch, capsys
+) -> None:
+    """End-to-end: ``parbaked --quiet --verbose --version`` through
+    ``cli_entry`` exits 2, never prints the version (#401). Pre-#401
+    the eager ``--version`` callback fired first and printed the
+    version with both flags accepted — exit 0 — directly contradicting
+    the help text.
+
+    Uses ``cli_entry`` (the actual console-script entry point) rather
+    than ``CliRunner.invoke(cli_app, ...)``: the bug is between argv
+    and ``app()``, so the test must exercise that boundary.
+    """
+    import sys as _sys
+
+    from parbaked.cli import main as cli_main
+
+    monkeypatch.setattr(
+        _sys, "argv", ["parbaked", "--quiet", "--verbose", "--version"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli_main.cli_entry()
+    assert excinfo.value.code == 2
+    out_err = capsys.readouterr()
+    # Version string must NOT appear — the whole point of the fix is to
+    # block the eager callback from firing.
+    from parbaked import __version__
+
+    assert __version__ not in out_err.out
+    assert "mutually exclusive" in out_err.err
+
+
+def test_argv_mutex_caught_through_cli_entry_with_install_completion(
+    monkeypatch, capsys
+) -> None:
+    """``parbaked --quiet --verbose --install-completion`` exits 2
+    too — every eager-callback path inherits the mutex from the
+    pre-``app()`` argv scan (#401). This case was silently accepted
+    pre-#401 the same way ``--version`` was; the fix catches all
+    eager flags at once because it lives above typer's dispatch.
+    """
+    import sys as _sys
+
+    from parbaked.cli import main as cli_main
+
+    monkeypatch.setattr(
+        _sys, "argv", ["parbaked", "--quiet", "--verbose", "--install-completion"]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli_main.cli_entry()
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    assert "mutually exclusive" in err
+
+
 def test_version_subcommand_without_verbosity_flags_unchanged() -> None:
     """``parbaked version`` (no flag) is byte-identical to its pre-#318
     output — the default verbosity branch must not alter behaviour for
