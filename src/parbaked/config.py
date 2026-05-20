@@ -580,6 +580,18 @@ class ParbakedConfig(BaseSettings):
             "of admin IPs."
         ),
     )
+    ratelimit_admin_reset: str = Field(
+        default="10/hour",
+        description=(
+            "Per-IP limit on POST /admin/api/users/{email}/reset-password "
+            "(JSON admin API). Tighter than ``ratelimit_admin_login`` "
+            "(default 5/minute) because the reset response body carries "
+            "a full account-takeover URL — a leaked Bearer token at the "
+            "login bucket could drain ~600 reset URLs/hour. 10/hour "
+            "covers the realistic operator-issued-reset cadence (#450 "
+            "tester review)."
+        ),
+    )
     ratelimit_global: str = Field(
         default="100/minute",
         description="Default per-IP limit applied to all parbaked routes",

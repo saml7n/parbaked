@@ -52,9 +52,17 @@ promises a CHANGELOG migration recipe for every breaking change.
   Same operations layer (`parbaked.operations.users`) as the CLI and
   MCP surfaces — three-surface parity. Bearer auth + admin check on
   every endpoint; 401 unauth / 403 non-admin / 422 malformed body.
+  Bearer-flow uses the same admin-session JWT the cookie carries
+  and shares the cookie's revocation table (`_parbaked_admin_revocations`),
+  so a cookie-flow logout immediately invalidates the matching Bearer.
   Consumer `hooks.py` fires on approve / reject (matching CLI #332
-  + MCP #356). Useful for: ChatOps / Slack bot integrations,
-  ops dashboards in another service, terraform-style provisioning.
+  + MCP #356). Rate-limit asymmetry: approve / reject / list / show
+  share `ratelimit_admin_login` (default 5/minute), but
+  `POST /reset-password` is on the tighter new
+  `ratelimit_admin_reset` knob (default 10/hour) because the
+  response body carries a full-account-takeover URL. Useful for:
+  ChatOps / Slack bot integrations, ops dashboards in another
+  service, terraform-style provisioning.
 
 ### Changed
 - **README lede rewritten — pain-removal framing, no "Pocketbase" reference**
