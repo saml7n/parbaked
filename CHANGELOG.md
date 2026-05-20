@@ -13,6 +13,20 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Changed
 
+### Security
+- **`parbaked eject` users.csv now safe to open in spreadsheet apps**
+  (#403, OWASP CSV Injection): a user signing up via the public
+  `/auth/signup` endpoint with a name like
+  `=HYPERLINK("http://evil.example.com")` would write that string
+  verbatim into the eject-emitted `users.csv`. Opening the file in
+  Excel / LibreOffice Calc / Google Sheets executed the formula,
+  enabling drive-by hits on the operator's machine. Every cell the
+  eject writer emits is now prefixed with `'` when it starts with a
+  formula-trigger character (`=`, `+`, `-`, `@`, `\t`, `\r`) — the
+  standard OWASP-recommended mitigation. The apostrophe is consumed
+  by the spreadsheet app (renders as text only) and a future restore
+  pipeline strips it on read.
+
 ### Fixed
 - **`parbaked new --force` no longer rmtree's user-added files inside
   a parbaked scaffold** (#402, second iteration of #389): the #396
