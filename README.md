@@ -217,3 +217,6 @@ Issues and PRs welcome.
 ## License
 
 MIT — see [LICENSE](https://github.com/saml7n/parbaked/blob/main/LICENSE).
+
+<!-- mcp-name: io.github.saml7n/parbaked -->
+
