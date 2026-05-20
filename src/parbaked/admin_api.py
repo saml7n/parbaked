@@ -1,0 +1,451 @@
+"""JSON+Bearer admin API (#359).
+
+Programmatic counterpart to the CSRF-gated HTML admin form posts in
+:mod:`parbaked.admin`. Same operations — approve / reject / list / show /
+issue reset link — but called as JSON over ``Authorization: Bearer <jwt>``
+instead of cookie-session + double-submit form posts.
+
+**Why a second admin surface.** The HTML form admin is right for a
+browser-driven operator; the CSRF dance (GET to plant the cookie, then
+form POST with the matching token) is essentially impossible for
+non-browser callers — CI harnesses, ChatOps bots, AI agents driving
+parbaked from another service, a custom React admin panel sitting on
+top of parbaked. Pre-#359 those callers had two unfriendly choices:
+``subprocess.run(["parbaked", "users", "approve", email])`` (needs the
+binary on PATH + a writable DB path on the calling host), or a fragile
+script that establishes the admin cookie session then extracts the
+CSRF token out of a follow-up GET. Neither pattern survives contact
+with real test automation. The JSON+Bearer surface is the third leg
+the existing CLI / MCP / HTTP triad implied — same operations layer
+(``parbaked.auth.service`` for the state transitions,
+``parbaked.operations.users`` for the read paths) so audit events,
+hook firings, and idempotency guarantees are byte-for-byte identical
+to the other two surfaces (the three-surface parity pinned by #332 +
+#356).
+
+**Auth shape.** The Bearer token is the same admin session JWT the
+admin cookie carries today — minted by
+:func:`create_admin_session_token`, verified by
+:func:`verify_admin_session_token`. We deliberately don't introduce a
+separate "admin Bearer JWT" type: one signing surface, one revocation
+table (``_parbaked_admin_revocations``), one TTL knob.
+
+**Status codes for unauthed callers.**
+
+- No ``Authorization`` header → 401 ``Not authenticated``.
+- ``Authorization: Bearer <admin-token>`` that decodes + audience-matches
+  → admin, request proceeds.
+- ``Authorization: Bearer <user-token>`` (regular ``/auth/login`` JWT)
+  → 403 ``Admin role required``. The distinction matters: a regular
+  user JWT is a *valid* credential, just not the right one for this
+  surface, so the caller knows they have to swap the token — not
+  refresh it.
+- Anything else (garbage, expired admin token, wrong audience) → 401
+  ``Invalid or expired admin token``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field
+from slowapi import Limiter
+from sqlmodel import Session, select
+
+from parbaked._clientip import client_ip
+from parbaked.auth.jwt import InvalidTokenError, decode_jwt
+from parbaked.auth.models import User
+from parbaked.auth.service import approve_user, reject_user
+from parbaked.auth.tokens import (
+    InvalidAdminSession,
+    create_password_reset_token,
+    verify_admin_session_token,
+)
+from parbaked.config import ParbakedConfig
+from parbaked.email.base import EmailTransport
+from parbaked.email.templates import Templates
+from parbaked.hooks import Hooks
+
+# Bearer credential extractor. ``auto_error=False`` so we can produce
+# the parbaked-standard 401 detail string instead of FastAPI's default
+# ``Not authenticated`` with the ``WWW-Authenticate`` header dance.
+_bearer = HTTPBearer(auto_error=False)
+
+
+# ---------------------------------------------------------------------------
+# Request / response schemas
+# ---------------------------------------------------------------------------
+
+
+class _ApproveRejectBody(BaseModel):
+    """Optional body for approve / reject. Default ``email_user=True``
+    matches the CLI / HTML admin default — the welcome / rejection email
+    fires unless the caller opts out. Set ``email_user=False`` when the
+    caller has its own notification channel (Slack bot pinging the user
+    in-app) or when moderating obvious junk where re-emailing would only
+    irritate a spam target."""
+
+    email_user: bool = Field(
+        default=True,
+        description=(
+            "Whether to send the approval / rejection email to the user. "
+            "Defaults to True — set False to suppress, e.g. when the caller "
+            "has its own notification channel."
+        ),
+    )
+
+
+class _NullTransport:
+    """No-op transport for the ``email_user=False`` branch.
+
+    Mirrors the CLI's ``_NullEmail`` and the MCP ``tool_users_reject``'s
+    inline equivalent — accepts ``send(...)`` and silently drops the
+    message. Used when the caller wants the state transition without
+    the user-facing email (e.g. moderating obvious junk where the
+    rejection notice would only irritate a spam target).
+    """
+
+    def send(self, message) -> None:  # noqa: ARG002 — protocol stub
+        return None
+
+
+def _user_view_dict(user: User) -> dict:
+    """Project a :class:`User` row into the API JSON shape.
+
+    Centralised so adding a field in the model is a one-line change to
+    every endpoint that returns a user, and so the field names + value
+    types stay in lock-step with the MCP / CLI surfaces' shapes (which
+    project off the same field set — see ``tool_users_show`` and the
+    CLI's ``users show --json``).
+    """
+    return {
+        "id": str(user.id),
+        "email": user.email,
+        "name": user.name,
+        "status": user.status.value,
+        "email_verified": user.email_verified_at is not None,
+        "email_verified_at": (
+            user.email_verified_at.isoformat()
+            if user.email_verified_at is not None
+            else None
+        ),
+        "created_at": user.created_at.isoformat(),
+        "approved_at": (
+            user.approved_at.isoformat() if user.approved_at is not None else None
+        ),
+        "revoked_at": (
+            user.revoked_at.isoformat() if user.revoked_at is not None else None
+        ),
+    }
+
+
+def _user_list_item_dict(user: User) -> dict:
+    """Trimmed projection for the list endpoint — same field names as
+    :func:`_user_view_dict` but only the six fields ``tool_users_list``
+    and the CLI's ``users list --json`` emit.
+    """
+    return {
+        "id": str(user.id),
+        "email": user.email,
+        "name": user.name,
+        "status": user.status.value,
+        "email_verified": user.email_verified_at is not None,
+        "created_at": user.created_at.isoformat(),
+    }
+
+
+def _find_user_by_email(session: Session, email: str) -> User:
+    """Resolve a user by email (case-insensitive). Raises 404 on miss.
+
+    Emails are stored lower-cased at signup (#164), so a caller passing
+    ``Foo@x.com`` resolves the same row as ``foo@x.com`` — same
+    discipline the CLI ``_find_user`` and MCP ``tool_users_show`` use,
+    so the three surfaces never disagree about whether a user exists.
+    """
+    user = session.exec(select(User).where(User.email == email.lower())).first()
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"no user with email {email}",
+        )
+    return user
+
+
+# ---------------------------------------------------------------------------
+# Bearer-admin dependency
+# ---------------------------------------------------------------------------
+
+
+def _make_admin_bearer(config: ParbakedConfig) -> Callable[..., None]:
+    """Build the FastAPI dependency that authorises an admin Bearer token.
+
+    Two failure modes, deliberately distinguished by status code:
+
+    - 401 when the caller didn't present a usable credential at all
+      (no header, garbage token, expired admin token, wrong signature).
+      The caller needs to obtain a fresh admin token before retrying.
+    - 403 when the caller presented a *valid* user JWT — they're
+      authenticated as a normal user but this surface requires the
+      admin token. Surfaces as ``Admin role required`` so the caller
+      knows they have to swap the credential, not refresh it.
+    """
+
+    def _require_admin_bearer(
+        creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
+    ) -> None:
+        if creds is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Not authenticated",
+            )
+
+        token = creds.credentials
+
+        # Happy path: the token decodes as an admin session JWT
+        # (audience-scoped, minted by ``create_admin_session_token``).
+        # We DON'T consult the ``_parbaked_admin_revocations`` table
+        # here — that table is keyed on cookie-flow logouts via the
+        # ``parbaked_admin_session`` jti, and Bearer callers haven't
+        # gone through ``POST /auth/admin/logout`` (which is a form
+        # POST). If we ever introduce a Bearer-flow logout it would
+        # write into the same table and this check would pick it up
+        # naturally.
+        try:
+            verify_admin_session_token(token, config)
+            return
+        except InvalidAdminSession:
+            pass
+
+        # The token isn't an admin token. Is it a *valid user* token?
+        # If so, the caller is authenticated but not as admin — that's
+        # the 403 branch.
+        try:
+            payload = decode_jwt(token, config)
+        except InvalidTokenError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or expired admin token",
+            ) from exc
+
+        if not payload.get("sub"):
+            # Decoded but no subject — treat as an unusable credential
+            # rather than a non-admin user JWT (the parbaked user JWT
+            # contract pins ``sub`` as a UUID, see
+            # docs/data-format-guarantees.md).
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or expired admin token",
+            )
+
+        # Valid user JWT — authenticated, but not as admin.
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin role required",
+        )
+
+    return _require_admin_bearer
+
+
+# ---------------------------------------------------------------------------
+# Router builder
+# ---------------------------------------------------------------------------
+
+
+def build_admin_api_router(
+    config: ParbakedConfig,
+    get_session: Callable[..., Session],
+    email_transport: EmailTransport,
+    templates: Templates,
+    *,
+    hooks: Hooks | None = None,
+    limiter: Limiter | None = None,
+    prefix: str = "/admin/api",
+) -> APIRouter:
+    """Construct the JSON+Bearer admin API router (#359).
+
+    Mounted at ``/admin/api`` by default so it sits beside the existing
+    ``/auth/admin`` HTML form surface without overlapping it. The
+    operations layer (``parbaked.auth.service`` for approve / reject,
+    ``parbaked.operations.users`` for the read path,
+    ``parbaked.auth.tokens`` for the reset token) is reused unchanged —
+    this router is intentionally thin so audit events, hook firings,
+    and idempotency guarantees stay identical to the CLI / MCP / HTML
+    surfaces (the three-surface parity pinned by #332 + #356).
+    """
+    hooks = hooks or Hooks()
+    router = APIRouter(
+        prefix=prefix,
+        tags=["admin-api"],
+        # Keep the JSON surface out of OpenAPI for now — the HTML admin
+        # tree is already ``include_in_schema=False`` and we want the
+        # JSON shape documented in AGENTS.md before publishing it.
+        include_in_schema=False,
+    )
+
+    require_admin = _make_admin_bearer(config)
+
+    # slowapi requires the decorator at definition time, so we resolve
+    # to a no-op when no limiter is provided (tests, framework-internal
+    # callers). Re-uses the same ``ratelimit_admin_login`` knob the HTML
+    # admin login uses — a leaked Bearer token shouldn't be able to fire
+    # approve / reject faster than the HTML form would.
+    def _limit(rule: str) -> Callable[[Callable], Callable]:
+        if limiter is None:
+            return lambda f: f
+        return limiter.limit(rule)
+
+    def _pick_transport(suppress: bool) -> EmailTransport:
+        """Return :class:`_NullTransport` when the caller asked to suppress
+        the user-facing email, otherwise the real transport injected at
+        router build time. Mirrors the CLI ``--no-email`` plumbing.
+        """
+        if suppress:
+            return _NullTransport()  # type: ignore[return-value]
+        return email_transport
+
+    # ----- GET /users ------------------------------------------------
+    @router.get(
+        "/users",
+        dependencies=[Depends(require_admin)],
+    )
+    @_limit(config.ratelimit_admin_login)
+    def list_users_route(
+        request: Request,  # noqa: ARG001 — slowapi key
+        response: Response,  # noqa: ARG001 — slowapi injects rate-limit headers
+        status_filter: str | None = None,
+        session: Session = Depends(get_session),
+    ) -> dict:
+        """List users. Optional ``status`` query filter (pending / active
+        / rejected).
+
+        Wraps :func:`parbaked.operations.users.list_users` — the same
+        function the CLI's ``parbaked users list --json`` and the MCP's
+        ``tool_users_list`` call into (#228). Envelope shape matches
+        those surfaces byte-for-byte: ``{"ok": true, "users": [...]}``.
+        """
+        from parbaked.operations.users import list_users
+
+        rows = list_users(session)
+        if status_filter is not None:
+            rows = [u for u in rows if u.status.value == status_filter]
+        return {
+            "ok": True,
+            "users": [_user_list_item_dict(u) for u in rows],
+        }
+
+    # ----- GET /users/{email} ---------------------------------------
+    @router.get(
+        "/users/{email}",
+        dependencies=[Depends(require_admin)],
+    )
+    @_limit(config.ratelimit_admin_login)
+    def show_user_route(
+        request: Request,  # noqa: ARG001 — slowapi key
+        response: Response,  # noqa: ARG001 — slowapi injects rate-limit headers
+        email: str,
+        session: Session = Depends(get_session),
+    ) -> dict:
+        """Get a single user. Mirrors :func:`tool_users_show`."""
+        user = _find_user_by_email(session, email)
+        return {"ok": True, "user": _user_view_dict(user)}
+
+    # ----- POST /users/{email}/approve -------------------------------
+    @router.post(
+        "/users/{email}/approve",
+        dependencies=[Depends(require_admin)],
+    )
+    @_limit(config.ratelimit_admin_login)
+    def approve_route(
+        request: Request,
+        response: Response,  # noqa: ARG001 — slowapi injects rate-limit headers
+        email: str,
+        body: _ApproveRejectBody | None = None,
+        session: Session = Depends(get_session),
+    ) -> dict:
+        """Approve a user. Idempotent — already-active users return 200
+        with ``fired_hooks=[]`` and no welcome email is re-sent (#336).
+        """
+        # Body is optional; fall back to default when the caller omits
+        # it (``POST .../approve`` with no body should work — the most
+        # common shape for a CI script).
+        body = body or _ApproveRejectBody()
+        user = _find_user_by_email(session, email)
+        changed = approve_user(
+            user, session,
+            config=config, email=_pick_transport(not body.email_user),
+            templates=templates, hooks=hooks, via="api",
+            ip=client_ip(request, config),
+        )
+        return {
+            "ok": True,
+            "user": _user_view_dict(user),
+            "fired_hooks": ["on_approve"] if changed else [],
+        }
+
+    # ----- POST /users/{email}/reject --------------------------------
+    @router.post(
+        "/users/{email}/reject",
+        dependencies=[Depends(require_admin)],
+    )
+    @_limit(config.ratelimit_admin_login)
+    def reject_route(
+        request: Request,
+        response: Response,  # noqa: ARG001 — slowapi injects rate-limit headers
+        email: str,
+        body: _ApproveRejectBody | None = None,
+        session: Session = Depends(get_session),
+    ) -> dict:
+        """Reject a user. Symmetric to approve — idempotent, side-effects
+        gated by the transition (#336).
+        """
+        body = body or _ApproveRejectBody()
+        user = _find_user_by_email(session, email)
+        changed = reject_user(
+            user, session,
+            config=config, email=_pick_transport(not body.email_user),
+            templates=templates, hooks=hooks, via="api",
+            ip=client_ip(request, config),
+        )
+        return {
+            "ok": True,
+            "user": _user_view_dict(user),
+            "fired_hooks": ["on_reject"] if changed else [],
+        }
+
+    # ----- POST /users/{email}/reset-password ------------------------
+    @router.post(
+        "/users/{email}/reset-password",
+        dependencies=[Depends(require_admin)],
+    )
+    @_limit(config.ratelimit_admin_login)
+    def reset_password_route(
+        request: Request,  # noqa: ARG001 — slowapi key
+        response: Response,  # noqa: ARG001 — slowapi injects rate-limit headers
+        email: str,
+        session: Session = Depends(get_session),
+    ) -> dict:
+        """Mint a one-shot password-reset URL for the user.
+
+        Mirrors the CLI's ``parbaked users issue-reset`` and the MCP's
+        ``tool_users_issue_reset`` — same token shape
+        (:func:`create_password_reset_token`), same TTL (the configured
+        ``password_reset_expiry_hours``), same fingerprint-binding so a
+        subsequent password rotation invalidates the URL.
+
+        Useful when the deployment is in dashboard-only mode (no email
+        transport) or when the real reset email bounced and an admin
+        wants to hand the link to the user over Slack / etc.
+        """
+        user = _find_user_by_email(session, email)
+        token = create_password_reset_token(user.id, user.password_hash, config)
+        reset_url = f"{config.app_url.rstrip('/')}/auth/reset/{token}"
+        return {
+            "ok": True,
+            "email": user.email,
+            "reset_url": reset_url,
+            "valid_for_hours": config.password_reset_expiry_hours,
+        }
+
+    return router

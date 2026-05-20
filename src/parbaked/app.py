@@ -30,6 +30,7 @@ from sqlalchemy.engine import Engine
 from sqlmodel import Session, SQLModel, create_engine
 
 from parbaked.admin import build_admin_router
+from parbaked.admin_api import build_admin_api_router
 from parbaked.auth.deps import make_current_user
 from parbaked.auth.router import build_auth_router
 from parbaked.auth.validators import install_validation_error_handler
@@ -300,6 +301,22 @@ class Parbaked:
                 self.config,
                 self.get_session,
                 self.admin_password,
+                self.email,
+                self.templates,
+                hooks=self.hooks,
+                limiter=limiter,
+            )
+        )
+        # JSON+Bearer admin API (#359). Sits at ``/admin/api/*`` so it
+        # doesn't overlap the HTML admin tree at ``/auth/admin/*``.
+        # Same ``self.hooks`` instance — so ``on_approve`` /
+        # ``on_reject`` fire identically whether the operation came
+        # from the HTML dashboard, the CLI, the MCP tool, or this
+        # JSON API (the three-surface parity pinned by #332 + #356).
+        app.include_router(
+            build_admin_api_router(
+                self.config,
+                self.get_session,
                 self.email,
                 self.templates,
                 hooks=self.hooks,

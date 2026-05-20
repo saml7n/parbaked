@@ -46,6 +46,16 @@ promises a CHANGELOG migration recipe for every breaking change.
   patch-line notice; the policy now makes that notice the explicit
   contract rather than implicit precedent.
 
+- **JSON+Bearer admin API at `/admin/api/*`** (#359): programmatic
+  approve / reject / list / show / reset-password without going
+  through the CSRF-gated HTML form posts or shelling out to the CLI.
+  Same operations layer (`parbaked.operations.users`) as the CLI and
+  MCP surfaces — three-surface parity. Bearer auth + admin check on
+  every endpoint; 401 unauth / 403 non-admin / 422 malformed body.
+  Consumer `hooks.py` fires on approve / reject (matching CLI #332
+  + MCP #356). Useful for: ChatOps / Slack bot integrations,
+  ops dashboards in another service, terraform-style provisioning.
+
 ### Changed
 - **README lede rewritten — pain-removal framing, no "Pocketbase" reference**
   (#455): the v1.3.0 "Python Pocketbase" positioning (#323) was useful
