@@ -679,6 +679,10 @@ def eject(
             )
             continue
         if stale_csv.is_file():
+            # ``stale`` came from the prior MANIFEST.md's table
+            # list (not user input); the resolved path was just
+            # confirmed to live under ``output_dir / "data"``.
+            # safety: sandbox + sentinel — bounded path, known name.
             stale_csv.unlink()
 
     # Deploy targets (Dockerfile + fly.toml) — same code path as #48.

@@ -291,6 +291,10 @@ def _push_secrets_via_stdin(
     except KeyboardInterrupt:
         rc = 130
     finally:
+        # ``tempfile_path`` is the ``NamedTemporaryFile`` this same
+        # function created above (``delete=False`` because we hand it
+        # to fly via stdin first). Convention per #397's audit rule.
+        # safety: lifetime — tempfile we created in this function.
         Path(tempfile_path).unlink(missing_ok=True)
     return rc
 
