@@ -11,6 +11,33 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Added
 
+### Changed
+
+### Security
+
+### Fixed
+
+## [1.3.2a2] — 2026-05-20
+
+Second alpha on the 1.3.2 patch line. Three fixes filed by regression
+testing against 1.3.2a1, plus the destructive-call audit rule that
+closes the loop on the #389 / #402 data-loss class:
+
+- **#424 → #433** (security): admin JTI revocations now persist to a
+  new `_parbaked_admin_revocations` SQLite table — previously the set
+  was in-memory only, so a stolen-cookie attacker could re-use the
+  cookie for up to 12 hours after the operator's logout if parbaked
+  restarted in that window.
+- **#430 → #431**: lone-surrogate's sibling — `NaN` / `Infinity` /
+  `-Infinity` in JSON bodies on `/auth/*` now return 422 instead of
+  500. Same handler-chain bug class as #414.
+- **#397 → #432**: process-hardening — a CI-time audit walks the AST
+  under `cli/` and `operations/`, asserts every destructive
+  filesystem call has a `# safety: ...` comment naming the guard.
+  Catches the #389-class data-loss pattern before it reaches main.
+
+### Added
+
 - **CI-time audit: destructive calls in CLI/operations require a
   safety comment** (#397, process hardening from #389 / #402): a
   new test in `tests/test_destructive_calls_audit.py` walks the
