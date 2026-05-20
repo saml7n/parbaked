@@ -41,6 +41,24 @@ promises a CHANGELOG migration recipe for every breaking change.
   from writing instead of what it's "like." Pocketbase comparison
   preserved as a bottom-of-README FAQ entry for search intent.
 
+- **Internal helper consolidation** (#428): small helpers duplicated
+  across modules (port probe, `sys.path` scaffolding for consumer
+  autoload) moved to single shared locations. `_port_in_use` lifted
+  from `parbaked.cli.ops` + `parbaked.mcp.server` into
+  `parbaked._net.port_in_use(host, port)`; the MCP module keeps a
+  thin one-arg wrapper for back-compat with existing
+  test-monkeypatch shapes. `sys.path` mutation in
+  `_autoload_consumer_models` / `_autoload_consumer_hooks` extracted
+  to `parbaked._path_utils.ensure_project_root_importable`. One
+  subtle pre-existing divergence surfaced: the models-autoload
+  branch inserted the un-resolved cwd while the hooks-autoload
+  branch resolved first — the shared helper now resolves on both
+  paths (matches what hooks already did and what #409 documents);
+  the models branch removes the resolved path on exit so the change
+  stays internal to the function. Behaviour unchanged; no public-API
+  surface affected. Pure refactor — closes the duplication audit
+  from the v1.3 cleanup pass.
+
 ### Security
 
 ### Fixed

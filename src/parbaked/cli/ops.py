@@ -11,7 +11,7 @@ import logging
 import os
 import re
 import shutil
-import socket
+import socket  # noqa: F401  retained so tests can ``patch("parbaked.cli.ops.socket.socket")`` after the #428 lift of ``_port_in_use`` into ``parbaked._net`` (the patch targets the global socket module by reference, this import keeps the reference path live)
 import subprocess
 import threading
 import time
@@ -20,6 +20,7 @@ from pathlib import Path
 
 import typer
 
+from parbaked._net import port_in_use as _port_in_use
 from parbaked.cli._console import (
     console,
     error,
@@ -377,38 +378,6 @@ def _validate_port_range(port: int) -> None:
             f"Port {port} is out of range. Valid ports are 1-65535."
         )
         raise typer.Exit(1)
-
-
-def _port_in_use(host: str, port: int) -> bool:
-    """Return ``True`` if something is already listening on ``host:port`` (#315).
-
-    Pre-flight check before we hand control to uvicorn. We use
-    ``connect_ex`` rather than ``bind`` because ``bind`` on a non-loopback
-    interface (e.g. ``0.0.0.0``) can succeed for a fleeting moment on
-    macOS even when another process already holds the port via SO_REUSEPORT
-    games, and we'd then race uvicorn to the same error. ``connect_ex``
-    asks "is there a listener?" directly and is the same probe industry
-    tools (Vite, Streamlit) use.
-
-    ``host=0.0.0.0`` means "all interfaces", which isn't a valid connect
-    target — substitute the loopback so the probe asks "is anyone
-    listening on the local box at this port?". That's the right
-    question: uvicorn's bind on 0.0.0.0 would conflict with a listener
-    on 127.0.0.1 just as much as with one on 0.0.0.0.
-    """
-    probe_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.settimeout(0.5)
-            return sock.connect_ex((probe_host, port)) == 0
-    except OSError:
-        # IPv6 hosts (``::``, ``::1``) raise ``socket.gaierror`` against
-        # an ``AF_INET`` socket — also any other "we can't probe this
-        # safely" error. Returning False means "we couldn't determine
-        # the port was in use" which lets uvicorn handle its own
-        # binding errors as a fallback rather than blocking a valid
-        # config (#315 Devin).
-        return False
 
 
 def _identify_port_holder(port: int) -> tuple[int | None, str | None]:

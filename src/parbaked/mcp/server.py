@@ -26,13 +26,14 @@ import json
 import keyword
 import os
 import shutil
-import socket
 import subprocess
 import textwrap
 from collections.abc import Callable
 from io import StringIO
 from pathlib import Path
 from typing import Any
+
+from parbaked._net import port_in_use as _shared_port_in_use
 
 
 def _have_mcp() -> bool:
@@ -50,9 +51,14 @@ def _port_in_use(port: int) -> bool:
     twice in a row — without this, the second Popen succeeds but uvicorn
     inside it crashes with "address already in use", leaving the agent with
     a zombie pid and no usable signal (#184).
+
+    Thin wrapper around the shared :func:`parbaked._net.port_in_use`
+    (#428) so the CLI and MCP surfaces share one probe implementation.
+    The MCP tool only ever launches uvicorn against ``127.0.0.1`` (see
+    :func:`tool_dev`), so the host is pinned here — the public signature
+    stays single-arg for back-compat with existing test monkeypatches.
     """
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        return s.connect_ex(("127.0.0.1", port)) == 0
+    return _shared_port_in_use("127.0.0.1", port)
 
 
 # --------------------------------------------------------------------- tools

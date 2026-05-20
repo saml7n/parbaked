@@ -39,6 +39,7 @@ from fastapi import APIRouter, Depends, FastAPI
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlmodel import Session
 
+from parbaked._path_utils import ensure_project_root_importable
 from parbaked.app import Parbaked
 from parbaked.config import ParbakedConfig
 
@@ -481,7 +482,6 @@ def _autoload_consumer_models() -> list[str]:
     ``models.py`` was picked up and which tables it declared.
     """
     import importlib
-    import sys
     from pathlib import Path as _P
 
     from sqlmodel import SQLModel
@@ -492,12 +492,15 @@ def _autoload_consumer_models() -> list[str]:
         return []
     offender = models_file if models_file.exists() else models_pkg
     # Make cwd importable in case the consumer's project isn't an
-    # installed package.
-    cwd = str(_P.cwd())
-    added = False
-    if cwd not in sys.path:
-        sys.path.insert(0, cwd)
-        added = True
+    # installed package. Shared with the hooks autoload via
+    # ``ensure_project_root_importable`` (#428) — both helpers need the
+    # same sys.path scaffolding, and growing it in two places is what
+    # made #356 possible. The models branch *removes* the entry once
+    # tables are registered (single-shot import; sibling lookups
+    # already resolved); the hooks branch leaves it behind for the
+    # lifetime of the process (hook bodies fire later).
+    cwd = _P.cwd()
+    added = ensure_project_root_importable(cwd)
     # Pop any cached models module from a different cwd (test/dev
     # scenarios that boot multiple parbaked apps in one process).
     # Production sees this branch on second-and-onwards reloads.
@@ -516,7 +519,7 @@ def _autoload_consumer_models() -> list[str]:
     finally:
         if added:
             with contextlib.suppress(ValueError):
-                sys.path.remove(cwd)
+                sys.path.remove(str(cwd.resolve()))
     # Compute consumer-side additions: tables registered during the
     # import that aren't parbaked-owned. Subtracting the ``before`` set
     # too means a test that imports ``models.py`` twice in one process
@@ -594,9 +597,10 @@ def _autoload_consumer_hooks(project_root: Path) -> dict[str, Any]:
     # MCP processes exit shortly after the command runs and the HTTP
     # path already has cwd on sys.path via uvicorn, so the mutation
     # matches what every other surface already lives with.
-    root_str = str(project_root.resolve())
-    if root_str not in sys.path:
-        sys.path.insert(0, root_str)
+    # Shared scaffolding helper (#428): same code path the models
+    # autoload uses, so a future tweak to "what does on-sys.path mean
+    # for consumer code?" only has to land in one place.
+    ensure_project_root_importable(project_root)
 
     module_name = "parbaked_consumer_hooks"
     # Pop any cached module from a prior boot (test scenarios that
