@@ -629,7 +629,16 @@ def current_user_from_cookie(
                 "Session was revoked — sign in again.",
             )
     if user.status != UserStatus.active:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "User not eligible")
+        # 403, NOT 401 — the kernel's ``current_user`` makes the same
+        # distinction (``parbaked.auth.deps.make_current_user``): 401
+        # for missing / invalid / revoked tokens, 403 for "token is
+        # fine, account isn't active yet". The starter's 3-state
+        # machine (anon / pending / me) keys off the difference; 401
+        # would collapse pending/rejected into anon and break the
+        # "account not active" screen.
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, f"Account is {user.status.value}"
+        )
     return user
 ```
 
