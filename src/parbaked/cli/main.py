@@ -849,8 +849,58 @@ def mcp() -> None:
 
 
 @app.command()
-def version() -> None:
-    """Print the installed parbaked version."""
+def version(
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help=(
+            "Emit a structured JSON envelope with parbaked version, "
+            "python version, and install path — useful for CI / agents "
+            "that want to verify the install without parsing the "
+            "human-readable string."
+        ),
+    ),
+) -> None:
+    """Print the installed parbaked version.
+
+    Default output is the bare version string for parity with
+    ``parbaked --version`` and the existing subcommand behaviour.
+    ``--json`` emits a structured envelope (``{"ok": true,
+    "parbaked_version": "...", "python_version": "...", "install_path":
+    "..."}``) for symmetry with ``parbaked status --json`` /
+    ``email setup status --json`` / ``deploy status --json`` so shell
+    pipelines and agents that don't speak MCP can verify the install
+    structurally rather than parsing the unstructured text.
+    """
+    if as_json:
+        import json as _json
+        import platform as _platform
+        from pathlib import Path as _Path
+
+        # ``install_path`` is the parbaked package directory on disk —
+        # the natural answer to "where did this CLI come from?" that
+        # ``uv tool install`` users and CI scripts ask. Resolved via
+        # the loaded module's ``__file__`` so it tracks editable
+        # installs / tool-installs / system installs equally.
+        import parbaked as _parbaked
+
+        install_path = (
+            str(_Path(_parbaked.__file__).resolve().parent)
+            if getattr(_parbaked, "__file__", None)
+            else None
+        )
+        payload = {
+            "ok": True,
+            "parbaked_version": __version__,
+            "python_version": _platform.python_version(),
+            "install_path": install_path,
+        }
+        # Plain ``print`` rather than ``console.print`` so rich's
+        # terminal-width line-wrapping doesn't break
+        # ``parbaked version --json | jq`` on narrow terminals / CI.
+        print(_json.dumps(payload, indent=2))
+        return
+
     # ``markup=False`` so any future version string containing brackets
     # round-trips verbatim.
     console.print(__version__, markup=False, highlight=False)
@@ -865,5 +915,83 @@ def version() -> None:
 app.command(name="completions")(_completions)
 
 
-if __name__ == "__main__":
+def _argv_hint_leading_hyphen_name() -> None:
+    """Pre-flight check for ``parbaked new -<…>`` (#393 part 3).
+
+    typer/click parses leading-hyphen tokens as short flags before
+    ``_validate_app_name`` ever runs, so ``parbaked new -leading-hyphen``
+    crashes with the unhelpful ``No such option '-l'`` (the parser sees
+    ``-l`` + ``eading-hyphen``-as-value, not a project name).
+    ``_validate_app_name`` already rejects leading-hyphen names with a
+    clear rules-cite — it just never gets the chance.
+
+    Workaround: scan ``sys.argv`` before typer dispatches. If the
+    operator typed ``parbaked new`` followed by a token starting with
+    ``-`` that isn't one of the known ``new`` long-option names, emit
+    the project-name rules error directly and exit 2. The known-flag
+    short-list mirrors ``new``'s typer.Option declarations above —
+    keep in sync if a flag is added there.
+    """
+    argv = sys.argv[1:]
+    # Skip the root-level flags (``-q`` / ``-v`` / ``-V`` / ``-h``) to
+    # find the subcommand. ``--`` terminates option parsing per POSIX
+    # convention and is the operator's documented escape hatch
+    # (``parbaked new -- -leading-hyphen``), so a literal ``--`` token
+    # means we're already in the right shape — bail out.
+    if "--" in argv:
+        return
+    try:
+        new_idx = argv.index("new")
+    except ValueError:
+        return
+    rest = argv[new_idx + 1:]
+    if not rest:
+        return
+    first = rest[0]
+    if not first.startswith("-"):
+        return
+    # Known ``new`` flags — long form only, since the misparse case is
+    # exactly "the operator passed a short-flag-looking token". Keep
+    # in sync with the typer.Option declarations above.
+    known_new_flags = {
+        "--parent", "-p",
+        "--force", "-f",
+        "--deploy",
+        "--skip-onboarding",
+        "--open",
+        "--no-install",
+        "-h", "--help",
+    }
+    # Tolerate ``--flag=value`` form by splitting on the first ``=``.
+    bare = first.split("=", 1)[0]
+    if bare in known_new_flags:
+        return
+    # Looks like a project-name with a leading hyphen — emit the same
+    # rules-cite ``_validate_app_name`` would, plus a ``--`` separator
+    # hint so the operator knows the escape hatch.
+    error(
+        "Project name must be lowercase, start with a letter, "
+        "use only letters/digits/hyphens, no trailing hyphen. "
+        f"(Got {first!r}.) If you really meant a leading-hyphen "
+        f"name, use the POSIX ``--`` separator: "
+        f"``parbaked new -- {first!r}``."
+    )
+    sys.exit(2)
+
+
+def cli_entry() -> None:
+    """Console-script entry point — wraps ``app()`` with #393 pre-flight.
+
+    The ``parbaked`` console script (see ``pyproject.toml``) points
+    here rather than at ``app`` directly, so we can run the
+    leading-hyphen project-name guard (#393 part 3) before typer/click
+    starts dispatching. Everything else is identical to invoking
+    ``app()`` directly — the typer Typer object stays the
+    test-and-MCP-discoverable surface.
+    """
+    _argv_hint_leading_hyphen_name()
     app()
+
+
+if __name__ == "__main__":
+    cli_entry()

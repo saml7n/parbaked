@@ -49,7 +49,7 @@ dev = [
 ]
 
 [project.scripts]
-parbaked = "parbaked.cli.main:app"
+parbaked = "parbaked.cli.main:cli_entry"
 
 [project.urls]
 Homepage = "https://github.com/saml7n/parbaked"
