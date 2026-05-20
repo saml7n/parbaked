@@ -135,12 +135,63 @@ def tool_add_route(
             "ok": False,
             "error": "route path must stay inside routes/ (no '..' components)",
         }
-    routes_dir = Path("routes").resolve()
+    # Root path has no slot in the autoloader's filename convention
+    # (#416): ``routes/index.py`` mounts at prefix ``""`` and the
+    # generated ``@router.get("")`` then trips FastAPI's "Prefix and
+    # path cannot be both empty" guard on the next ``parbaked dev``
+    # boot. The SPA fallback (``web/index.html``) already covers ``/``
+    # — point the agent there instead of writing a file that crashes
+    # boot. Also catches ``//`` / ``///`` and anything else that
+    # ``strip("/").split("/")`` collapses to no segments.
     if not parts:
-        # / → routes/index.py
-        rel = Path("routes/index.py")
-    else:
-        rel = Path("routes") / Path(*parts[:-1]) / f"{parts[-1]}.py"
+        return {
+            "ok": False,
+            "error": (
+                "Cannot add a route at '/'. The SPA fallback "
+                "(web/index.html) already serves '/'. Edit "
+                "web/index.html for the homepage, or pick a path "
+                "like '/api/foo'."
+            ),
+        }
+    # ``/index`` (and ``/api/index``, etc.) would write a file the
+    # autoloader's ``_path_to_prefix`` strips ``index`` from to derive
+    # the URL prefix — so a path like ``/index`` ends up mounted at
+    # ``/`` (the same crash the root-path rejection above is preventing),
+    # and ``/api/index`` ends up mounted at ``/api`` (the response's
+    # ``mounted_at`` field would lie). Reject any trailing ``index``
+    # segment up front so the operator picks a leaf name that produces
+    # an accurate mount (Devin caught this — #416 review).
+    if parts[-1] == "index":
+        mounted_at = "/" if len(parts) == 1 else "/" + "/".join(parts[:-1])
+        return {
+            "ok": False,
+            "error": (
+                f"Cannot add a route ending in '/index' (got '{path}'). "
+                "The autoloader strips trailing 'index' from filenames, "
+                f"so the file would mount at '{mounted_at}', not the "
+                "path you typed. Pick a different leaf name (e.g. "
+                "'home', 'main') or write the route file by hand."
+            ),
+        }
+    # Each segment must be a valid Python module name — the autoloader
+    # imports route files via ``importlib`` and derives module names
+    # from path segments. Reject ``/?bad``, ``/foo bar``, ``/foo.bar``
+    # etc. up front so an agent typo doesn't leave a file on disk that
+    # ``parbaked dev`` then refuses to import (#416).
+    for segment in parts:
+        if not segment.isidentifier() or keyword.iskeyword(segment):
+            return {
+                "ok": False,
+                "error": (
+                    f"route path segment {segment!r} is not a valid "
+                    "Python identifier — the autoloader derives "
+                    "module names from path segments. Use letters, "
+                    "digits, and underscores; no leading digit; not "
+                    "a reserved keyword."
+                ),
+            }
+    routes_dir = Path("routes").resolve()
+    rel = Path("routes") / Path(*parts[:-1]) / f"{parts[-1]}.py"
 
     # Defence-in-depth: resolve and confirm the target stays inside routes/.
     # Catches absolute paths, symlinks, and any traversal we missed above.

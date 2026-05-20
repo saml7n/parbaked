@@ -25,6 +25,15 @@ promises a CHANGELOG migration recipe for every breaking change.
   'Note'. ..."}` and leaves the file untouched. Mirrors the AST-walk
   precedent set by #301 for import deduplication.
 
+- **MCP `tool_add_route` rejects `path='/'`** (#416): the autoloader's
+  filename convention has no slot for the root path — the SPA
+  fallback (or `web/index.html`) covers `/`. Pre-#416, the tool
+  wrote a route file that crashed the next `parbaked dev` boot.
+  Now the call fails fast with `{"ok": False, "error": "Cannot add
+  a route at '/'. Edit web/index.html ..."}` and leaves the
+  filesystem untouched. Also rejects other path values that would
+  produce invalid filenames (`//`, `/?`-style, etc.).
+
 ## [1.3.1.post1] — 2026-05-20
 
 Doc-only post-release. No code changes; same wheel artifacts as 1.3.1.
