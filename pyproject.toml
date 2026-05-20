@@ -1,7 +1,7 @@
 [project]
 name = "parbaked"
 version = "1.4.0a2"
-description = "A par-baked starter for PoC apps: signup-with-approval auth, rate limiting, and deploy scaffolding for fly.io"
+description = "Agent-native FastAPI kernel for invite-only Python apps — MCP scaffold, auth, admin, dev, deploy to fly.io."
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "Sam Leighton" }]

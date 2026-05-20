@@ -2,18 +2,18 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.saml7n/parbaked",
   "title": "parbaked",
-  "description": "Agent-native FastAPI scaffold for invite-only Python apps. 15 MCP tools to scaffold a project, add routes + SQLModel tables, run dev, manage users (approve/reject/reset), check email/deploy status, and ship to fly.io.",
+  "description": "Scaffold invite-only Python/FastAPI apps: auth, admin dashboard, dev server, deploy to fly.io.",
   "repository": {
     "url": "https://github.com/saml7n/parbaked",
     "source": "github"
   },
-  "version": "1.4.0a1",
+  "version": "1.4.0a2",
   "websiteUrl": "https://github.com/saml7n/parbaked",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "parbaked[mcp]",
-      "version": "1.4.0a1",
+      "version": "1.4.0a2",
       "transport": {
         "type": "stdio"
       },
