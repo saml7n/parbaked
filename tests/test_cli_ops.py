@@ -31,6 +31,41 @@ def runner() -> CliRunner:
     return CliRunner()
 
 
+@pytest.fixture(autouse=True)
+def _isolate_os_environ():
+    """Snapshot ``os.environ`` and restore it after each test.
+
+    ``parbaked dev`` now seeds ``os.environ`` from ``.env`` before
+    exec-ing uvicorn (#408) so consumer routes that read
+    ``os.environ`` at import time (the documented @webhook pattern)
+    see ``.env`` values. Without this fixture, a test that writes
+    ``WEBHOOK_SECRET=...`` to a tmp ``.env`` leaks that key into
+    ``os.environ`` for every subsequent test — and the next test that
+    happens to read ``os.environ`` sees stale tmp-fixture values.
+    Snapshot the dict's items and replace them on teardown so each
+    test sees the parent process's env, not the previous test's
+    side-effects.
+
+    Equivalent to ``monkeypatch.setenv`` cross-test cleanup, but
+    monkeypatch only tracks values IT set — values inserted by the
+    code under test go undetected. So we restore from a full snapshot.
+    """
+    import os as _os
+
+    snapshot = dict(_os.environ)
+    try:
+        yield
+    finally:
+        # Replace in place rather than reassign — child code may hold
+        # references to the actual ``os.environ`` ``os._Environ`` object.
+        for key in list(_os.environ.keys()):
+            if key not in snapshot:
+                del _os.environ[key]
+        for key, value in snapshot.items():
+            if _os.environ.get(key) != value:
+                _os.environ[key] = value
+
+
 # -------------------- top-level wiring --------------------
 
 
@@ -567,7 +602,14 @@ def test_dev_respects_existing_env_var(runner, tmp_path, monkeypatch) -> None:
 def test_dev_respects_dotenv_with_export_prefix(runner, tmp_path, monkeypatch) -> None:
     # python-dotenv (which pydantic-settings uses) accepts an optional
     # ``export`` prefix on .env lines. Without stripping it our key match
-    # would fail and we'd silently clobber the user's intended app_url.
+    # would fail and we'd silently clobber the user's intended app_url
+    # with the localhost-port default.
+    #
+    # Post-#408: parbaked dev now ALSO loads .env into os.environ before
+    # exec so consumer @webhook decorators see the values at import time.
+    # The export-prefix form must still work end-to-end — the value lands
+    # in the uvicorn child env as the unprefixed .env value (no
+    # ``export `` leak into the key, no localhost-default clobber).
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
@@ -579,13 +621,21 @@ def test_dev_respects_dotenv_with_export_prefix(runner, tmp_path, monkeypatch) -
          patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["dev", "--port", "9000"])
     assert result.exit_code == 0
-    assert "PARBAKED_APP_URL" not in captured["env"]
+    # The .env value flows through to the uvicorn child via os.environ
+    # — never clobbered by the localhost-port default.
+    assert captured["env"]["PARBAKED_APP_URL"] == "https://tunnel.trycloudflare.com"
 
 
 def test_dev_respects_dotenv_file(runner, tmp_path, monkeypatch) -> None:
+    # Post-#408: parbaked dev now loads .env into os.environ before exec
+    # so the uvicorn child sees every .env value (including ones consumer
+    # routes read directly via ``os.environ[...]``). The PARBAKED_APP_URL
+    # path in particular must NOT be clobbered by the localhost-port
+    # default — the .env value wins.
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
+    monkeypatch.delenv("PARBAKED_OTHER", raising=False)
     (tmp_path / ".env").write_text(
         "# comment line\n"
         "PARBAKED_APP_URL=https://tunnel.trycloudflare.com\n"
@@ -596,8 +646,13 @@ def test_dev_respects_dotenv_file(runner, tmp_path, monkeypatch) -> None:
          patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["dev", "--port", "9000"])
     assert result.exit_code == 0
-    # We did NOT inject — pydantic-settings will load the .env value itself.
-    assert "PARBAKED_APP_URL" not in captured["env"]
+    # The .env value flows through to the uvicorn child via os.environ
+    # — never clobbered by the localhost-port default.
+    assert captured["env"]["PARBAKED_APP_URL"] == "https://tunnel.trycloudflare.com"
+    # Non-PARBAKED_APP_URL keys propagate too — that's the #408 fix:
+    # consumer @webhook decorators reading ``os.environ[...]`` at module
+    # import time now see .env values.
+    assert captured["env"]["PARBAKED_OTHER"] == "ignored"
 
 
 def test_dev_respects_parbaked_toml(runner, tmp_path, monkeypatch) -> None:
@@ -629,6 +684,216 @@ def test_dev_dotenv_without_app_url_does_not_block_injection(runner, tmp_path, m
         result = runner.invoke(app, ["dev", "--port", "9000"])
     assert result.exit_code == 0
     assert captured["env"]["PARBAKED_APP_URL"] == "http://localhost:9000"
+
+
+# -------------------- dev: .env → os.environ load (#408) --------------------
+#
+# ``parbaked dev`` loads ``.env`` into ``os.environ`` before exec-ing the
+# uvicorn child so consumer route modules that read ``os.environ`` at
+# module import time — the documented @webhook pattern reads
+# ``os.environ[secret_env]`` at decoration time, ``sentry_sdk.init`` /
+# third-party API key reads do the same — see the .env values. Pre-set
+# env beats .env (matching pydantic-settings' precedence).
+
+
+def test_dev_loads_dotenv_into_os_environ(runner, tmp_path, monkeypatch) -> None:
+    """Bare ``KEY=VALUE`` in .env lands in ``os.environ`` before exec
+    so consumer ``os.environ[KEY]`` reads at module-import time
+    succeed. This is the #408 repro: ``@webhook(secret_env=...)`` was
+    raising RuntimeError at boot even though the secret was in .env."""
+    import os as _os
+
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    monkeypatch.delenv("PARBAKED_RESEND_WEBHOOK_SECRET", raising=False)
+    (tmp_path / ".env").write_text(
+        "PARBAKED_RESEND_WEBHOOK_SECRET=test-secret-shhh\n"
+    )
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run({})):
+        result = runner.invoke(app, ["dev"])
+
+    assert result.exit_code == 0, result.output
+    # Parent process os.environ has been seeded — covers the
+    # module-import-time reads (consumer route file's @webhook
+    # decorator does ``os.environ[secret_env]`` at import time when
+    # uvicorn imports the routes/ tree).
+    assert _os.environ["PARBAKED_RESEND_WEBHOOK_SECRET"] == "test-secret-shhh"
+
+
+def test_dev_propagates_dotenv_to_uvicorn_child(runner, tmp_path, monkeypatch) -> None:
+    """The seeded values must flow through to the uvicorn child env
+    too — that's the actual delivery surface (``env = os.environ.copy()``
+    inside dev() builds the child env from the seeded parent)."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    monkeypatch.delenv("WEBHOOK_SECRET", raising=False)
+    monkeypatch.delenv("STRIPE_SECRET_KEY", raising=False)
+    (tmp_path / ".env").write_text(
+        "WEBHOOK_SECRET=hunter2\n"
+        "STRIPE_SECRET_KEY=sk_test_xxx\n"
+    )
+
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev"])
+
+    assert result.exit_code == 0, result.output
+    assert captured["env"]["WEBHOOK_SECRET"] == "hunter2"
+    assert captured["env"]["STRIPE_SECRET_KEY"] == "sk_test_xxx"
+
+
+def test_dev_dotenv_does_not_override_preset_env(runner, tmp_path, monkeypatch) -> None:
+    """``env > .env`` precedence — an operator-set shell env var beats
+    the .env value. Mirrors pydantic-settings' own precedence so the
+    config-object view and the os.environ view never drift."""
+    import os as _os
+
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    # Operator set this in the shell — must win over .env.
+    monkeypatch.setenv("WEBHOOK_SECRET", "fromenv")
+    (tmp_path / ".env").write_text("WEBHOOK_SECRET=fromfile\n")
+
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev"])
+
+    assert result.exit_code == 0, result.output
+    # Pre-set shell value untouched in both the parent and child.
+    assert _os.environ["WEBHOOK_SECRET"] == "fromenv"
+    assert captured["env"]["WEBHOOK_SECRET"] == "fromenv"
+
+
+def test_dev_no_dotenv_file_is_a_noop(runner, tmp_path, monkeypatch) -> None:
+    """No ``.env`` in cwd → dev must not crash and must not mutate
+    os.environ. Plenty of parbaked projects don't have one yet —
+    typical greenfield scaffold path."""
+    import os as _os
+
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    assert not (tmp_path / ".env").exists()
+    snapshot = dict(_os.environ)
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run({})):
+        result = runner.invoke(app, ["dev"])
+
+    assert result.exit_code == 0, result.output
+    # parbaked dev injects PARBAKED_APP_URL itself (the localhost
+    # default) — that's a separate code path from the .env loader.
+    # Filter it out before comparing.
+    after = {k: v for k, v in _os.environ.items() if k != "PARBAKED_APP_URL"}
+    before = {k: v for k, v in snapshot.items() if k != "PARBAKED_APP_URL"}
+    assert after == before
+
+
+def test_dev_dotenv_parses_comments_blank_lines_and_quotes(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """The .env format permits comments (``#``), blank lines, and
+    quoted values. Each must parse to the unquoted runtime value —
+    ``KEY="hunter2"`` lands in os.environ as ``hunter2`` (not
+    ``"hunter2"`` including the quotes)."""
+    import os as _os
+
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    for key in ("DOUBLE", "SINGLE", "BARE", "MIXED"):
+        monkeypatch.delenv(key, raising=False)
+    (tmp_path / ".env").write_text(
+        "# top-of-file comment\n"
+        "\n"
+        'DOUBLE="dq-value"\n'
+        "SINGLE='sq-value'\n"
+        "BARE=bare-value\n"
+        "\n"
+        "# midfile comment\n"
+        "MIXED=  spaces-stripped  \n"
+    )
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run({})):
+        result = runner.invoke(app, ["dev"])
+
+    assert result.exit_code == 0, result.output
+    assert _os.environ["DOUBLE"] == "dq-value"
+    assert _os.environ["SINGLE"] == "sq-value"
+    assert _os.environ["BARE"] == "bare-value"
+    assert _os.environ["MIXED"] == "spaces-stripped"
+
+
+def test_dev_dotenv_export_prefix_strips(runner, tmp_path, monkeypatch) -> None:
+    """``export KEY=VALUE`` (the bash-source-able form python-dotenv
+    accepts) lands in os.environ under ``KEY``, not ``export KEY`` —
+    same handling as ``_user_set_app_url`` for consistency."""
+    import os as _os
+
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    monkeypatch.delenv("EXPORTED_SECRET", raising=False)
+    (tmp_path / ".env").write_text("export EXPORTED_SECRET=value-here\n")
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run({})):
+        result = runner.invoke(app, ["dev"])
+
+    assert result.exit_code == 0, result.output
+    assert _os.environ["EXPORTED_SECRET"] == "value-here"
+    # The literal ``export EXPORTED_SECRET`` key must NOT exist —
+    # would indicate the prefix-strip didn't fire.
+    assert "export EXPORTED_SECRET" not in _os.environ
+
+
+def test_dev_module_level_os_environ_read_in_route_does_not_crash(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """End-to-end #408 repro: a route file at module level reads
+    ``os.environ["SECRET"]``. With the secret in .env, ``parbaked dev``
+    must boot without the ``KeyError`` that broke the documented
+    @webhook pattern pre-fix.
+
+    We can't actually exec uvicorn (would block the test), but we can
+    assert the SECRET lands in os.environ BEFORE the uvicorn argv
+    builds — which is the same thing uvicorn's import of the routes/
+    tree would observe in the child.
+    """
+    import os as _os
+
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    monkeypatch.delenv("PARBAKED_RESEND_WEBHOOK_SECRET", raising=False)
+
+    # Same shape as the issue #408 reproducer.
+    routes_dir = tmp_path / "routes" / "webhooks"
+    routes_dir.mkdir(parents=True, exist_ok=True)
+    (routes_dir / "resend.py").write_text(
+        "import os\n"
+        "SECRET = os.environ['PARBAKED_RESEND_WEBHOOK_SECRET']\n"
+    )
+    (tmp_path / ".env").write_text(
+        "PARBAKED_RESEND_WEBHOOK_SECRET=test-secret-shhh\n"
+    )
+
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev"])
+
+    assert result.exit_code == 0, result.output
+    # Parent os.environ AND the child env both carry the secret —
+    # so uvicorn's import of routes/webhooks/resend.py sees the value
+    # at module-level decoration time, not after pydantic-settings
+    # has wired the config object (which is too late).
+    assert _os.environ["PARBAKED_RESEND_WEBHOOK_SECRET"] == "test-secret-shhh"
+    assert (
+        captured["env"]["PARBAKED_RESEND_WEBHOOK_SECRET"]
+        == "test-secret-shhh"
+    )
 
 
 def test_dev_malformed_toml_does_not_crash(runner, tmp_path, monkeypatch) -> None:
