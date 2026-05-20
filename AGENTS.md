@@ -490,6 +490,73 @@ Every format parbaked stores is documented in [`docs/data-format-guarantees.md`]
 
 **Security disclosure policy lives in [`SECURITY.md`](SECURITY.md) at the repo root** — scope statement, private-vulnerability-reporting channel, and response SLAs. Point researchers and triagers at it instead of inventing a contact path.
 
+## Versioning policy
+
+parbaked uses **deprecation-cycle semver** — the version number tells you *when* to expect breakage, not whether breakage can happen below a major bump. Same convention Django, FastAPI, SQLAlchemy, NumPy, and pandas use. If you've been reading the version number as strict semver ("nothing breaks until 2.0.0"), recalibrate: minor bumps can remove things, with full-patch-cycle notice in the CHANGELOG. This section pins the rules; [`docs/data-format-guarantees.md`](docs/data-format-guarantees.md) pins the equivalent contract for the durable data side (eject archive, DB schema, JWT shape).
+
+### Semver shape
+
+Standard `MAJOR.MINOR.PATCH` with PEP 440 pre- and post-release extensions:
+
+- **`1.3.2`** — stable patch release. A new patch release on the `1.3` line never breaks a consumer pinned to `parbaked==1.3.*`. Bug fixes only; no public-surface removals.
+- **`1.3.2a3`** — alpha. May contain anything: new features, breaking changes, refactors. Not picked up by `pip install parbaked` without `--pre`. The alpha cycle is where breaking changes land — consumers who want lead time on the next minor track the alphas, everyone else stays on stable.
+- **`1.3.2.post1`** — post-release. **Metadata-only** off the parent stable (`1.3.2`). Per PEP 440, post-releases never carry behavioural changes — only README copy, PyPI classifiers, packaging metadata, or doc fixes. The wheel artifact is byte-identical to the parent except for the version string. `pip install parbaked==1.3.2` resolves to the latest `.postN` by default. Enforced mechanically by [`tests/test_release_consistency.py`](tests/test_release_consistency.py) (after #441 lands): a `.postN` whose diff against the parent stable touches `src/` fails CI.
+
+### Deprecation cycle
+
+When parbaked needs to break a public-surface contract (a JSON field on an `/auth/*` response, a CLI flag, a Python import path), the change runs the full cycle:
+
+1. **Announce in the next minor.** Add the new shape alongside the old. v1.3.0a7 added `access_token` to `LoginResponse` while keeping `token` (after #366 reversed #358's outright drop).
+2. **Carry the deprecated alias through the full patch cycle.** v1.3.0 → v1.3.1 → v1.3.2 all shipped both fields. The CHANGELOG entry that adds the new shape must explicitly call out the alias removal target ("alias removed in 1.4.0").
+3. **Drop in the next minor's first alpha.** v1.4.0a1 dropped `token` as the marquee `feat!:` commit of the 1.4 line. Consumers get the full alpha cycle to test the migration against the same wire shape that stable 1.4.0 will ship.
+
+What this means for consumers:
+
+- **Patch upgrades are safe.** `parbaked==1.3.X` → `parbaked==1.3.Y` never breaks code that worked on the prior patch within the same minor. Auto-update is fine.
+- **Minor upgrades can break.** `parbaked==1.3.X` → `parbaked==1.4.X` may break code that relied on a deprecated alias. **Read the CHANGELOG's `Changed` / `Removed` section before bumping the minor.** The entry for every breaking change ships a migration recipe.
+- **Major upgrades can break significantly.** Reserved for "the kernel mental model itself shifts" — e.g. v1.0.0 dropping the library-mode `Parbaked(app)` entry-point. Rare.
+- **Post-releases are always safe.** `parbaked==1.3.2` and `parbaked==1.3.2.post1` install the same code.
+
+Pin `parbaked==X.Y.*` (or `>=X.Y,<X.(Y+1)`) and you'll never get a breaking change without explicitly opting in via a minor bump.
+
+### What counts as "public surface"
+
+Any of these is a contract — breaking it follows the deprecation cycle above:
+
+- **HTTP routes the kernel exposes** — the `/auth/*` and `/auth/admin/*` subtrees listed in "The routes parbaked exposes" above, plus `/health`.
+- **JSON response shapes on those routes** — field names, types, and the no-enumeration response-shape parity rules (e.g. the byte-identical signup response shape).
+- **Public Python symbols** — anything re-exported from the top-level `parbaked` namespace and listed in "Public API surface (v1.0)" below: `create_app`, `current_user`, `get_session`, `ParbakedConfig`, `User`, `UserStatus`, `eject`, `BackgroundTasks`, `webhook`, `verify_hmac`, plus the `parbaked.email` protocol + transports.
+- **The CLI command surface** — every `parbaked <subcommand>` documented in this file (`parbaked new`, `parbaked dev`, `parbaked deploy`, `parbaked eject`, `parbaked email setup`, `parbaked admin signin`, ...) and their documented flags.
+- **The MCP tool surface** — every `tool_*` name and envelope shape exposed by the parbaked MCP server.
+- **The kernel-runtime mental model** — `parbaked.toml` + `routes/` autoload + `models.py` + `hooks.py` are the contract. Changing what those files are *for* (or how they're discovered) is a breaking change to the entire kernel mental model, not just one symbol.
+- **The `parbaked eject` archive shape** — PostgreSQL-compatible `schema.sql`, CSV table dumps, the `MANIFEST.md` sentinel (`# parbaked-export (v1)`). See [`docs/data-format-guarantees.md` → How `parbaked eject` packages this](docs/data-format-guarantees.md#how-parbaked-eject-packages-this).
+- **The database schema for parbaked-owned tables** — `users`, `_parbaked_schema_version`, `_parbaked_admin_signin_nonce`, `_parbaked_admin_revocations`. Additive between minor versions (new columns / new tables); renames and removals are major-version moves. See [`docs/data-format-guarantees.md` → Users table](docs/data-format-guarantees.md#users-table).
+- **The on-the-wire data formats** — bcrypt `$2b$`, HS256 JWT claim set, audit-event JSON shape. These are tier-1 in [`docs/data-format-guarantees.md`](docs/data-format-guarantees.md#api-tiers) — they don't change even at major bumps without a dual-write transition.
+
+The **test API** (`parbaked.app.Parbaked`, `parbaked.auth.models.SchemaVersion`, plus the `parbaked.cli._db.load_config` post-construction mutation pattern) is listed in `parbaked.__test_api__` and gets **weaker guarantees** — won't break without a CHANGELOG note, but isn't held to the full patch-cycle deprecation arc. See "Testing-only surface" below.
+
+### What's explicitly NOT public surface
+
+These can change in any release, including a patch:
+
+- **Anything in a leading-underscore module.** `parbaked._*` (e.g. an eventual `parbaked._internal`) is off-limits.
+- **Internal helpers under public-namespace-looking paths.** `parbaked.cli._console` (`console`, `stderr_console`, `error`, `info`) lives under `parbaked.cli/` but the leading underscore on the module marks it internal — the CLI subcommands use it, you shouldn't.
+- **Anything documented as internal in this file** — `parbaked.runtime._active`, `parbaked.runtime._get_active`, `parbaked.runtime._mount_frontend`, `parbaked.auth.jwt._EPHEMERAL_SECRET`, the `_collides_with_parbaked` helper, etc. All flagged with a leading underscore *and* called out here.
+- **Implementation details under public modules.** The exact SQL the migrations runner executes, the exact byte layout of rate-limiter buckets, the exact log line format when `log_format = "text"` (the JSON shape *is* a contract — see audit events; the text shape isn't).
+
+If you're tempted to reach for one of these, file an issue with the use case — we'd rather promote it to the public surface (with the deprecation guarantees that come with it) than have you depend on a moving target.
+
+### Worked example: the token alias arc
+
+The `LoginResponse.token` → `access_token` swap is the canonical case study for the deprecation cycle. The full arc is in [`CHANGELOG.md`](CHANGELOG.md):
+
+- **v1.3.0a7 (#358)** — added the OAuth2-shaped response and **dropped `token` outright**. This was the mistake. Consumers (parbaked's own starter, fairshare, fairshare2) read `data.token` and broke silently when they upgraded.
+- **v1.3.0 (#366)** — the reversal. Re-added `token` as a deprecated alias for `access_token`. CHANGELOG entry called out the removal target: "alias removed in 1.4.0."
+- **v1.3.1 / v1.3.2** — alias carried unchanged through the patch line, as promised.
+- **v1.4.0a1 (#369)** — alias dropped as the marquee `feat!:` of the 1.4 line. CHANGELOG entry shipped the migration recipe (`data.token` → `data.access_token`).
+
+The mistake (#358) is what motivated writing this policy down. The fix (#366 → #369) is what the policy now codifies. Don't repeat #358 — when you're tempted to swap a field, add the new shape, deprecate the old one, and let the patch line carry both until the next minor's alpha cycle.
+
 ## Public API surface (v1.0)
 
 This is the **only** thing you should import:
