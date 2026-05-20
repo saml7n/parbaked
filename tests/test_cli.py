@@ -36,6 +36,11 @@ def project_dir(tmp_path: Path, monkeypatch) -> Path:
     monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'parbaked.db'}")
     monkeypatch.setenv("PARBAKED_ADMIN_EMAIL", "admin@example.com")
     monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
+    # Marker file — every long-running command (`status`, `dev`,
+    # `init`, `deploy`, `admin reset-password`, …) refuses to run
+    # without it. The fixture name says "project dir", so it should
+    # actually look like one. (#390.)
+    (tmp_path / "parbaked.toml").write_text('app_name = "testapp"\n')
 
     # Boot a Parbaked instance so the schema is created + seed users via the
     # public API (signup flow).
@@ -607,6 +612,35 @@ def test_admin_reset_password_preserves_other_secrets(project_dir: Path) -> None
     assert after["jwt_secret"] == before["jwt_secret"]
     assert after["approval_token_secret"] == before["approval_token_secret"]
     assert after["admin_password"] != before.get("admin_password")
+
+
+def test_admin_reset_password_outside_project_refuses(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#390: running `admin reset-password` outside a parbaked project
+    must refuse with the same `No parbaked.toml in this directory`
+    error every other long-running command uses — and must NOT write
+    a ``.parbaked.json`` into the operator's cwd. The previous
+    behaviour silently rotated the admin password and dropped a
+    secrets file wherever cwd happened to be (often ``/tmp``), while
+    the real project kept the old password.
+    """
+    monkeypatch.chdir(tmp_path)
+    assert not (tmp_path / "parbaked.toml").exists(), (
+        "fixture sanity: this test runs in a dir with NO parbaked.toml"
+    )
+
+    result = runner.invoke(cli_app, ["admin", "reset-password"])
+
+    assert result.exit_code == 1, result.output
+    combined = result.output + (result.stderr if hasattr(result, "stderr") else "")
+    assert "parbaked.toml" in combined
+    # The destructive side-effect the bug was about: a brand-new
+    # ``.parbaked.json`` materialising in a non-project directory.
+    assert not (tmp_path / ".parbaked.json").exists(), (
+        "admin reset-password leaked a .parbaked.json into a non-project "
+        "directory — this is the #390 regression."
+    )
 
 
 # -------------------- email status (#338) --------------------
