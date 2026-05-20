@@ -14,6 +14,22 @@ promises a CHANGELOG migration recipe for every breaking change.
 ### Changed
 
 ### Fixed
+
+## [1.3.1a3] — 2026-05-20
+
+Third alpha on the 1.3.1 patch line. **Pure bug-fix release**: closes
+six regressions and rough edges found in 1.3.1a2. The headline fix is
+**#389** — `parbaked new --force` no longer rmtree's arbitrary
+directories (data-loss class bug). Other fixes round out the
+verbosity-propagation regression introduced in a2 (#387), add a
+project-context guard on `admin reset-password` (#390), validate
+`--port` ranges before the connect_ex probe (#391), auto-detect
+`$SHELL` for completion install (#392), and tighten three polish items
+under #393 (--version --json, leading-hyphen project-name guard, plus
+the already-fixed mutex). Also opened the follow-up #397 to harden the
+review pipeline against this class of data-loss bug going forward.
+
+### Fixed
 - **`parbaked admin reset-password` requires `parbaked.toml`** (#390):
   previously the command ran in any directory, silently creating a
   `.parbaked.json` with a fresh admin password wherever cwd happened
