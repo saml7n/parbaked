@@ -33,6 +33,13 @@ promises a CHANGELOG migration recipe for every breaking change.
   contract rather than implicit precedent.
 
 ### Changed
+- **README lede rewritten — pain-removal framing, no "Pocketbase" reference**
+  (#455): the v1.3.0 "Python Pocketbase" positioning (#323) was useful
+  SEO-wise but technically inaccurate (parbaked is FastAPI-native, no
+  realtime, no file storage — different product shape) and subordinated
+  the project's brand. New lede describes what parbaked saves you
+  from writing instead of what it's "like." Pocketbase comparison
+  preserved as a bottom-of-README FAQ entry for search intent.
 
 ### Security
 
