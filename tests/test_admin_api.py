@@ -551,3 +551,47 @@ def test_admin_api_rate_limit_applies(tmp_path: Path) -> None:
     assert r1.status_code == 200
     assert r2.status_code == 200
     assert r3.status_code == 429, (r3.status_code, r3.text)
+
+
+def test_revoked_admin_token_returns_401(setup) -> None:
+    """If an admin has logged out via the cookie flow (writing the
+    JTI into ``_parbaked_admin_revocations``), the SAME token
+    presented as ``Authorization: Bearer`` MUST be rejected on the
+    JSON admin API too. Without this, a stolen-then-revoked token
+    works against ``/admin/api/*`` until JWT exp — defeating #424's
+    restart-safe logout-revocation contract (Devin caught — #359
+    review).
+    """
+    import jwt as pyjwt
+    from parbaked.admin import _revoke_jti
+    from sqlmodel import Session
+
+    client, pb = setup
+    _seed_pending(pb)
+
+    # Mint an admin Bearer token + extract its jti.
+    token = _admin_token(pb)
+    payload = pyjwt.decode(
+        token,
+        pb.config.jwt_secret,
+        algorithms=["HS256"],
+        audience="parbaked-admin-session",
+    )
+    jti = payload["jti"]
+
+    # Sanity: the token works before revocation.
+    r_pre = client.get(
+        "/admin/api/users", headers={"Authorization": f"Bearer {token}"}
+    )
+    assert r_pre.status_code == 200, (r_pre.status_code, r_pre.text)
+
+    # Revoke the JTI directly (simulating ``POST /auth/admin/logout``).
+    with Session(pb.engine) as session:
+        _revoke_jti(session, jti, payload["exp"])
+        session.commit()
+
+    # The same token, post-revocation, must now 401.
+    r_post = client.get(
+        "/admin/api/users", headers={"Authorization": f"Bearer {token}"}
+    )
+    assert r_post.status_code == 401, (r_post.status_code, r_post.text)

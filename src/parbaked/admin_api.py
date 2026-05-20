@@ -55,6 +55,12 @@ from slowapi import Limiter
 from sqlmodel import Session, select
 
 from parbaked._clientip import client_ip
+# ``_is_revoked`` lives in ``parbaked.admin`` — same revocation table
+# (``_parbaked_admin_revocations``) the HTML admin and the cookie-
+# logout endpoint use. The leading underscore is a soft "internal"
+# signal but it's load-bearing for the security contract; importing
+# from the canonical location keeps the two surfaces consistent.
+from parbaked.admin import _is_revoked
 from parbaked.auth.jwt import InvalidTokenError, decode_jwt
 from parbaked.auth.models import User
 from parbaked.auth.service import approve_user, reject_user
@@ -178,22 +184,29 @@ def _find_user_by_email(session: Session, email: str) -> User:
 # ---------------------------------------------------------------------------
 
 
-def _make_admin_bearer(config: ParbakedConfig) -> Callable[..., None]:
+def _make_admin_bearer(
+    config: ParbakedConfig,
+    get_session: Callable[..., Session],
+) -> Callable[..., None]:
     """Build the FastAPI dependency that authorises an admin Bearer token.
 
     Two failure modes, deliberately distinguished by status code:
 
     - 401 when the caller didn't present a usable credential at all
-      (no header, garbage token, expired admin token, wrong signature).
-      The caller needs to obtain a fresh admin token before retrying.
+      (no header, garbage token, expired admin token, wrong signature),
+      OR when the token's JTI has been revoked via the cookie-flow
+      logout (``_parbaked_admin_revocations`` table — #424).
     - 403 when the caller presented a *valid* user JWT — they're
       authenticated as a normal user but this surface requires the
       admin token. Surfaces as ``Admin role required`` so the caller
       knows they have to swap the credential, not refresh it.
+
+    Takes ``get_session`` because revocation lookup needs a DB session.
     """
 
     def _require_admin_bearer(
         creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
+        session: Session = Depends(get_session),
     ) -> None:
         if creds is None:
             raise HTTPException(
@@ -205,16 +218,23 @@ def _make_admin_bearer(config: ParbakedConfig) -> Callable[..., None]:
 
         # Happy path: the token decodes as an admin session JWT
         # (audience-scoped, minted by ``create_admin_session_token``).
-        # We DON'T consult the ``_parbaked_admin_revocations`` table
-        # here — that table is keyed on cookie-flow logouts via the
-        # ``parbaked_admin_session`` jti, and Bearer callers haven't
-        # gone through ``POST /auth/admin/logout`` (which is a form
-        # POST). If we ever introduce a Bearer-flow logout it would
-        # write into the same table and this check would pick it up
-        # naturally.
+        # The Bearer-presented token IS the same admin session JWT
+        # the cookie carries — an admin can copy it out of their
+        # browser DevTools to drive the JSON API. So a logout via the
+        # cookie-flow (which writes the jti into
+        # ``_parbaked_admin_revocations``) MUST also invalidate the
+        # Bearer token. Without this check, a stolen-then-revoked
+        # token still works against ``/admin/api/*`` until JWT exp
+        # (Devin caught — #359 review, regression of #424's restart-
+        # safe logout-revocation contract).
         try:
-            verify_admin_session_token(token, config)
-            return
+            payload = verify_admin_session_token(token, config)
+            jti = payload.get("jti")
+            if not jti or not _is_revoked(session, str(jti)):
+                return
+            # Falls through to the 401 path below — revoked token is
+            # functionally indistinguishable from an expired one from
+            # the caller's perspective.
         except InvalidAdminSession:
             pass
 
@@ -284,7 +304,7 @@ def build_admin_api_router(
         include_in_schema=False,
     )
 
-    require_admin = _make_admin_bearer(config)
+    require_admin = _make_admin_bearer(config, get_session)
 
     # slowapi requires the decorator at definition time, so we resolve
     # to a no-op when no limiter is provided (tests, framework-internal
