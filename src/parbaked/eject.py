@@ -15,6 +15,7 @@ import csv
 import logging
 import re
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 
 from sqlalchemy import Enum as SAEnum
@@ -295,8 +296,11 @@ def _serialize_cell(value):
     # apostrophe prefix would mangle every negative number written by
     # consumer tables (account balances, offsets, etc.). Numerics can't
     # carry a formula payload to a spreadsheet app anyway (Devin caught
-    # this — #403 / #405).
-    if isinstance(value, (int, float)):
+    # this — #403 / #405). ``Decimal`` is the SQLAlchemy default for
+    # ``Numeric(p, s)`` columns (the standard type for financial data)
+    # and is NOT a subclass of ``int`` / ``float``, so it needs an
+    # explicit branch.
+    if isinstance(value, (int, float, Decimal)):
         return value
     return _safe_csv_cell(str(value))
 

@@ -712,6 +712,15 @@ def test_serialize_cell_preserves_numeric_values_without_apostrophe() -> None:
     assert _serialize_cell(0) == 0
     assert _serialize_cell(42) == 42
 
+    # Decimal (SQLAlchemy's default for ``Numeric(p, s)`` columns —
+    # the standard type for financial data) is NOT a subclass of
+    # int/float, so it needs its own bypass branch.
+    from decimal import Decimal
+
+    assert _serialize_cell(Decimal("-3.14")) == Decimal("-3.14")
+    assert _serialize_cell(Decimal("100.50")) == Decimal("100.50")
+    assert _serialize_cell(Decimal("0")) == Decimal("0")
+
     # Booleans still go to 0/1 (subclass of int — order matters).
     assert _serialize_cell(True) == 1
     assert _serialize_cell(False) == 0
