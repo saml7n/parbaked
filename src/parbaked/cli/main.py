@@ -22,7 +22,7 @@ import typer
 
 from parbaked import __version__
 from parbaked.cli import ops
-from parbaked.cli._console import console, error, info, success, warn
+from parbaked.cli._console import console, error, info, set_verbosity, success, warn
 from parbaked.cli.admin import admin_app
 from parbaked.cli.completions import completions as _completions
 from parbaked.cli.email import email_app
@@ -116,12 +116,55 @@ def _root_callback(
         is_eager=True,
         help="Show the parbaked version and exit.",
     ),
+    quiet: bool = typer.Option(
+        False,
+        "--quiet",
+        "-q",
+        help=(
+            "Suppress INFO-level CLI output; only WARN/ERROR survive. "
+            "Mutually exclusive with --verbose."
+        ),
+    ),
+    verbose: bool = typer.Option(
+        False,
+        "--verbose",
+        "-v",
+        help=(
+            "Emit DEBUG-level CLI output for diagnosing obscure issues. "
+            "Mutually exclusive with --quiet."
+        ),
+    ),
 ) -> None:
     """Top-level options for ``parbaked``.
 
-    Exists solely so typer registers ``--version`` / ``-V`` as a
-    root-level flag (#317). Subcommands are dispatched as before.
+    Registers ``--version`` / ``-V`` (#317) and the
+    ``--quiet`` / ``-q`` / ``--verbose`` / ``-v`` verbosity pair
+    (#318 partial) as root-level flags. Subcommands are dispatched
+    as before — the verbosity sentinel lives on a module-level
+    singleton in ``parbaked.cli._console`` so individual subcommand
+    signatures don't need to grow a parameter.
     """
+    # Mutually exclusive — ``parbaked -q -v anything`` is a usage error.
+    # Convention every dev tool that ships both flags honours (git,
+    # docker, fly, uv) — the operator can't simultaneously want less and
+    # more output, and silently picking one would mask the typo.
+    if quiet and verbose:
+        raise typer.BadParameter(
+            "--quiet/-q and --verbose/-v are mutually exclusive."
+        )
+    if quiet:
+        set_verbosity("quiet")
+    elif verbose:
+        set_verbosity("verbose")
+    else:
+        # Explicit reset to ``"normal"`` rather than "leave whatever the
+        # last call set". The verbosity sentinel lives at module scope
+        # so a long-running Python process (tests, REPL, embedded
+        # ``app()`` invocations) that ran ``parbaked -q ...`` first and
+        # ``parbaked ...`` second would otherwise carry the quiet state
+        # forward into the second call. Pre-#318 behaviour was "every
+        # invocation prints normally" — preserve that exactly.
+        set_verbosity("normal")
 
 
 # --------------------------------------------------------------------- helpers
