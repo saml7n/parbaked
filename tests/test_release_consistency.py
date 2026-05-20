@@ -175,6 +175,16 @@ def test_post_release_has_no_behavioural_diff_vs_parent_stable() -> None:
             f"Couldn't diff against {parent} (tag not fetched locally? "
             f"shallow clone?): {exc.stderr}"
         )
+    except subprocess.TimeoutExpired:
+        # ``TimeoutExpired`` is NOT a subclass of ``CalledProcessError``
+        # (they're siblings under ``SubprocessError``). Without this
+        # branch a hanging ``git diff`` (credential prompt, NFS stall,
+        # etc.) would raise instead of skipping like the other
+        # environmental-failure paths. Devin caught the gap — #441 review.
+        pytest.skip(
+            "git diff timed out after 10s — likely an environmental hang "
+            "(credential prompt, slow FS); skipping rather than failing."
+        )
     except FileNotFoundError:
         pytest.skip("git binary not available — running outside a checkout")
 
