@@ -292,22 +292,32 @@ def create_app(
     """
     global _active
 
-    # If ``config_path`` is set, the project root is somewhere other
-    # than cwd — every downstream discovery step (``models.py`` import,
-    # ``hooks.py`` import, routes/ walk, frontend source_dir lookup)
-    # must resolve relative to it. Pre-#519 we only chdir'd for the
-    # ``ParbakedConfig()`` call and restored cwd before the autoload
-    # calls — leaving every other resolution looking at the wrong dir
-    # (route auto-discovery missed the project's routes/, models.py
-    # never imported, frontend source_dir warning fired). The fix is
-    # to shift cwd for the ENTIRE create_app body when config_path is
-    # set, restoring on a single outer finally. FastAPI itself doesn't
-    # touch cwd; the only callers that do are the discovery helpers
-    # we want to redirect anyway.
+    # If ``config_path`` is set AND no explicit ``config=`` was passed,
+    # the project root is somewhere other than cwd — every downstream
+    # discovery step (``models.py`` import, ``hooks.py`` import,
+    # routes/ walk, frontend source_dir lookup) must resolve relative
+    # to it. Pre-#519 we only chdir'd for the ``ParbakedConfig()``
+    # call and restored cwd before the autoload calls — leaving every
+    # other resolution looking at the wrong dir (route auto-discovery
+    # missed the project's routes/, models.py never imported, frontend
+    # source_dir warning fired). The fix is to shift cwd for the
+    # ENTIRE create_app body when config_path is the load-bearing
+    # input, restoring on a single outer finally.
+    #
+    # **When ``config=`` IS passed explicitly, ``config_path`` is
+    # ignored** — that's the documented contract from the docstring
+    # ("Ignored when config= is passed explicitly"). Pre-#546 review
+    # the chdir fired unconditionally when ``config_path`` was set,
+    # silently breaking that contract for callers passing both
+    # (e.g. test fixtures, embedding consumers). Devin caught the
+    # regression; the gate now matches the docstring.
+    #
+    # FastAPI itself doesn't touch cwd; the only callers that do are
+    # the discovery helpers we want to redirect anyway.
     import os
     prev_cwd = Path.cwd()
     chdir_done = False
-    if config_path is not None:
+    if config_path is not None and config is None:
         target = Path(config_path)
         if target.is_file():
             target = target.parent
