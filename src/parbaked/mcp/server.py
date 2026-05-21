@@ -181,12 +181,31 @@ def tool_add_route(
     if method not in {"get", "post", "put", "patch", "delete"}:
         return {"ok": False, "error": f"unsupported http_method {http_method!r}"}
 
+    # /foo/bar → routes/foo/bar.py
+    parts = [p for p in path.strip("/").split("/") if p]
+    if any(p == ".." for p in parts):
+        return {
+            "ok": False,
+            "error": "route path must stay inside routes/ (no '..' components)",
+        }
+
     # Refuse parbaked/FastAPI-reserved paths up front (#521, #530). The
     # runtime's collision check would catch these too — but only at
     # next ``parbaked dev`` boot, by which point the file's been written
     # and the agent's already moved on. Same write-then-fail UX shape
     # ``_reserved_collision`` closes for ``add_model`` (#484/#507).
-    offender = _reserved_path_collision(path)
+    #
+    # Check against the NORMALISED form (``/`` + ``/``-joined parts) so
+    # trailing-slash variants don't bypass the reserved set. Pre-fix
+    # Devin caught: ``/docs/`` slipped through because the raw input
+    # didn't match ``"/docs"`` in ``_RESERVED_EXACT`` (trailing-slash
+    # mismatch) and didn't start with any ``_RESERVED_PREFIXES``
+    # (which are ``/auth/``, ``/admin/``, ``/admin/api/``). After
+    # normalisation it's ``["docs"]`` → mounts at ``/docs`` and
+    # collides with FastAPI's Swagger UI. Normalise first so the
+    # reservation check sees the same shape the file system will.
+    normalised_path = "/" + "/".join(parts) if parts else "/"
+    offender = _reserved_path_collision(normalised_path)
     if offender is not None:
         return {
             "ok": False,
@@ -196,30 +215,26 @@ def tool_add_route(
             ),
         }
 
-    # /foo/bar → routes/foo/bar.py
-    parts = [p for p in path.strip("/").split("/") if p]
-    if any(p == ".." for p in parts):
-        return {
-            "ok": False,
-            "error": "route path must stay inside routes/ (no '..' components)",
-        }
     # Leading-underscore segments map to filenames the runtime's route
     # discovery skips (``runtime.py:189`` — ``if
-    # file_path.name.startswith("_"): continue``). Pre-fix, the tool
-    # happily wrote ``routes/_hidden.py`` and returned ``ok: true``,
-    # then the route silently never mounted (#525, #534). Reject up
-    # front and name the convention so the agent picks a non-private
-    # path.
-    for segment in parts:
-        if segment.startswith("_"):
-            return {
-                "ok": False,
-                "error": (
-                    "leading-underscore paths are reserved (route "
-                    "files starting with _ are skipped by the "
-                    "runtime); pick a different path"
-                ),
-            }
+    # file_path.name.startswith("_"): continue``). The runtime skips
+    # files based on the LEAF filename only — intermediate directory
+    # names with a leading underscore are perfectly fine. Pre-fix
+    # Devin caught: ``/_hidden/foo`` was being rejected by the tool
+    # even though ``routes/_hidden/foo.py`` (leaf ``foo.py``, no
+    # underscore prefix) would actually mount cleanly. Only the LAST
+    # segment (which becomes the filename) triggers the rejection
+    # (#525, #534).
+    if parts and parts[-1].startswith("_"):
+        return {
+            "ok": False,
+            "error": (
+                "leading-underscore route filenames are reserved "
+                f"(route file {parts[-1]!r}.py would be skipped by the "
+                "runtime's autoloader); pick a non-underscore final "
+                "path segment"
+            ),
+        }
     # Root path has no slot in the autoloader's filename convention
     # (#416): ``routes/index.py`` mounts at prefix ``""`` and the
     # generated ``@router.get("")`` then trips FastAPI's "Prefix and
