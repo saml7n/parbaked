@@ -11,6 +11,24 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Added
 
+### Changed
+
+### Security
+
+### Fixed
+
+## [1.4.0a3] — 2026-05-21
+
+Third alpha on the 1.4.0 line. Single marquee drop: the foundation of
+the durable + retrying job processor (#308 part 1 / #445) — the first
+half of the answer to "what should I use when `BackgroundTasks` isn't
+enough?". Survives process restart, retries on failure with
+exponential backoff, single-instance by design (eject is the
+multi-instance upgrade path). Scheduling and per-function retry config
+land in a4 (#446) and a5 (#447).
+
+### Added
+
 - **Durable + retrying background job queue** (#308 part 1 / #445):
   consumer functions decorated with `@parbaked.queue.register` can be
   `enqueue(fn, **kwargs)`-ed from anywhere. The worker thread started by
