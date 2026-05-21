@@ -130,6 +130,71 @@ def test_create_app_loads_config_from_config_path(tmp_path: Path) -> None:
     assert isinstance(app, FastAPI)
 
 
+def test_create_app_config_path_routes_and_models_resolve_from_project_root(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """#519: pre-fix, ``create_app(config_path=...)`` chdir'd for the
+    ``ParbakedConfig()`` call only — every downstream discovery
+    (routes/, models.py, hooks.py, frontend source_dir) then read from
+    the OUTER cwd, missing the project's actual files. Now the chdir
+    spans the whole ``create_app`` body. Monorepo layouts work.
+
+    Build a project at ``tmp_path/proj`` with a routes/ file and a
+    models.py declaring a custom table, then call ``create_app`` from
+    ``tmp_path`` (NOT ``tmp_path/proj``) with ``config_path='proj'``.
+    Assert the custom route mounted AND the custom table registered."""
+    from sqlmodel import SQLModel
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "parbaked.toml").write_text('app_name = "monorepo-proj"\n')
+    (project / "routes").mkdir()
+    (project / "routes" / "ping.py").write_text(
+        "from fastapi import APIRouter\n"
+        "router = APIRouter()\n"
+        "@router.get('/ping')\n"
+        "def ping():\n"
+        "    return {'pong': True}\n"
+    )
+    (project / "models.py").write_text(
+        "from sqlmodel import Field, SQLModel\n"
+        "class MonorepoThing(SQLModel, table=True):\n"
+        "    id: int | None = Field(default=None, primary_key=True)\n"
+        "    name: str\n"
+    )
+
+    monkeypatch.chdir(tmp_path)  # NOT tmp_path/proj
+    app = runtime.create_app(
+        config_path=project,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="x",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+
+    # 1. Custom route mounted from project's routes/ — not from cwd.
+    # Routes are auto-mounted under a prefix derived from the filename
+    # (``ping.py`` → ``/ping``), so the inner ``@router.get('/ping')``
+    # resolves to ``/ping/ping``. Any path containing ``ping`` is a
+    # signal the file was discovered.
+    paths = [r.path for r in app.routes if hasattr(r, "path")]
+    assert any("ping" in p for p in paths), (
+        f"expected a route mounted from {project}/routes/ping.py — none "
+        f"found in: {paths}"
+    )
+
+    # 2. Custom model imported from project's models.py — not from cwd.
+    assert "monorepothing" in SQLModel.metadata.tables, (
+        "MonorepoThing table should have registered with SQLModel.metadata "
+        f"after autoload of {project}/models.py; got: "
+        f"{list(SQLModel.metadata.tables.keys())}"
+    )
+
+    # 3. cwd was restored on exit (no permanent side-effect).
+    assert Path.cwd() == tmp_path
+
+
 def test_create_app_accepts_config_path_as_file_too(tmp_path: Path) -> None:
     """``config_path`` should accept either the directory or the file
     path — the issue spec is loose, both are natural."""

@@ -1484,6 +1484,18 @@ def tool_dev(port: int = 8000) -> dict[str, Any]:
     """
     if not _in_parbaked_project():
         return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+    # Validate port range BEFORE the socket probe (#520). The CLI's
+    # ``parbaked dev --port`` validator catches this up-front; the MCP
+    # path used to skip straight to ``_port_in_use`` which let
+    # ``socket.connect_ex`` raise ``OverflowError: connect_ex(): port
+    # must be 0-65535`` — leaked as the raw Python implementation
+    # detail in the MCP error string. Surface the friendly form the
+    # CLI uses instead.
+    if not (1 <= port <= 65535):
+        return {
+            "ok": False,
+            "error": f"port must be between 1 and 65535 (got {port})",
+        }
     # Idempotency guard (#184): if something's already listening on this
     # port, assume it's a previous ``tool_dev`` call's uvicorn and return
     # the same URLs without spawning a doomed second process.
