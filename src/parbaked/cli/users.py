@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json as _json
 import sys as _sys
+from pathlib import Path
 
 import typer
 from rich.markup import escape as _rich_escape
@@ -23,6 +24,28 @@ from parbaked.cli._console import console, error, info, stderr_console
 from parbaked.cli._db import load_config, make_email_transport, open_session
 from parbaked.email.templates import Templates
 from parbaked.hooks import load_consumer_hooks as _load_consumer_hooks
+
+
+def _require_in_project(as_json: bool = False) -> None:
+    """Surface the standard "not in a parbaked project" error if the
+    cwd has no ``parbaked.toml`` (#470).
+
+    Mirrors the check used across every project-scoped CLI command —
+    ``parbaked status``, ``parbaked init``, ``parbaked deploy``, etc.
+    Pre-fix, ``parbaked users list`` skipped this check and dumped a
+    raw SQLAlchemy traceback when run outside a parbaked project.
+    """
+    if Path("parbaked.toml").exists():
+        return
+    msg = (
+        "No parbaked.toml found. Run `parbaked status` at your project root."
+    )
+    if as_json:
+        print(_json.dumps({"ok": False, "error": msg}))
+        raise typer.Exit(1)
+    error(msg)
+    raise typer.Exit(1)
+
 
 users_app = typer.Typer(
     help="Inspect and manage users.",
@@ -58,7 +81,12 @@ def list_users(
     status, email_verified, created_at) so shell pipelines and agents
     that don't speak MCP get the same structural data — pipe through
     ``jq``. ANSI styling is suppressed in JSON mode.
+
+    Run outside a parbaked project (no ``parbaked.toml`` in cwd) →
+    the standard "No parbaked.toml found" error rather than a raw
+    SQLAlchemy traceback.
     """
+    _require_in_project(as_json)
     from parbaked.operations.users import list_users as _list_users
 
     session = next(open_session())

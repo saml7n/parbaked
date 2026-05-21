@@ -86,6 +86,41 @@ def project_dir(tmp_path: Path, monkeypatch):
     sys.modules.pop("parbaked_consumer_hooks", None)
 
 
+# -------------------- users list — outside-project guard (#470) --------------------
+
+
+def test_users_list_outside_project_errors_friendly(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Pre-1.4 regression: `parbaked users list` run outside a parbaked
+    project dumped a raw SQLAlchemy traceback. Now it should report the
+    standard "No parbaked.toml found" error like every other
+    project-scoped command (#470)."""
+    monkeypatch.chdir(tmp_path)  # no parbaked.toml here
+    result = runner.invoke(cli_app, ["users", "list"])
+    assert result.exit_code == 1, result.output
+    assert "No parbaked.toml found" in result.output
+    assert "parbaked status" in result.output  # actionable remediation
+    assert "Traceback" not in result.output  # no raw stack trace
+
+
+def test_users_list_outside_project_json_emits_clean_envelope(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The JSON envelope mode must surface the same friendly error in
+    structured form, not a raw traceback (#470)."""
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(cli_app, ["users", "list", "--json"])
+    assert result.exit_code == 1
+    # The envelope is the only thing printed before the typer.Exit.
+    last_line = result.output.strip().split("\n")[-1]
+    payload = json.loads(last_line)
+    assert payload == {
+        "ok": False,
+        "error": "No parbaked.toml found. Run `parbaked status` at your project root.",
+    }
+
+
 # -------------------- users list --------------------
 
 
@@ -159,6 +194,9 @@ def test_users_list_escapes_rich_markup_in_user_names(
         "jwt_secret": "x" * 32,
         "approval_token_secret": "x" * 32,
     }))
+    # Mark the directory as a parbaked project so the #470 / #467
+    # in-project guard added in v1.4.0a7 is satisfied.
+    (tmp_path / "parbaked.toml").write_text('app_name = "testapp"\n')
 
     result = runner.invoke(cli_app, ["users", "list"])
     assert result.exit_code == 0, result.output
@@ -2424,6 +2462,62 @@ def _seed_job(project_dir: Path, **kwargs) -> int:
         session.commit()
         session.refresh(row)
         return row.id
+
+
+# -------------------- jobs * — outside-project guard (#467) --------------------
+
+
+def test_jobs_list_outside_project_errors_friendly(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """1.4.0a3 regression: `parbaked jobs list` outside a parbaked
+    project errored with "_parbaked_jobs table not initialized — run
+    `parbaked dev` once to apply migrations" — wrong diagnosis (the
+    user isn't in a project at all) and wrong remediation (running
+    `parbaked dev` from /tmp would either error or scaffold artifacts
+    into /tmp). Now it should report the standard "No parbaked.toml
+    found" error like every other project-scoped command (#467)."""
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(cli_app, ["jobs", "list"])
+    assert result.exit_code == 1, result.output
+    assert "No parbaked.toml found" in result.output
+    assert "parbaked status" in result.output
+    assert "table not initialized" not in result.output  # the OLD wrong message
+    assert "Traceback" not in result.output
+
+
+def test_jobs_list_outside_project_json_envelope(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Same #467 guard via the --json envelope."""
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(cli_app, ["jobs", "list", "--json"])
+    assert result.exit_code == 1
+    last_line = result.output.strip().split("\n")[-1]
+    payload = json.loads(last_line)
+    assert payload == {
+        "ok": False,
+        "error": "No parbaked.toml found. Run `parbaked status` at your project root.",
+    }
+
+
+@pytest.mark.parametrize("subcommand", ["retry", "cancel", "purge"])
+def test_jobs_mutators_outside_project_errors_friendly(
+    tmp_path: Path, monkeypatch, subcommand: str,
+) -> None:
+    """The `jobs retry/cancel/purge` mutators added in a4 inherit the
+    same `_require_in_project` guard — running them outside a parbaked
+    project produces the standard friendly error, never a DB-layer
+    traceback. The retry/cancel subcommands require an id argument so
+    we pass a dummy `1` that never gets used."""
+    monkeypatch.chdir(tmp_path)
+    argv = ["jobs", subcommand]
+    if subcommand in ("retry", "cancel"):
+        argv.append("1")
+    result = runner.invoke(cli_app, argv)
+    assert result.exit_code == 1, result.output
+    assert "No parbaked.toml found" in result.output
+    assert "Traceback" not in result.output
 
 
 def test_jobs_retry_flips_failed_row_to_pending(project_dir: Path) -> None:
