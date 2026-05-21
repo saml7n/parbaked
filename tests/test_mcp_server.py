@@ -2177,6 +2177,38 @@ class _FakeProc:
         self.pid = 4242
 
 
+@pytest.mark.parametrize("bad_port", [-1, 0, 65536, 70000, -32])
+def test_dev_rejects_out_of_range_port_with_friendly_error(
+    tmp_path: Path, monkeypatch, bad_port: int,
+) -> None:
+    """#520: pre-fix, ``tool_dev(port=-1)`` and ``tool_dev(port=70000)``
+    let ``socket.connect_ex`` raise the raw Python message ``port must
+    be 0-65535`` which leaked verbatim as ``connect_ex(): port must be
+    0-65535`` in the MCP error envelope. The CLI ``parbaked dev
+    --port`` validator catches this up-front; the MCP path now does
+    the same range check BEFORE the socket probe and surfaces the
+    friendly ``port must be between 1 and 65535 (got N)`` form.
+
+    chdir into a tmp project so ``_in_parbaked_project`` passes — the
+    fix has to fire AFTER the project-context check and BEFORE any
+    socket call, so this isolates the validator placement.
+    """
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text("")
+    # Patch the socket probe to a never-called sentinel — if the fix
+    # works, range validation rejects before we get here.
+    monkeypatch.setattr(
+        mcp, "_port_in_use",
+        lambda _p: (_ for _ in ()).throw(AssertionError("socket probe should not fire")),
+    )
+    result = mcp.tool_dev(port=bad_port)
+    assert result["ok"] is False
+    assert "port must be between 1 and 65535" in result["error"]
+    assert str(bad_port) in result["error"]
+    # The Python implementation detail must NEVER appear.
+    assert "connect_ex" not in result["error"]
+
+
 def test_dev_prefers_uv_run_when_uv_on_path(tmp_path: Path, monkeypatch) -> None:
     """#143: ``tool_dev`` must mirror ``parbaked dev`` and prefix
     ``uv run`` when uv is on PATH, so uvicorn resolves against the
