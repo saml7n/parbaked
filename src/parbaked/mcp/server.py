@@ -1265,6 +1265,38 @@ def _email_preview_from_buffer(buffer) -> str | None:
     return text
 
 
+def _no_such_table_response(exc) -> dict[str, Any] | None:
+    """If ``exc`` is the SQLAlchemy "no such table" we'd see in a
+    fresh-project-before-migrate state, return a friendly MCP error
+    envelope; otherwise return ``None`` so the caller re-raises.
+
+    Mirrors the CLI's ``cli/users.py::_translate_no_such_table`` so an
+    agent that just ran ``tool_scaffold`` and immediately tries to
+    ``users_approve`` / ``users_reject`` / ``users_issue_reset`` /
+    ``admin_signin`` gets the same one-line "run `parbaked dev` once"
+    hint instead of a raw 60-line SQLAlchemy traceback (#526). The
+    read-side tools (``tool_users_list`` / ``tool_users_show``) already
+    translated this error inline — the four user-mutating tools and
+    ``admin_signin`` were missed by the original #500 / #514 sweep
+    because their underlying service functions raise ``OperationalError``
+    from a different call site than ``list_users``.
+
+    Keeping this helper local to ``mcp/server.py`` rather than reusing
+    the CLI's ``_translate_no_such_table`` because the CLI helper
+    raises ``typer.Exit`` and prints — neither is appropriate over the
+    MCP JSON-RPC channel.
+    """
+    if "no such table" not in str(exc).lower():
+        return None
+    return {
+        "ok": False,
+        "error": (
+            "required parbaked table not initialized — run `parbaked dev` "
+            "once to apply migrations."
+        ),
+    }
+
+
 def tool_users_approve(email: str) -> dict[str, Any]:
     """Wraps ``parbaked users approve``. Returns whether the row
     transitioned (False = was already active).
@@ -1277,6 +1309,7 @@ def tool_users_approve(email: str) -> dict[str, Any]:
     """
     if not _in_parbaked_project():
         return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+    from sqlalchemy.exc import OperationalError
     from sqlmodel import select
 
     from parbaked.auth.models import User
@@ -1290,7 +1323,16 @@ def tool_users_approve(email: str) -> dict[str, Any]:
     session = next(open_session())
     # Emails are stored lower-cased at signup (#164); lower-case the
     # caller's argument so case variants resolve to the same row.
-    user = session.exec(select(User).where(User.email == email.lower())).first()
+    # A fresh-project-before-migrate state raises OperationalError("no
+    # such table: users") off the select — translate to the same
+    # friendly hint tool_users_list / tool_users_show use (#526).
+    try:
+        user = session.exec(select(User).where(User.email == email.lower())).first()
+    except OperationalError as exc:
+        translated = _no_such_table_response(exc)
+        if translated is not None:
+            return translated
+        raise
     if user is None:
         return {"ok": False, "error": f"no user with email {email}"}
     # Autoload the consumer's ``hooks.py`` so ``on_approve`` fires on the
@@ -1342,6 +1384,7 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
     """
     if not _in_parbaked_project():
         return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+    from sqlalchemy.exc import OperationalError
     from sqlmodel import select
 
     from parbaked.auth.models import User
@@ -1369,7 +1412,15 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
     session = next(open_session())
     # Emails are stored lower-cased at signup (#164); lower-case the
     # caller's input so case variants resolve to the same row.
-    user = session.exec(select(User).where(User.email == email.lower())).first()
+    # Fresh-project-before-migrate translates to a friendly hint instead
+    # of leaking the raw SQLAlchemy traceback (#526).
+    try:
+        user = session.exec(select(User).where(User.email == email.lower())).first()
+    except OperationalError as exc:
+        translated = _no_such_table_response(exc)
+        if translated is not None:
+            return translated
+        raise
     if user is None:
         return {"ok": False, "error": f"no user with email {email}"}
     # Autoload the consumer's ``hooks.py`` so ``on_reject`` fires on the
@@ -1418,6 +1469,7 @@ def tool_users_issue_reset(email: str) -> dict[str, Any]:
     """
     if not _in_parbaked_project():
         return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+    from sqlalchemy.exc import OperationalError
     from sqlmodel import select
 
     from parbaked.auth.models import User
@@ -1447,7 +1499,15 @@ def tool_users_issue_reset(email: str) -> dict[str, Any]:
     # Emails are stored lower-cased at signup (#164); lower-case the
     # caller's input so case variants resolve to the same row — same
     # discipline as tool_users_approve / tool_users_reject.
-    user = session.exec(select(User).where(User.email == email.lower())).first()
+    # Fresh-project-before-migrate translates to a friendly hint instead
+    # of leaking the raw SQLAlchemy traceback (#526).
+    try:
+        user = session.exec(select(User).where(User.email == email.lower())).first()
+    except OperationalError as exc:
+        translated = _no_such_table_response(exc)
+        if translated is not None:
+            return translated
+        raise
     if user is None:
         return {"ok": False, "error": f"no user with email {email}"}
 
@@ -1497,6 +1557,7 @@ def tool_admin_signin() -> dict[str, Any]:
     """
     if not _in_parbaked_project():
         return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+    from sqlalchemy.exc import OperationalError
     from sqlmodel import Session
 
     from parbaked.auth.tokens import (
@@ -1516,9 +1577,19 @@ def tool_admin_signin() -> dict[str, Any]:
             ),
         }
 
+    # Fresh-project-before-migrate raises OperationalError("no such
+    # table: _parbaked_admin_signin_nonce") off create_admin_signin_token
+    # (#205). Translate to the same friendly hint the user-mutating
+    # tools use (#526) instead of leaking the raw SQLAlchemy traceback.
     engine = open_engine()
-    with Session(engine) as session:
-        token = create_admin_signin_token(config, session)
+    try:
+        with Session(engine) as session:
+            token = create_admin_signin_token(config, session)
+    except OperationalError as exc:
+        translated = _no_such_table_response(exc)
+        if translated is not None:
+            return translated
+        raise
     # Match the CLI: auto-detect a sibling ``parbaked dev``'s bound port
     # via ``.parbaked/dev_port`` so the minted URL actually resolves to
     # the running server even when ``--port`` differs from 8000 (#333).

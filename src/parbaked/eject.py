@@ -26,7 +26,12 @@ from sqlalchemy.schema import CreateTable
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from parbaked import __version__
-from parbaked.auth.models import SchemaVersion, User
+from parbaked.auth.models import (
+    AdminRevocation,
+    AdminSigninNonce,
+    SchemaVersion,
+    User,
+)
 from parbaked.cli.deploy_gen import generate as generate_deploy_files
 from parbaked.config import ParbakedConfig
 from parbaked.exceptions import EjectError
@@ -69,11 +74,46 @@ _PARBAKED_OWNED_TABLES = frozenset({
 # ``data/_parbaked_jobs.csv``). The result: an off-boarding archive that
 # silently dropped every queued job row — terminal states included — and
 # broke the v1.4.0a3 promise that
-# ``_parbaked_jobs`` would land in the export. Workers' audit trail is
-# load-bearing for the "you can leave parbaked" contract; this list is
-# the single source of truth for which parbaked-owned tables get DDL +
-# CSV coverage.
-_EXPORTED_TABLES = [User, SchemaVersion, JobRecord]
+# ``_parbaked_jobs`` would land in the export.
+#
+# ``AdminRevocation`` (``_parbaked_admin_revocations``, post-#424) and
+# ``AdminSigninNonce`` (``_parbaked_admin_signin_nonce``, post-#205)
+# joined in #535 for the same reason — both tables were in
+# ``_PARBAKED_OWNED_TABLES`` since they landed but neither was in this
+# list, so eject silently dropped admin-session revocation history (a
+# security-contract row that, on re-import, would un-revoke logged-out
+# sessions) and the one-shot signin-nonce table definition.
+#
+# Workers' audit trail is load-bearing for the "you can leave parbaked"
+# contract; this list is the single source of truth for which
+# parbaked-owned tables get DDL + CSV coverage. The
+# ``_EXPORTED_TABLES_COVER_OWNED_TABLES`` invariant below makes a
+# future under-export impossible to ship silently — adding to
+# ``_PARBAKED_OWNED_TABLES`` without a matching entry here fails at
+# import time.
+_EXPORTED_TABLES = [
+    User,
+    SchemaVersion,
+    JobRecord,
+    AdminRevocation,
+    AdminSigninNonce,
+]
+
+# Invariant guard: every name in ``_PARBAKED_OWNED_TABLES`` must have a
+# corresponding model class in ``_EXPORTED_TABLES``. Pre-#504 / #535 the
+# two lists drifted silently and the off-boarding archive dropped rows
+# (workers, admin revocations) the operator didn't know to look for.
+# Raising on import makes the next drift loud immediately.
+_EXPORTED_TABLE_NAMES = frozenset(m.__tablename__ for m in _EXPORTED_TABLES)
+_MISSING_EXPORTS = _PARBAKED_OWNED_TABLES - _EXPORTED_TABLE_NAMES
+if _MISSING_EXPORTS:  # pragma: no cover — invariant violation, not a runtime path
+    raise RuntimeError(
+        "parbaked.eject: _EXPORTED_TABLES is missing a model class for "
+        f"{sorted(_MISSING_EXPORTS)!r}. Adding to _PARBAKED_OWNED_TABLES "
+        "without also adding the SQLModel class to _EXPORTED_TABLES "
+        "silently drops rows from the off-boarding archive (#504 / #535). "
+        "Add the matching model class above and re-run."
+    )
 
 
 def _collect_enum_types() -> list[SAEnum]:

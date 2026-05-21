@@ -117,6 +117,67 @@ promises a CHANGELOG migration recipe for every breaking change.
   to be `f"{base}/{path}"` where `base` ended in `/`, so a
   consumer-typed `foo` produced `//foo` in the response envelope.
   Normalised the path before the join.
+- **MCP `users_approve` / `users_reject` / `users_issue_reset` /
+  `admin_signin` translate the never-booted-DB SQLAlchemy traceback
+  into a friendly hint** (#526). The MCP equivalent of #514: the
+  read-side tools (`users_list`, `users_show`, `jobs_list` and the
+  rest of the queue surface) already wrapped the
+  ``OperationalError("no such table")`` in the same friendly
+  ``required parbaked table not initialized — run `parbaked dev` once``
+  envelope the CLI uses, but the four user-mutating tools and
+  `admin_signin` were missed by the original sweep — they leaked the
+  raw 60-line SQLAlchemy traceback as the MCP error text. An agent
+  that scaffolded a project via `tool_scaffold` and immediately
+  called `users_approve` burned context on the traceback before
+  finding out it just needed to run `parbaked dev`. Wrapped each tool
+  in a single shared ``_no_such_table_response`` helper so a future
+  drift between them can't silently re-introduce the bug for just
+  one tool; symmetric coverage pinned via a parametrised regression
+  test over all four surfaces.
+
+- **`parbaked new` / MCP `scaffold` survive byte-compiled artifacts in
+  the packaged templates dir** (#529). On any install where the
+  starter templates had been touched by `python -m compileall`,
+  `uv pip install --compile-bytecode`, or an LSP that auto-imported a
+  templates module, the scaffold walk would crash with
+  ``UnicodeDecodeError`` at `src_path.read_text()` on the binary
+  `.pyc` header — first-run scaffolding broken one external touch
+  away from a clean install. The walk now skips `__pycache__`
+  directories and `.pyc` / `.pyo` files (and the manifest helper
+  driving the `--force` warning matches), so a real `.pyc` in the
+  packaged templates is treated as the install-time artifact it
+  actually is. A consumer who genuinely needs a `.pyc` in the
+  scaffold output can ship it as `.pyc.tpl` — same `.tpl`-strip
+  convention the rest of the starter uses.
+
+- **SPA fallback refuses `/admin/api/*` so a typo'd admin API path
+  returns 404 JSON, not 200 + SPA HTML** (#532). The
+  ``/admin/api/`` JSON namespace landed in v1.4.0a2 (#359) but was
+  never added to the SPA backend-prefix reserved list — so a
+  mistyped path like ``/admin/api/usurs`` returned the SPA shell
+  with status 200, and agents reading the response parsed HTML as
+  if it were the API envelope. ``/auth/*`` / ``/api/*`` /
+  ``/webhooks/*`` already returned the natural FastAPI 404 JSON
+  for the same client; ``/admin/api/*`` now joins them. Narrowed
+  to ``/admin/api/`` specifically so consumer SPA routes at
+  ``/admin`` (an in-app admin dashboard distinct from parbaked's
+  own ``/auth/admin/*``) still fall back to ``index.html`` for
+  client-side routing.
+
+- **`parbaked eject` exports `_parbaked_admin_revocations` and
+  `_parbaked_admin_signin_nonce`** (#535). Same root-cause family
+  as the #504 `_parbaked_jobs` under-export: both admin tables were
+  in `_PARBAKED_OWNED_TABLES` (so eject's "framework table"
+  detection skipped them as if they were consumer tables) but
+  absent from `_EXPORTED_TABLES` (so neither the DDL nor the CSV
+  body ever made it into the archive). An operator ejecting and
+  re-importing would silently un-revoke every logged-out admin
+  session — the security contract of `POST /auth/admin/logout`
+  broke across the off-boarding boundary. Added both `AdminRevocation`
+  and `AdminSigninNonce` to `_EXPORTED_TABLES`. Added an import-time
+  invariant guard (`_EXPORTED_TABLES` must cover every name in
+  `_PARBAKED_OWNED_TABLES`) so a future migration adding another
+  internal table can't drift the two lists silently again.
 
 ## [1.4.0a8] — 2026-05-21
 
