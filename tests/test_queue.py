@@ -18,7 +18,6 @@ queue logic is testable in isolation from the rest of the kernel.
 from __future__ import annotations
 
 import threading
-import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 
