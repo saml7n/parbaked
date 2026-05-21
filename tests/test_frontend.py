@@ -28,6 +28,7 @@ from parbaked import ParbakedConfig, runtime
 from parbaked.cli.deploy_gen import generate
 from parbaked.config import FrontendConfig
 from parbaked.email import ConsoleEmail
+from parbaked.exceptions import ParbakedConfigError
 
 
 @pytest.fixture(autouse=True)
@@ -684,3 +685,152 @@ def test_path_looks_like_static_asset_helper(tmp_path: Path) -> None:
     assert looks("about.htm") is False
     # Trailing-dot edge case (``foo.``) — no real extension, treat as route.
     assert looks("foo.") is False
+
+
+# -------------------- static-mount containment (#528) --------------------
+#
+# ``parbaked dev`` mounts ``frontend.source_dir`` (optionally suffixed by
+# ``dist_subpath``) as a ``StaticFiles`` directory at ``/``. The mounted
+# path is consumer-controlled via ``parbaked.toml`` and pre-fix had no
+# containment check: ``source_dir = "."`` served the project root
+# (exposing ``.parbaked.json`` — the JWT secret — plus ``.env``,
+# ``parbaked.db``, every source file), ``source_dir = ".."`` escaped the
+# project root entirely, ``source_dir = "/etc"`` served an arbitrary
+# absolute filesystem path, and ``dist_subpath = ".."`` escaped within
+# source_dir. The boot-time validator now rejects all four shapes with a
+# typed :class:`ParbakedConfigError` naming the rejected path and the
+# reason so an operator with a typo can self-diagnose.
+#
+# Mirrors the build-time containment guard ``parbaked deploy`` /
+# ``parbaked eject`` already apply (#121,
+# ``deploy_gen._validate_frontend_inside_project_root``) — same family of
+# rejection, runtime-side.
+
+
+def test_frontend_mount_rejects_source_dir_equal_to_project_root(
+    tmp_path: Path,
+) -> None:
+    """``source_dir = "."`` resolves to the project root itself — the
+    static mount would expose ``.parbaked.json`` (JWT secret), ``.env``,
+    ``parbaked.db`` and every source file to anyone who can reach the
+    dev server. Refuse the boot (#528 repro 1)."""
+    cfg = ParbakedConfig(
+        app_name="x",
+        frontend=FrontendConfig(source_dir="."),
+    )
+    with pytest.raises(ParbakedConfigError) as exc_info:
+        _build_app(tmp_path, cfg)
+    message = str(exc_info.value)
+    # Error must name the rejected field, the raw value, AND the reason
+    # (containment) so the operator can self-diagnose without grepping
+    # the source.
+    assert "source_dir" in message
+    assert "'.'" in message
+    assert "project root" in message
+    assert "containment" in message.lower()
+
+
+def test_frontend_mount_rejects_source_dir_parent_escape(
+    tmp_path: Path,
+) -> None:
+    """``source_dir = "../something"`` escapes the project root —
+    refuse the boot (#528 repro 3). A marker placed in the parent
+    directory must NOT become reachable."""
+    cfg = ParbakedConfig(
+        app_name="x",
+        frontend=FrontendConfig(source_dir="../escape"),
+    )
+    with pytest.raises(ParbakedConfigError) as exc_info:
+        _build_app(tmp_path, cfg)
+    message = str(exc_info.value)
+    assert "source_dir" in message
+    assert "'../escape'" in message
+    assert "outside the project root" in message
+    assert "containment" in message.lower()
+
+
+def test_frontend_mount_rejects_absolute_source_dir_outside_root(
+    tmp_path: Path,
+) -> None:
+    """``source_dir = "/etc"`` (or any absolute path outside the project
+    root) — refuse the boot (#528 repro 4). Otherwise the dev server
+    would serve ``/passwd`` → ``/etc/passwd``."""
+    cfg = ParbakedConfig(
+        app_name="x",
+        frontend=FrontendConfig(source_dir="/etc"),
+    )
+    with pytest.raises(ParbakedConfigError) as exc_info:
+        _build_app(tmp_path, cfg)
+    message = str(exc_info.value)
+    assert "source_dir" in message
+    assert "'/etc'" in message
+    assert "outside the project root" in message
+
+
+def test_frontend_mount_rejects_dist_subpath_parent_escape(
+    tmp_path: Path,
+) -> None:
+    """``source_dir = "web"`` + ``dist_subpath = ".."`` — the
+    camouflaged variant from #528 repro 2. ``source_dir`` looks
+    innocuous (it's the documented default!) but the traversal hides
+    one field down and the combined effective serve root resolves back
+    to the project root. Same leak as ``source_dir = "."``, same
+    refusal."""
+    cfg = ParbakedConfig(
+        app_name="x",
+        frontend=FrontendConfig(
+            source_dir="web",
+            build_command="true",  # gates dist_subpath honoring at mount time
+            dist_subpath="..",
+        ),
+    )
+    with pytest.raises(ParbakedConfigError) as exc_info:
+        _build_app(tmp_path, cfg)
+    message = str(exc_info.value)
+    assert "dist_subpath" in message
+    assert "'..'" in message
+    assert "project root" in message
+    assert "containment" in message.lower()
+
+
+def test_frontend_mount_accepts_documented_default_source_dir(
+    tmp_path: Path,
+) -> None:
+    """``source_dir = "web"`` (the documented default) MUST keep
+    booting cleanly. Pin the regression net for the containment guard:
+    the validator must not over-fire on the canonical layout the
+    starter scaffolds."""
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "index.html").write_text("<h1>OK</h1>")
+    cfg = ParbakedConfig(
+        app_name="x",
+        frontend=FrontendConfig(source_dir="web"),
+    )
+    # No exception — the documented happy path.
+    app = _build_app(tmp_path, cfg)
+    client = TestClient(app)
+    r = client.get("/")
+    assert r.status_code == 200
+    assert "OK" in r.text
+
+
+def test_frontend_mount_accepts_absolute_path_inside_project_root(
+    tmp_path: Path,
+) -> None:
+    """An absolute path that resolves INSIDE the project root is fine
+    — the containment check is "outside the project root", not "any
+    absolute string". This matches the long-standing test pattern of
+    constructing ``FrontendConfig(source_dir=str(tmp_path / "web"))``
+    and would have been a silent regression if the validator rejected
+    absolute paths wholesale."""
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "index.html").write_text("<h1>OK</h1>")
+    cfg = ParbakedConfig(
+        app_name="x",
+        frontend=FrontendConfig(source_dir=str(web)),
+    )
+    app = _build_app(tmp_path, cfg)
+    client = TestClient(app)
+    assert client.get("/").status_code == 200

@@ -15,6 +15,24 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+- **`parbaked dev` static mount now refuses to serve outside the
+  project root** (#528). `frontend.source_dir` is now validated at
+  boot — `.` (project root), `..*` (parent escapes), and absolute
+  paths are rejected with a clear `ParbakedConfigError` naming the
+  rejected path. Pre-fix a misconfigured `parbaked.toml` could
+  silently expose `.parbaked.json` (JWT secret), `.env`,
+  `parbaked.db`, every source file. Same containment discipline
+  `parbaked eject` (#121) already applied.
+
+- **`BodySizeLimitMiddleware` rejects `Transfer-Encoding: chunked`
+  on parbaked-owned paths** (#533). Pre-fix, the middleware checked
+  `Content-Length` only — a chunked body bypassed the cap. Now any
+  request to `/auth/*` or `/admin/*` (parbaked-owned, body cap
+  applies) with `Transfer-Encoding: chunked` is refused with a 411
+  before the body is consumed. Consumer-owned routes outside those
+  prefixes still accept streaming uploads if the consumer wires
+  them. Closes the unauthenticated-DoS window the tester filed.
+
 ### Fixed
 
 - **MCP `tool_add_model` rejects consumer-supplied fields that collide

@@ -1,4 +1,4 @@
-"""Request-body size limit middleware (#167).
+"""Request-body size limit middleware (#167, #489, #533).
 
 FastAPI does not cap incoming JSON bodies by default — an attacker can
 POST a multi-MB body to any endpoint (``/auth/signup``, ``/auth/login``,
@@ -12,9 +12,18 @@ future addition without leaving the door open to body-flood DoS.
 
 Rejection is based on the declared ``Content-Length`` header. A request
 that omits ``Content-Length`` entirely is treated as an empty body
-(zero bytes) — see :class:`BodySizeLimitMiddleware` for why we relaxed
-this from a hard 411 in #489. The 413 cap fires only when an explicit
-declared length exceeds the configured maximum.
+(zero bytes) for non-parbaked-owned routes — see
+:class:`BodySizeLimitMiddleware` for why we relaxed this from a hard
+411 in #489. The 413 cap fires only when an explicit declared length
+exceeds the configured maximum.
+
+The chunked-transfer bypass that #489's relaxation opened up
+(``Transfer-Encoding: chunked`` with no ``Content-Length`` lets an
+attacker stream an arbitrarily large body past the cap) is closed for
+parbaked-owned paths in #533: any request to ``/auth/*`` or
+``/admin/*`` that uses chunked transfer encoding is refused with a 411
+before the body is consumed. Consumer-owned routes outside those
+prefixes still accept streaming uploads if the consumer wires them.
 """
 
 from __future__ import annotations
@@ -32,6 +41,21 @@ MAX_BODY_BYTES = 8 * 1024
 
 _BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
 
+#: URL prefixes parbaked owns end-to-end and for which the body-size
+#: cap is the load-bearing defence against unauthenticated body-flood
+#: DoS (#533). The auth router lives under ``/auth/`` (its
+#: ``/auth/admin/*`` HTML surface included), the admin JSON API under
+#: ``/admin/api/``. Consumer-owned routes (``routes/api/*.py``,
+#: ``routes/webhooks/*.py``, custom mounts) are deliberately outside
+#: this set — a consumer who wants streaming uploads on their own
+#: routes shouldn't be forced into the parbaked-shaped rejection
+#: contract.
+#:
+#: Kept as a tuple so the membership check is a single startswith()
+#: sweep rather than a regex; the prefix list is short and stable, and
+#: the middleware runs on every request.
+_PARBAKED_OWNED_PREFIXES = ("/auth/", "/admin/")
+
 
 class BodySizeLimitMiddleware(BaseHTTPMiddleware):
     """Reject requests whose declared body exceeds ``max_bytes``.
@@ -40,9 +64,10 @@ class BodySizeLimitMiddleware(BaseHTTPMiddleware):
     returns ``413 Request Entity Too Large`` if it's over the cap.
 
     Missing ``Content-Length`` is treated as zero (empty body) and
-    allowed through (#489). The previous implementation issued a hard
-    411 for any body-bearing method that omitted the header, which
-    caught two distinct cases under the same rejection:
+    allowed through (#489) for routes outside the parbaked-owned
+    prefix set. The previous implementation issued a hard 411 for any
+    body-bearing method that omitted the header, which caught two
+    distinct cases under the same rejection:
 
     1. ``Transfer-Encoding: chunked`` requests with a real body — the
        original DoS concern from #167 / #210. Chunked transfer is the
@@ -56,13 +81,35 @@ class BodySizeLimitMiddleware(BaseHTTPMiddleware):
        human — drafting an admin API call from the documented curl
        template. See #489.
 
-    The fix prioritises agent UX over case 1: parbaked itself never
-    serves streaming endpoints, and a malicious chunked-POST flood on
-    a consumer route is a much narrower attack surface than the 411
-    was a footgun. Consumer apps that legitimately accept chunked
-    uploads can size-cap those routes themselves (or scope the
-    middleware off them) without parbaked rejecting every empty POST
-    on their behalf.
+    #489 traded case 1 away to fix the case-2 UX. #533 (this fix)
+    splits the difference back the right way: we still want the empty-
+    body POST to ``/admin/api/users/<email>/approve`` to succeed
+    (curl's documented template), and we still don't want to second-
+    guess a consumer's chunked upload on their own routes — but a
+    ``Transfer-Encoding: chunked`` POST to ``/auth/signup`` with a
+    multi-MB body is unambiguously an attack: the auth router doesn't
+    accept streaming input, parbaked's own routes never legitimately
+    receive chunked bodies, and pre-#533 the 8KB cap was silently
+    bypassed because the middleware checked ``Content-Length`` only
+    while Starlette happily buffered the full chunked body into memory
+    before the JSON parser tripped a 422. With concurrent connections
+    that's a memory-exhaustion vector requiring no authentication.
+
+    The fix is scoped to paths under ``/auth/*`` and ``/admin/*`` —
+    the prefixes parbaked owns end-to-end. Within those prefixes any
+    chunked POST / PUT / PATCH is refused with 411 before the body is
+    read; outside them (consumer ``routes/api/*.py``, custom mounts,
+    SPA static-asset POSTs) the post-#489 behaviour is unchanged so
+    legitimate streaming uploads keep working. Operators who want a
+    different policy — e.g. reject chunked across the board — can
+    subclass the middleware and override the prefix tuple.
+
+    The middleware runs at ASGI-level, before FastAPI's route matching,
+    so the prefix check is a path-string match against
+    ``request.url.path`` rather than a route-table lookup. Acceptable
+    because the parbaked-owned prefixes are stable: ``/auth/*`` /
+    ``/admin/*`` are the documented kernel-route surface and consumer
+    apps are barred from claiming them (see ``runtime._collides_with_parbaked``).
 
     The 413 cap still fires on any explicit Content-Length that
     exceeds ``max_bytes`` — see ``test_body_limit_rejects_oversize_post``
@@ -73,8 +120,50 @@ class BodySizeLimitMiddleware(BaseHTTPMiddleware):
         super().__init__(app)
         self.max_bytes = max_bytes
 
+    def _path_is_parbaked_owned(self, path: str) -> bool:
+        """True if ``path`` falls under a parbaked-owned URL prefix.
+
+        Module-level helper rather than a class constant lookup so a
+        subclass that wants to extend the prefix set (e.g. a consumer
+        who has a streaming-upload route outside ``/auth/*`` /
+        ``/admin/*``) can override one method instead of monkey-patching
+        a tuple.
+        """
+        return any(path.startswith(p) for p in _PARBAKED_OWNED_PREFIXES)
+
     async def dispatch(self, request: Request, call_next):
         if request.method in _BODY_METHODS:
+            # ``Transfer-Encoding: chunked`` on a parbaked-owned path is
+            # refused before the body is consumed (#533). The cap is
+            # declared-length-only on the wire; chunked transfer has no
+            # ``Content-Length`` so the previous check let an
+            # arbitrarily large streamed body land in memory. Scoping
+            # to ``/auth/*`` / ``/admin/*`` keeps the rejection
+            # narrowly on the prefixes parbaked owns end-to-end —
+            # consumer routes outside that set still accept streaming
+            # bodies if the consumer wires them.
+            transfer_encoding = request.headers.get("transfer-encoding", "")
+            # ``Transfer-Encoding`` can be a comma-separated list of
+            # codings (``gzip, chunked``) — match the token, not an
+            # exact-equal compare. ASGI lowercases header names but
+            # values keep their on-wire case; lowercase for the
+            # comparison so ``Chunked`` / ``CHUNKED`` are caught too.
+            tokens = {tok.strip().lower() for tok in transfer_encoding.split(",")}
+            if "chunked" in tokens and self._path_is_parbaked_owned(
+                request.url.path
+            ):
+                return JSONResponse(
+                    {
+                        "detail": (
+                            f"Transfer-Encoding: chunked is not accepted "
+                            f"on parbaked-owned routes (max body "
+                            f"{self.max_bytes} bytes; declare "
+                            f"Content-Length instead)."
+                        )
+                    },
+                    status_code=411,
+                )
+
             raw = request.headers.get("content-length")
             if raw is not None:
                 # An explicit Content-Length must be a parseable int

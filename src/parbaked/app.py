@@ -40,6 +40,7 @@ from parbaked.email.base import EmailTransport
 from parbaked.email.console import ConsoleEmail
 from parbaked.email.resend import ResendEmail
 from parbaked.email.templates import Templates
+from parbaked.exceptions import ParbakedConfigError
 from parbaked.hooks import Hooks, UserCallback
 from parbaked.logging import configure_logging
 from parbaked.migrations import apply_migrations
@@ -82,6 +83,130 @@ def _install_sqlite_fk_pragma(engine: Engine) -> None:
             cursor.execute("PRAGMA foreign_keys = ON")
         finally:
             cursor.close()
+
+
+def _validate_frontend_mount_containment(config: ParbakedConfig) -> None:
+    """Reject ``[frontend]`` configurations whose served path escapes — or
+    *is* — the project root (#528).
+
+    The ``parbaked dev`` server mounts ``frontend.source_dir`` (optionally
+    suffixed with ``dist_subpath``) as a Starlette ``StaticFiles``
+    directory at ``/``. The mounted directory is consumer-controlled via
+    ``parbaked.toml``. Without containment validation, three common
+    misconfigurations all leak parbaked's own credentials:
+
+    1. ``source_dir = "."`` — serves the project root itself, exposing
+       ``.parbaked.json`` (the cached ``jwt_secret`` +
+       ``approval_token_secret`` + ``admin_password``), ``.env``,
+       ``parbaked.toml``, ``parbaked.db``, ``hooks.py``, and every source
+       file. The first of those is a full account-takeover gift: anyone
+       holding ``jwt_secret`` can forge admin JWTs end-to-end without a
+       password.
+    2. ``source_dir = ".."`` (or any traversal that resolves above the
+       project root) — escapes the project entirely, e.g. a marker file
+       placed in the parent directory becomes reachable as
+       ``GET /marker.txt``.
+    3. ``source_dir = "/etc"`` (or any other absolute path that lands
+       outside the project) — full local-file-inclusion on whatever
+       filesystem subtree the operator (or an attacker-controlled
+       ``parbaked.toml``) points at.
+
+    A fourth shape — ``source_dir = "web"`` (the documented default) plus
+    ``dist_subpath = ".."`` — is harder to spot in code review because
+    ``source_dir`` looks innocuous; the traversal hides one field down.
+    This guard catches it the same way: the combined effective serve
+    root must stay strictly inside the project root.
+
+    The same containment discipline ``parbaked eject`` /
+    ``parbaked deploy`` already apply at build time (#121,
+    :func:`parbaked.cli.deploy_gen._validate_frontend_inside_project_root`).
+    The deploy-time guard rejected ``COPY ../web/`` because the Docker
+    build context can't reach outside it; this guard rejects the same
+    family of paths at HTTP-serve time because the static mount must
+    not reach outside it.
+
+    Rejected paths raise :class:`ParbakedConfigError` with the resolved
+    path and the reason — an operator with a typo can self-diagnose
+    without grepping source. The error fires at boot, before any
+    middleware or route is registered, so a misconfigured
+    ``parbaked.toml`` cannot ever bind a port that would serve the
+    sensitive files.
+
+    A ``frontend.source_dir`` that points at a path which doesn't exist
+    yet is fine — the existing runtime contract is "skip the mount
+    silently when the directory is missing so a dev who hasn't built
+    the frontend can still hit the API." The containment check operates
+    on the resolved abstract path, not on filesystem existence.
+    """
+    if config.frontend is None or not config.frontend.source_dir:
+        return
+    project_root = Path.cwd().resolve()
+    # ``project_root / abs_path`` returns ``abs_path`` (pathlib semantics
+    # for absolute right-hand operands). ``project_root / "."`` resolves
+    # to the project root itself. ``project_root / ".."`` escapes.
+    source_resolved = (project_root / config.frontend.source_dir).resolve()
+    # Match the per-mount path the runtime would actually serve, not
+    # just ``source_dir`` — a ``dist_subpath = ".."`` slip is the more
+    # camouflaged variant (#528 repro 2) and we want the same loud stop
+    # for it. When ``build_command`` is empty, ``dist_subpath`` is
+    # ignored at mount time, so we ignore it here too: matching the
+    # runtime's effective-path logic keeps the guard predictable.
+    if config.frontend.build_command:
+        effective_resolved = (
+            source_resolved / config.frontend.dist_subpath
+        ).resolve()
+    else:
+        effective_resolved = source_resolved
+
+    def _reject(field: str, raw: str, resolved: Path, reason: str) -> None:
+        raise ParbakedConfigError(
+            f"parbaked refuses to mount [frontend] {field} = {raw!r} "
+            f"(resolves to {resolved}): {reason}. The static mount serves "
+            f"the resolved directory at ``/`` — a path that escapes (or "
+            f"equals) the project root {project_root} would expose "
+            f".parbaked.json (JWT secret), .env, parbaked.db, and every "
+            f"source file to anyone who can reach the dev server.\n\n"
+            f"Set {field} to a subdirectory strictly inside the project "
+            f"root (e.g. ``source_dir = \"web\"``, the documented "
+            f"default), or remove the [frontend] block if you don't want "
+            f"a frontend mounted. Same containment ``parbaked deploy`` "
+            f"already enforces at build time (#121)."
+        )
+
+    if not source_resolved.is_relative_to(project_root):
+        _reject(
+            "source_dir",
+            config.frontend.source_dir,
+            source_resolved,
+            "path is outside the project root (containment violation)",
+        )
+    if source_resolved == project_root:
+        # ``source_dir = "."`` — the literal project root. Serving it
+        # leaks ``.parbaked.json`` etc. wholesale.
+        _reject(
+            "source_dir",
+            config.frontend.source_dir,
+            source_resolved,
+            "path equals the project root (containment violation)",
+        )
+    if not effective_resolved.is_relative_to(project_root):
+        _reject(
+            "dist_subpath",
+            config.frontend.dist_subpath,
+            effective_resolved,
+            "combined source_dir/dist_subpath escapes the project root "
+            "(containment violation)",
+        )
+    if effective_resolved == project_root:
+        # ``source_dir = "web"`` + ``dist_subpath = ".."`` resolves
+        # back up to the project root — repro 2 in #528. Same leak.
+        _reject(
+            "dist_subpath",
+            config.frontend.dist_subpath,
+            effective_resolved,
+            "combined source_dir/dist_subpath resolves to the project "
+            "root (containment violation)",
+        )
 
 
 class Parbaked:
@@ -150,6 +275,18 @@ class Parbaked:
 
         # ---- config -----------------------------------------------------
         self.config = config or ParbakedConfig()
+
+        # Refuse to boot when ``[frontend]`` is configured to serve a
+        # directory outside (or *equal to*) the project root (#528). The
+        # static mount that ``runtime.create_app`` adds later in the boot
+        # would otherwise expose ``.parbaked.json`` (JWT secret), ``.env``,
+        # ``parbaked.db``, and every source file. We run this before any
+        # secrets load / engine create / middleware registration so a
+        # misconfigured ``parbaked.toml`` can never bind a port that
+        # would serve those files even for a single request. Same
+        # containment discipline ``parbaked deploy`` / ``parbaked eject``
+        # already enforce at build time (#121).
+        _validate_frontend_mount_containment(self.config)
 
         # ---- logging ---------------------------------------------------
         # Idempotent — calling Parbaked twice doesn't double-install.

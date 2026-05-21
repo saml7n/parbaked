@@ -371,6 +371,192 @@ def test_max_body_kb_default_is_8(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Chunked-transfer-encoding bypass (#533)
+# ---------------------------------------------------------------------------
+#
+# Pre-#533 the middleware rejected POSTs whose declared ``Content-Length``
+# exceeded the cap, but ``Transfer-Encoding: chunked`` requests carry no
+# ``Content-Length`` — Starlette buffered the full chunked body into
+# memory before any size check fired. A 2MB chunked POST to
+# ``/auth/signup`` returned 422 (JSON parse error) *after* the body was
+# buffered, never tripping the 8KB cap. Unauthenticated memory-
+# exhaustion vector. The fix scopes a chunked-transfer rejection to
+# parbaked-owned URL prefixes (``/auth/*``, ``/admin/*``) because
+# parbaked's own routes never legitimately receive streaming bodies;
+# consumer-owned routes outside those prefixes still accept chunked
+# input so legitimate streaming uploads (consumer's ``routes/api/*.py``,
+# webhook receivers, etc.) keep working.
+
+
+def test_chunked_body_on_auth_signup_returns_411(tmp_path: Path) -> None:
+    """``POST /auth/signup`` with ``Transfer-Encoding: chunked`` and a
+    16KB body must be refused with 411 *before* the body is buffered
+    (#533). Pre-fix, the same request returned 422 (JSON parse failure
+    after the full body was read) — that's the DoS vector: an attacker
+    flooding the endpoint with chunked multi-MB bodies pins memory
+    while the JSON parser walks each one.
+    """
+    config = ParbakedConfig(
+        app_name="Test",
+        app_url="http://testserver",
+        admin_email="admin@example.com",
+        jwt_secret="test-jwt-secret-at-least-32-bytes-long",
+        approval_token_secret="test-approval-secret-at-least-32-bytes-long",
+    )
+    app = FastAPI()
+    Parbaked(
+        app,
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'chunked.db'}",
+        admin_password="testadminpass",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    client = TestClient(app)
+
+    # httpx's ``content=<generator>`` signals chunked transfer (no
+    # Content-Length emitted by the client). 16KB body would otherwise
+    # blow the 8KB cap, but the load-bearing assertion is that the
+    # response is 411 — the rejection fires on the framing alone, BEFORE
+    # the body has any chance to be read.
+    def _chunks():
+        yield b'{"email":"a@example.com","name":"a","password":"longenough'
+        yield b'x' * (16 * 1024)
+        yield b'"}'
+
+    r = client.post(
+        "/auth/signup",
+        content=_chunks(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert r.status_code == 411, r.text
+    body = r.json()
+    # Error message names the cap so the operator can correlate with
+    # the configured ``max_body_kb``.
+    assert "chunked" in body["detail"].lower()
+    assert "8192" in body["detail"]
+
+
+def test_chunked_body_on_admin_api_route_returns_411(tmp_path: Path) -> None:
+    """The chunked-transfer refusal applies across the whole
+    parbaked-owned ``/admin/*`` prefix, not just ``/auth/*`` (#533).
+    Pin both prefixes so a future refactor that narrows the rejection
+    surface gets caught."""
+    config = ParbakedConfig(
+        app_name="Test",
+        app_url="http://testserver",
+        admin_email="admin@example.com",
+        jwt_secret="test-jwt-secret-at-least-32-bytes-long",
+        approval_token_secret="test-approval-secret-at-least-32-bytes-long",
+    )
+    app = FastAPI()
+    Parbaked(
+        app,
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'admin_chunked.db'}",
+        admin_password="testadminpass",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    client = TestClient(app)
+
+    def _chunks():
+        yield b'{"email": "victim@example.com"}'
+
+    # ``/admin/api/users/<email>/approve`` is one of the documented
+    # parbaked-owned admin API routes; we don't care that it returns
+    # 401 without auth — what we DO care is that the chunked-transfer
+    # rejection fires first, at the middleware, before the route is
+    # reached.
+    r = client.post(
+        "/admin/api/users/victim@example.com/approve",
+        content=_chunks(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert r.status_code == 411, r.text
+    assert "chunked" in r.json()["detail"].lower()
+
+
+def test_chunked_body_on_consumer_route_still_allowed(tmp_path: Path) -> None:
+    """A chunked POST to a consumer-owned route (NOT under ``/auth/*``
+    or ``/admin/*``) must still be accepted (#533). The fix is
+    deliberately narrow: parbaked refuses streaming bodies on its OWN
+    routes; consumer apps that have legitimately wired a streaming
+    upload route shouldn't be forced into the parbaked-shaped rejection
+    contract.
+    """
+    config = ParbakedConfig(
+        app_name="Test",
+        app_url="http://testserver",
+        admin_email="admin@example.com",
+        jwt_secret="test-jwt-secret-at-least-32-bytes-long",
+        approval_token_secret="test-approval-secret-at-least-32-bytes-long",
+    )
+    app = FastAPI()
+    Parbaked(
+        app,
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'consumer_chunked.db'}",
+        admin_password="testadminpass",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+
+    @app.post("/some/consumer/route")
+    async def consumer_route(body: dict) -> dict:
+        return {"received": True}
+
+    client = TestClient(app)
+
+    def _chunks():
+        yield b'{"hello":"world"}'
+
+    r = client.post(
+        "/some/consumer/route",
+        content=_chunks(),
+        headers={"Content-Type": "application/json"},
+    )
+    # The chunked-rejection middleware does NOT touch consumer routes —
+    # the request reaches the handler and round-trips.
+    assert r.status_code == 200, r.text
+    assert r.json() == {"received": True}
+
+
+def test_chunked_body_on_unit_middleware_with_auth_path_returns_411() -> None:
+    """Unit test pinning the middleware-only behaviour with no full
+    Parbaked install — keeps the regression net cheap to run and
+    isolates the chunked-rejection logic from auth-router / admin-router
+    wiring. Mirrors the existing
+    ``test_body_limit_lets_chunked_body_through_without_content_length``
+    pattern but on a parbaked-owned path."""
+    app = FastAPI()
+    app.add_middleware(BodySizeLimitMiddleware)
+
+    @app.post("/auth/signup")
+    async def signup(body: dict) -> dict:
+        # The route handler would have to be matched for control to
+        # reach here. The middleware short-circuits the request first;
+        # if this handler runs, the fix has regressed.
+        return body
+
+    client = TestClient(app)
+
+    def _gen():
+        yield b'{"hello": "world"}'
+
+    r = client.post(
+        "/auth/signup",
+        content=_gen(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert r.status_code == 411, r.text
+    assert "chunked" in r.json()["detail"].lower()
+
+
+# ---------------------------------------------------------------------------
 # 3. Admin-login per-route rate limit
 # ---------------------------------------------------------------------------
 
