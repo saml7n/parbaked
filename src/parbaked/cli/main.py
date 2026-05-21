@@ -919,13 +919,12 @@ def eject_cmd(
     non-empty arbitrary directory is refused unless you pass
     ``--force`` (#290).
     """
+    from parbaked.cli._project import require_in_project
     from parbaked.config import ParbakedConfig
     from parbaked.eject import eject as _eject
     from parbaked.exceptions import EjectError
 
-    if not Path("parbaked.toml").exists():
-        error("No parbaked.toml found. parbaked eject must run at the project root.")
-        raise typer.Exit(1)
+    require_in_project("eject")
 
     config = ParbakedConfig()
     try:
