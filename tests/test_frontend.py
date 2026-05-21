@@ -714,6 +714,13 @@ def test_path_is_backend_reserved_helper(tmp_path: Path) -> None:
     assert reserved({"path": "/auth"}) is True
     assert reserved({"path": "/api"}) is True
     assert reserved({"path": "/webhooks"}) is True
+    # Bare ``/admin/api`` (no trailing slash) — Devin caught the gap
+    # on PR #548: the original #532 fix added ``/admin/api/`` to the
+    # prefix tuple but NOT ``/admin/api`` to the exact set, so a bare
+    # ``GET /admin/api`` would fall through to the SPA and serve 200
+    # HTML. Same shape as the ``/auth`` / ``/api`` / ``/webhooks``
+    # trailing-slash gap #357 closed for those three.
+    assert reserved({"path": "/admin/api"}) is True
     # Non-backend paths → False (SPA fallback still applies)
     assert reserved({"path": "/dashboard"}) is False
     assert reserved({"path": "/dashboard/settings"}) is False
