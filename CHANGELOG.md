@@ -17,6 +17,60 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+## [1.4.0a9] — 2026-05-21
+
+Ninth alpha on the 1.4.0 line. Bundles 4 bugs from the tester's
+focused smoke against the v1.4.0a8 wheel — SyntaxWarning at install,
+raw SQLAlchemy tracebacks on 4 user subcommands against a never-booted
+DB, missing `--json` flag on `users approve / reject / issue-reset`
+(CLI/MCP parity gap), and a wording drift between CLI and MCP on the
+invalid-status error string.
+
+### Fixed
+
+- **`cli/_project.py` module docstring no longer emits a
+  SyntaxWarning** (#513). The shared in-project-guard module
+  (introduced in #511) used `\`parbaked status\`` inside a regular
+  triple-quoted docstring; Python 3.12+ flags `\`` as an invalid
+  escape sequence with a deprecation warning on import — every
+  consumer's first install of 1.4.0a8 saw the warning. Marked the
+  docstring as a raw-string literal (`r"""..."""`).
+
+- **`users show / approve / reject / issue-reset` translate the
+  never-booted-DB SQLAlchemy traceback into the friendly hint**
+  (#514). `users list` already had this via #500 but the other 4
+  subcommands skipped to the DB query without the translation —
+  on a freshly scaffolded project with no migrations applied, an
+  agent invoking any of them got a 60-line SQLAlchemy traceback
+  instead of `users table not initialized — run \`parbaked dev\`
+  once to apply migrations.` Extracted the translation into a
+  shared `_translate_no_such_table` helper and wired it into
+  `_find_user` so every users subcommand inherits the same fix
+  automatically.
+
+- **CLI `users approve / reject / issue-reset` gain `--json` flag
+  matching the MCP envelope** (#515). The CLI/MCP parity discipline
+  (CLI `--json` returns byte-for-byte the same envelope the matching
+  MCP tool returns) was honored on `users show` and `users list` but
+  not on the three state-mutating subcommands. Agents driving the
+  CLI from a script and consumers piping through `jq` had to fall
+  back to scraping the rich-formatted human output. Now
+  `parbaked users approve <email> --json` returns
+  `{"ok": true, "email": "...", "status": "active", "changed": bool}`
+  — same shape as `tool_users_approve`. Symmetric for `reject`
+  (`status: "rejected"`) and `issue-reset`
+  (`{"ok": true, "email": "...", "url": "...", "valid_for_hours": N,
+  [warning]}`).
+
+- **`jobs list --status garbage` error text aligned with the MCP
+  tool's wording** (#516). Pre-fix the CLI said
+  `unknown --status 'garbage'` while the MCP `tool_jobs_list` said
+  `unknown status 'garbage'`. Agents grepping either surface for the
+  error would need two pattern rules. Aligned the CLI to use the
+  MCP form (the CLI user has the `--status` flag in their command
+  line already; the flag-name in the error message is redundant
+  context).
+
 ## [1.4.0a8] — 2026-05-21
 
 Eighth alpha on the 1.4.0 line. Bundles the 12 bugs the tester's
