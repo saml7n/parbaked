@@ -20,6 +20,7 @@ default output.
 from __future__ import annotations
 
 import json as _json
+from pathlib import Path
 
 import typer
 from rich.markup import escape as _rich_escape
@@ -45,6 +46,35 @@ from parbaked.queue import (
 from parbaked.queue import (
     retry_job as _retry_job,
 )
+
+
+def _require_in_project(as_json: bool) -> None:
+    """Surface the standard "not in a parbaked project" error if the
+    cwd has no ``parbaked.toml`` (#467, #470).
+
+    Every project-scoped CLI command uses this shape — see
+    ``parbaked status``, ``parbaked init``, ``parbaked deploy``,
+    ``parbaked logs``, ``parbaked push-secrets``, ``parbaked destroy``
+    in ``cli/main.py``. Pre-fix, ``parbaked jobs list`` and
+    ``parbaked users list`` skipped this check and went straight to
+    a DB query — ``jobs list`` emitted a misleading "table not
+    initialised" error (the user wasn't in a project, never mind a
+    project with migrations); ``users list`` leaked a raw SQLAlchemy
+    traceback. The friendly error names the action the operator
+    actually needs to take (run from the project root) rather than
+    chasing the wrong remediation.
+    """
+    if Path("parbaked.toml").exists():
+        return
+    msg = (
+        "No parbaked.toml found. Run `parbaked status` at your project root."
+    )
+    if as_json:
+        print(_json.dumps({"ok": False, "error": msg}))
+        raise typer.Exit(1)
+    error(msg)
+    raise typer.Exit(1)
+
 
 jobs_app = typer.Typer(
     help="Inspect the durable job queue.",
@@ -76,7 +106,12 @@ def list_jobs(
     ``_parbaked_jobs`` table yet), surface a friendly hint instead of
     a raw SQLAlchemy traceback — same translation
     ``parbaked users list`` does for the same class of error.
+
+    Run outside a parbaked project (no ``parbaked.toml`` in cwd) →
+    the standard "No parbaked.toml found" error rather than the
+    misleading "table not initialised" one.
     """
+    _require_in_project(as_json)
     session = next(open_session())
     try:
         rows = session.exec(
@@ -202,6 +237,7 @@ def retry_job(
     ``changed: false`` so an operator scripting this knows the request
     was idempotent rather than effective.
     """
+    _require_in_project(as_json)
     engine = open_engine()
     try:
         envelope = _retry_job(id, engine)
@@ -244,6 +280,7 @@ def cancel_job(
     ``parbaked jobs purge --status cancelled`` to sweep cancelled rows
     later if you don't want them in the audit trail forever.
     """
+    _require_in_project(as_json)
     engine = open_engine()
     try:
         envelope = _cancel_job(id, engine)
@@ -296,6 +333,7 @@ def purge_jobs(
     ``pending`` rows are NEVER touched; deleting in-flight work would
     race the worker and lose state.
     """
+    _require_in_project(as_json)
     try:
         older_than_seconds = _parse_older_than(older_than)
     except ValueError as exc:
