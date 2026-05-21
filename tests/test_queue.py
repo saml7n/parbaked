@@ -1277,10 +1277,74 @@ def test_parse_older_than_accepts_days_and_hours() -> None:
 
 
 def test_parse_older_than_rejects_invalid_shapes() -> None:
-    """Anything other than ``Nd`` / ``Nh`` raises a clear error."""
-    for bad in ("", "7", "7m", "abc", "0d", "-1h", "7.5d"):
+    """Anything other than ``Ns`` / ``Nm`` / ``Nh`` / ``Nd`` raises a
+    clear error. ``s`` (seconds) and ``m`` (minutes) joined the
+    accepted suffix set in #506 — see ``test_parse_older_than_accepts_minutes_and_seconds``."""
+    # Note: ``7m`` IS valid post-#506.
+    for bad in ("", "7", "abc", "0d", "-1h", "7.5d", "7y", "7w"):
         try:
             pq.parse_older_than(bad)
         except ValueError:
             continue
         raise AssertionError(f"expected ValueError for {bad!r}")
+
+
+def test_parse_older_than_accepts_minutes_and_seconds() -> None:
+    """#506: ``m`` (minutes) and ``s`` (seconds) joined the existing
+    ``h`` / ``d`` suffix set so operators and smoke tests can express
+    short cutoff ages without the ``24h``-or-bigger rounding awkwardness.
+    """
+    assert pq.parse_older_than("60s") == 60
+    assert pq.parse_older_than("1s") == 1
+    assert pq.parse_older_than("30m") == 30 * 60
+    assert pq.parse_older_than("1m") == 60
+    assert pq.parse_older_than("24h") == 24 * 3600
+    assert pq.parse_older_than("1d") == 86400
+
+
+# -------------------- JobRecord.__repr__ (#505) --------------------
+
+
+def test_jobrecord_repr_is_compact_and_truncates_args_json() -> None:
+    """#505: ``str()`` / ``repr()`` of a JobRecord used to dump every
+    column INCLUDING the full ``args_json`` payload — so the natural
+    pattern ``return {"job_id": str(enqueue(...))}`` (or any consumer
+    that logged the enqueue return value) emitted unreadable
+    multi-field output with arbitrarily large JSON inline. The custom
+    repr truncates ``args_json`` to ~40 chars + ellipsis, keeps the
+    repr well under 200 chars, and surfaces only id + function_ref +
+    status + a preview of args_json (the four fields an operator
+    actually wants when grepping logs).
+    """
+    record = JobRecord(
+        id=7,
+        function_ref="m.fn",
+        args_json="a" * 1000,
+        status="pending",
+    )
+    r = repr(record)
+    # Compact — full repr must be much shorter than the raw args.
+    assert len(r) < 200, f"repr too long: {len(r)} chars"
+    # Surfaces the fields anyone actually looks at.
+    assert "id=7" in r
+    assert "m.fn" in r
+    assert "pending" in r
+    # And critically the 1000-char args_json payload is truncated, not
+    # spliced verbatim.
+    assert "a" * 1000 not in r
+    assert "..." in r
+
+
+def test_jobrecord_repr_does_not_truncate_short_args_json() -> None:
+    """Short args_json values pass through unchanged — the truncation
+    threshold only fires when the raw payload would dominate the repr.
+    """
+    record = JobRecord(
+        id=1,
+        function_ref="m.fn",
+        args_json='{"k": "v"}',
+        status="done",
+    )
+    r = repr(record)
+    assert '{"k": "v"}' in r
+    assert "..." not in r

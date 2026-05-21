@@ -20,7 +20,6 @@ default output.
 from __future__ import annotations
 
 import json as _json
-from pathlib import Path
 
 import typer
 from rich.markup import escape as _rich_escape
@@ -30,6 +29,7 @@ from sqlmodel import select
 
 from parbaked.cli._console import console, error, info
 from parbaked.cli._db import open_engine, open_session
+from parbaked.cli._project import require_in_project
 from parbaked.queue import (
     JobRecord,
     _record_to_dict,
@@ -46,35 +46,6 @@ from parbaked.queue import (
 from parbaked.queue import (
     retry_job as _retry_job,
 )
-
-
-def _require_in_project(as_json: bool) -> None:
-    """Surface the standard "not in a parbaked project" error if the
-    cwd has no ``parbaked.toml`` (#467, #470).
-
-    Every project-scoped CLI command uses this shape — see
-    ``parbaked status``, ``parbaked init``, ``parbaked deploy``,
-    ``parbaked logs``, ``parbaked push-secrets``, ``parbaked destroy``
-    in ``cli/main.py``. Pre-fix, ``parbaked jobs list`` and
-    ``parbaked users list`` skipped this check and went straight to
-    a DB query — ``jobs list`` emitted a misleading "table not
-    initialised" error (the user wasn't in a project, never mind a
-    project with migrations); ``users list`` leaked a raw SQLAlchemy
-    traceback. The friendly error names the action the operator
-    actually needs to take (run from the project root) rather than
-    chasing the wrong remediation.
-    """
-    if Path("parbaked.toml").exists():
-        return
-    msg = (
-        "No parbaked.toml found. Run `parbaked status` at your project root."
-    )
-    if as_json:
-        print(_json.dumps({"ok": False, "error": msg}))
-        raise typer.Exit(1)
-    error(msg)
-    raise typer.Exit(1)
-
 
 jobs_app = typer.Typer(
     help="Inspect the durable job queue.",
@@ -127,7 +98,7 @@ def list_jobs(
     the standard "No parbaked.toml found" error rather than the
     misleading "table not initialised" one.
     """
-    _require_in_project(as_json)
+    require_in_project("jobs list", as_json=as_json)
     if status is not None and status not in _VALID_STATUS_FILTERS:
         msg = (
             f"unknown --status {status!r}. Allowed: "
@@ -264,7 +235,7 @@ def retry_job(
     ``changed: false`` so an operator scripting this knows the request
     was idempotent rather than effective.
     """
-    _require_in_project(as_json)
+    require_in_project("jobs retry", as_json=as_json)
     engine = open_engine()
     try:
         envelope = _retry_job(id, engine)
@@ -307,7 +278,7 @@ def cancel_job(
     ``parbaked jobs purge --status cancelled`` to sweep cancelled rows
     later if you don't want them in the audit trail forever.
     """
-    _require_in_project(as_json)
+    require_in_project("jobs cancel", as_json=as_json)
     engine = open_engine()
     try:
         envelope = _cancel_job(id, engine)
@@ -345,7 +316,10 @@ def purge_jobs(
     older_than: str = typer.Option(
         "7d",
         "--older-than",
-        help="Cutoff age — e.g. '7d', '24h', '1d'. Default: 7d.",
+        help=(
+            "Cutoff age — e.g. '7d' (days), '24h' (hours), '30m' "
+            "(minutes), '60s' (seconds). Default: 7d."
+        ),
     ),
     as_json: bool = typer.Option(
         False,
@@ -360,7 +334,7 @@ def purge_jobs(
     ``pending`` rows are NEVER touched; deleting in-flight work would
     race the worker and lose state.
     """
-    _require_in_project(as_json)
+    require_in_project("jobs purge", as_json=as_json)
     try:
         older_than_seconds = _parse_older_than(older_than)
     except ValueError as exc:

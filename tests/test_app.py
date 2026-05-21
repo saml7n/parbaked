@@ -176,3 +176,95 @@ def test_install_is_idempotent(secrets_file: Path, db_url: str) -> None:
     pb.install(app, banner=False)  # second call should be a no-op
     client = TestClient(app)
     assert client.get("/auth/admin").status_code in (401, 200)
+
+
+# -------------------- SQLite FK enforcement (#503) --------------------
+
+
+def test_sqlite_engine_enables_foreign_keys_pragma(
+    secrets_file: Path, db_url: str
+) -> None:
+    """#503: ``Parbaked.__init__`` wires ``PRAGMA foreign_keys = ON``
+    onto every SQLite connection. Without the pragma SQLite parses FK
+    constraints but never enforces them — consumer SQLModels using
+    ``ondelete='CASCADE'`` would silently no-op and orphan child rows
+    on a parent delete. Probe the pragma directly to verify the
+    listener fired on this engine's pool.
+    """
+    from sqlalchemy import text
+
+    _, pb = _build(secrets_file, db_url)
+    with pb.engine.connect() as conn:
+        result = conn.execute(text("PRAGMA foreign_keys")).scalar()
+        assert result == 1, "PRAGMA foreign_keys should be ON for SQLite engines"
+
+
+def test_sqlite_fk_cascade_actually_fires(
+    secrets_file: Path, db_url: str
+) -> None:
+    """#503: end-to-end — a child row with an ``ON DELETE CASCADE`` FK
+    referencing ``users.id`` is deleted when its parent ``User`` row
+    is deleted. Pre-fix the cascade was silently no-op'd (the
+    constraint was in the schema but the pragma was off), so the
+    child row survived parent deletion — exactly the data-leak shape
+    the GDPR ``DELETE /auth/me`` contract is supposed to prevent.
+    """
+    from uuid import uuid4
+
+    from sqlalchemy import text
+    from sqlmodel import Session
+
+    from parbaked.auth.models import User, UserStatus
+
+    _, pb = _build(secrets_file, db_url)
+
+    # Create a child table referencing ``users.id`` with cascade via
+    # raw DDL — bypassing SQLAlchemy's metadata FK resolver, which
+    # would otherwise need the ``users`` Table in the same metadata to
+    # render the constraint. The DDL still records the constraint;
+    # the runtime question this test answers is whether SQLite
+    # enforces it (pragma on) or silently ignores it (pragma off).
+    with pb.engine.connect() as conn:
+        conn.execute(text(
+            "CREATE TABLE pin ("
+            " id INTEGER PRIMARY KEY,"
+            " user_id TEXT NOT NULL,"
+            " url TEXT NOT NULL,"
+            " FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE"
+            ")"
+        ))
+        conn.commit()
+
+    user_id = uuid4()
+    with Session(pb.engine) as session:
+        user = User(
+            id=user_id,
+            email="cascade@example.com",
+            name="cascade",
+            password_hash="x",
+            status=UserStatus.pending,
+        )
+        session.add(user)
+        session.commit()
+
+    with pb.engine.connect() as conn:
+        # SQLAlchemy stores UUIDs on SQLite as 32-char hex (no dashes),
+        # so the FK reference must use the same shape — ``str(user_id)``
+        # would emit the dashed canonical form and the FK would
+        # correctly reject it.
+        conn.execute(text(
+            "INSERT INTO pin (user_id, url) VALUES (:uid, :url)"
+        ), {"uid": user_id.hex, "url": "https://e.com"})
+        conn.commit()
+        count = conn.execute(text("SELECT COUNT(*) FROM pin")).scalar()
+        assert count == 1
+
+    # Delete the user — the child pin row must follow.
+    with Session(pb.engine) as session:
+        u = session.get(User, user_id)
+        session.delete(u)
+        session.commit()
+
+    with pb.engine.connect() as conn:
+        count = conn.execute(text("SELECT COUNT(*) FROM pin")).scalar()
+        assert count == 0, "child row should have been cascaded on user delete"

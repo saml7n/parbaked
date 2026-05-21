@@ -151,14 +151,44 @@ def test_nonempty_dir_without_sentinel_without_force_refuses(tmp_path: Path) -> 
     with pytest.raises(EjectError) as exc_info:
         eject(out, config=config, force=False)
 
-    # The error message must point at the two ways out.
+    # The error message must point at the two ways out — #502 made the
+    # CLI flag the primary suggestion (CLI users hit this most often)
+    # with the Python kwarg as a parenthetical for API callers. Pre-fix
+    # the message led with ``Use force=True`` which CLI users sometimes
+    # retried as ``--force=True`` (hallucinating Python kwarg syntax).
     msg = str(exc_info.value)
-    assert "force=True" in msg or "--force" in msg
+    assert "--force" in msg
     assert "parbaked-export" in msg or "MANIFEST" in msg
 
     # The canary survives — no rmtree, no individual delete.
     assert canary.exists()
     assert canary.read_text() == "important user content"
+
+
+def test_nonempty_dir_error_message_leads_with_cli_flag(tmp_path: Path) -> None:
+    """#502: the eject error for a non-empty output dir must lead with
+    ``--force`` (the CLI flag) rather than ``Use force=True`` (the
+    Python kwarg name). Pre-fix the wording bled the Python API into
+    CLI-only context: an agent reading "Use force=True" on a CLI
+    invocation would retry as ``parbaked eject --force=True`` or
+    hallucinate Python kwarg syntax for the next call. The Python
+    kwarg is mentioned in a parenthetical so the API surface still
+    surfaces both shapes.
+    """
+    config = _seed_db(tmp_path)
+    out = tmp_path / "user-stuff"
+    out.mkdir()
+    (out / "x.txt").write_text("stuff")
+
+    with pytest.raises(EjectError) as exc_info:
+        eject(out, config=config, force=False)
+
+    msg = str(exc_info.value)
+    # CLI flag is the leading remediation — appears in the message
+    # body (not buried after a parenthetical).
+    assert "--force" in msg
+    # Must NOT lead with the old "Use force=True" phrasing.
+    assert "Use force=True" not in msg
 
 
 def test_nonempty_dir_without_sentinel_with_force_proceeds(tmp_path: Path) -> None:

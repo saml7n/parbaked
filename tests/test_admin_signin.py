@@ -348,6 +348,10 @@ def test_admin_signin_cli_prints_a_working_url(
     from parbaked.cli.main import app as cli_app
 
     monkeypatch.chdir(tmp_path)
+    # ``admin signin`` requires a ``parbaked.toml`` in cwd (#501) — the
+    # guard now fires before any secret resolution to match every other
+    # project-scoped CLI command.
+    (tmp_path / "parbaked.toml").write_text('app_name = "x"\n')
     for k in list(os.environ):
         if k.startswith("PARBAKED_"):
             monkeypatch.delenv(k, raising=False)
@@ -404,6 +408,10 @@ def test_admin_signin_cli_errors_when_no_secret_configured(
     from parbaked.cli.main import app as cli_app
 
     monkeypatch.chdir(tmp_path)
+    # Stub ``parbaked.toml`` so the #501 project-context guard passes
+    # and the secret-missing branch — which this test exercises — gets
+    # a chance to fire.
+    (tmp_path / "parbaked.toml").write_text('app_name = "x"\n')
     for k in list(os.environ):
         if k.startswith("PARBAKED_"):
             monkeypatch.delenv(k, raising=False)

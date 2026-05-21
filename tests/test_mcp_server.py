@@ -440,22 +440,58 @@ def test_add_model_rejects_reserved_name_case_insensitive(
     ``'users'`` in the same SQLAlchemy registry — different tables,
     same class-registry key, undefined ``User.query()`` resolution.
 
-    The first-letter-uppercase guard catches ``user`` and ``uSer``
-    earlier in the validator chain (they fail ``name[0].isupper()``)
-    but we still want the rejection envelope to mention the reserved
-    surface so agents learn the right error class to recover from.
-    Names like ``USER`` and ``JOBRECORD`` slip past the lowercase
-    check (all-uppercase passes ``isupper()`` on every character) and
-    need the reserved-name guard specifically.
+    Post-#507, the reservation check runs before the case validator,
+    so every variant (lowercase, uppercase, mixed) gets the SAME
+    reservation-error envelope on the first iteration — an agent
+    fixing the case to ``User`` doesn't burn a second round-trip
+    discovering the name was reserved all along.
     """
     (tmp_path / "parbaked.toml").write_text("")
     result = mcp.tool_add_model(variant, {"x": "str"})
     assert result["ok"] is False
-    # Either rejected as "must start with uppercase" (variants like
-    # ``user``/``uSer``) OR as "reserved by parbaked" (variants like
-    # ``USER``/``JOBRECORD``). Both are valid refusals; #484's whole
-    # point is that NONE of these silently succeeds.
+    # All variants must now surface the reservation error directly
+    # (#507) rather than landing in the case validator first.
+    assert "reserved" in result["error"].lower()
     assert not (tmp_path / "models.py").exists()
+
+
+# -------------------- add_model (#507: reservation precedes case validator) --------
+
+
+@pytest.mark.parametrize("variant", ["user", "userstatus"])
+def test_add_model_lowercase_reserved_returns_reservation_error_first(
+    tmp_path: Path, variant: str
+) -> None:
+    """#507: pre-fix, the first-letter-uppercase validator rejected
+    ``user`` with "must start with uppercase" — the agent titlecased
+    to ``User``, got rejected AGAIN with "reserved by parbaked," and
+    burned two round-trips for one underlying conflict. With the
+    reservation check moved ahead of the case validator, lowercase
+    variants of reserved names surface the reservation error on
+    iteration #1, so an agent reading the error knows to pick a
+    different name entirely (not just titlecase).
+    """
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model(variant, {"x": "str"})
+    assert result["ok"] is False
+    assert "reserved" in result["error"].lower()
+    # And critically NOT the case-validator message — that wording
+    # would mislead the agent into a doomed titlecasing retry.
+    assert "must be a valid Python identifier" not in result["error"]
+
+
+def test_add_model_genuinely_invalid_identifier_still_returns_case_error(
+    tmp_path: Path,
+) -> None:
+    """#507 must not break the case validator for genuinely invalid
+    identifiers. ``123foo`` is not a reserved name AND not a valid
+    Python identifier — it must still land in the case-error
+    rejection envelope.
+    """
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("123foo", {"x": "str"})
+    assert result["ok"] is False
+    assert "must be a valid Python identifier" in result["error"]
 
 
 def test_add_model_still_accepts_non_reserved_names(tmp_path: Path) -> None:
@@ -2094,6 +2130,83 @@ def test_tool_jobs_list_outside_project_fails(tmp_path: Path) -> None:
     assert "not in a parbaked project" in result["error"]
 
 
+# -------------------- tool_jobs_list --status (#497 / parity with CLI #487) ----
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["pending", "running", "done", "failed", "cancelled"],
+)
+def test_tool_jobs_list_status_filter(
+    tmp_path: Path, monkeypatch, status: str
+) -> None:
+    """#497: MCP ``tool_jobs_list`` accepts the same ``status`` filter
+    the CLI ``parbaked jobs list --status`` got in #487. Without this
+    the byte-for-byte interchangeable promise (advertised in the
+    tool's own help text) was a lie — agents driving the MCP had to
+    fetch every job and filter client-side.
+    """
+    from sqlmodel import Session, create_engine
+
+    from parbaked.queue import JobRecord
+
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    eng = create_engine(f"sqlite:///{tmp_path / 'pb.db'}")
+    with Session(eng) as session:
+        for s in ("pending", "running", "done", "failed", "cancelled"):
+            session.add(JobRecord(
+                function_ref=f"m.fn_{s}",
+                args_json="{}",
+                status=s,
+            ))
+        session.commit()
+
+    result = mcp.tool_jobs_list(status=status)
+    assert result["ok"] is True
+    # Exactly one row per status was seeded; the filter must isolate it.
+    assert len(result["jobs"]) == 1
+    assert result["jobs"][0]["status"] == status
+
+
+def test_tool_jobs_list_status_unknown_rejects(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#497: an unknown ``status`` returns a clean error envelope (same
+    shape the CLI surfaces) instead of running the query against a
+    bogus value and returning the empty list, which would look like a
+    success."""
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    result = mcp.tool_jobs_list(status="bogus")
+    assert result["ok"] is False
+    assert "unknown status" in result["error"]
+    assert "pending" in result["error"]
+
+
+def test_tool_jobs_list_no_status_returns_all(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#497: ``status=None`` (the default) returns every row — the
+    pre-#497 behaviour is preserved when the filter isn't passed."""
+    from sqlmodel import Session, create_engine
+
+    from parbaked.queue import JobRecord
+
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    eng = create_engine(f"sqlite:///{tmp_path / 'pb.db'}")
+    with Session(eng) as session:
+        for s in ("pending", "done", "failed"):
+            session.add(JobRecord(
+                function_ref=f"m.fn_{s}", args_json="{}", status=s,
+            ))
+        session.commit()
+    result = mcp.tool_jobs_list()
+    assert result["ok"] is True
+    assert len(result["jobs"]) == 3
+
+
 def test_tool_jobs_retry_flips_failed_to_pending(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -2263,10 +2376,15 @@ def test_tool_jobs_purge_explicit_cancelled_status(
 def test_tool_jobs_purge_invalid_older_than(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """A bad ``older_than`` value returns a clean error envelope."""
+    """A bad ``older_than`` value returns a clean error envelope.
+
+    Uses a suffix that's NOT in the accepted set
+    (``s`` / ``m`` / ``h`` / ``d`` per #506) so the parser fires its
+    "unknown suffix" branch deterministically.
+    """
     _make_project(tmp_path)
     _wire_mcp_to_test_db(tmp_path, monkeypatch)
-    result = mcp.tool_jobs_purge(older_than="7minutes")
+    result = mcp.tool_jobs_purge(older_than="7y")
     assert result["ok"] is False
     # Parser surfaces "suffix" in the error message.
     assert "suffix" in result["error"]

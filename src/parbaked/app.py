@@ -25,7 +25,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.engine import Engine
 from sqlmodel import Session, SQLModel, create_engine
 
@@ -50,6 +50,38 @@ from parbaked.ratelimit import install_rate_limiting
 from parbaked.security_headers import add_security_headers
 
 _DEFAULT_SECRETS_PATH = Path(".parbaked.json")
+
+
+def _install_sqlite_fk_pragma(engine: Engine) -> None:
+    """Wire ``PRAGMA foreign_keys = ON`` onto every SQLite DBAPI
+    connection produced by ``engine`` (#503).
+
+    SQLite ships with FK enforcement OFF by default — the constraint is
+    parsed at table-creation time but ignored at runtime, so consumer
+    SQLModel fields like
+    ``user_id: UUID = Field(foreign_key="users.id", ondelete="CASCADE")``
+    silently no-op. Postgres enforces FKs unconditionally so the pragma
+    only applies to SQLite engines; gating on
+    ``engine.dialect.name == "sqlite"`` keeps the listener safe to wire
+    against any future Postgres-backed deploy.
+
+    The listener fires on every fresh DBAPI connect — SQLAlchemy pools
+    reuse connections, so the pragma sticks for the lifetime of each
+    pooled connection and re-applies whenever the pool grows or
+    recycles. Idempotent at the engine level: re-installing for the
+    same engine is fine (SQLAlchemy de-dupes), but we only call it
+    once at engine-creation time anyway.
+    """
+    if not engine.url.drivername.startswith("sqlite"):
+        return
+
+    @event.listens_for(engine, "connect")
+    def _set_sqlite_fk_pragma(dbapi_connection, connection_record):  # noqa: ARG001
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("PRAGMA foreign_keys = ON")
+        finally:
+            cursor.close()
 
 
 class Parbaked:
@@ -160,6 +192,25 @@ class Parbaked:
             )
             self.engine = create_engine(url, connect_args=connect_args)
         self.database_url = str(self.engine.url)
+
+        # Enable SQLite foreign-key enforcement on every connection
+        # (#503). SQLite does not enforce ``FOREIGN KEY`` constraints by
+        # default — operators have to set ``PRAGMA foreign_keys = ON``
+        # per connection, and SQLAlchemy doesn't do this automatically.
+        # Without the pragma, consumer SQLModels using
+        # ``ondelete='CASCADE'`` (the documented per-user-table pattern
+        # in AGENTS.md, e.g. ``user_id: UUID = Field(foreign_key="users.id",
+        # ondelete="CASCADE")``) silently no-op: the constraint is
+        # recorded in the schema but never enforced, so a
+        # ``DELETE FROM users WHERE ...`` leaves orphan child rows
+        # behind. That breaks the GDPR ``DELETE /auth/me`` contract and
+        # any other cascade semantics consumers assume. Postgres
+        # enforces FKs unconditionally so this is SQLite-only — gated
+        # on the dialect name so the pragma never fires against
+        # Postgres / MySQL (which would reject it). The listener fires
+        # on every fresh DBAPI connect, so connection-pool checkouts
+        # automatically get the pragma applied.
+        _install_sqlite_fk_pragma(self.engine)
 
         if get_session is None:
 

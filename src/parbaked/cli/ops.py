@@ -715,11 +715,9 @@ def tunnel(
     So ``parbaked dev --port 8765`` + ``parbaked tunnel`` in another shell
     Just Works without manually re-passing the port.
     """
-    if not Path("parbaked.toml").exists():
-        error(
-            "No parbaked.toml found. Run `parbaked tunnel` at your project root."
-        )
-        raise typer.Exit(1)
+    from parbaked.cli._project import require_in_project
+
+    require_in_project("tunnel")
     _require("cloudflared", _CLOUDFLARED_INSTALL_HINT)
     if port is None:
         detected = _read_dev_port()

@@ -269,6 +269,9 @@ def test_users_issue_reset_prints_a_usable_link(tmp_path: Path, monkeypatch) -> 
     from parbaked.cli.main import app as cli_app
 
     monkeypatch.chdir(tmp_path)
+    # Stub ``parbaked.toml`` so the #498 project-context guard on
+    # ``users issue-reset`` doesn't refuse the invocation.
+    (tmp_path / "parbaked.toml").write_text('app_name = "x"\n')
     for k in list(os.environ):
         if k.startswith("PARBAKED_"):
             monkeypatch.delenv(k, raising=False)
@@ -300,6 +303,8 @@ def test_users_issue_reset_errors_on_unknown_email(tmp_path: Path, monkeypatch) 
     from parbaked.cli.main import app as cli_app
 
     monkeypatch.chdir(tmp_path)
+    # #498 project-context guard now fires on ``users issue-reset``.
+    (tmp_path / "parbaked.toml").write_text('app_name = "x"\n')
     for k in list(os.environ):
         if k.startswith("PARBAKED_"):
             monkeypatch.delenv(k, raising=False)
@@ -332,6 +337,8 @@ def test_users_issue_reset_prints_app_url_warning(
     from parbaked.cli.main import app as cli_app
 
     monkeypatch.chdir(tmp_path)
+    # #498 project-context guard now fires on ``users issue-reset``.
+    (tmp_path / "parbaked.toml").write_text('app_name = "x"\n')
     for k in list(os.environ):
         if k.startswith("PARBAKED_"):
             monkeypatch.delenv(k, raising=False)

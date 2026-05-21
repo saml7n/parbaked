@@ -9,6 +9,7 @@ from pathlib import Path
 import typer
 
 from parbaked.cli._console import console, error, info, success
+from parbaked.cli._project import require_in_project
 
 # ``-h`` mirrors ``--help`` at every subcommand level (#318 partial) —
 # Typer/click doesn't automatically propagate the root ``context_settings``
@@ -43,20 +44,16 @@ def reset_password(
     *values* for the same reason — admin tooling exists to prevent
     secrets-in-terminal-output, not to commit it.
     """
-    # Project-context guard (#390): without this, running the command
-    # outside a parbaked project silently writes ``.parbaked.json``
-    # into the operator's cwd — leaking a fresh admin password into
-    # whatever directory they happened to be in (e.g. ``/tmp``) while
-    # the real project keeps the old password. Mirror the same guard
-    # every other long-running command uses (``dev``, ``init``,
-    # ``deploy``, ``status``, ``admin migrate``, …).
-    if not Path("parbaked.toml").exists():
-        error(
-            "No parbaked.toml in this directory.\n"
-            "  Run `parbaked new <name>` to scaffold a project, "
-            "or cd into one."
-        )
-        raise typer.Exit(1)
+    # Project-context guard (#390, #501): without this, running the
+    # command outside a parbaked project silently writes
+    # ``.parbaked.json`` into the operator's cwd — leaking a fresh admin
+    # password into whatever directory they happened to be in (e.g.
+    # ``/tmp``) while the real project keeps the old password. Mirror
+    # the same guard every other long-running command uses (``dev``,
+    # ``init``, ``deploy``, ``status``, ``admin migrate``, …) with the
+    # shared ``require_in_project`` helper so the remediation hint
+    # self-references the command the user actually typed.
+    require_in_project("admin reset-password")
 
     data: dict = {}
     if secrets_file.exists():
@@ -108,6 +105,14 @@ def signin() -> None:
     URLs minted earlier this session still work UNTIL one of them is
     used, at which point all peers are invalidated together.
     """
+    # Project-context guard (#501): without this, ``admin signin``
+    # runs the JWT-secret check BEFORE confirming a parbaked project
+    # exists in cwd — so an operator in the wrong directory sees a
+    # misleading "set PARBAKED_JWT_SECRET" message instead of "you're
+    # not in a parbaked project." Match the shape every other
+    # project-scoped command uses via the shared
+    # ``require_in_project`` helper.
+    require_in_project("admin signin")
     from sqlmodel import Session
 
     from parbaked.auth.tokens import create_admin_signin_token
@@ -159,12 +164,7 @@ def migrate() -> None:
     ``sqlite:///./parbaked.db`` in cwd and reported "schema is up to
     date" against an empty new DB. Tester caught the gap.
     """
-    if not Path("parbaked.toml").exists():
-        error(
-            "No parbaked.toml found. Run `parbaked admin migrate` "
-            "at your project root."
-        )
-        raise typer.Exit(1)
+    require_in_project("admin migrate")
 
     from parbaked.cli._db import load_config, open_engine
     from parbaked.migrations import apply_migrations

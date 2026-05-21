@@ -9,6 +9,7 @@ from pathlib import Path
 import typer
 
 from parbaked.cli._console import console, error, info, success
+from parbaked.cli._project import require_in_project
 from parbaked.email._http import HTTPEmailError, post_json
 from parbaked.email.base import EmailMessage
 
@@ -74,11 +75,7 @@ def setup(
     ),
 ) -> None:
     """Set up Resend for real email delivery. Writes PARBAKED_RESEND_KEY to .env."""
-    if not Path("parbaked.toml").exists():
-        error(
-            "No parbaked.toml found. Run `parbaked email setup` at your project root."
-        )
-        raise typer.Exit(1)
+    require_in_project("email setup")
     if key is None:
         # Banner contains URLs + glyphs but no rich markup — print it
         # verbatim so braces / brackets in any future copy don't get
@@ -121,11 +118,7 @@ def test(
     ),
 ) -> None:
     """Send a one-off test email. Useful to verify Resend is wired up."""
-    if not Path("parbaked.toml").exists():
-        error(
-            "No parbaked.toml found. Run `parbaked email test` at your project root."
-        )
-        raise typer.Exit(1)
+    require_in_project("email test")
     if not key:
         error(
             "no API key. Set PARBAKED_RESEND_KEY or pass --key. "
@@ -217,11 +210,7 @@ def status(
         print(_json.dumps(payload, indent=2))
         return
 
-    if not Path("parbaked.toml").exists():
-        error(
-            "No parbaked.toml found. Run `parbaked email status` at your project root."
-        )
-        raise typer.Exit(1)
+    require_in_project("email status")
 
     from parbaked.cli._db import load_config
     from parbaked.operations.email_status import get_email_status
