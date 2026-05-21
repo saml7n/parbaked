@@ -252,6 +252,9 @@ def test_admin_signin_cli_url_is_one_shot(tmp_path: Path, monkeypatch) -> None:
     from parbaked.cli.main import app as cli_app
 
     monkeypatch.chdir(tmp_path)
+    # Stub ``parbaked.toml`` so the #501 project-context guard on
+    # ``admin signin`` doesn't refuse the invocation.
+    (tmp_path / "parbaked.toml").write_text('app_name = "x"\n')
     for k in list(os.environ):
         if k.startswith("PARBAKED_"):
             monkeypatch.delenv(k, raising=False)

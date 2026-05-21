@@ -95,12 +95,14 @@ def test_users_list_outside_project_errors_friendly(
     """Pre-1.4 regression: `parbaked users list` run outside a parbaked
     project dumped a raw SQLAlchemy traceback. Now it should report the
     standard "No parbaked.toml found" error like every other
-    project-scoped command (#470)."""
+    project-scoped command (#470), naming the actual command so the
+    remediation hint is correct (#499)."""
     monkeypatch.chdir(tmp_path)  # no parbaked.toml here
     result = runner.invoke(cli_app, ["users", "list"])
     assert result.exit_code == 1, result.output
     assert "No parbaked.toml found" in result.output
-    assert "parbaked status" in result.output  # actionable remediation
+    # Remediation hint names the command the user actually typed (#499).
+    assert "parbaked users list" in result.output
     assert "Traceback" not in result.output  # no raw stack trace
 
 
@@ -108,7 +110,8 @@ def test_users_list_outside_project_json_emits_clean_envelope(
     tmp_path: Path, monkeypatch
 ) -> None:
     """The JSON envelope mode must surface the same friendly error in
-    structured form, not a raw traceback (#470)."""
+    structured form, not a raw traceback (#470). The remediation names
+    the command the user typed (#499)."""
     monkeypatch.chdir(tmp_path)
     result = runner.invoke(cli_app, ["users", "list", "--json"])
     assert result.exit_code == 1
@@ -117,8 +120,99 @@ def test_users_list_outside_project_json_emits_clean_envelope(
     payload = json.loads(last_line)
     assert payload == {
         "ok": False,
-        "error": "No parbaked.toml found. Run `parbaked status` at your project root.",
+        "error": "No parbaked.toml found. Run `parbaked users list` at your project root.",
     }
+
+
+# -------------------- users <sub> outside-project — #498 + #499 --------------------
+
+
+@pytest.mark.parametrize(
+    "argv,cmd_name",
+    [
+        (["users", "show", "alice@example.com"], "users show"),
+        (["users", "approve", "alice@example.com"], "users approve"),
+        (["users", "reject", "alice@example.com"], "users reject"),
+        (["users", "issue-reset", "alice@example.com"], "users issue-reset"),
+    ],
+)
+def test_users_subcmd_outside_project_errors_friendly(
+    tmp_path: Path, monkeypatch, argv, cmd_name
+) -> None:
+    """#498: ``users show / approve / reject / issue-reset`` outside a
+    parbaked project used to dump a raw SQLAlchemy traceback AND leak
+    a 0-byte ``parbaked.db`` into cwd. Now each fires the standard
+    project-context guard, self-referencing the command name (#499)."""
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(cli_app, argv)
+    assert result.exit_code == 1, result.output
+    assert "No parbaked.toml found" in result.output
+    assert f"parbaked {cmd_name}" in result.output
+    assert "Traceback" not in result.output
+    # #498 acceptance: no 0-byte ``parbaked.db`` left behind in cwd.
+    assert not (tmp_path / "parbaked.db").exists()
+
+
+# -------------------- users list — never-booted DB (#500) --------------------
+
+
+def test_users_list_in_project_no_db_errors_friendly(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#500: in a freshly scaffolded project that hasn't been booted
+    with ``parbaked dev`` (no DB yet, or one without the ``users``
+    table), ``parbaked users list`` surfaces the same friendly hint
+    ``parbaked jobs list`` does for ``_parbaked_jobs`` — not a raw
+    SQLAlchemy traceback."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    # Touch a 0-byte ``pb.db`` so SQLAlchemy connects successfully but
+    # the ``users`` table doesn't exist — mirrors a fresh-project state.
+    (tmp_path / "pb.db").touch()
+    result = runner.invoke(cli_app, ["users", "list"])
+    assert result.exit_code == 1, result.output
+    assert "users table not initialized" in result.output
+    assert "parbaked dev" in result.output
+    assert "Traceback" not in result.output
+
+
+# -------------------- admin reset-password / signin outside project (#501) --------------------
+
+
+@pytest.mark.parametrize(
+    "argv,cmd_name",
+    [
+        (["admin", "reset-password"], "admin reset-password"),
+        (["admin", "signin"], "admin signin"),
+    ],
+)
+def test_admin_subcmd_outside_project_uses_standard_guard(
+    tmp_path: Path, monkeypatch, argv, cmd_name
+) -> None:
+    """#501: ``admin reset-password`` used to print non-standard wording
+    ("in this directory" + a "run parbaked new" hint that didn't help
+    an operator with an existing project), and ``admin signin`` ran
+    the JWT-secret check BEFORE confirming a parbaked project — so an
+    operator in the wrong cwd saw "set PARBAKED_JWT_SECRET" instead of
+    "you're not in a parbaked project." Both now use the shared guard,
+    same shape as every other project-scoped CLI command, and
+    self-reference the command the user typed (#499)."""
+    monkeypatch.chdir(tmp_path)
+    # Clear PARBAKED_ env so admin signin's secret check would otherwise
+    # be the first failure — proves the project-context guard fires first.
+    import os
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+    result = runner.invoke(cli_app, argv)
+    assert result.exit_code == 1, result.output
+    assert "No parbaked.toml found" in result.output
+    assert f"parbaked {cmd_name}" in result.output
+    # Non-standard pre-fix phrasing must be gone.
+    assert "in this directory" not in result.output
+    # ``admin signin`` must not surface its secret-missing error first.
+    assert "PARBAKED_JWT_SECRET" not in result.output
 
 
 # -------------------- users list --------------------
@@ -2697,12 +2791,15 @@ def test_jobs_list_outside_project_errors_friendly(
     user isn't in a project at all) and wrong remediation (running
     `parbaked dev` from /tmp would either error or scaffold artifacts
     into /tmp). Now it should report the standard "No parbaked.toml
-    found" error like every other project-scoped command (#467)."""
+    found" error like every other project-scoped command (#467), and
+    name the actual command in the remediation hint (#499)."""
     monkeypatch.chdir(tmp_path)
     result = runner.invoke(cli_app, ["jobs", "list"])
     assert result.exit_code == 1, result.output
     assert "No parbaked.toml found" in result.output
-    assert "parbaked status" in result.output
+    # #499: remediation hint names the command the user typed, not a
+    # generic "parbaked status."
+    assert "parbaked jobs list" in result.output
     assert "table not initialized" not in result.output  # the OLD wrong message
     assert "Traceback" not in result.output
 
@@ -2710,7 +2807,8 @@ def test_jobs_list_outside_project_errors_friendly(
 def test_jobs_list_outside_project_json_envelope(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Same #467 guard via the --json envelope."""
+    """Same #467 guard via the --json envelope. The remediation names
+    the command the user typed (#499)."""
     monkeypatch.chdir(tmp_path)
     result = runner.invoke(cli_app, ["jobs", "list", "--json"])
     assert result.exit_code == 1
@@ -2718,7 +2816,7 @@ def test_jobs_list_outside_project_json_envelope(
     payload = json.loads(last_line)
     assert payload == {
         "ok": False,
-        "error": "No parbaked.toml found. Run `parbaked status` at your project root.",
+        "error": "No parbaked.toml found. Run `parbaked jobs list` at your project root.",
     }
 
 

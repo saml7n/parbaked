@@ -30,6 +30,7 @@ from parbaked.auth.models import SchemaVersion, User
 from parbaked.cli.deploy_gen import generate as generate_deploy_files
 from parbaked.config import ParbakedConfig
 from parbaked.exceptions import EjectError
+from parbaked.queue import JobRecord
 
 logger = logging.getLogger("parbaked.eject")
 
@@ -60,7 +61,19 @@ _PARBAKED_OWNED_TABLES = frozenset({
 # The parbaked-owned model classes (used to drive schema.sql + CSV dumps for
 # the framework-owned tables). Consumer tables are picked up dynamically from
 # ``SQLModel.metadata.tables`` at eject time.
-_EXPORTED_TABLES = [User, SchemaVersion]
+#
+# ``JobRecord`` (``_parbaked_jobs``) joined the list in #504 — pre-fix the
+# table was in ``_PARBAKED_OWNED_TABLES`` (so eject's "framework table"
+# detection skipped it as a consumer table) but absent from
+# ``_EXPORTED_TABLES`` (so it was never written to ``schema.sql`` or
+# ``data/_parbaked_jobs.csv``). The result: an off-boarding archive that
+# silently dropped every queued job row — terminal states included — and
+# broke the v1.4.0a3 promise that
+# ``_parbaked_jobs`` would land in the export. Workers' audit trail is
+# load-bearing for the "you can leave parbaked" contract; this list is
+# the single source of truth for which parbaked-owned tables get DDL +
+# CSV coverage.
+_EXPORTED_TABLES = [User, SchemaVersion, JobRecord]
 
 
 def _collect_enum_types() -> list[SAEnum]:
@@ -516,11 +529,20 @@ def _gate_output_dir(output_dir: Path, *, force: bool) -> None:
         return
     if force:
         return
+    # CLI-facing remediation (#502): pre-fix this message read
+    # ``Use force=True (or --force from the CLI) to overwrite``, which
+    # bled the Python-kwarg name into a message agents read after
+    # invoking the CLI. Result: agents would retry as
+    # ``parbaked eject --force=True`` or hallucinate Python kwarg
+    # syntax for the next CLI call. The eject function IS also a
+    # Python API surface, so we mention both shapes — but lead with
+    # the CLI flag the agent is most likely consuming the message
+    # from.
     raise EjectError(
         f"output_dir {output_dir!s} is not empty and doesn't look like a "
         "prior parbaked-export (no MANIFEST.md with the parbaked-export "
-        "sentinel). Use force=True (or --force from the CLI) to overwrite, "
-        "or point at an empty path."
+        "sentinel). Pass --force to overwrite (or `force=True` from the "
+        "Python API), or point at an empty path."
     )
 
 

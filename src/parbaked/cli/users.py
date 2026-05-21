@@ -11,41 +11,20 @@ from __future__ import annotations
 
 import json as _json
 import sys as _sys
-from pathlib import Path
 
 import typer
 from rich.markup import escape as _rich_escape
 from rich.table import Table
+from sqlalchemy.exc import OperationalError
 from sqlmodel import select
 
 from parbaked.auth.models import User
 from parbaked.auth.service import approve_user, reject_user
 from parbaked.cli._console import console, error, info, stderr_console
 from parbaked.cli._db import load_config, make_email_transport, open_session
+from parbaked.cli._project import require_in_project
 from parbaked.email.templates import Templates
 from parbaked.hooks import load_consumer_hooks as _load_consumer_hooks
-
-
-def _require_in_project(as_json: bool = False) -> None:
-    """Surface the standard "not in a parbaked project" error if the
-    cwd has no ``parbaked.toml`` (#470).
-
-    Mirrors the check used across every project-scoped CLI command —
-    ``parbaked status``, ``parbaked init``, ``parbaked deploy``, etc.
-    Pre-fix, ``parbaked users list`` skipped this check and dumped a
-    raw SQLAlchemy traceback when run outside a parbaked project.
-    """
-    if Path("parbaked.toml").exists():
-        return
-    msg = (
-        "No parbaked.toml found. Run `parbaked status` at your project root."
-    )
-    if as_json:
-        print(_json.dumps({"ok": False, "error": msg}))
-        raise typer.Exit(1)
-    error(msg)
-    raise typer.Exit(1)
-
 
 users_app = typer.Typer(
     help="Inspect and manage users.",
@@ -86,11 +65,31 @@ def list_users(
     the standard "No parbaked.toml found" error rather than a raw
     SQLAlchemy traceback.
     """
-    _require_in_project(as_json)
+    require_in_project("users list", as_json=as_json)
     from parbaked.operations.users import list_users as _list_users
 
     session = next(open_session())
-    rows = _list_users(session)
+    # Translate the "users table doesn't exist yet" SQLAlchemy
+    # ``OperationalError`` into the same friendly hint
+    # ``parbaked jobs list`` does for ``_parbaked_jobs`` (#500). Without
+    # this an agent running ``parbaked users list`` against a freshly
+    # scaffolded but never-booted project would burn a context window
+    # on a 60-line SQLAlchemy traceback instead of the single-line
+    # "run `parbaked dev` once" hint.
+    try:
+        rows = _list_users(session)
+    except OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            msg = (
+                "users table not initialized — run `parbaked dev` once "
+                "to apply migrations."
+            )
+            if as_json:
+                print(_json.dumps({"ok": False, "error": msg}))
+                raise typer.Exit(1) from exc
+            error(msg)
+            raise typer.Exit(1) from exc
+        raise
     if as_json:
         # Match ``tool_users_list``'s envelope shape exactly:
         # ``{"ok": true, "users": [...]}`` — same key, same per-row
@@ -185,7 +184,18 @@ def show_user(
     ``parbaked users show X --json | jq`` doesn't parse human prose by
     accident. A consumer branching on ``payload["ok"]`` works against
     both surfaces.
+
+    Run outside a parbaked project (no ``parbaked.toml`` in cwd) →
+    the standard "No parbaked.toml found" error rather than a raw
+    SQLAlchemy traceback. Critically, the guard fires BEFORE
+    ``open_session()`` is called — without that ordering, SQLAlchemy
+    would create a 0-byte ``parbaked.db`` in cwd as a side-effect of
+    the engine init, leaving a dropping behind in whatever directory
+    the agent happened to invoke from.
     """
+    # #498: guard before any DB work so an outside-project invocation
+    # doesn't leak a 0-byte ``parbaked.db`` into cwd.
+    require_in_project("users show", as_json=as_json)
     session = next(open_session())
     # In --json mode we must NOT let _find_user's rich ✗-prefixed
     # stderr leak — replace the human error with a JSON object on
@@ -251,7 +261,15 @@ def approve(
         False, "--no-email", help="Skip the welcome email"
     ),
 ) -> None:
-    """Flip a user to active. Sends them the welcome email by default."""
+    """Flip a user to active. Sends them the welcome email by default.
+
+    Run outside a parbaked project (no ``parbaked.toml`` in cwd) →
+    the standard "No parbaked.toml found" error rather than a raw
+    SQLAlchemy traceback + a stray ``parbaked.db`` left in cwd.
+    """
+    # #498: guard before any DB work — see ``users show`` for the
+    # 0-byte-db-leak rationale.
+    require_in_project("users approve")
     from parbaked.cli.ops import resolved_localhost_base_url
 
     config = load_config()
@@ -330,7 +348,13 @@ def issue_reset(
 
     Works in email-enabled mode too — useful for "I see in the logs
     that the reset email bounced; let me hand them a link directly."
+
+    Run outside a parbaked project (no ``parbaked.toml`` in cwd) →
+    the standard "No parbaked.toml found" error rather than a raw
+    SQLAlchemy traceback + a stray ``parbaked.db`` left in cwd.
     """
+    # #498: guard before any DB work — same rationale as ``users show``.
+    require_in_project("users issue-reset")
     from parbaked.auth.tokens import create_password_reset_token
     from parbaked.cli.ops import (
         _read_dev_port,
@@ -381,7 +405,14 @@ def reject(
     email: str = typer.Argument(..., help="Email of the user to reject"),
     no_email: bool = typer.Option(False, "--no-email", help="Skip the rejection email"),
 ) -> None:
-    """Flip a user to rejected."""
+    """Flip a user to rejected.
+
+    Run outside a parbaked project (no ``parbaked.toml`` in cwd) →
+    the standard "No parbaked.toml found" error rather than a raw
+    SQLAlchemy traceback + a stray ``parbaked.db`` left in cwd.
+    """
+    # #498: guard before any DB work — same rationale as ``users show``.
+    require_in_project("users reject")
     from parbaked.cli.ops import resolved_localhost_base_url
 
     config = load_config()

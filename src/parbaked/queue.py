@@ -594,6 +594,30 @@ class JobRecord(SQLModel, table=True):
         ),
     )
 
+    def __repr__(self) -> str:
+        """Compact one-line debug repr (#505).
+
+        SQLModel's auto-generated ``__repr__`` dumps every column —
+        including the full ``args_json`` payload, which can be
+        arbitrarily large for jobs that capture rich kwargs. An
+        operator doing the natural thing
+        (``return {"job_id": str(enqueue(...))}``) — or any consumer
+        that logs the return value of ``enqueue`` — gets an
+        unreadable multi-field dump with the JSON payload spliced
+        inline.
+        Truncate ``args_json`` to the first 40 chars + ellipsis so the
+        full repr stays well under 200 characters and the ID +
+        function-ref + status — the three fields anyone actually
+        wants — are immediately legible.
+        """
+        args_preview = self.args_json or ""
+        if len(args_preview) > 40:
+            args_preview = args_preview[:40] + "..."
+        return (
+            f"JobRecord(id={self.id!r}, function_ref={self.function_ref!r}, "
+            f"status={self.status!r}, args_json={args_preview!r})"
+        )
+
 
 # ---------------------------------------------------------------- registry
 
@@ -2031,12 +2055,19 @@ def purge_jobs(
     }
 
 
+_OLDER_THAN_SUFFIXES = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
 def parse_older_than(value: str) -> int:
     """Parse a ``--older-than`` argument into seconds.
 
-    Accepts ``Nd`` (days) or ``Nh`` (hours) where N is a positive
-    integer. Anything else raises ``ValueError`` with a clear message
-    — the CLI wrapper catches it and surfaces the error to the
+    Accepts ``Ns`` (seconds), ``Nm`` (minutes), ``Nh`` (hours) or
+    ``Nd`` (days) where N is a positive integer (#506). Pre-fix only
+    ``h`` / ``d`` worked, which made smoke-test and CI cleanup
+    awkward — ``--older-than 60s`` for between-case sweeps and
+    ``--older-than 30m`` for "purge the last test run" are both common
+    operator shapes. Anything else raises ``ValueError`` with a clear
+    message — the CLI wrapper catches it and surfaces the error to the
     operator before the DB sees anything.
 
     Lives in this module rather than the CLI so the MCP tool can
@@ -2045,12 +2076,15 @@ def parse_older_than(value: str) -> int:
     of the operations follow.
     """
     if not value:
-        raise ValueError("--older-than must be a non-empty value like '7d' or '24h'")
-    suffix = value[-1].lower()
-    if suffix not in {"d", "h"}:
         raise ValueError(
-            f"--older-than {value!r}: only 'd' (days) and 'h' (hours) suffixes "
-            "are supported. Examples: '7d', '24h', '1d'."
+            "--older-than must be a non-empty value like '7d', '24h', '30m' or '60s'"
+        )
+    suffix = value[-1].lower()
+    if suffix not in _OLDER_THAN_SUFFIXES:
+        raise ValueError(
+            f"--older-than {value!r}: only 's' (seconds), 'm' (minutes), "
+            "'h' (hours), and 'd' (days) suffixes are supported. "
+            "Examples: '7d', '24h', '30m', '60s'."
         )
     try:
         amount = int(value[:-1])
@@ -2063,4 +2097,4 @@ def parse_older_than(value: str) -> int:
         raise ValueError(
             f"--older-than {value!r}: amount must be positive."
         )
-    return amount * (3600 if suffix == "h" else 86400)
+    return amount * _OLDER_THAN_SUFFIXES[suffix]

@@ -88,9 +88,59 @@ def test_eject_writes_every_expected_file(tmp_path: Path) -> None:
         "MANIFEST.md",
         "data/users.csv",
         "data/_parbaked_schema_version.csv",
+        # #504: ``_parbaked_jobs`` joined ``_EXPORTED_TABLES`` so the
+        # off-boarding archive covers the durable queue table — the
+        # v1.4.0a3 CHANGELOG promised this but the iterator-driving
+        # constant was missing the entry, so jobs.csv silently fell off
+        # the export.
+        "data/_parbaked_jobs.csv",
     ]
     for path in expected:
         assert (out / path).exists(), f"missing {path}"
+
+
+def test_eject_includes_parbaked_jobs_in_schema_and_data(tmp_path: Path) -> None:
+    """#504: ``_parbaked_jobs`` must be in ``schema.sql`` AND
+    ``data/_parbaked_jobs.csv`` — both surfaces — so an operator
+    walking away from parbaked carries every queued job row with them.
+    Pre-fix the table was in ``_PARBAKED_OWNED_TABLES`` (so eject
+    skipped it as if it were a consumer table) but absent from
+    ``_EXPORTED_TABLES`` (so it was never written), silently
+    dropping the audit trail."""
+    from sqlmodel import Session, create_engine
+
+    from parbaked.queue import JobRecord
+
+    config = _seed_db(tmp_path)
+    # Enqueue a couple of representative rows so the CSV body isn't empty
+    # — including a terminal-state row, per the issue's acceptance
+    # criterion that done/failed/cancelled audit-trail rows are
+    # preserved.
+    eng = create_engine(config.database_url)
+    with Session(eng) as session:
+        session.add(JobRecord(
+            function_ref="m.fn", args_json='{"k":"v"}', status="pending",
+        ))
+        session.add(JobRecord(
+            function_ref="m.fn", args_json="{}", status="done", attempts=1,
+        ))
+        session.commit()
+
+    out = eject(tmp_path / "export", config=config)
+
+    schema = (out / "schema.sql").read_text()
+    assert "_parbaked_jobs" in schema, (
+        "schema.sql must contain the _parbaked_jobs DDL (#504)"
+    )
+
+    jobs_csv = out / "data" / "_parbaked_jobs.csv"
+    assert jobs_csv.exists(), "data/_parbaked_jobs.csv must be written (#504)"
+    rows = list(csv.reader(jobs_csv.open()))
+    # Header + 2 data rows.
+    assert len(rows) == 3
+    # Header references the JobRecord columns.
+    assert "function_ref" in rows[0]
+    assert "status" in rows[0]
 
 
 def test_eject_default_output_is_parbaked_export(tmp_path: Path) -> None:

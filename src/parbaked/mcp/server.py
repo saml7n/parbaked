@@ -478,12 +478,7 @@ def tool_add_model(
     """
     if not _in_parbaked_project():
         return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
-    if (
-        not name
-        or not name.isidentifier()
-        or not name[0].isupper()
-        or keyword.iskeyword(name)
-    ):
+    if not name:
         return {
             "ok": False,
             "error": (
@@ -491,18 +486,15 @@ def tool_add_model(
                 "with an uppercase letter, and not a reserved keyword"
             ),
         }
-    # Reject names parbaked already owns in its SQLModel registry
-    # (#484). Case-insensitive — ``user`` / ``USER`` / ``uSer`` all
-    # collide with the kernel's ``User`` because SQLModel derives
-    # ``__tablename__`` from the lowered class name and the SQLAlchemy
-    # registry keys on the bare class name. Without this guard the
-    # tool used to silently accept ``name="User"`` and the consumer
-    # ended up with two ``User`` classes in their SQLModel metadata —
-    # ``import User`` would resolve to whichever module Python had
-    # already loaded, a far harder failure to diagnose than this
-    # rejection envelope. Tests in ``test_mcp_server.py`` loop the
-    # full reserved set so a future kernel-owned SQLModel cannot
-    # silently fall out of this guard.
+    # Reservation check runs BEFORE the case validator (#507). Pre-fix
+    # the case validator rejected lowercase ``user`` with "must start
+    # with uppercase" — the operator titlecased to ``User``, got
+    # rejected again with the reservation error, and an agent driving
+    # the MCP burned two round-trips for one underlying conflict.
+    # Since the reservation set is checked case-insensitively, running
+    # it first surfaces the right error on iteration #1. The case
+    # validator still fires afterwards for genuinely invalid
+    # identifiers (``"123foo"``, ``"foo bar"``, reserved keywords).
     collision = _reserved_collision(name)
     if collision is not None:
         return {
@@ -513,6 +505,18 @@ def tool_add_model(
                 f"{collision!r}, case-insensitive). "
                 f"Pick a different name (e.g. {collision}Profile) "
                 f"and key on the kernel's primary table where needed."
+            ),
+        }
+    if (
+        not name.isidentifier()
+        or not name[0].isupper()
+        or keyword.iskeyword(name)
+    ):
+        return {
+            "ok": False,
+            "error": (
+                "model name must be a valid Python identifier starting "
+                "with an uppercase letter, and not a reserved keyword"
             ),
         }
     if any(not k.isidentifier() for k in fields):
@@ -715,7 +719,12 @@ def tool_users_show(email: str) -> dict[str, Any]:
     }
 
 
-def tool_jobs_list() -> dict[str, Any]:
+_VALID_JOBS_LIST_STATUSES = frozenset({
+    "pending", "running", "done", "failed", "cancelled",
+})
+
+
+def tool_jobs_list(status: str | None = None) -> dict[str, Any]:
     """Return every row of ``_parbaked_jobs`` as structured JSON (#445).
 
     Mirrors ``parbaked jobs list --json`` — same ``{"ok": True,
@@ -723,13 +732,25 @@ def tool_jobs_list() -> dict[str, Any]:
     surfaces share :func:`parbaked.queue._record_to_dict` so a future
     column addition lands in both surfaces in lockstep.
 
-    On a fresh project that's never been booted (no ``_parbaked_jobs``
-    table yet), surface a friendly hint instead of a raw SQLAlchemy
-    traceback — same translation ``tool_users_list`` does for the
-    same class of error.
+    ``status`` narrows the result to a single lifecycle bucket
+    (``pending`` / ``running`` / ``done`` / ``failed`` / ``cancelled``).
+    ``None`` (the default) returns every row. The filter mirrors the
+    CLI ``--status`` flag added in #487 — pre-#497 the MCP surface
+    silently lacked the option even though the CLI advertised
+    "byte-for-byte interchangeable" in its own help text. An unknown
+    status returns the same error-envelope shape every other
+    validation failure uses.
     """
     if not _in_parbaked_project():
         return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+    if status is not None and status not in _VALID_JOBS_LIST_STATUSES:
+        return {
+            "ok": False,
+            "error": (
+                f"unknown status {status!r}. Allowed: "
+                "pending, running, done, failed, cancelled."
+            ),
+        }
     from sqlalchemy.exc import OperationalError
     from sqlmodel import select
 
@@ -738,9 +759,10 @@ def tool_jobs_list() -> dict[str, Any]:
 
     session = next(open_session())
     try:
-        rows = session.exec(
-            select(JobRecord).order_by(JobRecord.enqueued_at)
-        ).all()
+        query = select(JobRecord)
+        if status is not None:
+            query = query.where(JobRecord.status == status)
+        rows = session.exec(query.order_by(JobRecord.enqueued_at)).all()
     except OperationalError as exc:
         if "no such table" in str(exc).lower():
             return {

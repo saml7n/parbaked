@@ -810,11 +810,9 @@ def deploy_status(
         print(_json.dumps(payload, indent=2))
         return
 
-    if not Path("parbaked.toml").exists():
-        error(
-            "No parbaked.toml found. Run `parbaked deploy status` at your project root."
-        )
-        raise typer.Exit(1)
+    from parbaked.cli._project import require_in_project
+
+    require_in_project("deploy status")
 
     state_path = Path(".parbaked/deploy.json")
     if not state_path.exists():

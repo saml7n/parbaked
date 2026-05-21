@@ -30,6 +30,141 @@ promises a CHANGELOG migration recipe for every breaking change.
   something is listening on the recorded port, the dev server is
   alive regardless of pid. Back-compat with the a7 two-line file
   format (reads the port from line 2).
+- **MCP `tool_jobs_list` accepts the same `--status` filter the CLI got
+  in #487** (#497). The CLI gained the `pending|running|done|failed|
+  cancelled` filter in 1.4.0a7 (#487) but the MCP tool surface kept an
+  empty `properties` schema, breaking the "byte-for-byte
+  interchangeable" promise the tool's own help text advertised. Agents
+  driving the MCP had to fetch every job and filter client-side; ops
+  chasing failed jobs through an agent burned context on noise.
+  `tool_jobs_list(status="failed")` now narrows the result the same
+  way the CLI does, and an unknown status returns the matching
+  `{ok: false, error: ...}` envelope instead of running the query
+  against a bogus value.
+
+- **CLI `users show / approve / reject / issue-reset` outside a parbaked
+  project surface the standard guard instead of crashing + leaking a
+  0-byte `parbaked.db`** (#498). The four per-user `users` subcommands
+  were missed by the #470 fix that taught `users list` to refuse
+  outside a project — pre-fix, running any of them from `/tmp` dumped
+  a raw SQLAlchemy `OperationalError: no such table: users` and left
+  a 0-byte SQLite file behind in cwd as a side-effect of the engine
+  init. The guard now fires before any DB work, so an agent invoking
+  from a random cwd gets the friendly "No parbaked.toml found" message
+  and the filesystem stays clean — same #485/#470 class of regression.
+
+- **Project-context guard remediation hint names the actual command,
+  not `parbaked status`** (#499). Pre-fix the not-in-a-project error
+  for `users list`, `jobs list`, `jobs retry`, `jobs cancel`, and
+  `jobs purge` hardcoded ``Run `parbaked status` at your project root``
+  regardless of which subcommand the operator typed — an agent
+  following the hint would re-run `parbaked status` instead of the
+  command it was actually trying to invoke. Refactored to a single
+  shared `cli/_project.py` helper that takes the command name and
+  renders the matching hint, then migrated every project-scoped
+  subcommand (`users` / `jobs` / `admin migrate` / `admin
+  reset-password` / `admin signin` / `email setup` / `email test` /
+  `email status` / `deploy status` / `tunnel`) onto it — collapsing
+  the five-way drift the inline checks had accumulated.
+
+- **CLI `users list` translates the never-booted-DB SQLAlchemy
+  traceback into a friendly hint** (#500). The inverse direction of
+  #470: in a freshly scaffolded but never-booted project (no
+  `parbaked.db` yet, or one without the `users` table), `users list`
+  used to dump a 60-line SQLAlchemy stack trace to stderr. The
+  `jobs list --help` text claimed both commands translated this class
+  of error — `jobs list` did, `users list` didn't. Wrapped the DB
+  query in the same `try / except OperationalError` pattern
+  `jobs list` uses, surfacing ``users table not initialized — run
+  `parbaked dev` once to apply migrations.`` Agents scaffolding new
+  projects via MCP/`new` who poke around with `users list` before
+  booting no longer burn context on the traceback.
+
+- **CLI `admin reset-password` and `admin signin` use the standard
+  project-context guard wording** (#501). `admin reset-password` used
+  non-standard phrasing ("in this directory" instead of "found") and
+  suggested `parbaked new <name>` rather than telling the user to cd
+  into their existing project. `admin signin` lacked the guard
+  entirely — it ran the JWT-secret check first, so an operator in the
+  wrong cwd saw a misleading "set PARBAKED_JWT_SECRET" instead of
+  "you're not in a parbaked project," and burned cycles setting env
+  vars to satisfy a check that didn't apply outside a project at all.
+  Both commands now route through the shared #499 helper — same
+  shape, same wording, same self-referencing remediation hint as
+  every other project-scoped subcommand.
+
+- **Eject error for a non-empty output dir leads with `--force`
+  instead of `force=True`** (#502). The eject gate used to refuse
+  non-empty / non-sentinel output dirs with `Use force=True (or
+  --force from the CLI) to overwrite` — bleeding the Python-kwarg
+  name into a message agents read after a CLI invocation. Result:
+  agents would sometimes retry as `parbaked eject --force=True` or
+  hallucinate Python kwarg syntax for the next call. Reordered so
+  the CLI flag is the primary remediation with the Python kwarg in a
+  parenthetical for API callers; the Python `eject(...)` surface
+  still mentions both forms.
+
+- **SQLite `PRAGMA foreign_keys = ON` enabled on every connection so
+  `ondelete='CASCADE'` actually fires** (#503). SQLite does not
+  enforce foreign-key constraints by default — operators have to set
+  the pragma per connection, and SQLAlchemy doesn't do it
+  automatically. Pre-fix, consumer SQLModel fields following the
+  documented per-user-table pattern (`user_id: UUID = Field(foreign_
+  key="users.id", ondelete="CASCADE")`) silently no-op'd: the
+  constraint was recorded in the schema but never enforced, so
+  `DELETE FROM users WHERE ...` (including the GDPR `DELETE /auth/me`
+  contract) left orphan child rows behind indefinitely. Added a
+  `connect` event listener in `Parbaked.__init__` that fires
+  `PRAGMA foreign_keys = ON` on every fresh DBAPI connection, gated
+  to SQLite engines (Postgres rejects the pragma; it enforces FKs
+  unconditionally anyway). The listener applies per-connection so
+  pool growth and recycling all get the pragma automatically.
+
+- **Eject covers `_parbaked_jobs` in `schema.sql` AND
+  `data/_parbaked_jobs.csv`** (#504). The v1.4.0a3 CHANGELOG promised
+  the off-boarding archive would cover the durable queue table, and
+  the table name was added to `_PARBAKED_OWNED_TABLES` (so eject's
+  framework-vs-consumer detection treated it as parbaked-owned). But
+  the iterator that actually emits DDL and writes CSV bodies walks a
+  different constant — `_EXPORTED_TABLES` — and that one was still
+  `[User, SchemaVersion]`. Net effect: `_parbaked_jobs` silently fell
+  off the export. Added `JobRecord` to `_EXPORTED_TABLES`. The "you
+  can walk away with your data" contract is now whole for the workers
+  feature; the table's row count appears under "Parbaked-owned
+  tables" in the manifest like every other framework-owned table.
+
+- **`JobRecord.__repr__` no longer dumps the whole `args_json`
+  payload** (#505). The auto-generated SQLModel `__repr__` printed
+  every column — including the full JSON kwargs blob, which can be
+  arbitrarily large. An MCP or route handler doing the natural thing
+  (`return {"job_id": str(enqueue(...))}` or any logging of
+  `enqueue`'s return value) produced unreadable multi-field dumps
+  with the JSON spliced inline. The custom repr truncates `args_json`
+  to ~40 characters + ellipsis, keeps the full repr under 200 chars,
+  and surfaces only id + function_ref + status + args preview — the
+  four fields anyone actually wants when grepping logs.
+
+- **Queue `--older-than` accepts `s` (seconds) and `m` (minutes) in
+  addition to `h` / `d`** (#506). Pre-fix the parser accepted only
+  `Nh` / `Nd`, making smoke-test and CI cleanup awkward — operators
+  who want `--older-than 30m` (purge things from the last test run)
+  or `--older-than 60s` (CI cleanup between cases) got a hard refusal.
+  Added the two short suffixes with the obvious multipliers
+  (`s: 1`, `m: 60`); the error message + the `jobs purge --help` text
+  now list all four. Mirrors the precedent every other duration
+  parser in the ecosystem follows.
+
+- **MCP `add_model` reservation check fires BEFORE the case
+  validator** (#507). The #484 fix advertised case-insensitive
+  matching against the kernel's reserved name set (`User`,
+  `JobRecord`, etc.) but the first-letter-uppercase validator ran
+  first, so lowercase `user` was rejected with "must start with
+  uppercase letter." An agent reading that error would titlecase to
+  `User` and get rejected AGAIN with "reserved by parbaked" — burning
+  two round-trips for one underlying conflict. Reordered so
+  reservation runs first (it's already case-insensitive); the case
+  validator still catches genuinely invalid identifiers like `123foo`
+  afterwards.
 
 ## [1.4.0a7] — 2026-05-21
 
