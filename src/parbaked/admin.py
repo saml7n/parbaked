@@ -29,7 +29,7 @@ from collections.abc import Callable
 from html import escape as _esc
 from uuid import UUID
 
-from fastapi import APIRouter, Cookie, Depends, Form, HTTPException, Request, status
+from fastapi import APIRouter, Cookie, Depends, Form, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from slowapi import Limiter
 from sqlalchemy import text
@@ -167,6 +167,9 @@ _DASHBOARD_HTML = """\
   .signout-button {{ background: none; border: 0; padding: 0; margin: 0;
            color: #2563eb; cursor: pointer; font-size: inherit;
            text-decoration: underline; }}
+  nav.admin-nav {{ margin: 0.25rem 0 1.25rem; font-size: 0.875rem; }}
+  nav.admin-nav a {{ margin-right: 1rem; color: #2563eb; text-decoration: none; }}
+  nav.admin-nav a.active {{ color: #111; font-weight: 600; text-decoration: underline; }}
 </style>
 </head>
 <body>
@@ -177,6 +180,10 @@ _DASHBOARD_HTML = """\
       <button type="submit" class="signout-button">Sign out</button>
     </form>
   </div>
+  <nav class="admin-nav">
+    <a class="active" href="{users_href}">Users</a>
+    <a href="{jobs_href}">Jobs</a>
+  </nav>
 
   <h2>Pending</h2>
   {pending_table}
@@ -316,6 +323,294 @@ def _table(rows: list[str], headers: list[str]) -> str:
     header_row = "".join(f"<th>{h}</th>" for h in headers)
     body = "\n".join(rows)
     return f"<table><thead><tr>{header_row}</tr></thead><tbody>\n{body}\n</tbody></table>"
+
+
+# ----- jobs dashboard (#446) ----------------------------------------
+#
+# Display-only renderer for ``/auth/admin/jobs``. Lives at module level
+# (not inside ``build_admin_router``) so the helpers are unit-testable
+# without spinning a FastAPI app. The route handler in the router is
+# the thin shim that pulls Query parameters + the DB session and
+# delegates here.
+#
+# Per the spec (#446) and the task note:
+#
+# - Status filter chips: ``all`` (default) | ``pending`` | ``running``
+#   | ``done`` | ``failed`` | ``cancelled``. The unknown / empty value
+#   falls back to ``all`` rather than 4xx — operators bookmarking the
+#   page shouldn't get a hard error if a future status name doesn't
+#   exist anymore.
+# - Pagination: ``?page=N`` with 50 rows per page (offset paging is
+#   fine at the scale of one SQLite instance; cursor paging would be
+#   over-engineering for a queue that's pruned via ``jobs purge``).
+# - Per-row View details disclosure (``<details>``): the full
+#   ``args_json`` + ``last_error``. No JS — matches the rest of the
+#   admin tree which is server-rendered HTML.
+# - No action buttons. Retry / cancel / purge buttons are explicitly
+#   scoped to a5 (#447) per the task spec.
+
+_JOBS_DASHBOARD_HTML = """\
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>parbaked admin · jobs · {app_name}</title>
+<style>
+  :root {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
+  body {{ max-width: 72rem; margin: 2rem auto; padding: 0 1.5rem; color: #111; }}
+  h1 {{ font-size: 1.4rem; margin-bottom: 0.25rem; }}
+  .sub {{ color: #666; font-size: 0.875rem; margin-bottom: 1rem; }}
+  nav.admin-nav {{ margin-bottom: 1rem; font-size: 0.875rem; }}
+  nav.admin-nav a {{ margin-right: 1rem; color: #2563eb; text-decoration: none; }}
+  nav.admin-nav a.active {{ color: #111; font-weight: 600; text-decoration: underline; }}
+  .filters {{ display: flex; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 1rem; }}
+  .chip {{ font-size: 0.8rem; padding: 0.2rem 0.65rem; border-radius: 999px;
+          background: #f3f4f6; color: #374151; text-decoration: none; border: 1px solid #e5e7eb; }}
+  .chip.active {{ background: #111; color: #fff; border-color: #111; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 0.875rem; }}
+  th, td {{ text-align: left; padding: 0.45rem 0.6rem; border-bottom: 1px solid #eee;
+            vertical-align: top; }}
+  th {{ font-weight: 600; color: #555; background: #fafafa; }}
+  td.id {{ text-align: right; color: #6b7280; font-variant-numeric: tabular-nums; }}
+  td.fn {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.78rem; }}
+  td.error {{ color: #b91c1c; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+              font-size: 0.78rem; max-width: 32ch; overflow-wrap: anywhere; }}
+  .empty {{ color: #888; font-style: italic; padding: 0.75rem; }}
+  .badge {{ font-size: 0.7rem; padding: 0.1rem 0.55rem; border-radius: 999px;
+            text-transform: lowercase; }}
+  .badge.pending   {{ background: #fef3c7; color: #92400e; }}
+  .badge.running   {{ background: #dbeafe; color: #1e40af; }}
+  .badge.done      {{ background: #dcfce7; color: #166534; }}
+  .badge.failed    {{ background: #fee2e2; color: #991b1b; }}
+  .badge.cancelled {{ background: #e5e7eb; color: #374151; }}
+  details {{ margin-top: 0.4rem; }}
+  details summary {{ cursor: pointer; color: #2563eb; font-size: 0.78rem; }}
+  details pre {{ white-space: pre-wrap; background: #f9fafb; padding: 0.6rem; border-radius: 4px;
+                 font-size: 0.75rem; color: #111; }}
+  .pager {{ margin-top: 1rem; display: flex; gap: 0.75rem; align-items: center;
+            font-size: 0.85rem; color: #6b7280; }}
+  .pager a {{ color: #2563eb; text-decoration: none; }}
+  .pager .stale {{ color: #d1d5db; pointer-events: none; }}
+</style>
+</head>
+<body>
+  <h1>parbaked admin · jobs</h1>
+  <div class="sub">{app_name} · {summary}</div>
+  <nav class="admin-nav">
+    <a href="{users_href}">Users</a>
+    <a class="active" href="{jobs_href}">Jobs</a>
+  </nav>
+  <div class="filters">
+    {filter_chips}
+  </div>
+  {table_html}
+  <div class="pager">
+    {pager_html}
+  </div>
+</body>
+</html>
+"""
+
+
+# Status filter is locked to this whitelist; ``all`` means no filter.
+# Order is what's rendered as the chip row.
+_JOBS_DASHBOARD_FILTERS: tuple[str, ...] = (
+    "all", "pending", "running", "done", "failed", "cancelled",
+)
+
+# Hardcoded page size per the spec (#446). 50 rows is the sweet spot —
+# big enough to give the operator a real view of the queue, small
+# enough that the page renders fast on a slow box.
+_JOBS_DASHBOARD_PAGE_SIZE = 50
+
+
+def _render_jobs_dashboard(
+    session: Session,
+    *,
+    status_filter: str,
+    page: int,
+    config: ParbakedConfig,
+    prefix: str,
+) -> HTMLResponse:
+    """Render the ``/auth/admin/jobs`` page.
+
+    Lives at module level (rather than inside ``build_admin_router``)
+    so unit tests can call into the renderer without spinning a
+    FastAPI app — same precedent as the project's other reusable
+    renderers. The caller (the route handler) is responsible for
+    auth + CSRF; this helper is pure formatting.
+
+    Behaviour:
+
+    - ``status_filter='all'`` (default) shows every row; any other
+      value must be in :data:`_JOBS_DASHBOARD_FILTERS` or we silently
+      coerce to ``all`` rather than 4xx (operator bookmarks shouldn't
+      hard-fail on a renamed status).
+    - Page is clamped to ``>= 1`` (FastAPI's ``Query(..., ge=1)``
+      already enforces this at the route boundary, but the renderer
+      defends in depth so direct callers can't slip a 0 / negative
+      offset past).
+    - The total count is fetched once and used to compute the next-
+      page link's enabled state — no fancy SQL paging, just
+      ``LIMIT/OFFSET`` against a single table.
+    """
+    # Late import — keeps :mod:`parbaked.admin` from pulling the queue
+    # surface (and SQLModel registration of :class:`JobRecord`) into
+    # every parbaked process at import time. Apps that never use the
+    # durable queue would otherwise pay this cost for nothing.
+    from parbaked.queue import JobRecord
+
+    if status_filter not in _JOBS_DASHBOARD_FILTERS:
+        # Silently coerce — see docstring. An invalid filter shows the
+        # "all" view rather than a 4xx.
+        status_filter = "all"
+    page = max(1, int(page))
+
+    # COUNT(*) over the (possibly-filtered) set drives the pager. Two
+    # queries — count + page slice — is cheap on SQLite at the scale
+    # parbaked targets.
+    base_query = select(JobRecord)
+    if status_filter != "all":
+        base_query = base_query.where(JobRecord.status == status_filter)
+
+    from sqlalchemy import func
+
+    count_query = select(func.count()).select_from(JobRecord)
+    if status_filter != "all":
+        count_query = count_query.where(JobRecord.status == status_filter)
+    total = session.exec(count_query).one()
+    if isinstance(total, tuple):  # SQLAlchemy 2.x quirks vs SQLModel
+        total = total[0]
+    total = int(total)
+
+    offset = (page - 1) * _JOBS_DASHBOARD_PAGE_SIZE
+    rows = list(
+        session.exec(
+            base_query.order_by(JobRecord.enqueued_at.desc())
+            .limit(_JOBS_DASHBOARD_PAGE_SIZE)
+            .offset(offset)
+        ).all()
+    )
+
+    # ---- chips ------------------------------------------------------
+    chip_links = []
+    base_href = f"{prefix}/jobs"
+    for name in _JOBS_DASHBOARD_FILTERS:
+        cls = "chip active" if name == status_filter else "chip"
+        href = base_href if name == "all" else f"{base_href}?status={name}"
+        chip_links.append(
+            f'<a class="{cls}" href="{_esc(href, quote=True)}">{_esc(name)}</a>'
+        )
+    filter_chips_html = "\n    ".join(chip_links)
+
+    # ---- table ------------------------------------------------------
+    if not rows:
+        table_html = '<p class="empty">No jobs match this filter.</p>'
+    else:
+        body_rows = "\n".join(_render_job_row(row) for row in rows)
+        table_html = (
+            "<table>\n"
+            "<thead><tr>"
+            "<th>id</th><th>function</th><th>status</th>"
+            "<th>attempts</th><th>enqueued</th><th>last activity</th>"
+            "</tr></thead>\n"
+            f"<tbody>\n{body_rows}\n</tbody>"
+            "</table>"
+        )
+
+    # ---- pager ------------------------------------------------------
+    last_page = max(1, (total + _JOBS_DASHBOARD_PAGE_SIZE - 1) // _JOBS_DASHBOARD_PAGE_SIZE)
+    prev_disabled = page <= 1
+    next_disabled = page >= last_page
+    qs_suffix = "" if status_filter == "all" else f"&status={status_filter}"
+
+    if prev_disabled:
+        prev_html = '<span class="stale">‹ prev</span>'
+    else:
+        prev_html = (
+            f'<a href="{_esc(base_href, quote=True)}'
+            f'?page={page - 1}{qs_suffix}">‹ prev</a>'
+        )
+    if next_disabled:
+        next_html = '<span class="stale">next ›</span>'
+    else:
+        next_html = (
+            f'<a href="{_esc(base_href, quote=True)}'
+            f'?page={page + 1}{qs_suffix}">next ›</a>'
+        )
+    pager_html = (
+        f"{prev_html}<span>page {page} of {last_page}</span>{next_html}"
+    )
+
+    summary = f"{total} job(s)"
+    if status_filter != "all":
+        summary += f" · filter: {status_filter}"
+
+    body = _JOBS_DASHBOARD_HTML.format(
+        app_name=_esc(config.app_name),
+        summary=_esc(summary),
+        users_href=_esc(prefix, quote=True),
+        jobs_href=_esc(f"{prefix}/jobs", quote=True),
+        filter_chips=filter_chips_html,
+        table_html=table_html,
+        pager_html=pager_html,
+    )
+    return HTMLResponse(body)
+
+
+def _render_job_row(row) -> str:
+    """Render one row of the jobs table.
+
+    Pulled out of :func:`_render_jobs_dashboard` so the row-format
+    contract has a single test target — the disclosure block, the
+    error preview, the badge class, the timestamp formatting all live
+    here and can be unit-tested without rendering the whole page.
+
+    ``last_error`` is HTML-escaped before being placed in both the
+    table cell (truncated preview) and the disclosure (full text).
+    ``args_json`` is escaped too — the operator may have enqueued a
+    job with a kwarg whose value contains ``<`` / ``>`` / ``&`` (an
+    email signature, a snippet of HTML), and we mustn't render it
+    verbatim into the page.
+    """
+    badge_class = row.status if row.status in {
+        "pending", "running", "done", "failed", "cancelled"
+    } else "pending"
+    enqueued = row.enqueued_at.strftime("%Y-%m-%d %H:%M") if row.enqueued_at else "—"
+    if row.status == "failed" and row.last_error:
+        last_activity = f'<span class="error-line">{_esc((row.last_error or "")[:60])}</span>'
+    elif row.completed_at:
+        last_activity = row.completed_at.strftime("%Y-%m-%d %H:%M")
+    elif row.started_at:
+        last_activity = (
+            f"started {row.started_at.strftime('%Y-%m-%d %H:%M')}"
+        )
+    else:
+        last_activity = "—"
+
+    detail_lines = [
+        f"args_json: {row.args_json}",
+    ]
+    if row.last_error:
+        detail_lines.append(f"last_error: {row.last_error}")
+    if row.run_after:
+        detail_lines.append(f"run_after: {row.run_after.isoformat()}")
+    details_block = (
+        "<details>"
+        "<summary>View details</summary>"
+        f"<pre>{_esc(chr(10).join(detail_lines))}</pre>"
+        "</details>"
+    )
+    return (
+        "<tr>"
+        f'<td class="id">{row.id}</td>'
+        f'<td class="fn">{_esc(row.function_ref)}{details_block}</td>'
+        f'<td><span class="badge {badge_class}">{_esc(row.status)}</span></td>'
+        f"<td>{row.attempts}</td>"
+        f"<td>{enqueued}</td>"
+        f'<td class="error">{last_activity}</td>'
+        "</tr>"
+    )
 
 
 def build_admin_router(
@@ -661,6 +956,11 @@ def build_admin_router(
                 rejected_table=rejected_table,
                 logout_action=_esc(f"{prefix}/logout", quote=True),
                 csrf=_esc(csrf, quote=True),
+                # Nav links for the cross-page admin chrome added in
+                # #446 — Users (this page) is rendered active; Jobs
+                # routes to the new dashboard at ``/auth/admin/jobs``.
+                users_href=_esc(prefix, quote=True),
+                jobs_href=_esc(f"{prefix}/jobs", quote=True),
             )
         )
         _set_csrf_cookie(response, csrf)
@@ -701,5 +1001,39 @@ def build_admin_router(
             via="dashboard", ip=client_ip(request, config),
         )
         return RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
+
+    # ----- jobs dashboard (#446) -----------------------------------
+    #
+    # Display-only at a4 — action buttons (retry / cancel / purge from
+    # the browser) land in a5 (#447). The page renders the durable
+    # queue's ``_parbaked_jobs`` table with status filter chips and
+    # offset pagination so an operator can scan the queue without
+    # shelling into the box for ``parbaked jobs list``. The dashboard
+    # is CSRF-gated like every other admin page; the same session
+    # cookie sign-in flow gates it.
+    @router.get(
+        "/jobs",
+        response_class=HTMLResponse,
+        dependencies=[Depends(_require_admin)],
+    )
+    def jobs_dashboard(
+        request: Request,
+        session: Session = Depends(get_session),
+        # ``status`` collides with the FastAPI ``status`` module imported
+        # at the top — alias to ``status_filter`` internally but expose
+        # the spec'd ``?status=`` query name to the browser. ``Query(...)``
+        # makes the alias explicit (FastAPI defaults to the parameter
+        # name otherwise).
+        status_filter: str = Query("all", alias="status"),
+        page: int = Query(1, ge=1),
+    ) -> HTMLResponse:
+        response = _render_jobs_dashboard(
+            session,
+            status_filter=status_filter,
+            page=page,
+            config=config,
+            prefix=prefix,
+        )
+        return response
 
     return router

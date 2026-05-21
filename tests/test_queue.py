@@ -833,3 +833,454 @@ def test_concurrent_threaded_workers_dont_double_execute(tmp_path) -> None:
     # whether it was a missed row or a duplicated run.
     assert len(runs) == 10, f"expected 10 invocations, got {len(runs)}"
     assert set(runs) == set(range(10))
+
+
+# --------------------------------------------------------------- run_after (#446)
+#
+# Tests for the scheduling work in a4. The ``Clock`` seam (introduced
+# in a3 for the backoff filter) does the heavy lifting — we use the
+# same ``FakeClock`` that auto-advances so the suite stays sub-second
+# even though scheduling is wall-clock-driven.
+
+
+def test_run_after_in_future_holds_row_out_of_pickup(engine) -> None:
+    """A pending row with ``run_after`` set to the future must not be
+    picked up by the worker, even though it satisfies the backoff
+    filter (``started_at IS NULL`` → backoff is trivially satisfied
+    for a never-tried row)."""
+
+    @pq.register
+    def deferred() -> None:
+        return None
+
+    base = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    with Session(engine) as session:
+        row = JobRecord(
+            function_ref=f"{deferred.__module__}.{deferred.__qualname__}",
+            args_json="{}",
+            run_after=base + timedelta(hours=1),
+        )
+        session.add(row)
+        session.commit()
+
+    clock = FakeClock(start=base)
+    worker = JobWorker(engine, clock=clock)
+    # The pickup must skip the row because ``run_after > now``.
+    assert worker._pick_eligible_job() is None
+    assert worker._tick() is False
+
+
+def test_run_after_in_past_picks_up_immediately(engine) -> None:
+    """A pending row whose ``run_after`` is already in the past behaves
+    like an a3 row with no schedule — the worker picks it up on the
+    next tick."""
+    ran: list[str] = []
+
+    @pq.register
+    def deferred(tag: str) -> None:
+        ran.append(tag)
+
+    base = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    with Session(engine) as session:
+        row = JobRecord(
+            function_ref=f"{deferred.__module__}.{deferred.__qualname__}",
+            args_json='{"tag": "past"}',
+            run_after=base - timedelta(hours=1),
+        )
+        session.add(row)
+        session.commit()
+
+    worker = JobWorker(engine, clock=FakeClock(start=base))
+    assert worker._tick() is True
+    assert ran == ["past"]
+
+
+def test_clock_advance_makes_future_run_after_eligible(engine) -> None:
+    """The whole point of the ``Clock`` seam: ``advance()`` past the
+    scheduled instant flips an ineligible row to eligible without any
+    real time passing. Suite stays sub-second."""
+    ran: list[str] = []
+
+    @pq.register
+    def deferred(tag: str) -> None:
+        ran.append(tag)
+
+    base = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    with Session(engine) as session:
+        row = JobRecord(
+            function_ref=f"{deferred.__module__}.{deferred.__qualname__}",
+            args_json='{"tag": "scheduled"}',
+            run_after=base + timedelta(minutes=30),
+        )
+        session.add(row)
+        session.commit()
+
+    clock = FakeClock(start=base)
+    worker = JobWorker(engine, clock=clock)
+    # Before the deadline — ineligible.
+    assert worker._pick_eligible_job() is None
+    # Advance past the deadline — now eligible.
+    clock.advance(31 * 60)
+    assert worker._tick() is True
+    assert ran == ["scheduled"]
+
+
+def test_enqueue_accepts_run_after(patched_active, engine) -> None:
+    """``enqueue(fn, run_after=...)`` writes the ISO timestamp into the
+    row so the worker's filter has something to compare against on the
+    next poll.
+
+    Note: SQLite's TIMESTAMP adapter drops ``tzinfo`` on round-trip
+    through the ORM (documented in :func:`parbaked.queue._as_utc`), so
+    the read-back is naive even though the writer side passes an aware
+    datetime. The queue is documented UTC-only on both ends, and the
+    worker's eligibility filter re-attaches UTC on read — same
+    discipline ``_claim`` follows for ``started_at``.
+    """
+
+    @pq.register
+    def deferred(tag: str) -> None:
+        return None
+
+    when = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    job = pq.enqueue(deferred, run_after=when, tag="later")
+    with Session(engine) as session:
+        row = session.get(JobRecord, job.id)
+        assert row is not None
+        # Compare on the naive-equivalent — SQLite-on-SQLAlchemy round
+        # trip strips the tz. The worker's filter re-attaches UTC at
+        # read time so the comparison is correct in practice.
+        assert row.run_after is not None
+        assert row.run_after.replace(tzinfo=UTC) == when
+
+
+def test_enqueue_default_run_after_is_none(patched_active, engine) -> None:
+    """Back-compat: not passing ``run_after`` leaves the column as
+    ``None``, matching the a3 "run as soon as possible" semantic.
+    Every existing a3 test relies on this."""
+
+    @pq.register
+    def immediate(tag: str) -> None:
+        return None
+
+    job = pq.enqueue(immediate, tag="now")
+    with Session(engine) as session:
+        row = session.get(JobRecord, job.id)
+        assert row is not None
+        assert row.run_after is None
+
+
+def test_record_to_dict_includes_run_after(engine) -> None:
+    """The CLI/MCP-shared projection must surface the scheduled time so
+    operators using ``parbaked jobs list --json`` can see what's been
+    deferred. ``None`` rounds-trips as JSON ``null``."""
+    when = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    row_scheduled = JobRecord(
+        function_ref="m.fn", args_json="{}", run_after=when,
+    )
+    row_default = JobRecord(function_ref="m.fn", args_json="{}")
+    assert _record_to_dict(row_scheduled)["run_after"] == when.isoformat()
+    assert _record_to_dict(row_default)["run_after"] is None
+
+
+# --------------------------------------------------------------- operations (#446)
+#
+# ``retry_job`` / ``cancel_job`` / ``purge_jobs`` are the single source
+# of truth for the CLI + MCP surfaces. Tests exercise them against a
+# real engine so the SQLAlchemy semantics (delete cascade, terminal-
+# status filter, etc.) are covered.
+
+
+def test_retry_job_resets_failed_row_to_pending(engine) -> None:
+    """A ``failed`` row gets a fresh attempt budget on retry — status
+    flips to ``pending``, ``attempts`` zeroed, ``last_error`` cleared,
+    ``started_at`` / ``completed_at`` wiped so the next pickup behaves
+    like a freshly-enqueued job."""
+
+    @pq.register
+    def fn() -> None:
+        return None
+
+    base = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    with Session(engine) as session:
+        row = JobRecord(
+            function_ref=f"{fn.__module__}.{fn.__qualname__}",
+            args_json="{}",
+            status="failed",
+            attempts=3,
+            last_error="boom",
+            started_at=base,
+            completed_at=base,
+        )
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        job_id = row.id
+
+    out = pq.retry_job(job_id, engine)
+    assert out["ok"] is True
+    assert out["changed"] is True
+    assert out["previous_status"] == "failed"
+    assert out["status"] == "pending"
+
+    with Session(engine) as session:
+        row = session.get(JobRecord, job_id)
+        assert row.status == "pending"
+        assert row.attempts == 0
+        assert row.last_error is None
+        assert row.started_at is None
+        assert row.completed_at is None
+
+
+def test_retry_job_rejects_running_row(engine) -> None:
+    """Retrying a ``running`` row would race the worker — reject with
+    a clear error rather than corrupting in-flight state."""
+    with Session(engine) as session:
+        row = JobRecord(
+            function_ref="m.fn",
+            args_json="{}",
+            status="running",
+            started_at=datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC),
+        )
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        job_id = row.id
+
+    out = pq.retry_job(job_id, engine)
+    assert out["ok"] is False
+    assert "running" in out["error"]
+
+
+def test_retry_job_idempotent_on_pending(engine) -> None:
+    """A ``pending`` row is already where retry would leave it —
+    return ``changed=False`` rather than touching it."""
+    with Session(engine) as session:
+        row = JobRecord(
+            function_ref="m.fn", args_json="{}", status="pending",
+        )
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        job_id = row.id
+
+    out = pq.retry_job(job_id, engine)
+    assert out["ok"] is True
+    assert out["changed"] is False
+    assert out["previous_status"] == "pending"
+
+
+def test_retry_job_missing_id_returns_error(engine) -> None:
+    """A clean error envelope for an id that doesn't exist — the CLI
+    surfaces this to the operator as "no job with id N"."""
+    out = pq.retry_job(99999, engine)
+    assert out["ok"] is False
+    assert "no job with id 99999" in out["error"]
+
+
+def test_retry_job_handles_done_and_cancelled(engine) -> None:
+    """Both ``done`` and ``cancelled`` are retryable — they're
+    terminal but not in-flight, so resetting them is safe."""
+    with Session(engine) as session:
+        done_row = JobRecord(
+            function_ref="m.fn", args_json="{}", status="done",
+            completed_at=datetime(2026, 6, 1, tzinfo=UTC),
+        )
+        cancelled_row = JobRecord(
+            function_ref="m.fn", args_json="{}", status="cancelled",
+            completed_at=datetime(2026, 6, 1, tzinfo=UTC),
+        )
+        session.add(done_row)
+        session.add(cancelled_row)
+        session.commit()
+        session.refresh(done_row)
+        session.refresh(cancelled_row)
+        done_id, cancelled_id = done_row.id, cancelled_row.id
+
+    assert pq.retry_job(done_id, engine)["previous_status"] == "done"
+    assert pq.retry_job(cancelled_id, engine)["previous_status"] == "cancelled"
+
+    with Session(engine) as session:
+        for jid in (done_id, cancelled_id):
+            row = session.get(JobRecord, jid)
+            assert row.status == "pending"
+
+
+def test_cancel_job_flips_pending_to_cancelled(engine) -> None:
+    """The happy path for cancel — a pending row becomes cancelled with
+    ``completed_at`` stamped so a future purge sweep can find it."""
+    with Session(engine) as session:
+        row = JobRecord(
+            function_ref="m.fn", args_json="{}", status="pending",
+        )
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        job_id = row.id
+
+    out = pq.cancel_job(job_id, engine)
+    assert out["ok"] is True
+    assert out["status"] == "cancelled"
+    assert out["previous_status"] == "pending"
+
+    with Session(engine) as session:
+        row = session.get(JobRecord, job_id)
+        assert row.status == "cancelled"
+        assert row.completed_at is not None
+
+
+def test_cancel_job_rejects_non_pending(engine) -> None:
+    """Cancel is only valid for pending rows — running/done/failed/
+    already-cancelled all reject with a clear error envelope."""
+    with Session(engine) as session:
+        rows = []
+        for state in ("running", "done", "failed", "cancelled"):
+            row = JobRecord(
+                function_ref="m.fn",
+                args_json="{}",
+                status=state,
+            )
+            session.add(row)
+            rows.append(row)
+        session.commit()
+        for row in rows:
+            session.refresh(row)
+        ids_by_state = {row.status: row.id for row in rows}
+
+    for state, jid in ids_by_state.items():
+        out = pq.cancel_job(jid, engine)
+        assert out["ok"] is False, f"cancel should reject {state}"
+        assert state in out["error"]
+
+
+def test_cancel_job_missing_id_returns_error(engine) -> None:
+    """Symmetric with retry_job's missing-id envelope."""
+    out = pq.cancel_job(99999, engine)
+    assert out["ok"] is False
+
+
+def test_worker_skips_cancelled_rows(engine) -> None:
+    """The worker's pickup query already filters ``status='pending'``
+    so cancelled rows are naturally invisible — assert it explicitly
+    so any future query refactor that drops the filter trips this
+    test."""
+    ran: list[int] = []
+
+    @pq.register
+    def fn(i: int) -> None:
+        ran.append(i)
+
+    with Session(engine) as session:
+        session.add(JobRecord(
+            function_ref=f"{fn.__module__}.{fn.__qualname__}",
+            args_json='{"i": 1}', status="cancelled",
+        ))
+        session.add(JobRecord(
+            function_ref=f"{fn.__module__}.{fn.__qualname__}",
+            args_json='{"i": 2}', status="pending",
+        ))
+        session.commit()
+
+    worker = JobWorker(engine, clock=FakeClock())
+    worker._tick()
+    worker._tick()
+    assert ran == [2], "only the pending row should have run"
+
+
+def test_purge_jobs_deletes_terminal_rows_older_than_cutoff(engine) -> None:
+    """The default ``purge_jobs(...)`` call deletes ``done`` + ``failed``
+    rows whose ``completed_at`` is more than 7 days old."""
+    now = datetime.now(UTC)
+    old_done = JobRecord(
+        function_ref="m.fn", args_json="{}", status="done",
+        completed_at=now - timedelta(days=14),
+    )
+    fresh_done = JobRecord(
+        function_ref="m.fn", args_json="{}", status="done",
+        completed_at=now - timedelta(hours=1),
+    )
+    old_failed = JobRecord(
+        function_ref="m.fn", args_json="{}", status="failed",
+        completed_at=now - timedelta(days=30),
+    )
+    old_cancelled = JobRecord(
+        function_ref="m.fn", args_json="{}", status="cancelled",
+        completed_at=now - timedelta(days=30),
+    )
+    old_pending = JobRecord(
+        function_ref="m.fn", args_json="{}", status="pending",
+    )
+    with Session(engine) as session:
+        for row in (old_done, fresh_done, old_failed, old_cancelled, old_pending):
+            session.add(row)
+        session.commit()
+
+    out = pq.purge_jobs(engine)  # defaults: done+failed, 7 days
+    assert out["ok"] is True
+    # ``old_done`` + ``old_failed`` match; ``old_cancelled`` is
+    # excluded from the default status set; ``fresh_done`` is inside
+    # the cutoff window; ``old_pending`` is non-terminal so it doesn't
+    # qualify for purge regardless of age.
+    assert out["deleted"] == 2
+
+    with Session(engine) as session:
+        survivors = session.exec(select(JobRecord)).all()
+        survivor_statuses = sorted(row.status for row in survivors)
+    assert survivor_statuses == ["cancelled", "done", "pending"]
+
+
+def test_purge_jobs_explicit_cancelled_status_deletes_cancelled(engine) -> None:
+    """``cancelled`` is excluded from the default for audit purposes,
+    but explicitly naming it in ``statuses=`` lets the operator opt
+    in to sweeping cancelled rows too."""
+    now = datetime.now(UTC)
+    with Session(engine) as session:
+        session.add(JobRecord(
+            function_ref="m.fn", args_json="{}", status="cancelled",
+            completed_at=now - timedelta(days=30),
+        ))
+        session.commit()
+
+    out = pq.purge_jobs(engine, statuses=frozenset({"cancelled"}))
+    assert out["ok"] is True
+    assert out["deleted"] == 1
+
+
+def test_purge_jobs_rejects_non_terminal_statuses(engine) -> None:
+    """Passing ``pending`` or ``running`` in ``statuses=`` would race
+    the worker — refuse rather than silently ignore."""
+    out = pq.purge_jobs(engine, statuses=frozenset({"pending"}))
+    assert out["ok"] is False
+    assert "non-terminal" in out["error"]
+
+
+def test_purge_jobs_skips_rows_inside_cutoff(engine) -> None:
+    """A row in a terminal status but younger than the cutoff stays."""
+    now = datetime.now(UTC)
+    with Session(engine) as session:
+        session.add(JobRecord(
+            function_ref="m.fn", args_json="{}", status="done",
+            completed_at=now - timedelta(hours=1),
+        ))
+        session.commit()
+
+    out = pq.purge_jobs(engine, older_than_seconds=86400)
+    assert out["deleted"] == 0
+
+
+def test_parse_older_than_accepts_days_and_hours() -> None:
+    """Spec: ``Nd`` and ``Nh`` only."""
+    assert pq.parse_older_than("7d") == 7 * 86400
+    assert pq.parse_older_than("1d") == 86400
+    assert pq.parse_older_than("24h") == 24 * 3600
+    assert pq.parse_older_than("1h") == 3600
+
+
+def test_parse_older_than_rejects_invalid_shapes() -> None:
+    """Anything other than ``Nd`` / ``Nh`` raises a clear error."""
+    for bad in ("", "7", "7m", "abc", "0d", "-1h", "7.5d"):
+        try:
+            pq.parse_older_than(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"expected ValueError for {bad!r}")

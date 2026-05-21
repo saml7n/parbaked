@@ -120,13 +120,53 @@ Mechanics:
 - On exception: `attempts++`, exception `repr` saved as `last_error` (truncated to 500 chars), row back to `pending` so the backoff filter (`started_at + 2**attempts seconds`) holds it out of contention until the cooldown elapses. After 3 failures the row flips to `failed` and the worker stops touching it.
 - After a process restart, pending rows are picked up automatically — the whole point of writing to disk instead of `BackgroundTasks`.
 
-Inspect the queue with `parbaked jobs list` (human table) or `parbaked jobs list --json` (MCP-shaped envelope, pipe through `jq`). The MCP tool `jobs_list` returns the same envelope so an agent can read the queue state structurally.
+Inspect the queue with `parbaked jobs list` (human table) or `parbaked jobs list --json` (MCP-shaped envelope, pipe through `jq`). The MCP tool `jobs_list` returns the same envelope so an agent can read the queue state structurally. The admin dashboard now has a **Jobs page** at `/auth/admin/jobs` — same CSRF-gated session that protects the user dashboard, with status-filter chips and offset pagination. Display-only at a4; action buttons (retry / cancel / purge from the browser) land in a5 (#447).
+
+### Scheduling — `run_after=`
+
+`enqueue` accepts a keyword-only `run_after: datetime` argument that defers pickup until wall-clock has passed that instant. The worker keeps polling on its normal 2s cadence; the first poll after `run_after` picks the row up under the same eligibility rules as a freshly-enqueued job. `run_after=None` (the default) is the original "run as soon as possible" semantic.
+
+```python
+from datetime import UTC, datetime, timedelta
+from parbaked.queue import enqueue
+
+# Send the welcome follow-up an hour after signup.
+enqueue(
+    send_followup,
+    email=user.email,
+    run_after=datetime.now(UTC) + timedelta(hours=1),
+)
+```
+
+Pass `run_after` as an **aware UTC** datetime. The column is stored as ISO 8601 text and read back as naive by SQLAlchemy's SQLite adapter; the worker re-attaches `UTC` on read so the comparison works in either direction. This is documented; you don't need to handle it.
+
+### Operator workflow — retry / cancel / purge
+
+When the queue shows a row in a state that needs intervention, the CLI + the MCP tools cover every move you might want to make. Both surfaces share the same operations in `parbaked.queue`, so the semantics are identical regardless of which one the operator uses.
+
+```bash
+parbaked jobs list                     # see what's in the queue
+parbaked jobs retry <id>               # done/failed/cancelled → pending (fresh budget)
+parbaked jobs cancel <id>              # pending → cancelled (worker skips it)
+parbaked jobs purge --older-than 24h   # delete done+failed > 24h old
+parbaked jobs purge --status cancelled --older-than 7d   # sweep the audit trail
+```
+
+Every verb has a `--json` flag that emits the same envelope shape the MCP tool returns (`{"ok": true, "id": 7, "status": "...", "changed": true, "previous_status": "..."}`) so a script can `jq` against either surface.
+
+Semantics worth knowing:
+
+- **`retry`** works for `done` / `failed` / `cancelled`. A `running` row is **rejected** — the worker is holding it and a reset would race the in-flight execution. A `pending` row is an idempotent no-op (`changed: false`).
+- **`cancel`** only flips `pending` → `cancelled`. Anything else is rejected. Cancelled is a new **terminal** status; the worker's pickup query filters `status='pending'` so cancelled rows are invisible to every future tick.
+- **`purge`** defaults to `done,failed` and 7 days. `cancelled` rows are excluded by default — opt in with `--status cancelled` so a forgetful purge doesn't silently wipe your audit trail of "things I asked to stop". Anchored on `completed_at`, not `enqueued_at`.
+
+For agent-driven operators the MCP tools are `jobs_list` / `jobs_retry` / `jobs_cancel` / `jobs_purge`, registered alongside the user-management tools. Same envelopes as the CLI's `--json` mode.
 
 Constraints (deliberate, not bugs):
 
 - **kwargs must be JSON-encodable.** Passing a `User` row, a `datetime`, or a custom class raises `TypeError` at the `enqueue` call site (not later in the worker). Re-fetch the row inside the function from the user id you passed.
 - **One in-process worker.** parbaked is single-instance — see "Single-instance contract" above. Horizontal scale is not a goal; eject if you need it.
-- **No scheduling, no per-function retry config, no admin-dashboard view.** Those land in later alphas (#446 / #447). The foundation is enqueue → poll → retry → done.
+- **No per-function retry config, no idempotency keys, no dashboard action buttons.** Those land in a5 (#447). The foundation is enqueue → poll → retry → done; scheduling + visibility + the CLI/MCP intervention surface are a4 (#446).
 
 If you need cron-style scheduling, priority queues, job dependencies, or fan-out across multiple machines, eject and adopt RQ / Celery / Dramatiq. parbaked won't grow those features; the upgrade path is real and supported.
 

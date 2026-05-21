@@ -1954,6 +1954,249 @@ def test_deploy_runs_frontend_preflight_and_blocks_fly_on_build_fail(
     assert fly_calls == []
 
 
+# -------------------- jobs tools (#445 / #446) --------------------
+
+
+def _wire_mcp_to_test_db(tmp_path: Path, monkeypatch) -> None:
+    """Make ``mcp.tool_jobs_*`` resolve to the same DB ``_make_project`` did.
+
+    MCP tools read ``ParbakedConfig()`` afresh from env vars to find
+    the DB — they don't share the in-process instance ``_make_project``
+    built. Mirror the pattern ``test_users_list_returns_structured_rows``
+    set: pin the env vars to the tmp project's SQLite file so the
+    tool's ``open_engine()`` lands on the same DB.
+    """
+    monkeypatch.setenv(
+        "PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}"
+    )
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+
+def test_tool_jobs_list_returns_envelope(tmp_path: Path, monkeypatch) -> None:
+    """Read-only listing — same envelope as the CLI's ``--json`` form."""
+    from sqlmodel import Session
+
+    from parbaked.queue import JobRecord
+
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+
+    from sqlmodel import create_engine
+    eng = create_engine(f"sqlite:///{tmp_path / 'pb.db'}")
+    with Session(eng) as session:
+        session.add(JobRecord(
+            function_ref="m.fn", args_json='{"k": "v"}', status="pending",
+        ))
+        session.commit()
+
+    result = mcp.tool_jobs_list()
+    assert result["ok"] is True
+    assert len(result["jobs"]) == 1
+    job = result["jobs"][0]
+    assert job["function_ref"] == "m.fn"
+    assert job["status"] == "pending"
+    # ``run_after`` column is present in the dict, default ``None``.
+    assert "run_after" in job
+    assert job["run_after"] is None
+
+
+def test_tool_jobs_list_outside_project_fails(tmp_path: Path) -> None:
+    """No parbaked.toml → friendly error envelope, not a crash."""
+    result = mcp.tool_jobs_list()
+    assert result["ok"] is False
+    assert "not in a parbaked project" in result["error"]
+
+
+def test_tool_jobs_retry_flips_failed_to_pending(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``tool_jobs_retry`` mirrors the CLI ``parbaked jobs retry`` —
+    same envelope, calls into the same ``parbaked.queue.retry_job``
+    operation."""
+    from sqlmodel import Session, create_engine
+
+    from parbaked.queue import JobRecord
+
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    eng = create_engine(f"sqlite:///{tmp_path / 'pb.db'}")
+    with Session(eng) as session:
+        row = JobRecord(
+            function_ref="m.fn", args_json="{}", status="failed",
+            attempts=3, last_error="boom",
+        )
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        job_id = row.id
+
+    result = mcp.tool_jobs_retry(job_id)
+    assert result["ok"] is True
+    assert result["status"] == "pending"
+    assert result["previous_status"] == "failed"
+    assert result["changed"] is True
+
+
+def test_tool_jobs_retry_rejects_running_row(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Retrying a running row is rejected — racing the worker is unsafe."""
+    from sqlmodel import Session, create_engine
+
+    from parbaked.queue import JobRecord
+
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    eng = create_engine(f"sqlite:///{tmp_path / 'pb.db'}")
+    with Session(eng) as session:
+        row = JobRecord(function_ref="m.fn", args_json="{}", status="running")
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        job_id = row.id
+
+    result = mcp.tool_jobs_retry(job_id)
+    assert result["ok"] is False
+    assert "running" in result["error"]
+
+
+def test_tool_jobs_retry_missing_id_returns_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Unknown id → ``{"ok": False, "error": "no job with id N"}``."""
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    result = mcp.tool_jobs_retry(99999)
+    assert result["ok"] is False
+    assert "no job with id 99999" in result["error"]
+
+
+def test_tool_jobs_cancel_flips_pending(tmp_path: Path, monkeypatch) -> None:
+    """Happy path: a pending row becomes cancelled."""
+    from sqlmodel import Session, create_engine
+
+    from parbaked.queue import JobRecord
+
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    eng = create_engine(f"sqlite:///{tmp_path / 'pb.db'}")
+    with Session(eng) as session:
+        row = JobRecord(function_ref="m.fn", args_json="{}", status="pending")
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        job_id = row.id
+
+    result = mcp.tool_jobs_cancel(job_id)
+    assert result["ok"] is True
+    assert result["status"] == "cancelled"
+
+
+def test_tool_jobs_cancel_rejects_non_pending(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Non-pending rows are rejected with the operation's clear error."""
+    from sqlmodel import Session, create_engine
+
+    from parbaked.queue import JobRecord
+
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    eng = create_engine(f"sqlite:///{tmp_path / 'pb.db'}")
+    with Session(eng) as session:
+        row = JobRecord(function_ref="m.fn", args_json="{}", status="done")
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        job_id = row.id
+
+    result = mcp.tool_jobs_cancel(job_id)
+    assert result["ok"] is False
+
+
+def test_tool_jobs_purge_default_sweeps_done_and_failed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """No args → default purge (done+failed, 7 days). Counts deleted rows."""
+    from datetime import UTC, datetime, timedelta
+
+    from sqlmodel import Session, create_engine
+
+    from parbaked.queue import JobRecord
+
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    eng = create_engine(f"sqlite:///{tmp_path / 'pb.db'}")
+    old = datetime.now(UTC) - timedelta(days=30)
+    with Session(eng) as session:
+        session.add(JobRecord(
+            function_ref="m.fn", args_json="{}", status="done", completed_at=old,
+        ))
+        session.add(JobRecord(
+            function_ref="m.fn", args_json="{}", status="failed", completed_at=old,
+        ))
+        session.add(JobRecord(
+            function_ref="m.fn", args_json="{}", status="cancelled", completed_at=old,
+        ))
+        session.add(JobRecord(
+            function_ref="m.fn", args_json="{}", status="pending",
+        ))
+        session.commit()
+
+    result = mcp.tool_jobs_purge()
+    assert result["ok"] is True
+    assert result["deleted"] == 2  # cancelled excluded by default; pending non-terminal
+
+
+def test_tool_jobs_purge_explicit_cancelled_status(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Passing ``status='cancelled'`` opts in to sweeping cancelled rows."""
+    from datetime import UTC, datetime, timedelta
+
+    from sqlmodel import Session, create_engine
+
+    from parbaked.queue import JobRecord
+
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    eng = create_engine(f"sqlite:///{tmp_path / 'pb.db'}")
+    old = datetime.now(UTC) - timedelta(days=30)
+    with Session(eng) as session:
+        session.add(JobRecord(
+            function_ref="m.fn", args_json="{}", status="cancelled", completed_at=old,
+        ))
+        session.commit()
+
+    result = mcp.tool_jobs_purge(status="cancelled")
+    assert result["ok"] is True
+    assert result["deleted"] == 1
+
+
+def test_tool_jobs_purge_invalid_older_than(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A bad ``older_than`` value returns a clean error envelope."""
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    result = mcp.tool_jobs_purge(older_than="7minutes")
+    assert result["ok"] is False
+    # Parser surfaces "suffix" in the error message.
+    assert "suffix" in result["error"]
+
+
+def test_tool_jobs_purge_rejects_non_terminal_status(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``status='pending'`` is rejected by the underlying op."""
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    result = mcp.tool_jobs_purge(status="pending")
+    assert result["ok"] is False
+    assert "non-terminal" in result["error"]
+
+
 # -------------------- build_server --------------------
 
 

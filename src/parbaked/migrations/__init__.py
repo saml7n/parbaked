@@ -27,6 +27,7 @@ from parbaked.migrations._003_email_lowercase import up as _003
 from parbaked.migrations._004_admin_signin_nonce import up as _004
 from parbaked.migrations._005_admin_revocations import up as _005
 from parbaked.migrations._006_jobs import up as _006
+from parbaked.migrations._007_jobs_run_after import up as _007
 from parbaked.migrations._runner import LATEST_VERSION, apply_migrations
 
 # Index in the list = migration version number.
@@ -60,6 +61,14 @@ from parbaked.migrations._runner import LATEST_VERSION, apply_migrations
 # 3 times with exponential backoff, and survives a process restart.
 # See :class:`parbaked.queue.JobRecord` for the model and
 # :class:`parbaked.queue.JobWorker` for the polling loop.
-MIGRATIONS = [_001, _002, _003, _004, _005, _006]
+#
+# ``_007`` (added for #308 part 2 / #446) adds the ``run_after`` column
+# to ``_parbaked_jobs``. Nullable ISO 8601 timestamp; a row with a
+# non-null ``run_after`` is held out of the worker's pickup query until
+# wall-clock has passed that instant — the foundation for the
+# ``enqueue(fn, run_after=...)`` scheduling recipe. PRAGMA-guarded so
+# the migration is a no-op on fresh DBs where ``create_all`` already
+# planted the column from the updated :class:`JobRecord` model.
+MIGRATIONS = [_001, _002, _003, _004, _005, _006, _007]
 
 __all__ = ["MIGRATIONS", "LATEST_VERSION", "apply_migrations"]
