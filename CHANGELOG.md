@@ -11,6 +11,21 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Added
 
+- **Durable job queue — per-function tuning + idempotency** (#308 part 3 / #447):
+  the last queue piece before 1.4.0 stable. `@register` now accepts
+  `max_attempts`, `backoff` (exponential/linear/fixed), `backoff_base`,
+  and `timeout` — captured into a per-job `policy_json` snapshot at
+  enqueue time so changes to the decorator don't retroactively affect
+  in-flight jobs. `enqueue(..., idempotency_key="…")` dedupes against
+  any existing `pending`/`running`/`done` row with the same
+  `function_ref` + key (failed/cancelled rows can be re-enqueued — keys
+  don't immortalise failures). Migration `_008` adds `policy_json` and
+  `idempotency_key` columns + a `(function_ref, idempotency_key)`
+  index. Worker uses the per-job policy for backoff math and
+  max-attempts. Timeouts use a thread + join with timeout; document
+  the "Python can't actually kill the thread, but the row gets
+  marked failed" caveat so operators aren't surprised.
+
 ### Changed
 
 ### Security

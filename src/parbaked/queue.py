@@ -1,4 +1,4 @@
-"""Durable + retrying background job queue (#308 / #445 / #446).
+"""Durable + retrying background job queue (#308 / #445 / #446 / #447).
 
 The minimum viable durable queue for parbaked. Companion to FastAPI's
 ``BackgroundTasks`` (re-exported from ``parbaked`` for fire-and-forget
@@ -41,10 +41,49 @@ atomic ``UPDATE ... WHERE status='pending'`` (so a hypothetical second
 worker against the same DB can't double-execute), and runs the
 registered function with ``json.loads(args_json)`` as kwargs.
 
-Retries are bounded — three attempts with exponential backoff
-(``2 ** attempts`` seconds before the next pickup). After three
-failures the row flips to ``failed`` and the worker stops touching
-it; an operator inspects the queue via ``parbaked jobs list``.
+Retries are bounded — three attempts with exponential backoff by
+default (``2 ** attempts`` seconds before the next pickup). After the
+attempt budget is exhausted the row flips to ``failed`` and the worker
+stops touching it; an operator inspects the queue via ``parbaked jobs
+list``.
+
+Per-function tuning (#447 / a5) — pass keyword arguments to
+``@register`` to override the defaults::
+
+    @register(max_attempts=5, backoff="linear", backoff_base=10, timeout=30)
+    def send_followup(email: str) -> None:
+        ...
+
+The four knobs:
+
+- ``max_attempts: int = 3`` — total attempts including the first.
+- ``backoff: Literal["exponential","linear","fixed"] = "exponential"``.
+- ``backoff_base: int = 2`` — base for exponential, multiplier for
+  linear, fixed-interval for fixed.
+- ``timeout: int | None = None`` — kill-after seconds. Implemented via
+  ``threading.Thread.join(timeout=...)``; the row is marked ``failed``
+  if the thread is still alive after the join. **Caveat:** Python
+  can't actually kill a worker thread from outside, so the function
+  body may continue running after the row is marked failed. For a5's
+  foundation this is the right trade-off — see :meth:`JobWorker._run_with_timeout`.
+
+Policy is **snapshotted at enqueue time** into
+``JobRecord.policy_json``. Changing ``@register(max_attempts=...)``
+between enqueue and the worker's pickup does NOT retroactively re-tune
+in-flight rows — the worker reads the per-row policy, not the live
+decoration. Operators who need to re-tune already-enqueued work should
+``parbaked jobs purge`` the rows and re-enqueue after the registry
+update.
+
+Idempotency keys (#447 / a5) — pass ``idempotency_key="..."`` to
+:func:`enqueue` and a duplicate enqueue against an existing pending /
+running / done row no-ops and returns the existing row::
+
+    enqueue(send_welcome, user_id=user.id,
+            idempotency_key=f"welcome-{user.id}")
+
+Failed and cancelled rows do NOT immortalise the key — re-enqueuing
+after a failure (operator fixed the upstream) writes a fresh row.
 
 Operator surface (CLI + MCP share the same operations below):
 
@@ -67,14 +106,14 @@ Scheduling: :func:`enqueue` accepts a ``run_after: datetime`` kwarg
 row with ``run_after=None`` keeps the a3 "run as soon as possible"
 semantic so existing callers are back-compat.
 
-What's deliberately NOT here (yet):
+What's deliberately NOT here:
 
-- Per-function retry config / custom backoff — a5 (#447).
-- Per-function idempotency keys — a5.
-- Dashboard action buttons (retry / purge / cancel via the HTML page) — a5.
 - Multi-instance fan-out — out of scope forever; parbaked stays
   single-instance and the worker runs in-process. Eject is the
   upgrade path for horizontal scale.
+- Cron-style recurring jobs, priority queues, worker concurrency
+  knobs, job dependencies — explicitly out of #447 scope. Eject to
+  Celery / RQ / Dramatiq if you need them.
 
 The :class:`Clock` seam is load-bearing for the scheduling work too —
 tests substitute a ``FakeClock`` that advances synthetically so the
@@ -84,19 +123,170 @@ is time-based.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlmodel import Field, Session, SQLModel, select
 
 logger = logging.getLogger("parbaked.queue")
+
+
+# ---------------------------------------------------------------- policy
+
+
+#: Backoff modes the :class:`JobPolicy` accepts. ``Literal`` so type
+#: checkers catch typos at the ``@register(backoff="...")`` call site
+#: rather than at worker pickup time.
+BackoffMode = Literal["exponential", "linear", "fixed"]
+
+
+@dataclass(frozen=True)
+class JobPolicy:
+    """Per-function retry tuning (#447 / a5).
+
+    Captured at enqueue time into :attr:`JobRecord.policy_json` and
+    read back by the worker on every pickup — the **snapshot semantic**
+    the spec explicitly calls out. A consumer that re-decorates
+    ``send_followup`` with a different ``max_attempts`` between
+    enqueue and pickup does NOT retroactively re-tune the in-flight
+    row; the row keeps the policy it was enqueued with.
+
+    Why a frozen dataclass:
+
+    - ``frozen=True`` — once snapshotted, the policy is immutable. The
+      worker reads it from JSON and never mutates; pinning the type
+      catches "someone mutated row.policy.max_attempts after pickup"
+      bugs at the boundary.
+    - ``dataclass`` (not a SQLModel) — the policy is not a row; it's
+      a value type that gets serialised into one column on
+      :class:`JobRecord`. Mixing SQLModel sublasses for value types
+      muddies "what's persisted directly" vs "what's encoded inside a
+      column", and the JSON form is the on-disk shape regardless.
+
+    Defaults match the a3 / a4 hardcoded values exactly so the bare
+    ``@register`` decorator (no parens) behaves the same as before.
+    """
+
+    #: Total attempts including the first. The row flips to ``failed``
+    #: once ``attempts`` reaches this value. Default 3 matches a3's
+    #: ``JobWorker.DEFAULT_MAX_ATTEMPTS`` so the bare ``@register``
+    #: decorator is a back-compat no-op.
+    max_attempts: int = 3
+
+    #: Backoff schedule. ``"exponential"`` uses ``base ** attempts``;
+    #: ``"linear"`` uses ``attempts * base``; ``"fixed"`` uses ``base``
+    #: regardless of attempt count. See :meth:`backoff_seconds`.
+    backoff: BackoffMode = "exponential"
+
+    #: Knob the three modes use differently — exponent base, linear
+    #: multiplier, or fixed interval. Default 2 matches a3's
+    #: ``JobWorker.BACKOFF_BASE``.
+    backoff_base: int = 2
+
+    #: Per-attempt wall-clock ceiling, or ``None`` for unbounded. When
+    #: set the worker runs the function on a side thread with
+    #: ``Thread.join(timeout=...)`` and marks the row failed if the
+    #: thread doesn't exit in time. Python can't actually kill the
+    #: thread — the function may continue running after the row is
+    #: failed — which is documented in :meth:`JobWorker._run_with_timeout`.
+    timeout: int | None = None
+
+    def backoff_seconds(self, attempts: int) -> float:
+        """Return the cooldown between attempt ``attempts`` and the next pickup.
+
+        Called by the worker's eligibility filter — replaces the a3
+        hardcoded ``2 ** attempts`` formula. The three modes:
+
+        - ``exponential`` — ``backoff_base ** attempts``. Use for
+          third-party API rate limits where a transient failure means
+          "the upstream is hot; back off aggressively". The default.
+        - ``linear`` — ``attempts * backoff_base``. Use for transient
+          failures where the cooldown should grow predictably (no
+          surprising 1024-second waits on attempt 10).
+        - ``fixed`` — ``backoff_base`` constant. Use for periodic re-
+          checks where every retry is the same kind of "is the upstream
+          back yet?" probe.
+
+        Returns ``float`` so the worker can stash it directly into a
+        ``timedelta(seconds=...)`` without an extra int→float coercion.
+        """
+        if self.backoff == "exponential":
+            return float(self.backoff_base) ** attempts
+        if self.backoff == "linear":
+            return float(attempts * self.backoff_base)
+        # "fixed" — every retry is the same constant interval.
+        return float(self.backoff_base)
+
+    def to_json(self) -> str:
+        """Serialise to the JSON shape stored in ``JobRecord.policy_json``.
+
+        Symmetric with :meth:`from_json`. The on-disk shape is a flat
+        object with one key per dataclass field — readable when an
+        operator opens the SQLite file directly, and trivially
+        round-trippable through any JSON consumer. ``asdict`` keeps the
+        shape in sync if a future field is added: no need to update
+        ``to_json`` and ``from_json`` independently and risk drift.
+        """
+        return json.dumps(asdict(self), sort_keys=True)
+
+    @classmethod
+    def from_json(cls, payload: str | None) -> JobPolicy:
+        """Deserialise from ``JobRecord.policy_json``; ``None`` → defaults.
+
+        Backwards-compat path: rows enqueued under a3 / a4 (before
+        ``policy_json`` existed) have ``policy_json IS NULL``, and the
+        worker must treat them with the a3 hardcoded behaviour. We
+        return the default policy in that case — which IS the a3
+        behaviour by construction, since the defaults were chosen to
+        match.
+
+        Unknown JSON keys (forward-compat: an a6 policy field this code
+        doesn't know about) are silently ignored rather than raising,
+        so a partial-rollback of an a6 → a5 deploy doesn't take the
+        queue offline. Unknown ``backoff`` values fall back to
+        ``exponential`` for the same reason.
+        """
+        if payload is None or payload == "":
+            return cls()
+        try:
+            data = json.loads(payload)
+        except json.JSONDecodeError:
+            # Hand-edited row, partial write, encoding bug — log and
+            # fall back to defaults rather than crashing the worker.
+            logger.warning(
+                "policy_json could not be decoded; falling back to defaults: %r",
+                payload[:200],
+            )
+            return cls()
+        if not isinstance(data, dict):
+            return cls()
+        # Filter to known fields only; tolerate forward-compat additions.
+        kwargs: dict[str, Any] = {}
+        if isinstance(data.get("max_attempts"), int):
+            kwargs["max_attempts"] = data["max_attempts"]
+        backoff = data.get("backoff")
+        if backoff in ("exponential", "linear", "fixed"):
+            kwargs["backoff"] = backoff
+        if isinstance(data.get("backoff_base"), int):
+            kwargs["backoff_base"] = data["backoff_base"]
+        timeout = data.get("timeout")
+        # Type hint is ``int | None`` but JSON has no int/float
+        # distinction once you round-trip through a hand-edited row, and
+        # ``Thread.join(timeout=...)`` accepts float natively. Tolerate
+        # either at the JSON boundary; the @register signature still
+        # type-checks as int for callers.
+        if timeout is None or isinstance(timeout, (int, float)):
+            kwargs["timeout"] = timeout
+        return cls(**kwargs)
 
 
 # ---------------------------------------------------------------- clock seam
@@ -256,6 +446,34 @@ class JobRecord(SQLModel, table=True):
             "``run_after IS NULL OR run_after <= now``."
         ),
     )
+    policy_json: str | None = Field(
+        default=None,
+        description=(
+            "JSON-serialised :class:`JobPolicy` captured at enqueue "
+            "time (#447). Snapshot semantic: the worker reads this "
+            "per-row policy, not the live ``@register(...)`` "
+            "decoration, so a consumer that re-tunes the decorator "
+            "between enqueue and pickup does NOT retroactively re-tune "
+            "in-flight rows. ``None`` means 'pre-a5 row' / 'bare "
+            "@register' and falls back to the default :class:`JobPolicy` "
+            "in :meth:`JobPolicy.from_json`."
+        ),
+    )
+    idempotency_key: str | None = Field(
+        default=None,
+        max_length=255,
+        description=(
+            "Operator-supplied dedupe key (#447). When ``enqueue`` is "
+            "called with ``idempotency_key=`` and a row already exists "
+            "with the same ``function_ref`` + ``idempotency_key`` and "
+            "status in {pending, running, done}, the new call is a "
+            "no-op and returns the existing row. Failed / cancelled "
+            "rows do NOT immortalise the key — the operator may want "
+            "to re-run after fixing the underlying cause. Backed by a "
+            "composite index ``(function_ref, idempotency_key)`` so the "
+            "lookup stays bounded as the table grows."
+        ),
+    )
 
 
 # ---------------------------------------------------------------- registry
@@ -288,12 +506,38 @@ def _dotted_path(fn: Callable[..., Any]) -> str:
     return f"{module}.{qualname}"
 
 
-def register(fn: Callable[..., Any]) -> Callable[..., Any]:
+#: Attribute name the policy is stashed under on the decorated function.
+#: Underscored prefix so it doesn't collide with caller-defined dunder /
+#: attribute names — the registry is internal and this isn't part of
+#: the consumer-facing surface.
+_POLICY_ATTR = "__parbaked_policy__"
+
+
+def register(
+    fn: Callable[..., Any] | None = None,
+    /,
+    *,
+    max_attempts: int = 3,
+    backoff: BackoffMode = "exponential",
+    backoff_base: int = 2,
+    timeout: int | None = None,
+) -> Any:
     """Register ``fn`` so the worker can resolve it from a JobRecord row.
 
-    Used as a decorator::
+    Polymorphic — works as ``@register`` (bare) or
+    ``@register(max_attempts=5, backoff="linear", timeout=30)``
+    (parameterised). The standard Python idiom: dispatch on whether
+    the first positional arg is callable.
+
+    Bare usage (back-compat with a3 / a4)::
 
         @register
+        def send_followup(email: str, subject: str) -> None:
+            ...
+
+    Parameterised usage (a5 / #447)::
+
+        @register(max_attempts=5, backoff="linear", timeout=30)
         def send_followup(email: str, subject: str) -> None:
             ...
 
@@ -302,29 +546,88 @@ def register(fn: Callable[..., Any]) -> Callable[..., Any]:
     worker reads it back and calls into ``_REGISTRY[path]`` at pickup
     time.
 
-    Idempotent: re-registering the same path is a no-op. This matters
-    because :mod:`parbaked.runtime` may re-import a consumer module in
-    test scenarios that boot multiple parbaked apps in one process —
-    raising on duplicate registration would make the second boot fail
-    for no good reason.
+    Policy is stashed on the function object itself
+    (``fn.__parbaked_policy__``) so :func:`enqueue` can read it and
+    snapshot into ``JobRecord.policy_json`` at enqueue time. The worker
+    then reads from the row, not from the live decoration — so a
+    consumer that re-decorates with different parameters between
+    enqueue and pickup does NOT retroactively re-tune in-flight rows.
+
+    Idempotent: re-registering the same path is a no-op for the
+    registry lookup. This matters because :mod:`parbaked.runtime` may
+    re-import a consumer module in test scenarios that boot multiple
+    parbaked apps in one process — raising on duplicate registration
+    would make the second boot fail for no good reason. Note that
+    re-decorating DOES overwrite the policy attribute on the function
+    object — the most-recent decoration wins for any FUTURE enqueue,
+    which matches the user's mental model ("the decorator on the
+    function is what I see"). Already-enqueued rows are protected by
+    the snapshot semantic.
 
     Returns ``fn`` unchanged so the decorated function is still
     callable directly (useful for unit tests that exercise the
     function body without going through the queue).
     """
-    path = _dotted_path(fn)
-    if not callable(fn):
-        raise TypeError(
-            f"register() requires a callable; got {type(fn).__name__}."
-        )
-    existing = _REGISTRY.get(path)
-    if existing is None:
-        _REGISTRY[path] = fn
-    # Idempotent: re-registering the exact same path is a no-op even
-    # when the function object differs (e.g. module re-import handed
-    # us a fresh callable for the same source). The first registration
-    # wins; later ones don't clobber the row resolution.
-    return fn
+    policy = JobPolicy(
+        max_attempts=max_attempts,
+        backoff=backoff,
+        backoff_base=backoff_base,
+        timeout=timeout,
+    )
+
+    def _wrap(target: Callable[..., Any]) -> Callable[..., Any]:
+        if not callable(target):
+            raise TypeError(
+                f"register() requires a callable; got {type(target).__name__}."
+            )
+        path = _dotted_path(target)
+        # Policy is set on every decoration — the latest decoration wins
+        # for future enqueues. Already-enqueued rows keep their snapshot.
+        # Builtins / C-implemented callables can refuse attribute writes;
+        # the registry still records them and enqueue falls back to the
+        # default policy via :func:`_policy_for`.
+        with contextlib.suppress(AttributeError, TypeError):
+            setattr(target, _POLICY_ATTR, policy)
+        existing = _REGISTRY.get(path)
+        if existing is None:
+            _REGISTRY[path] = target
+        # Idempotent: re-registering the exact same path is a no-op for
+        # the registry even when the function object differs (e.g.
+        # module re-import handed us a fresh callable for the same
+        # source). The first registration wins for resolution; the
+        # latest decoration's policy wins for the next enqueue.
+        return target
+
+    if fn is not None:
+        # Bare ``@register`` — ``fn`` is the function being decorated.
+        return _wrap(fn)
+    # Parameterised ``@register(...)`` — return the decorator factory.
+    return _wrap
+
+
+def _policy_for(fn: Callable[..., Any]) -> JobPolicy:
+    """Return the :class:`JobPolicy` stashed on ``fn`` by :func:`register`.
+
+    Falls back to the default policy if the attribute isn't present —
+    which happens when a builtin / C-implemented callable refused the
+    attribute set in :func:`register`, or when a test constructs a
+    function object outside the decorator path. The default matches the
+    a3 hardcoded behaviour exactly so the fallback is a behavioural
+    no-op.
+    """
+    stored = getattr(fn, _POLICY_ATTR, None)
+    if isinstance(stored, JobPolicy):
+        return stored
+    return JobPolicy()
+
+
+#: Statuses where an existing row with a matching ``idempotency_key``
+#: deduplicates a new ``enqueue`` call. ``failed`` and ``cancelled`` are
+#: deliberately absent — the spec is explicit that idempotency keys
+#: don't immortalise failures; an operator who fixed the underlying
+#: cause should be able to re-enqueue under the same key and get a
+#: fresh row.
+_IDEMPOTENT_STATUSES = frozenset({"pending", "running", "done"})
 
 
 def enqueue(
@@ -332,6 +635,7 @@ def enqueue(
     /,
     *,
     run_after: datetime | None = None,
+    idempotency_key: str | None = None,
     **kwargs: Any,
 ) -> JobRecord:
     """Write a ``JobRecord(status='pending')`` for ``fn`` with ``kwargs``.
@@ -365,6 +669,41 @@ def enqueue(
     change. ``run_after`` is keyword-only so a future positional
     addition can't collide with a consumer's kwarg named ``run_after``.
 
+    ``idempotency_key`` (added in #447) is an operator-supplied dedupe
+    key. When set, :func:`enqueue` first checks for an existing row
+    with the same ``function_ref`` AND ``idempotency_key`` whose status
+    is one of ``pending`` / ``running`` / ``done``. If such a row
+    exists, the call is a no-op and the existing :class:`JobRecord` is
+    returned — same id, same args_json, no duplicate write. Failed and
+    cancelled rows do NOT count as dedupe matches (the spec is
+    explicit: keys don't immortalise failures; an operator who fixed
+    the upstream may legitimately want to re-run under the same key)::
+
+        # Welcome email — one per user no matter how many times we
+        # accidentally re-trigger:
+        enqueue(send_welcome, user_id=user.id,
+                idempotency_key=f"welcome-{user.id}")
+
+        # Webhook fanout — one per order regardless of webhook retries:
+        enqueue(fanout_order, order_id=order.id,
+                idempotency_key=f"order-{order.id}")
+
+        # Periodic housekeeping — one per cron tick (replayable cron):
+        enqueue(housekeeping_sweep,
+                idempotency_key=f"housekeeping-{date.today().isoformat()}")
+
+    The lookup + insert run in a single transaction. SQLite doesn't
+    support ``SELECT ... FOR UPDATE`` but parbaked's single-instance
+    discipline means there's only ever one writer per DB, so the
+    select-then-insert sequence inside one ``Session`` is correct.
+
+    The function's policy (set by ``@register(max_attempts=...,
+    backoff=...)``) is snapshotted into ``JobRecord.policy_json`` at
+    enqueue time. The worker reads from the row, NOT from the live
+    decoration — so changing ``@register`` between enqueue and pickup
+    does not retroactively re-tune in-flight rows. This is the spec's
+    explicit requirement for the policy-snapshot semantic.
+
     Requires :func:`parbaked.runtime._get_active` — i.e. there must be
     a live parbaked instance whose engine we can write through.
     Outside ``create_app()`` (e.g. ad-hoc scripts), pass the engine
@@ -391,25 +730,74 @@ def enqueue(
             "process restart — only str/int/float/bool/None/list/dict allowed."
         ) from exc
 
+    # Snapshot the function's current policy. The worker reads from the
+    # row, not from this function's ``__parbaked_policy__``, so a future
+    # re-decoration with different parameters CANNOT retroactively
+    # re-tune this row.
+    policy = _policy_for(fn)
+    policy_json = policy.to_json()
+
     # Late import to avoid the queue module importing runtime at module
     # load time (runtime imports queue from create_app — circular).
     from parbaked.runtime import _get_active
 
     pb = _get_active()
-    job = JobRecord(
-        function_ref=path,
-        args_json=args_json,
-        run_after=run_after,
-    )
     with Session(pb.engine) as session:
+        # Idempotency dedupe — look up before inserting. The lookup
+        # window is "pending OR running OR done"; failed/cancelled rows
+        # are deliberately excluded so an operator can re-enqueue under
+        # the same key after fixing the underlying issue.
+        if idempotency_key is not None:
+            existing = session.exec(
+                select(JobRecord)
+                .where(JobRecord.function_ref == path)
+                .where(JobRecord.idempotency_key == idempotency_key)
+                .where(JobRecord.status.in_(list(_IDEMPOTENT_STATUSES)))  # type: ignore[attr-defined]
+                .order_by(JobRecord.enqueued_at)
+                .limit(1)
+            ).first()
+            if existing is not None:
+                # Force the columns we want to expose load while the
+                # session is open, then expunge so the caller can read
+                # attributes without DetachedInstanceError. Mirrors the
+                # discipline in :meth:`JobWorker._pick_eligible_job`.
+                _ = (
+                    existing.id,
+                    existing.function_ref,
+                    existing.args_json,
+                    existing.status,
+                    existing.attempts,
+                    existing.last_error,
+                    existing.enqueued_at,
+                    existing.started_at,
+                    existing.completed_at,
+                    existing.run_after,
+                    existing.policy_json,
+                    existing.idempotency_key,
+                )
+                session.expunge(existing)
+                logger.debug(
+                    "enqueue dedupe hit: job %s (%s, key=%r) already %s",
+                    existing.id, path, idempotency_key, existing.status,
+                )
+                return existing
+
+        job = JobRecord(
+            function_ref=path,
+            args_json=args_json,
+            run_after=run_after,
+            policy_json=policy_json,
+            idempotency_key=idempotency_key,
+        )
         session.add(job)
         session.commit()
         session.refresh(job)
     logger.debug(
-        "enqueued job %s (%s)%s",
+        "enqueued job %s (%s)%s%s",
         job.id,
         path,
         f" run_after={run_after.isoformat()}" if run_after else "",
+        f" idempotency_key={idempotency_key!r}" if idempotency_key else "",
     )
     return job
 
@@ -444,10 +832,27 @@ def _record_to_dict(job: JobRecord) -> dict[str, Any]:
         # ship today, but the discipline is cheap) aren't disturbed by
         # the column add.
         "run_after": job.run_after.isoformat() if job.run_after else None,
+        # Added in #447 (a5). Same discipline as ``run_after`` above —
+        # append at the end so positional consumers stay happy. The
+        # ``policy_json`` field is the raw JSON string from the row;
+        # consumers that want the structured form do
+        # ``JobPolicy.from_json(out["policy_json"])`` themselves.
+        "policy_json": job.policy_json,
+        "idempotency_key": job.idempotency_key,
     }
 
 
 # ---------------------------------------------------------------- worker
+
+
+#: Sanity ceiling on the worker's SQL-side ``attempts < N`` filter
+#: (#447). The per-row :class:`JobPolicy.max_attempts` is the actual
+#: per-job budget; this SQL ceiling exists only to prevent a
+#: pathological hand-edited row with ``attempts=10_000_000`` from
+#: looping forever. Set high enough that no realistic policy will hit
+#: it (1000 attempts on a row at one-per-second is over 16 minutes
+#: just of attempt overhead, never mind the backoff).
+_SQL_ATTEMPTS_CEILING = 1000
 
 
 class JobWorker:
@@ -458,11 +863,27 @@ class JobWorker:
     runs one eligible job per tick. Stop with :meth:`stop` (the FastAPI
     shutdown event already wires this).
 
-    Hardcoded knobs (per the #445 spec — knobs land in a5 #447):
+    Single concurrency by design — parbaked stays single-instance per
+    the project's positioning. Per-job retry / backoff / timeout
+    parameters come from each row's ``policy_json`` snapshot (#447 /
+    a5); the worker reads the per-row :class:`JobPolicy` and uses its
+    ``backoff_seconds(attempts)`` / ``max_attempts`` / ``timeout`` so
+    changing the live ``@register(...)`` decoration between enqueue
+    and pickup doesn't retroactively re-tune in-flight rows. Rows
+    enqueued under a3 / a4 (``policy_json IS NULL``) fall back to the
+    default policy — which IS the a3 hardcoded behaviour by
+    construction.
 
-    - 1 worker concurrency.
-    - 3 max attempts.
-    - Exponential backoff base 2 (``2 ** attempts`` seconds).
+    The ``max_attempts`` constructor argument remains as the worker's
+    upper bound on the pickup query (``attempts < max_attempts``). It's
+    a coarse filter — the per-row policy refines the per-job ceiling
+    after pickup. The default of 3 matches the a3 behaviour; in
+    practice the worker-level value should be greater than or equal
+    to any per-row ``policy.max_attempts``, otherwise pickup will skip
+    rows whose policy budget hasn't been exhausted. The
+    :func:`enqueue` surface doesn't expose this knob; a future a6
+    refactor may either compute it from the registry or drop the
+    coarse filter entirely.
 
     The pickup query is::
 
@@ -653,17 +1074,32 @@ class JobWorker:
         """Return the next eligible row, or ``None``.
 
         Pulls a small batch (10) of pending rows ordered by
-        ``enqueued_at`` and applies two Python-side filters:
+        ``enqueued_at`` and applies three Python-side filters:
 
-        1. **Backoff filter** — a row whose ``started_at + 2**attempts
-           > now()`` is still cooling down from a prior failure.
-        2. **Schedule filter** (#446) — a row with a non-null
+        1. **Attempt-budget filter** — a row whose ``attempts`` is at
+           or past its per-row :class:`JobPolicy.max_attempts` should
+           never have been ``pending`` (the failure path flips to
+           ``failed`` once the budget hits). Defence-in-depth in case
+           a hand-edited DB resurrected a row; the worker also uses
+           ``self.max_attempts`` as a coarse SQL-side ceiling that
+           covers the historic a3/a4 hardcoded 3-attempt rows that
+           predate the per-row policy.
+        2. **Backoff filter** — a row whose ``started_at +
+           policy.backoff_seconds(attempts) > now()`` is still cooling
+           down from a prior failure. Per-row policy means a row
+           enqueued with ``backoff="linear"`` is held differently from
+           a row enqueued with the default exponential schedule.
+        3. **Schedule filter** (#446) — a row with a non-null
            ``run_after`` greater than ``now()`` hasn't reached its
            scheduled run time yet.
 
-        SQL-side filtering is doable but every dialect spells
-        timestamp arithmetic differently — Python-side is portable and
-        the batch size keeps the cost bounded.
+        SQL-side filtering is doable but every dialect spells timestamp
+        arithmetic differently — Python-side is portable and the batch
+        size keeps the cost bounded. The per-row policy makes the
+        SQL-side ``attempts < ceiling`` filter intentionally generous:
+        we use a large ceiling (1000) so rows with high
+        ``max_attempts`` policies are still pulled into the batch; the
+        per-row policy check below is what enforces the actual budget.
 
         Rows are expunged from the session before it closes so the
         caller can read attributes (``id``, ``started_at``, …) without
@@ -672,11 +1108,18 @@ class JobWorker:
         lazy-loading.
         """
         now = self.clock.now()
+        # Use ``max(self.max_attempts, _SQL_ATTEMPTS_CEILING)`` so the
+        # SQL filter never excludes a row whose per-row policy budget
+        # is still alive. The ceiling is large enough to cover any
+        # realistic ``max_attempts`` while still preventing a
+        # pathological hand-edited row with ``attempts=10_000_000``
+        # from looping forever.
+        sql_ceiling = max(self.max_attempts, _SQL_ATTEMPTS_CEILING)
         with Session(self.engine) as session:
             rows = session.exec(
                 select(JobRecord)
                 .where(JobRecord.status == "pending")
-                .where(JobRecord.attempts < self.max_attempts)
+                .where(JobRecord.attempts < sql_ceiling)
                 .order_by(JobRecord.enqueued_at)
                 .limit(10)
             ).all()
@@ -684,27 +1127,47 @@ class JobWorker:
                 # Force every column to load while the session is
                 # still open — otherwise the eligibility check below
                 # would lazy-load and crash on the detached row. The
-                # ``run_after`` column is included in the touch so the
-                # schedule filter has it available after expunge.
-                _ = (row.id, row.started_at, row.attempts, row.run_after)
+                # ``policy_json`` column is included so the per-row
+                # backoff math has it after expunge.
+                _ = (
+                    row.id, row.started_at, row.attempts,
+                    row.run_after, row.policy_json,
+                )
             for row in rows:
                 session.expunge(row)
         for row in rows:
+            policy = JobPolicy.from_json(row.policy_json)
+            if row.attempts >= policy.max_attempts:
+                # Defence-in-depth — shouldn't normally happen because
+                # the failure path flips ``status`` to ``failed`` once
+                # the budget is exhausted, but a hand-edited DB row
+                # could land us here.
+                continue
             if not self._is_run_after_satisfied(row, now):
                 continue
-            if not self._is_eligible(row, now):
+            if not self._is_eligible(row, now, policy):
                 continue
             return row
         return None
 
-    def _is_eligible(self, row: JobRecord, now: datetime) -> bool:
+    def _is_eligible(
+        self, row: JobRecord, now: datetime, policy: JobPolicy | None = None,
+    ) -> bool:
         """True if ``row``'s backoff window has elapsed.
 
         On the very first attempt (``attempts == 0``, ``started_at is
         None``) the row is immediately eligible — the backoff is only
         a retry concept. On retries, the cooldown is
-        ``2 ** attempts`` seconds measured from the row's last
-        ``started_at``.
+        ``policy.backoff_seconds(attempts)`` seconds measured from the
+        row's last ``started_at`` — per-row policy (#447) so a row
+        enqueued with ``backoff="linear"`` is held differently from a
+        row enqueued with the default exponential schedule.
+
+        ``policy`` is optional for back-compat with any existing caller
+        that didn't pass it (none ship in-tree but the eligibility
+        check is named in the public-ish surface of the worker for
+        testing). ``None`` reads the policy from the row's
+        ``policy_json`` — same result, one extra deserialise.
 
         Note: this checks the backoff filter only. The ``run_after``
         scheduling filter lives in :meth:`_is_run_after_satisfied` —
@@ -715,7 +1178,9 @@ class JobWorker:
         """
         if row.started_at is None:
             return True
-        backoff_seconds = self.BACKOFF_BASE ** row.attempts
+        if policy is None:
+            policy = JobPolicy.from_json(row.policy_json)
+        backoff_seconds = policy.backoff_seconds(row.attempts)
         ready_at = row.started_at + _timedelta(seconds=backoff_seconds)
         return ready_at <= now
 
@@ -783,11 +1248,20 @@ class JobWorker:
         - **Function raised** — increment ``attempts``, record the
           exception's repr (truncated), flip back to ``pending`` so
           the backoff filter holds it out of contention until the
-          cooldown elapses. After ``max_attempts`` failures, flip to
-          ``failed`` and stop.
+          cooldown elapses. After the per-row policy's ``max_attempts``
+          failures, flip to ``failed`` and stop.
 
         The successful path flips to ``done`` and stamps
         ``completed_at``.
+
+        Per-row policy (#447 / a5) — the worker reads the snapshotted
+        :class:`JobPolicy` from ``row.policy_json``. When
+        ``policy.timeout`` is non-None, the function is run on a side
+        thread with :meth:`Thread.join(timeout=...)`; a thread still
+        alive after the join is treated as a regular failure with
+        ``last_error = "timed out after Ns"``. Python can't actually
+        kill the side thread — see :meth:`_run_with_timeout` for the
+        documented caveat.
         """
         with Session(self.engine) as session:
             row = session.get(JobRecord, job_id)
@@ -830,15 +1304,81 @@ class JobWorker:
                 session.commit()
                 return
 
+            # Snapshot the policy off the row while the session is open
+            # so the value is available after we close the session for
+            # the run-without-DB-transaction-held phase below.
+            policy = JobPolicy.from_json(row.policy_json)
+
         # Run OUTSIDE the session so a long-running function doesn't
         # hold a transaction open. The result is recorded in a fresh
         # session below.
         try:
-            fn(**kwargs)
+            if policy.timeout is not None:
+                self._run_with_timeout(fn, kwargs, policy.timeout)
+            else:
+                fn(**kwargs)
         except Exception as exc:  # noqa: BLE001 — consumer code, must not crash worker
-            self._record_failure(job_id, exc)
+            self._record_failure(job_id, exc, policy)
             return
         self._record_success(job_id)
+
+    def _run_with_timeout(
+        self,
+        fn: Callable[..., Any],
+        kwargs: dict[str, Any],
+        timeout: int,
+    ) -> None:
+        """Run ``fn(**kwargs)`` with a wall-clock ceiling of ``timeout`` seconds.
+
+        Implemented as ``threading.Thread.join(timeout=...)`` — when the
+        join returns with the thread still alive, we raise
+        :class:`TimeoutError` which :meth:`_execute` catches and records
+        as a normal failure.
+
+        **Caveat — Python cannot kill a thread from outside.** If the
+        consumer's function is wedged in a CPU loop or a blocking
+        syscall, the thread will continue running in the background
+        even after we mark the row failed. The worker will return to
+        the poll loop and pick up the next row, but the wedged thread
+        is still consuming resources. The orderly fix is for the
+        consumer's function to respect cooperative cancellation — for
+        example, by passing a ``threading.Event`` it polls, or by
+        using a request library with its own timeout. The durable
+        queue's "kill after N seconds" knob is a backstop, not a
+        guarantee.
+
+        For an a5 foundation this is the right trade-off — the
+        alternative is :mod:`multiprocessing`, which introduces a
+        pool-fork interaction with the SQLite engine that's worse than
+        the orphan-thread risk. If a consumer needs hard kill, they
+        eject and pick a worker that ships with one (RQ, Dramatiq).
+
+        ``threading.Thread`` is daemonised so the orphan thread doesn't
+        block process shutdown — same discipline the worker thread
+        itself follows.
+        """
+        result: dict[str, BaseException | None] = {"exc": None}
+
+        def _runner() -> None:
+            try:
+                fn(**kwargs)
+            except BaseException as exc:  # noqa: BLE001 — capture for parent
+                result["exc"] = exc
+
+        thread = threading.Thread(
+            target=_runner,
+            name=f"parbaked-job-runner-{getattr(fn, '__name__', 'fn')}",
+            daemon=True,
+        )
+        thread.start()
+        thread.join(timeout=timeout)
+        if thread.is_alive():
+            raise TimeoutError(f"timed out after {timeout}s")
+        # Re-raise any exception the function body raised so the
+        # surrounding ``_execute`` records it as a normal failure with
+        # the right ``last_error``.
+        if result["exc"] is not None:
+            raise result["exc"]
 
     def _record_success(self, job_id: int) -> None:
         with Session(self.engine) as session:
@@ -851,21 +1391,37 @@ class JobWorker:
             session.commit()
         logger.debug("Job %s done", job_id)
 
-    def _record_failure(self, job_id: int, exc: BaseException) -> None:
+    def _record_failure(
+        self,
+        job_id: int,
+        exc: BaseException,
+        policy: JobPolicy | None = None,
+    ) -> None:
+        """Record an attempt failure for ``job_id``.
+
+        Per-row policy (#447 / a5) — the per-job ``max_attempts``
+        budget comes from the row's snapshotted :class:`JobPolicy`. The
+        ``policy`` arg is passed by :meth:`_execute` to avoid the
+        deserialise round-trip, but the method also tolerates ``None``
+        (re-reads from the row) so direct test callers don't have to
+        thread the policy through.
+        """
         with Session(self.engine) as session:
             row = session.get(JobRecord, job_id)
             if row is None:
                 return
+            if policy is None:
+                policy = JobPolicy.from_json(row.policy_json)
             row.attempts = row.attempts + 1
             row.last_error = repr(exc)[:500]
-            if row.attempts >= self.max_attempts:
+            if row.attempts >= policy.max_attempts:
                 row.status = "failed"
                 row.completed_at = self.clock.now()
             else:
                 # Back to pending — but ``started_at`` stays set so
                 # the backoff filter computes correctly. The row will
-                # be picked up again once ``2 ** attempts`` seconds
-                # have elapsed since the last try.
+                # be picked up again once ``policy.backoff_seconds(
+                # attempts)`` have elapsed since the last try.
                 row.status = "pending"
             # Capture ``attempts`` BEFORE commit so the log line below
             # doesn't trigger a refresh after the session has closed —
