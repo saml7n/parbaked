@@ -233,6 +233,63 @@ def test_create_app_explicit_config_wins_over_config_path(tmp_path: Path) -> Non
     assert runtime._get_active().config.app_name == "explicit-wins"
 
 
+def test_create_app_config_path_ignored_when_config_is_passed(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """The ``create_app`` docstring documents ``config_path`` as
+    "Ignored when config= is passed explicitly." Pre-#546 review, the
+    #519 fix that chdir'd for the project-root discovery violated
+    that contract — it chdir'd unconditionally when ``config_path``
+    was set, silently shifting cwd for downstream discovery even when
+    the caller had ALSO passed a fully-constructed ``config=``.
+    Devin caught the regression on PR #546.
+
+    The fix: gate the chdir on ``config is None``. When both
+    ``config=`` and ``config_path=`` are passed, behave as if
+    ``config_path`` weren't there at all (per the docstring) —
+    discovery resolves from cwd, not from ``config_path``.
+    """
+    project = tmp_path / "elsewhere"
+    project.mkdir()
+    (project / "parbaked.toml").write_text('app_name = "from-file"\n')
+    # Plant a routes/ inside config_path that, if discovery WERE
+    # honouring config_path, would mount. With the contract honoured,
+    # cwd is tmp_path and we never discover this file.
+    (project / "routes").mkdir()
+    (project / "routes" / "secret.py").write_text(
+        "from fastapi import APIRouter\n"
+        "router = APIRouter()\n"
+        "@router.get('/secret')\n"
+        "def secret():\n"
+        "    return {'leak': True}\n"
+    )
+
+    monkeypatch.chdir(tmp_path)  # cwd is OUTSIDE the config_path project
+    cfg = ParbakedConfig(app_name="explicit-wins")
+    app = runtime.create_app(
+        config=cfg,
+        config_path=project,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="x",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+
+    # config_path is ignored → secret.py is NOT discovered.
+    paths = [r.path for r in app.routes if hasattr(r, "path")]
+    assert "/secret/secret" not in paths, (
+        "config_path-based discovery fired even though config= was "
+        "passed explicitly — violates the documented contract that "
+        "config_path is ignored when config= is provided. Paths: "
+        f"{paths}"
+    )
+
+    # cwd was untouched (no permanent side effect, no transient one
+    # either — the chdir gate should have skipped entirely).
+    assert Path.cwd() == tmp_path
+
+
 # -------------------- idempotency --------------------
 
 
