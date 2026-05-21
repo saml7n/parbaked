@@ -28,6 +28,7 @@ from parbaked.migrations._004_admin_signin_nonce import up as _004
 from parbaked.migrations._005_admin_revocations import up as _005
 from parbaked.migrations._006_jobs import up as _006
 from parbaked.migrations._007_jobs_run_after import up as _007
+from parbaked.migrations._008_jobs_policy_idem import up as _008
 from parbaked.migrations._runner import LATEST_VERSION, apply_migrations
 
 # Index in the list = migration version number.
@@ -69,6 +70,17 @@ from parbaked.migrations._runner import LATEST_VERSION, apply_migrations
 # ``enqueue(fn, run_after=...)`` scheduling recipe. PRAGMA-guarded so
 # the migration is a no-op on fresh DBs where ``create_all`` already
 # planted the column from the updated :class:`JobRecord` model.
-MIGRATIONS = [_001, _002, _003, _004, _005, _006, _007]
+#
+# ``_008`` (added for #308 part 3 / #447) adds two nullable columns to
+# ``_parbaked_jobs``: ``policy_json`` (the JSON-serialised
+# :class:`parbaked.queue.JobPolicy` snapshot captured at enqueue time so
+# changes to ``@register(...)`` don't retroactively re-tune in-flight
+# rows) and ``idempotency_key`` (operator-supplied dedupe key checked
+# by :func:`parbaked.queue.enqueue` against any pending/running/done row
+# with the same ``function_ref``). Also creates the composite index
+# ``(function_ref, idempotency_key)`` that backs the dedupe lookup at
+# scale. PRAGMA-guarded; ``CREATE INDEX IF NOT EXISTS`` is naturally
+# idempotent.
+MIGRATIONS = [_001, _002, _003, _004, _005, _006, _007, _008]
 
 __all__ = ["MIGRATIONS", "LATEST_VERSION", "apply_migrations"]

@@ -120,7 +120,7 @@ Mechanics:
 - On exception: `attempts++`, exception `repr` saved as `last_error` (truncated to 500 chars), row back to `pending` so the backoff filter (`started_at + 2**attempts seconds`) holds it out of contention until the cooldown elapses. After 3 failures the row flips to `failed` and the worker stops touching it.
 - After a process restart, pending rows are picked up automatically — the whole point of writing to disk instead of `BackgroundTasks`.
 
-Inspect the queue with `parbaked jobs list` (human table) or `parbaked jobs list --json` (MCP-shaped envelope, pipe through `jq`). The MCP tool `jobs_list` returns the same envelope so an agent can read the queue state structurally. The admin dashboard now has a **Jobs page** at `/auth/admin/jobs` — same CSRF-gated session that protects the user dashboard, with status-filter chips and offset pagination. Display-only at a4; action buttons (retry / cancel / purge from the browser) land in a5 (#447).
+Inspect the queue with `parbaked jobs list` (human table) or `parbaked jobs list --json` (MCP-shaped envelope, pipe through `jq`). The MCP tool `jobs_list` returns the same envelope so an agent can read the queue state structurally. The admin dashboard has a **Jobs page** at `/auth/admin/jobs` — same CSRF-gated session that protects the user dashboard, with status-filter chips and offset pagination.
 
 ### Scheduling — `run_after=`
 
@@ -162,11 +162,66 @@ Semantics worth knowing:
 
 For agent-driven operators the MCP tools are `jobs_list` / `jobs_retry` / `jobs_cancel` / `jobs_purge`, registered alongside the user-management tools. Same envelopes as the CLI's `--json` mode.
 
+### Per-function retry config — `@register(...)`
+
+The bare `@register` decorator uses the defaults (3 attempts, exponential backoff base 2, no timeout). When the defaults don't fit, the parameterised form lets you tune per function:
+
+```python
+@register(max_attempts=5, backoff="linear", backoff_base=10, timeout=30)
+def send_followup(email: str) -> None:
+    ...
+
+@register(backoff="fixed", backoff_base=300)
+def poll_external_status(order_id: int) -> None:
+    ...
+```
+
+The four knobs:
+
+- **`max_attempts: int = 3`** — total attempts including the first. The row flips to `failed` once attempts hits this value.
+- **`backoff: "exponential" | "linear" | "fixed" = "exponential"`** — retry schedule. See "When to use each backoff" below.
+- **`backoff_base: int = 2`** — base/multiplier/interval depending on the mode.
+- **`timeout: int | None = None`** — wall-clock ceiling per attempt. The worker runs the function on a side thread and marks the row failed if the thread doesn't exit in time. **Caveat:** Python can't actually kill a worker thread from outside, so the function body may continue running after the row is marked failed. For an a5 foundation this is the right trade-off; if you need a hard kill, eject to RQ / Dramatiq.
+
+When to use each backoff mode:
+
+- **`exponential`** (default) — third-party API rate limits. A flaky `httpx.post` to a payment provider that's hot benefits from `1s / 2s / 4s / 8s / 16s` waits between retries so the upstream gets time to recover and you stop hammering it.
+- **`linear`** — transient failures where the cooldown should grow predictably. Use when "the upstream came back" is more likely than "the upstream is exponentially worse." A `linear` schedule with `backoff_base=10` waits `10s / 20s / 30s`, no surprising 1024-second wait on attempt 10.
+- **`fixed`** — periodic re-checks. "Is the order shipped yet?" / "Is the report generated?" — every retry is the same kind of probe, so every retry waits the same constant interval (e.g. `backoff_base=300` → 5 minutes).
+
+**Snapshot semantic — the load-bearing detail.** The policy is captured at `enqueue` time into `JobRecord.policy_json`. Changing `@register(max_attempts=...)` between enqueue and the worker's pickup does NOT retroactively re-tune in-flight rows. The worker reads from the row, not from the live decoration. If you need to re-tune already-enqueued work, `parbaked jobs purge` the rows and re-enqueue under the new decoration.
+
+### Idempotency keys — `enqueue(..., idempotency_key=...)`
+
+Pass `idempotency_key="..."` to dedupe an enqueue against an existing row with the same `function_ref` + `idempotency_key`. If a matching row is in `pending` / `running` / `done`, the new call is a no-op and returns the existing `JobRecord`. Failed and cancelled rows do NOT count as dedupe matches — keys don't immortalise failures; an operator who fixed the upstream may legitimately want to re-run under the same key.
+
+Three concrete recipes:
+
+```python
+# Welcome email — one per user no matter how many times you call:
+enqueue(send_welcome, user_id=user.id,
+        idempotency_key=f"welcome-{user.id}")
+
+# Webhook fanout — one per order regardless of webhook retries from
+# the upstream (Stripe will replay a webhook several times until your
+# endpoint 200s; the dedupe key keeps the queue clean):
+enqueue(fanout_order, order_id=order.id,
+        idempotency_key=f"order-{order.id}")
+
+# Periodic housekeeping — one per cron tick (so a cron driver that
+# accidentally fires the same minute twice doesn't double-enqueue):
+enqueue(housekeeping_sweep,
+        idempotency_key=f"housekeeping-{date.today().isoformat()}")
+```
+
+The key column is indexed `(function_ref, idempotency_key)` so the dedupe lookup stays bounded as the queue grows.
+
 Constraints (deliberate, not bugs):
 
 - **kwargs must be JSON-encodable.** Passing a `User` row, a `datetime`, or a custom class raises `TypeError` at the `enqueue` call site (not later in the worker). Re-fetch the row inside the function from the user id you passed.
 - **One in-process worker.** parbaked is single-instance — see "Single-instance contract" above. Horizontal scale is not a goal; eject if you need it.
-- **No per-function retry config, no idempotency keys, no dashboard action buttons.** Those land in a5 (#447). The foundation is enqueue → poll → retry → done; scheduling + visibility + the CLI/MCP intervention surface are a4 (#446).
+- **Policy is snapshotted, not live.** Re-decorating `@register` after enqueue doesn't re-tune in-flight rows. See "Snapshot semantic" above.
+- **Timeouts don't kill the thread.** A `timeout=N` policy marks the row failed after N seconds, but Python can't kill the side thread — it may continue running. The orderly fix is cooperative cancellation inside the function body.
 
 If you need cron-style scheduling, priority queues, job dependencies, or fan-out across multiple machines, eject and adopt RQ / Celery / Dramatiq. parbaked won't grow those features; the upgrade path is real and supported.
 
