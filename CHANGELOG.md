@@ -17,6 +17,42 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+## [1.4.0a7] — 2026-05-21
+
+Seventh and **final** alpha on the 1.4.0 line. Bundles ten pre-stable
+bugs the tester's exhaustive regression filed against the a6 wheel —
+nine consumer-visible regressions plus the documented-but-missing
+`admin invite` reference. After this lands, the 1.4.0 stable gate is
+clear from the tester surface (final go is the PM/user call per the
+alphas-only autonomous-loop rule).
+
+### Fixed
+
+- **CLI `jobs list` / `users list` / `admin migrate` / `email setup` /
+  `email test` / `tunnel` refuse to run outside a parbaked project**
+  (#467, #470, #485, #488). Pre-fix the project-context guard family
+  was inconsistent — `jobs list` outside a project mis-diagnosed as
+  "table not initialized", `users list` leaked a SQLAlchemy
+  traceback, `admin migrate` silently created `parbaked.db` in cwd,
+  `email setup` wrote `.env` in cwd, `email test` attempted a real
+  Resend send against the wrong project, `tunnel` cloudflared'd the
+  wrong port. All now surface the standard
+  `✗ No parbaked.toml found. Run \`parbaked <cmd>\` at your project
+  root.` error with the matching `{ok: false, error: ...}` JSON
+  envelope.
+
+- **`parbaked admin` group help no longer advertises a missing
+  `invite` subcommand** (#486). The top-level group claimed
+  "invite admins" but no such subcommand exists. Dropped from the
+  help string — implementing the actual invite flow is a separate
+  roadmap item.
+
+- **`parbaked jobs list --status <s>` filter actually wired** (#487).
+  The flag was promised in the a4 CHANGELOG but only `--json` and
+  `--help` were on the command. Now `--status pending|running|done|
+  failed|cancelled` narrows the output; unknown values are rejected
+  with a clear envelope.
+
 - **MCP `add_model` rejects names reserved by the kernel** (#484). The
   tool used to silently accept `name="User"` and write a `class User`
   to the consumer's `models.py`; SQLModel metadata then held two
