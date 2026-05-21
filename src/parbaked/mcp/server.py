@@ -286,6 +286,107 @@ def _is_safe_annotation(value: str) -> bool:
     )
 
 
+# Field names ``tool_add_model`` auto-generates on every per-user class:
+# ``id`` is the primary key for both per_user=True and per_user=False
+# tables; ``user_id`` is the foreign-key column added on per_user=True
+# only. A consumer-supplied field with the same name slips past the
+# isidentifier check, gets written verbatim into ``models.py``, and
+# Python's class-body "last definition wins" silently overrides the
+# auto-generated primary-key / foreign-key column (#522). Same family
+# as the #484 reserved-class-name guard — except this fires on the
+# *column* axis.
+_RESERVED_AUTO_FIELD_NAMES_PER_USER = frozenset({"id", "user_id"})
+_RESERVED_AUTO_FIELD_NAMES_GLOBAL = frozenset({"id"})
+
+
+# Names Pydantic v2 / SQLModel reserve on the BaseModel surface. Using
+# any of these as a SQLModel column name makes ``import models`` crash
+# at the class-construction step with ``PydanticUserError`` — the
+# isidentifier check let them through pre-#523. Stay narrow: only the
+# ``model_*`` attributes Pydantic v2 ships on every BaseModel subclass.
+# A consumer who wants a literal ``config`` column is fine — only the
+# specific ``model_config`` / ``model_fields`` / etc. set collides.
+_PYDANTIC_RESERVED_FIELD_NAMES = frozenset({
+    "model_config",
+    "model_fields",
+    "model_validate",
+    "model_dump",
+    "model_dump_json",
+    "model_copy",
+    "model_json_schema",
+})
+
+
+# Names ``tool_add_model`` is willing to write into a field annotation
+# without crashing the resulting ``models.py`` on import. Two sources:
+#
+#   1. Python built-ins that don't need an import.
+#   2. Names the per-class template already pulls in (``UUID`` from
+#      ``uuid``, ``datetime`` from ``datetime`` — the latter added on
+#      demand when a field references it).
+#
+# Anything outside this set is rejected by #524 with a structured error
+# pointing the agent at the supported set. The trade-off is documented
+# in the rejection message itself: it's stricter than ideal (a real
+# project will eventually want ``Decimal`` / ``date`` / a custom enum),
+# but the alternative is writing a class body that crashes on the next
+# ``parbaked dev`` reload with ``NameError``. Hand-editing ``models.py``
+# is the documented escape hatch.
+_AUTO_IMPORTABLE_BUILTIN_TYPES = frozenset({
+    "str",
+    "int",
+    "float",
+    "bool",
+    "bytes",
+    "list",
+    "dict",
+    "tuple",
+    "set",
+})
+_AUTO_IMPORTABLE_STDLIB_TYPES: dict[str, str] = {
+    "UUID": "from uuid import UUID",
+    "datetime": "from datetime import datetime",
+}
+_AUTO_IMPORTABLE_TYPES = (
+    _AUTO_IMPORTABLE_BUILTIN_TYPES | _AUTO_IMPORTABLE_STDLIB_TYPES.keys()
+)
+
+
+def _collect_annotation_root_names(value: str) -> set[str]:
+    """Return the set of root identifier names referenced by ``value``.
+
+    Walks the annotation AST and returns the leftmost ``ast.Name`` of
+    every name / attribute chain — ``datetime.datetime`` → ``datetime``,
+    ``dict[str, int]`` → ``{dict, str, int}``, ``int | None`` →
+    ``{int}`` (``None`` is an ``ast.Constant``, not a Name). Callers
+    diff this against ``_AUTO_IMPORTABLE_TYPES`` to decide whether the
+    rendered ``models.py`` will have every name it references at module
+    scope. Assumes the annotation already passed
+    :func:`_is_safe_annotation` — a malformed input returns the empty
+    set.
+    """
+    try:
+        tree = ast.parse(f"x: {value}", mode="exec")
+    except SyntaxError:
+        return set()
+    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.AnnAssign):
+        return set()
+    names: set[str] = set()
+    for node in ast.walk(tree.body[0].annotation):
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            # Walk down to the leftmost Name in chains like
+            # ``datetime.datetime`` or ``a.b.c`` — that's the only one
+            # that needs a module-scope import.
+            inner: ast.AST = node
+            while isinstance(inner, ast.Attribute):
+                inner = inner.value
+            if isinstance(inner, ast.Name):
+                names.add(inner.id)
+    return names
+
+
 def _collect_top_level_class_names(source: str) -> set[str]:
     """Return the set of top-level class names defined in ``source``.
 
@@ -521,8 +622,81 @@ def tool_add_model(
         }
     if any(not k.isidentifier() for k in fields):
         return {"ok": False, "error": "every field name must be a valid Python identifier"}
+
+    # #522: reject field names that collide with the auto-generated
+    # ``id`` / ``user_id`` columns the template lays down. Pre-fix,
+    # ``add_model(name="Thing", fields={"id": "str"})`` wrote a class
+    # body with ``id`` declared twice — Python's "last definition wins"
+    # silently overrode the primary-key column with the consumer's
+    # ``id: str``, leaving the table without the intended PK. Same
+    # family as the #484 reserved-class-name guard, except this fires
+    # on the column axis. We check per_user separately because
+    # ``user_id`` is only generated on per_user=True tables — rejecting
+    # ``user_id`` on a global table would be a false positive.
+    auto_field_set = (
+        _RESERVED_AUTO_FIELD_NAMES_PER_USER
+        if per_user
+        else _RESERVED_AUTO_FIELD_NAMES_GLOBAL
+    )
+    for field_name in fields:
+        if field_name in auto_field_set:
+            return {
+                "ok": False,
+                "error": (
+                    f"field name {field_name!r} is reserved "
+                    "(auto-generated by parbaked); remove it from your "
+                    "fields dict"
+                ),
+            }
+
+    # #523: Pydantic v2 reserves ``model_config`` / ``model_fields`` /
+    # ``model_validate`` / etc. on every BaseModel subclass — SQLModel
+    # inherits from BaseModel, so a column named ``model_config``
+    # collides at class-construction time with ``PydanticUserError``.
+    # The isidentifier check let these through pre-#523 because the
+    # names are syntactically valid identifiers. Reject explicitly so
+    # the agent gets a structured error rather than a write-then-fail.
+    for field_name in fields:
+        if field_name in _PYDANTIC_RESERVED_FIELD_NAMES:
+            return {
+                "ok": False,
+                "error": (
+                    f"field name {field_name!r} conflicts with a "
+                    "Pydantic-reserved name; pick a different field name"
+                ),
+            }
+
     if any(not _is_safe_annotation(v) for v in fields.values()):
         return {"ok": False, "error": "invalid field annotation"}
+
+    # #524: the rendered class body references each annotation by name
+    # at import time. Pre-fix, ``add_model(fields={"when": "datetime"})``
+    # wrote ``when: datetime`` into ``models.py`` but never added the
+    # ``from datetime import datetime`` import — the next reload
+    # crashed with ``NameError: name 'datetime' is not defined``. We
+    # restrict annotations to the closed set of names parbaked knows
+    # how to auto-import (Python built-ins + the per-class template's
+    # ``UUID`` / ``datetime``). This is stricter than ideal — a real
+    # project will eventually want ``Decimal`` / ``date`` / a custom
+    # enum — but the alternative is writing a class body that crashes
+    # on import. Hand-editing ``models.py`` is the documented escape
+    # hatch and the rejection message points there.
+    for annotation in fields.values():
+        unsupported = sorted(
+            n for n in _collect_annotation_root_names(annotation)
+            if n not in _AUTO_IMPORTABLE_TYPES
+        )
+        if unsupported:
+            offending = unsupported[0]
+            supported_list = ", ".join(sorted(_AUTO_IMPORTABLE_TYPES))
+            return {
+                "ok": False,
+                "error": (
+                    f"type {offending!r} is not in parbaked's "
+                    f"auto-imported set ({{{supported_list}}}); use one "
+                    f"of those or extend models.py by hand"
+                ),
+            }
 
     models_py = Path("models.py")
 
@@ -532,15 +706,38 @@ def tool_add_model(
     # class-registry collision error (#415). Mirrors the AST-walk
     # precedent set by #301 for import deduplication; a string-match
     # check would false-positive on a commented example block.
+    #
+    # #531: compare case-insensitively. SQLModel derives
+    # ``__tablename__`` from the class name lowercased — ``Thing`` and
+    # ``THING`` resolve to the same table ``thing`` and SQLAlchemy's
+    # MetaData rejects the second registration with
+    # ``InvalidRequestError: Table 'thing' is already defined``. The
+    # earlier #415 fix did an exact-case set membership check; an
+    # agent CAPITALIZING a class name (a plausible vibe-coding move
+    # when emphasizing an enum-ish entity) slipped through.
     existing_source = models_py.read_text() if models_py.exists() else ""
-    if name in _collect_top_level_class_names(existing_source):
-        return {
-            "ok": False,
-            "error": (
-                f"models.py already defines a class named {name!r}. "
-                "Edit the existing definition or pick a different name."
-            ),
-        }
+    existing_classes = _collect_top_level_class_names(existing_source)
+    lowered_target = name.lower()
+    for existing in existing_classes:
+        if existing.lower() == lowered_target:
+            if existing == name:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"models.py already defines a class named "
+                        f"{name!r}. Edit the existing definition or "
+                        "pick a different name."
+                    ),
+                }
+            return {
+                "ok": False,
+                "error": (
+                    f"name {name!r} would clash case-insensitively "
+                    f"with existing model {existing!r} in models.py — "
+                    "SQLite stores table names case-folded; pick a "
+                    "different name"
+                ),
+            }
 
     field_lines = "\n".join(f"    {k}: {v}" for k, v in fields.items())
     if per_user:
@@ -574,6 +771,19 @@ def tool_add_model(
     }
     if per_user:
         required_imports["UUID"] = "from uuid import UUID"
+
+    # #524: also pull in imports for stdlib type names the consumer
+    # referenced in their annotations. ``_AUTO_IMPORTABLE_STDLIB_TYPES``
+    # maps each name → its ``from X import Y`` statement; we only add
+    # the ones actually used by this class, so a global table that
+    # never mentions ``UUID`` / ``datetime`` doesn't accumulate an
+    # unused-import lint failure.
+    referenced_names: set[str] = set()
+    for annotation in fields.values():
+        referenced_names |= _collect_annotation_root_names(annotation)
+    for stdlib_name, stdlib_import in _AUTO_IMPORTABLE_STDLIB_TYPES.items():
+        if stdlib_name in referenced_names:
+            required_imports[stdlib_name] = stdlib_import
 
     have = _collect_imported_names(existing_source)
     missing_statements = sorted({

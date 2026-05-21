@@ -17,6 +17,67 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **MCP `tool_add_model` rejects consumer-supplied fields that collide
+  with the auto-generated `id` / `user_id` columns** (#522). Pre-fix,
+  `add_model(name="Thing", fields={"id": "str"})` returned `ok: true`
+  and wrote a class body that declared `id` twice — Python's class-body
+  "last definition wins" silently overrode the primary-key column with
+  the consumer's `id: str`, leaving the table without the intended PK.
+  Same shape for `user_id` on `per_user=True` tables. The
+  `str.isidentifier()` check let these names through because they're
+  syntactically valid Python; the fix adds a reserved-field-name guard
+  alongside the existing #484 reserved-class-name guard, scoped per
+  `per_user` mode so a global table that legitimately defines its own
+  `user_id` column still goes through. Rejection message names the
+  offending field and explains it's auto-generated.
+
+- **MCP `tool_add_model` rejects Pydantic-reserved field names like
+  `model_config` / `model_fields` / `model_validate`** (#523). SQLModel
+  inherits from Pydantic's `BaseModel`, so a column named
+  `model_config` collides at class-construction time with a
+  `PydanticUserError` and `import models` crashes. Pre-fix the
+  isidentifier check let the names through; the fix adds an explicit
+  reserved-set check covering the `model_*` attributes Pydantic v2
+  ships on every BaseModel subclass. Stays narrow: only the actual
+  `model_*` collisions reject — a plain `config` column is still fine.
+
+- **MCP `tool_add_model` rejects annotation types that aren't in
+  parbaked's auto-imported set** (#524). Pre-fix,
+  `add_model(name="Thing", fields={"when": "datetime"})` returned
+  `ok: true` and wrote `when: datetime` into `models.py` without
+  adding `from datetime import datetime` — the next reload crashed
+  with `NameError: name 'datetime' is not defined`. The fix walks
+  each annotation's AST, collects the root identifier names
+  referenced, and rejects anything outside the closed set
+  `{str, int, float, bool, bytes, list, dict, tuple, set, UUID,
+  datetime}`. As a corollary, `datetime` now joins `UUID` as a
+  template-managed import: the tool pulls in `from datetime import
+  datetime` on demand when a field references it (and only then, so
+  global tables that never mention it don't accumulate an
+  unused-import). The closed set is stricter than ideal — a real
+  project will eventually want `Decimal` / `date` / a custom enum —
+  but the alternative is writing a class body that crashes on the
+  next `parbaked dev` reload with `NameError`, and hand-editing
+  `models.py` is the documented escape hatch the rejection message
+  points the agent at.
+
+- **MCP `tool_add_model` rejects case-only class-name collisions
+  against existing tables in `models.py`** (#531). SQLModel derives
+  `__tablename__` from the class name lowercased — `Thing` and
+  `THING` resolve to the same table `thing` and SQLAlchemy's MetaData
+  rejects the second registration with `InvalidRequestError: Table
+  'thing' is already defined`. Pre-fix, the #415 duplicate-class
+  guard did an exact-case set-membership check; an agent
+  capitalising a class name (a plausibly-naive vibe-coding move when
+  emphasising an enum-ish entity) slipped through with `ok: true`
+  on both calls, and the next `parbaked dev` boot crashed. The fix
+  extends the duplicate-class check to case-fold against every
+  top-level class currently defined in `models.py`, and emits a
+  distinct rejection message naming the existing class so the agent
+  knows what they collided with. Exact-case duplicates keep the
+  original #415 "already defines" wording — agents iterating on the
+  same name see the same error envelope they saw before.
+
 ## [1.4.0a8] — 2026-05-21
 
 Eighth alpha on the 1.4.0 line. Bundles the 12 bugs the tester's
