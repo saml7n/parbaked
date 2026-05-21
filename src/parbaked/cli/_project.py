@@ -1,4 +1,4 @@
-"""Shared "not in a parbaked project" guard for every project-scoped CLI command.
+r"""Shared "not in a parbaked project" guard for every project-scoped CLI command.
 
 Pre-#499 the same guard was open-coded in five places — ``cli/jobs.py``,
 ``cli/users.py``, inline in ``cli/admin.py``, ``cli/email.py``,

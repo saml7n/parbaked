@@ -100,8 +100,12 @@ def list_jobs(
     """
     require_in_project("jobs list", as_json=as_json)
     if status is not None and status not in _VALID_STATUS_FILTERS:
+        # Align wording with the MCP ``tool_jobs_list`` envelope so the
+        # CLI ``--json`` and MCP responses are textually identical for
+        # the same input — agents grepping either surface match the
+        # same string. Tester filed as #516.
         msg = (
-            f"unknown --status {status!r}. Allowed: "
+            f"unknown status {status!r}. Allowed: "
             "pending, running, done, failed, cancelled."
         )
         if as_json:

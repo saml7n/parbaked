@@ -34,12 +34,59 @@ users_app = typer.Typer(
 )
 
 
-def _find_user(session, email: str) -> User:
+def _translate_no_such_table(exc: OperationalError, *, as_json: bool) -> None:
+    """Translate the "users table doesn't exist yet" SQLAlchemy error
+    into the standard friendly hint — same shape ``parbaked jobs
+    list`` uses for ``_parbaked_jobs``. Without this, an agent running
+    any ``users`` subcommand against a freshly scaffolded but
+    never-booted project would burn a context window on a 60-line
+    SQLAlchemy traceback instead of the single-line "run `parbaked
+    dev` once" hint.
+
+    Originally added to ``users list`` only (#500); extended to
+    ``show``, ``approve``, ``reject``, ``issue-reset`` after tester
+    caught the gap on #514.
+
+    Raises ``typer.Exit(1)`` on a "no such table" error. Re-raises
+    other OperationalErrors as-is (those signal real DB problems the
+    operator should see).
+    """
+    if "no such table" not in str(exc).lower():
+        raise exc
+    msg = (
+        "users table not initialized — run `parbaked dev` once "
+        "to apply migrations."
+    )
+    if as_json:
+        print(_json.dumps({"ok": False, "error": msg}), file=_sys.stderr)
+        raise typer.Exit(1) from exc
+    error(msg)
+    raise typer.Exit(1) from exc
+
+
+def _find_user(session, email: str, *, as_json: bool = False) -> User:
     # Emails are stored lower-cased at signup (#164) — lower-case the
     # argument so `parbaked users show Foo@x.com` resolves the same row
     # the user would log in with.
-    user = session.exec(select(User).where(User.email == email.lower())).first()
+    try:
+        user = session.exec(select(User).where(User.email == email.lower())).first()
+    except OperationalError as exc:
+        # Translate the never-booted-DB error before we surface a
+        # confusing "no user" message — pre-#514 a fresh project
+        # leaked a raw traceback instead of the friendly hint.
+        _translate_no_such_table(exc, as_json=as_json)
+        # _translate_no_such_table raises on no-such-table; if we got
+        # here the error is something else — re-raise via fallthrough
+        # (mypy / ty sees the raise but Python's flow analysis doesn't,
+        # hence the `raise exc` on the next line is dead-but-defensive).
+        raise exc
     if user is None:
+        if as_json:
+            print(
+                _json.dumps({"ok": False, "error": f"no user with email {email!r}"}),
+                file=_sys.stderr,
+            )
+            raise typer.Exit(1)
         error(f"no user with email {email!r}")
         raise typer.Exit(1)
     return user
@@ -69,27 +116,14 @@ def list_users(
     from parbaked.operations.users import list_users as _list_users
 
     session = next(open_session())
-    # Translate the "users table doesn't exist yet" SQLAlchemy
-    # ``OperationalError`` into the same friendly hint
-    # ``parbaked jobs list`` does for ``_parbaked_jobs`` (#500). Without
-    # this an agent running ``parbaked users list`` against a freshly
-    # scaffolded but never-booted project would burn a context window
-    # on a 60-line SQLAlchemy traceback instead of the single-line
-    # "run `parbaked dev` once" hint.
+    # Translate the "users table doesn't exist yet" SQLAlchemy error
+    # into the standard friendly hint — see :func:`_translate_no_such_table`
+    # for the rationale (#500). Extended to every ``users`` subcommand
+    # via the shared helper after tester filed #514.
     try:
         rows = _list_users(session)
     except OperationalError as exc:
-        if "no such table" in str(exc).lower():
-            msg = (
-                "users table not initialized — run `parbaked dev` once "
-                "to apply migrations."
-            )
-            if as_json:
-                print(_json.dumps({"ok": False, "error": msg}))
-                raise typer.Exit(1) from exc
-            error(msg)
-            raise typer.Exit(1) from exc
-        raise
+        _translate_no_such_table(exc, as_json=as_json)
     if as_json:
         # Match ``tool_users_list``'s envelope shape exactly:
         # ``{"ok": true, "users": [...]}`` — same key, same per-row
@@ -202,7 +236,12 @@ def show_user(
     # stderr and exit 1, matching ``tool_users_show``'s error envelope
     # (`{"ok": false, "error": "no user with email ..."}`).
     if as_json:
-        user = session.exec(select(User).where(User.email == email.lower())).first()
+        try:
+            user = session.exec(select(User).where(User.email == email.lower())).first()
+        except OperationalError as exc:
+            # Never-booted DB — surface the standard friendly hint
+            # instead of a raw SQLAlchemy traceback (#514).
+            _translate_no_such_table(exc, as_json=True)
         if user is None:
             print(
                 _json.dumps({"ok": False, "error": f"no user with email {email}"}),
@@ -238,7 +277,7 @@ def show_user(
         print(_json.dumps(payload, indent=2))
         return
 
-    user = _find_user(session, email)
+    user = _find_user(session, email, as_json=as_json)
     # Plain key/value rows — the value can be a user-supplied display
     # name with rich-markup-looking characters, so disable markup parsing
     # to render them verbatim.
@@ -260,8 +299,18 @@ def approve(
     no_email: bool = typer.Option(
         False, "--no-email", help="Skip the welcome email"
     ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit the same JSON envelope the MCP `tool_users_approve` tool returns.",
+    ),
 ) -> None:
     """Flip a user to active. Sends them the welcome email by default.
+
+    ``--json`` emits the same envelope ``tool_users_approve`` returns —
+    ``{"ok": true, "email": ..., "status": "active", "changed": bool}`` —
+    so the CLI and MCP surfaces are byte-for-byte interchangeable for
+    consumers that ``jq`` either.
 
     Run outside a parbaked project (no ``parbaked.toml`` in cwd) →
     the standard "No parbaked.toml found" error rather than a raw
@@ -269,7 +318,7 @@ def approve(
     """
     # #498: guard before any DB work — see ``users show`` for the
     # 0-byte-db-leak rationale.
-    require_in_project("users approve")
+    require_in_project("users approve", as_json=as_json)
     from parbaked.cli.ops import resolved_localhost_base_url
 
     config = load_config()
@@ -306,17 +355,31 @@ def approve(
     config.app_url = resolved_localhost_base_url(config)
     transport = make_email_transport(config)
     session = next(open_session())
-    user = _find_user(session, email)
+    user = _find_user(session, email, as_json=as_json)
 
     # ``--no-email`` swaps in a do-nothing transport; otherwise we wrap the
     # real transport so we can tell the operator whether the send actually
     # landed (``safe_send`` swallows the exception inside ``approve_user``).
     recorder = _RecordingEmail(_NullEmail() if no_email else transport)
-    changed = approve_user(
-        user, session,
-        config=config, email=recorder,
-        templates=Templates(), hooks=_load_consumer_hooks(), via="cli",
-    )
+    try:
+        changed = approve_user(
+            user, session,
+            config=config, email=recorder,
+            templates=Templates(), hooks=_load_consumer_hooks(), via="cli",
+        )
+    except OperationalError as exc:
+        _translate_no_such_table(exc, as_json=as_json)
+    if as_json:
+        # Match ``tool_users_approve``'s envelope byte-for-byte: ok,
+        # canonical email (lower-cased), status, changed. CLI / MCP
+        # parity per #515.
+        print(_json.dumps({
+            "ok": True,
+            "email": user.email,
+            "status": "active",
+            "changed": changed,
+        }))
+        return
     if not changed:
         # ``·`` bullet has no color semantic — render as plain info.
         info(f"  · {user.email} is already active")
@@ -338,6 +401,11 @@ def approve(
 @users_app.command("issue-reset")
 def issue_reset(
     email: str = typer.Argument(..., help="Email of the user needing a reset"),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit the same JSON envelope the MCP `tool_users_issue_reset` tool returns.",
+    ),
 ) -> None:
     """Mint a one-shot password-reset link and print it to stdout.
 
@@ -349,12 +417,17 @@ def issue_reset(
     Works in email-enabled mode too — useful for "I see in the logs
     that the reset email bounced; let me hand them a link directly."
 
+    ``--json`` emits the same envelope ``tool_users_issue_reset``
+    returns — ``{"ok": true, "email": ..., "url": ...,
+    "valid_for_hours": N, [warning]}`` — so the CLI and MCP surfaces
+    are byte-for-byte interchangeable.
+
     Run outside a parbaked project (no ``parbaked.toml`` in cwd) →
     the standard "No parbaked.toml found" error rather than a raw
     SQLAlchemy traceback + a stray ``parbaked.db`` left in cwd.
     """
     # #498: guard before any DB work — same rationale as ``users show``.
-    require_in_project("users issue-reset")
+    require_in_project("users issue-reset", as_json=as_json)
     from parbaked.auth.tokens import create_password_reset_token
     from parbaked.cli.ops import (
         _read_dev_port,
@@ -364,7 +437,7 @@ def issue_reset(
 
     config = load_config()
     session = next(open_session())
-    user = _find_user(session, email)
+    user = _find_user(session, email, as_json=as_json)
 
     reset_token = create_password_reset_token(user.id, user.password_hash, config)
     # ``resolved_localhost_base_url`` first prefers an explicit user-set
@@ -375,8 +448,28 @@ def issue_reset(
     # (the operator's link target is genuinely ambiguous then).
     base_url = resolved_localhost_base_url(config)
     reset_url = f"{base_url}/auth/reset/{reset_token}"
+    hours = config.password_reset_expiry_hours
+    ambiguous = not _user_set_app_url() and _read_dev_port() is None
 
-    if not _user_set_app_url() and _read_dev_port() is None:
+    if as_json:
+        # Match ``tool_users_issue_reset``'s envelope byte-for-byte
+        # (#515): ok, email, url, valid_for_hours, optional warning.
+        envelope: dict = {
+            "ok": True,
+            "email": user.email,
+            "url": reset_url,
+            "valid_for_hours": hours,
+        }
+        if ambiguous:
+            envelope["warning"] = (
+                f"Generated reset URL for {base_url}. If your dev server "
+                "is on a different host/port, set "
+                "PARBAKED_APP_URL=http://localhost:<port> before this command."
+            )
+        print(_json.dumps(envelope))
+        return
+
+    if ambiguous:
         # Yellow ! prefix — same intent as the old typer.secho yellow.
         stderr_console.print(
             f"[yellow]  ! Generating reset URL for {base_url}. If your dev server is "
@@ -391,7 +484,6 @@ def issue_reset(
     # CI gotcha as the admin-signin URL above (#221).
     console.print(f"    [cyan]{reset_url}[/cyan]", soft_wrap=True)
     info("")
-    hours = config.password_reset_expiry_hours
     hour_unit = "hour" if hours == 1 else "hours"
     info(
         f"Valid for {hours} {hour_unit}. "
@@ -404,15 +496,24 @@ def issue_reset(
 def reject(
     email: str = typer.Argument(..., help="Email of the user to reject"),
     no_email: bool = typer.Option(False, "--no-email", help="Skip the rejection email"),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit the same JSON envelope the MCP `tool_users_reject` tool returns.",
+    ),
 ) -> None:
     """Flip a user to rejected.
+
+    ``--json`` emits the same envelope ``tool_users_reject`` returns —
+    ``{"ok": true, "email": ..., "status": "rejected", "changed": bool}`` —
+    so the CLI and MCP surfaces are byte-for-byte interchangeable.
 
     Run outside a parbaked project (no ``parbaked.toml`` in cwd) →
     the standard "No parbaked.toml found" error rather than a raw
     SQLAlchemy traceback + a stray ``parbaked.db`` left in cwd.
     """
     # #498: guard before any DB work — same rationale as ``users show``.
-    require_in_project("users reject")
+    require_in_project("users reject", as_json=as_json)
     from parbaked.cli.ops import resolved_localhost_base_url
 
     config = load_config()
@@ -430,14 +531,26 @@ def reject(
     config.app_url = resolved_localhost_base_url(config)
     transport = make_email_transport(config)
     session = next(open_session())
-    user = _find_user(session, email)
+    user = _find_user(session, email, as_json=as_json)
 
     recorder = _RecordingEmail(_NullEmail() if no_email else transport)
-    changed = reject_user(
-        user, session,
-        config=config, email=recorder,
-        templates=Templates(), hooks=_load_consumer_hooks(), via="cli",
-    )
+    try:
+        changed = reject_user(
+            user, session,
+            config=config, email=recorder,
+            templates=Templates(), hooks=_load_consumer_hooks(), via="cli",
+        )
+    except OperationalError as exc:
+        _translate_no_such_table(exc, as_json=as_json)
+    if as_json:
+        # Match ``tool_users_reject``'s envelope. CLI / MCP parity per #515.
+        print(_json.dumps({
+            "ok": True,
+            "email": user.email,
+            "status": "rejected",
+            "changed": changed,
+        }))
+        return
     if not changed:
         info(f"  · {user.email} is already rejected")
         return
