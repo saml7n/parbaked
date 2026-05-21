@@ -40,12 +40,25 @@ dependencies = [
     # current platform. greenlet is a transitive dep via SQLAlchemy.
     # Re-evaluate once upstream ships Linux wheels.
     "greenlet<3.5.1",
+    # ``mcp>=1.0`` promoted from optional-dependencies to a hard
+    # dep in v1.3.2.post2 (#320, MCP Server Registry prep). parbaked
+    # is agent-native by design: an MCP-disabled install is the rare
+    # path, not the default. Gating MCP behind ``[mcp]`` contradicted
+    # the project's positioning and broke the MCP Server Registry's
+    # canonical ``identifier: "<pkg>"`` syntax (no precedent for
+    # ``pkg[extra]`` in the live Registry). Existing
+    # ``pip install parbaked[mcp]`` calls keep working — the
+    # ``[project.optional-dependencies].mcp`` entry below is now
+    # an empty alias so the syntax remains valid.
+    "mcp>=1.0",
 ]
 
 [project.optional-dependencies]
-mcp = [
-    "mcp>=1.0",
-]
+# Kept as an empty alias so existing ``pip install parbaked[mcp]``
+# scripts / scaffolded pyproject pins (``parbaked[mcp]==<v>``) keep
+# resolving cleanly without warnings. ``mcp>=1.0`` itself is a hard
+# dep above (#320 / v1.3.2.post2).
+mcp = []
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
