@@ -448,9 +448,13 @@ class JobWorker:
 
         Idempotent: calling ``start()`` twice on the same instance
         is a no-op rather than spawning two threads.
+
+        Recovers orphaned ``running`` rows before spawning the thread
+        — see :meth:`_recover_orphan_running`.
         """
         if self._thread is not None and self._thread.is_alive():
             return
+        self._recover_orphan_running()
         self._stop_event.clear()
         self._thread = threading.Thread(
             target=self._run,
@@ -459,6 +463,46 @@ class JobWorker:
         )
         self._thread.start()
         logger.info("Job worker started (poll=%ss)", self.poll_interval_seconds)
+
+    def _recover_orphan_running(self) -> None:
+        """Reset stuck ``status='running'`` rows to ``pending`` at boot.
+
+        The module docstring promises *"I crashed mid-task should
+        resume on the next boot"* — but the poll loop filters on
+        ``status='pending'``, so a row left at ``running`` by a
+        crashed prior worker (SIGKILL, OOM, fly machine cycle, a
+        ``parbaked dev --reload`` SIGTERM that beats the FastAPI
+        shutdown event) is invisible to every future pickup AND
+        never increments ``attempts``. Without this recovery, the
+        durability claim isn't kept — caught in #465 tester review.
+
+        Safe because parbaked is single-instance: at startup, any
+        ``running`` row by definition belongs to a dead worker.
+        ``attempts`` was already incremented (or not, if the prior
+        process died before reaching ``_record_failure``); resetting
+        ``status`` alone is the right semantic — the row gets one
+        more eligibility check and either retries or hits
+        ``max_attempts`` and goes to ``failed``.
+
+        Logs the count so an operator who restarts after a crash can
+        see the recovery happening rather than wondering why jobs
+        "magically" came back to life.
+        """
+        with Session(self.engine) as session:
+            stuck = session.exec(
+                select(JobRecord).where(JobRecord.status == "running")
+            ).all()
+            if not stuck:
+                return
+            for row in stuck:
+                row.status = "pending"
+                session.add(row)
+            session.commit()
+            logger.warning(
+                "Recovered %d orphaned 'running' job(s) from a previous "
+                "worker death; rows reset to 'pending'.",
+                len(stuck),
+            )
 
     def stop(self, timeout: float = 5.0) -> None:
         """Signal the worker to exit at the next loop iteration and join.

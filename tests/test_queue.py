@@ -18,6 +18,7 @@ queue logic is testable in isolation from the rest of the kernel.
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 
@@ -368,6 +369,104 @@ def test_missing_function_ref_marks_failed_no_retry(engine) -> None:
 
 
 # --------------------------------------------------------------- persistence
+
+
+def test_orphan_running_row_recovered_on_worker_start(engine) -> None:
+    """A row left at ``status='running'`` by a dead prior worker
+    (SIGKILL, OOM, ``parbaked dev`` reload SIGTERM that beat the
+    FastAPI shutdown event) must be reset to ``pending`` when the
+    next worker boots — otherwise the row is invisible to every
+    future poll and the durability claim breaks. Tester caught the
+    gap in #465 review.
+    """
+    ran: list[str] = []
+
+    @pq.register
+    def record(tag: str) -> None:
+        ran.append(tag)
+
+    # Simulate a crashed prior worker. Two-step setup so ``started_at``
+    # is written by the same code path the real worker uses (raw SQL
+    # binding via the worker's ``_claim``) — this guarantees the
+    # round-trip type matches what the recovery-then-poll cycle sees
+    # in production, not a synthetic ORM-written value that might
+    # differ on tz handling.
+    @pq.register
+    def _noop_for_setup() -> None:
+        return None  # never actually called — we'll override the row below
+
+    with Session(engine) as session:
+        row = JobRecord(
+            function_ref=f"{_noop_for_setup.__module__}.{_noop_for_setup.__qualname__}",
+            args_json="{}",
+        )
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        job_id = row.id
+    # Use a throwaway worker to claim (writes started_at), then mutate
+    # the row to point at our real recorder function and leave it in
+    # ``running`` — exactly the on-disk shape a SIGKILL would leave.
+    setup_worker = JobWorker(engine, clock=FakeClock())
+    assert setup_worker._claim(job_id) is True
+    with Session(engine) as session:
+        row = session.get(JobRecord, job_id)
+        assert row is not None
+        row.function_ref = f"{record.__module__}.{record.__qualname__}"
+        row.args_json = '{"tag": "recovered"}'
+        session.add(row)
+        session.commit()
+
+    # Fresh worker boots — should see the orphan and reset it, then
+    # the next eligibility check picks it up. Use a FakeClock that's
+    # comfortably past the prior ``started_at`` so the row's backoff
+    # window (``started_at + 2**attempts`` seconds; attempts=0 → 1s
+    # backoff) is satisfied. Without this the recovered row would
+    # bounce on backoff for the test's deadline.
+    new_clock = FakeClock(start=datetime(2026, 5, 1, 0, 0, 10, tzinfo=UTC))
+    new_worker = JobWorker(engine, clock=new_clock)
+    new_worker._recover_orphan_running()
+    # Synchronous tick — no thread needed; matches the surrounding
+    # tests' pattern.
+    new_worker._tick()
+
+    assert ran == ["recovered"], (
+        "Orphan 'running' row should have been recovered to 'pending' "
+        "at worker.start() and then run on the next tick."
+    )
+
+    # Verify the row landed in the right terminal state.
+    with Session(engine) as session:
+        row = session.get(JobRecord, job_id)
+        assert row is not None
+        assert row.status == "done"
+
+
+def test_orphan_recovery_is_no_op_when_no_running_rows(engine) -> None:
+    """The recovery query runs unconditionally on ``start()``; assert
+    it's harmless when there's nothing to recover (the common case)."""
+
+    @pq.register
+    def noop() -> None:
+        return None
+
+    with Session(engine) as session:
+        # One pending row, no running rows. Recovery must leave it alone.
+        row = JobRecord(
+            function_ref=f"{noop.__module__}.{noop.__qualname__}",
+            args_json="{}",
+            status="pending",
+        )
+        session.add(row)
+        session.commit()
+
+    worker = JobWorker(engine, clock=FakeClock())
+    worker._recover_orphan_running()
+
+    with Session(engine) as session:
+        row = session.exec(select(JobRecord)).first()
+        assert row is not None
+        assert row.status == "pending"  # untouched
 
 
 def test_pending_job_survives_worker_restart(engine) -> None:
