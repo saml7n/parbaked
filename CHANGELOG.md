@@ -17,6 +17,16 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+## [1.4.0a6] — 2026-05-21
+
+Sixth alpha on the 1.4.0 line. PM-priority correctness fixes the
+tester filed against the a5 wheel — none feature-shaped, all
+**ship-before-1.4.0-stable** material. After this, the only remaining
+1.4.0 stable blockers are the two pre-1.4 CLI UX regressions (#467,
+#470) which land via a small ride-along PR.
+
+### Fixed
+
 - **Queue: timeout failures no longer retry** (#474). Pre-fix, a job
   that timed out would have `attempts` incremented and the row put
   back to `pending` — but the original thread couldn't be killed, so
@@ -34,6 +44,16 @@ promises a CHANGELOG migration recipe for every breaking change.
   the resulting `IntegrityError` and re-runs the dedupe lookup,
   returning the winner. The partial-unique shape preserves the spec
   contract that failed/cancelled rows can be re-enqueued.
+
+- **Queue: `retry_job` catches `IntegrityError` when an active
+  duplicate blocks the idempotency key.** Flipping a `failed` /
+  `cancelled` row back to `pending` crosses the `_009` partial UNIQUE
+  index boundary; if another row with the same
+  `(function_ref, idempotency_key)` is already active, the commit
+  fails. Pre-fix the operator saw a raw traceback; now they get a
+  clear envelope naming the blocker's id and explaining the two
+  options ("cancel the active row first, or wait for it to finish").
+  Devin caught the gap on the #481 review.
 
 - **Queue: `JobPolicy(max_attempts=0)` is now rejected at construction
   time** (#475 (2) / #480). Pre-fix, `max_attempts=0` (or negative)
