@@ -11,6 +11,26 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Added
 
+### Changed
+
+### Security
+
+### Fixed
+
+## [1.4.0a4] — 2026-05-21
+
+Fourth alpha on the 1.4.0 line. Second half of the durable job queue
+work — the **operator surface**. a3 (#445) shipped enqueue + retry-on-
+failure; a4 ships scheduling (`run_after`), per-job intervention
+(`retry` / `cancel` / `purge`), and a paginated admin dashboard at
+`/auth/admin/jobs`. CLI + MCP + HTML surfaces all share the same
+operations layer (`parbaked.queue.{retry_job, cancel_job, purge_jobs}`)
+so the three-surface parity discipline holds. a5 (#447, per-function
+retry config + idempotency keys + dashboard action buttons) is the
+final piece.
+
+### Added
+
 - **Durable job queue — visibility + scheduling** (#308 part 2 / #446):
   building on the a3 foundation (#445). New `run_after=` kwarg on
   `enqueue()` schedules a job for future execution (the worker filter
