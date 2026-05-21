@@ -116,7 +116,9 @@ def test_csp_nonce_changes_per_request(setup) -> None:
     assert len(nonces) == 5, f"expected 5 unique nonces, got {nonces!r}"
 
 
-def test_spa_mount_substitutes_csp_nonce_placeholder_on_html(tmp_path: Path) -> None:
+def test_spa_mount_substitutes_csp_nonce_placeholder_on_html(
+    tmp_path: Path, monkeypatch
+) -> None:
     """The SPA static-files mount must substitute ``{{__CSP_NONCE__}}``
     in served HTML with the per-response nonce, and the substituted
     value must match the CSP header's ``script-src 'nonce-...'``.
@@ -124,7 +126,15 @@ def test_spa_mount_substitutes_csp_nonce_placeholder_on_html(tmp_path: Path) -> 
     End-to-end-style: serve a starter-like ``index.html`` with the
     placeholder, fetch it, parse the CSP, parse the ``<script nonce=...>``,
     assert equality. This is the contract the starter relies on.
+
+    ``monkeypatch.chdir(tmp_path)`` makes ``tmp_path`` the project root
+    so the static-mount containment guard (#528) accepts the
+    ``tmp_path/web`` source_dir as a strict subpath of the project
+    root. Pre-#528 the test got away with cwd=repo-root because there
+    was no containment check; with the guard in place the test fixture
+    needs to match the runtime contract.
     """
+    monkeypatch.chdir(tmp_path)
     web = tmp_path / "web"
     web.mkdir()
     (web / "index.html").write_text(
@@ -170,14 +180,22 @@ def test_spa_mount_substitutes_csp_nonce_placeholder_on_html(tmp_path: Path) -> 
         runtime._reset_for_tests()
 
 
-def test_spa_mount_disables_cache_on_nonce_rewritten_html(tmp_path: Path) -> None:
+def test_spa_mount_disables_cache_on_nonce_rewritten_html(
+    tmp_path: Path, monkeypatch
+) -> None:
     """#262 (Devin): the nonce-rewritten HTML's body differs on every
     request, so the FileResponse's stat-derived ETag / Last-Modified
     headers would trigger conditional-request 304s that pin the nonce
     to whatever value was minted on first fetch — defeating per-request
     rotation. ``cache-control: no-store`` must be set, and the
     file-stat headers must NOT be forwarded.
+
+    ``monkeypatch.chdir(tmp_path)`` keeps the ``tmp_path/web``
+    source_dir inside the project root so the static-mount containment
+    guard (#528) accepts it — same pattern as
+    ``test_spa_mount_substitutes_csp_nonce_placeholder_on_html``.
     """
+    monkeypatch.chdir(tmp_path)
     web = tmp_path / "web"
     web.mkdir()
     (web / "index.html").write_text(
