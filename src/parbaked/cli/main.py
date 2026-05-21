@@ -463,6 +463,17 @@ def new(
         "--open",
         help="With ``--deploy``: open the live URL when deploy completes.",
     ),
+    yes: bool = typer.Option(
+        False,
+        "--yes",
+        "-y",
+        help=(
+            "With ``--deploy``: skip the pre-deploy confirmation prompt. "
+            "Default is y/N (default N) before ``fly deploy`` runs. "
+            "Pass for non-interactive flows where consent is explicit "
+            "elsewhere."
+        ),
+    ),
     no_install: bool = typer.Option(
         False,
         "--no-install",
@@ -609,7 +620,11 @@ def new(
         prev_cwd = Path.cwd()
         try:
             _os.chdir(target)
-            run_wizard(pick_fly_app_name(name), open_browser=open_browser)
+            run_wizard(
+                pick_fly_app_name(name),
+                open_browser=open_browser,
+                yes=yes,
+            )
         finally:
             _os.chdir(prev_cwd)
         return
@@ -639,6 +654,18 @@ def init(
         "--open",
         help="Open the live URL in the browser once the deploy completes.",
     ),
+    yes: bool = typer.Option(
+        False,
+        "--yes",
+        "-y",
+        help=(
+            "Skip the pre-deploy confirmation prompt. Non-interactive "
+            "callers (CI, agent automations) pass this when the user has "
+            "already consented to the deploy on a different surface. "
+            "Default is to prompt y/N (default N) before the spend-money "
+            "``fly deploy`` step."
+        ),
+    ),
 ) -> None:
     """Walk through the first-run fly.io onboarding wizard.
 
@@ -647,6 +674,13 @@ def init(
     flyctl, drives ``fly auth`` / ``fly launch``, pushes secrets, and
     deploys. After the first successful run, ``parbaked deploy`` is the
     one-shot redeploy command — no prompts.
+
+    A y/N confirmation prompt fires after the free-but-irreversible
+    setup steps (claim app name, push secrets) and before
+    ``fly deploy`` (which builds the docker image, creates a paid
+    volume, and launches the machine). Pass ``--yes`` to skip the
+    prompt — that's the non-interactive escape hatch for CI and
+    agent automations that have explicit consent elsewhere.
     """
     if not Path("parbaked.toml").exists():
         error("No parbaked.toml found. Run `parbaked init` at your project root.")
@@ -660,7 +694,7 @@ def init(
     # 5-char random suffix. Subsequent inits (state file present) re-use
     # the cached name so the redeploy targets the same app.
     candidate = pick_fly_app_name(config.app_name)
-    run_wizard(candidate, open_browser=open_browser)
+    run_wizard(candidate, open_browser=open_browser, yes=yes)
 
 
 # ``parbaked deploy`` is the headline verb (``parbaked deploy`` with no

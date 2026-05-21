@@ -305,6 +305,54 @@ def _collect_top_level_class_names(source: str) -> set[str]:
     return {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
 
 
+# SQLModel classes parbaked owns. ``tool_add_model`` refuses to write a
+# class named anything in this set — case-insensitive, because SQLModel
+# derives ``__tablename__`` from the class name lowered, and a consumer
+# ``class user(SQLModel, ...)`` collides with the kernel's ``User`` at
+# ``__tablename__ = 'user'`` against the kernel's ``'users'`` row of the
+# same SQLAlchemy registry. The "consumer name lower-cases to kernel
+# table" footgun #484 documents (``User.query()`` resolves to whichever
+# class imported first) shows up even when the table names don't
+# overlap: the SQLModel **class registry** is keyed on the unqualified
+# class name, and a duplicate there silently shadows.
+#
+# Membership covers every parbaked-owned SQLModel that's currently in
+# the kernel's metadata at boot:
+#   - ``User`` / ``UserStatus`` — ``parbaked.auth.models`` (UserStatus
+#     is the StrEnum, not a table, but its lowered name still collides
+#     in the registry).
+#   - ``SchemaVersion`` — migration bookkeeping.
+#   - ``AdminSigninNonce`` / ``AdminRevocation`` — admin-magic-link +
+#     JWT-revocation tables (``parbaked.auth.models``).
+#   - ``JobRecord`` — background-job queue (``parbaked.queue``).
+#
+# Tests pin the full set so a future kernel-owned SQLModel can't slip
+# past this guard.
+_RESERVED_MODEL_NAMES = frozenset({
+    "User",
+    "UserStatus",
+    "SchemaVersion",
+    "AdminSigninNonce",
+    "AdminRevocation",
+    "JobRecord",
+})
+
+
+def _reserved_collision(name: str) -> str | None:
+    """Return the reserved class name ``name`` collides with, or ``None``.
+
+    Match is case-insensitive: ``user``, ``USER``, ``uSer`` all collide
+    with ``User`` because SQLModel lowercases the class name to derive
+    ``__tablename__`` and the SQLAlchemy registry keys on the bare
+    class name. See ``_RESERVED_MODEL_NAMES`` for the rationale.
+    """
+    lowered = name.lower()
+    for reserved in _RESERVED_MODEL_NAMES:
+        if reserved.lower() == lowered:
+            return reserved
+    return None
+
+
 def _collect_imported_names(source: str) -> set[str]:
     """Return the set of names brought into module scope by top-level imports.
 
@@ -441,6 +489,30 @@ def tool_add_model(
             "error": (
                 "model name must be a valid Python identifier starting "
                 "with an uppercase letter, and not a reserved keyword"
+            ),
+        }
+    # Reject names parbaked already owns in its SQLModel registry
+    # (#484). Case-insensitive — ``user`` / ``USER`` / ``uSer`` all
+    # collide with the kernel's ``User`` because SQLModel derives
+    # ``__tablename__`` from the lowered class name and the SQLAlchemy
+    # registry keys on the bare class name. Without this guard the
+    # tool used to silently accept ``name="User"`` and the consumer
+    # ended up with two ``User`` classes in their SQLModel metadata —
+    # ``import User`` would resolve to whichever module Python had
+    # already loaded, a far harder failure to diagnose than this
+    # rejection envelope. Tests in ``test_mcp_server.py`` loop the
+    # full reserved set so a future kernel-owned SQLModel cannot
+    # silently fall out of this guard.
+    collision = _reserved_collision(name)
+    if collision is not None:
+        return {
+            "ok": False,
+            "error": (
+                f"name {name!r} is reserved by parbaked "
+                f"(clashes with parbaked-owned SQLModel "
+                f"{collision!r}, case-insensitive). "
+                f"Pick a different name (e.g. {collision}Profile) "
+                f"and key on the kernel's primary table where needed."
             ),
         }
     if any(not k.isidentifier() for k in fields):

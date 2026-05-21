@@ -31,6 +31,17 @@ def _isolated(tmp_path: Path, monkeypatch):
     for k in list(os.environ):
         if k.startswith("PARBAKED_"):
             monkeypatch.delenv(k, raising=False)
+    # #490: ``run_wizard`` now prompts via ``typer.confirm`` before
+    # ``_step_deploy``. Default it to True for every test in this file
+    # so the pre-existing happy-path / failure-mode coverage doesn't
+    # have to thread ``yes=True`` through every call. The dedicated
+    # confirmation tests below override this fixture inline (per-test
+    # ``monkeypatch.setattr(typer, "confirm", ...)``) to exercise the
+    # decline / accept branches explicitly.
+    monkeypatch.setattr(
+        "parbaked.cli.deploy_wizard.typer.confirm",
+        lambda *a, **kw: True,
+    )
 
 
 # -------------------- install hints --------------------
@@ -200,6 +211,210 @@ def test_wizard_keeps_app_name_after_deploy_failure(
     assert state["fly_app_name"] == "notepad-7k2p9"
     # No timestamp — the deploy didn't actually complete.
     assert "first_deploy_at" not in state
+
+
+# -------------------- #490: pre-deploy confirmation prompt --------------------
+
+
+def test_wizard_aborts_cleanly_when_user_declines_deploy(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Pre-#490, ``parbaked init`` on an already-authed flyctl session
+    ran end-to-end with no confirmation — creating a paid fly app +
+    volume + live deploy before the operator could abort.
+
+    Post-#490, ``run_wizard`` prompts y/N (default N) before
+    ``_step_deploy`` and exits cleanly (status 0) on decline. The fly
+    subprocess for the actual deploy must NOT fire, and
+    ``first_deploy_at`` must not be cached (so the next ``parbaked
+    deploy`` knows the deploy hasn't actually happened yet).
+    ``fly_app_name`` is still cached so the resume path
+    (``parbaked deploy``) lands on the already-claimed app.
+    """
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+
+    seq = [
+        (0, "user@example.com", ""),  # _logged_in
+        (0, "App: myapp", ""),         # _fly_app_exists
+        (0, "", ""),                   # secrets import (stdin)
+    ]
+    monkeypatch.setattr(
+        deploy_wizard.subprocess, "run", _fake_run_factory(seq)
+    )
+
+    # Decline the deploy prompt — overrides the autouse fixture's
+    # confirm=True default.
+    monkeypatch.setattr(
+        "parbaked.cli.deploy_wizard.typer.confirm",
+        lambda *a, **kw: False,
+    )
+
+    deploy_called = {"fired": False}
+
+    def fake_deploy():
+        deploy_called["fired"] = True
+
+    with patch("parbaked.cli.ops.deploy", side_effect=fake_deploy):
+        # Clean exit (status 0) on decline — matches typer.Exit(0).
+        with pytest.raises(typer.Exit) as ei:
+            deploy_wizard.run_wizard("myapp", open_browser=False)
+        assert ei.value.exit_code == 0
+
+    # The actual deploy subprocess must not have run.
+    assert deploy_called["fired"] is False, (
+        "decline should suppress the fly deploy subprocess"
+    )
+
+    state = json.loads(deploy_wizard.STATE_FILE.read_text())
+    # ``fly_app_name`` IS cached so ``parbaked deploy`` (the resume
+    # path) lands on the already-claimed app — see the run_wizard
+    # docstring's discussion of the persist-before-prompt ordering.
+    assert state["fly_app_name"] == "myapp"
+    # ``first_deploy_at`` is NOT cached — the deploy didn't run.
+    assert "first_deploy_at" not in state
+
+
+def test_wizard_proceeds_when_user_accepts_deploy(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Confirmation = y → deploy runs as before #490. Mirrors the
+    pre-existing happy path test but pins explicitly that the prompt
+    branch exists and accepts True."""
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+
+    seq = [
+        (0, "user@example.com", ""),
+        (0, "App: myapp", ""),
+        (0, "", ""),
+    ]
+    monkeypatch.setattr(
+        deploy_wizard.subprocess, "run", _fake_run_factory(seq)
+    )
+
+    confirm_called = {"count": 0}
+
+    def fake_confirm(*args, **kwargs):
+        confirm_called["count"] += 1
+        # Test runner only — default kwarg should be False (issue's
+        # contract: "default N"). Pin it here so a future refactor
+        # can't silently flip the default to True.
+        assert kwargs.get("default") is False
+        return True
+
+    monkeypatch.setattr(
+        "parbaked.cli.deploy_wizard.typer.confirm", fake_confirm
+    )
+
+    deploy_called = {"fired": False}
+
+    def fake_deploy():
+        deploy_called["fired"] = True
+
+    with patch("parbaked.cli.ops.deploy", side_effect=fake_deploy):
+        deploy_wizard.run_wizard("myapp", open_browser=False)
+
+    assert confirm_called["count"] == 1
+    assert deploy_called["fired"] is True
+    state = json.loads(deploy_wizard.STATE_FILE.read_text())
+    assert "first_deploy_at" in state
+
+
+def test_wizard_yes_flag_skips_confirmation_prompt(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``--yes`` (passed as ``yes=True``) is the non-interactive
+    escape hatch (#490). CI / agent automations that have explicit
+    consent on a different surface pass it; the prompt is bypassed
+    and the deploy runs unattended.
+
+    The prompt itself must not be invoked at all — a CI run that
+    pipes from /dev/null would block forever on a stdin read if the
+    flag merely defaulted to "yes" instead of skipping the prompt.
+    """
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+
+    seq = [
+        (0, "user@example.com", ""),
+        (0, "App: myapp", ""),
+        (0, "", ""),
+    ]
+    monkeypatch.setattr(
+        deploy_wizard.subprocess, "run", _fake_run_factory(seq)
+    )
+
+    confirm_called = {"count": 0}
+
+    def fake_confirm(*args, **kwargs):
+        confirm_called["count"] += 1
+        return True
+
+    monkeypatch.setattr(
+        "parbaked.cli.deploy_wizard.typer.confirm", fake_confirm
+    )
+
+    with patch("parbaked.cli.ops.deploy"):
+        deploy_wizard.run_wizard("myapp", open_browser=False, yes=True)
+
+    # The whole point of ``--yes`` is to never read from stdin.
+    assert confirm_called["count"] == 0, (
+        "--yes must skip the prompt entirely, not just answer True"
+    )
+
+
+def test_wizard_prints_app_name_and_url_before_prompt(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """The issue (#490) calls out that the operator who hits Ctrl-C
+    late should at least see what they're aborting. Pin: the resulting
+    fly app name + URL are visible BEFORE the prompt fires, so a
+    decline isn't blind.
+    """
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+
+    seq = [
+        (0, "user@example.com", ""),
+        (0, "App: notepad-7k2p9", ""),
+        (0, "", ""),
+    ]
+    monkeypatch.setattr(
+        deploy_wizard.subprocess, "run", _fake_run_factory(seq)
+    )
+
+    # Capture what the user saw before the prompt by hooking confirm:
+    # the prompt is the boundary, so anything that's been printed by
+    # the time confirm runs is what the operator's seen on screen.
+    seen_before_prompt = {"output": ""}
+
+    def fake_confirm(*args, **kwargs):
+        # capsys captures stderr too, which is where rich's console
+        # writes by default in CI / test runs.
+        captured = capsys.readouterr()
+        seen_before_prompt["output"] = captured.out + captured.err
+        return False
+
+    monkeypatch.setattr(
+        "parbaked.cli.deploy_wizard.typer.confirm", fake_confirm
+    )
+
+    with (
+        patch("parbaked.cli.ops.deploy"),
+        pytest.raises(typer.Exit),
+    ):
+        deploy_wizard.run_wizard("notepad-7k2p9", open_browser=False)
+
+    # The Panel printed before the prompt names the app and the URL.
+    assert "notepad-7k2p9" in seen_before_prompt["output"], (
+        f"app name should be visible before prompt; saw "
+        f"{seen_before_prompt['output']!r}"
+    )
+    assert "fly.dev" in seen_before_prompt["output"], (
+        f"fly URL should be visible before prompt; saw "
+        f"{seen_before_prompt['output']!r}"
+    )
 
 
 def test_wizard_signs_up_when_not_logged_in(tmp_path: Path, monkeypatch) -> None:
@@ -783,7 +998,7 @@ def test_new_with_deploy_runs_wizard(tmp_path: Path, monkeypatch) -> None:
     """``--deploy`` triggers the wizard after scaffolding completes."""
     called = {}
 
-    def fake_run_wizard(app_name, *, open_browser=False):
+    def fake_run_wizard(app_name, *, open_browser=False, yes=False):
         called["app_name"] = app_name
         called["cwd"] = Path.cwd().name
         called["open_browser"] = open_browser
@@ -879,7 +1094,7 @@ def test_init_runs_wizard_with_suffixed_app_name(tmp_path: Path, monkeypatch) ->
     (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
     called = {}
 
-    def fake_run_wizard(app_name, *, open_browser=False):
+    def fake_run_wizard(app_name, *, open_browser=False, yes=False):
         called["app_name"] = app_name
 
     monkeypatch.setattr(
@@ -907,7 +1122,7 @@ def test_init_reuses_cached_app_name_from_state(tmp_path: Path, monkeypatch) -> 
 
     called = {}
 
-    def fake_run_wizard(app_name, *, open_browser=False):
+    def fake_run_wizard(app_name, *, open_browser=False, yes=False):
         called["app_name"] = app_name
 
     monkeypatch.setattr(

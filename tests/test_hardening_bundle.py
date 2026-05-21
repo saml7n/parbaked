@@ -204,19 +204,83 @@ def test_body_limit_lets_get_through() -> None:
     assert r.status_code == 200
 
 
-def test_body_limit_rejects_post_without_content_length() -> None:
-    """A POST without ``Content-Length`` (e.g. ``Transfer-Encoding: chunked``)
-    must be rejected with 411 — otherwise an attacker bypasses the 8KB
-    cap entirely. Devin Review on #167 / #210.
+def test_body_limit_lets_empty_post_without_content_length_through() -> None:
+    """A POST that genuinely has no body must not 411 (#489).
+
+    Pre-#489 the middleware issued 411 for any body-bearing method
+    that omitted ``Content-Length`` — including ``curl -X POST`` with
+    no ``-d``, which is the documented way to call empty-body admin
+    routes (``/admin/api/users/<email>/approve``, ``.../reject``,
+    ``.../reset-password``). curl in that mode emits NEITHER a body
+    NOR a Content-Length, so the 411 fired on every documented admin
+    invocation. The new contract treats missing Content-Length as
+    zero bytes and lets the route handler run.
+    """
+    app = FastAPI()
+    app.add_middleware(BodySizeLimitMiddleware)
+
+    @app.post("/approve")
+    async def approve() -> dict:
+        # Mirrors admin's approve/reject signature: no body parameter,
+        # so the route handler is happy with an empty request.
+        return {"ok": True}
+
+    client = TestClient(app)
+    # Pass no body and explicitly suppress Content-Length so the test
+    # exercises the missing-header path, matching ``curl -X POST`` with
+    # no ``-d``. httpx adds ``Content-Length: 0`` automatically when
+    # ``content=b""``, which would defeat the regression check.
+    def _gen():
+        # Empty generator → no chunks → no body, no Content-Length.
+        if False:
+            yield b""
+    r = client.post("/approve", content=_gen())
+    assert r.status_code == 200, r.text
+    assert r.json() == {"ok": True}
+
+
+def test_body_limit_lets_chunked_body_through_without_content_length() -> None:
+    """A ``Transfer-Encoding: chunked`` POST with a real body also gets
+    through after #489 — we deliberately traded the 411 belt-and-braces
+    for the better empty-body UX.
+
+    Consumer apps that legitimately accept chunked uploads must
+    size-cap those routes themselves (or scope the middleware off
+    them); parbaked's own routes never accept chunked input and so
+    aren't a meaningful target on this path. The route handler-side
+    body-size cap remains the load-bearing defence for genuinely
+    streamed traffic. See ``BodySizeLimitMiddleware`` docstring.
     """
     client = _app_with_body_limit()
-    # Build a raw request with no Content-Length. httpx's `content=` accepts
-    # a generator, which signals chunked transfer (no Content-Length).
+    # httpx's ``content=`` with a generator signals chunked transfer
+    # (no Content-Length emitted by the client).
     def _gen():
         yield b'{"hello": "world"}'
-    r = client.post("/echo", content=_gen(), headers={"Content-Type": "application/json"})
-    assert r.status_code == 411, r.text
-    assert "content-length" in r.text.lower()
+    r = client.post(
+        "/echo",
+        content=_gen(),
+        headers={"Content-Type": "application/json"},
+    )
+    # The route handler runs and echoes the body back. Pre-#489 this
+    # would have returned 411 before the handler saw anything.
+    assert r.status_code == 200, r.text
+    assert r.json() == {"hello": "world"}
+
+
+def test_body_limit_still_rejects_oversize_declared_length() -> None:
+    """The 413 cap is the load-bearing defence post-#489: an explicit
+    Content-Length that exceeds ``max_bytes`` still 413s, even though
+    missing Content-Length is now treated as zero. This is the
+    half-pair to the empty-body relax — agents drafting a real POST
+    with too-large body still get the explicit rejection.
+    """
+    client = _app_with_body_limit()
+    # 16KB body — httpx emits Content-Length: 16384 for a ``json=``
+    # payload, which exceeds the default 8KB cap.
+    big = "x" * (16 * 1024)
+    r = client.post("/echo", json={"blob": big})
+    assert r.status_code == 413
+    assert "too large" in r.text.lower()
 
 
 def test_signup_oversize_body_returns_413(tmp_path: Path) -> None:

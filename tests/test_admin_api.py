@@ -289,6 +289,39 @@ def test_approve_no_body_works(setup) -> None:
     assert r.status_code == 200
 
 
+def test_approve_no_content_length_works(setup) -> None:
+    """``curl -X POST`` against admin approve emits NEITHER a body nor
+    a Content-Length header — and that must not 411 (#489).
+
+    Pre-#489 the body-size middleware issued a hard 411 for any
+    body-bearing method that omitted ``Content-Length``, which caught
+    the documented ``curl -X POST -H "Authorization: Bearer $JWT"
+    .../approve`` invocation. The new contract treats missing
+    Content-Length as zero bytes and lets the route handler run.
+
+    We pass an empty generator as ``content=`` to httpx — that's the
+    only TestClient escape hatch for "send a real request with no
+    Content-Length and no body". httpx with ``json={}`` or
+    ``content=b""`` would auto-add ``Content-Length: 0`` and defeat
+    the regression.
+    """
+    client, pb = setup
+    _seed_pending(pb)
+
+    def _no_body():
+        # Empty generator → httpx sends no body and no Content-Length.
+        if False:
+            yield b""
+
+    r = client.post(
+        "/admin/api/users/alice@example.com/approve",
+        headers=_admin_headers(pb),
+        content=_no_body(),
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["ok"] is True
+
+
 def test_approve_idempotent_no_double_fire(setup) -> None:
     """Re-approve an already-active user → 200 but ``fired_hooks=[]``
     and no second welcome email lands. Mirrors the CLI / dashboard

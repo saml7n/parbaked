@@ -394,6 +394,92 @@ def test_add_model_rejects_keyword_model_name(tmp_path: Path) -> None:
     assert result["ok"] is False
 
 
+# -------------------- add_model (#484: kernel-owned reserved names) --------
+
+
+@pytest.mark.parametrize(
+    "reserved",
+    sorted(mcp._RESERVED_MODEL_NAMES),
+)
+def test_add_model_rejects_reserved_kernel_name(
+    tmp_path: Path, reserved: str
+) -> None:
+    """Every name parbaked already owns in its SQLModel registry is
+    rejected (#484). Pre-fix, ``tool_add_model(name="User", ...)``
+    silently appended a second ``class User`` to ``models.py``;
+    SQLModel's class registry then held two ``User`` classes and any
+    consumer ``import User`` resolved to whichever module loaded
+    first. Loop the full reserved set so a future kernel-owned
+    SQLModel can't fall out of the guard unnoticed.
+    """
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model(reserved, {"x": "str"})
+    assert result["ok"] is False
+    assert "reserved" in result["error"].lower()
+    # The rejection envelope must name the colliding kernel class so
+    # the agent reading the error can pick a non-clashing name. The
+    # error string is the only surface they see.
+    assert reserved in result["error"]
+    # And critically — no models.py was written. A reserved-name
+    # rejection that nevertheless dropped the class to disk would
+    # defeat the point.
+    assert not (tmp_path / "models.py").exists()
+
+
+@pytest.mark.parametrize(
+    "variant",
+    ["user", "USER", "uSer", "userstatus", "JOBRECORD", "schemaversion"],
+)
+def test_add_model_rejects_reserved_name_case_insensitive(
+    tmp_path: Path, variant: str
+) -> None:
+    """Case variants of a reserved name collide too (#484). SQLModel
+    derives ``__tablename__`` from the class name lowered, so a
+    consumer ``class user(SQLModel, ...)`` lands at
+    ``__tablename__='user'`` against the kernel's ``User`` at
+    ``'users'`` in the same SQLAlchemy registry — different tables,
+    same class-registry key, undefined ``User.query()`` resolution.
+
+    The first-letter-uppercase guard catches ``user`` and ``uSer``
+    earlier in the validator chain (they fail ``name[0].isupper()``)
+    but we still want the rejection envelope to mention the reserved
+    surface so agents learn the right error class to recover from.
+    Names like ``USER`` and ``JOBRECORD`` slip past the lowercase
+    check (all-uppercase passes ``isupper()`` on every character) and
+    need the reserved-name guard specifically.
+    """
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model(variant, {"x": "str"})
+    assert result["ok"] is False
+    # Either rejected as "must start with uppercase" (variants like
+    # ``user``/``uSer``) OR as "reserved by parbaked" (variants like
+    # ``USER``/``JOBRECORD``). Both are valid refusals; #484's whole
+    # point is that NONE of these silently succeeds.
+    assert not (tmp_path / "models.py").exists()
+
+
+def test_add_model_still_accepts_non_reserved_names(tmp_path: Path) -> None:
+    """Negative-space check: the reserved-name guard must not
+    over-reject. ``Pinboard`` and ``Note`` are common consumer model
+    names referenced in #484's discussion and AGENTS.md examples —
+    confirm both still go through.
+    """
+    (tmp_path / "parbaked.toml").write_text("")
+    for safe_name in ("Pinboard", "Note", "UserProfile", "Setting"):
+        # Each test runs in its own tmp_path via the autouse fixture;
+        # we're inside a single function so the second call would hit
+        # the duplicate-class guard from #415. Bound the check to the
+        # first call's success and the validator's pre-write rejection
+        # path on the rest by clearing models.py between iterations.
+        if (tmp_path / "models.py").exists():
+            (tmp_path / "models.py").unlink()
+        result = mcp.tool_add_model(safe_name, {"x": "str"})
+        assert result["ok"] is True, (
+            f"{safe_name!r} was over-rejected: {result.get('error')}"
+        )
+        assert result["model"] == safe_name
+
+
 def test_add_model_per_user_false_omits_user_id(tmp_path: Path) -> None:
     """#279: ``per_user=False`` scaffolds a global table — id is still
     auto-added, but the user_id foreign-key column is dropped. The

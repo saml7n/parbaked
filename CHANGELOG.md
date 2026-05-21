@@ -17,6 +17,37 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **MCP `add_model` rejects names reserved by the kernel** (#484). The
+  tool used to silently accept `name="User"` and write a `class User`
+  to the consumer's `models.py`; SQLModel metadata then held two
+  `User` classes (consumer's at `__tablename__='user'`, kernel's at
+  `'users'`) and downstream code could resolve to either. The reserved
+  set is now {User, UserStatus, SchemaVersion, AdminSigninNonce,
+  AdminRevocation, JobRecord} — case-insensitive — and `add_model`
+  returns a rejection envelope instead of writing.
+
+- **Empty-body POST to `/admin/api/*` no longer 411s** (#489). The
+  body-size middleware treated missing `Content-Length` as a hard
+  411; common `curl -X POST` without `-d ''` tripped this on
+  every admin approve / reject. Now: missing Content-Length is
+  treated as 0 (empty body); the 413 cap fires only when an
+  explicit Content-Length exceeds the configured `max_body_kb`.
+
+- **`parbaked init` prompts before deploying to fly** (#490). The
+  wizard used to run end-to-end on an already-authed flyctl session
+  with no confirmation, creating a paid volume + live deploy before
+  the operator had a chance to abort. Now: y/N prompt right before
+  `fly deploy` (default N). Non-interactive callers can pass `--yes`.
+
+- **CLI-issued welcome email respects the running dev port** (#491).
+  `parbaked users approve <email>` from the CLI sent a sign-in link
+  pointing at the default `http://localhost:8000` even when a
+  sibling `parbaked dev` was on a different port (e.g. 8907). The
+  CLI now reads `.parbaked/dev_port` and overrides `app_url` for the
+  duration of the email render, falling back to `config.app_url`
+  when no dev port file exists. Mirrors the auto-detection
+  `parbaked tunnel` does for the same file.
+
 ## [1.4.0a6] — 2026-05-21
 
 Sixth alpha on the 1.4.0 line. PM-priority correctness fixes the
