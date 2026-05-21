@@ -501,6 +501,116 @@ def test_users_show_json_missing_user_exits_nonzero_with_json_error(
     }
 
 
+# -------------------- never-booted DB friendly hint (#514) --------------------
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["users", "show", "alice@example.com"],
+        ["users", "approve", "alice@example.com"],
+        ["users", "reject", "alice@example.com"],
+        ["users", "issue-reset", "alice@example.com"],
+    ],
+)
+def test_users_subcommands_friendly_on_never_booted_db(
+    tmp_path: Path, monkeypatch, argv: list[str],
+) -> None:
+    """In-project but never-booted (no DB file or no ``users`` table)
+    → friendly hint pointing at ``parbaked dev``, not a 60-line
+    SQLAlchemy traceback. ``users list`` already had this from #500;
+    extended to the other 4 subcommands per #514."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "testapp"\n')
+    # Important: no .parbaked.json, no DB, no `parbaked dev` ever run.
+    result = runner.invoke(cli_app, argv)
+    assert result.exit_code == 1, result.output
+    assert "users table not initialized" in result.output
+    assert "parbaked dev" in result.output
+    assert "Traceback" not in result.output
+    assert "OperationalError" not in result.output
+
+
+# -------------------- --json parity with MCP (#515) --------------------
+
+
+def test_users_approve_json_envelope_matches_mcp(project_dir: Path) -> None:
+    """`parbaked users approve <email> --json` returns the same
+    envelope shape as ``tool_users_approve`` — ok / email (canonical
+    lower-cased) / status / changed. #515 closed the parity gap."""
+    result = runner.invoke(
+        cli_app,
+        ["users", "approve", "alice@example.com", "--no-email", "--json"],
+    )
+    assert result.exit_code == 0, result.output
+    # Find the JSON line in the output (rich/typer may emit other lines).
+    payload = None
+    for line in result.output.splitlines():
+        try:
+            payload = json.loads(line)
+            break
+        except (json.JSONDecodeError, ValueError):
+            continue
+    assert payload is not None, result.output
+    assert payload["ok"] is True
+    assert payload["email"] == "alice@example.com"
+    assert payload["status"] == "active"
+    assert payload["changed"] is True
+
+
+def test_users_reject_json_envelope_matches_mcp(project_dir: Path) -> None:
+    """Reject mirrors approve's envelope shape — status: rejected."""
+    result = runner.invoke(
+        cli_app,
+        ["users", "reject", "alice@example.com", "--no-email", "--json"],
+    )
+    assert result.exit_code == 0, result.output
+    payload = None
+    for line in result.output.splitlines():
+        try:
+            payload = json.loads(line)
+            break
+        except (json.JSONDecodeError, ValueError):
+            continue
+    assert payload is not None, result.output
+    assert payload["ok"] is True
+    assert payload["status"] == "rejected"
+    assert payload["changed"] is True
+
+
+def test_users_issue_reset_json_envelope_matches_mcp(project_dir: Path) -> None:
+    """issue-reset --json returns the same envelope as
+    ``tool_users_issue_reset``: ok / email / url / valid_for_hours."""
+    result = runner.invoke(
+        cli_app, ["users", "issue-reset", "alice@example.com", "--json"],
+    )
+    assert result.exit_code == 0, result.output
+    payload = None
+    for line in result.output.splitlines():
+        try:
+            payload = json.loads(line)
+            if isinstance(payload, dict) and payload.get("url"):
+                break
+        except (json.JSONDecodeError, ValueError):
+            continue
+    assert payload is not None, result.output
+    assert payload["ok"] is True
+    assert payload["email"] == "alice@example.com"
+    assert payload["url"].startswith("http")
+    assert "/auth/reset/" in payload["url"]
+    assert isinstance(payload["valid_for_hours"], int)
+
+
+def test_jobs_list_unknown_status_wording_matches_mcp(project_dir: Path) -> None:
+    """CLI `--status garbage` and MCP `tool_jobs_list(status='garbage')`
+    return textually-identical error strings (#516). Pre-fix the CLI
+    said ``unknown --status`` and MCP said ``unknown status``."""
+    result = runner.invoke(cli_app, ["jobs", "list", "--status", "garbage"])
+    assert result.exit_code == 1
+    # The exact prefix MCP uses — matched in both surfaces post-#516.
+    assert "unknown status 'garbage'" in result.output
+
+
 # -------------------- exit code on user-not-found (#334) --------------------
 #
 # Every ``parbaked users <cmd> <email>`` that prints "✗ no user with
@@ -2942,10 +3052,11 @@ def test_jobs_list_status_filter_narrows(
 
 def test_jobs_list_rejects_unknown_status(project_dir: Path) -> None:
     """`--status garbage` is rejected with a clear message naming the
-    allowed values — not a silent empty filter."""
+    allowed values — not a silent empty filter. Wording matches the
+    MCP ``tool_jobs_list`` envelope for parity (#516)."""
     result = runner.invoke(cli_app, ["jobs", "list", "--status", "garbage"])
     assert result.exit_code == 1
-    assert "unknown --status" in result.output
+    assert "unknown status" in result.output  # #516 alignment with MCP
     assert "pending" in result.output
     assert "cancelled" in result.output
 
