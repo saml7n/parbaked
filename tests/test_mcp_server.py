@@ -826,6 +826,321 @@ def test_add_model_refused_duplicate_leaves_loadable_file(tmp_path: Path) -> Non
     assert hasattr(loaded, "Note")
 
 
+# -------------------- add_model (#522: reserved auto-generated field names) ---
+
+
+@pytest.mark.parametrize("reserved_field", ["id", "user_id"])
+def test_add_model_rejects_reserved_auto_field_per_user(
+    tmp_path: Path, reserved_field: str
+) -> None:
+    """#522: ``tool_add_model`` always auto-generates ``id`` (primary
+    key) and ``user_id`` (foreign key to ``users.id``, when per_user is
+    True). A consumer-supplied field with the same name slipped past
+    the isidentifier check pre-fix; Python's "last definition wins"
+    silently overrode the primary-key / foreign-key column with the
+    consumer's type. Reject both per_user-table reserved field names."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {reserved_field: "str"})
+    assert result["ok"] is False
+    assert reserved_field in result["error"]
+    assert "reserved" in result["error"].lower()
+    # File on disk must not have been written — a rejection that still
+    # wrote the broken class would defeat the point of the guard.
+    assert not (tmp_path / "models.py").exists()
+
+
+def test_add_model_rejects_id_on_global_table(tmp_path: Path) -> None:
+    """The ``id`` primary key is auto-generated for both per_user=True
+    and per_user=False tables — global-table callers can't shadow it
+    either (#522)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model(
+        "FeatureFlag", {"id": "str"}, per_user=False
+    )
+    assert result["ok"] is False
+    assert "id" in result["error"]
+    assert not (tmp_path / "models.py").exists()
+
+
+def test_add_model_allows_user_id_on_global_table(tmp_path: Path) -> None:
+    """A global table never auto-generates ``user_id`` — rejecting it
+    there would be a false positive. A consumer doing ``add_model(...,
+    per_user=False, fields={"user_id": "UUID"})`` is intentionally
+    defining their own column and the tool must let them through
+    (#522)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model(
+        "AuditLog", {"user_id": "UUID"}, per_user=False
+    )
+    assert result["ok"] is True
+    body = Path(result["file"]).read_text()
+    assert "user_id: UUID" in body
+
+
+def test_add_model_rejects_combined_reserved_fields(tmp_path: Path) -> None:
+    """Mixing a reserved field name with valid fields still rejects —
+    the error must name the offending field so the agent knows which
+    one to drop (#522)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model(
+        "Thing", {"id": "int", "body": "str"}
+    )
+    assert result["ok"] is False
+    assert "id" in result["error"]
+    assert not (tmp_path / "models.py").exists()
+
+
+def test_add_model_accepts_non_reserved_field_names(tmp_path: Path) -> None:
+    """Negative-space check: the #522 guard must not over-reject.
+    ``name``, ``body``, ``label`` are common consumer column names and
+    must all go through."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {"name": "str"})
+    assert result["ok"] is True
+    body = Path(result["file"]).read_text()
+    assert "name: str" in body
+
+
+# -------------------- add_model (#523: Pydantic-reserved field names) --------
+
+
+@pytest.mark.parametrize(
+    "reserved_field",
+    sorted(mcp._PYDANTIC_RESERVED_FIELD_NAMES),
+)
+def test_add_model_rejects_pydantic_reserved_field_name(
+    tmp_path: Path, reserved_field: str
+) -> None:
+    """#523: Pydantic v2 reserves ``model_config`` / ``model_fields`` /
+    etc. on every BaseModel subclass — SQLModel inherits from BaseModel
+    so a column named ``model_config`` collides at class-construction
+    time with ``PydanticUserError``. The isidentifier check let these
+    through pre-fix. Every name in the Pydantic-reserved set must
+    reject with the structured error AND leave models.py unwritten."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {reserved_field: "str"})
+    assert result["ok"] is False
+    assert reserved_field in result["error"]
+    assert "Pydantic" in result["error"] or "pydantic" in result["error"]
+    assert not (tmp_path / "models.py").exists()
+
+
+def test_add_model_accepts_non_reserved_pydantic_like_field_name(
+    tmp_path: Path,
+) -> None:
+    """``config`` (without the ``model_`` prefix) is NOT Pydantic-
+    reserved — the guard must stay narrow and only fire on the actual
+    ``model_*`` collisions, not on every name that vaguely resembles a
+    Pydantic concept (#523)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {"config": "str"})
+    assert result["ok"] is True
+    body = Path(result["file"]).read_text()
+    assert "config: str" in body
+
+
+# -------------------- add_model (#524: type names auto-importable) -----------
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    ["str", "int", "float", "bool", "bytes", "list", "dict", "tuple", "set"],
+)
+def test_add_model_accepts_builtin_type_annotation(
+    tmp_path: Path, annotation: str
+) -> None:
+    """#524 positive control: every Python built-in annotation type
+    parbaked claims to support must pass the validator. Bare container
+    types (``list``, ``dict``, etc.) still aren't usable SQLModel
+    columns at runtime — SQLAlchemy rejects them with "no matching
+    SQLAlchemy type" — but that's a separate constraint downstream of
+    parbaked's auto-import check. parbaked's job here is "the
+    rendered models.py won't crash with NameError"; SQLAlchemy column
+    inference is the consumer's problem (and well-served by
+    parameterising the container, ``list[str]`` etc.)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {"x": annotation})
+    assert result["ok"] is True, f"{annotation!r} was over-rejected: {result.get('error')}"
+    body = Path(result["file"]).read_text()
+    assert f"x: {annotation}" in body
+    # All built-in names resolve at module scope without an import,
+    # so the rendered ``models.py`` references them safely (the
+    # NameError class of #524 is what we're guarding against). We
+    # don't load-import here because the bare-container types fail at
+    # the SQLAlchemy layer downstream, which is a separate concern.
+
+
+def test_add_model_accepts_datetime_and_auto_imports_it(tmp_path: Path) -> None:
+    """#524: a ``datetime`` annotation used to write ``when: datetime``
+    without a ``from datetime import datetime`` import — the next
+    reload crashed with ``NameError``. The fix adds the import on
+    demand."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {"when": "datetime"})
+    assert result["ok"] is True
+    body = Path(result["file"]).read_text()
+    assert "from datetime import datetime" in body
+    assert "when: datetime" in body
+    # And the file actually imports — string-checking the import
+    # statement alone isn't enough, the rendered class body has to
+    # resolve at module scope.
+    loaded = _load_models_module(Path(result["file"]))
+    assert not isinstance(loaded, Exception), (
+        f"models.py failed to import: {loaded!r}\n--- file ---\n{body}"
+    )
+
+
+def test_add_model_accepts_uuid_annotation(tmp_path: Path) -> None:
+    """``UUID`` is already imported by the per_user=True template; a
+    consumer using it in their own column annotation must still get
+    the file to import cleanly (#524)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {"linked": "UUID"})
+    assert result["ok"] is True
+    loaded = _load_models_module(Path(result["file"]))
+    assert not isinstance(loaded, Exception), (
+        f"models.py failed to import: {loaded!r}"
+    )
+
+
+def test_add_model_accepts_parameterised_builtin_annotations(tmp_path: Path) -> None:
+    """Subscripts like ``list[str]`` / ``dict[str, int]`` are still
+    built-ins — both the outer container and the parameters resolve
+    against the auto-importable set, so the validator goes through
+    (#524). SQLAlchemy's column inference still requires a JSON
+    wrapper at runtime for container types, but that's a downstream
+    concern; this test pins the validator surface, not the SQLAlchemy
+    column-type derivation."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model(
+        "Thing", {"tags": "list[str]", "meta": "dict[str, int]"}
+    )
+    assert result["ok"] is True
+    body = Path(result["file"]).read_text()
+    assert "tags: list[str]" in body
+    assert "meta: dict[str, int]" in body
+
+
+def test_add_model_rejects_decimal_annotation(tmp_path: Path) -> None:
+    """#524: ``Decimal`` is a real Python type but not in parbaked's
+    auto-imported set. The tool must reject rather than write a
+    NameError-on-import models.py. The error must point the agent at
+    the supported set so they can pick an alternative or hand-edit."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {"amount": "Decimal"})
+    assert result["ok"] is False
+    assert "Decimal" in result["error"]
+    assert "auto-imported set" in result["error"]
+    assert not (tmp_path / "models.py").exists()
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    ["Path", "date", "time", "Optional", "List"],
+)
+def test_add_model_rejects_other_unsupported_types(
+    tmp_path: Path, annotation: str
+) -> None:
+    """Same family as the Decimal case — every common stdlib type
+    outside parbaked's auto-imported set must reject explicitly
+    rather than write a crashing models.py (#524)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {"x": annotation})
+    assert result["ok"] is False
+    assert annotation in result["error"]
+    assert not (tmp_path / "models.py").exists()
+
+
+# -------------------- add_model (#531: case-insensitive table collision) ------
+
+
+def test_add_model_rejects_case_only_table_collision(tmp_path: Path) -> None:
+    """#531: SQLModel derives ``__tablename__`` from the class name
+    lowercased — ``Thing`` and ``THING`` resolve to the same table
+    ``thing`` and SQLAlchemy's MetaData rejects the second
+    registration. The pre-fix exact-case duplicate check let the
+    second call through with ``ok: true``; the next ``parbaked dev``
+    boot crashed with ``InvalidRequestError: Table 'thing' is already
+    defined``. The case-folded check must catch this on the second
+    call."""
+    (tmp_path / "parbaked.toml").write_text("")
+    first = mcp.tool_add_model(name="Thing", fields={"name": "str"})
+    assert first["ok"] is True
+    second = mcp.tool_add_model(name="THING", fields={"name": "str"})
+    assert second["ok"] is False
+    assert "THING" in second["error"]
+    assert "Thing" in second["error"]
+    assert "case-insensitive" in second["error"]
+    # And the existing class was not augmented or replaced — only one
+    # class block exists in the file.
+    body = Path(first["file"]).read_text()
+    assert body.count("class Thing(SQLModel, table=True):") == 1
+    assert "class THING(SQLModel, table=True):" not in body
+
+
+@pytest.mark.parametrize(
+    "first_name,second_name",
+    [
+        ("Thing", "THING"),
+        ("Note", "NOTE"),
+        ("Item", "ITEM"),
+    ],
+)
+def test_add_model_rejects_case_variants_of_existing_class(
+    tmp_path: Path, first_name: str, second_name: str
+) -> None:
+    """Every case variant of an existing class name collides at
+    SQLAlchemy's MetaData layer — confirm the guard catches the
+    uppercase-vs-initial-cap family. Lowercase variants
+    (``thing``, ``tHiNg``) fall out earlier on the existing
+    must-start-with-uppercase identifier check, so they never reach
+    this guard — that's covered separately by the case-validator
+    tests (#531)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    first = mcp.tool_add_model(name=first_name, fields={"name": "str"})
+    assert first["ok"] is True
+    second = mcp.tool_add_model(name=second_name, fields={"name": "str"})
+    assert second["ok"] is False
+    assert "case-insensitive" in second["error"]
+
+
+def test_add_model_distinct_class_names_both_succeed_under_case_check(
+    tmp_path: Path,
+) -> None:
+    """The #531 case-fold check must not over-match — ``Thing`` and
+    ``Note`` lowercase to different table names, both must go through
+    and produce a file that imports cleanly."""
+    (tmp_path / "parbaked.toml").write_text("")
+    first = mcp.tool_add_model(name="Thing", fields={"name": "str"})
+    assert first["ok"] is True
+    second = mcp.tool_add_model(name="Note", fields={"body": "str"})
+    assert second["ok"] is True
+    body = Path(second["file"]).read_text()
+    assert "class Thing(SQLModel, table=True):" in body
+    assert "class Note(SQLModel, table=True):" in body
+    loaded = _load_models_module(Path(second["file"]))
+    assert not isinstance(loaded, Exception), (
+        f"models.py failed to import: {loaded!r}"
+    )
+
+
+def test_add_model_exact_case_duplicate_still_uses_existing_error(
+    tmp_path: Path,
+) -> None:
+    """#531 layered onto #415: an exact-case re-add (``Thing`` →
+    ``Thing``) should keep returning the original "already defines"
+    wording rather than the new case-insensitive message. The agent
+    iterating on the same name expects the same error envelope they
+    saw pre-#531."""
+    (tmp_path / "parbaked.toml").write_text("")
+    first = mcp.tool_add_model(name="Thing", fields={"name": "str"})
+    assert first["ok"] is True
+    second = mcp.tool_add_model(name="Thing", fields={"name": "str"})
+    assert second["ok"] is False
+    assert "already defines" in second["error"]
+    assert "Thing" in second["error"]
+
+
 # -------------------- users_list / users_approve --------------------
 
 
