@@ -2081,6 +2081,170 @@ def test_users_issue_reset_uses_dev_port_file_when_set(
     assert "PARBAKED_APP_URL" not in combined
 
 
+def _seed_pending_verified_user(tmp_path: Path, email: str) -> None:
+    """Plant a ``pending+verified`` user directly via the DB so the
+    test doesn't have to drive the signup → verify URL extraction
+    (which depends on the test's email mode and is brittle when the
+    test fiddles with ``PARBAKED_APP_URL`` / ``PARBAKED_ADMIN_EMAIL``).
+    Approve-from-CLI only needs a row in the right state.
+    """
+    from datetime import UTC, datetime
+
+    from sqlalchemy import create_engine
+    from sqlmodel import Session
+
+    from parbaked.auth.models import User, UserStatus
+
+    # Boot a Parbaked instance once so the schema exists; we then
+    # write the row directly and let the CLI flip it.
+    app = FastAPI()
+    Parbaked(
+        app,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="x",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    engine = create_engine(f"sqlite:///{tmp_path / 'pb.db'}")
+    with Session(engine) as s:
+        u = User(
+            email=email,
+            name="X",
+            password_hash="hashed",
+            status=UserStatus.pending,
+            email_verified_at=datetime.now(UTC),
+        )
+        s.add(u)
+        s.commit()
+
+
+def test_users_approve_welcome_email_uses_dev_port_file(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``parbaked users approve`` from the CLI must respect the
+    running ``parbaked dev`` port (#491). Pre-fix, the welcome
+    email's "sign in" link was minted from ``config.app_url`` —
+    which defaults to ``http://localhost:8000`` — even when a
+    sibling ``parbaked dev`` was bound to a different port (8907 in
+    the tester's repro). Approving from the CLI then mailed a link
+    that hit connection-refused.
+
+    In-process emails get this right because the FastAPI route
+    handler threads ``request.base_url`` into the template; the CLI
+    runs outside any request, so we read ``.parbaked/dev_port``
+    (same file ``parbaked tunnel`` and ``parbaked users
+    issue-reset`` already consult) and substitute its port into the
+    rendered URL.
+    """
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    # Strip any inherited PARBAKED_APP_URL so the resolution chain
+    # actually exercises the dev-port branch — an explicit env var
+    # wins per the resolved_localhost_base_url precedence.
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+
+    _project_with_secrets(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    _seed_pending_verified_user(tmp_path, "foo@example.com")
+
+    # The running dev server is on 8907 in the tester's repro.
+    _seed_dev_port_file(tmp_path, 8907)
+
+    # Monkeypatch the email transport on the CLI side so we can
+    # capture the rendered welcome message. ``make_email_transport``
+    # is the boundary the CLI's ``approve`` command crosses to get
+    # the transport — replacing it here lets us assert on the
+    # message body without standing up Resend.
+    captured: list = []
+
+    class _Capture:
+        def send(self, message) -> None:
+            captured.append(message)
+
+    import parbaked.cli.users as users_mod
+
+    monkeypatch.setattr(
+        users_mod, "make_email_transport", lambda config: _Capture()
+    )
+
+    result = runner.invoke(cli_app, ["users", "approve", "foo@example.com"])
+    assert result.exit_code == 0, result.output
+    assert "approved foo@example.com" in result.output
+    assert len(captured) == 1, f"expected one welcome email, got {captured!r}"
+
+    # The captured message must reference the dev port, NOT the
+    # default :8000. The template builds a "sign in" anchor using
+    # ``config.app_url`` + ``config.login_path``; both the HTML and
+    # text parts carry the URL.
+    message = captured[0]
+    body = (message.body or "") + (message.html or "")
+    assert "localhost:8907" in body, (
+        f"welcome email URL missed dev_port file (#491):\n{body}"
+    )
+    assert "localhost:8000" not in body, (
+        f"welcome email still pointing at default :8000 — #491 regressed:\n{body}"
+    )
+
+
+def test_users_approve_welcome_email_falls_back_to_config_app_url(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """No ``.parbaked/dev_port`` file (no sibling ``parbaked dev``
+    running) → the welcome email URL falls back to
+    ``config.app_url`` as the pre-#491 behaviour. The fix must not
+    regress the dashboard-only / production paths that legitimately
+    rely on the configured ``app_url``.
+    """
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+
+    _project_with_secrets(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+    # Explicit app_url — wins over any dev-port detection per the
+    # documented precedence chain.
+    monkeypatch.setenv("PARBAKED_APP_URL", "https://prod.example.com")
+
+    _seed_pending_verified_user(tmp_path, "bar@example.com")
+    assert not (tmp_path / ".parbaked" / "dev_port").exists()
+
+    captured: list = []
+
+    class _Capture:
+        def send(self, message) -> None:
+            captured.append(message)
+
+    import parbaked.cli.users as users_mod
+
+    monkeypatch.setattr(
+        users_mod, "make_email_transport", lambda config: _Capture()
+    )
+
+    result = runner.invoke(cli_app, ["users", "approve", "bar@example.com"])
+    assert result.exit_code == 0, result.output
+    assert len(captured) == 1
+
+    message = captured[0]
+    body = (message.body or "") + (message.html or "")
+    # Explicit env var beats any auto-detection — see
+    # ``resolved_localhost_base_url`` precedence rule 1.
+    assert "prod.example.com" in body, (
+        f"welcome email lost the configured app_url:\n{body}"
+    )
+
+
 def test_dev_writes_and_removes_dev_port_file(tmp_path: Path, monkeypatch) -> None:
     """``parbaked dev`` writes ``.parbaked/dev_port`` before exec'ing
     uvicorn and removes it on exit. The file content is ``<pid>\\n<port>``.

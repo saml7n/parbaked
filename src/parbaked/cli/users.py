@@ -224,7 +224,40 @@ def approve(
     ),
 ) -> None:
     """Flip a user to active. Sends them the welcome email by default."""
+    from parbaked.cli.ops import resolved_localhost_base_url
+
     config = load_config()
+    # CLI-issued welcome email URL must match what a sibling
+    # ``parbaked dev`` is bound to (#491). In-process emails get this
+    # for free — the auth/admin route handlers thread the live
+    # ``request.base_url`` into the template — but the CLI runs
+    # outside any FastAPI request, so without this override the
+    # ``config.app_url`` default of ``http://localhost:8000`` lands
+    # in the welcome email body. The user clicks "sign in" and hits
+    # connection-refused if the dev server is on a different port
+    # (e.g. 8907). ``resolved_localhost_base_url`` walks the same
+    # precedence chain ``parbaked tunnel`` and
+    # ``parbaked users issue-reset`` already use:
+    #
+    #   1. explicit ``PARBAKED_APP_URL`` env / ``.env`` /
+    #      ``parbaked.toml`` — never override; the operator's been
+    #      explicit somewhere parbaked respects.
+    #   2. ``.parbaked/dev_port`` written by a running
+    #      ``parbaked dev`` — substitute its actual port into the
+    #      localhost URL.
+    #   3. ``config.app_url`` default — the pre-#491 behaviour.
+    #
+    # We mutate ``config.app_url`` in place rather than threading a
+    # URL parameter through ``approve_user`` because the latter
+    # builds the login URL deep in the service layer
+    # (``f"{config.app_url.rstrip('/')}{config.login_path}"``) and
+    # every other URL-minting path (verify, password-reset, admin
+    # signin) shares that same idiom. Mutating the config here keeps
+    # the service layer untouched and the override scoped to this
+    # single command invocation — the CLI process exits right after,
+    # so there's no risk of bleeding the override into a long-lived
+    # ``config`` reused across requests.
+    config.app_url = resolved_localhost_base_url(config)
     transport = make_email_transport(config)
     session = next(open_session())
     user = _find_user(session, email)
@@ -321,7 +354,21 @@ def reject(
     no_email: bool = typer.Option(False, "--no-email", help="Skip the rejection email"),
 ) -> None:
     """Flip a user to rejected."""
+    from parbaked.cli.ops import resolved_localhost_base_url
+
     config = load_config()
+    # Same dev-port-aware app_url override the ``approve`` command
+    # applies (#491). The rejection email is the other CLI-issued
+    # transactional mail that the tester's report flagged could
+    # diverge from in-process emails on a non-default dev port.
+    # Even though the rejection template doesn't currently include a
+    # "sign in" link, the templates.user_rejected helper still
+    # passes ``config`` (and therefore ``config.app_url``) through,
+    # and any future addition of a self-service URL there would
+    # silently regress the same fix unless we set the override at
+    # the same boundary on both surfaces. Cheap to apply
+    # symmetrically; bug-prone to apply on approve only.
+    config.app_url = resolved_localhost_base_url(config)
     transport = make_email_transport(config)
     session = next(open_session())
     user = _find_user(session, email)

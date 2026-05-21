@@ -483,6 +483,56 @@ def _step_push_secrets(app_name: str) -> None:
         _persist_generated_secrets(pj, stored, freshly_generated)
 
 
+def _confirm_deploy(app_name: str, *, yes: bool) -> bool:
+    """Prompt the operator before running ``fly deploy`` (#490).
+
+    Returns ``True`` if the deploy should proceed, ``False`` to abort.
+    ``yes=True`` skips the prompt and returns ``True`` — that's the
+    non-interactive escape hatch for CI, ``parbaked new --deploy``,
+    and agent automations that have explicit user consent on a
+    different surface.
+
+    Why this exists: pre-#490, ``parbaked init`` ran end-to-end on an
+    already-authed flyctl session with no confirmation, creating a
+    paid fly app + volume + live deploy before the operator had a
+    chance to abort. The tester filed it as a stable-blocker after a
+    fresh-scaffold inspection (``parbaked init`` to "see what the
+    wizard does") left an orphan paid app behind that
+    ``parbaked destroy`` then refused to clean up under the
+    auto-mode-classifier guard. The prompt fires AFTER the
+    irreversible-but-free steps (claim app name, push secrets) and
+    BEFORE the spend-money step (``fly deploy`` triggers the
+    docker-build → volume-create → machine-launch chain).
+
+    The full ``https://<app>.fly.dev`` URL is printed BEFORE the
+    prompt so an operator who hits Ctrl-C late at least knows what
+    they're aborting (the post-deploy banner used to be the first
+    place the URL appeared, which was too late). Same Panel border
+    style as ``_print_post_deploy_banner`` for visual continuity.
+    """
+    from rich.panel import Panel
+
+    url = f"https://{app_name}.fly.dev"
+    body = (
+        f"  fly app:  [cyan]{app_name}[/cyan]\n"
+        f"  URL:      [cyan]{url}[/cyan]"
+    )
+    console.print("")
+    console.print(Panel(body, title="Ready to deploy", border_style="yellow"))
+    if yes:
+        info("--yes set; skipping confirmation prompt.")
+        return True
+    # Default N — the spend-money action requires explicit consent.
+    # ``typer.confirm`` writes the prompt to stderr; the False default
+    # matches the issue's "[y/N]" UX contract. Tests monkeypatch
+    # ``typer.confirm`` to stub the answer without driving stdin.
+    return typer.confirm(
+        "Deploy to fly.io now? This will create a paid volume "
+        "and launch the app.",
+        default=False,
+    )
+
+
 def _step_deploy(app_name: str) -> None:
     """Hand off to the regular `parbaked deploy` code path."""
     info("Deploying… (this can take a couple of minutes)")
@@ -521,11 +571,30 @@ def run_wizard(
     app_name: str,
     *,
     open_browser: bool = False,
+    yes: bool = False,
 ) -> None:
     """Drive the full first-run flow. Caches state on success.
 
     Raises ``typer.Exit`` with a non-zero code on any failure step;
     the calling CLI command should propagate that exit code.
+
+    ``yes=True`` skips the pre-deploy confirmation prompt (#490). The
+    flag is the documented non-interactive escape hatch — CI runs,
+    ``parbaked new --deploy``, and agent automations that have
+    explicit user consent on a different surface pass it through. By
+    default the prompt is shown with default N: pre-#490, an
+    already-authed flyctl session would run end-to-end without any
+    pause, creating a paid fly app + volume + live deploy before the
+    operator could abort.
+
+    The confirmation runs AFTER the irreversible-but-free wizard
+    steps (claim app name, push secrets) and BEFORE
+    ``_step_deploy``, which kicks off the docker build, volume
+    create, and machine launch chain that actually spends money.
+    The ``fly_app_name`` state is persisted up front so that an
+    operator who declines the deploy and later runs
+    ``parbaked deploy`` lands on the same fly app — no re-rolling
+    the random suffix.
     """
     info("Setting up your first fly.io deploy…")
     info("")
@@ -542,7 +611,27 @@ def run_wizard(
     # and ``fly deploy`` targets a non-existent app. See PR #127
     # discussion. ``first_deploy_at`` is set only on success below so
     # ``already_onboarded()`` doesn't lie about a failed first run.
+    #
+    # We also persist BEFORE the confirmation prompt so an operator
+    # who declines the deploy can come back later with
+    # ``parbaked deploy`` and land on the already-claimed app —
+    # ``already_onboarded()`` returns True once ``fly_app_name`` is
+    # cached, regardless of whether the deploy itself ran.
     _save_state({"fly_app_name": app_name})
+
+    if not _confirm_deploy(app_name, yes=yes):
+        # Operator declined. Exit cleanly (status 0) with a pointer
+        # at the resume command — the fly app name and secrets are
+        # already in place, so ``parbaked deploy`` is a one-shot from
+        # here. Match the success-banner Panel shape so the abort
+        # path doesn't feel like an error.
+        info("")
+        info(
+            "Skipped fly deploy. The fly app name and secrets are "
+            "already in place — when you're ready, run "
+            "`parbaked deploy`."
+        )
+        raise typer.Exit(0)
 
     _step_deploy(app_name)
 
