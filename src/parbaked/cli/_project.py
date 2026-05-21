@@ -18,6 +18,7 @@ re-run from the project root, not ``parbaked status``.
 from __future__ import annotations
 
 import json as _json
+import sys as _sys
 from pathlib import Path
 
 import typer
@@ -36,10 +37,15 @@ def require_in_project(cmd_name: str, *, as_json: bool = False) -> None:
     regardless of which subcommand they actually typed (#499).
 
     ``as_json=True`` emits the same ``{"ok": false, "error": "..."}``
-    envelope the MCP tool surface returns, to stdout — matching the
-    in-project ``--json`` failure path of every other CLI command and
-    keeping the CLI / MCP envelope contract byte-for-byte
-    interchangeable.
+    envelope the MCP tool surface returns. **The envelope goes to
+    STDERR, not stdout**, matching the documented
+    ``parbaked users show --json`` / ``parbaked status --json``
+    contract: stdout stays empty so a downstream ``| jq`` pipeline
+    doesn't accidentally parse an error envelope as if it were the
+    success envelope it was expecting. Pre-#510 review the helper
+    wrote to stdout, silently regressing that contract; the tester
+    caught it before merge. The dual-stream split is the same shape
+    every error path of every project-scoped CLI command follows.
     """
     if Path("parbaked.toml").exists():
         return
@@ -47,7 +53,7 @@ def require_in_project(cmd_name: str, *, as_json: bool = False) -> None:
         f"No parbaked.toml found. Run `parbaked {cmd_name}` at your project root."
     )
     if as_json:
-        print(_json.dumps({"ok": False, "error": msg}))
+        print(_json.dumps({"ok": False, "error": msg}), file=_sys.stderr)
         raise typer.Exit(1)
     error(msg)
     raise typer.Exit(1)

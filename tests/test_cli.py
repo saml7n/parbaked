@@ -124,6 +124,67 @@ def test_users_list_outside_project_json_emits_clean_envelope(
     }
 
 
+@pytest.mark.parametrize(
+    "argv,cmd_name",
+    [
+        (["users", "show", "alice@example.com", "--json"], "users show"),
+        (["users", "list", "--json"], "users list"),
+        (["jobs", "list", "--json"], "jobs list"),
+        (["jobs", "retry", "1", "--json"], "jobs retry"),
+        (["jobs", "cancel", "1", "--json"], "jobs cancel"),
+        (["jobs", "purge", "--json"], "jobs purge"),
+    ],
+)
+def test_outside_project_json_envelope_goes_to_stderr_not_stdout(
+    tmp_path: Path, monkeypatch, argv: list[str], cmd_name: str,
+) -> None:
+    """The outside-project `--json` error envelope must land on STDERR,
+    not stdout. The documented `users show --json` contract (and every
+    other `--json` flag on the CLI surface) keeps stdout clean so a
+    downstream ``| jq`` pipeline doesn't accidentally parse the error
+    envelope as if it were the success envelope it was expecting.
+
+    Pre-#510-review the `_project.require_in_project` helper wrote
+    the envelope to stdout, silently regressing the contract. Caught
+    by the tester (B2 finding on PR #510). This test parametrises
+    every helper-routed `--json` subcommand to lock the contract
+    against future drift."""
+    monkeypatch.chdir(tmp_path)
+    # Click 8.2+ always keeps stdout/stderr separate on
+    # ``Result``; ``result.stdout`` and ``result.stderr`` are
+    # independent attributes regardless of any mix_stderr setting.
+    result = runner.invoke(cli_app, argv)
+    assert result.exit_code == 1
+    # stdout must be empty so `| jq` doesn't see the error envelope.
+    assert result.stdout == "", (
+        f"expected empty stdout for outside-project {argv!r} error envelope, "
+        f"got: {result.stdout!r}"
+    )
+    payload = json.loads(result.stderr.strip().split("\n")[-1])
+    assert payload == {
+        "ok": False,
+        "error": f"No parbaked.toml found. Run `parbaked {cmd_name}` at your project root.",
+    }
+
+
+def test_eject_outside_project_uses_standard_guard_wording(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Pre-#510-review, `parbaked eject` used its own custom guard
+    message ("eject must run at the project root") — different
+    phrasing from every other project-scoped command. #499's
+    centralisation was supposed to collapse the drift; eject was
+    missed. Now it routes through the shared helper, so the message
+    follows the standard "Run `parbaked eject` at your project root"
+    shape that every other guarded command uses."""
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(cli_app, ["eject", "--output", str(tmp_path / "out")])
+    assert result.exit_code == 1, result.output
+    assert "Run `parbaked eject` at your project root" in result.output
+    # The old drifted phrasing must be gone.
+    assert "eject must run at the project root" not in result.output
+
+
 # -------------------- users <sub> outside-project — #498 + #499 --------------------
 
 
