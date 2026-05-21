@@ -11,6 +11,25 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Added
 
+### Changed
+
+### Security
+
+### Fixed
+
+## [1.4.0a5] — 2026-05-21
+
+Fifth alpha on the 1.4.0 line. Closes out the durable job queue feature
+arc (#308): a3 shipped the foundation (#445), a4 shipped scheduling +
+operator surface (#446), and a5 (this release) ships the
+production-readiness layer — per-function retry config + idempotency
+keys. This is the **last alpha before 1.4.0 stable** — the next
+release on this line will be 1.4.0 (or a1.4.0a6 if any correctness
+follow-ups from the tester review land in time, currently filed as
+#474 / #475 / #476).
+
+### Added
+
 - **Durable job queue — per-function tuning + idempotency** (#308 part 3 / #447):
   the last queue piece before 1.4.0 stable. `@register` now accepts
   `max_attempts`, `backoff` (exponential/linear/fixed), `backoff_base`,
