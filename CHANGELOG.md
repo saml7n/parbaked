@@ -17,6 +17,22 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+## [1.4.0a8] — 2026-05-21
+
+Eighth alpha on the 1.4.0 line. Bundles the 12 bugs the tester's
+exhaustive regression filed against the v1.4.0a7 wheel: 1 a7 fix that
+regressed (#508 — dev-port liveness, re-fixed via port-check instead
+of pid-check) + 4 CLI guard expansion / wording issues (#498, #499,
+#500, #501) + 2 correctness (#503 PRAGMA foreign_keys, #504 eject
+covers `_parbaked_jobs`) + 5 polish (#497 MCP `tool_jobs_list
+--status` parity, #502 eject error wording, #505 `JobRecord.__repr__`,
+#506 `--older-than` accepts s/m, #507 `add_model` reservation check
+order). After this, the 1.4.0 stable gate clears from the tester
+surface. Final go is the PM/user call per the alphas-only
+autonomous-loop rule.
+
+### Fixed
+
 - **CLI welcome / rejection email URLs correctly track the running
   dev port — for real this time** (#508, regression-fix of the a7
   close of #491). The a7 fix used `os.kill(pid, 0)` to verify the
