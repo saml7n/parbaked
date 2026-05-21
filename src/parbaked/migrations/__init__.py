@@ -26,6 +26,7 @@ from parbaked.migrations._002_is_admin import up as _002
 from parbaked.migrations._003_email_lowercase import up as _003
 from parbaked.migrations._004_admin_signin_nonce import up as _004
 from parbaked.migrations._005_admin_revocations import up as _005
+from parbaked.migrations._006_jobs import up as _006
 from parbaked.migrations._runner import LATEST_VERSION, apply_migrations
 
 # Index in the list = migration version number.
@@ -51,6 +52,14 @@ from parbaked.migrations._runner import LATEST_VERSION, apply_migrations
 # logout handler — persisting the revocation set so a parbaked restart
 # can't silently un-revoke a previously-logged-out cookie. See the
 # model docstring and ``parbaked.admin._is_revoked`` / ``_revoke_jti``.
-MIGRATIONS = [_001, _002, _003, _004, _005]
+#
+# ``_006`` (added for #308 part 1 / #445) creates the ``_parbaked_jobs``
+# table backing the durable + retrying job queue. The table holds one
+# row per enqueued unit of work; the in-process worker started by
+# ``create_app()`` polls it on a 2s cadence, retries failed jobs up to
+# 3 times with exponential backoff, and survives a process restart.
+# See :class:`parbaked.queue.JobRecord` for the model and
+# :class:`parbaked.queue.JobWorker` for the polling loop.
+MIGRATIONS = [_001, _002, _003, _004, _005, _006]
 
 __all__ = ["MIGRATIONS", "LATEST_VERSION", "apply_migrations"]

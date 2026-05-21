@@ -12,6 +12,17 @@ session against parbaked's database — use it in consumer routes that
 read or write tables. ``ParbakedConfig`` is the pydantic-settings
 object that reads ``parbaked.toml`` + ``PARBAKED_*`` env vars.
 
+Two submodules document an importable surface alongside the top-level
+re-exports:
+
+- ``parbaked.eject`` — off-boarding archive producer. ``parbaked
+  eject`` is the CLI wrapper; ``from parbaked.eject import eject``
+  is the Python entry point.
+- ``parbaked.queue`` — durable + retrying background job queue
+  (#308 part 1 / #445). ``from parbaked.queue import register,
+  enqueue`` is the consumer surface; the worker is started by
+  ``create_app()`` when any function has been registered.
+
 There is no embed mode. Existing FastAPI apps adopt the parbaked
 shape (routes in ``routes/``, models in ``models.py``, config in
 ``parbaked.toml``) — see the migration guide in the README.
@@ -71,4 +82,5 @@ __all__ = [
 __test_api__ = (
     "parbaked.app.Parbaked",
     "parbaked.auth.models.SchemaVersion",
+    "parbaked.queue.JobRecord",
 )

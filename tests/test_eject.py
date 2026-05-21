@@ -361,6 +361,7 @@ def test_parbaked_owned_tables_is_frozenset_with_known_members() -> None:
     assert "_parbaked_schema_version" in _PARBAKED_OWNED_TABLES
     assert "_parbaked_admin_signin_nonce" in _PARBAKED_OWNED_TABLES
     assert "_parbaked_admin_revocations" in _PARBAKED_OWNED_TABLES
+    assert "_parbaked_jobs" in _PARBAKED_OWNED_TABLES
 
 
 def test_eject_exports_consumer_table_rows_and_schema(tmp_path: Path) -> None:

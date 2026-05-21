@@ -32,6 +32,7 @@ _PARBAKED_TABLES = {
     "_parbaked_schema_version",
     "_parbaked_admin_signin_nonce",
     "_parbaked_admin_revocations",
+    "_parbaked_jobs",
 }
 
 

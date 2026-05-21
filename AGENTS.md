@@ -53,7 +53,19 @@ That mounts at `/profile/`. The path-to-prefix rule: `routes/api/users.py` → `
 
 ## Background work
 
-parbaked routes can take `background_tasks: BackgroundTasks` and queue post-response side effects (email sends, audit follow-ups, sub-second housekeeping). They run AFTER the response is sent but BEFORE the request worker is free for the next request — suitable for fire-and-forget that finishes in well under a second. For anything slower (third-party API calls with retries, scheduled jobs, cross-request fan-out): eject — parbaked stays single-instance and intentionally doesn't ship a persistent job queue.
+parbaked ships two background-work primitives. Pick by the question
+"does this job *have* to complete?"
+
+| | `BackgroundTasks` (FastAPI) | `parbaked.queue` (durable) |
+|---|---|---|
+| **Backed by** | In-process memory | SQLite (`_parbaked_jobs`) |
+| **Survives crash?** | No — lost on next request | Yes — picked up after restart |
+| **Retries** | None | 3, exponential backoff (2/4/8s) |
+| **Latency target** | Sub-second | Multi-second OK |
+| **Use for** | Analytics ping, audit-log tail, post-response email when transient loss is acceptable | Webhooks to third-party APIs, multi-second work, anything that *must* complete |
+| **Best signal you picked wrong** | Loss-on-crash matters and you used `BackgroundTasks` | You used `parbaked.queue` for a sub-second housekeeping job |
+
+`BackgroundTasks` runs AFTER the response is sent but BEFORE the request worker is free for the next request — suitable for fire-and-forget that finishes in well under a second:
 
 ```python
 # routes/contact.py
@@ -72,7 +84,51 @@ def submit(email: str, background_tasks: BackgroundTasks):
     return {"ok": True}
 ```
 
-`BackgroundTasks` is re-exported from `parbaked` so route files don't need to import directly from FastAPI. It IS suitable for fire-and-forget under 1 second; it is NOT a substitute for retry, durability, or cross-machine fan-out — if you need those, `parbaked eject` and move to a real job framework.
+`BackgroundTasks` is re-exported from `parbaked` so route files don't need to import directly from FastAPI. It IS suitable for fire-and-forget under 1 second; it is NOT a substitute for retry or durability — those land in the durable queue below.
+
+## Durable background work — `parbaked.queue`
+
+When the job *has* to complete (a webhook send to a flaky third-party, a multi-second image resize, anything where "I crashed mid-task" should resume on the next boot rather than silently drop the work), use the durable queue.
+
+The recipe is two steps. Register a function with `@register` at import time, then `enqueue(fn, **kwargs)` from a route handler / hook / wherever:
+
+```python
+# routes/contact.py
+from parbaked.queue import register, enqueue
+
+@register
+def send_followup(email: str, subject: str) -> None:
+    # Runs on a background worker thread. May raise — the worker
+    # retries up to 3 times with exponential backoff before
+    # marking the job ``failed``.
+    httpx.post("https://api.example.com/notify", json={
+        "to": email, "subject": subject,
+    })
+
+@router.post("/contact")
+def submit(body: ContactRequest):
+    enqueue(send_followup, email=body.email, subject="Got it")
+    return {"ok": True}
+```
+
+Mechanics:
+
+- `enqueue` writes a row to `_parbaked_jobs` (`status='pending'`) and returns immediately. The function does NOT run inline on the request — it runs on the worker thread, sometime in the next few seconds.
+- `create_app()` starts a single background thread on boot (only when at least one function has been `@register`'d — no overhead if you don't use the queue).
+- The worker polls `_parbaked_jobs` every 2 seconds, claims one pending row at a time via an atomic `UPDATE ... WHERE status='pending'`, runs the registered function with `json.loads(args_json)` as kwargs.
+- On success: row flips to `done`, `completed_at` stamped.
+- On exception: `attempts++`, exception `repr` saved as `last_error` (truncated to 500 chars), row back to `pending` so the backoff filter (`started_at + 2**attempts seconds`) holds it out of contention until the cooldown elapses. After 3 failures the row flips to `failed` and the worker stops touching it.
+- After a process restart, pending rows are picked up automatically — the whole point of writing to disk instead of `BackgroundTasks`.
+
+Inspect the queue with `parbaked jobs list` (human table) or `parbaked jobs list --json` (MCP-shaped envelope, pipe through `jq`). The MCP tool `jobs_list` returns the same envelope so an agent can read the queue state structurally.
+
+Constraints (deliberate, not bugs):
+
+- **kwargs must be JSON-encodable.** Passing a `User` row, a `datetime`, or a custom class raises `TypeError` at the `enqueue` call site (not later in the worker). Re-fetch the row inside the function from the user id you passed.
+- **One in-process worker.** parbaked is single-instance — see "Single-instance contract" above. Horizontal scale is not a goal; eject if you need it.
+- **No scheduling, no per-function retry config, no admin-dashboard view.** Those land in later alphas (#446 / #447). The foundation is enqueue → poll → retry → done.
+
+If you need cron-style scheduling, priority queues, job dependencies, or fan-out across multiple machines, eject and adopt RQ / Celery / Dramatiq. parbaked won't grow those features; the upgrade path is real and supported.
 
 ## Receiving webhooks
 

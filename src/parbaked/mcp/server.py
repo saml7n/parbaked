@@ -643,6 +643,48 @@ def tool_users_show(email: str) -> dict[str, Any]:
     }
 
 
+def tool_jobs_list() -> dict[str, Any]:
+    """Return every row of ``_parbaked_jobs`` as structured JSON (#445).
+
+    Mirrors ``parbaked jobs list --json`` — same ``{"ok": True,
+    "jobs": [...]}`` envelope, same per-row fields. The CLI and MCP
+    surfaces share :func:`parbaked.queue._record_to_dict` so a future
+    column addition lands in both surfaces in lockstep.
+
+    On a fresh project that's never been booted (no ``_parbaked_jobs``
+    table yet), surface a friendly hint instead of a raw SQLAlchemy
+    traceback — same translation ``tool_users_list`` does for the
+    same class of error.
+    """
+    if not _in_parbaked_project():
+        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+    from sqlalchemy.exc import OperationalError
+    from sqlmodel import select
+
+    from parbaked.cli._db import open_session
+    from parbaked.queue import JobRecord, _record_to_dict
+
+    session = next(open_session())
+    try:
+        rows = session.exec(
+            select(JobRecord).order_by(JobRecord.enqueued_at)
+        ).all()
+    except OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return {
+                "ok": False,
+                "error": (
+                    "_parbaked_jobs table not initialized — run `parbaked dev` "
+                    "once to apply migrations"
+                ),
+            }
+        raise
+    return {
+        "ok": True,
+        "jobs": [_record_to_dict(row) for row in rows],
+    }
+
+
 def _mcp_safe_email_transport(config):
     """Return an EmailTransport safe to use over the MCP stdio channel.
 
@@ -1433,6 +1475,14 @@ TOOLS: dict[str, tuple[str, Callable[..., dict[str, Any]]]] = {
     "email_setup_status": ("Report current email transport mode", tool_email_setup_status),
     "deploy_status": ("Whether the project has been deployed to fly.io", tool_deploy_status),
     "deploy": ("Redeploy to fly.io (requires prior `parbaked init`)", tool_deploy),
+    "jobs_list": (
+        "Every row of the durable job queue (`_parbaked_jobs`) as structured "
+        "JSON — id, function_ref, args_json, status, attempts, last_error, "
+        "and the enqueued_at / started_at / completed_at timestamps. "
+        "Mirrors `parbaked jobs list --json` (#308 part 1 / #445). "
+        "Retry / delete / purge verbs land in a4.",
+        tool_jobs_list,
+    ),
 }
 
 

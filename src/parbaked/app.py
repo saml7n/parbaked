@@ -43,6 +43,9 @@ from parbaked.email.templates import Templates
 from parbaked.hooks import Hooks, UserCallback
 from parbaked.logging import configure_logging
 from parbaked.migrations import apply_migrations
+from parbaked.queue import (
+    JobRecord,  # noqa: F401 — register JobRecord on SQLModel metadata so create_all picks up _parbaked_jobs (#308 part 1 / #445)
+)
 from parbaked.ratelimit import install_rate_limiting
 from parbaked.security_headers import add_security_headers
 
