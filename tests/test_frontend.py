@@ -587,6 +587,76 @@ def test_spa_fallback_refuses_bare_webhooks(tmp_path: Path) -> None:
     assert r.json() == {"detail": "Not Found"}
 
 
+def test_spa_fallback_refuses_admin_api_prefix(tmp_path: Path) -> None:
+    """``/admin/api/usurs`` (typo) → 404 JSON, not 200 + SPA index.html
+    (#532). The ``/admin/api/*`` JSON namespace landed in v1.4.0a2
+    (#359) but was missed by the SPA backend-prefix list, so a typo'd
+    path returned the SPA shell with status 200. Agents reading the
+    response saw "200" and parsed HTML as if it were the API envelope.
+
+    Pin the Accept: */* / curl-default case explicitly — the issue
+    repro noted that ``Accept: application/json`` already worked; only
+    wildcard / browser-style accepts hit the bug.
+    """
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    # Default httpx Accept (``*/*``) — the curl-default / fetch-default
+    # case from the issue's repro.
+    r = client.get("/admin/api/usurs")
+    assert r.status_code == 404, (
+        f"/admin/api/<typo> must return 404 — got {r.status_code} "
+        f"with body {r.text[:200]!r}"
+    )
+    assert "SPA root" not in r.text
+    assert "application/json" in r.headers.get("content-type", "").lower()
+    assert r.json() == {"detail": "Not Found"}
+
+
+def test_spa_fallback_refuses_admin_api_prefix_browser_accept(tmp_path: Path) -> None:
+    """Browser ``Accept: text/html,...`` → still 404 JSON for
+    ``/admin/api/*`` typos, not the SPA shell. Symmetric to the
+    ``/auth/*`` / ``/api/*`` cases above (#532)."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get(
+        "/admin/api/usurs",
+        headers={
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        },
+    )
+    assert r.status_code == 404
+    assert "SPA root" not in r.text
+    assert "application/json" in r.headers.get("content-type", "").lower()
+    assert r.json() == {"detail": "Not Found"}
+
+
+def test_spa_fallback_still_serves_consumer_admin_route(tmp_path: Path) -> None:
+    """The fix narrows on ``/admin/api/`` specifically, not the broader
+    ``/admin/`` — a consumer SPA route at ``/admin`` (an in-app admin
+    dashboard distinct from parbaked's ``/auth/admin/*``) must still
+    fall back to ``index.html`` for client-side routing (#532)."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get(
+        "/admin",
+        headers={
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        },
+    )
+    # Consumer SPA route — gets the shell back, not a 404.
+    assert r.status_code == 200
+    assert "SPA root" in r.text
+    # And a deeper consumer admin route also falls through.
+    r2 = client.get(
+        "/admin/dashboard",
+        headers={
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        },
+    )
+    assert r2.status_code == 200
+    assert "SPA root" in r2.text
+
+
 def test_health_route_preserved(tmp_path: Path) -> None:
     """``/health`` is a parbaked-owned route — the backend-prefix gate
     on the SPA mount must not break it (the route resolves before the
@@ -630,6 +700,11 @@ def test_path_is_backend_reserved_helper(tmp_path: Path) -> None:
     assert reserved({"path": "/api/userz"}) is True
     assert reserved({"path": "/api/v1/things"}) is True
     assert reserved({"path": "/webhooks/stripe"}) is True
+    # /admin/api/* added in #532 — parbaked's admin JSON API surface.
+    # A typo here must NOT fall through to the SPA shell or agents
+    # parse HTML as the API envelope.
+    assert reserved({"path": "/admin/api/usurs"}) is True
+    assert reserved({"path": "/admin/api/jobs"}) is True
     # /health exact match → True
     assert reserved({"path": "/health"}) is True
     # Bare backend roots (no trailing slash) → True (#357). The #331
@@ -653,6 +728,12 @@ def test_path_is_backend_reserved_helper(tmp_path: Path) -> None:
     # /health must match exactly — ``/healthcheck`` is a legitimate SPA
     # route name a consumer might claim.
     assert reserved({"path": "/healthcheck"}) is False
+    # ``/admin`` (consumer SPA route, no ``/api/`` subpath) is NOT
+    # reserved — the fix narrows on ``/admin/api/`` so consumer admin
+    # dashboards keep falling through to ``index.html`` (#532).
+    assert reserved({"path": "/admin"}) is False
+    assert reserved({"path": "/admin/dashboard"}) is False
+    assert reserved({"path": "/admin/users"}) is False
     # Missing path key (defensive) → False, not a crash.
     assert reserved({}) is False
 

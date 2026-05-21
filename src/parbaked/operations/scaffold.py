@@ -30,6 +30,28 @@ def _starter_templates_dir() -> Path:
     return Path(str(pkg / "starter"))
 
 
+def _is_byte_compiled_artifact(path: Path) -> bool:
+    """True if ``path`` is a Python byte-compiled artifact that snuck into
+    the templates tree at install or dev time and must be skipped by the
+    template walk (#529).
+
+    The template walk reads each file as UTF-8 text and renders it,
+    which UnicodeDecodeError's on the binary header of a ``.pyc`` /
+    ``.pyo``. Any ``__pycache__`` directory or ``.pyc`` / ``.pyo``
+    suffix is excluded — none of those would be a legitimate part of a
+    starter template (if a consumer ever genuinely needs a ``.pyc``
+    in their scaffold output, ship it as ``.pyc.tpl`` and unstrip the
+    suffix; that path also lets us read it as text).
+
+    Triggered in the wild by ``python -m compileall`` over
+    site-packages, ``uv pip install --compile-bytecode``, or any LSP
+    that auto-imports modules in the package install.
+    """
+    if path.suffix in (".pyc", ".pyo"):
+        return True
+    return any(part == "__pycache__" for part in path.parts)
+
+
 def _parbaked_install_spec() -> str:
     """Return the dependency spec to pin in the scaffolded ``pyproject.toml``.
 
@@ -123,6 +145,11 @@ def scaffold_template_manifest() -> list[Path]:
     for src_path in src.rglob("*"):
         if src_path.is_dir():
             continue
+        # Skip __pycache__ / .pyc / .pyo artifacts the same way
+        # scaffold_project does so the manifest mirrors the actual
+        # files written (#529).
+        if _is_byte_compiled_artifact(src_path):
+            continue
         rel = src_path.relative_to(src)
         if rel.name in renamed_files:
             out_rel = rel.parent / renamed_files[rel.name]
@@ -179,6 +206,12 @@ def scaffold_project(target: Path, name: str) -> None:
     # comment per #397's destructive-call audit rule.
     for src_path in src.rglob("*"):
         if src_path.is_dir():
+            continue
+        # Skip __pycache__ / .pyc / .pyo — pre-fix a byte-compiled
+        # artifact in the packaged templates dir (uv compile-bytecode,
+        # python -m compileall, accidental LSP import) crashed the
+        # walk with UnicodeDecodeError on ``read_text()`` (#529).
+        if _is_byte_compiled_artifact(src_path):
             continue
         rel = src_path.relative_to(src)
 

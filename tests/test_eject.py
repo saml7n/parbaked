@@ -94,6 +94,12 @@ def test_eject_writes_every_expected_file(tmp_path: Path) -> None:
         # constant was missing the entry, so jobs.csv silently fell off
         # the export.
         "data/_parbaked_jobs.csv",
+        # #535: ``_parbaked_admin_revocations`` and
+        # ``_parbaked_admin_signin_nonce`` joined ``_EXPORTED_TABLES``
+        # for the same reason — both were in the owned-tables set but
+        # never made it into the CSV dump.
+        "data/_parbaked_admin_revocations.csv",
+        "data/_parbaked_admin_signin_nonce.csv",
     ]
     for path in expected:
         assert (out / path).exists(), f"missing {path}"
@@ -141,6 +147,93 @@ def test_eject_includes_parbaked_jobs_in_schema_and_data(tmp_path: Path) -> None
     # Header references the JobRecord columns.
     assert "function_ref" in rows[0]
     assert "status" in rows[0]
+
+
+def test_eject_includes_admin_tables_in_schema_and_data(tmp_path: Path) -> None:
+    """#535: ``_parbaked_admin_revocations`` and
+    ``_parbaked_admin_signin_nonce`` must both land in ``schema.sql``
+    AND under ``data/`` so an operator walking away from parbaked
+    carries the admin-session revocation history and signin-nonce
+    table with them. Same root-cause family as the #504 JobRecord
+    under-export fix.
+
+    Pre-fix, both tables were in ``_PARBAKED_OWNED_TABLES`` (so
+    eject's "framework table" detection skipped them as consumer
+    tables) but absent from ``_EXPORTED_TABLES`` (so neither the
+    DDL nor the CSV body ever made it into the archive). Importing
+    the archive would silently un-revoke every logged-out admin
+    session.
+    """
+    from sqlmodel import Session, create_engine
+
+    from parbaked.auth.models import AdminRevocation, AdminSigninNonce
+
+    config = _seed_db(tmp_path)
+
+    # Seed one row in each admin table so the CSVs aren't header-only.
+    # ``AdminRevocation``: a representative logged-out admin JTI; pick
+    # an ``exp`` far in the future so the GC pass in
+    # ``_is_revoked`` doesn't sweep it before we read the CSV back.
+    eng = create_engine(config.database_url)
+    with Session(eng) as session:
+        session.add(AdminRevocation(jti="test-jti", exp=4102444800.0))  # year 2100
+        session.add(AdminSigninNonce(id=1, nonce="test-nonce-32-bytes-long-padding"))
+        session.commit()
+
+    out = eject(tmp_path / "export", config=config)
+
+    schema = (out / "schema.sql").read_text()
+    assert "_parbaked_admin_revocations" in schema, (
+        "schema.sql must contain the _parbaked_admin_revocations DDL (#535)"
+    )
+    assert "_parbaked_admin_signin_nonce" in schema, (
+        "schema.sql must contain the _parbaked_admin_signin_nonce DDL (#535)"
+    )
+
+    revocations_csv = out / "data" / "_parbaked_admin_revocations.csv"
+    assert revocations_csv.exists(), (
+        "data/_parbaked_admin_revocations.csv must be written (#535)"
+    )
+    rev_rows = list(csv.reader(revocations_csv.open()))
+    # Header + 1 data row.
+    assert len(rev_rows) == 2, rev_rows
+    assert "jti" in rev_rows[0]
+    assert "exp" in rev_rows[0]
+    assert "test-jti" in rev_rows[1]
+
+    nonce_csv = out / "data" / "_parbaked_admin_signin_nonce.csv"
+    assert nonce_csv.exists(), (
+        "data/_parbaked_admin_signin_nonce.csv must be written (#535)"
+    )
+    nonce_rows = list(csv.reader(nonce_csv.open()))
+    # Header + 1 data row.
+    assert len(nonce_rows) == 2, nonce_rows
+    assert "nonce" in nonce_rows[0]
+
+
+def test_eject_exported_tables_cover_every_owned_table() -> None:
+    """Invariant guard added in #535: every entry in
+    ``_PARBAKED_OWNED_TABLES`` must have a corresponding model class
+    in ``_EXPORTED_TABLES``. Pre-fix the two lists drifted silently
+    (JobRecord in #504, AdminRevocation / AdminSigninNonce in #535)
+    and the off-boarding archive dropped rows the operator didn't
+    know to look for.
+
+    Pin the invariant as a runtime test so a future migration adding
+    another internal table can't silently re-introduce the bug —
+    forgetting to add the model to ``_EXPORTED_TABLES`` fails this
+    assertion immediately rather than waiting for a tester to repro
+    an under-export weeks later.
+    """
+    from parbaked.eject import _EXPORTED_TABLES, _PARBAKED_OWNED_TABLES
+
+    exported_names = {model.__tablename__ for model in _EXPORTED_TABLES}
+    missing = _PARBAKED_OWNED_TABLES - exported_names
+    assert not missing, (
+        f"_EXPORTED_TABLES is missing a model class for: {sorted(missing)!r}. "
+        "When adding a parbaked-internal table, append the SQLModel to "
+        "_EXPORTED_TABLES so eject covers it."
+    )
 
 
 def test_eject_default_output_is_parbaked_export(tmp_path: Path) -> None:
