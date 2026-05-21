@@ -51,6 +51,41 @@ follow-ups from the tester review land in time, currently filed as
 
 ### Fixed
 
+- **Queue: timeout failures no longer retry** (#474). Pre-fix, a job
+  that timed out would have `attempts` incremented and the row put
+  back to `pending` — but the original thread couldn't be killed, so
+  the next retry would run concurrently with the still-running prior
+  attempt. Now: timeout flips straight to `status='failed'` (attempts
+  records 1 so the dashboard shows what happened). Tester caught the
+  race in #473 review; PM flagged it as correctness-not-polish.
+
+- **Queue: idempotency dedupe is now actually atomic** (#475 (1)).
+  The `_008` non-unique index left a race window where two concurrent
+  `enqueue(..., idempotency_key="X")` calls could both miss the SELECT
+  and both INSERT. New migration `_009` replaces the index with a
+  partial UNIQUE index on `(function_ref, idempotency_key) WHERE
+  status IN ('pending', 'running', 'done')`. `enqueue` catches the
+  resulting `IntegrityError` and re-runs the dedupe lookup, returning
+  the winner. The partial-unique shape preserves the spec contract
+  that failed/cancelled rows can be re-enqueued.
+
+- **Queue: `JobPolicy(max_attempts=0)` is now rejected at construction
+  time** (#475 (2)). Pre-fix, `max_attempts=0` (or negative) would
+  produce a row that silently sat in `pending` forever, never picked
+  up by the worker because `attempts >= max_attempts` was true at
+  attempts=0. `JobPolicy.__post_init__` now raises `ValueError`.
+  `from_json` falls back to the default + logs WARNING. Same
+  validation now applies to non-positive `backoff_base`.
+
+- **Queue: empty-string `idempotency_key` no longer dedupes** (#475 (3)).
+  Pre-fix, `enqueue(fn, idempotency_key="")` would dedupe against
+  every other call with the empty string — a foot-gun for consumers
+  pulling the key from request bodies with `.get("key", "")`. Empty
+  string is now treated identically to `None`.
+
+- **Queue: `JobPolicy.from_json` rejects `bool` for `int` fields**
+  (#475 (4)). Innocuous in practice (`True == 1`) but unprincipled.
+
 ## [1.4.0a4] — 2026-05-21
 
 Fourth alpha on the 1.4.0 line. Second half of the durable job queue

@@ -29,6 +29,7 @@ from parbaked.migrations._005_admin_revocations import up as _005
 from parbaked.migrations._006_jobs import up as _006
 from parbaked.migrations._007_jobs_run_after import up as _007
 from parbaked.migrations._008_jobs_policy_idem import up as _008
+from parbaked.migrations._009_jobs_idem_unique import up as _009
 from parbaked.migrations._runner import LATEST_VERSION, apply_migrations
 
 # Index in the list = migration version number.
@@ -81,6 +82,20 @@ from parbaked.migrations._runner import LATEST_VERSION, apply_migrations
 # ``(function_ref, idempotency_key)`` that backs the dedupe lookup at
 # scale. PRAGMA-guarded; ``CREATE INDEX IF NOT EXISTS`` is naturally
 # idempotent.
-MIGRATIONS = [_001, _002, _003, _004, _005, _006, _007, _008]
+#
+# ``_009`` (added for #475 (1)) replaces _008's non-unique
+# ``idx_jobs_idem`` with a *partial* UNIQUE index
+# ``idx_jobs_idem_unique`` on ``(function_ref, idempotency_key) WHERE
+# idempotency_key IS NOT NULL AND status IN ('pending','running','done')``.
+# The non-unique index admitted a race where two concurrent
+# ``enqueue(fn, idempotency_key="X")`` calls could both miss the dedupe
+# SELECT and both INSERT — the partial unique constraint closes that
+# window at the DB layer. The partial predicate matches
+# :data:`parbaked.queue._IDEMPOTENT_STATUSES` so failed/cancelled rows
+# can still be re-enqueued under the same key (the spec's contract).
+# Pre-existing duplicates are handled by logging a loud warning + falling
+# back to the non-unique index; the operator reconciles by hand and
+# re-runs migrations. See the migration docstring for the rationale.
+MIGRATIONS = [_001, _002, _003, _004, _005, _006, _007, _008, _009]
 
 __all__ = ["MIGRATIONS", "LATEST_VERSION", "apply_migrations"]
