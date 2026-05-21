@@ -17,6 +17,29 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **MCP `add_route` rejects parbaked-reserved and FastAPI-owned
+  paths** (#521, #530). Pre-fix, an agent calling
+  `add_route(path="/auth/login")` or `add_route(path="/docs")` got
+  `ok: true` and a route file was written — then `create_app`
+  crashed at boot when the consumer route collided with the
+  framework's owned paths. The tool now refuses with a clear
+  envelope at call time: `path <p> is reserved by parbaked`.
+  Reserved set: `/auth/*`, `/admin*`, `/admin/api/*`, `/health`,
+  `/docs`, `/redoc`, `/openapi.json`.
+
+- **MCP `add_route` rejects underscore-prefixed paths** (#525, #534).
+  The runtime's route loader skips files starting with `_` (the
+  Python convention for private modules), but pre-fix `add_route`
+  happily wrote the file and returned `ok: true`. Operators then
+  scratched their heads when the route didn't mount. Reject at the
+  tool with a message naming the convention.
+
+- **MCP `add_route` `mounted_at` no longer has a double slash on
+  paths without a leading `/`** (#525). The `mounted_at` field used
+  to be `f"{base}/{path}"` where `base` ended in `/`, so a
+  consumer-typed `foo` produced `//foo` in the response envelope.
+  Normalised the path before the join.
+
 ## [1.4.0a8] — 2026-05-21
 
 Eighth alpha on the 1.4.0 line. Bundles the 12 bugs the tester's

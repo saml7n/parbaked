@@ -311,6 +311,144 @@ def test_add_route_rejects_dotdot_anywhere_in_path(tmp_path: Path) -> None:
     assert "routes/" in result["error"]
 
 
+# -------------------- add_route (#521, #530: reserved paths) --------------------
+
+
+@pytest.mark.parametrize(
+    "reserved_path",
+    [
+        "/auth",
+        "/auth/login",
+        "/auth/admin/users",
+        "/admin",
+        "/admin/users",
+        "/admin/api",
+        "/admin/api/users",
+        "/health",
+        "/docs",
+        "/redoc",
+        "/openapi.json",
+    ],
+)
+def test_add_route_rejects_reserved_paths(
+    tmp_path: Path, reserved_path: str
+) -> None:
+    """``tool_add_route`` must refuse paths parbaked (or FastAPI under
+    parbaked) owns BEFORE writing the file. Pre-fix #521 / #530 the
+    tool validated syntax only — the runtime's collision check then
+    raised at next ``parbaked dev`` boot, leaving the consumer to
+    chase a write-then-fail trail. Reject up front with the envelope
+    shape, and never touch routes/."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route(reserved_path)
+    assert result["ok"] is False, reserved_path
+    assert "reserved by parbaked" in result["error"], reserved_path
+    assert reserved_path in result["error"], reserved_path
+    # No file written — the rejection branch must short-circuit before
+    # ``rel.write_text(body)``.
+    routes = tmp_path / "routes"
+    assert not routes.exists() or not any(routes.rglob("*.py")), reserved_path
+
+
+def test_add_route_valid_path_still_accepted(tmp_path: Path) -> None:
+    """Positive control for the reserved-set guard — a leaf path that
+    overlaps no reserved prefix still writes successfully. Pins that
+    the new check is precise, not "reject everything that looks like
+    auth/admin/health"."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route("/pinboard")
+    assert result["ok"] is True
+    assert result["mounted_at"] == "/pinboard"
+    assert Path(result["file"]).exists()
+
+
+# -------------------- add_route (#525, #534: leading underscore) --------------------
+
+
+@pytest.mark.parametrize(
+    "underscore_path",
+    [
+        "/_internal",
+        "/_admin",
+        "/_hidden",
+        "/_hidden/foo",
+        "/api/_private",  # buried underscore segment
+    ],
+)
+def test_add_route_rejects_underscore_paths(
+    tmp_path: Path, underscore_path: str
+) -> None:
+    """The runtime's route discovery skips any file whose name starts
+    with ``_`` (Python convention for private modules — same logic
+    that skips ``_example.py`` in the starter). Pre-fix #525 / #534
+    ``tool_add_route`` accepted ``/_hidden`` and returned ``ok:
+    true``, leaving the agent staring at silent 404s when the route
+    never mounted. Reject at the tool with a message naming the
+    convention."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route(underscore_path)
+    assert result["ok"] is False, underscore_path
+    assert "underscore" in result["error"], underscore_path
+    # No file written — same write-then-fail-avoidance contract as
+    # the reserved-paths case.
+    routes = tmp_path / "routes"
+    assert not routes.exists() or not any(routes.rglob("*.py")), underscore_path
+
+
+# -------------------- add_route (#525 sub-bug B: mounted_at slash) ----------
+
+
+def test_add_route_mounted_at_normalises_double_slash(tmp_path: Path) -> None:
+    """``/api//foo`` parses to segments ``["api", "foo"]`` and the
+    runtime mounts at ``/api/foo`` (the empty middle segment drops
+    out of ``strip("/").split("/")``). Pre-fix #525, ``mounted_at``
+    echoed the input verbatim — so the response claimed
+    ``/api//foo`` while the kernel mounted ``/api/foo`` and any
+    request driven off the response 404'd. The fix computes
+    ``mounted_at`` from the parsed segments, same as
+    ``runtime._path_to_prefix``."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route("/api//foo")
+    assert result["ok"] is True
+    assert result["mounted_at"] == "/api/foo"
+
+
+def test_add_route_mounted_at_normalises_trailing_slash(tmp_path: Path) -> None:
+    """``/foo/`` mounts at ``/foo`` — same normalisation gap as the
+    double-slash case (#525)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route("/foo/")
+    assert result["ok"] is True
+    assert result["mounted_at"] == "/foo"
+
+
+def test_add_route_mounted_at_simple_leading_slash(tmp_path: Path) -> None:
+    """Positive control: well-formed ``/foo`` mounts at ``/foo`` —
+    the normalisation doesn't strip a single leading slash off
+    an already-canonical input."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route("/foo")
+    assert result["ok"] is True
+    assert result["mounted_at"] == "/foo"
+
+
+def test_add_route_rejects_path_without_leading_slash(tmp_path: Path) -> None:
+    """``add_route(path="foo")`` (no leading slash) is rejected — the
+    tool's contract is that paths are URL paths, and URL paths begin
+    with ``/``. Pins the rejection branch the #525 sub-bug B prompt
+    flags: pre-fix, an agent could pass a no-leading-slash path and
+    the runtime would emit ``//foo`` from its ``f"{base}/{path}"``
+    join. We reject upstream so the runtime never sees the
+    malformed input."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route("foo")
+    assert result["ok"] is False
+    assert "/" in result["error"]
+    # Nothing written.
+    routes = tmp_path / "routes"
+    assert not routes.exists() or not any(routes.rglob("*.py"))
+
+
 # -------------------- add_model --------------------
 
 
