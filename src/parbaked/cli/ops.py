@@ -184,10 +184,10 @@ def _user_set_app_url() -> bool:
 
 # Path the running ``parbaked dev`` writes its bound port to so URL-minting
 # commands in OTHER shells (``parbaked admin signin``, ``parbaked users
-# issue-reset``) can target the actual server rather than the
-# ``config.app_url`` default (#333). Written on dev startup, removed on
-# exit (best-effort — a SIGKILL'd dev leaves a stale file behind, hence
-# the read-side staleness check via ``os.kill(pid, 0)``).
+# issue-reset``, ``parbaked users approve``) can target the actual server
+# rather than the ``config.app_url`` default (#333). Written on dev
+# startup, removed on exit (best-effort — a SIGKILL'd dev leaves a stale
+# file behind, hence the read-side liveness check below).
 _DEV_PORT_FILE = Path(".parbaked/dev_port")
 
 
@@ -195,23 +195,39 @@ def _read_dev_port() -> int | None:
     """Return the port a sibling ``parbaked dev`` is bound to, if any.
 
     Reads ``.parbaked/dev_port`` written by ``dev`` on startup. The file
-    contains ``<pid>\\n<port>`` so we can also check the process is still
-    alive — a SIGKILL'd dev or a crashed reload leaves the file behind.
+    contains a single line ``<port>\\n``. We verify the dev server is
+    still alive by probing whether something is currently listening on
+    that port via :func:`parbaked._net.port_in_use` — a SIGKILL'd dev or
+    a crashed reload leaves the file behind, but the port becomes free
+    so the probe correctly reports "dead".
 
     Returns ``None`` when:
     - the file doesn't exist (no dev running, or pre-#333 dev),
     - the file is malformed,
-    - the pid in the file is no longer a live process on this machine.
+    - nothing is listening on the recorded port on this machine.
 
     Caller falls back to ``config.app_url`` when ``None``.
 
-    Process-liveness check is best-effort cross-platform: ``os.kill(pid,
-    0)`` raises ``ProcessLookupError`` for dead pids and
-    ``PermissionError`` for live-but-not-ours (treat as live — same user
-    typically, and false-positive "live" just means we use the cached
-    port, which is the right behaviour). On Windows, ``os.kill(pid, 0)``
-    also raises ``ProcessLookupError`` for dead pids via the underlying
-    ``TerminateProcess`` shim.
+    **Port-liveness, not pid-liveness (#508).** The original a7 fix for
+    #491 used ``os.kill(pid, 0)`` against a pid recorded alongside the
+    port. That pid was ``os.getpid()`` of the outer ``parbaked dev``
+    typer command — which exits and re-parents uvicorn to launchd / PID
+    1 under common backgrounded layouts (``parbaked dev &``, ``nohup
+    parbaked dev``, supervisord, docker entrypoints, post-reload
+    restart). The recorded pid was dead by the time a sibling shell
+    invoked ``parbaked users approve``, ``os.kill`` raised
+    ``ProcessLookupError``, and the resolver silently fell back to
+    ``http://localhost:8000`` — putting a dead link in the welcome
+    email. Port-liveness side-steps the pid-ownership question entirely:
+    if something is listening on the recorded port, the dev server is
+    up regardless of which process now owns it.
+
+    **Back-compat with the a7 two-line file format.** Pre-#508 dev
+    invocations wrote ``<pid>\\n<port>\\n``; an operator who started
+    ``parbaked dev`` on the old wheel and then upgraded the CLI before
+    restarting still has a two-line file on disk. Read the port from
+    the SECOND line in that case (discard the first) so the upgrade is
+    seamless — new format is single-line.
     """
     if not _DEV_PORT_FILE.exists():
         return None
@@ -220,44 +236,50 @@ def _read_dev_port() -> int | None:
     except OSError:
         return None
     lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-    if len(lines) < 2:
-        # Pre-#333 (or hand-written) port-only file — still honour it
-        # since we have no pid to liveness-check anyway.
-        if len(lines) == 1 and lines[0].isdigit():
-            port = int(lines[0])
-            if 1 <= port <= 65535:
-                return port
+    if not lines:
         return None
-    pid_str, port_str = lines[0], lines[1]
-    if not pid_str.isdigit() or not port_str.isdigit():
+    # Single-line ``<port>`` is the new (#508) format. Two-line
+    # ``<pid>\n<port>`` is the legacy a7 format — take the second
+    # line, discard the first; we don't need the pid anymore.
+    port_str = lines[1] if len(lines) >= 2 else lines[0]
+    if not port_str.isdigit():
         return None
-    pid, port = int(pid_str), int(port_str)
+    port = int(port_str)
     if not (1 <= port <= 65535):
         return None
-    # Liveness: signal 0 is a no-op probe.
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
+    # Port-liveness probe: if something is listening on
+    # ``127.0.0.1:port``, treat the recorded port as live (the running
+    # uvicorn worker, even if re-parented to launchd / PID 1). If
+    # nothing is listening, the dev server is gone and the file is
+    # stale — fall back to ``config.app_url``.
+    if not _port_in_use("127.0.0.1", port):
         return None
-    except (PermissionError, OSError):
-        # Live but owned by another user (PermissionError), or the OS
-        # rejected the probe for an unrelated reason. Trust the file —
-        # the wrong call here is to ignore a still-running dev server.
-        pass
     return port
 
 
 def _write_dev_port(port: int) -> Path | None:
     """Record this dev process's bound port for sibling CLI commands (#333).
 
-    Writes ``<pid>\\n<port>\\n`` to ``.parbaked/dev_port``. Returns the
-    path written (so the caller can delete it on exit) or ``None`` if
-    the write failed — a missing port file just degrades to the
+    Writes ``<port>\\n`` (single line) to ``.parbaked/dev_port``. Returns
+    the path written (so the caller can delete it on exit) or ``None``
+    if the write failed — a missing port file just degrades to the
     pre-#333 ``config.app_url`` behaviour, never crashes ``dev``.
+
+    **Single-line format (#508).** The a7 file shape was
+    ``<pid>\\n<port>\\n`` so the read side could check ``os.kill(pid,
+    0)`` for liveness. But the recorded pid was the outer typer
+    command's, which dies under any backgrounded / supervised dev layout
+    and stops being a useful liveness signal — see the long docstring
+    on :func:`_read_dev_port` for the full root cause. The new shape is
+    just the port; liveness is determined by probing whether something
+    is listening on it. ``_read_dev_port`` keeps reading the old
+    two-line format too so an operator who upgrades while ``parbaked
+    dev`` is still running doesn't lose port detection until they
+    restart.
     """
     try:
         _DEV_PORT_FILE.parent.mkdir(parents=True, exist_ok=True)
-        _DEV_PORT_FILE.write_text(f"{os.getpid()}\n{port}\n")
+        _DEV_PORT_FILE.write_text(f"{port}\n")
     except OSError:
         return None
     return _DEV_PORT_FILE
@@ -641,8 +663,11 @@ def dev(
             except subprocess.TimeoutExpired:
                 cloudflared_proc.kill()
         # Best-effort cleanup. A SIGKILL'd ``dev`` can't run this — the
-        # read side's pid-liveness check (``_read_dev_port``) is the
-        # braces for that case.
+        # read side's port-liveness check (``_read_dev_port`` via
+        # ``parbaked._net.port_in_use``) is the braces for that case
+        # (#508 replaced the pre-#508 pid-liveness check, which mis-fired
+        # whenever the outer typer process exited while uvicorn lived on
+        # under launchd / supervisord / docker entrypoints).
         if port_file is not None:
             import contextlib as _contextlib
 
