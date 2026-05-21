@@ -1,8 +1,16 @@
-"""``parbaked jobs <sub-command>`` — inspect the durable job queue (#445).
+"""``parbaked jobs <sub-command>`` — inspect + intervene on the durable queue.
 
-Read-only at a3: list every row in ``_parbaked_jobs`` so an operator can
-see what's pending / running / done / failed. Retry / delete / purge
-verbs land in a4 (#446) alongside the admin-dashboard view.
+a3 (#445) shipped the read-only ``list`` verb so an operator could see
+what's pending / running / done / failed. a4 (#446) adds the
+intervention surface: ``retry`` resets a terminal-status row to pending
+with a fresh attempt budget; ``cancel`` flips a pending row to a new
+``cancelled`` terminal status so the worker skips it; ``purge`` deletes
+old terminal rows so the table stays bounded.
+
+The operations themselves live in :mod:`parbaked.queue` so the CLI and
+the MCP surface (:mod:`parbaked.mcp.server`) call into one source of
+truth — same precedent set by ``parbaked.operations.users.approve_user``
+for the user CLI / MCP / dashboard parity (#228 / #356).
 
 Mirrors the ``parbaked users <sub-command>`` shape so the surface feels
 familiar — same ``--json`` flag, same envelope shape, same rich-table
@@ -20,8 +28,23 @@ from sqlalchemy.exc import OperationalError
 from sqlmodel import select
 
 from parbaked.cli._console import console, error, info
-from parbaked.cli._db import open_session
-from parbaked.queue import JobRecord, _record_to_dict
+from parbaked.cli._db import open_engine, open_session
+from parbaked.queue import (
+    JobRecord,
+    _record_to_dict,
+)
+from parbaked.queue import (
+    cancel_job as _cancel_job,
+)
+from parbaked.queue import (
+    parse_older_than as _parse_older_than,
+)
+from parbaked.queue import (
+    purge_jobs as _purge_jobs,
+)
+from parbaked.queue import (
+    retry_job as _retry_job,
+)
 
 jobs_app = typer.Typer(
     help="Inspect the durable job queue.",
@@ -137,3 +160,186 @@ def list_jobs(
             _rich_escape(last_error),
         )
     console.print(table)
+
+
+def _emit_envelope(envelope: dict, *, as_json: bool, success_template: str | None = None) -> None:
+    """Render an ops-shared envelope to stdout in CLI or JSON mode.
+
+    Centralises the ``--json`` printing + the human-friendly fallback
+    so ``retry`` / ``cancel`` / ``purge`` all surface results the same
+    way. ``success_template`` is a printf-style string interpolated
+    against the envelope for the human path; the JSON path is the
+    envelope verbatim regardless of the template. On failure we
+    always echo ``envelope["error"]`` and exit non-zero — same shape
+    the user commands use.
+    """
+    if as_json:
+        print(_json.dumps(envelope, indent=2))
+        if not envelope.get("ok", False):
+            raise typer.Exit(1)
+        return
+    if not envelope.get("ok", False):
+        error(envelope.get("error", "operation failed"))
+        raise typer.Exit(1)
+    if success_template:
+        info(success_template.format(**envelope))
+
+
+@jobs_app.command("retry")
+def retry_job(
+    id: int = typer.Argument(..., help="Job id (from `parbaked jobs list`)."),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit the same JSON envelope the MCP `jobs_retry` tool returns.",
+    ),
+) -> None:
+    """Reset a terminal-status job to ``pending`` with a fresh attempt budget.
+
+    Works for ``done`` / ``failed`` / ``cancelled``. A ``running`` job
+    is rejected (the worker is holding it; resetting under the worker
+    would race). A ``pending`` job is a no-op — the envelope reports
+    ``changed: false`` so an operator scripting this knows the request
+    was idempotent rather than effective.
+    """
+    engine = open_engine()
+    try:
+        envelope = _retry_job(id, engine)
+    except OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            envelope = {
+                "ok": False,
+                "error": (
+                    "_parbaked_jobs table not initialized — run "
+                    "`parbaked dev` once to apply migrations"
+                ),
+            }
+            _emit_envelope(envelope, as_json=as_json)
+            return
+        raise
+    if not envelope.get("ok", False):
+        _emit_envelope(envelope, as_json=as_json)
+        return
+    if envelope.get("changed"):
+        template = "retried job {id} (was {previous_status})"
+    else:
+        template = "job {id} is already pending — nothing to do"
+    _emit_envelope(envelope, as_json=as_json, success_template=template)
+
+
+@jobs_app.command("cancel")
+def cancel_job(
+    id: int = typer.Argument(..., help="Job id (from `parbaked jobs list`)."),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit the same JSON envelope the MCP `jobs_cancel` tool returns.",
+    ),
+) -> None:
+    """Mark a ``pending`` job as ``cancelled`` so the worker skips it.
+
+    Only ``pending`` rows are cancellable. The new ``cancelled`` status
+    is terminal — the worker's pickup query filters ``status='pending'``
+    so the row becomes invisible to every future tick. Run
+    ``parbaked jobs purge --status cancelled`` to sweep cancelled rows
+    later if you don't want them in the audit trail forever.
+    """
+    engine = open_engine()
+    try:
+        envelope = _cancel_job(id, engine)
+    except OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            envelope = {
+                "ok": False,
+                "error": (
+                    "_parbaked_jobs table not initialized — run "
+                    "`parbaked dev` once to apply migrations"
+                ),
+            }
+            _emit_envelope(envelope, as_json=as_json)
+            return
+        raise
+    _emit_envelope(
+        envelope,
+        as_json=as_json,
+        success_template="cancelled job {id}",
+    )
+
+
+@jobs_app.command("purge")
+def purge_jobs(
+    status: str | None = typer.Option(
+        None,
+        "--status",
+        help=(
+            "Comma-separated terminal statuses to sweep "
+            "(done/failed/cancelled). Default: done,failed. "
+            "Cancelled is excluded by default so an audit trail of "
+            "'things I asked to stop' isn't silently wiped."
+        ),
+    ),
+    older_than: str = typer.Option(
+        "7d",
+        "--older-than",
+        help="Cutoff age — e.g. '7d', '24h', '1d'. Default: 7d.",
+    ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit the same JSON envelope the MCP `jobs_purge` tool returns.",
+    ),
+) -> None:
+    """Delete terminal-status rows older than the cutoff.
+
+    Anchored on ``completed_at`` — a job that just finished is
+    considered fresh even if it was enqueued ages ago. ``running`` and
+    ``pending`` rows are NEVER touched; deleting in-flight work would
+    race the worker and lose state.
+    """
+    try:
+        older_than_seconds = _parse_older_than(older_than)
+    except ValueError as exc:
+        envelope = {"ok": False, "error": str(exc)}
+        _emit_envelope(envelope, as_json=as_json)
+        return
+
+    if status is not None:
+        # CSV split — ``--status done,failed`` is the same as the default
+        # but ``--status cancelled`` opts the operator in to sweeping
+        # the audit trail.
+        raw_statuses = {s.strip() for s in status.split(",") if s.strip()}
+        if not raw_statuses:
+            envelope = {
+                "ok": False,
+                "error": "--status was empty after splitting on commas",
+            }
+            _emit_envelope(envelope, as_json=as_json)
+            return
+        statuses = frozenset(raw_statuses)
+    else:
+        statuses = None  # purge_jobs picks its own default
+
+    engine = open_engine()
+    try:
+        envelope = _purge_jobs(
+            engine,
+            statuses=statuses,
+            older_than_seconds=older_than_seconds,
+        )
+    except OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            envelope = {
+                "ok": False,
+                "error": (
+                    "_parbaked_jobs table not initialized — run "
+                    "`parbaked dev` once to apply migrations"
+                ),
+            }
+            _emit_envelope(envelope, as_json=as_json)
+            return
+        raise
+    _emit_envelope(
+        envelope,
+        as_json=as_json,
+        success_template="purged {deleted} row(s)",
+    )

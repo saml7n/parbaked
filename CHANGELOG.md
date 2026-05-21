@@ -11,6 +11,21 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Added
 
+- **Durable job queue — visibility + scheduling** (#308 part 2 / #446):
+  building on the a3 foundation (#445). New `run_after=` kwarg on
+  `enqueue()` schedules a job for future execution (the worker filter
+  picks it up the first poll after the timestamp). New
+  `cancelled` terminal status with `parbaked jobs cancel <id>` /
+  `tool_jobs_cancel` for stopping a pending job before the worker
+  claims it. `parbaked jobs retry <id>` / `tool_jobs_retry` resets a
+  terminal-status job to `pending` with a fresh attempt budget.
+  `parbaked jobs purge [--status …] [--older-than 7d]` /
+  `tool_jobs_purge` deletes old terminal rows so the table stays
+  bounded. Admin dashboard at `/auth/admin/jobs` (HTML page, CSRF-
+  gated like the rest of the admin tree) gives operators a paginated
+  view of the queue with status filtering. Per-function retry config
+  + idempotency keys land in a5 (#447).
+
 ### Changed
 
 ### Security

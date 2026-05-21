@@ -1,4 +1,4 @@
-"""Durable + retrying background job queue (#308 part 1 / #445).
+"""Durable + retrying background job queue (#308 / #445 / #446).
 
 The minimum viable durable queue for parbaked. Companion to FastAPI's
 ``BackgroundTasks`` (re-exported from ``parbaked`` for fire-and-forget
@@ -46,18 +46,40 @@ Retries are bounded — three attempts with exponential backoff
 failures the row flips to ``failed`` and the worker stops touching
 it; an operator inspects the queue via ``parbaked jobs list``.
 
+Operator surface (CLI + MCP share the same operations below):
+
+- ``parbaked jobs list`` / ``tool_jobs_list`` — read-only visibility.
+- ``parbaked jobs retry <id>`` / ``tool_jobs_retry`` — flip a
+  terminal-status row (``done`` / ``failed`` / ``cancelled``) back to
+  ``pending`` with a fresh attempt budget. Refuses to touch
+  ``running`` (the worker's territory).
+- ``parbaked jobs cancel <id>`` / ``tool_jobs_cancel`` — flip a
+  ``pending`` row to the new ``cancelled`` terminal status so the
+  worker skips it. Only ``pending`` is cancellable; running / already
+  terminal rows are rejected.
+- ``parbaked jobs purge`` / ``tool_jobs_purge`` — delete terminal
+  rows (``done`` / ``failed`` / ``cancelled``) older than a cutoff so
+  the table stays bounded. Defaults: ``status=done+failed``,
+  ``older_than=7d``.
+
+Scheduling: :func:`enqueue` accepts a ``run_after: datetime`` kwarg
+(#446) that defers pickup until wall-clock has passed that instant. A
+row with ``run_after=None`` keeps the a3 "run as soon as possible"
+semantic so existing callers are back-compat.
+
 What's deliberately NOT here (yet):
 
-- ``run_after`` scheduling — a4 (#446).
 - Per-function retry config / custom backoff — a5 (#447).
-- Admin-dashboard visibility / retry / delete / purge — a4.
+- Per-function idempotency keys — a5.
+- Dashboard action buttons (retry / purge / cancel via the HTML page) — a5.
 - Multi-instance fan-out — out of scope forever; parbaked stays
   single-instance and the worker runs in-process. Eject is the
   upgrade path for horizontal scale.
 
-The :class:`Clock` seam is load-bearing for a4's scheduling work — tests
-substitute a ``FakeClock`` that advances synthetically so the suite
-stays sub-second even though the backoff logic is time-based.
+The :class:`Clock` seam is load-bearing for the scheduling work too —
+tests substitute a ``FakeClock`` that advances synthetically so the
+suite stays sub-second even though the backoff + ``run_after`` logic
+is time-based.
 """
 
 from __future__ import annotations
@@ -121,10 +143,17 @@ class JobRecord(SQLModel, table=True):
     Lifecycle::
 
         pending  ── claimed  ──►  running  ── ok  ──►  done
-                                     │
-                                     └── raises ──►  pending (attempts<3)
-                                                       │
-                                                       └── attempts==3 ──►  failed
+           │                         │
+           │                         └── raises ──►  pending (attempts<3)
+           │                                            │
+           │                                            └── attempts==3 ──►  failed
+           │
+           └── ``parbaked jobs cancel`` ──►  cancelled  (#446 / a4)
+
+    Optional scheduling: a row with ``run_after`` set is held out of
+    the worker's pickup until wall-clock has passed that instant
+    (#446). ``run_after=None`` keeps the a3 "run as soon as possible"
+    semantic.
 
     Columns are deliberately verbose: ``last_error`` and the
     timestamp trio (``enqueued_at`` / ``started_at`` / ``completed_at``)
@@ -185,7 +214,8 @@ class JobRecord(SQLModel, table=True):
         description=(
             "Lifecycle state: ``pending`` (eligible), ``running`` "
             "(claimed by a worker), ``done`` (succeeded), ``failed`` "
-            "(exhausted retries)."
+            "(exhausted retries), ``cancelled`` (operator stopped a "
+            "pending row before pickup — #446)."
         ),
     )
     last_error: str | None = Field(
@@ -208,7 +238,23 @@ class JobRecord(SQLModel, table=True):
     )
     completed_at: datetime | None = Field(
         default=None,
-        description="Wall-clock when the row terminally landed on ``done``.",
+        description=(
+            "Wall-clock when the row terminally landed on ``done``, "
+            "``failed``, or ``cancelled``. ``parbaked jobs purge`` uses "
+            "this as the cutoff anchor — rows whose ``completed_at`` is "
+            "older than the threshold are eligible for deletion."
+        ),
+    )
+    run_after: datetime | None = Field(
+        default=None,
+        description=(
+            "Optional ISO 8601 instant before which the worker must not "
+            "pick this row up (#446). ``None`` = run as soon as the "
+            "worker's pickup query finds it (the a3 default). Used by "
+            "``enqueue(fn, run_after=<datetime>)`` to defer execution. "
+            "The worker's eligibility filter is "
+            "``run_after IS NULL OR run_after <= now``."
+        ),
     )
 
 
@@ -281,7 +327,13 @@ def register(fn: Callable[..., Any]) -> Callable[..., Any]:
     return fn
 
 
-def enqueue(fn: Callable[..., Any], /, **kwargs: Any) -> JobRecord:
+def enqueue(
+    fn: Callable[..., Any],
+    /,
+    *,
+    run_after: datetime | None = None,
+    **kwargs: Any,
+) -> JobRecord:
     """Write a ``JobRecord(status='pending')`` for ``fn`` with ``kwargs``.
 
     Returns the persisted ``JobRecord`` so the caller can read its
@@ -299,6 +351,19 @@ def enqueue(fn: Callable[..., Any], /, **kwargs: Any) -> JobRecord:
     is caught at the route handler that called ``enqueue``, not
     several seconds later inside the worker thread where the failure
     would be invisible without grepping the log.
+
+    ``run_after`` (added in #446) optionally defers pickup until
+    wall-clock has passed that instant — the spec's scheduling recipe::
+
+        from datetime import datetime, timedelta, UTC
+        enqueue(send_followup,
+                email=user.email,
+                run_after=datetime.now(UTC) + timedelta(hours=1))
+
+    A ``None`` value (the default) keeps the a3 "run as soon as
+    possible" semantic so callers from a3 stay back-compat without any
+    change. ``run_after`` is keyword-only so a future positional
+    addition can't collide with a consumer's kwarg named ``run_after``.
 
     Requires :func:`parbaked.runtime._get_active` — i.e. there must be
     a live parbaked instance whose engine we can write through.
@@ -331,12 +396,21 @@ def enqueue(fn: Callable[..., Any], /, **kwargs: Any) -> JobRecord:
     from parbaked.runtime import _get_active
 
     pb = _get_active()
-    job = JobRecord(function_ref=path, args_json=args_json)
+    job = JobRecord(
+        function_ref=path,
+        args_json=args_json,
+        run_after=run_after,
+    )
     with Session(pb.engine) as session:
         session.add(job)
         session.commit()
         session.refresh(job)
-    logger.debug("enqueued job %s (%s)", job.id, path)
+    logger.debug(
+        "enqueued job %s (%s)%s",
+        job.id,
+        path,
+        f" run_after={run_after.isoformat()}" if run_after else "",
+    )
     return job
 
 
@@ -365,6 +439,11 @@ def _record_to_dict(job: JobRecord) -> dict[str, Any]:
         "enqueued_at": job.enqueued_at.isoformat() if job.enqueued_at else None,
         "started_at": job.started_at.isoformat() if job.started_at else None,
         "completed_at": job.completed_at.isoformat() if job.completed_at else None,
+        # Added in #446 alongside the scheduling work — emitted last
+        # so existing consumers that read the dict positionally (none
+        # ship today, but the discipline is cheap) aren't disturbed by
+        # the column add.
+        "run_after": job.run_after.isoformat() if job.run_after else None,
     }
 
 
@@ -574,11 +653,17 @@ class JobWorker:
         """Return the next eligible row, or ``None``.
 
         Pulls a small batch (10) of pending rows ordered by
-        ``enqueued_at`` and applies the backoff filter in Python:
-        a row whose ``started_at + 2**attempts > now()`` is still
-        cooling down. SQL-side backoff is doable but every dialect
-        spells timestamp arithmetic differently — Python-side is
-        portable and the batch size keeps the cost bounded.
+        ``enqueued_at`` and applies two Python-side filters:
+
+        1. **Backoff filter** — a row whose ``started_at + 2**attempts
+           > now()`` is still cooling down from a prior failure.
+        2. **Schedule filter** (#446) — a row with a non-null
+           ``run_after`` greater than ``now()`` hasn't reached its
+           scheduled run time yet.
+
+        SQL-side filtering is doable but every dialect spells
+        timestamp arithmetic differently — Python-side is portable and
+        the batch size keeps the cost bounded.
 
         Rows are expunged from the session before it closes so the
         caller can read attributes (``id``, ``started_at``, …) without
@@ -598,11 +683,15 @@ class JobWorker:
             for row in rows:
                 # Force every column to load while the session is
                 # still open — otherwise the eligibility check below
-                # would lazy-load and crash on the detached row.
-                _ = (row.id, row.started_at, row.attempts)
+                # would lazy-load and crash on the detached row. The
+                # ``run_after`` column is included in the touch so the
+                # schedule filter has it available after expunge.
+                _ = (row.id, row.started_at, row.attempts, row.run_after)
             for row in rows:
                 session.expunge(row)
         for row in rows:
+            if not self._is_run_after_satisfied(row, now):
+                continue
             if not self._is_eligible(row, now):
                 continue
             return row
@@ -616,12 +705,47 @@ class JobWorker:
         a retry concept. On retries, the cooldown is
         ``2 ** attempts`` seconds measured from the row's last
         ``started_at``.
+
+        Note: this checks the backoff filter only. The ``run_after``
+        scheduling filter lives in :meth:`_is_run_after_satisfied` —
+        kept separate so each eligibility rule has one obvious test
+        target and so a future filter (idempotency-key collision, per-
+        function rate limit, etc.) can join the chain without growing
+        this method.
         """
         if row.started_at is None:
             return True
         backoff_seconds = self.BACKOFF_BASE ** row.attempts
         ready_at = row.started_at + _timedelta(seconds=backoff_seconds)
         return ready_at <= now
+
+    def _is_run_after_satisfied(self, row: JobRecord, now: datetime) -> bool:
+        """True if ``row.run_after`` is either unset or already past.
+
+        The scheduling filter (#446). Split out from :meth:`_is_eligible`
+        because the two rules are independent: the backoff filter
+        gates retries against transient upstream failures; the
+        ``run_after`` filter gates deferred-run jobs against wall-
+        clock. A row can satisfy one and fail the other.
+
+        ``None`` is the a3 default — "run as soon as possible" — and
+        every existing test relies on it. A row with ``run_after`` set
+        and ``now() >= run_after`` is immediately eligible (subject to
+        the backoff filter still being satisfied for retries).
+
+        Edge case: SQLite's TIMESTAMP adapter drops tzinfo on round-
+        trip through the ORM, so ``row.run_after`` after a SELECT is
+        naive even though ``enqueue()`` wrote an aware datetime in.
+        :attr:`Clock.now` returns an aware UTC datetime, and comparing
+        the two raw would crash with "can't compare offset-naive and
+        offset-aware datetimes". We normalise the row value to UTC
+        (the only timezone the writer side ever stores — the queue
+        is documented UTC-only) so the comparison works in either
+        direction.
+        """
+        if row.run_after is None:
+            return True
+        return _as_utc(row.run_after) <= _as_utc(now)
 
     def _claim(self, job_id: int | None) -> bool:
         """Atomically flip ``job_id`` from ``pending`` → ``running``.
@@ -764,3 +888,273 @@ def _timedelta(*, seconds: float):
     from datetime import timedelta
 
     return timedelta(seconds=seconds)
+
+
+def _as_utc(dt: datetime) -> datetime:
+    """Return ``dt`` as an aware UTC datetime.
+
+    SQLite's TIMESTAMP adapter drops ``tzinfo`` on round-trip through
+    the ORM, so a column written as an aware ``datetime.now(UTC)``
+    re-emerges naive. The queue is documented UTC-only on both ends,
+    so re-attaching ``UTC`` is the correct interpretation rather than
+    a guess. Used by the scheduling filter so a naive column value
+    can be compared against the aware ``Clock.now()`` without raising
+    ``TypeError("can't compare offset-naive and offset-aware datetimes")``.
+    """
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt
+
+
+# ---------------------------------------------------------------- operations
+#
+# CLI + MCP both call into these functions; they're the single source of
+# truth for "retry this row" / "cancel this row" / "purge old rows" so
+# the two surfaces can't drift on semantics or output shape. Pattern
+# mirrors ``parbaked.operations.users.list_users`` (#228) — operations
+# never print, never format, never open their own session; the caller
+# (CLI typer wrapper, MCP tool, future HTTP route) picks the session
+# source and translates errors.
+
+
+#: Statuses that ``retry_job`` will reset to ``pending``. ``running`` is
+#: deliberately absent — that's the worker's territory and resetting it
+#: under the worker would race the in-flight execution. A ``pending``
+#: row is idempotent (no-op) and reported as such by the caller.
+_RETRYABLE_TERMINAL_STATUSES = frozenset({"done", "failed", "cancelled"})
+
+#: Statuses the worker considers terminal — these are the rows
+#: ``purge_jobs`` is allowed to delete. ``pending`` / ``running`` are
+#: deliberately excluded; deleting an in-flight row under the worker
+#: would race the execution and lose work.
+TERMINAL_STATUSES = frozenset({"done", "failed", "cancelled"})
+
+#: ``purge_jobs`` default when ``--status`` is unset. ``cancelled`` is
+#: deliberately excluded so a forgetful operator can't accidentally
+#: wipe their audit trail of "things I asked to stop" — they have to
+#: opt in by naming it explicitly.
+_PURGE_DEFAULT_STATUSES = frozenset({"done", "failed"})
+
+
+def retry_job(job_id: int, engine: Engine) -> dict[str, Any]:
+    """Reset ``job_id`` to ``pending`` with a fresh attempt budget.
+
+    Returns the CLI/MCP-shared envelope so the typer wrapper and the
+    MCP tool can both ``return retry_job(...)``::
+
+        {"ok": True, "id": 7, "status": "pending",
+         "changed": True, "previous_status": "failed"}
+
+    Semantics (per the #446 spec):
+
+    - ``failed`` / ``done`` / ``cancelled`` → flip to ``pending``,
+      zero ``attempts``, clear ``last_error``, clear ``started_at``
+      and ``completed_at``. The next worker tick picks the row up
+      under the same eligibility rules as a freshly-enqueued job.
+    - ``pending`` → no-op (idempotent). The envelope reports
+      ``changed: false`` so the caller can distinguish "I retried it"
+      from "it was already pending".
+    - ``running`` → rejected with a clear error envelope. The worker
+      is holding the row; resetting under it would race the in-flight
+      execution. Operator should ``parbaked jobs cancel`` first (once
+      the worker finishes the current attempt) or wait for the row
+      to land in a terminal state on its own.
+    - Missing id → ``{"ok": False, "error": "no job with id N"}``.
+    """
+    with Session(engine) as session:
+        row = session.get(JobRecord, job_id)
+        if row is None:
+            return {"ok": False, "error": f"no job with id {job_id}"}
+        previous = row.status
+        if previous == "running":
+            return {
+                "ok": False,
+                "error": (
+                    f"job {job_id} is currently running — wait for it to "
+                    "finish (or cancel it once it lands in a terminal "
+                    "state) before retrying."
+                ),
+                "id": job_id,
+                "status": previous,
+            }
+        if previous == "pending":
+            # Idempotent no-op — the row is already where ``retry`` would
+            # leave it. Surface ``changed=False`` so the caller can tell
+            # this case apart from a real flip.
+            return {
+                "ok": True,
+                "id": job_id,
+                "status": "pending",
+                "changed": False,
+                "previous_status": previous,
+            }
+        if previous not in _RETRYABLE_TERMINAL_STATUSES:
+            # Defence-in-depth: an unknown status (hand-edited DB row,
+            # forward-compat with a future status this code doesn't know
+            # about) shouldn't crash the operation. Mirror the missing-id
+            # envelope shape.
+            return {
+                "ok": False,
+                "error": (
+                    f"job {job_id} has unknown status {previous!r}; "
+                    "expected one of pending/running/done/failed/cancelled."
+                ),
+                "id": job_id,
+                "status": previous,
+            }
+        row.status = "pending"
+        row.attempts = 0
+        row.last_error = None
+        row.started_at = None
+        row.completed_at = None
+        session.add(row)
+        session.commit()
+    logger.info("retried job %s (was %s)", job_id, previous)
+    return {
+        "ok": True,
+        "id": job_id,
+        "status": "pending",
+        "changed": True,
+        "previous_status": previous,
+    }
+
+
+def cancel_job(job_id: int, engine: Engine) -> dict[str, Any]:
+    """Mark a ``pending`` row as ``cancelled`` so the worker skips it.
+
+    Returns the same envelope shape :func:`retry_job` does.
+
+    Semantics:
+
+    - ``pending`` → flip to ``cancelled``, stamp ``completed_at``.
+      The worker's pickup query filters ``status='pending'`` so the
+      row becomes invisible to every future tick (and ``parbaked jobs
+      purge`` can later sweep it after the cutoff).
+    - Anything else (``running`` / ``done`` / ``failed`` / already
+      ``cancelled``) → rejected with a clear error. Cancelling a
+      terminal row is meaningless; cancelling a running row would
+      race the worker (same hazard ``retry_job`` rejects).
+    - Missing id → ``{"ok": False, "error": "no job with id N"}``.
+    """
+    with Session(engine) as session:
+        row = session.get(JobRecord, job_id)
+        if row is None:
+            return {"ok": False, "error": f"no job with id {job_id}"}
+        previous = row.status
+        if previous != "pending":
+            return {
+                "ok": False,
+                "error": (
+                    f"job {job_id} is in status {previous!r}; only "
+                    "pending jobs can be cancelled (running rows must "
+                    "finish; done/failed/cancelled are already terminal)."
+                ),
+                "id": job_id,
+                "status": previous,
+            }
+        row.status = "cancelled"
+        row.completed_at = _utcnow()
+        session.add(row)
+        session.commit()
+    logger.info("cancelled job %s", job_id)
+    return {
+        "ok": True,
+        "id": job_id,
+        "status": "cancelled",
+        "changed": True,
+        "previous_status": previous,
+    }
+
+
+def purge_jobs(
+    engine: Engine,
+    *,
+    statuses: frozenset[str] | None = None,
+    older_than_seconds: int = 7 * 24 * 3600,
+) -> dict[str, Any]:
+    """Delete terminal-status rows whose ``completed_at`` is past the cutoff.
+
+    Returns ``{"ok": True, "deleted": N, "statuses": [...], "cutoff": "..."}``
+    so the caller can report "purged N row(s)" without re-querying.
+
+    ``statuses`` defaults to ``{"done", "failed"}`` per the spec —
+    ``cancelled`` rows are kept unless explicitly named so a forgetful
+    purge doesn't silently wipe the operator's audit trail of "things
+    I asked to stop". Any non-terminal status passed in is rejected
+    rather than silently ignored: deleting ``pending`` / ``running``
+    rows under the worker would race the in-flight execution.
+
+    ``older_than_seconds`` is anchored on ``completed_at``, not
+    ``enqueued_at`` — a job that ran to ``done`` last minute is fresh
+    even if it was enqueued months ago. Spec default is 7 days
+    (604800 seconds). A row whose ``completed_at`` is ``None`` (would
+    only be a hand-edited DB) is excluded from the sweep by the cutoff
+    comparison.
+    """
+    chosen = statuses if statuses is not None else _PURGE_DEFAULT_STATUSES
+    invalid = chosen - TERMINAL_STATUSES
+    if invalid:
+        return {
+            "ok": False,
+            "error": (
+                f"refusing to purge non-terminal status(es) {sorted(invalid)!r}; "
+                "purge_jobs only deletes done/failed/cancelled rows."
+            ),
+        }
+    cutoff = datetime.now(UTC) - _timedelta(seconds=older_than_seconds)
+    with Session(engine) as session:
+        rows = session.exec(
+            select(JobRecord)
+            .where(JobRecord.status.in_(list(chosen)))  # type: ignore[attr-defined]
+            .where(JobRecord.completed_at.is_not(None))  # type: ignore[union-attr]
+            .where(JobRecord.completed_at < cutoff)  # type: ignore[operator]
+        ).all()
+        deleted = len(rows)
+        for row in rows:
+            session.delete(row)
+        session.commit()
+    logger.info(
+        "purged %d job row(s) older than %s (statuses=%s)",
+        deleted, cutoff.isoformat(), sorted(chosen),
+    )
+    return {
+        "ok": True,
+        "deleted": deleted,
+        "statuses": sorted(chosen),
+        "cutoff": cutoff.isoformat(),
+    }
+
+
+def parse_older_than(value: str) -> int:
+    """Parse a ``--older-than`` argument into seconds.
+
+    Accepts ``Nd`` (days) or ``Nh`` (hours) where N is a positive
+    integer. Anything else raises ``ValueError`` with a clear message
+    — the CLI wrapper catches it and surfaces the error to the
+    operator before the DB sees anything.
+
+    Lives in this module rather than the CLI so the MCP tool can
+    accept the same string shape without re-implementing the parser.
+    Mirrors the "one entry point per behaviour" discipline the rest
+    of the operations follow.
+    """
+    if not value:
+        raise ValueError("--older-than must be a non-empty value like '7d' or '24h'")
+    suffix = value[-1].lower()
+    if suffix not in {"d", "h"}:
+        raise ValueError(
+            f"--older-than {value!r}: only 'd' (days) and 'h' (hours) suffixes "
+            "are supported. Examples: '7d', '24h', '1d'."
+        )
+    try:
+        amount = int(value[:-1])
+    except ValueError as exc:
+        raise ValueError(
+            f"--older-than {value!r}: the part before {suffix!r} must be an "
+            f"integer (e.g. '7{suffix}', '24{suffix}')."
+        ) from exc
+    if amount <= 0:
+        raise ValueError(
+            f"--older-than {value!r}: amount must be positive."
+        )
+    return amount * (3600 if suffix == "h" else 86400)

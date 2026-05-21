@@ -440,3 +440,204 @@ def test_rejected_table_shows_rejected_at(setup) -> None:
     # created_at fallback.
     assert expected_when in rejected_section
     assert "rejected@example.com" in rejected_section
+
+
+# -------------------- jobs dashboard (#446) --------------------
+#
+# The new ``/auth/admin/jobs`` page renders the durable queue with
+# status filter chips + offset paging. Display-only at a4; action
+# buttons (retry / cancel / purge from the browser) land in a5 (#447).
+
+
+def test_jobs_dashboard_renders_on_empty_queue(setup) -> None:
+    """A brand-new project with no jobs must render cleanly — empty
+    state shows the "No jobs match this filter" line, filter chips
+    are present, and pager reads "page 1 of 1"."""
+    client, _ = setup
+    _sign_in(client)
+    r = client.get("/auth/admin/jobs")
+    assert r.status_code == 200
+    body = r.text
+    assert "parbaked admin · jobs" in body
+    assert "No jobs match this filter." in body
+    # Every status chip must be present so a future name addition trips
+    # this test if we forget to update the renderer.
+    for chip in ("all", "pending", "running", "done", "failed", "cancelled"):
+        assert f">{chip}</a>" in body
+    assert "page 1 of 1" in body
+
+
+def test_jobs_dashboard_redirects_to_login_without_session(setup) -> None:
+    """Same cookie-gate as the user dashboard — anonymous GET → 303 to
+    login, no jobs surface leaked."""
+    client, _ = setup
+    r = client.get("/auth/admin/jobs", follow_redirects=False)
+    assert r.status_code == 303
+    assert r.headers["location"] == "/auth/admin/login"
+
+
+def test_jobs_dashboard_lists_existing_rows(setup) -> None:
+    """A few rows of mixed status — table renders, every status badge
+    classname is present so the badge CSS lights up correctly."""
+    from datetime import UTC, datetime
+
+    from sqlmodel import Session
+
+    from parbaked.queue import JobRecord
+
+    client, pb = setup
+    with Session(pb.engine) as session:
+        session.add(JobRecord(
+            function_ref="m.pending_fn",
+            args_json='{"k": "v"}',
+            status="pending",
+        ))
+        session.add(JobRecord(
+            function_ref="m.done_fn",
+            args_json="{}",
+            status="done",
+            completed_at=datetime(2026, 5, 1, tzinfo=UTC),
+        ))
+        session.add(JobRecord(
+            function_ref="m.failed_fn",
+            args_json="{}",
+            status="failed",
+            attempts=3,
+            last_error="RuntimeError('upstream 5xx')",
+            completed_at=datetime(2026, 5, 1, tzinfo=UTC),
+        ))
+        session.add(JobRecord(
+            function_ref="m.cancelled_fn",
+            args_json="{}",
+            status="cancelled",
+            completed_at=datetime(2026, 5, 1, tzinfo=UTC),
+        ))
+        session.commit()
+
+    _sign_in(client)
+    r = client.get("/auth/admin/jobs")
+    assert r.status_code == 200
+    body = r.text
+    # Function refs render in the table.
+    assert "m.pending_fn" in body
+    assert "m.done_fn" in body
+    assert "m.failed_fn" in body
+    assert "m.cancelled_fn" in body
+    # Each status uses its own badge class so the CSS picks the right colour.
+    for cls in ("badge pending", "badge done", "badge failed", "badge cancelled"):
+        assert cls in body
+    # Failed row exposes the truncated error preview.
+    assert "upstream 5xx" in body
+    # Summary header counts the rows correctly.
+    assert "4 job(s)" in body
+
+
+def test_jobs_dashboard_status_filter_narrows_table(setup) -> None:
+    """``?status=failed`` shows only failed rows; the chip for that
+    status is active, and the page summary mirrors the filter."""
+    from sqlmodel import Session
+
+    from parbaked.queue import JobRecord
+
+    client, pb = setup
+    with Session(pb.engine) as session:
+        session.add(JobRecord(
+            function_ref="m.fn",
+            args_json="{}",
+            status="pending",
+        ))
+        session.add(JobRecord(
+            function_ref="m.fn",
+            args_json="{}",
+            status="failed",
+            attempts=3,
+            last_error="boom",
+        ))
+        session.commit()
+
+    _sign_in(client)
+    r = client.get("/auth/admin/jobs?status=failed")
+    assert r.status_code == 200
+    body = r.text
+    assert "1 job(s)" in body
+    assert "filter: failed" in body
+    # Only the failed row's error preview is in the page; the pending
+    # row's function ref appears in the test only via the function_ref
+    # column — but since both rows have the same function_ref string,
+    # we instead assert on the badge presence.
+    assert "badge failed" in body
+    assert "badge pending" not in body
+
+
+def test_jobs_dashboard_invalid_status_silently_coerces_to_all(setup) -> None:
+    """A bookmark referencing a removed status doesn't 4xx — the
+    renderer coerces to 'all'. Operators bookmarking the page
+    shouldn't get a hard error on a future status rename."""
+    client, _ = setup
+    _sign_in(client)
+    r = client.get("/auth/admin/jobs?status=zzzbogus")
+    assert r.status_code == 200
+    assert "No jobs match this filter." in r.text
+
+
+def test_jobs_dashboard_paginates(setup) -> None:
+    """120 rows + page size 50 = 3 pages. Page 2 has its prev/next
+    links enabled and the page summary reads "page 2 of 3"."""
+    from sqlmodel import Session
+
+    from parbaked.queue import JobRecord
+
+    client, pb = setup
+    with Session(pb.engine) as session:
+        for i in range(120):
+            session.add(JobRecord(
+                function_ref=f"m.fn_{i}",
+                args_json="{}",
+                status="done",
+            ))
+        session.commit()
+
+    _sign_in(client)
+    r = client.get("/auth/admin/jobs?page=2")
+    assert r.status_code == 200
+    body = r.text
+    assert "page 2 of 3" in body
+    assert "?page=1" in body  # prev link
+    assert "?page=3" in body  # next link
+
+
+def test_jobs_dashboard_first_page_disables_prev(setup) -> None:
+    """Page 1 has the prev link rendered as a disabled span, not an
+    ``<a>``; same logic on the last page for next."""
+    from sqlmodel import Session
+
+    from parbaked.queue import JobRecord
+
+    client, pb = setup
+    with Session(pb.engine) as session:
+        session.add(JobRecord(
+            function_ref="m.fn",
+            args_json="{}",
+            status="done",
+        ))
+        session.commit()
+
+    _sign_in(client)
+    r = client.get("/auth/admin/jobs")
+    body = r.text
+    # Single row → page 1 of 1 → both prev AND next are disabled spans.
+    assert 'class="stale"' in body
+    # Two stale spans on the pager — prev + next.
+    assert body.count('class="stale"') == 2
+
+
+def test_admin_dashboard_nav_links_to_jobs(setup) -> None:
+    """The main user-list dashboard's nav row links to the jobs
+    page so an admin clicking through finds it without typing the URL."""
+    client, _ = setup
+    _sign_in(client)
+    r = client.get("/auth/admin")
+    body = r.text
+    # The "Jobs" link in the admin nav points at the new dashboard.
+    assert 'href="/auth/admin/jobs"' in body
+    assert ">Jobs</a>" in body

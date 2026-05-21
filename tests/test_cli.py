@@ -2238,3 +2238,172 @@ def test_completions_listed_in_root_help() -> None:
     result = runner.invoke(cli_app, ["--help"])
     assert result.exit_code == 0, result.output
     assert "completions" in _flatten(result.output)
+
+
+# -------------------- parbaked jobs retry / cancel / purge (#446) --------------------
+
+
+def _seed_job(project_dir: Path, **kwargs) -> int:
+    """Helper: insert a JobRecord into the test project's DB and
+    return its id. Callers override the defaults (status, last_error,
+    completed_at, …) via kwargs."""
+    from sqlmodel import Session, create_engine
+
+    from parbaked.queue import JobRecord
+
+    eng = create_engine(f"sqlite:///{project_dir / 'parbaked.db'}")
+    defaults = dict(function_ref="m.fn", args_json="{}", status="pending")
+    defaults.update(kwargs)
+    with Session(eng) as session:
+        row = JobRecord(**defaults)
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        return row.id
+
+
+def test_jobs_retry_flips_failed_row_to_pending(project_dir: Path) -> None:
+    """End-to-end: ``parbaked jobs retry <id>`` resets a failed row."""
+    job_id = _seed_job(
+        project_dir, status="failed", attempts=3, last_error="boom",
+    )
+    result = runner.invoke(cli_app, ["jobs", "retry", str(job_id)])
+    assert result.exit_code == 0, result.output
+    assert "retried job" in result.output
+
+    # Verify the DB state actually changed — not just a stdout claim.
+    from sqlmodel import Session, create_engine
+
+    from parbaked.queue import JobRecord
+
+    eng = create_engine(f"sqlite:///{project_dir / 'parbaked.db'}")
+    with Session(eng) as session:
+        row = session.get(JobRecord, job_id)
+        assert row.status == "pending"
+        assert row.attempts == 0
+        assert row.last_error is None
+
+
+def test_jobs_retry_running_row_exits_nonzero(project_dir: Path) -> None:
+    """Retrying a running row exits non-zero with the clear error."""
+    job_id = _seed_job(project_dir, status="running")
+    result = runner.invoke(cli_app, ["jobs", "retry", str(job_id)])
+    assert result.exit_code == 1
+    assert "running" in result.output
+
+
+def test_jobs_retry_json_envelope(project_dir: Path) -> None:
+    """``--json`` mirrors the MCP envelope shape byte-for-byte."""
+    job_id = _seed_job(project_dir, status="failed", attempts=3)
+    result = runner.invoke(cli_app, ["jobs", "retry", str(job_id), "--json"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["ok"] is True
+    assert payload["id"] == job_id
+    assert payload["status"] == "pending"
+    assert payload["previous_status"] == "failed"
+
+
+def test_jobs_cancel_flips_pending_row(project_dir: Path) -> None:
+    """Happy path: pending → cancelled."""
+    job_id = _seed_job(project_dir, status="pending")
+    result = runner.invoke(cli_app, ["jobs", "cancel", str(job_id)])
+    assert result.exit_code == 0, result.output
+    assert "cancelled job" in result.output
+
+    from sqlmodel import Session, create_engine
+
+    from parbaked.queue import JobRecord
+
+    eng = create_engine(f"sqlite:///{project_dir / 'parbaked.db'}")
+    with Session(eng) as session:
+        row = session.get(JobRecord, job_id)
+        assert row.status == "cancelled"
+
+
+def test_jobs_cancel_done_row_exits_nonzero(project_dir: Path) -> None:
+    """A done row can't be cancelled — exit non-zero with explanation."""
+    job_id = _seed_job(project_dir, status="done")
+    result = runner.invoke(cli_app, ["jobs", "cancel", str(job_id)])
+    assert result.exit_code == 1
+    assert "pending" in result.output  # error mentions the required state
+
+
+def test_jobs_purge_sweeps_terminal_rows(project_dir: Path) -> None:
+    """Default purge removes done+failed > 7 days old."""
+    from datetime import UTC, datetime, timedelta
+
+    old = datetime.now(UTC) - timedelta(days=30)
+    _seed_job(project_dir, status="done", completed_at=old)
+    _seed_job(project_dir, status="failed", completed_at=old)
+    _seed_job(project_dir, status="pending")  # untouched
+
+    result = runner.invoke(cli_app, ["jobs", "purge"])
+    assert result.exit_code == 0, result.output
+    assert "purged 2 row(s)" in result.output
+
+
+def test_jobs_purge_explicit_older_than(project_dir: Path) -> None:
+    """``--older-than 1h`` overrides the 7-day default."""
+    from datetime import UTC, datetime, timedelta
+
+    just_old = datetime.now(UTC) - timedelta(hours=2)
+    fresh = datetime.now(UTC) - timedelta(minutes=10)
+    _seed_job(project_dir, status="done", completed_at=just_old)
+    _seed_job(project_dir, status="done", completed_at=fresh)
+
+    result = runner.invoke(
+        cli_app, ["jobs", "purge", "--older-than", "1h"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "purged 1 row(s)" in result.output
+
+
+def test_jobs_purge_rejects_bad_older_than(project_dir: Path) -> None:
+    """An invalid ``--older-than`` value exits non-zero before touching the DB."""
+    result = runner.invoke(
+        cli_app, ["jobs", "purge", "--older-than", "7min"]
+    )
+    assert result.exit_code == 1
+    assert "suffix" in result.output
+
+
+def test_jobs_purge_status_explicit_cancelled(project_dir: Path) -> None:
+    """``--status cancelled`` opts in to sweeping the audit trail."""
+    from datetime import UTC, datetime, timedelta
+
+    _seed_job(
+        project_dir,
+        status="cancelled",
+        completed_at=datetime.now(UTC) - timedelta(days=30),
+    )
+    # Default would NOT sweep cancelled — confirm:
+    result_default = runner.invoke(cli_app, ["jobs", "purge"])
+    assert "purged 0 row(s)" in result_default.output
+    # Now opt in.
+    result_explicit = runner.invoke(
+        cli_app, ["jobs", "purge", "--status", "cancelled"]
+    )
+    assert result_explicit.exit_code == 0
+    assert "purged 1 row(s)" in result_explicit.output
+
+
+def test_jobs_cancel_json_envelope(project_dir: Path) -> None:
+    """``--json`` on cancel returns the same envelope MCP does."""
+    job_id = _seed_job(project_dir, status="pending")
+    result = runner.invoke(cli_app, ["jobs", "cancel", str(job_id), "--json"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["ok"] is True
+    assert payload["status"] == "cancelled"
+
+
+def test_jobs_purge_json_envelope(project_dir: Path) -> None:
+    """``--json`` on purge returns ``{"ok": true, "deleted": N, ...}``."""
+    result = runner.invoke(cli_app, ["jobs", "purge", "--json"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["ok"] is True
+    assert payload["deleted"] == 0
+    assert "cutoff" in payload
+    assert "statuses" in payload
