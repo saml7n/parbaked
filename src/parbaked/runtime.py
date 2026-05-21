@@ -292,20 +292,51 @@ def create_app(
     """
     global _active
 
+    # If ``config_path`` is set, the project root is somewhere other
+    # than cwd — every downstream discovery step (``models.py`` import,
+    # ``hooks.py`` import, routes/ walk, frontend source_dir lookup)
+    # must resolve relative to it. Pre-#519 we only chdir'd for the
+    # ``ParbakedConfig()`` call and restored cwd before the autoload
+    # calls — leaving every other resolution looking at the wrong dir
+    # (route auto-discovery missed the project's routes/, models.py
+    # never imported, frontend source_dir warning fired). The fix is
+    # to shift cwd for the ENTIRE create_app body when config_path is
+    # set, restoring on a single outer finally. FastAPI itself doesn't
+    # touch cwd; the only callers that do are the discovery helpers
+    # we want to redirect anyway.
+    import os
+    prev_cwd = Path.cwd()
+    chdir_done = False
+    if config_path is not None:
+        target = Path(config_path)
+        if target.is_file():
+            target = target.parent
+        os.chdir(target.resolve())
+        chdir_done = True
+    try:
+        return _create_app_inner(
+            config=config,
+            routes_dir=routes_dir,
+            parbaked_kwargs=parbaked_kwargs,
+        )
+    finally:
+        if chdir_done:
+            os.chdir(prev_cwd)
+
+
+def _create_app_inner(
+    *,
+    config: ParbakedConfig | None,
+    routes_dir: Path | str | None,
+    parbaked_kwargs: dict[str, Any],
+) -> FastAPI:
+    """Inner body of ``create_app`` — extracted so the cwd-restore
+    ``finally`` in ``create_app`` wraps every discovery step that
+    keys off the project root (#519)."""
+    global _active
+
     if config is None:
-        if config_path is not None:
-            import os
-            prev_cwd = Path.cwd()
-            target = Path(config_path)
-            if target.is_file():
-                target = target.parent
-            try:
-                os.chdir(target)
-                config = ParbakedConfig()
-            finally:
-                os.chdir(prev_cwd)
-        else:
-            config = ParbakedConfig()
+        config = ParbakedConfig()
 
     # Best-effort import of the project's ``models.py`` BEFORE Parbaked
     # runs ``SQLModel.metadata.create_all``. Without this, any
