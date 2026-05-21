@@ -817,3 +817,545 @@ def test_record_to_dict_handles_none_policy_and_key(engine) -> None:
     out = _record_to_dict(row)
     assert out["policy_json"] is None
     assert out["idempotency_key"] is None
+
+
+# --------------------------------------------------------------- #474: timeout = non-retryable
+#
+# Tester review on #473 caught a race: a timed-out job has its
+# ``attempts`` incremented and goes back to ``pending``, but the
+# original runner thread is still alive (Python can't kill it). The
+# next pickup starts a SECOND runner of the same function while the
+# original zombie is still mutating shared state. The fix is the
+# asymmetry now encoded in ``_record_failure``: a
+# :class:`_JobTimeoutError` flips the row straight to ``failed``
+# regardless of the retry budget; the budget is reserved for *raised*
+# exceptions, which the worker actually does have control over.
+
+
+def test_timeout_is_non_retryable_flips_to_failed_after_first_attempt(
+    patched_active, engine,
+) -> None:
+    """**The load-bearing #474 fix.** A timed-out job must NOT retry —
+    even when ``max_attempts > 1`` would normally license another
+    attempt. The retry would race the still-alive zombie thread.
+
+    Scenario:
+    1. ``@register(timeout=0.1, max_attempts=3)`` against a function
+       that ``time.sleep(0.5)``.
+    2. One tick. The thread join times out at 0.1s; the row should
+       land in ``failed`` (attempts=1), NOT in ``pending`` for retry.
+    3. A second tick is a no-op — no pickup, no second runner thread.
+
+    Uses real ``time.sleep`` because the behaviour under test IS the
+    thread-join timeout. The total wall-clock is < 1s.
+    """
+
+    @pq.register(timeout=1, max_attempts=3)  # 1s ceiling at the surface
+    def slow_fn() -> None:
+        time.sleep(0.5)
+
+    job = pq.enqueue(slow_fn)
+    # Force a sub-second timeout into the row (the @register surface
+    # restricts to int but the worker reads from JSON, which accepts
+    # floats — same pattern the existing timeout test uses).
+    with Session(engine) as session:
+        row = session.get(JobRecord, job.id)
+        import json as _json
+        policy_data = _json.loads(row.policy_json)
+        policy_data["timeout"] = 0.1
+        row.policy_json = _json.dumps(policy_data)
+        session.add(row)
+        session.commit()
+        job_id = row.id
+
+    worker = JobWorker(engine, clock=FakeClock())
+    worker._tick()
+
+    with Session(engine) as session:
+        row = session.get(JobRecord, job_id)
+        assert row.status == "failed", (
+            f"timeout must flip straight to failed regardless of "
+            f"max_attempts=3 (got status={row.status}, "
+            f"attempts={row.attempts}, last_error={row.last_error!r})"
+        )
+        assert row.attempts == 1, (
+            "the dashboard should show 'attempt 1 of N timed out', not "
+            "'attempt 0' — the row WAS attempted, the queue just "
+            f"refuses to retry it. Got attempts={row.attempts}"
+        )
+        assert row.last_error is not None
+        assert "timed out" in row.last_error.lower(), (
+            f"last_error must mention 'timed out' so the operator can "
+            f"tell timeout from raised exception: {row.last_error!r}"
+        )
+
+    # Confirm the worker won't pick the row up again. The next tick
+    # should be a no-op because the row is now terminal.
+    second_tick = worker._tick()
+    assert second_tick is False, (
+        "a failed row must not be picked up — the whole point of #474 "
+        "is to prevent the second runner thread"
+    )
+
+
+def test_timeout_last_error_includes_function_path_and_seconds(
+    patched_active, engine,
+) -> None:
+    """The ``last_error`` message on a timeout must include the
+    function's dotted path AND the wall-clock seconds — the operator
+    debugging a stuck queue needs to know WHICH function timed out and
+    AT WHAT ceiling."""
+
+    @pq.register(timeout=1, max_attempts=1)
+    def slow_fn() -> None:
+        time.sleep(0.3)
+
+    job = pq.enqueue(slow_fn)
+    with Session(engine) as session:
+        row = session.get(JobRecord, job.id)
+        import json as _json
+        policy_data = _json.loads(row.policy_json)
+        policy_data["timeout"] = 0.05
+        row.policy_json = _json.dumps(policy_data)
+        session.add(row)
+        session.commit()
+        job_id = row.id
+
+    worker = JobWorker(engine, clock=FakeClock())
+    worker._tick()
+
+    with Session(engine) as session:
+        row = session.get(JobRecord, job_id)
+        # Function path: the dotted path makes it possible to grep the
+        # codebase from the dashboard.
+        assert "slow_fn" in row.last_error, (
+            f"last_error must include the function name: {row.last_error!r}"
+        )
+        # Wall-clock seconds: the operator needs to know what ceiling
+        # the row was running under.
+        assert "0.05" in row.last_error, (
+            f"last_error must include the timeout seconds: {row.last_error!r}"
+        )
+
+
+def test_raised_exception_still_retries_after_474_fix(
+    patched_active, engine,
+) -> None:
+    """**Symmetric guarantee** — #474 made TIMEOUTS non-retryable but
+    must NOT break the retry-on-raised-exception path. A regular
+    ``ValueError`` from the function body must still go back to
+    ``pending`` until the budget is exhausted, then flip to
+    ``failed`` — the original a3/a4/a5 behaviour."""
+
+    @pq.register(max_attempts=3)
+    def flaky() -> None:
+        raise ValueError("transient upstream blip")
+
+    job = pq.enqueue(flaky)
+    job_id = job.id
+
+    clock = FakeClock()
+    worker = JobWorker(engine, clock=clock)
+
+    # First two attempts must retry — the budget covers 3.
+    for expected in (1, 2):
+        worker._tick()
+        clock.advance(100)
+        with Session(engine) as session:
+            row = session.get(JobRecord, job_id)
+            assert row.attempts == expected
+            assert row.status == "pending", (
+                f"raised exception must retry (got status={row.status} at "
+                f"attempt {expected}); the #474 timeout asymmetry must "
+                f"not break the normal retry path"
+            )
+
+    # Third attempt exhausts the budget — only NOW does it flip to failed.
+    worker._tick()
+    with Session(engine) as session:
+        row = session.get(JobRecord, job_id)
+        assert row.status == "failed"
+        assert row.attempts == 3
+
+
+# --------------------------------------------------------------- #475 (2): max_attempts validation
+
+
+def test_job_policy_max_attempts_zero_raises_value_error() -> None:
+    """``JobPolicy(max_attempts=0)`` must be rejected at construction
+    time — pre-fix it would silently strand any row built from it,
+    because the worker's ``attempts >= max_attempts`` filter is true
+    at attempts=0 and the row never gets picked up."""
+    with pytest.raises(ValueError) as exc_info:
+        JobPolicy(max_attempts=0)
+    assert "max_attempts must be >= 1" in str(exc_info.value), (
+        f"the error message should name the field and the constraint: "
+        f"{exc_info.value!r}"
+    )
+
+
+def test_job_policy_max_attempts_negative_raises_value_error() -> None:
+    """A negative ``max_attempts`` is the same hazard as zero — reject
+    at construction time."""
+    with pytest.raises(ValueError):
+        JobPolicy(max_attempts=-1)
+    with pytest.raises(ValueError):
+        JobPolicy(max_attempts=-100)
+
+
+def test_job_policy_max_attempts_one_is_valid_edge_case() -> None:
+    """``max_attempts=1`` IS valid (the 'try once, then give up'
+    recipe). The validator must not over-correct and reject the
+    legitimate edge case along with the bogus 0 / -N values."""
+    policy = JobPolicy(max_attempts=1)
+    assert policy.max_attempts == 1
+
+
+def test_job_policy_backoff_base_zero_raises_value_error() -> None:
+    """Non-positive ``backoff_base`` produces a zero (or negative)
+    backoff window — the eligibility filter would be trivially-true
+    and the worker would burn CPU on a constantly-failing row.
+    Reject at construction time alongside the ``max_attempts``
+    validation."""
+    with pytest.raises(ValueError):
+        JobPolicy(backoff_base=0)
+    with pytest.raises(ValueError):
+        JobPolicy(backoff_base=-5)
+
+
+def test_register_with_max_attempts_zero_raises_at_decoration_time(
+    patched_active, engine,
+) -> None:
+    """``@register(max_attempts=0) def f(): ...`` must raise at module
+    import time — the dataclass constructor inside ``register`` is
+    what triggers the validation, so the stack frame points at the
+    consumer's decoration site rather than at a runtime worker pickup.
+    Much more debuggable than discovering at runtime that a row sat
+    in ``pending`` forever."""
+
+    with pytest.raises(ValueError):
+
+        @pq.register(max_attempts=0)
+        def stranded() -> None:
+            return None
+
+
+def test_job_policy_from_json_max_attempts_zero_falls_back_to_default(
+    caplog,
+) -> None:
+    """The JSON boundary tolerates a bad value differently from the
+    public constructor: it logs a WARNING and falls back to the
+    default. Crashing the worker on a hand-edited DB row would be
+    worse than running with the default budget."""
+    import logging as _logging
+    with caplog.at_level(_logging.WARNING, logger="parbaked.queue"):
+        policy = JobPolicy.from_json('{"max_attempts": 0}')
+    assert policy.max_attempts == 3, (
+        "from_json must fall back to default 3 (not crash); "
+        f"got {policy.max_attempts}"
+    )
+    # Warning was logged so the anomaly is still observable.
+    assert any(
+        "max_attempts" in rec.getMessage() for rec in caplog.records
+    ), f"expected a WARNING naming max_attempts; got {caplog.records!r}"
+
+
+def test_job_policy_from_json_backoff_base_zero_falls_back_to_default(
+    caplog,
+) -> None:
+    """Same shape as the ``max_attempts`` JSON fallback — invalid
+    ``backoff_base`` values log a warning and the default (2) is used."""
+    import logging as _logging
+    with caplog.at_level(_logging.WARNING, logger="parbaked.queue"):
+        policy = JobPolicy.from_json('{"backoff_base": 0}')
+    assert policy.backoff_base == 2
+    assert any("backoff_base" in rec.getMessage() for rec in caplog.records)
+
+
+# --------------------------------------------------------------- #475 (4): bool rejected
+
+
+def test_job_policy_from_json_rejects_bool_for_max_attempts(caplog) -> None:
+    """``{"max_attempts": true}`` must NOT decode to
+    ``JobPolicy(max_attempts=True)``. ``isinstance(True, int)`` is
+    True in Python so the naive check would accept it — innocuous in
+    practice (True == 1) but unprincipled, and asymmetric with the
+    public ``__post_init__`` validator which also rejects bools."""
+    import logging as _logging
+    with caplog.at_level(_logging.WARNING, logger="parbaked.queue"):
+        policy = JobPolicy.from_json('{"max_attempts": true}')
+    # Falls back to default, not True.
+    assert policy.max_attempts == 3
+    assert policy.max_attempts is not True
+
+
+def test_job_policy_from_json_rejects_bool_for_backoff_base(caplog) -> None:
+    """Same shape for ``backoff_base`` — booleans don't round-trip
+    cleanly through the JSON boundary."""
+    import logging as _logging
+    with caplog.at_level(_logging.WARNING, logger="parbaked.queue"):
+        policy = JobPolicy.from_json('{"backoff_base": true}')
+    assert policy.backoff_base == 2
+    assert policy.backoff_base is not True
+
+
+def test_job_policy_constructor_rejects_bool_for_max_attempts() -> None:
+    """The public constructor must also reject bools — same discipline
+    as the JSON boundary. Catches ``@register(max_attempts=True)``
+    typos at decoration time."""
+    with pytest.raises(ValueError):
+        JobPolicy(max_attempts=True)
+    with pytest.raises(ValueError):
+        JobPolicy(max_attempts=False)
+
+
+# --------------------------------------------------------------- #475 (3): empty-string key
+
+
+def test_enqueue_empty_string_idempotency_key_does_not_dedupe(
+    patched_active, engine,
+) -> None:
+    """``enqueue(fn, idempotency_key="")`` must NOT dedupe against
+    another empty-string call — both produce fresh rows. Pre-fix the
+    guard was ``if idempotency_key is not None`` which let the empty
+    string through; a consumer pulling the key from
+    ``request.json.get("key", "")`` would foot-gun themselves into
+    deduping every empty-key call into a single row."""
+
+    @pq.register
+    def fn(x: int) -> None:
+        return None
+
+    first = pq.enqueue(fn, x=1, idempotency_key="")
+    second = pq.enqueue(fn, x=2, idempotency_key="")
+
+    assert first.id != second.id, (
+        "empty-string idempotency_key must not dedupe — got the same id "
+        f"({first.id}) for both calls"
+    )
+    with Session(engine) as session:
+        rows = session.exec(select(JobRecord)).all()
+        assert len(rows) == 2
+        # Both rows must persist NULL in the column (empty string is
+        # normalised to None at the top of enqueue so the partial
+        # UNIQUE index's ``WHERE idempotency_key IS NOT NULL`` predicate
+        # excludes them).
+        assert all(r.idempotency_key is None for r in rows), (
+            f"empty string should be normalised to NULL on persist; "
+            f"got {[r.idempotency_key for r in rows]!r}"
+        )
+
+
+def test_enqueue_empty_string_and_real_key_are_independent(
+    patched_active, engine,
+) -> None:
+    """``enqueue(fn, idempotency_key="x")`` and
+    ``enqueue(fn, idempotency_key="")`` must produce independent rows
+    — the empty-string-as-None semantic must NOT accidentally collide
+    with explicit-key rows."""
+
+    @pq.register
+    def fn() -> None:
+        return None
+
+    real = pq.enqueue(fn, idempotency_key="x")
+    empty = pq.enqueue(fn, idempotency_key="")
+    assert real.id != empty.id
+    # Re-enqueue with the same real key — that one DOES dedupe.
+    real_again = pq.enqueue(fn, idempotency_key="x")
+    assert real_again.id == real.id, (
+        "the empty-string fix must not break the real-key dedupe path"
+    )
+
+
+# --------------------------------------------------------------- #475 (1): partial UNIQUE index
+
+
+@pytest.fixture
+def file_engine(tmp_path) -> Iterator:
+    """File-backed SQLite engine with migration ``_009`` applied — for
+    concurrency tests that need real cross-thread connections.
+
+    The in-memory ``StaticPool`` fixture used elsewhere in this module
+    multiplexes one connection across threads (and triggers SQLite
+    cross-thread cursor reuse errors that look like contention bugs).
+    The contention test in ``tests/test_queue.py`` uses the same
+    file-backed shape — we follow its lead.
+
+    The partial UNIQUE index from ``_009`` is what enforces the dedupe
+    atomicity contract this set of tests is exercising. We apply it
+    here directly (rather than running the full migration chain)
+    because the test fixture's bare ``create_all`` doesn't know about
+    SQLite-specific partial-index DDL.
+    """
+    db_path = tmp_path / "queue_dedupe_race.db"
+    eng = create_engine(
+        f"sqlite:///{db_path}",
+        connect_args={"check_same_thread": False},
+    )
+    SQLModel.metadata.create_all(eng)
+    # Apply migration _009 — partial UNIQUE index on
+    # (function_ref, idempotency_key) WHERE status IN active set.
+    from parbaked.migrations._009_jobs_idem_unique import up as _009
+    with eng.begin() as conn:
+        _009(conn)
+    yield eng
+
+
+@pytest.fixture
+def patched_active_file(monkeypatch, file_engine):
+    """Same as ``patched_active`` but pointed at the file-backed engine
+    so concurrent threads share one DB across real connections."""
+
+    class _Stub:
+        pass
+
+    stub = _Stub()
+    stub.engine = file_engine
+    from parbaked import runtime as _rt
+
+    monkeypatch.setattr(_rt, "_active", stub)
+    return stub
+
+
+def test_concurrent_enqueue_with_same_idempotency_key_writes_one_row(
+    patched_active_file, file_engine,
+) -> None:
+    """**The load-bearing #475 (1) test.** Two threads call
+    ``enqueue(fn, idempotency_key="X")`` simultaneously. Pre-fix the
+    SELECT-then-INSERT race admitted two rows; with the partial UNIQUE
+    index the second INSERT trips ``IntegrityError`` and the loser
+    re-runs the dedupe lookup to return the winner's row.
+
+    Expectations:
+    - Exactly ONE row in the DB after both threads complete.
+    - Both threads return a ``JobRecord`` with the SAME ``id``.
+    - No spurious exception escaped either thread.
+
+    Uses the file-backed engine fixture so the two threads have real
+    independent connections (the in-memory ``StaticPool`` would
+    multiplex one connection and mask the race the test is meant to
+    cover).
+    """
+    import threading as _threading
+
+    @pq.register
+    def fn(x: int) -> None:
+        return None
+
+    results: dict[int, pq.JobRecord] = {}
+    errors: dict[int, BaseException] = {}
+    barrier = _threading.Barrier(2)
+
+    def worker(tid: int) -> None:
+        try:
+            barrier.wait()
+            results[tid] = pq.enqueue(fn, x=tid, idempotency_key="X")
+        except BaseException as exc:  # noqa: BLE001 — record for the test
+            errors[tid] = exc
+
+    t1 = _threading.Thread(target=worker, args=(1,))
+    t2 = _threading.Thread(target=worker, args=(2,))
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert not errors, f"no thread should have raised; got {errors!r}"
+    assert len(results) == 2
+    assert results[1].id == results[2].id, (
+        "both threads must return the SAME id — the dedupe race's "
+        "loser observes the winner. Got "
+        f"id1={results[1].id}, id2={results[2].id}"
+    )
+    with Session(file_engine) as session:
+        rows = session.exec(select(JobRecord)).all()
+        assert len(rows) == 1, (
+            f"exactly one row should exist; got {len(rows)} rows: "
+            f"{[(r.id, r.idempotency_key, r.args_json) for r in rows]!r}"
+        )
+
+
+def test_failed_row_does_not_block_re_enqueue_under_unique_index(
+    patched_active_file, file_engine,
+) -> None:
+    """The partial UNIQUE index has ``WHERE status IN
+    ('pending','running','done')`` precisely so failed rows don't
+    immortalise the key — confirm the constraint and the Python-level
+    dedupe agree on this contract."""
+
+    @pq.register
+    def fn() -> None:
+        return None
+
+    first = pq.enqueue(fn, idempotency_key="K")
+    with Session(file_engine) as session:
+        row = session.get(JobRecord, first.id)
+        row.status = "failed"
+        row.completed_at = datetime.now(UTC)
+        row.attempts = 3
+        session.add(row)
+        session.commit()
+
+    # The failed row is OUTSIDE the partial unique index's WHERE
+    # predicate, so the new INSERT must succeed.
+    second = pq.enqueue(fn, idempotency_key="K")
+    assert second.id != first.id, (
+        "the partial UNIQUE index must EXCLUDE failed rows from the "
+        "uniqueness constraint — the spec's 'failures don't "
+        "immortalise the key' guarantee"
+    )
+    with Session(file_engine) as session:
+        rows = session.exec(select(JobRecord)).all()
+        assert len(rows) == 2
+
+
+def test_cancelled_row_does_not_block_re_enqueue_under_unique_index(
+    patched_active_file, file_engine,
+) -> None:
+    """Symmetric with the failed-row case — ``cancelled`` is also
+    outside the partial UNIQUE index's predicate."""
+
+    @pq.register
+    def fn() -> None:
+        return None
+
+    first = pq.enqueue(fn, idempotency_key="K2")
+    with Session(file_engine) as session:
+        row = session.get(JobRecord, first.id)
+        row.status = "cancelled"
+        row.completed_at = datetime.now(UTC)
+        session.add(row)
+        session.commit()
+
+    second = pq.enqueue(fn, idempotency_key="K2")
+    assert second.id != first.id
+
+
+def test_partial_unique_index_blocks_duplicate_at_db_layer(
+    patched_active_file, file_engine,
+) -> None:
+    """Defence-in-depth: bypass ``enqueue``'s Python-level dedupe by
+    inserting a row directly, then attempt a second INSERT with the
+    same ``(function_ref, idempotency_key)`` in an active status. The
+    DB-layer UNIQUE constraint must refuse.
+
+    Without the partial UNIQUE index this test would silently insert
+    two rows; with it, the second INSERT raises ``IntegrityError``."""
+    from sqlalchemy.exc import IntegrityError as _IE
+
+    path = "tests.test_queue_a5.dummy"
+    with Session(file_engine) as session:
+        session.add(JobRecord(
+            function_ref=path, args_json="{}", idempotency_key="DBKEY",
+            status="pending",
+        ))
+        session.commit()
+
+    with Session(file_engine) as session:
+        session.add(JobRecord(
+            function_ref=path, args_json="{}", idempotency_key="DBKEY",
+            status="pending",
+        ))
+        with pytest.raises(_IE):
+            session.commit()

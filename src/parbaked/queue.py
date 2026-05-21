@@ -135,6 +135,7 @@ from typing import Any, Literal, Protocol
 
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Field, Session, SQLModel, select
 
 logger = logging.getLogger("parbaked.queue")
@@ -198,7 +199,74 @@ class JobPolicy:
     #: thread doesn't exit in time. Python can't actually kill the
     #: thread — the function may continue running after the row is
     #: failed — which is documented in :meth:`JobWorker._run_with_timeout`.
+    #:
+    #: **Timeout is non-retryable** (#474). When the join times out, the
+    #: row goes straight to ``status='failed'`` regardless of any
+    #: remaining ``max_attempts`` budget. Retrying a timeout while the
+    #: original thread is still alive would stack zombie threads on
+    #: shared state — see :meth:`JobWorker._run_with_timeout` and
+    #: :meth:`JobWorker._record_failure` for the asymmetry rationale.
     timeout: int | None = None
+
+    def __post_init__(self) -> None:
+        """Validate the policy at construction time (#475 (2)).
+
+        Pre-fix, ``JobPolicy(max_attempts=0)`` constructed fine but the
+        resulting row tripped the worker's ``attempts >= max_attempts``
+        guard at attempts=0 and was silently filtered out of pickup
+        forever — never executed, never flipped to ``failed``, zero
+        observability for the operator who wrote ``@register(
+        max_attempts=0)`` thinking "try once, then give up" (the right
+        spelling for that is ``max_attempts=1``).
+
+        The right place to catch the typo is at the dataclass
+        constructor: that's where ``@register(...)`` builds the policy,
+        so ``@register(max_attempts=0) def f(): ...`` raises at module
+        import time and the operator sees the stack frame pointing at
+        their own decoration. The :meth:`from_json` boundary tolerates
+        the same bad input differently — it logs a WARNING and falls
+        back to defaults — because crashing the worker on a hand-edited
+        DB row is worse than running the row with the default budget.
+
+        Same shape for ``backoff_base``: a non-positive base produces a
+        backoff of zero (or negative) seconds, which makes the
+        eligibility filter trivially-true and the worker burns CPU on a
+        constantly-failing row. Reject at construction time.
+        """
+        if not isinstance(self.max_attempts, int) or isinstance(
+            self.max_attempts, bool
+        ):
+            # ``bool`` is a subclass of ``int`` in Python, so an
+            # accidental ``max_attempts=True`` would pass an
+            # ``isinstance(..., int)`` check. Reject it: True/False as a
+            # retry budget is almost certainly a bug.
+            raise ValueError(
+                f"max_attempts must be an int (got {type(self.max_attempts).__name__}); "
+                "the retry budget is an integer, not a boolean."
+            )
+        if self.max_attempts < 1:
+            raise ValueError(
+                f"max_attempts must be >= 1, got {self.max_attempts}. "
+                "A budget of 0 (or negative) would strand the row in "
+                "'pending' forever — the worker's eligibility filter "
+                "skips rows whose attempts have already reached the "
+                "budget, and attempts starts at 0. Use max_attempts=1 "
+                "for 'try once, then give up'."
+            )
+        if not isinstance(self.backoff_base, int) or isinstance(
+            self.backoff_base, bool
+        ):
+            raise ValueError(
+                f"backoff_base must be an int (got {type(self.backoff_base).__name__}); "
+                "the backoff schedule is integer-valued, not a boolean."
+            )
+        if self.backoff_base <= 0:
+            raise ValueError(
+                f"backoff_base must be > 0, got {self.backoff_base}. "
+                "A non-positive base produces a zero (or negative) "
+                "backoff window, which makes a constantly-failing row "
+                "spin the worker. Use 1 for 'retry immediately'."
+            )
 
     def backoff_seconds(self, attempts: int) -> float:
         """Return the cooldown between attempt ``attempts`` and the next pickup.
@@ -254,6 +322,16 @@ class JobPolicy:
         so a partial-rollback of an a6 → a5 deploy doesn't take the
         queue offline. Unknown ``backoff`` values fall back to
         ``exponential`` for the same reason.
+
+        Invalid-but-known fields are tolerated similarly: a row with
+        ``max_attempts=0`` (the strand-the-row hazard from #475 (2)) or
+        ``max_attempts=true`` (the bool-as-int hazard from #475 (4))
+        logs a WARNING and the field falls back to the default. The
+        public :meth:`__post_init__` validator catches these eagerly at
+        decoration time — by the JSON boundary the row already exists
+        and refusing to deserialise would crash the worker; logging +
+        defaulting keeps the queue alive while still signalling the
+        anomaly. Same shape as the unknown-key tolerance.
         """
         if payload is None or payload == "":
             return cls()
@@ -271,21 +349,62 @@ class JobPolicy:
             return cls()
         # Filter to known fields only; tolerate forward-compat additions.
         kwargs: dict[str, Any] = {}
-        if isinstance(data.get("max_attempts"), int):
-            kwargs["max_attempts"] = data["max_attempts"]
+        # ``max_attempts`` — int, not bool (#475 (4): ``isinstance(True,
+        # int)`` is True, so the naive check would accept booleans),
+        # and >= 1 (#475 (2): zero or negative budgets strand the row).
+        raw_max = data.get("max_attempts")
+        if raw_max is not None:
+            if (
+                isinstance(raw_max, int)
+                and not isinstance(raw_max, bool)
+                and raw_max >= 1
+            ):
+                kwargs["max_attempts"] = raw_max
+            else:
+                logger.warning(
+                    "policy_json: ignoring invalid max_attempts=%r "
+                    "(must be int >= 1); falling back to default %d",
+                    raw_max, cls.__dataclass_fields__["max_attempts"].default,
+                )
         backoff = data.get("backoff")
         if backoff in ("exponential", "linear", "fixed"):
             kwargs["backoff"] = backoff
-        if isinstance(data.get("backoff_base"), int):
-            kwargs["backoff_base"] = data["backoff_base"]
+        # ``backoff_base`` — same int-not-bool + must-be-positive
+        # discipline as ``max_attempts``. A non-positive base produces a
+        # zero/negative backoff window, which makes the eligibility
+        # filter trivially-true and burns CPU on a constantly-failing
+        # row.
+        raw_base = data.get("backoff_base")
+        if raw_base is not None:
+            if (
+                isinstance(raw_base, int)
+                and not isinstance(raw_base, bool)
+                and raw_base > 0
+            ):
+                kwargs["backoff_base"] = raw_base
+            else:
+                logger.warning(
+                    "policy_json: ignoring invalid backoff_base=%r "
+                    "(must be int > 0); falling back to default %d",
+                    raw_base, cls.__dataclass_fields__["backoff_base"].default,
+                )
         timeout = data.get("timeout")
         # Type hint is ``int | None`` but JSON has no int/float
         # distinction once you round-trip through a hand-edited row, and
         # ``Thread.join(timeout=...)`` accepts float natively. Tolerate
         # either at the JSON boundary; the @register signature still
-        # type-checks as int for callers.
-        if timeout is None or isinstance(timeout, (int, float)):
+        # type-checks as int for callers. ``bool`` is rejected for the
+        # same reason as the other numeric fields (#475 (4)).
+        if timeout is None:
+            kwargs["timeout"] = None
+        elif isinstance(timeout, (int, float)) and not isinstance(timeout, bool):
             kwargs["timeout"] = timeout
+        else:
+            logger.warning(
+                "policy_json: ignoring invalid timeout=%r "
+                "(must be int|float|None); falling back to default None",
+                timeout,
+            )
         return cls(**kwargs)
 
 
@@ -567,6 +686,13 @@ def register(
     Returns ``fn`` unchanged so the decorated function is still
     callable directly (useful for unit tests that exercise the
     function body without going through the queue).
+
+    Validation (#475 (2)): ``max_attempts < 1`` and ``backoff_base <= 0``
+    raise :class:`ValueError` at decoration time via
+    :meth:`JobPolicy.__post_init__`. Catching the typo at module import
+    is far more debuggable than discovering at runtime that a row sat
+    in ``pending`` forever because its ``max_attempts=0`` policy made
+    every pickup ineligible.
     """
     policy = JobPolicy(
         max_attempts=max_attempts,
@@ -630,6 +756,38 @@ def _policy_for(fn: Callable[..., Any]) -> JobPolicy:
 _IDEMPOTENT_STATUSES = frozenset({"pending", "running", "done"})
 
 
+class _JobTimeoutError(Exception):
+    """Raised by :meth:`JobWorker._run_with_timeout` when the join times out.
+
+    Private to the queue module — the timeout-vs-exception asymmetry
+    (#474) is an implementation detail consumers shouldn't reach for.
+    The distinguished type carries the timeout value and the function's
+    dotted path so :meth:`JobWorker._record_failure` can format a clear
+    ``last_error`` and recognise the timeout case to skip the retry
+    budget.
+
+    **Why timeouts are non-retryable** (the rationale this exception
+    encodes): Python can't actually kill the runner thread from
+    outside. The previous a5 behaviour — increment ``attempts`` and put
+    the row back to ``pending`` — meant the next pickup would start a
+    SECOND runner thread of the same function while the original
+    zombie was still alive, leading to concurrent runs of code the
+    consumer reasonably assumed the queue serialised. Tester caught
+    this in #473 review. The fix: timeouts flip straight to ``failed``;
+    the per-row retry budget is reserved for *raised* exceptions, which
+    the worker actually does have control over.
+    """
+
+    def __init__(self, function_ref: str, timeout: float) -> None:
+        self.function_ref = function_ref
+        self.timeout = timeout
+        super().__init__(
+            f"{function_ref!r} timed out after {timeout}s (non-retryable — "
+            "Python can't kill the runner thread, retrying would stack "
+            "zombie threads; see queue.JobPolicy.timeout docstring)"
+        )
+
+
 def enqueue(
     fn: Callable[..., Any],
     /,
@@ -677,7 +835,14 @@ def enqueue(
     returned — same id, same args_json, no duplicate write. Failed and
     cancelled rows do NOT count as dedupe matches (the spec is
     explicit: keys don't immortalise failures; an operator who fixed
-    the upstream may legitimately want to re-run under the same key)::
+    the upstream may legitimately want to re-run under the same key).
+
+    **The empty string is treated as no-key** (#475 (3)). Consumers who
+    write ``enqueue(fn, idempotency_key=request.json.get("key", ""))``
+    would otherwise foot-gun themselves into deduping every empty-key
+    call into a single row. ``idempotency_key=""`` and
+    ``idempotency_key=None`` are equivalent: both write a fresh row on
+    every call. Pass a meaningful key or pass ``None``::
 
         # Welcome email — one per user no matter how many times we
         # accidentally re-trigger:
@@ -692,10 +857,18 @@ def enqueue(
         enqueue(housekeeping_sweep,
                 idempotency_key=f"housekeeping-{date.today().isoformat()}")
 
-    The lookup + insert run in a single transaction. SQLite doesn't
-    support ``SELECT ... FOR UPDATE`` but parbaked's single-instance
-    discipline means there's only ever one writer per DB, so the
-    select-then-insert sequence inside one ``Session`` is correct.
+    The lookup + insert is protected by a partial UNIQUE index on
+    ``(function_ref, idempotency_key) WHERE status IN ('pending',
+    'running', 'done')`` (migration ``_009``, #475 (1)). A naive
+    SELECT-then-INSERT is racy even on a single-instance deploy: two
+    FastAPI request handlers (or a route plus a ``BackgroundTasks``
+    enqueue) can both miss the SELECT and both INSERT before either
+    commits. The constraint guarantees only one of the racing INSERTs
+    wins; the loser catches ``IntegrityError`` and re-runs the lookup
+    to observe the winning row. parbaked is single-instance so this
+    matters mostly under the in-process concurrent-enqueue case (two
+    threads), but the constraint also covers any future multi-writer
+    scenario without us re-thinking the contract.
 
     The function's policy (set by ``@register(max_attempts=...,
     backoff=...)``) is snapshotted into ``JobRecord.policy_json`` at
@@ -741,41 +914,30 @@ def enqueue(
     # load time (runtime imports queue from create_app — circular).
     from parbaked.runtime import _get_active
 
+    # #475 (3): treat empty string as no-key. A consumer who writes
+    # ``enqueue(fn, idempotency_key=request.json.get("key", ""))`` would
+    # otherwise dedupe every empty-key call into a single row. Normalise
+    # to ``None`` here so the persisted column is NULL — which is what
+    # the partial UNIQUE index in ``_009`` excludes via ``WHERE
+    # idempotency_key IS NOT NULL``. Doing the normalisation once at
+    # the top of ``enqueue`` keeps every downstream condition
+    # (``if idempotency_key:`` below, the row write, the log line)
+    # consistent without each one having to reproduce the truthy check.
+    if not idempotency_key:
+        idempotency_key = None
+
     pb = _get_active()
     with Session(pb.engine) as session:
         # Idempotency dedupe — look up before inserting. The lookup
         # window is "pending OR running OR done"; failed/cancelled rows
         # are deliberately excluded so an operator can re-enqueue under
-        # the same key after fixing the underlying issue.
+        # the same key after fixing the underlying issue. The partial
+        # UNIQUE index from ``_009`` matches the same predicate set, so
+        # the DB-level constraint and this Python-level check agree on
+        # the dedupe window by construction.
         if idempotency_key is not None:
-            existing = session.exec(
-                select(JobRecord)
-                .where(JobRecord.function_ref == path)
-                .where(JobRecord.idempotency_key == idempotency_key)
-                .where(JobRecord.status.in_(list(_IDEMPOTENT_STATUSES)))  # type: ignore[attr-defined]
-                .order_by(JobRecord.enqueued_at)
-                .limit(1)
-            ).first()
+            existing = _lookup_idempotent_row(session, path, idempotency_key)
             if existing is not None:
-                # Force the columns we want to expose load while the
-                # session is open, then expunge so the caller can read
-                # attributes without DetachedInstanceError. Mirrors the
-                # discipline in :meth:`JobWorker._pick_eligible_job`.
-                _ = (
-                    existing.id,
-                    existing.function_ref,
-                    existing.args_json,
-                    existing.status,
-                    existing.attempts,
-                    existing.last_error,
-                    existing.enqueued_at,
-                    existing.started_at,
-                    existing.completed_at,
-                    existing.run_after,
-                    existing.policy_json,
-                    existing.idempotency_key,
-                )
-                session.expunge(existing)
                 logger.debug(
                     "enqueue dedupe hit: job %s (%s, key=%r) already %s",
                     existing.id, path, idempotency_key, existing.status,
@@ -790,7 +952,41 @@ def enqueue(
             idempotency_key=idempotency_key,
         )
         session.add(job)
-        session.commit()
+        try:
+            session.commit()
+        except IntegrityError:
+            # #475 (1): the partial UNIQUE index from migration ``_009``
+            # raised — a concurrent enqueue with the same
+            # ``(function_ref, idempotency_key)`` won the race and
+            # inserted between our SELECT (above) and our INSERT (just
+            # now). Roll back, re-run the dedupe lookup, and return
+            # whatever the winning row is. If the lookup STILL misses
+            # something is genuinely wrong (the IntegrityError wasn't a
+            # dedupe race — a real DB constraint violation we don't
+            # understand), so re-raise rather than papering over it.
+            session.rollback()
+            if idempotency_key is None:
+                # We can only end up here if a non-idempotency
+                # constraint failed (the partial unique index excludes
+                # NULL keys). Re-raise so the operator sees the real
+                # error.
+                raise
+            existing = _lookup_idempotent_row(session, path, idempotency_key)
+            if existing is None:
+                # The constraint fired but the lookup misses — the
+                # winning row must be in a status we don't dedupe
+                # against (failed/cancelled — unlikely given the
+                # partial-index predicate matches our SELECT, but
+                # belt-and-braces). Re-raise so the caller sees the
+                # underlying IntegrityError rather than getting a
+                # silent retry forever.
+                raise
+            logger.info(
+                "enqueue race resolved via UNIQUE constraint: job %s "
+                "(%s, key=%r) won; the loser observed the winner.",
+                existing.id, path, idempotency_key,
+            )
+            return existing
         session.refresh(job)
     logger.debug(
         "enqueued job %s (%s)%s%s",
@@ -800,6 +996,57 @@ def enqueue(
         f" idempotency_key={idempotency_key!r}" if idempotency_key else "",
     )
     return job
+
+
+def _lookup_idempotent_row(
+    session: Session,
+    function_ref: str,
+    idempotency_key: str,
+) -> JobRecord | None:
+    """Run the idempotency dedupe SELECT and return the row (expunged).
+
+    Carved out so :func:`enqueue` can call it twice — once before
+    inserting (the happy path) and once after catching an
+    ``IntegrityError`` from the partial UNIQUE constraint (the racing-
+    loser path, #475 (1)). The two call sites MUST agree on the exact
+    query shape (same status predicate, same ordering); a helper is
+    cheaper than copy-pasting the SQLModel ``select()`` and quieter than
+    a comment imploring future maintainers to keep them in sync.
+
+    The returned row is fully loaded (every column the caller might
+    project read while the session was open) and expunged from the
+    session so the caller can read attributes after the session closes
+    without ``DetachedInstanceError``. Mirrors the discipline in
+    :meth:`JobWorker._pick_eligible_job`.
+    """
+    existing = session.exec(
+        select(JobRecord)
+        .where(JobRecord.function_ref == function_ref)
+        .where(JobRecord.idempotency_key == idempotency_key)
+        .where(JobRecord.status.in_(list(_IDEMPOTENT_STATUSES)))  # type: ignore[attr-defined]
+        .order_by(JobRecord.enqueued_at)
+        .limit(1)
+    ).first()
+    if existing is None:
+        return None
+    # Force every column the projection might read to load while the
+    # session is open. Mirrors :meth:`JobWorker._pick_eligible_job`.
+    _ = (
+        existing.id,
+        existing.function_ref,
+        existing.args_json,
+        existing.status,
+        existing.attempts,
+        existing.last_error,
+        existing.enqueued_at,
+        existing.started_at,
+        existing.completed_at,
+        existing.run_after,
+        existing.policy_json,
+        existing.idempotency_key,
+    )
+    session.expunge(existing)
+    return existing
 
 
 # ---------------------------------------------------------------- projection
@@ -1306,15 +1553,27 @@ class JobWorker:
 
             # Snapshot the policy off the row while the session is open
             # so the value is available after we close the session for
-            # the run-without-DB-transaction-held phase below.
+            # the run-without-DB-transaction-held phase below. Same
+            # discipline for ``function_ref`` — captured here so the
+            # ``_run_with_timeout`` call below has the dotted path for
+            # its ``_JobTimeoutError`` message without re-querying.
             policy = JobPolicy.from_json(row.policy_json)
+            function_ref = row.function_ref
 
         # Run OUTSIDE the session so a long-running function doesn't
         # hold a transaction open. The result is recorded in a fresh
         # session below.
+        #
+        # Timeouts (#474) raise :class:`_JobTimeoutError`, which
+        # :meth:`_record_failure` recognises as non-retryable. All
+        # other exceptions go through the normal "increment attempts,
+        # check the retry budget" path. The asymmetry exists because
+        # Python can't actually kill the runner thread — retrying a
+        # timeout while the zombie thread is still alive would stack
+        # concurrent runs.
         try:
             if policy.timeout is not None:
-                self._run_with_timeout(fn, kwargs, policy.timeout)
+                self._run_with_timeout(fn, kwargs, policy.timeout, function_ref)
             else:
                 fn(**kwargs)
         except Exception as exc:  # noqa: BLE001 — consumer code, must not crash worker
@@ -1326,26 +1585,53 @@ class JobWorker:
         self,
         fn: Callable[..., Any],
         kwargs: dict[str, Any],
-        timeout: int,
+        timeout: float,
+        function_ref: str,
     ) -> None:
         """Run ``fn(**kwargs)`` with a wall-clock ceiling of ``timeout`` seconds.
 
-        Implemented as ``threading.Thread.join(timeout=...)`` — when the
+        Implemented as ``threading.Thread.join(timeout=...)``. When the
         join returns with the thread still alive, we raise
-        :class:`TimeoutError` which :meth:`_execute` catches and records
-        as a normal failure.
+        :class:`_JobTimeoutError` — a distinguished exception type that
+        :meth:`_record_failure` treats specially (#474): timeouts are
+        non-retryable and flip the row straight to ``failed`` even when
+        ``attempts < policy.max_attempts``. Exceptions the function
+        body raised are re-raised as-is so :meth:`_record_failure`'s
+        normal retry-on-exception path handles them.
 
-        **Caveat — Python cannot kill a thread from outside.** If the
-        consumer's function is wedged in a CPU loop or a blocking
-        syscall, the thread will continue running in the background
-        even after we mark the row failed. The worker will return to
-        the poll loop and pick up the next row, but the wedged thread
-        is still consuming resources. The orderly fix is for the
-        consumer's function to respect cooperative cancellation — for
-        example, by passing a ``threading.Event`` it polls, or by
-        using a request library with its own timeout. The durable
-        queue's "kill after N seconds" knob is a backstop, not a
-        guarantee.
+        **The timeout-vs-exception asymmetry** (#474). Pre-fix, both
+        outcomes went through the same path: increment ``attempts``,
+        flip back to ``pending`` until the budget was exhausted.
+        Tester review on #473 caught the race that produced:
+
+        - ``t=0`` — claim row, start runner thread, join(N)
+        - ``t=N`` — join times out, row → pending, attempts=1
+        - ``t=N+backoff`` — re-claim row, start a SECOND runner thread
+          of the SAME function — while the original zombie thread is
+          still alive
+
+        The original thread is still mutating shared state (HTTP
+        sessions, DB rows, in-memory caches), the second thread is
+        doing the same work concurrently, and the operator's mental
+        model ("the queue serialises this function") is silently
+        broken. The fix is the asymmetry encoded here: timeouts flip
+        directly to ``failed``; retries are reserved for *raised*
+        exceptions, which the worker actually does have control over.
+        The PM escalated this from "post-release polish" to a
+        correctness fix.
+
+        **Caveat — Python cannot kill a thread from outside.** Even
+        with the non-retryable fix, if the consumer's function is
+        wedged in a CPU loop or a blocking syscall, the runner thread
+        will continue running in the background after we mark the row
+        failed. The worker returns to the poll loop and picks up the
+        next row, but the wedged thread is still consuming resources.
+        The orderly fix is for the consumer's function to respect
+        cooperative cancellation — for example, by passing a
+        ``threading.Event`` it polls, or by using a request library
+        with its own timeout. The durable queue's "kill after N
+        seconds" knob is a backstop on the row state, not a guarantee
+        on the function body.
 
         For an a5 foundation this is the right trade-off — the
         alternative is :mod:`multiprocessing`, which introduces a
@@ -1373,10 +1659,13 @@ class JobWorker:
         thread.start()
         thread.join(timeout=timeout)
         if thread.is_alive():
-            raise TimeoutError(f"timed out after {timeout}s")
+            # Distinguished exception type so :meth:`_record_failure`
+            # can recognise the timeout case and skip the retry
+            # budget — see :class:`_JobTimeoutError` for the rationale.
+            raise _JobTimeoutError(function_ref, timeout)
         # Re-raise any exception the function body raised so the
-        # surrounding ``_execute`` records it as a normal failure with
-        # the right ``last_error``.
+        # surrounding ``_execute`` records it as a normal (retryable)
+        # failure with the right ``last_error``.
         if result["exc"] is not None:
             raise result["exc"]
 
@@ -1405,7 +1694,24 @@ class JobWorker:
         deserialise round-trip, but the method also tolerates ``None``
         (re-reads from the row) so direct test callers don't have to
         thread the policy through.
+
+        **Timeout-vs-exception asymmetry** (#474). A
+        :class:`_JobTimeoutError` is non-retryable: the row flips
+        straight to ``status='failed'`` regardless of any remaining
+        ``max_attempts`` budget. We still increment ``attempts`` to 1
+        (rather than leaving it at 0) so the operator's
+        ``parbaked jobs list`` shows "attempt 1 of N timed out" rather
+        than the misleading "attempt 0 of N" — the row WAS attempted,
+        the queue just refuses to retry it. The ``last_error`` carries
+        the formatted timeout message including the wall-clock seconds
+        and the function's dotted path; that's the operator's primary
+        signal that this is a timeout, not a raised exception.
+
+        All other exception types follow the original retry path —
+        increment ``attempts``, flip back to ``pending`` until the
+        ``max_attempts`` budget is exhausted, then flip to ``failed``.
         """
+        is_timeout = isinstance(exc, _JobTimeoutError)
         with Session(self.engine) as session:
             row = session.get(JobRecord, job_id)
             if row is None:
@@ -1414,7 +1720,13 @@ class JobWorker:
                 policy = JobPolicy.from_json(row.policy_json)
             row.attempts = row.attempts + 1
             row.last_error = repr(exc)[:500]
-            if row.attempts >= policy.max_attempts:
+            if is_timeout or row.attempts >= policy.max_attempts:
+                # Timeout (#474): flip straight to failed regardless of
+                # the retry budget. The runner thread is still alive
+                # (Python can't kill it); retrying would stack
+                # concurrent zombie threads on shared state.
+                # Exhausted budget (the original path): same terminal
+                # state, different reason — recorded in ``last_error``.
                 row.status = "failed"
                 row.completed_at = self.clock.now()
             else:
@@ -1431,9 +1743,15 @@ class JobWorker:
             attempts_now = row.attempts
             session.add(row)
             session.commit()
-        logger.warning(
-            "Job %s failed on attempt %s: %r", job_id, attempts_now, exc
-        )
+        if is_timeout:
+            logger.warning(
+                "Job %s timed out on attempt %s (non-retryable, marked failed): %r",
+                job_id, attempts_now, exc,
+            )
+        else:
+            logger.warning(
+                "Job %s failed on attempt %s: %r", job_id, attempts_now, exc
+            )
 
 
 # datetime.timedelta is imported lazily inside ``_is_eligible`` so the

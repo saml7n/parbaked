@@ -133,6 +133,18 @@ def _run_fresh_db_post_create_steps(engine: Engine) -> None:
     in migration _003, and we call it here so fresh DBs get the same
     case-insensitive uniqueness guarantee as upgraded ones.
 
+    Migration ``_009`` (partial UNIQUE index on
+    ``_parbaked_jobs(function_ref, idempotency_key)``) is in the same
+    bucket — ``create_all`` doesn't know how to emit SQLite's
+    partial-index ``WHERE`` clause portably (#475 (1)). Without running
+    it here, a fresh DB would boot with no unique index protecting the
+    idempotency dedupe path and the race we just fixed would
+    silently come back on every fresh install. Calling the migration on
+    the fresh-DB path is safe because its DDL uses
+    ``CREATE UNIQUE INDEX IF NOT EXISTS`` and the ``DROP INDEX IF
+    EXISTS`` for the legacy non-unique name is a no-op when the legacy
+    index never existed in the first place.
+
     Other migrations (_001 revoked_at, _002 is_admin) are deliberately
     NOT invoked on fresh DBs: _001 is subsumed by ``create_all``, and
     _002 would add an orphan ``is_admin`` column to a fresh v1.3+ DB
@@ -140,9 +152,11 @@ def _run_fresh_db_post_create_steps(engine: Engine) -> None:
     upgrade, absent on fresh" — see #157 / migrations.__init__).
     """
     from parbaked.migrations._003_email_lowercase import up as _003
+    from parbaked.migrations._009_jobs_idem_unique import up as _009
 
     with engine.begin() as conn:
         _003(conn)
+        _009(conn)
 
 
 # Re-export for tests + the parbaked admin migrate CLI.
