@@ -1111,7 +1111,7 @@ app.add_typer(users_app, name="users", help="Inspect and manage users.")
 app.add_typer(
     admin_app,
     name="admin",
-    help="Manage the admin password, invite admins, run pending DB migrations.",
+    help="Manage the admin password and run pending DB migrations.",
 )
 app.add_typer(email_app, name="email", help="Set up real email delivery.")
 app.add_typer(

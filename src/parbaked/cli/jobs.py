@@ -85,12 +85,25 @@ jobs_app = typer.Typer(
 )
 
 
+_VALID_STATUS_FILTERS = frozenset({
+    "pending", "running", "done", "failed", "cancelled",
+})
+
+
 @jobs_app.command("list")
 def list_jobs(
     as_json: bool = typer.Option(
         False,
         "--json",
         help="Emit the same JSON structure the MCP `jobs_list` tool returns.",
+    ),
+    status: str | None = typer.Option(
+        None,
+        "--status",
+        help=(
+            "Filter to one status: pending, running, done, failed, "
+            "or cancelled. Default: all statuses."
+        ),
     ),
 ) -> None:
     """Print every row in ``_parbaked_jobs`` ordered by enqueue time.
@@ -102,6 +115,9 @@ def list_jobs(
     lockstep — same keys, same value types, byte-for-byte
     interchangeable for any consumer that ``jq``'s either.
 
+    ``--status <s>`` narrows the output to a single lifecycle bucket —
+    operators chasing failed jobs don't have to grep through the rest.
+
     On a fresh project that's never been booted (no
     ``_parbaked_jobs`` table yet), surface a friendly hint instead of
     a raw SQLAlchemy traceback — same translation
@@ -112,11 +128,22 @@ def list_jobs(
     misleading "table not initialised" one.
     """
     _require_in_project(as_json)
+    if status is not None and status not in _VALID_STATUS_FILTERS:
+        msg = (
+            f"unknown --status {status!r}. Allowed: "
+            "pending, running, done, failed, cancelled."
+        )
+        if as_json:
+            print(_json.dumps({"ok": False, "error": msg}))
+            raise typer.Exit(1)
+        error(msg)
+        raise typer.Exit(1)
     session = next(open_session())
     try:
-        rows = session.exec(
-            select(JobRecord).order_by(JobRecord.enqueued_at)
-        ).all()
+        query = select(JobRecord)
+        if status is not None:
+            query = query.where(JobRecord.status == status)
+        rows = session.exec(query.order_by(JobRecord.enqueued_at)).all()
     except OperationalError as exc:
         if "no such table" in str(exc).lower():
             if as_json:

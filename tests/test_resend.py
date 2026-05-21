@@ -281,33 +281,41 @@ def test_console_transport_does_not_log_resend_line(tmp_path: Path, caplog) -> N
 # -------------------- `parbaked email setup` CLI --------------------
 
 
-def test_email_setup_writes_env_with_explicit_key(tmp_path: Path, monkeypatch) -> None:
+@pytest.fixture
+def _project_dir(tmp_path: Path, monkeypatch) -> Path:
+    """tmp dir that satisfies the in-project guard added for #488 — the
+    ``email setup`` / ``email test`` commands refuse to run outside a
+    parbaked project (no ``parbaked.toml`` in cwd). Tests that exercise
+    the setup/test happy paths need this seeded marker file."""
     monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "testapp"\n')
+    return tmp_path
+
+
+def test_email_setup_writes_env_with_explicit_key(_project_dir: Path) -> None:
     result = runner.invoke(cli_app, ["email", "setup", "--key", "re_abc123"])
     assert result.exit_code == 0, result.output
-    env = (tmp_path / ".env").read_text()
+    env = (_project_dir / ".env").read_text()
     assert "PARBAKED_RESEND_KEY=re_abc123" in env
 
 
-def test_email_setup_writes_mail_from_when_provided(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.chdir(tmp_path)
+def test_email_setup_writes_mail_from_when_provided(_project_dir: Path) -> None:
     result = runner.invoke(
         cli_app,
         ["email", "setup", "--key", "re_abc", "--from", "hello@mydomain.com"],
     )
     assert result.exit_code == 0
-    env = (tmp_path / ".env").read_text()
+    env = (_project_dir / ".env").read_text()
     assert "PARBAKED_RESEND_KEY=re_abc" in env
     assert "PARBAKED_MAIL_FROM=hello@mydomain.com" in env
 
 
-def test_email_setup_updates_existing_key(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / ".env").write_text(
+def test_email_setup_updates_existing_key(_project_dir: Path) -> None:
+    (_project_dir / ".env").write_text(
         "OTHER_VAR=stuff\nPARBAKED_RESEND_KEY=re_old\nSOMETHING_ELSE=more\n"
     )
     runner.invoke(cli_app, ["email", "setup", "--key", "re_new"])
-    env = (tmp_path / ".env").read_text()
+    env = (_project_dir / ".env").read_text()
     assert "PARBAKED_RESEND_KEY=re_new" in env
     assert "PARBAKED_RESEND_KEY=re_old" not in env
     # Other env vars preserved
@@ -315,8 +323,7 @@ def test_email_setup_updates_existing_key(tmp_path: Path, monkeypatch) -> None:
     assert "SOMETHING_ELSE=more" in env
 
 
-def test_email_setup_rejects_non_resend_key(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.chdir(tmp_path)
+def test_email_setup_rejects_non_resend_key(_project_dir: Path) -> None:
     result = runner.invoke(cli_app, ["email", "setup", "--key", "SG.notresend"])
     assert result.exit_code == 1
 
@@ -324,13 +331,13 @@ def test_email_setup_rejects_non_resend_key(tmp_path: Path, monkeypatch) -> None
 # -------------------- `parbaked email test` CLI --------------------
 
 
-def test_email_test_requires_key() -> None:
+def test_email_test_requires_key(_project_dir: Path) -> None:
     result = runner.invoke(cli_app, ["email", "test", "you@example.com"])
     assert result.exit_code == 1
     assert "PARBAKED_RESEND_KEY" in result.output
 
 
-def test_email_test_sends_via_resend(monkeypatch) -> None:
+def test_email_test_sends_via_resend(_project_dir: Path) -> None:
     with patch("parbaked.cli.email.post_json") as mock_post:
         mock_post.return_value = b'{"id":"abc"}'
         result = runner.invoke(
@@ -344,7 +351,7 @@ def test_email_test_sends_via_resend(monkeypatch) -> None:
     assert kwargs["headers"] == {"Authorization": "Bearer re_xxx"}
 
 
-def test_email_test_reports_resend_failures(monkeypatch) -> None:
+def test_email_test_reports_resend_failures(_project_dir: Path) -> None:
     with patch(
         "parbaked.cli.email.post_json", side_effect=HTTPEmailError("401 invalid api key")
     ):

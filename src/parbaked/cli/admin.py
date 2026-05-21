@@ -14,7 +14,7 @@ from parbaked.cli._console import console, error, info, success
 # Typer/click doesn't automatically propagate the root ``context_settings``
 # to sub-Typer groups, so each group repeats the same opt-in.
 admin_app = typer.Typer(
-    help="Manage the admin password, invite admins, run pending DB migrations.",
+    help="Manage the admin password and run pending DB migrations.",
     no_args_is_help=True,
     context_settings={"help_option_names": ["-h", "--help"]},
 )
@@ -153,7 +153,19 @@ def migrate() -> None:
     Normally migrations run automatically on boot — this command is the
     explicit-step escape hatch for operators who set
     ``auto_migrate = false`` in parbaked.toml.
+
+    Refuses to run outside a parbaked project — without this check,
+    ``load_config()``'s defaults silently created
+    ``sqlite:///./parbaked.db`` in cwd and reported "schema is up to
+    date" against an empty new DB. Tester caught the gap.
     """
+    if not Path("parbaked.toml").exists():
+        error(
+            "No parbaked.toml found. Run `parbaked admin migrate` "
+            "at your project root."
+        )
+        raise typer.Exit(1)
+
     from parbaked.cli._db import load_config, open_engine
     from parbaked.migrations import apply_migrations
 

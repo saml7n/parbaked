@@ -74,6 +74,11 @@ def setup(
     ),
 ) -> None:
     """Set up Resend for real email delivery. Writes PARBAKED_RESEND_KEY to .env."""
+    if not Path("parbaked.toml").exists():
+        error(
+            "No parbaked.toml found. Run `parbaked email setup` at your project root."
+        )
+        raise typer.Exit(1)
     if key is None:
         # Banner contains URLs + glyphs but no rich markup — print it
         # verbatim so braces / brackets in any future copy don't get
@@ -116,6 +121,11 @@ def test(
     ),
 ) -> None:
     """Send a one-off test email. Useful to verify Resend is wired up."""
+    if not Path("parbaked.toml").exists():
+        error(
+            "No parbaked.toml found. Run `parbaked email test` at your project root."
+        )
+        raise typer.Exit(1)
     if not key:
         error(
             "no API key. Set PARBAKED_RESEND_KEY or pass --key. "

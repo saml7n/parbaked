@@ -391,11 +391,20 @@ def test_collate_nocase_index_rejects_case_variant_inserts(tmp_path: Path) -> No
 # -------------------- parbaked admin migrate CLI --------------------
 
 
-def test_admin_migrate_cli_brings_schema_up_to_date(tmp_path: Path) -> None:
+def test_admin_migrate_cli_brings_schema_up_to_date(
+    tmp_path: Path, monkeypatch,
+) -> None:
     """The CLI escape hatch when auto_migrate=False."""
     from typer.testing import CliRunner
 
     from parbaked.cli.main import app as cli_app
+
+    # The #485 in-project guard added in v1.4.0a7 refuses to run
+    # ``admin migrate`` outside a parbaked project (without this check
+    # the command silently created an empty parbaked.db in cwd).
+    # Satisfy it by seeding a marker file and cd'ing into the dir.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "testapp"\n')
 
     db_path = tmp_path / "parbaked.db"
     # Seed a v0.7-shaped DB

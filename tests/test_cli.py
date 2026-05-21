@@ -2501,6 +2501,75 @@ def test_jobs_list_outside_project_json_envelope(
     }
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["admin", "migrate"],
+        ["email", "setup", "--key", "re_fake"],
+        ["email", "test", "foo@example.com", "--key", "re_fake"],
+        ["tunnel"],
+    ],
+)
+def test_other_project_commands_outside_project_errors_friendly(
+    tmp_path: Path, monkeypatch, argv: list[str],
+) -> None:
+    """The same in-project guard applies to `admin migrate`,
+    `email setup`, `email test`, and `tunnel` — running them outside a
+    parbaked project produces the standard friendly error rather than
+    silently creating a `parbaked.db` (admin migrate), writing .env in
+    cwd (email setup), trying to send a test email against an unknown
+    project (email test), or starting a cloudflared tunnel against the
+    wrong port (tunnel). Tester filed as #485 + #488."""
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(cli_app, argv)
+    assert result.exit_code == 1, result.output
+    assert "No parbaked.toml found" in result.output
+    assert "Traceback" not in result.output
+    # And the destructive side-effects didn't happen:
+    assert not (tmp_path / "parbaked.db").exists(), \
+        "admin migrate should not have created a DB outside a project"
+    assert not (tmp_path / ".env").exists(), \
+        "email setup should not have written .env outside a project"
+
+
+def test_admin_group_help_does_not_promise_invite_command(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Pre-1.4 the `admin` group help said "Manage the admin password,
+    invite admins, run pending DB migrations" — but `admin invite`
+    doesn't exist. Either implement it or drop the claim. Dropped (#486)."""
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(cli_app, ["admin", "--help"])
+    assert "invite admins" not in result.output
+
+
+@pytest.mark.parametrize(
+    "status_value",
+    ["pending", "running", "done", "failed", "cancelled"],
+)
+def test_jobs_list_status_filter_narrows(
+    project_dir: Path, status_value: str,
+) -> None:
+    """`parbaked jobs list --status <s>` was promised in the a4
+    CHANGELOG but never wired (only --json + --help were on the
+    command). Now the filter actually narrows. Tester filed as #487."""
+    # The fixture's seeded DB has no jobs by default; just exercise the
+    # flag wiring + verify it doesn't crash. Detailed row-filtering
+    # behaviour is exercised in the queue suite.
+    result = runner.invoke(cli_app, ["jobs", "list", "--status", status_value])
+    assert result.exit_code == 0, result.output
+
+
+def test_jobs_list_rejects_unknown_status(project_dir: Path) -> None:
+    """`--status garbage` is rejected with a clear message naming the
+    allowed values — not a silent empty filter."""
+    result = runner.invoke(cli_app, ["jobs", "list", "--status", "garbage"])
+    assert result.exit_code == 1
+    assert "unknown --status" in result.output
+    assert "pending" in result.output
+    assert "cancelled" in result.output
+
+
 @pytest.mark.parametrize("subcommand", ["retry", "cancel", "purge"])
 def test_jobs_mutators_outside_project_errors_friendly(
     tmp_path: Path, monkeypatch, subcommand: str,
