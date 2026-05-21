@@ -115,6 +115,53 @@ def tool_scaffold(name: str, parent: str = ".") -> dict[str, Any]:
     }
 
 
+#: Path prefixes parbaked (or FastAPI under parbaked's control) owns —
+#: ``tool_add_route`` refuses any consumer path that overlaps. Mirrors
+#: ``runtime._collides_with_parbaked`` PLUS the FastAPI-owned ``/docs``,
+#: ``/redoc``, ``/openapi.json`` triple (which the runtime's collision
+#: check picks up dynamically from ``app.routes`` — same set, but
+#: hand-pinned here so the MCP tool doesn't need a live FastAPI
+#: instance to know what's reserved). Same source-of-truth shape as
+#: ``_RESERVED_MODEL_NAMES`` (#484/#507).
+#:
+#: Two reservation shapes:
+#:   * ``_RESERVED_EXACT`` — exact-match paths. ``/health``, ``/docs``,
+#:     etc. — the consumer can't claim these exact strings.
+#:   * ``_RESERVED_PREFIXES`` — subtree-reserved paths. Anything under
+#:     ``/auth/`` (including the bare ``/auth``) belongs to parbaked;
+#:     same for ``/admin/`` (HTML admin) and ``/admin/api/``.
+#:
+#: Closes #521 (``/auth/*`` + ``/health``) and #530 (``/docs`` /
+#: ``/redoc``) — both bugs were the MCP tool's reserved-set drifting
+#: narrower than the runtime's.
+_RESERVED_EXACT = frozenset({
+    "/auth",
+    "/admin",
+    "/admin/api",
+    "/health",
+    "/docs",
+    "/redoc",
+    "/openapi.json",
+})
+_RESERVED_PREFIXES = ("/auth/", "/admin/", "/admin/api/")
+
+
+def _reserved_path_collision(path: str) -> str | None:
+    """Return a reservation label if ``path`` collides with one parbaked
+    (or FastAPI under parbaked) owns, else ``None``.
+
+    Exact-match paths return themselves (``"/health"``). Subtree
+    matches return the prefix glob (``"/auth/*"``) so the error message
+    can name the rule, not just one offending leaf.
+    """
+    if path in _RESERVED_EXACT:
+        return path
+    for prefix in _RESERVED_PREFIXES:
+        if path.startswith(prefix):
+            return prefix.rstrip("/") + "/*"
+    return None
+
+
 def tool_add_route(
     path: str,
     requires_auth: bool = False,
@@ -134,6 +181,21 @@ def tool_add_route(
     if method not in {"get", "post", "put", "patch", "delete"}:
         return {"ok": False, "error": f"unsupported http_method {http_method!r}"}
 
+    # Refuse parbaked/FastAPI-reserved paths up front (#521, #530). The
+    # runtime's collision check would catch these too — but only at
+    # next ``parbaked dev`` boot, by which point the file's been written
+    # and the agent's already moved on. Same write-then-fail UX shape
+    # ``_reserved_collision`` closes for ``add_model`` (#484/#507).
+    offender = _reserved_path_collision(path)
+    if offender is not None:
+        return {
+            "ok": False,
+            "error": (
+                f"path {path!r} is reserved by parbaked (or FastAPI); "
+                f"pick a different path (collides with {offender!r})"
+            ),
+        }
+
     # /foo/bar → routes/foo/bar.py
     parts = [p for p in path.strip("/").split("/") if p]
     if any(p == ".." for p in parts):
@@ -141,6 +203,23 @@ def tool_add_route(
             "ok": False,
             "error": "route path must stay inside routes/ (no '..' components)",
         }
+    # Leading-underscore segments map to filenames the runtime's route
+    # discovery skips (``runtime.py:189`` — ``if
+    # file_path.name.startswith("_"): continue``). Pre-fix, the tool
+    # happily wrote ``routes/_hidden.py`` and returned ``ok: true``,
+    # then the route silently never mounted (#525, #534). Reject up
+    # front and name the convention so the agent picks a non-private
+    # path.
+    for segment in parts:
+        if segment.startswith("_"):
+            return {
+                "ok": False,
+                "error": (
+                    "leading-underscore paths are reserved (route "
+                    "files starting with _ are skipped by the "
+                    "runtime); pick a different path"
+                ),
+            }
     # Root path has no slot in the autoloader's filename convention
     # (#416): ``routes/index.py`` mounts at prefix ``""`` and the
     # generated ``@router.get("")`` then trips FastAPI's "Prefix and
@@ -244,10 +323,20 @@ def tool_add_route(
             ''')
 
     rel.write_text(body)
+    # Compute ``mounted_at`` from the parsed segments — mirrors
+    # ``runtime._path_to_prefix`` — instead of echoing ``path``. Pre-fix
+    # the response echoed the input verbatim, so an agent typing
+    # ``/api//foo`` got back ``mounted_at: "/api//foo"`` even though the
+    # runtime actually mounts it at ``/api/foo`` (the double slash is
+    # collapsed by ``strip("/").split("/")`` filtering empties).
+    # Likewise ``"/foo/"`` would echo with the trailing slash while the
+    # runtime mounts at ``/foo``. See #525 sub-bug B — same drift the
+    # ``/index`` rejection above closes for the leading-segment case.
+    mounted_at = "/" + "/".join(parts)
     return {
         "ok": True,
         "file": str(rel),
-        "mounted_at": path,
+        "mounted_at": mounted_at,
         "method": method.upper(),
         "requires_auth": requires_auth,
     }
