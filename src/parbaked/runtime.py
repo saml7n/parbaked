@@ -531,14 +531,20 @@ _BACKEND_PREFIXES = ("/auth/", "/api/", "/webhooks/", "/admin/api/")
 #: belt-and-suspenders so even if a future refactor reorders mounts the
 #: fallback can't silently hand back ``index.html`` for it.
 #:
-#: The bare ``/auth``, ``/api``, ``/webhooks`` entries close the
-#: trailing-slash gap (#357): the prefix tuple above only catches
-#: ``/auth/`` (with slash), so a bare ``GET /auth`` would fall through
-#: to the SPA and return 200 HTML — the same JSON-consumer-corruption
-#: bug #331 fixed for typo'd subpaths, just at the segment boundary.
-#: Lookalikes like ``/apidocs`` / ``/authentic`` are NOT matched because
-#: they're neither exact-equal nor under the trailing-slash prefix.
-_BACKEND_EXACT = frozenset({"/health", "/auth", "/api", "/webhooks"})
+#: The bare ``/auth``, ``/api``, ``/webhooks``, ``/admin/api`` entries
+#: close the trailing-slash gap (#357 for the first three, #548
+#: review for ``/admin/api``): the prefix tuple above only catches
+#: ``/auth/`` (with slash), so a bare ``GET /auth`` would fall
+#: through to the SPA and return 200 HTML — the same
+#: JSON-consumer-corruption bug #331 fixed for typo'd subpaths, just
+#: at the segment boundary. ``/admin/api`` (no trailing slash) was
+#: missed when #532 added the ``/admin/api/`` prefix; Devin caught
+#: the gap on #548. Lookalikes like ``/apidocs`` / ``/authentic`` /
+#: ``/admin/apicalypse`` are NOT matched because they're neither
+#: exact-equal nor under the trailing-slash prefix.
+_BACKEND_EXACT = frozenset(
+    {"/health", "/auth", "/api", "/webhooks", "/admin/api"}
+)
 
 
 def _autoload_consumer_models() -> list[str]:
