@@ -76,6 +76,91 @@ def test_scaffold_project_renders_parbaked_version_placeholder(
     assert __version__ in pyproject
 
 
+def test_scaffold_project_skips_byte_compiled_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#529: ``parbaked new`` / ``tool_scaffold`` crashed with
+    ``UnicodeDecodeError`` when the packaged templates dir had a stray
+    ``.pyc`` or ``__pycache__/`` from ``python -m compileall``,
+    ``uv pip install --compile-bytecode``, or an LSP that auto-imported
+    a templates module.
+
+    Reproduce by pointing the walk at a temp templates tree that
+    contains a real binary ``.pyc`` alongside the source ``.tpl``
+    files, then assert the walk completes and lays down the source
+    files without touching the binary one.
+    """
+    # Build a synthetic templates dir mirroring the real layout: a
+    # ``models.py.tpl`` plus the kind of byte-compiled artifacts the
+    # issue reports (a ``__pycache__/`` next to a stray ``hooks.pyc``).
+    fake_templates = tmp_path / "_fake_templates"
+    fake_templates.mkdir()
+    (fake_templates / "parbaked.toml.tpl").write_text('app_name = "{{APP_NAME}}"\n')
+    (fake_templates / "gitignore.tpl").write_text(".venv\n")
+    (fake_templates / "pyproject.toml.tpl").write_text("[project]\nname = '{{APP_NAME}}'\n")
+    (fake_templates / "models.py.tpl").write_text("class Demo: pass\n")
+    # Real binary .pyc — magic number bytes that genuinely cannot decode
+    # as UTF-8. The issue's UnicodeDecodeError fires off ``read_text()``
+    # so we must use a byte sequence that's invalid UTF-8, not a fake
+    # text file with a ``.pyc`` suffix.
+    pycache = fake_templates / "__pycache__"
+    pycache.mkdir()
+    (pycache / "hooks.cpython-314.pyc").write_bytes(b"\xcc\r\r\n\x00\x00\x00\x00")
+    (fake_templates / "stray.pyc").write_bytes(b"\xcc\r\r\n\x00\x00\x00\x00")
+
+    monkeypatch.setattr(
+        scaffold_mod, "_starter_templates_dir", lambda: fake_templates
+    )
+
+    target = tmp_path / "demo"
+    target.mkdir()
+
+    # Must not raise — pre-fix this crashed at ``read_text()`` on the
+    # first binary .pyc the walk encountered.
+    scaffold_project(target, "demo")
+
+    # The text templates landed.
+    assert (target / "parbaked.toml").exists()
+    assert (target / "models.py").exists()
+    # The byte-compiled artifacts did NOT land anywhere in the output.
+    assert not (target / "__pycache__").exists()
+    assert not (target / "stray.pyc").exists()
+    assert not (target / "hooks.cpython-314.pyc").exists()
+
+
+def test_scaffold_manifest_skips_byte_compiled_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The manifest helper drives the ``--force`` warning in
+    ``parbaked new``; it must walk the same set of files
+    ``scaffold_project`` writes — i.e. also skip ``__pycache__`` /
+    ``.pyc`` / ``.pyo`` (#529). A divergence would either over-warn
+    the operator about phantom .pyc overwrites or under-warn them by
+    missing a real scaffold-owned file in the iteration the manifest
+    drives.
+    """
+    fake_templates = tmp_path / "_fake_templates"
+    fake_templates.mkdir()
+    (fake_templates / "parbaked.toml.tpl").write_text('app_name = "x"\n')
+    (fake_templates / "models.py.tpl").write_text("# m\n")
+    pycache = fake_templates / "__pycache__"
+    pycache.mkdir()
+    (pycache / "hooks.cpython-314.pyc").write_bytes(b"\xcc\r\r\n")
+
+    monkeypatch.setattr(
+        scaffold_mod, "_starter_templates_dir", lambda: fake_templates
+    )
+
+    manifest = scaffold_mod.scaffold_template_manifest()
+    rendered = {str(p) for p in manifest}
+    assert "parbaked.toml" in rendered
+    assert "models.py" in rendered
+    # No __pycache__-derived entries in the manifest.
+    assert not any(".pyc" in s or "__pycache__" in s for s in rendered), (
+        f"manifest leaked byte-compiled artifacts: {rendered!r}"
+    )
+
+
 def test_scaffold_project_creates_nested_directories(tmp_path: Path) -> None:
     """The walk must ``mkdir(parents=True)`` for nested template paths —
     if a template lives at ``routes/_example.py.tpl`` and ``routes/`` is

@@ -463,14 +463,26 @@ _PARBAKED_OWNED_TABLES = frozenset({
 #: URL prefixes the SPA fallback must refuse — anything under these is a
 #: documented backend surface (#331). ``/auth/*`` is parbaked's own auth
 #: API, ``/api/*`` is the consumer's API namespace (``routes/api/*.py``),
-#: ``/webhooks/*`` is the consumer's webhook surface. A typo'd path
-#: under any of these (``/auth/loginz``, ``/api/userz``) must return the
-#: natural FastAPI 404 JSON, not get silently rewritten to a 200 + HTML
-#: ``index.html`` body — that would make a JSON consumer think their
-#: request succeeded and is part of the wider "SPA mount eats API
-#: 404s" family of bugs (#132 fixed the bare-path JSON-consumer case;
-#: #304 fixed the static-asset case; this fixes the prefix case).
-_BACKEND_PREFIXES = ("/auth/", "/api/", "/webhooks/")
+#: ``/webhooks/*`` is the consumer's webhook surface, ``/admin/api/*``
+#: is parbaked's admin JSON API (#359 / #453). A typo'd path under any
+#: of these (``/auth/loginz``, ``/api/userz``, ``/admin/api/usurs``)
+#: must return the natural FastAPI 404 JSON, not get silently rewritten
+#: to a 200 + HTML ``index.html`` body — that would make a JSON
+#: consumer think their request succeeded and is part of the wider
+#: "SPA mount eats API 404s" family of bugs (#132 fixed the bare-path
+#: JSON-consumer case; #304 fixed the static-asset case; #331 fixed
+#: the prefix case for /auth/api/webhooks; #532 closed the /admin/api
+#: gap that landed when the admin JSON API came in but its prefix was
+#: never added here).
+#:
+#: Scope note: ``/admin/api/`` is listed specifically rather than the
+#: broader ``/admin/``. parbaked's own admin HTML lives under
+#: ``/auth/admin/*`` (already covered by ``/auth/``); ``/admin/api/*``
+#: is the dedicated JSON namespace. A consumer SPA route at ``/admin``
+#: (an in-app admin dashboard distinct from parbaked's) is a
+#: legitimate client-side path and must still fall back to
+#: ``index.html`` — narrowing to ``/admin/api/`` keeps that working.
+_BACKEND_PREFIXES = ("/auth/", "/api/", "/webhooks/", "/admin/api/")
 
 #: Exact-match backend paths the SPA fallback must refuse alongside the
 #: prefix set above. ``/health`` is parbaked-owned and the route resolves

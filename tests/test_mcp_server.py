@@ -845,6 +845,51 @@ def test_users_list_friendly_error_when_db_not_initialised(
     assert "not initialized" in result["error"]
 
 
+@pytest.mark.parametrize(
+    ("tool_name", "call_args"),
+    [
+        ("tool_users_approve", ("x@example.com",)),
+        ("tool_users_reject", ("x@example.com",)),
+        ("tool_users_issue_reset", ("x@example.com",)),
+        ("tool_admin_signin", ()),
+    ],
+)
+def test_mutating_mcp_tools_friendly_error_on_fresh_project(
+    tmp_path: Path, monkeypatch, tool_name: str, call_args: tuple
+) -> None:
+    """#526: the four user-mutating MCP tools + ``tool_admin_signin``
+    used to leak a raw SQLAlchemy ``OperationalError("no such table")``
+    traceback as the MCP error text when run against a scaffolded-but-
+    never-migrated project. Now they translate to the same friendly
+    "run `parbaked dev` once" hint the read-side tools
+    (``tool_users_list`` / ``tool_users_show``) emit — same shape as
+    the CLI fix in #514 / #517.
+
+    Symmetric across all four surfaces so a future drift between them
+    can't silently re-introduce the bug for just one tool.
+    """
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    tool_fn = getattr(mcp, tool_name)
+    result = tool_fn(*call_args)
+
+    assert result["ok"] is False, f"{tool_name} must surface a clean error envelope"
+    error_text = result["error"]
+    # Friendly hint — same pattern the CLI uses ("run `parbaked dev`").
+    assert "not initialized" in error_text or "parbaked dev" in error_text, (
+        f"{tool_name} error does not match the friendly hint: {error_text!r}"
+    )
+    # Raw SQLAlchemy diagnostics must NOT leak — pre-fix these strings
+    # surfaced verbatim in the MCP error envelope and burned context
+    # windows on a 60-line traceback.
+    assert "OperationalError" not in error_text
+    assert "no such table" not in error_text
+    assert "sqlite3" not in error_text
+
+
 def test_users_list_returns_structured_rows(tmp_path: Path, monkeypatch) -> None:
     _make_project(tmp_path)
     # Seed a signup via the kernel
