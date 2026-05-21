@@ -362,29 +362,70 @@ def test_add_route_valid_path_still_accepted(tmp_path: Path) -> None:
     assert Path(result["file"]).exists()
 
 
+@pytest.mark.parametrize(
+    "trailing_slash_path",
+    [
+        "/docs/",
+        "/redoc/",
+        "/health/",
+        "/auth/",
+        "/admin/",
+        "/admin/api/",
+        "/openapi.json/",
+    ],
+)
+def test_add_route_rejects_reserved_paths_with_trailing_slash(
+    tmp_path: Path, monkeypatch, trailing_slash_path: str
+) -> None:
+    """Devin (#547 re-review) caught: the pre-fix reservation check ran
+    against the RAW path argument, so ``/docs/`` slipped past
+    ``"/docs"`` in ``_RESERVED_EXACT`` (trailing-slash mismatch) and
+    past the ``_RESERVED_PREFIXES`` (none of which match a bare
+    ``/docs/`` directly). The file got written, then ``parbaked dev``
+    boot tripped FastAPI's Swagger UI collision. Normalise first
+    (``/`` + ``/``-joined parts) so the reservation check sees what
+    the runtime will mount."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route(trailing_slash_path)
+    assert result["ok"] is False, trailing_slash_path
+    assert "reserved" in result["error"].lower(), trailing_slash_path
+    routes = tmp_path / "routes"
+    assert not routes.exists() or not any(routes.rglob("*.py")), trailing_slash_path
+
+
 # -------------------- add_route (#525, #534: leading underscore) --------------------
 
 
 @pytest.mark.parametrize(
     "underscore_path",
     [
+        # Leaf segments that become the filename — runtime skips these.
         "/_internal",
         "/_admin",
         "/_hidden",
-        "/_hidden/foo",
-        "/api/_private",  # buried underscore segment
     ],
 )
-def test_add_route_rejects_underscore_paths(
-    tmp_path: Path, underscore_path: str
+def test_add_route_rejects_underscore_leaf_paths(
+    tmp_path: Path, monkeypatch, underscore_path: str
 ) -> None:
-    """The runtime's route discovery skips any file whose name starts
+    """The runtime's route autoloader skips any FILE whose name starts
     with ``_`` (Python convention for private modules — same logic
     that skips ``_example.py`` in the starter). Pre-fix #525 / #534
     ``tool_add_route`` accepted ``/_hidden`` and returned ``ok:
     true``, leaving the agent staring at silent 404s when the route
-    never mounted. Reject at the tool with a message naming the
-    convention."""
+    never mounted. Reject at the tool when the LAST path segment
+    (which becomes the filename) starts with ``_`` — name the
+    convention so the agent picks a non-private path.
+
+    Devin (#547 re-review) caught: the prior version of this fix
+    over-rejected — it bounced ``/_hidden/foo`` even though that
+    would generate ``routes/_hidden/foo.py`` (filename ``foo.py``,
+    no underscore prefix) which the runtime WOULD mount. Narrowed
+    to the leaf segment only; intermediate underscore directories
+    are permitted.
+    """
+    monkeypatch.chdir(tmp_path)
     (tmp_path / "parbaked.toml").write_text("")
     result = mcp.tool_add_route(underscore_path)
     assert result["ok"] is False, underscore_path
@@ -393,6 +434,30 @@ def test_add_route_rejects_underscore_paths(
     # the reserved-paths case.
     routes = tmp_path / "routes"
     assert not routes.exists() or not any(routes.rglob("*.py")), underscore_path
+
+
+@pytest.mark.parametrize(
+    "intermediate_underscore_path",
+    [
+        # Intermediate dir starts with underscore but LEAF doesn't —
+        # runtime mounts these cleanly, so we must NOT reject.
+        "/_hidden/foo",
+        "/api/_private/handler",
+    ],
+)
+def test_add_route_accepts_underscore_intermediate_segments(
+    tmp_path: Path, monkeypatch, intermediate_underscore_path: str
+) -> None:
+    """Devin re-review on #547 caught the over-rejection: when the
+    leaf is non-underscore, the runtime mounts the route, so the tool
+    must accept it. ``/_hidden/foo`` → ``routes/_hidden/foo.py`` →
+    filename ``foo.py`` → runtime mounts at ``/_hidden/foo``. The
+    pre-fix reject was a false-positive bouncing valid routes.
+    """
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route(intermediate_underscore_path)
+    assert result["ok"] is True, result.get("error")
 
 
 # -------------------- add_route (#525 sub-bug B: mounted_at slash) ----------
