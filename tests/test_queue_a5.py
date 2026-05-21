@@ -1359,3 +1359,87 @@ def test_partial_unique_index_blocks_duplicate_at_db_layer(
         ))
         with pytest.raises(_IE):
             session.commit()
+
+
+def test_retry_job_refuses_when_active_dup_blocks_idempotency_key(
+    patched_active_file, file_engine,
+) -> None:
+    """Crossing a ``failed`` / ``cancelled`` row back into the active
+    set must respect the ``_009`` partial UNIQUE index. If another
+    row with the same ``(function_ref, idempotency_key)`` is currently
+    in an active status, ``retry_job`` must return a clear envelope
+    rather than letting the ``IntegrityError`` propagate. Devin caught
+    the gap on the #481 review."""
+    @pq.register
+    def fn() -> None:
+        return None
+    path = f"{fn.__module__}.{fn.__qualname__}"
+
+    # First row: failed, holds idempotency key X.
+    with Session(file_engine) as session:
+        failed = JobRecord(
+            function_ref=path, args_json="{}", idempotency_key="X",
+            status="failed", attempts=3, last_error="boom",
+        )
+        session.add(failed)
+        # Second row: pending, same key. The partial-unique index
+        # allows this because the failed row is OUTSIDE the index's
+        # WHERE clause (only active statuses count).
+        active = JobRecord(
+            function_ref=path, args_json="{}", idempotency_key="X",
+            status="pending",
+        )
+        session.add(active)
+        session.commit()
+        session.refresh(failed)
+        session.refresh(active)
+        failed_id = failed.id
+        active_id = active.id
+
+    # Retry the failed row — should be blocked by the active duplicate.
+    out = pq.retry_job(failed_id, file_engine)
+
+    assert out["ok"] is False
+    assert "another job with the same function_ref" in out["error"].lower() \
+        or "currently active" in out["error"].lower()
+    assert f"id={active_id}" in out["error"]
+    assert out["status"] == "failed"  # rollback preserved prior state
+
+    # Verify the DB state — failed row is still failed (not pending),
+    # active row untouched.
+    with Session(file_engine) as session:
+        f = session.get(JobRecord, failed_id)
+        a = session.get(JobRecord, active_id)
+        assert f.status == "failed"
+        assert f.attempts == 3
+        assert a.status == "pending"
+
+
+def test_retry_job_succeeds_when_no_active_dup_for_same_key(
+    patched_active_file, file_engine,
+) -> None:
+    """Counterpoint to the integrity-error test: when NO active
+    duplicate exists for the same idempotency_key, retry must succeed
+    cleanly. Ensures the new IntegrityError catch doesn't pessimise
+    the common case."""
+    @pq.register
+    def fn() -> None:
+        return None
+    path = f"{fn.__module__}.{fn.__qualname__}"
+
+    with Session(file_engine) as session:
+        row = JobRecord(
+            function_ref=path, args_json="{}", idempotency_key="Y",
+            status="failed", attempts=3,
+        )
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        job_id = row.id
+
+    out = pq.retry_job(job_id, file_engine)
+
+    assert out["ok"] is True
+    assert out["changed"] is True
+    assert out["status"] == "pending"
+    assert out["previous_status"] == "failed"

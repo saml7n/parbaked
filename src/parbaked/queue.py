@@ -1882,7 +1882,39 @@ def retry_job(job_id: int, engine: Engine) -> dict[str, Any]:
         row.started_at = None
         row.completed_at = None
         session.add(row)
-        session.commit()
+        # Flipping a ``failed`` / ``cancelled`` row back to ``pending``
+        # crosses the boundary of the ``_009`` partial UNIQUE index on
+        # ``(function_ref, idempotency_key) WHERE status IN ('pending',
+        # 'running', 'done')``. If another row with the same
+        # ``(function_ref, idempotency_key)`` is currently in an
+        # active status, the commit hits a constraint violation.
+        # Catch it and surface a clear, actionable envelope instead of
+        # letting the IntegrityError propagate out as a 500 / raw
+        # traceback. Devin caught the gap on #481 review.
+        try:
+            session.commit()
+        except IntegrityError:
+            session.rollback()
+            # Look up the active duplicate so the error message can
+            # name it — operators want to know which row is in the way.
+            active = _lookup_idempotent_row(
+                session, row.function_ref, row.idempotency_key
+            ) if row.idempotency_key else None
+            blocker_msg = (
+                f" Active row blocking the retry: id={active.id} "
+                f"(status={active.status!r})." if active is not None else ""
+            )
+            return {
+                "ok": False,
+                "error": (
+                    f"cannot retry job {job_id}: another job with the same "
+                    f"function_ref + idempotency_key is currently active."
+                    f"{blocker_msg} Cancel or wait for it to finish before "
+                    "retrying."
+                ),
+                "id": job_id,
+                "status": previous,  # unchanged — rollback restored the prior state
+            }
     logger.info("retried job %s (was %s)", job_id, previous)
     return {
         "ok": True,
