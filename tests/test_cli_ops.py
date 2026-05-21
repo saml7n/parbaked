@@ -8,6 +8,7 @@ binary is missing, ``--env-file`` plumbed through to ``fly secrets import``.
 from __future__ import annotations
 
 import re
+import socket as _stdlib_socket
 from pathlib import Path
 from unittest.mock import patch
 
@@ -15,6 +16,14 @@ import pytest
 from typer.testing import CliRunner
 
 from parbaked.cli.main import app
+
+# Snapshot the real ``socket.socket`` class at module import time —
+# BEFORE the autouse ``_port_always_free_by_default`` fixture patches
+# it to a stub for the dev-port pre-flight tests. The #508 end-to-end
+# tests below need to bind a real loopback listener to exercise the
+# REAL ``parbaked._net.port_in_use`` probe end-to-end; the stub
+# doesn't support ``bind`` / ``listen`` / ``__enter__``.
+_REAL_SOCKET_CLS = _stdlib_socket.socket
 
 # Typer/Rich injects ANSI styling that can split short tokens like "--port"
 # (the two hyphens get coloured separately, putting an escape in the middle).
@@ -1962,3 +1971,347 @@ def test_validate_app_name_used_by_mcp_scaffold_path(tmp_path, monkeypatch) -> N
 
     result = mcp.tool_scaffold("-leadinghyphen", parent=str(tmp_path))
     assert result["ok"] is False
+
+
+# -------------------- _read_dev_port / _write_dev_port (#508) --------------------
+#
+# Port-liveness replaces the pre-#508 pid-liveness check on
+# ``.parbaked/dev_port``. The recorded pid used to be the outer
+# ``parbaked dev`` typer command's, which exits and re-parents
+# uvicorn to launchd under ``parbaked dev &`` / nohup / supervisord /
+# docker entrypoints — so the pid was dead by the time a sibling
+# shell read the file. ``_read_dev_port`` now trusts the recorded
+# port iff something is listening on it (via
+# ``parbaked._net.port_in_use``).
+#
+# These tests exercise the helpers directly so regressions of the
+# specific #508 mechanism surface without dragging the whole CLI
+# invocation harness in.
+
+
+def _patch_port_in_use(monkeypatch, alive_port: int | None) -> None:
+    """Make ``parbaked.cli.ops._port_in_use`` report ``alive_port`` as
+    listening (and every other port as free).
+
+    Avoids actually binding a real socket — race-free, lock-down-CI
+    friendly, doesn't leak FDs if the test dies mid-bind. The patch
+    target is the import-site alias in ``parbaked.cli.ops`` (NOT the
+    underlying ``parbaked._net.port_in_use``) so the test pins exactly
+    the call ``_read_dev_port`` makes.
+    """
+    def _fake(host: str, port: int) -> bool:
+        return alive_port is not None and port == alive_port
+
+    monkeypatch.setattr("parbaked.cli.ops._port_in_use", _fake)
+
+
+def test_write_dev_port_uses_single_line_format(tmp_path, monkeypatch) -> None:
+    """``_write_dev_port`` writes only the port (single line) — pid is
+    not recorded under the #508 contract. The pid recorded by the
+    pre-#508 implementation was load-bearing for a pid-liveness check
+    that turned out to mis-fire on backgrounded / supervised layouts;
+    we no longer need it and shouldn't write it.
+    """
+    from parbaked.cli.ops import _write_dev_port
+
+    monkeypatch.chdir(tmp_path)
+    path = _write_dev_port(8907)
+    assert path is not None
+    contents = path.read_text()
+    lines = [ln for ln in contents.splitlines() if ln.strip()]
+    assert lines == ["8907"], (
+        f"#508 contract: dev_port file is single-line port only, "
+        f"got {contents!r}"
+    )
+
+
+def test_read_dev_port_returns_port_when_listening(
+    tmp_path, monkeypatch
+) -> None:
+    """File present + something listening on the recorded port →
+    ``_read_dev_port`` returns the port. This is the happy path the
+    #491 fix was meant to cover and which the a7 implementation
+    broke under any layout where the recorded pid died early.
+    """
+    from parbaked.cli.ops import _read_dev_port, _write_dev_port
+
+    monkeypatch.chdir(tmp_path)
+    _write_dev_port(8907)
+    _patch_port_in_use(monkeypatch, alive_port=8907)
+
+    assert _read_dev_port() == 8907
+
+
+def test_read_dev_port_returns_none_when_port_closed(
+    tmp_path, monkeypatch
+) -> None:
+    """File present but nothing listening on the recorded port →
+    ``_read_dev_port`` returns ``None``. The dev server is gone
+    (SIGKILL'd, crashed reload) and the file is stale — caller should
+    fall back to ``config.app_url``.
+    """
+    from parbaked.cli.ops import _read_dev_port, _write_dev_port
+
+    monkeypatch.chdir(tmp_path)
+    _write_dev_port(8907)
+    _patch_port_in_use(monkeypatch, alive_port=None)
+
+    assert _read_dev_port() is None
+
+
+def test_read_dev_port_returns_none_when_file_absent(
+    tmp_path, monkeypatch
+) -> None:
+    """No file → ``None``. Pre-#333 / no-dev-running fallback.
+    Asserted explicitly so a future refactor that adds I/O before the
+    ``.exists()`` check (e.g. a logging call that touches the file)
+    can't silently break the cheap happy-path-for-most-CLI-shells.
+    """
+    from parbaked.cli.ops import _read_dev_port
+
+    monkeypatch.chdir(tmp_path)
+    assert not (tmp_path / ".parbaked" / "dev_port").exists()
+    assert _read_dev_port() is None
+
+
+def test_read_dev_port_handles_legacy_two_line_file(
+    tmp_path, monkeypatch
+) -> None:
+    """Back-compat (#508): the a7 file format was
+    ``<pid>\\n<port>\\n``. An operator who started ``parbaked dev``
+    on the a7 wheel and upgrades the CLI WITHOUT restarting still has
+    a two-line file on disk. ``_read_dev_port`` must read the port
+    from the SECOND line (the first line was the now-discarded pid)
+    and apply the port-liveness probe to it.
+
+    Without this back-compat, the upgrade silently regresses
+    port detection for any dev session that survives a CLI upgrade
+    — which IS the common dev-loop path (operator gets the
+    "1.4.0a8 available" notice mid-session and runs
+    ``uv tool upgrade parbaked``).
+    """
+    from parbaked.cli.ops import _DEV_PORT_FILE, _read_dev_port
+
+    monkeypatch.chdir(tmp_path)
+    _DEV_PORT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    # Two-line a7 shape: pid on line 1, port on line 2. The pid value
+    # is intentionally garbage (a definitely-dead pid) to prove we're
+    # not looking at it.
+    _DEV_PORT_FILE.write_text(f"{2**31 - 1}\n8907\n")
+    _patch_port_in_use(monkeypatch, alive_port=8907)
+
+    assert _read_dev_port() == 8907, (
+        "back-compat: a7 two-line file must yield the line-2 port "
+        "when something is listening on it (#508)"
+    )
+
+
+def test_read_dev_port_handles_legacy_two_line_file_when_port_closed(
+    tmp_path, monkeypatch
+) -> None:
+    """Back-compat + port-liveness composition: a two-line a7 file
+    with no listener on the recorded port falls back to ``None`` the
+    same way a single-line file would.
+    """
+    from parbaked.cli.ops import _DEV_PORT_FILE, _read_dev_port
+
+    monkeypatch.chdir(tmp_path)
+    _DEV_PORT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _DEV_PORT_FILE.write_text(f"{2**31 - 1}\n8907\n")
+    _patch_port_in_use(monkeypatch, alive_port=None)
+
+    assert _read_dev_port() is None
+
+
+def test_read_dev_port_ignores_malformed_file(tmp_path, monkeypatch) -> None:
+    """Garbage content (non-numeric, out-of-range port) returns
+    ``None`` rather than raising. The CLI is the last surface
+    between the operator and "your tool crashed" — a hand-edited or
+    truncated file shouldn't take it down.
+    """
+    from parbaked.cli.ops import _DEV_PORT_FILE, _read_dev_port
+
+    monkeypatch.chdir(tmp_path)
+    _DEV_PORT_FILE.parent.mkdir(parents=True, exist_ok=True)
+
+    for bad in ("", "not-a-port\n", "0\n", "65536\n", "abc\n123\n"):
+        _DEV_PORT_FILE.write_text(bad)
+        _patch_port_in_use(monkeypatch, alive_port=None)
+        assert _read_dev_port() is None, (
+            f"malformed dev_port content {bad!r} should yield None"
+        )
+
+
+def test_resolved_localhost_base_url_uses_dev_port_when_listening(
+    tmp_path, monkeypatch
+) -> None:
+    """``resolved_localhost_base_url`` substitutes the dev port into
+    the localhost URL when ``.parbaked/dev_port`` records a port that
+    is currently listening. Pin to the #508 contract — pid is not
+    consulted.
+    """
+    import os as _os
+
+    from parbaked.cli.ops import _write_dev_port, resolved_localhost_base_url
+
+    monkeypatch.chdir(tmp_path)
+    # Strip inherited env so the explicit-user-set branch doesn't
+    # short-circuit ahead of dev_port detection.
+    for k in list(_os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+
+    _write_dev_port(8907)
+    _patch_port_in_use(monkeypatch, alive_port=8907)
+
+    from parbaked.config import ParbakedConfig
+
+    config = ParbakedConfig()
+    assert resolved_localhost_base_url(config) == "http://localhost:8907"
+
+
+def test_resolved_localhost_base_url_falls_back_when_dev_port_dead(
+    tmp_path, monkeypatch
+) -> None:
+    """File present but nothing listening → fall back to
+    ``config.app_url``. This is the symmetric "stale file" case the
+    a7 fix tried to handle via pid-liveness and got wrong; pinning
+    it here so a future regression of the same shape surfaces fast.
+    """
+    import os as _os
+
+    from parbaked.cli.ops import _write_dev_port, resolved_localhost_base_url
+
+    monkeypatch.chdir(tmp_path)
+    for k in list(_os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+
+    _write_dev_port(8907)
+    _patch_port_in_use(monkeypatch, alive_port=None)
+
+    from parbaked.config import ParbakedConfig
+
+    config = ParbakedConfig()
+    # Default ``config.app_url`` is the localhost:8000 fallback.
+    assert resolved_localhost_base_url(config) == "http://localhost:8000"
+
+
+def test_resolved_localhost_base_url_explicit_app_url_wins(
+    tmp_path, monkeypatch
+) -> None:
+    """Precedence rule 1: explicit ``PARBAKED_APP_URL`` always wins,
+    even when a live dev port is detectable. The operator has been
+    explicit, never override.
+    """
+    import os as _os
+
+    from parbaked.cli.ops import _write_dev_port, resolved_localhost_base_url
+
+    monkeypatch.chdir(tmp_path)
+    for k in list(_os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APP_URL", "https://prod.example.com")
+
+    _write_dev_port(8907)
+    _patch_port_in_use(monkeypatch, alive_port=8907)
+
+    from parbaked.config import ParbakedConfig
+
+    config = ParbakedConfig()
+    assert resolved_localhost_base_url(config) == "https://prod.example.com"
+
+
+@pytest.fixture
+def _real_socket(monkeypatch):
+    """Restore the real ``socket.socket`` for tests that need to bind a
+    live loopback listener.
+
+    The module-scope ``_port_always_free_by_default`` fixture patches
+    ``parbaked.cli.ops.socket.socket`` to a stub returning
+    ``connect_ex == 1`` (port free), which keeps the dev pre-flight
+    happy under hermetic conditions. Patching ``parbaked.cli.ops.
+    socket.socket`` actually replaces the GLOBAL ``socket.socket``
+    class (the alias in ``parbaked.cli.ops`` IS the same module
+    object as the stdlib ``socket``) — so any test that wants to
+    instantiate a real TCP socket would otherwise get the stub.
+
+    Restore the real class (snapshotted at module-import time, before
+    any fixture ran) so the test can bind a real listener. The
+    autouse fixture's ``with patch(...)`` re-establishes its own
+    override on teardown, so nothing leaks across tests.
+    """
+    monkeypatch.setattr("parbaked.cli.ops.socket.socket", _REAL_SOCKET_CLS)
+    yield _REAL_SOCKET_CLS
+
+
+def test_read_dev_port_uses_real_port_in_use_against_bound_socket(
+    tmp_path, monkeypatch, _real_socket
+) -> None:
+    """End-to-end pin (#508 reproducer, mechanically scripted):
+    write a dev_port file, bind a real loopback socket on the
+    recorded port, and assert ``_read_dev_port`` returns the port
+    via the REAL ``parbaked._net.port_in_use`` probe (NOT the
+    monkeypatched fake the other tests use).
+
+    Pre-#508, this test's equivalent would have FAILED — the file
+    needed an `os.getpid()` line and the read side used
+    ``os.kill(pid, 0)``. Now there's no pid, only a port; the live
+    socket is the only thing keeping the entry trusted.
+
+    Bound on port 0 → kernel picks a free port; we recover the
+    actual port via ``getsockname`` and write that to the file. No
+    race with concurrent tests (each gets a kernel-assigned port).
+    """
+    from parbaked.cli.ops import _read_dev_port, _write_dev_port
+
+    monkeypatch.chdir(tmp_path)
+    sock = _real_socket()
+    try:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        port = sock.getsockname()[1]
+
+        _write_dev_port(port)
+        # No port_in_use monkeypatch — we want the real probe to find
+        # the live listener. This is what catches the pid-liveness
+        # regression: under the old code the file held a pid that
+        # may or may not have been alive depending on test-process
+        # state; the new code only cares whether the port is bound.
+        assert _read_dev_port() == port
+    finally:
+        sock.close()
+
+
+def test_read_dev_port_uses_real_port_in_use_against_unbound_port(
+    tmp_path, monkeypatch, _real_socket
+) -> None:
+    """Symmetric end-to-end pin: bind a socket to grab a free port,
+    close it, then write THAT port to dev_port. The real
+    ``port_in_use`` probe should return False against the now-closed
+    port, and ``_read_dev_port`` should return ``None``.
+
+    Using a kernel-assigned-then-closed port keeps the test race-
+    free across parallel pytest workers — we don't pick a magic
+    number and hope no other test grabs it.
+    """
+    from parbaked.cli.ops import _read_dev_port, _write_dev_port
+
+    monkeypatch.chdir(tmp_path)
+    sock = _real_socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    _write_dev_port(port)
+    # Real probe, real closed port → real None. (Tiny race: if some
+    # other process happens to grab this exact port between
+    # ``sock.close()`` and ``_read_dev_port``, the test flakes to
+    # the wrong assertion. In practice the kernel doesn't recycle
+    # ephemeral ports that quickly under TIME_WAIT, and the test is
+    # short enough that the window is microseconds.)
+    assert _read_dev_port() is None

@@ -17,6 +17,20 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **CLI welcome / rejection email URLs correctly track the running
+  dev port — for real this time** (#508, regression-fix of the a7
+  close of #491). The a7 fix used `os.kill(pid, 0)` to verify the
+  recorded dev pid was alive before trusting the port. But the
+  recorded pid is the outer `parbaked dev` typer command, which
+  exits after spawning uvicorn under `&` / `nohup` / supervisord
+  / Docker entrypoints. The dead pid forced a fall-back to the
+  `config.app_url` default (`http://localhost:8000`) and the
+  magic link landed on connection-refused. Replaced with a
+  port-liveness check via `parbaked._net.port_in_use` — if
+  something is listening on the recorded port, the dev server is
+  alive regardless of pid. Back-compat with the a7 two-line file
+  format (reads the port from line 2).
+
 ## [1.4.0a7] — 2026-05-21
 
 Seventh and **final** alpha on the 1.4.0 line. Bundles ten pre-stable

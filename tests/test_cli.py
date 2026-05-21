@@ -1875,10 +1875,18 @@ def test_quiet_suppresses_info_helper_output() -> None:
 # Bug: ``parbaked dev --port 8765`` set uvicorn's bind port but
 # ``parbaked admin signin`` in another shell still pointed at
 # ``http://localhost:8000/...`` (the ``config.app_url`` default).
-# Fix: ``parbaked dev`` writes its pid + bound port to
-# ``.parbaked/dev_port``; URL-minting CLI commands (``admin signin``,
-# ``users issue-reset``) read it and substitute the actual port into
-# the localhost URL. Explicit user-set ``app_url`` still wins.
+# Fix: ``parbaked dev`` writes its bound port to ``.parbaked/dev_port``;
+# URL-minting CLI commands (``admin signin``, ``users issue-reset``,
+# ``users approve``) read it and substitute the actual port into the
+# localhost URL. Explicit user-set ``app_url`` still wins.
+#
+# Liveness check (#508 fix of the a7 attempt at #491): a recorded port
+# is trusted only if something is currently listening on it. The
+# pre-#508 implementation checked a recorded pid via
+# ``os.kill(pid, 0)``, but the pid was the outer typer command's —
+# which exits and re-parents uvicorn to launchd under ``parbaked dev &``
+# / ``nohup`` / supervisord / docker entrypoints, so the pid liveness
+# check mis-fired and the welcome email URL fell back to :8000.
 
 
 def _project_with_secrets(tmp_path: Path) -> None:
@@ -1893,18 +1901,57 @@ def _project_with_secrets(tmp_path: Path) -> None:
     }))
 
 
-def _seed_dev_port_file(tmp_path: Path, port: int, pid: int | None = None) -> None:
+def _seed_dev_port_file(
+    tmp_path: Path,
+    port: int,
+    *,
+    legacy_pid: int | None = None,
+) -> None:
     """Write ``.parbaked/dev_port`` as the running ``parbaked dev`` would.
 
-    Defaults to this test process's pid so the read-side liveness check
-    treats the entry as live. Pass an explicit pid to simulate a
-    crashed dev (use a definitely-dead value).
-    """
-    import os as _os
+    New (#508) format is single-line ``<port>\\n``. Pass ``legacy_pid``
+    to write the pre-#508 two-line ``<pid>\\n<port>\\n`` format — the
+    back-compat test exercises the upgrade path where an operator
+    started ``parbaked dev`` on a7 (which wrote two lines), then
+    upgraded the CLI without restarting.
 
+    Note: this helper only writes the file. The read-side now does a
+    port-liveness probe via :func:`parbaked._net.port_in_use`, so tests
+    that want the entry to be treated as "live" must ALSO bind a socket
+    on the same port (see :func:`_bind_loopback_port`), or
+    monkeypatch ``parbaked.cli.ops._port_in_use``.
+    """
     (tmp_path / ".parbaked").mkdir(exist_ok=True)
-    (tmp_path / ".parbaked" / "dev_port").write_text(
-        f"{pid if pid is not None else _os.getpid()}\n{port}\n"
+    if legacy_pid is not None:
+        (tmp_path / ".parbaked" / "dev_port").write_text(
+            f"{legacy_pid}\n{port}\n"
+        )
+    else:
+        (tmp_path / ".parbaked" / "dev_port").write_text(f"{port}\n")
+
+
+def _bind_loopback_port(monkeypatch, port: int) -> None:
+    """Make ``parbaked.cli.ops._port_in_use`` report ``port`` as live (#508).
+
+    The real port-liveness probe (``parbaked._net.port_in_use``) opens
+    a TCP socket to ``127.0.0.1:<port>`` and asks "is anyone
+    listening?" — we'd otherwise need to actually bind a free socket
+    in the test, which (a) races other tests for the same port, (b)
+    fails on locked-down CI hosts where loopback binds are
+    restricted, and (c) leaks an FD if the test dies mid-bind. Patching
+    the helper in-place at the import site keeps every other code path
+    intact and makes the "this port should look alive" intent explicit
+    at the test site.
+    """
+    real = __import__("parbaked.cli.ops", fromlist=["_port_in_use"])._port_in_use
+
+    def _fake_port_in_use(host: str, p: int) -> bool:
+        if p == port:
+            return True
+        return real(host, p)
+
+    monkeypatch.setattr(
+        "parbaked.cli.ops._port_in_use", _fake_port_in_use
     )
 
 
@@ -1939,6 +1986,7 @@ def test_admin_signin_uses_dev_port_file_when_set(
     )
 
     _seed_dev_port_file(tmp_path, 8765)
+    _bind_loopback_port(monkeypatch, 8765)
 
     result = runner.invoke(cli_app, ["admin", "signin"])
     assert result.exit_code == 0, result.output
@@ -1980,6 +2028,7 @@ def test_admin_signin_explicit_app_url_beats_dev_port_file(
     )
 
     _seed_dev_port_file(tmp_path, 8765)
+    _bind_loopback_port(monkeypatch, 8765)
 
     result = runner.invoke(cli_app, ["admin", "signin"])
     assert result.exit_code == 0, result.output
@@ -2024,12 +2073,18 @@ def test_admin_signin_falls_back_to_app_url_when_dev_port_file_absent(
     assert "http://localhost:8000/auth/admin/signin/" in result.output
 
 
-def test_admin_signin_ignores_stale_dev_port_file_when_pid_dead(
+def test_admin_signin_ignores_stale_dev_port_file_when_port_closed(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """A ``.parbaked/dev_port`` whose pid is dead (e.g. SIGKILL'd dev,
-    leftover from a previous run) must be ignored. Otherwise the user
-    gets a URL targeting a port no server is listening on.
+    """A ``.parbaked/dev_port`` whose port has no listener (SIGKILL'd
+    dev, crashed reload, or post-#508 a truly-dead process layout)
+    must be ignored. Otherwise the user gets a URL targeting a port
+    no server is listening on.
+
+    #508 replaced the pid-liveness check with a port-liveness check —
+    we don't write a pid anymore. This test exercises the new
+    contract: file present, no listener on the recorded port, expect
+    fall-back to ``config.app_url``.
     """
     import os
 
@@ -2052,16 +2107,64 @@ def test_admin_signin_ignores_stale_dev_port_file_when_pid_dead(
         banner=False,
     )
 
-    # Find a definitely-dead pid: pid 2**31 - 1 has never been a real
-    # process on a normal box. Cross-platform safe — os.kill(pid, 0)
-    # raises ProcessLookupError everywhere for a non-existent pid.
-    dead_pid = 2**31 - 1
-    _seed_dev_port_file(tmp_path, 8765, pid=dead_pid)
+    # Pick a port at random in the 49152-65535 ephemeral range that's
+    # extremely unlikely to be in use on the test host. Do NOT bind a
+    # listener — the port-liveness probe will return False and the
+    # dev_port entry will be ignored.
+    _seed_dev_port_file(tmp_path, 59765)
+    # Belt-and-braces: explicitly assert nothing's listening at the
+    # moment the test runs.
+    from parbaked._net import port_in_use as _real_probe
+    assert not _real_probe("127.0.0.1", 59765), (
+        "test precondition: port 59765 must be free on the test host"
+    )
 
     result = runner.invoke(cli_app, ["admin", "signin"])
     assert result.exit_code == 0, result.output
     # Stale dev_port file is ignored — fall back to config.app_url.
-    assert ":8765/" not in result.output
+    assert ":59765/" not in result.output
+    assert "http://localhost:8000/auth/admin/signin/" in result.output
+
+
+def test_admin_signin_ignores_stale_dev_port_file_legacy_two_line_format(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Back-compat (#508): a leftover a7-format file (``<pid>\\n<port>``)
+    on disk is parsed correctly — port comes from line 2, line 1
+    (pid) is discarded — and still gets ignored when nothing listens
+    on the port. Pins the upgrade path: an operator who started
+    ``parbaked dev`` on a7 then upgraded the CLI without restarting
+    sees the right behaviour from the older file too.
+    """
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+
+    _project_with_secrets(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+
+    app = FastAPI()
+    Parbaked(
+        app,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="x",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+
+    # Two-line a7 format on disk, no listener: still falls back.
+    _seed_dev_port_file(tmp_path, 59765, legacy_pid=2**31 - 1)
+    from parbaked._net import port_in_use as _real_probe
+    assert not _real_probe("127.0.0.1", 59765)
+
+    result = runner.invoke(cli_app, ["admin", "signin"])
+    assert result.exit_code == 0, result.output
+    assert ":59765/" not in result.output
     assert "http://localhost:8000/auth/admin/signin/" in result.output
 
 
@@ -2106,6 +2209,7 @@ def test_users_issue_reset_uses_dev_port_file_when_set(
     del pb  # silence unused-var; we only needed the side-effect
 
     _seed_dev_port_file(tmp_path, 8765)
+    _bind_loopback_port(monkeypatch, 8765)
 
     result = runner.invoke(cli_app, ["users", "issue-reset", "carol@example.com"])
     assert result.exit_code == 0, result.output
@@ -2194,6 +2298,7 @@ def test_users_approve_welcome_email_uses_dev_port_file(
 
     # The running dev server is on 8907 in the tester's repro.
     _seed_dev_port_file(tmp_path, 8907)
+    _bind_loopback_port(monkeypatch, 8907)
 
     # Monkeypatch the email transport on the CLI side so we can
     # capture the rendered welcome message. ``make_email_transport``
@@ -2283,11 +2388,126 @@ def test_users_approve_welcome_email_falls_back_to_config_app_url(
     )
 
 
-def test_dev_writes_and_removes_dev_port_file(tmp_path: Path, monkeypatch) -> None:
-    """``parbaked dev`` writes ``.parbaked/dev_port`` before exec'ing
-    uvicorn and removes it on exit. The file content is ``<pid>\\n<port>``.
+def test_users_approve_welcome_email_with_real_listening_socket(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """End-to-end #508 reproducer (load-bearing — pins the regression
+    against any future revival of pid-liveness on dev_port).
+
+    The a7 fix for #491 silently regressed under ``parbaked dev &`` /
+    nohup / supervisord / docker entrypoints: the outer typer command's
+    pid was recorded into ``.parbaked/dev_port`` alongside the bound
+    port, but that pid exited as soon as the typer launcher handed
+    control off and uvicorn re-parented to launchd / PID 1. By the
+    time ``parbaked users approve`` ran in a sibling shell,
+    ``os.kill(pid, 0)`` raised ``ProcessLookupError`` and the resolver
+    fell back to ``http://localhost:8000`` — putting a dead link in
+    the welcome email.
+
+    This test mechanically scripts the same shape:
+
+    1. ``monkeypatch.chdir(tmp_path)`` — a clean fake project tree.
+    2. Bind a REAL TCP socket on a kernel-assigned loopback port
+       (the live dev server's stand-in). Port 0 → kernel picks
+       free; we recover via ``getsockname``.
+    3. Write the new (#508) single-line dev_port file pointing at
+       that port. NO pid recorded — this is the contract the fix
+       enforces.
+    4. Invoke ``parbaked users approve`` with a captured email
+       transport.
+    5. Assert the welcome message body references
+       ``http://localhost:<port>`` (the live socket's port) and NOT
+       ``http://localhost:8000`` (the broken fallback the a7 bug
+       produced).
+
+    Pre-#508, this test would have failed in two ways:
+    (a) the file would be in two-line format with an os.getpid()
+        that's still alive (typer.testing keeps the test runner pid
+        alive), so the port-bind half wouldn't be exercised; OR
+    (b) on a backgrounded layout where pid liveness fails, the
+        fallback to :8000 fires.
+
+    Post-#508, the only thing keeping the file trusted is the live
+    socket. Kill the socket bind in the test setup and watch this
+    test fail — that's exactly the regression we're pinning.
     """
     import os
+    import socket as _socket
+
+    monkeypatch.chdir(tmp_path)
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+
+    _project_with_secrets(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    _seed_pending_verified_user(tmp_path, "scripted@example.com")
+
+    # Bind a REAL loopback socket on a kernel-picked port. ``listen(1)``
+    # is required for ``connect_ex`` (the probe ``port_in_use`` uses)
+    # to report "listener present" — bare ``bind`` alone leaves the
+    # port in a state where ``connect_ex`` returns ``ECONNREFUSED``.
+    sock = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        live_port = sock.getsockname()[1]
+
+        # New (#508) single-line format. Crucially: NO pid.
+        (tmp_path / ".parbaked").mkdir(exist_ok=True)
+        (tmp_path / ".parbaked" / "dev_port").write_text(f"{live_port}\n")
+
+        captured: list = []
+
+        class _Capture:
+            def send(self, message) -> None:
+                captured.append(message)
+
+        import parbaked.cli.users as users_mod
+
+        monkeypatch.setattr(
+            users_mod, "make_email_transport", lambda config: _Capture()
+        )
+
+        result = runner.invoke(cli_app, ["users", "approve", "scripted@example.com"])
+        assert result.exit_code == 0, result.output
+        assert len(captured) == 1, (
+            f"expected one welcome email, got {captured!r}"
+        )
+
+        message = captured[0]
+        body = (message.body or "") + (message.html or "")
+        assert f"localhost:{live_port}" in body, (
+            "#508 regression: welcome email did not reference the live "
+            f"dev port {live_port} — body:\n{body}"
+        )
+        assert "localhost:8000" not in body, (
+            f"#508 regression: welcome email still falls back to :8000 "
+            f"despite live socket on :{live_port} — body:\n{body}"
+        )
+    finally:
+        sock.close()
+
+
+def test_dev_writes_and_removes_dev_port_file(tmp_path: Path, monkeypatch) -> None:
+    """``parbaked dev`` writes ``.parbaked/dev_port`` before exec'ing
+    uvicorn and removes it on exit. The file content is the single
+    ``<port>\\n`` line — pid is intentionally not recorded (#508).
+
+    The pre-#508 file format included the typer parent process's pid
+    ahead of the port so the read side could check pid liveness via
+    ``os.kill(pid, 0)``. That broke under ``parbaked dev &`` / nohup /
+    supervisord / docker entrypoints — the typer launcher exits and
+    uvicorn re-parents to launchd, so the recorded pid is dead by the
+    time a sibling shell reads it and ``_read_dev_port`` falsely
+    reports "no live dev". Port-liveness via
+    ``parbaked._net.port_in_use`` is the load-bearing check now;
+    recording a pid is pointless and we'd just confuse a future
+    operator reading the file.
+    """
     from unittest.mock import patch as _patch
 
     monkeypatch.chdir(tmp_path)
@@ -2308,9 +2528,9 @@ def test_dev_writes_and_removes_dev_port_file(tmp_path: Path, monkeypatch) -> No
         def connect_ex(self, _addr) -> int: return 1
 
     def fake_run(cmd, *args, **kwargs):
-        # While uvicorn is "running", the port file must exist with our
-        # pid + bound port. The post-exit cleanup happens in the finally
-        # block after this returns.
+        # While uvicorn is "running", the port file must exist with the
+        # bound port (single-line). The post-exit cleanup happens in
+        # the finally block after this returns.
         if port_file.exists():
             seen_content["content"] = port_file.read_text()
         class _R:
@@ -2325,13 +2545,14 @@ def test_dev_writes_and_removes_dev_port_file(tmp_path: Path, monkeypatch) -> No
         result = runner.invoke(cli_app, ["dev", "--port", "8765"])
     assert result.exit_code == 0, result.output
 
-    # The file was present during the run with this pid + the bound port.
+    # The file was present during the run with the bound port only.
     assert "content" in seen_content, (
         ".parbaked/dev_port not present while uvicorn was running"
     )
     lines = [ln for ln in seen_content["content"].splitlines() if ln.strip()]
-    assert lines == [str(os.getpid()), "8765"], (
-        f"unexpected dev_port file content: {seen_content['content']!r}"
+    assert lines == ["8765"], (
+        f"unexpected dev_port file content (#508 expects single-line "
+        f"port): {seen_content['content']!r}"
     )
     # And it was cleaned up after exit.
     assert not port_file.exists(), (
