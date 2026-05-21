@@ -440,8 +440,18 @@ def test_dev_accepts_boundary_ports(
     assert boundary_port in captured["cmd"]
 
 
+@pytest.fixture
+def _tunnel_project(tmp_path, monkeypatch):
+    """Seed a tmp parbaked.toml + chdir so the #488 in-project guard
+    on ``parbaked tunnel`` is satisfied. Every tunnel test needs this
+    now — pre-1.4.0a7 the command happily ran outside a project."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "testapp"\n')
+    return tmp_path
+
+
 @pytest.mark.parametrize("bad_port", ["99999", "-5", "0"])
-def test_tunnel_rejects_out_of_range_port(runner, bad_port) -> None:
+def test_tunnel_rejects_out_of_range_port(runner, _tunnel_project, bad_port) -> None:
     """Same range validation on ``parbaked tunnel --port`` — issue #391
     out-of-scope note explicitly called out this command's identical
     ``connect_ex`` path. We gate before spawning cloudflared."""
@@ -963,7 +973,7 @@ class _FakeCloudflaredProc:
         self._returncode = -9
 
 
-def test_tunnel_invokes_cloudflared_with_default_port(runner) -> None:
+def test_tunnel_invokes_cloudflared_with_default_port(runner, _tunnel_project) -> None:
     captured: dict = {}
 
     def fake_popen(cmd, env=None, **kwargs):
@@ -980,7 +990,7 @@ def test_tunnel_invokes_cloudflared_with_default_port(runner) -> None:
     ]
 
 
-def test_tunnel_honours_custom_port(runner) -> None:
+def test_tunnel_honours_custom_port(runner, _tunnel_project) -> None:
     captured: dict = {}
 
     def fake_popen(cmd, env=None, **kwargs):
@@ -994,7 +1004,7 @@ def test_tunnel_honours_custom_port(runner) -> None:
     assert captured["cmd"][-1] == "http://localhost:4242"
 
 
-def test_tunnel_errors_friendly_when_cloudflared_missing(runner) -> None:
+def test_tunnel_errors_friendly_when_cloudflared_missing(runner, _tunnel_project) -> None:
     with patch("parbaked.cli.ops.shutil.which", return_value=None):
         result = runner.invoke(app, ["tunnel"])
     assert result.exit_code == 1
@@ -1003,7 +1013,7 @@ def test_tunnel_errors_friendly_when_cloudflared_missing(runner) -> None:
     assert "winget" in result.output  # Windows hint
 
 
-def test_tunnel_sets_trust_proxy_headers_env(runner) -> None:
+def test_tunnel_sets_trust_proxy_headers_env(runner, _tunnel_project) -> None:
     """#134: cloudflared is a trusted proxy that strips inbound XFF.
     ``parbaked tunnel`` flips PARBAKED_TRUST_PROXY_HEADERS=true on the
     subprocess and surfaces a reminder to the operator to do the same
@@ -1038,7 +1048,7 @@ def test_tunnel_sets_trust_proxy_headers_env(runner) -> None:
 # and escalates to ``proc.kill()`` if the child ignores SIGTERM after 5s.
 
 
-def test_tunnel_terminates_cloudflared_on_ctrl_c(runner) -> None:
+def test_tunnel_terminates_cloudflared_on_ctrl_c(runner, _tunnel_project) -> None:
     """Ctrl-C while ``parbaked tunnel`` is running must SIGTERM the
     cloudflared child — no orphan left behind (#342)."""
     proc = _FakeCloudflaredProc(wait_raises=KeyboardInterrupt())
@@ -1053,7 +1063,7 @@ def test_tunnel_terminates_cloudflared_on_ctrl_c(runner) -> None:
     assert not proc.killed, "SIGKILL should only fire after SIGTERM times out"
 
 
-def test_tunnel_kills_cloudflared_if_terminate_times_out(runner) -> None:
+def test_tunnel_kills_cloudflared_if_terminate_times_out(runner, _tunnel_project) -> None:
     """If cloudflared ignores SIGTERM (timeout=5s), escalate to SIGKILL.
     Without this, a hung child still leaks the trycloudflare URL."""
     import subprocess as _sp
@@ -1405,7 +1415,7 @@ def test_quiet_logs_suppresses_wrapper_info_output(
     assert "╔" not in result.output
 
 
-def test_quiet_tunnel_suppresses_wrapper_info_tips(runner) -> None:
+def test_quiet_tunnel_suppresses_wrapper_info_tips(runner, _tunnel_project) -> None:
     """``parbaked --quiet tunnel`` must suppress the three wrapper
     ``info()`` tip lines parbaked prints before exec'ing cloudflared.
     The cloudflared subprocess output is the user's intended payload
