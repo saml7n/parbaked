@@ -80,23 +80,33 @@ def test_test_api_surface_is_pinned() -> None:
     They aren't in ``parbaked.__all__``; they're listed in
     ``parbaked.__test_api__`` as dotted paths so the boundary stays
     explicit. 20+ test files import these directly — pin the contract
-    so a future refactor doesn't silently break test setup."""
+    so a future refactor doesn't silently break test setup.
+
+    #308 part 1 / #445 adds ``parbaked.queue.JobRecord`` to the test
+    API: tests that exercise the durable queue need to construct /
+    assert on JobRecord rows directly, same precedent as
+    ``SchemaVersion``.
+    """
     import parbaked
 
     assert hasattr(parbaked, "__test_api__")
     assert parbaked.__test_api__ == (
         "parbaked.app.Parbaked",
         "parbaked.auth.models.SchemaVersion",
+        "parbaked.queue.JobRecord",
     )
 
     # The dotted paths must actually resolve — otherwise the
     # documentation is lying.
     from parbaked.app import Parbaked
     from parbaked.auth.models import SchemaVersion
+    from parbaked.queue import JobRecord
 
     assert Parbaked is not None
     assert SchemaVersion is not None
+    assert JobRecord is not None
 
     # And they're deliberately NOT in __all__ (tier-1 vs tier-2 boundary).
     assert "Parbaked" not in parbaked.__all__
     assert "SchemaVersion" not in parbaked.__all__
+    assert "JobRecord" not in parbaked.__all__

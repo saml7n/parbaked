@@ -28,6 +28,7 @@ from parbaked.cli.admin import admin_app
 from parbaked.cli.completions import _VALID_SHELLS
 from parbaked.cli.completions import completions as _completions
 from parbaked.cli.email import email_app
+from parbaked.cli.jobs import jobs_app
 from parbaked.cli.users import users_app
 from parbaked.operations.scaffold import (
     _starter_templates_dir,
@@ -1079,6 +1080,11 @@ app.add_typer(
     help="Manage the admin password, invite admins, run pending DB migrations.",
 )
 app.add_typer(email_app, name="email", help="Set up real email delivery.")
+app.add_typer(
+    jobs_app,
+    name="jobs",
+    help="Inspect the durable job queue.",
+)
 
 
 @app.command()

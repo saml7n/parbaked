@@ -54,6 +54,7 @@ _PARBAKED_OWNED_TABLES = frozenset({
     "_parbaked_schema_version",
     "_parbaked_admin_signin_nonce",  # post-#205
     "_parbaked_admin_revocations",  # post-#424
+    "_parbaked_jobs",  # post-#308 part 1 / #445 — durable job queue
 })
 
 # The parbaked-owned model classes (used to drive schema.sql + CSV dumps for

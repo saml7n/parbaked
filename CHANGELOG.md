@@ -11,6 +11,26 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Added
 
+- **Durable + retrying background job queue** (#308 part 1 / #445):
+  consumer functions decorated with `@parbaked.queue.register` can be
+  `enqueue(fn, **kwargs)`-ed from anywhere. The worker thread started by
+  `create_app()` polls the SQLite-backed `_parbaked_jobs` table on a
+  2-second cadence, retries failed jobs up to 3 times with exponential
+  backoff (2 / 4 / 8 seconds), and survives a process restart so a
+  webhook send that crashed mid-flight resumes on the next boot.
+  Distinct from `BackgroundTasks` (in-memory, fire-and-forget, no
+  retries, no durability): use `BackgroundTasks` for sub-second
+  post-response work where loss-on-crash is acceptable; use the
+  durable queue for webhooks to third-party APIs, multi-second work,
+  or anything that *must* complete. Inspect via `parbaked jobs list
+  [--json]` (CLI) or the new `tool_jobs_list` (MCP). Scheduling
+  (`run_after`), admin-dashboard visibility, and per-function retry
+  config are out of scope here — they land in #446 (a4) and #447 (a5).
+  Added `_parbaked_jobs` to `_PARBAKED_OWNED_TABLES` so the off-boarding
+  archive contract covers it; migration `_006_jobs` creates the table
+  on existing v1.4-pre-a3 DBs and is a no-op on fresh DBs (where
+  `create_all` already planted the table from the `JobRecord` model).
+
 ### Changed
 
 ### Security

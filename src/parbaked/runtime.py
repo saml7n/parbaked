@@ -411,6 +411,27 @@ def create_app(
 
     _mount_frontend(app, config)
 
+    # Durable job worker (#308 part 1 / #445) — start a background
+    # polling thread iff the consumer has registered any
+    # ``@queue.register``-decorated functions. No-op when the registry
+    # is empty (most apps don't use the durable queue; an unused thread
+    # would burn a process slot and add noise to ``ps`` output for no
+    # gain). We check ``_REGISTRY`` AFTER route discovery so the
+    # consumer's ``routes/`` imports (where ``@register`` typically
+    # lives — alongside the route that ``enqueue``'s the function) had
+    # a chance to populate the registry.
+    from parbaked import queue as _queue
+    if _queue._REGISTRY:
+        worker = _queue.JobWorker(pb.engine)
+        worker.start()
+        app.state.parbaked_worker = worker
+
+        @app.on_event("shutdown")
+        def _stop_parbaked_worker() -> None:
+            # ``stop()`` is idempotent — safe even if uvicorn fires
+            # shutdown twice during a noisy reload cycle.
+            worker.stop()
+
     if show_banner:
         # Stash the discovery snapshot on the instance so the banner
         # builder can read it without a wider signature change. Only the
@@ -435,6 +456,7 @@ _PARBAKED_OWNED_TABLES = frozenset({
     "_parbaked_schema_version",
     "_parbaked_admin_signin_nonce",
     "_parbaked_admin_revocations",
+    "_parbaked_jobs",  # #308 part 1 / #445 — durable job queue
 })
 
 
