@@ -17,16 +17,50 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **Queue: timeout failures no longer retry** (#474). Pre-fix, a job
+  that timed out would have `attempts` incremented and the row put
+  back to `pending` — but the original thread couldn't be killed, so
+  the next retry would run concurrently with the still-running prior
+  attempt. Now: timeout flips straight to `status='failed'` (attempts
+  records 1 so the dashboard shows what happened). Tester caught the
+  race in #473 review; PM flagged it as correctness-not-polish.
+
+- **Queue: idempotency dedupe is now actually atomic** (#475 (1) /
+  #479). The `_008` non-unique index left a race window where two
+  concurrent `enqueue(..., idempotency_key="X")` calls could both
+  miss the SELECT and both INSERT. New migration `_009` replaces the
+  index with a partial UNIQUE index on `(function_ref, idempotency_key)
+  WHERE status IN ('pending', 'running', 'done')`. `enqueue` catches
+  the resulting `IntegrityError` and re-runs the dedupe lookup,
+  returning the winner. The partial-unique shape preserves the spec
+  contract that failed/cancelled rows can be re-enqueued.
+
+- **Queue: `JobPolicy(max_attempts=0)` is now rejected at construction
+  time** (#475 (2) / #480). Pre-fix, `max_attempts=0` (or negative)
+  would produce a row that silently sat in `pending` forever, never
+  picked up by the worker because `attempts >= max_attempts` was true
+  at attempts=0. `JobPolicy.__post_init__` now raises `ValueError`.
+  `from_json` falls back to the default + logs WARNING. Same
+  validation now applies to non-positive `backoff_base`.
+
+- **Queue: empty-string `idempotency_key` no longer dedupes** (#475 (3)).
+  Pre-fix, `enqueue(fn, idempotency_key="")` would dedupe against
+  every other call with the empty string — a foot-gun for consumers
+  pulling the key from request bodies with `.get("key", "")`. Empty
+  string is now treated identically to `None`.
+
+- **Queue: `JobPolicy.from_json` rejects `bool` for `int` fields**
+  (#475 (4)). Innocuous in practice (`True == 1`) but unprincipled.
+
 ## [1.4.0a5] — 2026-05-21
 
 Fifth alpha on the 1.4.0 line. Closes out the durable job queue feature
 arc (#308): a3 shipped the foundation (#445), a4 shipped scheduling +
-operator surface (#446), and a5 (this release) ships the
-production-readiness layer — per-function retry config + idempotency
-keys. This is the **last alpha before 1.4.0 stable** — the next
-release on this line will be 1.4.0 (or a1.4.0a6 if any correctness
-follow-ups from the tester review land in time, currently filed as
-#474 / #475 / #476).
+operator surface (#446), and a5 ships the production-readiness layer —
+per-function retry config + idempotency keys. The 1.4.0a6 release that
+follows picks up the correctness follow-ups the tester filed against
+a5 (#474 timeout retry race, #475 validation gaps) before 1.4.0 stable
+cuts.
 
 ### Added
 
@@ -44,47 +78,6 @@ follow-ups from the tester review land in time, currently filed as
   max-attempts. Timeouts use a thread + join with timeout; document
   the "Python can't actually kill the thread, but the row gets
   marked failed" caveat so operators aren't surprised.
-
-### Changed
-
-### Security
-
-### Fixed
-
-- **Queue: timeout failures no longer retry** (#474). Pre-fix, a job
-  that timed out would have `attempts` incremented and the row put
-  back to `pending` — but the original thread couldn't be killed, so
-  the next retry would run concurrently with the still-running prior
-  attempt. Now: timeout flips straight to `status='failed'` (attempts
-  records 1 so the dashboard shows what happened). Tester caught the
-  race in #473 review; PM flagged it as correctness-not-polish.
-
-- **Queue: idempotency dedupe is now actually atomic** (#475 (1)).
-  The `_008` non-unique index left a race window where two concurrent
-  `enqueue(..., idempotency_key="X")` calls could both miss the SELECT
-  and both INSERT. New migration `_009` replaces the index with a
-  partial UNIQUE index on `(function_ref, idempotency_key) WHERE
-  status IN ('pending', 'running', 'done')`. `enqueue` catches the
-  resulting `IntegrityError` and re-runs the dedupe lookup, returning
-  the winner. The partial-unique shape preserves the spec contract
-  that failed/cancelled rows can be re-enqueued.
-
-- **Queue: `JobPolicy(max_attempts=0)` is now rejected at construction
-  time** (#475 (2)). Pre-fix, `max_attempts=0` (or negative) would
-  produce a row that silently sat in `pending` forever, never picked
-  up by the worker because `attempts >= max_attempts` was true at
-  attempts=0. `JobPolicy.__post_init__` now raises `ValueError`.
-  `from_json` falls back to the default + logs WARNING. Same
-  validation now applies to non-positive `backoff_base`.
-
-- **Queue: empty-string `idempotency_key` no longer dedupes** (#475 (3)).
-  Pre-fix, `enqueue(fn, idempotency_key="")` would dedupe against
-  every other call with the empty string — a foot-gun for consumers
-  pulling the key from request bodies with `.get("key", "")`. Empty
-  string is now treated identically to `None`.
-
-- **Queue: `JobPolicy.from_json` rejects `bool` for `int` fields**
-  (#475 (4)). Innocuous in practice (`True == 1`) but unprincipled.
 
 ## [1.4.0a4] — 2026-05-21
 
