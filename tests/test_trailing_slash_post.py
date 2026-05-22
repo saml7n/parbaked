@@ -37,6 +37,7 @@ check in the pass detects them and skips double registration).
 
 from __future__ import annotations
 
+import textwrap
 from io import StringIO
 from pathlib import Path
 
@@ -44,8 +45,10 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from parbaked import ParbakedConfig
+from parbaked import ParbakedConfig, runtime
 from parbaked.app import Parbaked
+from parbaked.auth.models import User, UserStatus
+from parbaked.auth.tokens import create_admin_session_token
 from parbaked.email import ConsoleEmail
 
 
@@ -391,14 +394,6 @@ def test_post_signup_trailing_slash_via_raw_asgi(tmp_path: Path) -> None:
 # than ``Parbaked(app, ...)`` direct.
 
 
-import textwrap
-
-from parbaked import runtime
-from parbaked.auth.jwt import create_jwt
-from parbaked.auth.models import User, UserStatus
-from parbaked.auth.tokens import create_admin_session_token
-
-
 @pytest.fixture(autouse=False)
 def _runtime_reset():
     """Isolate ``runtime._active`` across tests that build apps via
@@ -718,7 +713,6 @@ def test_618_consumer_post_trailing_slash_via_raw_asgi(
     TestClient short-circuits the mount stack, so a green TestClient
     isn't proof the uvicorn wire works."""
     import asyncio
-    import json
 
     routes = tmp_path / "routes" / "api"
     routes.mkdir(parents=True)
