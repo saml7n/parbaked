@@ -369,6 +369,20 @@ class _EmailConfig(BaseModel):
     subjects: EmailSubjects = Field(default_factory=EmailSubjects)
 
 
+_RATELIMIT_RE = re.compile(r"^\d+/(second|seconds|minute|minutes|hour|hours|day|days)$")
+"""Strict slowapi ``<count>/<period>`` shape (#622).
+
+slowapi's ``limiter.limit(value)`` parses the rate-limit string at
+call time, not decoration time — a malformed value (``"5/min"``,
+``"5 / minute"``, anything that doesn't match its internal regex)
+silently disables the limiter on that route with no warning, no log
+line, no boot-time failure. For auth surfaces (``/auth/login``,
+``/auth/signup``, ``/auth/forgot-password``, admin reset) that
+silent-bypass is a security control quietly going dark. Validate at
+config load instead.
+"""
+
+
 class ParbakedConfig(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="PARBAKED_",
@@ -740,6 +754,48 @@ class ParbakedConfig(BaseSettings):
         default="100/minute",
         description="Default per-IP limit applied to all parbaked routes",
     )
+
+    @field_validator(
+        "ratelimit_signup",
+        "ratelimit_login",
+        "ratelimit_password_reset",
+        "ratelimit_reset_token",
+        "ratelimit_admin_login",
+        "ratelimit_admin_reset",
+        "ratelimit_global",
+    )
+    @classmethod
+    def _validate_ratelimit_format(cls, value: str, info: Any) -> str:
+        """Reject malformed slowapi rate-limit strings at config load (#622).
+
+        slowapi's ``limiter.limit(value)`` validates the format at call
+        time inside the decorator wrapper — a typo like ``"5/min"``
+        (missing ``ute``) or ``"5 / minute"`` (interior spaces) makes
+        the parser silently treat the route as unlimited. The
+        operator-visible symptoms are zero: boot succeeds, no warning,
+        no log line. For brute-force-protected endpoints
+        (``/auth/login``, ``/auth/signup``, ``/auth/forgot-password``,
+        ``/admin/api/users/.../reset-password``) that silent-disable
+        is the worst possible failure mode for a security control.
+
+        Strip + lowercase before matching so trailing whitespace from
+        a copy-paste and case noise (``"5/MINUTE"``) survive — but
+        anything that doesn't match the strict ``<count>/<period>``
+        shape fails fast with a message naming the field and value.
+        """
+        normalised = value.strip().lower()
+        if not _RATELIMIT_RE.fullmatch(normalised):
+            raise ValueError(
+                f"rate-limit value {value!r} on field "
+                f"{info.field_name!r} doesn't match required format "
+                f"'<count>/<period>' where period is one of second, "
+                f"seconds, minute, minutes, hour, hours, day, days "
+                f"(e.g. '5/minute', '100/hour'). slowapi silently "
+                f"treats malformed values as unlimited — boot-time "
+                f"validation prevents brute-force protection from "
+                f"going dark unnoticed (#622)."
+            )
+        return normalised
 
     # ---- Body size limit ------------------------------------------------
     max_body_kb: int = Field(
