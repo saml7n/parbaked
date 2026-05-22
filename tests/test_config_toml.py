@@ -13,9 +13,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from pydantic import ValidationError
-
 import pytest
+from pydantic import ValidationError
 
 from parbaked import ParbakedConfig
 
