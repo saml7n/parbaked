@@ -834,6 +834,144 @@ def test_change_email_no_email_mode_audit_records_refusal(
     assert refusal.get("reason") == "no_email_configured"
 
 
+def _mint_forged_email_change_token(
+    pb,
+    user_id: str,
+    new_email: object,
+) -> str:
+    """Mint an email-change token bypassing the request-model validator (#651).
+
+    Mirrors the real ``create_email_change_token`` mint path — same secret,
+    algorithm, audience, fingerprint, and live nonce — but writes
+    ``new_email`` straight through so we can plant a malformed claim that
+    the verify side must hard-reject.
+    """
+    from datetime import UTC, datetime, timedelta
+    from uuid import UUID
+
+    import jwt as _jwt
+
+    with Session(pb.engine) as session:
+        user = session.get(User, UUID(user_id))
+        assert user is not None
+        password_hash = user.password_hash
+        live_nonce = user.email_change_nonce
+
+    fp = password_hash[:16]
+    config = pb.config
+    payload = {
+        "sub": str(user_id),
+        "aud": "parbaked-email-change",
+        "new_email": new_email,
+        "fp": fp,
+        "nonce": live_nonce,
+        "iat": datetime.now(UTC),
+        "exp": datetime.now(UTC) + timedelta(hours=1),
+    }
+    return _jwt.encode(
+        payload, config.effective_approval_secret(), algorithm="HS256"
+    )
+
+
+def test_change_email_forged_token_with_malformed_new_email_rejected(setup) -> None:
+    """#651: a forged token whose ``new_email`` claim doesn't parse as
+    an email must be hard-rejected — the user row stays on the original
+    address.
+
+    The mint side (``ChangeEmailRequest``) type-checks the address via
+    ``pydantic.EmailStr`` at the HTTP boundary, so the only way a
+    malformed claim reaches the verify path is via a forged or hand-
+    rolled token (leaked secret, operator REPL, etc.). Defense in depth:
+    the verify side re-runs the same validator and refuses to mutate
+    ``user.email`` to a malformed string.
+    """
+    from uuid import UUID
+
+    client, buf, pb, _ = setup
+    user_id, jwt = _sign_up_and_get_token(
+        client, buf, pb, "alice@example.com", "originalpassword"
+    )
+
+    # Drive a real request so the per-user nonce is rotated to a fresh
+    # value; we'll mint the forgery against that live nonce.
+    client.post(
+        "/auth/me/email",
+        json={"new_email": "alice.new@example.com"},
+        headers={"Authorization": f"Bearer {jwt}"},
+    )
+
+    forged = _mint_forged_email_change_token(pb, user_id, "not-an-email")
+
+    r = client.get(f"/auth/me/email/verify/{forged}")
+    assert r.status_code == 400, r.text
+    assert "Link invalid or expired" in r.text
+
+    # The user row was NOT mutated to the malformed claim.
+    with Session(pb.engine) as session:
+        row = session.get(User, UUID(user_id))
+        assert row is not None
+        assert row.email == "alice@example.com"
+
+
+def test_change_email_forged_token_with_empty_new_email_rejected(setup) -> None:
+    """#651: empty-string ``new_email`` claim is rejected — both the
+    pre-existing ``not isinstance(new_email, str) or not new_email``
+    guard AND the new shape-validation guard catch this. Keep the test
+    so we lock the contract.
+    """
+    from uuid import UUID
+
+    client, buf, pb, _ = setup
+    user_id, jwt = _sign_up_and_get_token(
+        client, buf, pb, "alice@example.com", "originalpassword"
+    )
+    client.post(
+        "/auth/me/email",
+        json={"new_email": "alice.new@example.com"},
+        headers={"Authorization": f"Bearer {jwt}"},
+    )
+
+    forged = _mint_forged_email_change_token(pb, user_id, "")
+
+    r = client.get(f"/auth/me/email/verify/{forged}")
+    assert r.status_code == 400, r.text
+    assert "Link invalid or expired" in r.text
+
+    with Session(pb.engine) as session:
+        row = session.get(User, UUID(user_id))
+        assert row is not None
+        assert row.email == "alice@example.com"
+
+
+def test_change_email_forged_token_with_valid_new_email_accepted(setup) -> None:
+    """#651 control: forging a token via the same helper but with a
+    valid-shape ``new_email`` must still verify cleanly — the shape
+    check is the only thing the verify side adds, so the happy path
+    has to keep working.
+    """
+    from uuid import UUID
+
+    client, buf, pb, _ = setup
+    user_id, jwt = _sign_up_and_get_token(
+        client, buf, pb, "alice@example.com", "originalpassword"
+    )
+    client.post(
+        "/auth/me/email",
+        json={"new_email": "alice.new@example.com"},
+        headers={"Authorization": f"Bearer {jwt}"},
+    )
+
+    forged = _mint_forged_email_change_token(pb, user_id, "a@b.co")
+
+    r = client.get(f"/auth/me/email/verify/{forged}")
+    assert r.status_code == 200, r.text
+
+    with Session(pb.engine) as session:
+        row = session.get(User, UUID(user_id))
+        assert row is not None
+        assert row.email == "a@b.co"
+
+
 def test_change_email_sends_courtesy_notice_to_old_address(setup) -> None:
     """After the swap completes the OLD inbox gets a "your email was
     changed" notice so the previous-address owner notices an

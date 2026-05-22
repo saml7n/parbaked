@@ -44,6 +44,21 @@ promises a CHANGELOG migration recipe for every breaking change.
   alone), so `/health/`, `/auth/login/`, `/admin/api/users/`, and
   related forms now match `_BACKEND_EXACT` / `_BACKEND_PREFIXES` and
   the backend's JSON 404 propagates instead of the SPA shell.
+- **`verify_email_change_token` / `complete_email_change` revalidate
+  `new_email` claim shape** (#651). Defense-in-depth gap mirroring the
+  per-user nonce pattern from #542: the mint side (`ChangeEmailRequest`)
+  type-checked the address via `pydantic.EmailStr` at the HTTP boundary,
+  but the verify side trusted the signed claim blind. A forged token
+  (leaked `PARBAKED_APPROVAL_TOKEN_SECRET`) or an operator-minted token
+  (Python REPL wiring) carrying `new_email="not-an-email"` or
+  `new_email=""` would have mutated `user.email` to that malformed
+  string. Both layers now independently re-run the same `EmailStr`
+  validator + 254-char cap and hard-reject on mismatch: the verify
+  function raises `InvalidEmailChangeToken("new_email claim invalid")`
+  and the service layer's belt-and-braces re-check (run before the
+  user-row mutation) returns the standard `invalid_token` outcome on
+  shape failure. Tests cover the malformed / empty / valid-shape forged-
+  token cases.
 - **`tool_add_model` annotation-length cap + `fields=None` guard**
   (#642). DoS-priority: pre-fix, a multi-MB nested annotation string
   (e.g. deeply nested generics) blew Python's recursion limit inside
