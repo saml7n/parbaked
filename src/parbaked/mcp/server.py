@@ -398,6 +398,32 @@ def tool_add_route(
                 "'home', 'main') or write the route file by hand."
             ),
         }
+    # #641: cap segment length BEFORE the filesystem write. Pre-fix, a
+    # segment ≥255 chars tripped the OS-level filename limit and the
+    # tool raised raw ``OSError`` instead of returning the standard
+    # ``{ok: False, error: ...}`` envelope. 100 is generous (the OS
+    # limit is 255) but route names that long are pathological.
+    for segment in parts:
+        if len(segment) > 100:
+            return {
+                "ok": False,
+                "error": (
+                    f"path segment too long: {len(segment)} chars "
+                    "(max 100)"
+                ),
+            }
+    # Total path length cap (#648). Per-segment cap alone leaves
+    # many-short-segments bypass open (e.g. 50 × 80-char segments
+    # individually pass but jointly bust PATH_MAX on disk write).
+    total_len = sum(len(s) for s in parts) + len(parts)
+    if total_len > 240:
+        return {
+            "ok": False,
+            "error": (
+                f"path too long: {total_len} chars (max 240)"
+            ),
+        }
+
     # Each segment must be a valid Python module name — the autoloader
     # imports route files via ``importlib`` and derives module names
     # from path segments. Reject ``/?bad``, ``/foo bar``, ``/foo.bar``
@@ -912,7 +938,7 @@ def _insert_imports(source: str, imports: list[str]) -> str:
 
 def tool_add_model(
     name: str,
-    fields: dict[str, str],
+    fields: dict[str, str] | None = None,
     *,
     per_user: bool = True,
 ) -> dict[str, Any]:
@@ -931,6 +957,19 @@ def tool_add_model(
     """
     if not _in_parbaked_project():
         return _outside_project('add_model')
+    # #642 (DoS-priority): None-guard + type-guard on ``fields``. Pre-fix,
+    # ``tool_add_model("X", fields=None)`` crashed with raw ``TypeError``
+    # at the first ``fields.items()`` / ``fields.values()`` call, and the
+    # MCP server surfaced the traceback instead of the standard envelope.
+    if fields is None:
+        return {"ok": False, "error": "fields must be a dict, got None"}
+    if not isinstance(fields, dict):
+        return {
+            "ok": False,
+            "error": (
+                f"fields must be a dict, got {type(fields).__name__}"
+            ),
+        }
     if not name:
         return {
             "ok": False,
@@ -1059,6 +1098,33 @@ def tool_add_model(
                     "names as PrivateAttr and never creates a column "
                     "for them — pick a different field name (trailing "
                     "underscore like 'foo_' is fine)"
+                ),
+            }
+
+    # #642 (DoS-priority): cap annotation length BEFORE ``ast.parse``.
+    # Pre-fix, a multi-MB nested annotation (e.g. ``"list[" * 100000 +
+    # "int" + "]" * 100000``) blew Python's recursion limit inside
+    # ``_is_safe_annotation`` → raw ``RecursionError`` crashed the MCP
+    # server. 1024 chars is generous — legitimate annotations are short
+    # (``"str"``, ``"int | None"``, ``"datetime"``) — and the cap fires
+    # before any parsing so the pathological-depth payload never reaches
+    # the AST walker.
+    MAX_ANNOTATION_LEN = 1024
+    for field_name, annotation in fields.items():
+        if not isinstance(annotation, str):
+            return {
+                "ok": False,
+                "error": (
+                    f"annotation for {field_name!r} must be a string, "
+                    f"got {type(annotation).__name__}"
+                ),
+            }
+        if len(annotation) > MAX_ANNOTATION_LEN:
+            return {
+                "ok": False,
+                "error": (
+                    f"annotation for {field_name!r} too long: "
+                    f"{len(annotation)} chars (max {MAX_ANNOTATION_LEN})"
                 ),
             }
 

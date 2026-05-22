@@ -274,6 +274,43 @@ def test_add_route_rejects_non_identifier_segments(
     assert "identifier" in result["error"], bad_path
 
 
+def test_add_route_rejects_overly_long_segment(tmp_path: Path) -> None:
+    """#641: a segment ≥255 chars tripped the OS filename-length limit
+    and the tool raised raw ``OSError`` instead of returning the
+    standard envelope. The pre-write segment-length cap (100 chars,
+    generous vs the OS limit) closes that envelope-contract hole."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route("/api/" + "x" * 300)
+    assert result["ok"] is False
+    assert "too long" in result["error"]
+    # Filesystem is untouched — no partial-write side-effect.
+    routes = tmp_path / "routes"
+    assert not routes.exists() or not any(routes.rglob("*.py"))
+
+
+def test_add_route_accepts_normal_path_after_length_cap(tmp_path: Path) -> None:
+    """Sanity: the #641 cap (100 chars/segment) doesn't reject ordinary
+    paths like ``/api/things``."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route("/api/things")
+    assert result["ok"] is True
+
+
+def test_add_route_rejects_many_short_segments(tmp_path: Path) -> None:
+    """#648: many-short-segments bypassed the #641 per-segment cap and
+    hit PATH_MAX on disk write. Total path-length cap (240 chars)
+    closes the bypass."""
+    (tmp_path / "parbaked.toml").write_text("")
+    # 50 × 6-char segments (each passes the 100-char per-segment cap)
+    # totals 300 chars — over the 240-char total cap.
+    path = "/" + "/".join(f"seg{i:03d}" for i in range(50))
+    result = mcp.tool_add_route(path)
+    assert result["ok"] is False
+    assert "too long" in result["error"]
+    routes = tmp_path / "routes"
+    assert not routes.exists() or not any(routes.rglob("*.py"))
+
+
 def test_add_route_nested_path(tmp_path: Path) -> None:
     (tmp_path / "parbaked.toml").write_text("")
     result = mcp.tool_add_route("/api/users")
@@ -1449,6 +1486,46 @@ def test_add_model_plain_foo_field_still_accepts(tmp_path: Path) -> None:
     result = mcp.tool_add_model("Thing", {"foo": "str"})
     assert result["ok"] is True, f"foo over-rejected: {result.get('error')}"
     assert (tmp_path / "models.py").exists()
+
+
+# -------------------- add_model (#642: DoS-priority envelope guards) ---------
+
+
+def test_add_model_rejects_none_fields(tmp_path: Path) -> None:
+    """#642: ``fields=None`` previously crashed with raw ``TypeError`` at
+    the first ``fields.items()`` call — the MCP server surfaced the
+    traceback instead of the standard envelope. Pre-check returns
+    ``{ok: False, error: ...}`` so an agent can recover."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("X", fields=None)
+    assert result["ok"] is False
+    assert "dict" in result["error"]
+    assert "None" in result["error"]
+    # No partial-write side-effect.
+    assert not (tmp_path / "models.py").exists()
+
+
+def test_add_model_rejects_oversize_annotation(tmp_path: Path) -> None:
+    """#642 (DoS): pre-fix, a multi-MB nested annotation blew Python's
+    recursion limit inside ``ast.parse`` → raw ``RecursionError``
+    crashed the MCP server. The pre-parse 1024-char cap closes the
+    DoS vector before any AST walk."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("X", fields={"a": "str" * 500})
+    assert result["ok"] is False
+    assert "too long" in result["error"]
+    # No partial-write side-effect.
+    assert not (tmp_path / "models.py").exists()
+
+
+def test_add_model_accepts_short_annotation_after_length_cap(
+    tmp_path: Path,
+) -> None:
+    """Sanity: the #642 cap (1024 chars/annotation) doesn't reject
+    ordinary annotations like ``"str"``."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("X", fields={"a": "str"})
+    assert result["ok"] is True, f"normal annotation over-rejected: {result.get('error')}"
 
 
 # -------------------- add_model (#524: type names auto-importable) -----------
