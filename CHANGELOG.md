@@ -11,6 +11,24 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Added
 
+### Changed
+
+### Security
+
+### Fixed
+
+## [1.4.0a17] — 2026-05-22
+
+Seventeenth alpha on the 1.4.0 line. Bundles a16 Phase 2C findings:
+- **#640** MED-HIGH: AST validator extended for `ast.Constant` and `ast.Subscript` (also closed #649 — literal constants)
+- **#641 + #642** envelope-contract: path-segment + total-length caps in `tool_add_route`, annotation-size cap + `None`-guard in `tool_add_model` (DoS protection)
+- **#648** follow-up to #641: total-path-length cap for many-short-segments bypass
+- **Spec-drift reconciliation**: authoritative MCP tool surface in `AGENTS.md` + lockstep test pinning spec ↔ TOOLS dict consistency
+
+After this lands, TESTER continues the a16 FULL-SUITE that was still in flight (only Phase 2C surfaced findings; other phases still running). Then either a18 cycle or stable-ready sign-off.
+
+### Added
+
 - **Authoritative MCP tool surface in [`AGENTS.md`](AGENTS.md#mcp-tool-surface).**
   Spec-vs-implementation drift caught in the a16 PM verdict: agents
   reading a non-canonical spec would call tool names that aren't
