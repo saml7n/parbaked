@@ -254,11 +254,21 @@ def _reserved_path_collision(path: str) -> str | None:
     Exact-match paths return themselves (``"/health"``). Subtree
     matches return the prefix glob (``"/auth/*"``) so the error message
     can name the rule, not just one offending leaf.
+
+    Case-fold the candidate before comparing (#602): URL routing is
+    case-sensitive at the HTTP layer, but the consumer-route case
+    collision lesson from #584 applies here too — an agent that writes
+    ``/Auth`` or ``/Health`` is almost certainly trying to shadow the
+    parbaked-owned subtree, and on case-insensitive filesystems the
+    generated file collides with parbaked's own routes/auth/* on disk.
+    Reserved names are ASCII-only, so ``casefold()`` and ``lower()``
+    are equivalent — pick ``casefold()`` to mirror the #584 pattern.
     """
-    if path in _RESERVED_EXACT:
-        return path
+    candidate = path.casefold()
+    if candidate in _RESERVED_EXACT:
+        return candidate
     for prefix in _RESERVED_PREFIXES:
-        if path.startswith(prefix):
+        if candidate.startswith(prefix):
             return prefix.rstrip("/") + "/*"
     return None
 
