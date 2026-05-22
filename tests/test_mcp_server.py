@@ -1327,6 +1327,74 @@ def test_add_model_pydantic_reservation_still_rejects(tmp_path: Path) -> None:
     assert not (tmp_path / "models.py").exists()
 
 
+# -------------------- add_model (#612: _sa_* private + dunder names) ---------
+
+
+@pytest.mark.parametrize(
+    "sa_private_field",
+    ["_sa_instance_state", "_sa_class_manager", "_sa_registry"],
+)
+def test_add_model_rejects_sa_private_field_name(
+    tmp_path: Path, sa_private_field: str
+) -> None:
+    """#612: SQLAlchemy's metaclass silently absorbs ``_sa_instance_state``
+    / ``_sa_class_manager`` / ``_sa_registry`` at class construction —
+    worse than #599's crash. ``tool_add_model`` returns ``ok: True``,
+    parbaked dev boots cleanly, ``CREATE TABLE`` runs without the
+    declared column, and any later write to ``obj._sa_instance_state``
+    corrupts the ORM's session-tracking machinery. Reject explicitly
+    via the SQLAlchemy-reserved set."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {sa_private_field: "str"})
+    assert result["ok"] is False
+    assert sa_private_field in result["error"]
+    assert "reserved" in result["error"].lower()
+    assert not (tmp_path / "models.py").exists()
+
+
+@pytest.mark.parametrize(
+    "dunder_field",
+    ["__init__", "__init_subclass__", "__class_getitem__", "__set_name__"],
+)
+def test_add_model_rejects_dunder_field_name(
+    tmp_path: Path, dunder_field: str
+) -> None:
+    """#612: Python dunder names (``__*__``) are class-protocol hooks
+    the metaclass silently absorbs at class construction — they never
+    become SQLModel columns. A consumer-supplied ``__init__`` /
+    ``__init_subclass__`` / ``__class_getitem__`` / ``__set_name__``
+    field would slip past the isidentifier check and write a class
+    body where the field vanishes silently. Reject every ``__*__``
+    pattern up front with a structured error that names the dunder."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {dunder_field: "str"})
+    assert result["ok"] is False
+    assert dunder_field in result["error"]
+    assert "dunder" in result["error"].lower()
+    assert not (tmp_path / "models.py").exists()
+
+
+def test_add_model_single_underscore_prefix_still_accepts(tmp_path: Path) -> None:
+    """#612 negative control: only ``__*__`` patterns are dunders.
+    A legitimate single-underscore-prefixed field name like ``_my_field``
+    or a trailing-single-underscore name like ``__partial_`` must NOT
+    trip the dunder check — the regex requires double-underscore on
+    BOTH sides."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {"_my_field": "str"})
+    assert result["ok"] is True, f"_my_field over-rejected: {result.get('error')}"
+
+
+def test_add_model_normal_field_still_accepts(tmp_path: Path) -> None:
+    """#612 positive control: adding the dunder + ``_sa_*`` guards must
+    not weaken the happy path — a plain ``body: str`` field still
+    writes models.py successfully."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Note", {"body": "str"})
+    assert result["ok"] is True, f"normal field over-rejected: {result.get('error')}"
+    assert (tmp_path / "models.py").exists()
+
+
 # -------------------- add_model (#524: type names auto-importable) -----------
 
 

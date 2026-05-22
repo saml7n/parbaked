@@ -15,6 +15,24 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+- **`tool_add_model` rejects `_sa_*` private + Python dunder field names**
+  (#612, HIGH). Worse than #599's crash: the SQLAlchemy metaclass
+  silently absorbs `_sa_instance_state` / `_sa_class_manager` /
+  `_sa_registry` and dunder names (`__init__`, `__init_subclass__`,
+  `__class_getitem__`, `__set_name__`, etc.) at class construction.
+  Pre-fix, `tool_add_model("X", {"_sa_instance_state": "str"})`
+  returned `{ok: True}`, parbaked dev booted cleanly, `CREATE TABLE`
+  ran without the declared column, and any consumer write to
+  `obj._sa_instance_state = "x"` then corrupted SQLAlchemy's
+  session-tracking machinery — a correctness/integrity hole the #599
+  reserved-name guard missed because it enumerated only the
+  crash-on-import names. Extended `_SQLALCHEMY_RESERVED_FIELD_NAMES`
+  with the three `_sa_*` names, and added a regex check
+  (`^__\w+__$`) that rejects every dunder up front with a structured
+  error naming the field. Single-underscore-prefixed names like
+  `_my_field` still pass — only double-underscore-both-sides patterns
+  are dunders.
+
 ### Fixed
 
 ## [1.4.0a11] — 2026-05-22
