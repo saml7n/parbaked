@@ -85,6 +85,7 @@ The `users` table is part of parbaked's public API.
 | `approved_at` | TEXT (ISO 8601, UTC) | ✓ stable | NULL = never approved. |
 | `revoked_at` | TEXT (ISO 8601, UTC) | ✓ stable | NULL = no revocation event. See the session-token section. |
 | `email_change_nonce` | TEXT (urlsafe base64) | ⚠ internal | Per-user nonce that gates email-change verify-link replay (#542). Rotated on every `POST /auth/me/email`; embedded in the minted token's `nonce` claim and checked at `GET /auth/me/email/verify/{token}`. Empty string on rows that have never requested an email change. **Do not** rely on the exact value — treat it as opaque kernel state, same as `_parbaked_admin_signin_nonce.nonce`. Added by migration 0010. |
+| `approval_decision_nonce` | TEXT (urlsafe base64) | ⚠ internal | Per-user nonce that gates admin approve/reject magic-link replay (#629). Minted into BOTH the approve and reject token at the same time when the admin-notification email goes out — both share the value by design so the first click rotates the row to empty string and burns its peer. Empty string on rows whose admin notification has not yet been sent, and on rows where a prior decision has already landed. **Do not** rely on the exact value — treat it as opaque kernel state, same as `email_change_nonce` and `_parbaked_admin_signin_nonce.nonce`. Added by migration 0011. |
 
 **Orphaned in v1.3** (#130, mode-conditional admin auth):
 

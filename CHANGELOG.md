@@ -31,6 +31,37 @@ promises a CHANGELOG migration recipe for every breaking change.
   mode behaviour is unchanged — the ephemeral fallback in dev is
   intentional and the `Parbaked` runtime still auto-generates and
   caches secrets at boot.
+- **Approve/reject magic links from the admin notification email burn
+  together** (#629, HIGH, stable-blocker per a14 full-suite verdict).
+  Pre-fix, the admin notification email shipped two magic links —
+  `GET /auth/approve/{token}` and `GET /auth/reject/{token}` — that both
+  carried `aud=parbaked-approval` (by design: one verify path, two
+  `action` claim values). They verified independently with no per-decision
+  binding on the user row. After clicking "Approve", the still-outstanding
+  "Reject" link from the SAME email was fully valid: clicking it flipped
+  the user to `rejected` and sent them a rejection notice — silently
+  undoing the admin's decision. Same security family as #205 admin-signin
+  and #542 email-change. The fix adds a per-user `approval_decision_nonce`
+  column to `users` (migration `_011`, schema version bumped v10 → v11)
+  and mints it into BOTH the approve and reject tokens in the same email
+  with the SAME nonce value — the shared-nonce-between-approve-and-reject
+  is the key insight, both tokens minted in the same email burn together.
+  The verify path checks the token's `nonce` claim against the live
+  column; the first successful decision rotates the column to empty
+  string, so the peer link (and any subsequent click of the same link)
+  returns 400 "this approval decision has been superseded" instead of
+  flipping the user's status. Mirrors the per-user nonce design from
+  #542 but per-decision-cycle rather than per-request.
+  **Breaking-change note:** pre-upgrade approval tokens (mid-flight from
+  old wheels) carry no `nonce` claim and will be rejected as
+  `InvalidApprovalToken` after the upgrade — operators rolling a fresh
+  admin notification email (re-trigger the verify path; the row's
+  `email_verified_at` short-circuits and re-sends nothing — so operators
+  must use the admin dashboard's approve/reject for any signups stuck
+  in the gap). The two-clicks-from-same-email idempotency that
+  pre-fix returned "Already approved" on a same-link re-click now
+  returns 400 "superseded" (the user's status remains correctly active
+  — only the confirmation message changes).
 
 ### Fixed
 

@@ -2,7 +2,12 @@
 
 Six audiences:
 
-- ``parbaked-approval`` — admin clicks approve/reject from the signup email
+- ``parbaked-approval`` — admin clicks approve/reject from the signup email.
+  Approve + reject share the audience by design (one verify path, two
+  ``action`` claim values). Replay-defended by the per-user
+  ``approval_decision_nonce`` column (#629): the email's approve + reject
+  links are minted with the SAME nonce, the first click rotates the
+  column, and the peer link from the same email fails the nonce match.
 - ``parbaked-verify`` — user clicks the link confirming they own the address
 - ``parbaked-admin-session`` — cookie issued by the admin login form
 - ``parbaked-password-reset`` — user clicks the reset link from forgot-password
@@ -50,7 +55,13 @@ _ADMIN_SIGNIN_TTL_MINUTES = 15
 
 
 class InvalidApprovalToken(Exception):
-    """Raised when an approval magic link is forged, malformed, or expired."""
+    """Raised when an approval magic link is forged, malformed, or expired.
+
+    Also raised when the token's per-user ``nonce`` claim no longer matches
+    the live ``user.approval_decision_nonce`` value (#629) — the peer
+    approve/reject link from the same email has already been clicked, or
+    a newer admin-notification email superseded this one.
+    """
 
 
 class InvalidVerifyToken(Exception):
@@ -94,7 +105,39 @@ class InvalidEmailChangeToken(Exception):
     """
 
 
-def create_approval_token(user_id: UUID, action: ApprovalAction, config: ParbakedConfig) -> str:
+def _fresh_approval_decision_nonce() -> str:
+    """Cryptographically random nonce for the per-user approval-decision nonce (#629).
+
+    Mirrors :func:`_fresh_admin_signin_nonce` and
+    :func:`_fresh_email_change_nonce` — 32 bytes of urlsafe base64 →
+    ~43 chars of entropy. Plenty to make peer in-flight tokens
+    statistically distinct.
+    """
+    return _secrets.token_urlsafe(32)
+
+
+def create_approval_token(
+    user_id: UUID,
+    action: ApprovalAction,
+    nonce: str,
+    config: ParbakedConfig,
+) -> str:
+    """Mint an admin approve/reject magic link (#629).
+
+    The token carries:
+
+    - ``sub`` — the pending user's UUID (binds the link to one account)
+    - ``action`` — ``"approve"`` or ``"reject"``
+    - ``nonce`` — the user's ``approval_decision_nonce`` snapshot at mint
+      time (#629). The service layer mints BOTH the approve and the
+      reject token in the same email with the SAME nonce, so the first
+      successful decision rotates the column and burns the peer.
+
+    The shared-nonce-between-approve-and-reject is the key insight —
+    both tokens minted in the same email burn together. The caller
+    (:func:`parbaked.auth.service.verify_email`) is responsible for
+    minting one nonce per email and passing it to BOTH calls.
+    """
     secret = config.effective_approval_secret()
     if not secret:
         raise RuntimeError(
@@ -105,6 +148,7 @@ def create_approval_token(user_id: UUID, action: ApprovalAction, config: Parbake
         "sub": str(user_id),
         "action": action,
         "aud": _AUDIENCE,
+        "nonce": nonce,
         "iat": datetime.now(UTC),
         "exp": datetime.now(UTC)
         + timedelta(hours=config.approval_token_expiry_hours),
@@ -112,7 +156,17 @@ def create_approval_token(user_id: UUID, action: ApprovalAction, config: Parbake
     return jwt.encode(payload, secret, algorithm="HS256")
 
 
-def verify_approval_token(token: str, config: ParbakedConfig) -> tuple[UUID, ApprovalAction]:
+def verify_approval_token(
+    token: str, config: ParbakedConfig
+) -> tuple[UUID, ApprovalAction, str]:
+    """Validate an approval magic link. Returns ``(user_id, action, nonce)``.
+
+    Raises :class:`InvalidApprovalToken` for forged / expired / wrong-
+    audience tokens AND for tokens whose ``nonce`` claim is missing,
+    non-string, or empty. The caller is responsible for comparing the
+    returned nonce against ``user.approval_decision_nonce`` and
+    rotating the column on a successful decision (#629).
+    """
     secret = config.effective_approval_secret()
     try:
         payload = jwt.decode(
@@ -130,7 +184,16 @@ def verify_approval_token(token: str, config: ParbakedConfig) -> tuple[UUID, App
     except (KeyError, ValueError) as exc:
         raise InvalidApprovalToken("Missing or malformed subject") from exc
 
-    return user_id, action  # type: ignore[return-value]
+    nonce = payload.get("nonce")
+    if not isinstance(nonce, str) or not nonce:
+        # Pre-#629 tokens (mid-flight from old wheels) won't carry the
+        # claim; absence is a hard fail so a forged missing-claim
+        # token can't bypass the service-layer per-user nonce check.
+        # Same defence :func:`verify_admin_signin_token` and
+        # :func:`verify_email_change_token` apply.
+        raise InvalidApprovalToken("Token is missing the one-shot nonce claim.")
+
+    return user_id, action, nonce  # type: ignore[return-value]
 
 
 def create_verify_token(user_id: UUID, config: ParbakedConfig) -> str:

@@ -133,14 +133,29 @@ def test_magic_link_reject_revokes_existing_token(setup) -> None:
 
     from uuid import UUID
 
-    from parbaked.auth.tokens import create_approval_token
+    from sqlmodel import Session, select
+
+    from parbaked.auth.models import User
+    from parbaked.auth.tokens import (
+        _fresh_approval_decision_nonce,
+        create_approval_token,
+    )
 
     client, pb, buf = setup
     user_id = _signup_and_approve(client, pb, buf, "u@example.com")
     token = _login(client, "u@example.com")
 
-    # Mint a reject magic-link manually (avoid scraping email body)
-    reject_link = create_approval_token(UUID(user_id), "reject", pb.config)
+    # Mint a reject magic-link manually (avoid scraping email body).
+    # Post-#629 the approve/reject route checks the token's nonce against
+    # ``user.approval_decision_nonce``; plant a fresh nonce on the row
+    # AND bake it into the token so the verify-time match succeeds.
+    nonce = _fresh_approval_decision_nonce()
+    with Session(pb.engine) as s:
+        u = s.exec(select(User).where(User.id == UUID(user_id))).first()
+        u.approval_decision_nonce = nonce
+        s.add(u)
+        s.commit()
+    reject_link = create_approval_token(UUID(user_id), "reject", nonce, pb.config)
     time.sleep(1.1)
     r = client.get(f"/auth/reject/{reject_link}")
     assert r.status_code == 200

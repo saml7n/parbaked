@@ -598,7 +598,7 @@ def build_auth_router(
         session: Session = Depends(get_session),
     ) -> HTMLResponse:
         try:
-            user_id, action = verify_approval_token(token, config)
+            user_id, action, claimed_nonce = verify_approval_token(token, config)
         except InvalidApprovalToken as exc:
             logger.info("approve rejected: %s", exc)
             return _err_page(
@@ -612,6 +612,19 @@ def build_auth_router(
         user = session.get(User, user_id)
         if user is None:
             return _err_page("User no longer exists", "The signup may have been deleted.", 404)
+        # Per-user nonce check (#629): the token's mint-time nonce must
+        # equal ``user.approval_decision_nonce``. Mismatch means the peer
+        # approve/reject link from the same email was already clicked
+        # (or a newer admin-notification email superseded this one).
+        # Without this check the still-outstanding Reject link from the
+        # SAME email would flip the user to ``rejected`` after Approve
+        # — the bug #629 fixes.
+        if claimed_nonce != user.approval_decision_nonce:
+            return _err_page(
+                "Link superseded",
+                "This approval decision has been superseded.",
+                status_code=400,
+            )
         if user.status == UserStatus.active:
             return _ok_page("Already approved", f"{user.email} is already active.")
 
@@ -630,7 +643,7 @@ def build_auth_router(
         session: Session = Depends(get_session),
     ) -> HTMLResponse:
         try:
-            user_id, action = verify_approval_token(token, config)
+            user_id, action, claimed_nonce = verify_approval_token(token, config)
         except InvalidApprovalToken as exc:
             logger.info("reject rejected: %s", exc)
             return _err_page(
@@ -644,6 +657,14 @@ def build_auth_router(
         user = session.get(User, user_id)
         if user is None:
             return _err_page("User no longer exists", "The signup may have been deleted.", 404)
+        # Per-user nonce check (#629); see the same block in ``approve``
+        # for the rationale.
+        if claimed_nonce != user.approval_decision_nonce:
+            return _err_page(
+                "Link superseded",
+                "This approval decision has been superseded.",
+                status_code=400,
+            )
         if user.status == UserStatus.rejected:
             return _ok_page("Already rejected", f"{user.email} was already rejected.")
 

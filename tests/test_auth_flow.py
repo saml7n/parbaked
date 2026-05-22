@@ -833,13 +833,25 @@ def test_reject_link_blocks_user(client, email_buffer) -> None:
     assert login.status_code == 403
 
 
-def test_approve_link_is_idempotent(client, email_buffer) -> None:
+def test_approve_link_is_one_shot_after_first_click(client, email_buffer) -> None:
+    """Pre-#629, re-clicking the same approve link returned 200 "Already
+    approved". Post-#629 the approve+reject pair shares a one-shot nonce
+    that is rotated on the first successful decision — so the SAME link
+    clicked a second time returns 400 "superseded". This is the price of
+    making the peer reject link burn together (the bug #629 fixes); the
+    one-shot model matches the admin-signin and email-change patterns.
+
+    The "already approved" idempotency was only ever a confirmation
+    affordance, not a security contract — the user's status is still
+    correctly ``active`` and re-clicking has no behavioural side-effect
+    either way.
+    """
     _signup_and_verify(client, email_buffer)
     approve_url = _extract_link(email_buffer, "approve")
     assert client.get(approve_url).status_code == 200
     second = client.get(approve_url)
-    assert second.status_code == 200
-    assert "Already approved" in second.text
+    assert second.status_code == 400
+    assert "superseded" in second.text.lower()
 
 
 def test_tampered_approval_token_is_rejected(client) -> None:

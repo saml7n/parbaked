@@ -44,25 +44,27 @@ def db_session() -> Iterator[Session]:
 def test_approve_token_roundtrip() -> None:
     cfg = _cfg()
     uid = uuid4()
-    token = create_approval_token(uid, "approve", cfg)
-    decoded_uid, action = verify_approval_token(token, cfg)
+    token = create_approval_token(uid, "approve", "nonce-test-value", cfg)
+    decoded_uid, action, nonce = verify_approval_token(token, cfg)
     assert decoded_uid == uid
     assert action == "approve"
+    assert nonce == "nonce-test-value"
 
 
 def test_reject_token_roundtrip() -> None:
     cfg = _cfg()
     uid = uuid4()
-    token = create_approval_token(uid, "reject", cfg)
-    decoded_uid, action = verify_approval_token(token, cfg)
+    token = create_approval_token(uid, "reject", "nonce-test-value", cfg)
+    decoded_uid, action, nonce = verify_approval_token(token, cfg)
     assert decoded_uid == uid
     assert action == "reject"
+    assert nonce == "nonce-test-value"
 
 
 def test_token_signed_with_other_secret_is_rejected() -> None:
     cfg1 = _cfg(approval_token_secret="secret-one-padded-to-32-bytes-aaaa")
     cfg2 = _cfg(approval_token_secret="secret-two-padded-to-32-bytes-bbbb")
-    token = create_approval_token(uuid4(), "approve", cfg1)
+    token = create_approval_token(uuid4(), "approve", "nonce-x", cfg1)
     with pytest.raises(InvalidApprovalToken):
         verify_approval_token(token, cfg2)
 
@@ -130,7 +132,7 @@ def test_approval_token_cannot_be_replayed_as_admin_signin(db_session) -> None:
     )
 
     cfg = _cfg()
-    approval = create_approval_token(uuid4(), "approve", cfg)
+    approval = create_approval_token(uuid4(), "approve", "nonce-x", cfg)
     with pytest.raises(InvalidAdminSigninToken):
         verify_admin_signin_token(approval, cfg, db_session)
 
@@ -195,7 +197,7 @@ def test_verify_and_approval_tokens_share_the_documented_ttl_knob() -> None:
     uid = uuid4()
     secret = cfg.effective_approval_secret()
 
-    approval = create_approval_token(uid, "approve", cfg)
+    approval = create_approval_token(uid, "approve", "nonce-x", cfg)
     verify = create_verify_token(uid, cfg)
 
     approval_claims = pyjwt.decode(

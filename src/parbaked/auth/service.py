@@ -36,6 +36,7 @@ from parbaked.auth.tokens import (
     InvalidEmailChangeToken,
     InvalidPasswordResetToken,
     InvalidVerifyToken,
+    _fresh_approval_decision_nonce,
     _fresh_email_change_nonce,
     create_admin_signin_token,
     create_approval_token,
@@ -201,6 +202,16 @@ def approve_user(
     # dashboard get the same forgiveness.
     if user.email_verified_at is None:
         user.email_verified_at = now
+    # Rotate the per-user approval-decision nonce (#629) so the peer
+    # reject token from the SAME admin-notification email burns the
+    # moment this approve commits. Empty string here matches the
+    # "no decision in flight" state — any subsequent click of an
+    # outstanding token sees ``user.approval_decision_nonce == ""``
+    # while its own claim is non-empty, and the service-layer compare
+    # rejects the mismatch. CLI / dashboard callers don't pass a nonce
+    # so the rotation is harmless for them (no in-flight email links
+    # to burn).
+    user.approval_decision_nonce = ""
     session.add(user)
     session.commit()
     session.refresh(user)
@@ -250,6 +261,11 @@ def reject_user(
 
     user.status = UserStatus.rejected
     user.revoked_at = datetime.now(UTC)
+    # Rotate the per-user approval-decision nonce (#629). See the same
+    # comment block in :func:`approve_user` for the rationale — the
+    # peer approve token from the SAME admin-notification email is
+    # burned the moment this reject commits.
+    user.approval_decision_nonce = ""
     session.add(user)
     session.commit()
     session.refresh(user)
@@ -615,14 +631,25 @@ def verify_email(
         return VerifyOutcome.already_verified, user
 
     user.email_verified_at = datetime.now(UTC)
+    # Mint ONE per-user approval-decision nonce and bake it into BOTH the
+    # approve and reject tokens for this email (#629). The shared nonce
+    # is the key insight — the first successful click rotates the row in
+    # ``approve_user`` / ``reject_user`` and burns its peer, so clicking
+    # Reject after Approve (or Approve after Reject) from the SAME email
+    # returns 400 "superseded" instead of silently flipping the decision.
+    # Persist BEFORE the mint + send so a concurrent click sees the
+    # column populated.
+    if config.admin_email:
+        user.approval_decision_nonce = _fresh_approval_decision_nonce()
     session.add(user)
     session.commit()
     session.refresh(user)
 
     # Now that we've proven the email is real, notify the admin.
     if config.admin_email:
-        approve = create_approval_token(user.id, "approve", config)
-        reject = create_approval_token(user.id, "reject", config)
+        nonce = user.approval_decision_nonce
+        approve = create_approval_token(user.id, "approve", nonce, config)
+        reject = create_approval_token(user.id, "reject", nonce, config)
         approve_url = f"{config.app_url.rstrip('/')}{approval_url_prefix}/approve/{approve}"
         reject_url = f"{config.app_url.rstrip('/')}{approval_url_prefix}/reject/{reject}"
         safe_send(
