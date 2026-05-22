@@ -9,8 +9,11 @@ The public surface is the kernel runtime::
 is the FastAPI dependency for gating routes on a signed-in active
 user. ``get_session`` is the FastAPI dependency for opening a SQLModel
 session against parbaked's database — use it in consumer routes that
-read or write tables. ``ParbakedConfig`` is the pydantic-settings
-object that reads ``parbaked.toml`` + ``PARBAKED_*`` env vars.
+read or write tables. ``session_scope`` is its ``@contextmanager``
+sibling for code that doesn't have a FastAPI ``Depends`` container
+(hooks, background jobs, scripts) — see #636. ``ParbakedConfig`` is
+the pydantic-settings object that reads ``parbaked.toml`` +
+``PARBAKED_*`` env vars.
 
 Two submodules document an importable surface alongside the top-level
 re-exports:
@@ -56,7 +59,7 @@ from parbaked.exceptions import (
     ParbakedDeployError,
     ParbakedError,
 )
-from parbaked.runtime import create_app, current_user, get_session
+from parbaked.runtime import create_app, current_user, get_session, session_scope
 from parbaked.webhook import verify_hmac, webhook
 
 __all__ = [
@@ -71,6 +74,7 @@ __all__ = [
     "current_user",
     "eject",
     "get_session",
+    "session_scope",
     "verify_hmac",
     "webhook",
 ]

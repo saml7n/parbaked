@@ -479,7 +479,7 @@ def build_auth_router(
         background_tasks: BackgroundTasks,
         session: Session = Depends(get_session),
     ) -> SignupResponse:
-        user, reported_status, email_sent, send_verify_email = signup_user(
+        user, reported_status, email_sent, send_verify_email, reported_user_id = signup_user(
             body.email, body.name, body.password,
             session=session, config=config, email_transport=email,
             templates=templates, hooks=hooks,
@@ -494,8 +494,16 @@ def build_auth_router(
         # service; they can run the callable synchronously.
         if send_verify_email is not None:
             background_tasks.add_task(send_verify_email)
+        # ``reported_user_id`` is ``str(user.id)`` for fresh signups and
+        # a fresh ``uuid4()`` (NOT the existing row id) for the
+        # duplicate / race-loser branches — defense-in-depth on top of
+        # the ``status`` + ``email_sent`` constants that already
+        # prevent enumeration (#636 atop #179). Routing the value
+        # through the service means a future change to
+        # ``SignupResponse`` shape can't accidentally re-expose the
+        # underlying row id.
         return SignupResponse(
-            user_id=str(user.id),
+            user_id=reported_user_id,
             status=reported_status,
             email_sent=email_sent,
         )

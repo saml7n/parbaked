@@ -86,9 +86,16 @@ def test_signup_with_duplicate_email_returns_same_shape_as_fresh_signup(
     assert r.status_code == 201, r.text
     body = r.json()
     assert set(body.keys()) == set(first.keys())
-    # The user_id must match the first signup — the duplicate branch
-    # surfaces the EXISTING row's id, not a freshly minted one.
-    assert body["user_id"] == first["user_id"]
+    # ``user_id`` on the duplicate branch is a fresh uuid4() — NOT the
+    # existing row's id (#636, defense-in-depth atop the constant
+    # ``status`` / ``email_sent`` from #179). Pre-#636 this assertion
+    # was reversed: the response leaked the persistent row id to an
+    # attacker probing ``/auth/signup`` with known addresses.
+    import uuid as _uuid
+    _uuid.UUID(body["user_id"])  # parses as a UUID
+    assert body["user_id"] != first["user_id"], (
+        "duplicate-signup must NOT echo the existing row's id (#636)"
+    )
     assert body["status"] == first["status"]
 
     # 2. email_sent=True (same as fresh).
@@ -364,12 +371,21 @@ def test_signup_duplicate_resend_response_byte_identical_to_fresh(client) -> Non
 
     fresh_body = fresh.json()
     dup_body = duplicate.json()
-    # Same key set, same value set modulo user_id (which is per-row).
+    # Same key set, same value SHAPE modulo user_id. After #636 the
+    # duplicate-branch ``user_id`` is a fresh uuid4() — so the values
+    # are NOT equal between fresh and duplicate, but both still parse as
+    # UUIDs (same shape) and the constant ``status`` / ``email_sent``
+    # fields are byte-identical. That preserves the no-enumeration
+    # invariant while closing the row-id leak.
     assert set(fresh_body.keys()) == set(dup_body.keys())
     assert fresh_body["status"] == dup_body["status"]
     assert fresh_body["email_sent"] == dup_body["email_sent"]
-    assert dup_body["user_id"] == fresh_body["user_id"], (
-        "duplicate-signup must surface the existing row's id, not mint a new one."
+    import uuid as _uuid
+    _uuid.UUID(fresh_body["user_id"])
+    _uuid.UUID(dup_body["user_id"])
+    assert dup_body["user_id"] != fresh_body["user_id"], (
+        "duplicate-signup must mint a fresh uuid4() (#636), not echo "
+        "the existing row's id."
     )
 
 
@@ -466,8 +482,15 @@ def test_signup_rejects_case_variant_of_existing_email(client) -> None:
     )
     assert r.status_code == 201, r.text
     body = r.json()
-    # Same row resolved — case-folded lookup matches the original signup.
-    assert body["user_id"] == first["user_id"]
+    # Same row resolved on the server side (case-folded lookup matches
+    # the original signup) — but post-#636 the response ``user_id`` is
+    # a fresh uuid4(), NOT the existing row id. Pin the no-leak shape:
+    # parses as UUID, disagrees with the first response.
+    import uuid as _uuid
+    _uuid.UUID(body["user_id"])
+    assert body["user_id"] != first["user_id"], (
+        "case-variant duplicate-signup must NOT echo the existing row's id (#636)"
+    )
     assert body["email_sent"] is True
 
 
@@ -518,8 +541,16 @@ def test_signup_concurrent_duplicate_returns_no_enumeration_response(
 
     assert r.status_code == 201, r.text
     body = r.json()
-    # The race converter returns the winner's row, not a freshly minted id.
-    assert body["user_id"] == winner["user_id"]
+    # The race converter resolves to the winner's row internally so the
+    # bcrypt-burnt timing of the race loser still matches the duplicate
+    # branch — but the response ``user_id`` is a fresh uuid4() not the
+    # winner's persistent id (#636, same defense-in-depth as the
+    # pre-check duplicate branch).
+    import uuid as _uuid
+    _uuid.UUID(body["user_id"])
+    assert body["user_id"] != winner["user_id"], (
+        "race-loser duplicate-signup must NOT echo the winner's row id (#636)"
+    )
     assert body["email_sent"] is True
     assert "already" not in r.text.lower()
 

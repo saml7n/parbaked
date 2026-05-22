@@ -436,3 +436,100 @@ def test_admin_migrate_cli_brings_schema_up_to_date(
     engine = create_engine(f"sqlite:///{db_path}")
     cols = _columns(engine, "users")
     assert "revoked_at" in cols
+
+
+def test_admin_migrate_json_emits_envelope(tmp_path: Path, monkeypatch) -> None:
+    """``parbaked admin migrate --json`` emits the standard envelope on
+    stdout (#636) — same ``{"ok": true, ...}`` shape every other
+    ``--json`` command on this CLI uses (``status``, ``admin signin``).
+    """
+    import json as _json
+
+    from typer.testing import CliRunner
+
+    from parbaked.cli.main import app as cli_app
+    from parbaked.migrations import LATEST_VERSION
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "testapp"\n')
+
+    db_path = tmp_path / "parbaked.db"
+    # Seed a v0.7-shaped DB so the migration actually runs (otherwise
+    # the test just exercises the no-op branch).
+    engine = create_engine(f"sqlite:///{db_path}")
+    with engine.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE users ("
+            " id VARCHAR PRIMARY KEY,"
+            " email VARCHAR UNIQUE NOT NULL,"
+            " name VARCHAR NOT NULL,"
+            " password_hash VARCHAR NOT NULL,"
+            " status VARCHAR NOT NULL,"
+            " email_verified_at TIMESTAMP,"
+            " created_at TIMESTAMP NOT NULL,"
+            " approved_at TIMESTAMP)"
+        ))
+    engine.dispose()
+
+    try:
+        runner = CliRunner(mix_stderr=False)
+    except TypeError:
+        # click 8.2+ removed ``mix_stderr`` — stderr is always separate
+        # on the default runner, mirroring the pattern already used in
+        # ``test_cli.py`` / ``test_cli_ops.py``.
+        runner = CliRunner()
+    result = runner.invoke(
+        cli_app,
+        ["admin", "migrate", "--json"],
+        env={"PARBAKED_DATABASE_URL": f"sqlite:///{db_path}"},
+    )
+    assert result.exit_code == 0, result.stdout + (result.stderr or "")
+
+    payload = _json.loads(result.stdout)
+    assert payload["ok"] is True
+    assert payload["status"] == "up_to_date"
+    latest = LATEST_VERSION() if callable(LATEST_VERSION) else LATEST_VERSION
+    assert payload["schema_version"] == int(latest)
+    assert payload["database_url"] == f"sqlite:///{db_path}"
+
+    # Migration actually ran (the human-mode test pins this — sanity-
+    # check the JSON-mode path didn't short-circuit before calling
+    # apply_migrations).
+    engine = create_engine(f"sqlite:///{db_path}")
+    cols = _columns(engine, "users")
+    assert "revoked_at" in cols
+
+
+def test_admin_migrate_json_outside_project_emits_error_envelope(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``--json`` outside a parbaked project emits the standard
+    ``{"ok": false, "error": "..."}`` envelope on stderr with exit 1
+    (#636) — matches the precedent ``status --json`` /
+    ``admin signin --json`` set.
+    """
+    import json as _json
+
+    from typer.testing import CliRunner
+
+    from parbaked.cli.main import app as cli_app
+
+    # Empty dir, no parbaked.toml.
+    monkeypatch.chdir(tmp_path)
+
+    try:
+        runner = CliRunner(mix_stderr=False)
+    except TypeError:
+        runner = CliRunner()
+    result = runner.invoke(cli_app, ["admin", "migrate", "--json"])
+    assert result.exit_code == 1, result.stdout + (result.stderr or "")
+
+    # Stdout must be empty — agents piping ``... --json | jq`` should
+    # not parse a human banner by accident.
+    assert result.stdout == ""
+
+    payload = _json.loads(result.stderr)
+    assert payload["ok"] is False
+    assert "error" in payload
+    # Bonus: no parbaked.db materialised in cwd.
+    assert not (tmp_path / "parbaked.db").exists()

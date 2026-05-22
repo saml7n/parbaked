@@ -63,7 +63,7 @@ def test_signup_user_creates_pending_user_and_fires_hook(pb) -> None:
     hooks = Hooks(on_signup=lambda u: fired.append(u.email))
 
     with Session(instance.engine) as s:
-        user, reported_status, email_sent, send_verify_email = signup_user(
+        user, reported_status, email_sent, send_verify_email, reported_user_id = signup_user(
             "newbie@example.com", "Newbie", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=hooks,
@@ -75,13 +75,16 @@ def test_signup_user_creates_pending_user_and_fires_hook(pb) -> None:
     assert reported_status == UserStatus.pending
     assert email_sent is True  # email mode is on in this fixture
     assert send_verify_email is not None  # fresh signup yields a dispatchable
+    # Fresh signup: ``reported_user_id`` is the real row id (#636
+    # randomises only the duplicate branches).
+    assert reported_user_id == str(user.id)
     assert fired == ["newbie@example.com"]
 
 
 def test_signup_user_lowercases_email(pb) -> None:
     instance, config = pb
     with Session(instance.engine) as s:
-        user, _, _, _ = signup_user(
+        user, _, _, _, _ = signup_user(
             "MixedCase@Example.COM", "X", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
@@ -96,7 +99,7 @@ def test_signup_user_duplicate_returns_existing_user_with_pending_status(pb) -> 
     """
     instance, config = pb
     with Session(instance.engine) as s:
-        first, _, _, _ = signup_user(
+        first, _, _, _, first_reported_id = signup_user(
             "twice@example.com", "X", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
@@ -110,7 +113,7 @@ def test_signup_user_duplicate_returns_existing_user_with_pending_status(pb) -> 
         s.commit()
 
     with Session(instance.engine) as s:
-        user, reported_status, email_sent, send_verify_email = signup_user(
+        user, reported_status, email_sent, send_verify_email, reported_user_id = signup_user(
             "twice@example.com", "Y", "differentpassword",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
@@ -124,6 +127,58 @@ def test_signup_user_duplicate_returns_existing_user_with_pending_status(pb) -> 
     # Duplicate branch must NOT re-mail the existing user — that would
     # let an attacker spam any registered address by probing signup.
     assert send_verify_email is None
+    # ``reported_user_id`` on duplicate signup is a fresh uuid4(), NOT
+    # the existing row id — defense-in-depth atop the constant
+    # ``status`` / ``email_sent`` (#636). Verify the value parses as a
+    # UUID and doesn't echo the existing user's id.
+    from uuid import UUID as _UUID
+    parsed = _UUID(reported_user_id)
+    assert str(parsed) != str(first_id)
+    assert reported_user_id != first_reported_id
+
+
+def test_signup_user_duplicate_user_id_randomized_each_call(pb) -> None:
+    """Duplicate-signup ``user_id`` must be a fresh uuid4() on every call
+    (#636) — not just "not the existing id". Two duplicate calls with the
+    same email return two different reported ids, both 200/201 shape with
+    the anti-enumeration-constant ``email_sent`` + ``status``.
+    """
+    from uuid import UUID as _UUID
+
+    instance, config = pb
+    with Session(instance.engine) as s:
+        existing, _, _, _, _ = signup_user(
+            "thrice@example.com", "X", "correcthorsebatterystaple",
+            session=s, config=config, email_transport=instance.email,
+            templates=Templates(), hooks=Hooks(),
+            verify_url_prefix="/auth",
+        )
+        existing_id = str(existing.id)
+
+    with Session(instance.engine) as s:
+        _, status_a, sent_a, _, reported_a = signup_user(
+            "thrice@example.com", "Y", "anothercorrectpassword",
+            session=s, config=config, email_transport=instance.email,
+            templates=Templates(), hooks=Hooks(),
+            verify_url_prefix="/auth",
+        )
+    with Session(instance.engine) as s:
+        _, status_b, sent_b, _, reported_b = signup_user(
+            "thrice@example.com", "Z", "yetanothercorrectpassword",
+            session=s, config=config, email_transport=instance.email,
+            templates=Templates(), hooks=Hooks(),
+            verify_url_prefix="/auth",
+        )
+
+    # Both calls parse as UUIDs and disagree with each other and the row id.
+    _UUID(reported_a)
+    _UUID(reported_b)
+    assert reported_a != reported_b
+    assert reported_a != existing_id
+    assert reported_b != existing_id
+    # Anti-enumeration constants still hold across both calls.
+    assert status_a == status_b == UserStatus.pending
+    assert sent_a == sent_b == config.email_enabled
 
 
 def test_signup_user_oversize_password_raises_422(pb) -> None:
@@ -159,7 +214,7 @@ def test_signup_user_does_not_dispatch_email_inline(pb, monkeypatch) -> None:
 
     instance, config = pb
     with Session(instance.engine) as s:
-        _user, _status, _email_sent, send_verify_email = signup_user(
+        _user, _status, _email_sent, send_verify_email, _reported_id = signup_user(
             "deferred@example.com", "D", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
@@ -200,7 +255,7 @@ def test_signup_user_in_no_email_mode_marks_verified_and_reports_email_sent_fals
     assert config.email_enabled is False
 
     with Session(instance.engine) as s:
-        user, _, email_sent, send_verify_email = signup_user(
+        user, _, email_sent, send_verify_email, _ = signup_user(
             "no-email@example.com", "X", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
@@ -222,7 +277,7 @@ def test_verify_email_marks_user_verified_and_fires_hook(pb) -> None:
     hooks = Hooks(on_verify=lambda u: fired.append(u.email))
 
     with Session(instance.engine) as s:
-        user, _, _, _ = signup_user(
+        user, _, _, _, _ = signup_user(
             "v@example.com", "V", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
@@ -251,7 +306,7 @@ def test_verify_email_marks_user_verified_and_fires_hook(pb) -> None:
 def test_verify_email_already_verified_is_idempotent(pb) -> None:
     instance, config = pb
     with Session(instance.engine) as s:
-        user, _, _, _ = signup_user(
+        user, _, _, _, _ = signup_user(
             "v2@example.com", "V", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
@@ -293,7 +348,7 @@ def _signup_and_approve(pb, email: str) -> None:
     """Helper: create a user via service and mark them active."""
     instance, config = pb
     with Session(instance.engine) as s:
-        user, _, _, _ = signup_user(
+        user, _, _, _, _ = signup_user(
             email, "X", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
@@ -380,7 +435,7 @@ def test_authenticate_user_pending_and_rejected_share_generic_message(pb) -> Non
 
     # Create a pending+verified user
     with Session(instance.engine) as s:
-        user, _, _, _ = signup_user(
+        user, _, _, _, _ = signup_user(
             "still-pending@example.com", "X", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),

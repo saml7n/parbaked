@@ -11,9 +11,31 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Added
 
+- **`session_scope()` context-manager sibling of `get_session()`**
+  (#636). Agents writing lifecycle hooks instinctively reached for
+  `with get_session() as s:`, which raised `TypeError` (`get_session`
+  is a bare generator for FastAPI `Depends` injection). New
+  `parbaked.session_scope()` is a `@contextmanager` against the same
+  engine — usable from `hooks.py`, background jobs, scripts, and
+  anywhere else that doesn't have a `Depends` container. FastAPI
+  route handlers continue to use `Depends(get_session)` as before;
+  both helpers are now re-exported from `parbaked` and listed in
+  `__all__`.
+
 ### Changed
 
 ### Security
+
+- **Duplicate-signup response no longer leaks the existing user's
+  `user_id`** (#636, defense-in-depth atop #179). The duplicate /
+  race-loser branches of `POST /auth/signup` previously echoed
+  `str(existing.id)` in the `SignupResponse` — handing an attacker a
+  stable identifier they could later correlate with audit-log
+  scrapes / admin URLs. Now both branches return a fresh `uuid4()`
+  not bound to any row; the constant `status` + `email_sent` from
+  #179 are preserved unchanged. Fresh-signup responses still surface
+  the real row id so the consumer can correlate the verify-email
+  click — only the duplicate-detection paths randomise.
 
 ### Fixed
 
@@ -26,6 +48,14 @@ promises a CHANGELOG migration recipe for every breaking change.
   SQLAlchemy mapping. Same write-then-fail family as #524 / #617 /
   #623; rejection envelope reuses the existing "not in auto-imported
   set" message.
+- **`parbaked admin migrate --json`** (#636). Adds a `--json` flag
+  that emits the standard `{"ok": true, "status": "up_to_date",
+  "schema_version": <int>, "database_url": "<...>"}` envelope on
+  stdout (or the `{"ok": false, "error": "..."}` shape to stderr
+  with exit 1 outside a parbaked project / on load failure) —
+  matching the precedent set by `status --json`, `admin signin
+  --json`, and `users show --json`. Scripts and agents can branch
+  on `payload["ok"]` instead of parsing the human banner.
 
 ## [1.4.0a15] — 2026-05-22
 

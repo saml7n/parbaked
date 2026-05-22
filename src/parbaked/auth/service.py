@@ -20,7 +20,7 @@ import logging
 import secrets as _secrets
 from collections.abc import Callable
 from datetime import UTC, datetime
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import bcrypt
 import jwt
@@ -348,10 +348,11 @@ def signup_user(
     hooks: Hooks,
     verify_url_prefix: str,
     ip: str | None = None,
-) -> tuple[User, UserStatus, bool, Callable[[], None] | None]:
+) -> tuple[User, UserStatus, bool, Callable[[], None] | None, str]:
     """Create a pending user.
 
-    Returns ``(user, reported_status, email_sent, send_verify_email)``.
+    Returns ``(user, reported_status, email_sent, send_verify_email,
+    reported_user_id)``.
 
     ``reported_status`` is what the API/CLI should claim back to the
     caller. For a fresh signup it equals ``user.status`` (always
@@ -359,6 +360,17 @@ def signup_user(
     ``pending`` regardless of the existing user's real status, so the
     response shape can't be used to distinguish active / rejected /
     unknown accounts (#179).
+
+    ``reported_user_id`` is the user id string the API/CLI should
+    echo back in the response. For a fresh signup it is
+    ``str(user.id)`` (the real row id, which the caller may need to
+    correlate with the verify-email click). For a duplicate signup
+    (pre-check or race-loser branch) it is a fresh ``uuid4()`` not
+    bound to any row — defense-in-depth on top of the
+    ``reported_status`` / ``email_sent`` constants, so the response
+    cannot leak the existing user's persistent id to an attacker
+    probing ``/auth/signup`` with known addresses (#636,
+    complements #179).
 
     ``email_sent`` reflects whether the deployment is in email mode
     (``config.email_enabled``), NOT whether the transport actually
@@ -460,7 +472,18 @@ def signup_user(
         # the status: report ``pending`` regardless of the actual stored
         # status so the response shape can't distinguish active/rejected
         # accounts from unknown ones.
-        return existing, UserStatus.pending, config.email_enabled, send_verify_email
+        #
+        # ``reported_user_id`` is a fresh ``uuid4()`` rather than
+        # ``str(existing.id)`` (#636). The existing user's persistent
+        # id has no business showing up in a response to a stranger
+        # who happened to try signing up with their email — leaking it
+        # would hand an attacker a stable identifier they can later
+        # correlate with audit-log scrapes / admin URLs / public
+        # screenshots. Belt-and-braces on top of the constant
+        # ``status`` + ``email_sent`` values above — even a future
+        # change that loosens those constants can't accidentally
+        # re-expose the row id through this path.
+        return existing, UserStatus.pending, config.email_enabled, send_verify_email, str(uuid4())
 
     user = User(
         email=email_normalised,
@@ -520,7 +543,12 @@ def signup_user(
                     ),
                 },
             )
-            return winner, UserStatus.pending, config.email_enabled, send_verify_email
+            # Same id-randomisation as the pre-check duplicate branch
+            # above (#636) — the race-loser path is just the
+            # concurrent-write shape of the same "duplicate signup"
+            # case, so it has to apply the same defense-in-depth
+            # against leaking the persistent row id.
+            return winner, UserStatus.pending, config.email_enabled, send_verify_email, str(uuid4())
         raise
     session.refresh(user)
 
@@ -570,7 +598,12 @@ def signup_user(
     # enumerate accounts by probing one fresh address first (fresh →
     # False, duplicate → True). The real outcome is in the audit event
     # above + the warning log.
-    return user, user.status, config.email_enabled, send_verify_email
+    # Fresh signup: report the real row id so the caller can
+    # correlate the verify-email click with this user. The
+    # randomisation in #636 applies only to the duplicate branches
+    # above — a legitimate first-signup needs the actual id back so
+    # the consumer can persist it / show it in a confirmation UI.
+    return user, user.status, config.email_enabled, send_verify_email, str(user.id)
 
 
 class VerifyOutcome(enum.StrEnum):

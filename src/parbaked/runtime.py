@@ -101,6 +101,42 @@ def get_session():
 
     Late-binds the engine to the active Parbaked instance so route files
     can import this at module load — before ``create_app()`` has run.
+
+    This is a **bare generator** so FastAPI's ``Depends(...)`` injection
+    machinery can drive the request-scoped open/close lifecycle. Calling
+    it directly as ``with get_session() as s:`` raises ``TypeError`` —
+    use :func:`session_scope` (the ``@contextmanager`` sibling) from
+    hooks, background jobs, scripts, and anywhere else that doesn't
+    have a FastAPI ``Depends`` container (#636).
+    """
+    pb = _get_active()
+    with Session(pb.engine) as session:
+        yield session
+
+
+@contextlib.contextmanager
+def session_scope():
+    """Context-manager form of :func:`get_session` for hooks + standalone use (#636).
+
+    FastAPI route handlers should still use ``Depends(get_session)`` —
+    this helper is for code paths that don't have a Depends container
+    (lifecycle hooks in ``hooks.py``, background jobs, ad-hoc scripts,
+    standalone REPL sessions). It opens a session against the same
+    engine ``get_session`` uses and closes it on context exit, including
+    on exceptions::
+
+        from parbaked import session_scope
+        from models import Note
+
+        def on_signup(user):
+            with session_scope() as session:
+                session.add(Note(user_id=user.id, text="welcome"))
+                session.commit()
+
+    Late-binds to the active Parbaked instance, just like
+    :func:`get_session`. Calling :func:`session_scope` before
+    ``create_app()`` has run raises ``RuntimeError`` with the same
+    diagnostic ``current_user`` / ``get_session`` produce.
     """
     pb = _get_active()
     with Session(pb.engine) as session:
