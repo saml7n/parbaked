@@ -512,37 +512,28 @@ def test_deploy_errors_without_parbaked_toml_or_dockerfile(
 def test_generate_rejects_source_dir_escaping_project_root(tmp_path: Path) -> None:
     """``source_dir = "../web"`` (the callme/fairshare monorepo shape)
     can't deploy because Docker can't COPY outside the build context.
-    Fail fast with a clear error rather than render a Dockerfile that
-    breaks at ``docker build`` time."""
-    cfg = ParbakedConfig(
-        app_name="myproj",
-        frontend=FrontendConfig(
+    Post-#603 the validator catches it at config-load — the deploy
+    layer's #121 guard stays as belt-and-braces but never runs because
+    ``FrontendConfig`` construction fails first."""
+    with pytest.raises(ValueError) as exc_info:
+        FrontendConfig(
             source_dir="../web",
             build_command="npm ci && npm run build",
-        ),
-    )
-    with pytest.raises(ValueError) as exc_info:
-        generate(tmp_path / "build", cfg)
+        )
     msg = str(exc_info.value)
     assert "../web" in msg
-    assert "outside the project root" in msg
-    # Points the user at the supported layout
-    assert "parbaked.toml" in msg
-    assert "repo root" in msg
 
 
 def test_generate_rejects_absolute_source_dir_outside_project_root(
     tmp_path: Path,
 ) -> None:
-    """An absolute path that doesn't sit under cwd is the same failure
-    shape — caught by the same check."""
+    """Absolute paths are rejected at the config-validator layer (#603)
+    — long before ``generate()`` is reached. Pin the new contract: the
+    failure surfaces at ``FrontendConfig(...)``, with a message that
+    names ``absolute path``."""
     outside = tmp_path.parent / "elsewhere"
-    cfg = ParbakedConfig(
-        app_name="myproj",
-        frontend=FrontendConfig(source_dir=str(outside)),
-    )
-    with pytest.raises(ValueError, match="outside the project root"):
-        generate(tmp_path / "build", cfg)
+    with pytest.raises(ValueError, match="absolute path"):
+        FrontendConfig(source_dir=str(outside))
 
 
 def test_generate_accepts_default_source_dir(tmp_path: Path) -> None:
@@ -578,18 +569,18 @@ def test_generate_accepts_nested_source_dir(tmp_path: Path) -> None:
     assert dockerfile.exists()
 
 
-def test_generate_accepts_absolute_source_dir_inside_project_root(
+def test_generate_rejects_absolute_source_dir_even_inside_project_root(
     tmp_path: Path,
 ) -> None:
-    """An absolute path that happens to point inside cwd is allowed —
-    same physical location as a relative path."""
+    """Post-#603 absolute paths are rejected at the config layer
+    regardless of whether they happen to point inside cwd — the field
+    is documented as project-root-relative, and absolute paths don't
+    survive ``parbaked deploy`` (Docker ``COPY`` can't reach outside
+    the build context). Tighten the contract here too: same shape, same
+    failure."""
     inside = tmp_path / "web"
-    cfg = ParbakedConfig(
-        app_name="myproj",
-        frontend=FrontendConfig(source_dir=str(inside)),
-    )
-    dockerfile, _ = generate(tmp_path / "build", cfg)
-    assert dockerfile.exists()
+    with pytest.raises(ValueError, match="absolute path"):
+        FrontendConfig(source_dir=str(inside))
 
 
 # -------------------- #247: docker build actually works --------------------

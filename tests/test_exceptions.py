@@ -84,15 +84,22 @@ def test_deploy_gen_frontend_escapes_root_raises_typed_error(
     tmp_path, monkeypatch
 ) -> None:
     """The ``frontend.source_dir`` escape-from-project-root guard
-    (#121) raises the typed deploy error."""
+    (#121) historically raised :class:`ParbakedDeployError` at deploy-
+    generation time. Post-#603 the same shape is rejected one layer up
+    at TOML-load: a ``../web`` value in ``parbaked.toml`` fails
+    ``ParbakedConfig()`` itself. The deploy-time guard stays as belt-
+    and-braces but never runs because the config never constructs.
+
+    Pin the new failure surface: ``ParbakedConfig()`` raises a
+    ``ValueError``-based error (Pydantic's ``ValidationError``) whose
+    message names the ``..``/containment violation."""
     monkeypatch.chdir(tmp_path)
     (tmp_path / "parbaked.toml").write_text(
         'app_name = "demo"\n\n[frontend]\nsource_dir = "../web"\n'
     )
-    from parbaked.cli.deploy_gen import _validate_frontend_inside_project_root
     from parbaked.config import ParbakedConfig
 
-    config = ParbakedConfig()
-    with pytest.raises(ParbakedDeployError) as exc_info:
-        _validate_frontend_inside_project_root(config)
-    assert "outside the project root" in str(exc_info.value)
+    with pytest.raises(ValueError) as exc_info:
+        ParbakedConfig()
+    # ``..`` segment surfaced in the validator's error
+    assert "../web" in str(exc_info.value) or ".." in str(exc_info.value)

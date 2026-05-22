@@ -98,17 +98,20 @@ def test_generate_deploy_files_leaves_user_dockerignore_alone(
 def test_generate_deploy_files_propagates_value_error(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """``frontend.source_dir`` outside the project root raises
-    ``ValueError`` (#121); the operation must let it propagate so the
-    surface (CLI / MCP) can decide how to render it."""
+    """``frontend.source_dir = "../web"`` historically raised
+    ``ValueError`` at the deploy-generation layer (#121). Post-#603 the
+    config-load validator catches the ``..`` segment one layer earlier:
+    ``ParbakedConfig()`` itself fails. The CLI/MCP surfaces still see a
+    ``ValueError`` (Pydantic's ``ValidationError`` is a ``ValueError``
+    subclass via ``ParbakedConfigError``'s chain) so their rendering
+    logic still applies — the failure just surfaces sooner."""
     monkeypatch.chdir(tmp_path)
     (tmp_path / "parbaked.toml").write_text(
         'app_name = "demo"\n[frontend]\nsource_dir = "../web"\n'
     )
-    config = ParbakedConfig()
 
-    with pytest.raises(ValueError, match="outside the project root"):
-        deploy_op.generate_deploy_files(config)
+    with pytest.raises(ValueError):
+        ParbakedConfig()
 
 
 def test_run_deploy_invokes_fly_with_generated_paths(

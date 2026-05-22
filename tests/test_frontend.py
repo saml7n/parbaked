@@ -147,9 +147,12 @@ def test_runtime_serves_static_source_dir(tmp_path: Path) -> None:
     web.mkdir()
     (web / "index.html").write_text("<h1>placeholder</h1>")
     (web / "main.js").write_text("console.log('hi');")
+    # ``source_dir`` is documented as project-root-relative; the autouse
+    # fixture chdirs to ``tmp_path`` so ``"web"`` resolves to ``web``.
+    # An absolute path is now rejected at the config layer (#603).
     cfg = ParbakedConfig(
         app_name="x",
-        frontend=FrontendConfig(source_dir=str(web)),
+        frontend=FrontendConfig(source_dir="web"),
     )
     app = _build_app(tmp_path, cfg)
     client = TestClient(app)
@@ -171,7 +174,7 @@ def test_runtime_serves_dist_subpath_when_build_command_set(tmp_path: Path) -> N
     cfg = ParbakedConfig(
         app_name="x",
         frontend=FrontendConfig(
-            source_dir=str(web),
+            source_dir="web",
             build_command="npm run build",
             dist_subpath="dist",
         ),
@@ -188,7 +191,7 @@ def test_runtime_skips_mount_when_dir_missing(tmp_path: Path) -> None:
     cfg = ParbakedConfig(
         app_name="x",
         frontend=FrontendConfig(
-            source_dir=str(tmp_path / "does-not-exist"),
+            source_dir="does-not-exist",
             build_command="npm run build",
         ),
     )
@@ -212,7 +215,7 @@ def test_frontend_mount_logs_warning_when_index_missing(
     web.mkdir()  # directory exists, but no index.html in it
     cfg = ParbakedConfig(
         app_name="x",
-        frontend=FrontendConfig(source_dir=str(web)),
+        frontend=FrontendConfig(source_dir="web"),
     )
     with caplog.at_level(logging.WARNING, logger="parbaked"):
         _build_app(tmp_path, cfg)
@@ -229,7 +232,7 @@ def test_auth_routes_take_precedence_over_frontend_mount(tmp_path: Path) -> None
     (web / "index.html").write_text("<h1>SPA</h1>")
     cfg = ParbakedConfig(
         app_name="x",
-        frontend=FrontendConfig(source_dir=str(web)),
+        frontend=FrontendConfig(source_dir="web"),
     )
     app = _build_app(tmp_path, cfg)
     client = TestClient(app)
@@ -258,7 +261,7 @@ def test_user_routes_take_precedence_over_frontend_mount(tmp_path: Path) -> None
     cfg = ParbakedConfig(
         app_name="x",
         routes_dir=str(routes),
-        frontend=FrontendConfig(source_dir=str(web)),
+        frontend=FrontendConfig(source_dir="web"),
     )
     app = _build_app(tmp_path, cfg)
     client = TestClient(app)
@@ -275,7 +278,7 @@ def test_spa_fallback_serves_index_html_for_unmatched_paths(tmp_path: Path) -> N
     (web / "index.html").write_text("<h1>SPA root</h1>")
     cfg = ParbakedConfig(
         app_name="x",
-        frontend=FrontendConfig(source_dir=str(web)),
+        frontend=FrontendConfig(source_dir="web"),
     )
     app = _build_app(tmp_path, cfg)
     client = TestClient(app)
@@ -298,7 +301,7 @@ def _spa_app(tmp_path: Path):
     (web / "index.html").write_text("<h1>SPA root</h1>")
     cfg = ParbakedConfig(
         app_name="x",
-        frontend=FrontendConfig(source_dir=str(web)),
+        frontend=FrontendConfig(source_dir="web"),
     )
     return _build_app(tmp_path, cfg)
 
@@ -929,11 +932,21 @@ def test_frontend_mount_rejects_source_dir_equal_to_project_root(
     """``source_dir = "."`` resolves to the project root itself — the
     static mount would expose ``.parbaked.json`` (JWT secret), ``.env``,
     ``parbaked.db`` and every source file to anyone who can reach the
-    dev server. Refuse the boot (#528 repro 1)."""
-    cfg = ParbakedConfig(
-        app_name="x",
-        frontend=FrontendConfig(source_dir="."),
-    )
+    dev server (#528 repro 1).
+
+    Post-#603 the Pydantic validator on :class:`FrontendConfig` rejects
+    ``"."``-style values at config-load time before the runtime check
+    ever runs. ``"."`` itself doesn't contain a literal ``..`` segment
+    so it falls through to the runtime guard — keep the runtime guard
+    test against ``ParbakedConfig.model_construct`` (the Pydantic
+    bypass) to pin the belt-and-braces layer."""
+    # Bypass the new field_validator so the runtime check is exercised
+    # end-to-end. ``model_construct`` is Pydantic's documented escape
+    # hatch that skips validators — perfect for pinning "the runtime
+    # guard still fires when something gets past the validator layer."
+    fc = FrontendConfig.model_construct(source_dir=".", dist_subpath="dist")
+    cfg = ParbakedConfig(app_name="x")
+    cfg.frontend = fc
     with pytest.raises(ParbakedConfigError) as exc_info:
         _build_app(tmp_path, cfg)
     message = str(exc_info.value)
@@ -949,38 +962,24 @@ def test_frontend_mount_rejects_source_dir_equal_to_project_root(
 def test_frontend_mount_rejects_source_dir_parent_escape(
     tmp_path: Path,
 ) -> None:
-    """``source_dir = "../something"`` escapes the project root —
-    refuse the boot (#528 repro 3). A marker placed in the parent
-    directory must NOT become reachable."""
-    cfg = ParbakedConfig(
-        app_name="x",
-        frontend=FrontendConfig(source_dir="../escape"),
-    )
-    with pytest.raises(ParbakedConfigError) as exc_info:
-        _build_app(tmp_path, cfg)
-    message = str(exc_info.value)
-    assert "source_dir" in message
-    assert "'../escape'" in message
-    assert "outside the project root" in message
-    assert "containment" in message.lower()
+    """``source_dir = "../something"`` escapes the project root (#528
+    repro 3). Post-#603 the Pydantic validator on
+    :class:`FrontendConfig` rejects ``..`` segments at config-load — so
+    construction itself fails. The runtime guard (#528) stays as belt-
+    and-braces but never runs for this shape."""
+    with pytest.raises(ValueError, match=r"\.\.|containment"):
+        FrontendConfig(source_dir="../escape")
 
 
 def test_frontend_mount_rejects_absolute_source_dir_outside_root(
     tmp_path: Path,
 ) -> None:
-    """``source_dir = "/etc"`` (or any absolute path outside the project
-    root) — refuse the boot (#528 repro 4). Otherwise the dev server
-    would serve ``/passwd`` → ``/etc/passwd``."""
-    cfg = ParbakedConfig(
-        app_name="x",
-        frontend=FrontendConfig(source_dir="/etc"),
-    )
-    with pytest.raises(ParbakedConfigError) as exc_info:
-        _build_app(tmp_path, cfg)
-    message = str(exc_info.value)
-    assert "source_dir" in message
-    assert "'/etc'" in message
-    assert "outside the project root" in message
+    """``source_dir = "/etc"`` (#528 repro 4). Post-#603 absolute paths
+    are rejected at the Pydantic validator layer — construction fails,
+    the runtime guard is unreached for this shape (which is fine; the
+    point is the failure surfaces earlier)."""
+    with pytest.raises(ValueError, match="absolute path"):
+        FrontendConfig(source_dir="/etc")
 
 
 def test_frontend_mount_rejects_dist_subpath_parent_escape(
@@ -989,24 +988,14 @@ def test_frontend_mount_rejects_dist_subpath_parent_escape(
     """``source_dir = "web"`` + ``dist_subpath = ".."`` — the
     camouflaged variant from #528 repro 2. ``source_dir`` looks
     innocuous (it's the documented default!) but the traversal hides
-    one field down and the combined effective serve root resolves back
-    to the project root. Same leak as ``source_dir = "."``, same
-    refusal."""
-    cfg = ParbakedConfig(
-        app_name="x",
-        frontend=FrontendConfig(
+    one field down. Post-#603 the validator catches it at config-load
+    on the ``dist_subpath`` field."""
+    with pytest.raises(ValueError, match=r"\.\.|containment"):
+        FrontendConfig(
             source_dir="web",
-            build_command="true",  # gates dist_subpath honoring at mount time
+            build_command="true",
             dist_subpath="..",
-        ),
-    )
-    with pytest.raises(ParbakedConfigError) as exc_info:
-        _build_app(tmp_path, cfg)
-    message = str(exc_info.value)
-    assert "dist_subpath" in message
-    assert "'..'" in message
-    assert "project root" in message
-    assert "containment" in message.lower()
+        )
 
 
 def test_frontend_mount_accepts_documented_default_source_dir(
@@ -1031,22 +1020,168 @@ def test_frontend_mount_accepts_documented_default_source_dir(
     assert "OK" in r.text
 
 
-def test_frontend_mount_accepts_absolute_path_inside_project_root(
+def test_frontend_mount_rejects_absolute_path_at_config_layer(
     tmp_path: Path,
 ) -> None:
-    """An absolute path that resolves INSIDE the project root is fine
-    — the containment check is "outside the project root", not "any
-    absolute string". This matches the long-standing test pattern of
-    constructing ``FrontendConfig(source_dir=str(tmp_path / "web"))``
-    and would have been a silent regression if the validator rejected
-    absolute paths wholesale."""
+    """Absolute paths are now rejected at the Pydantic-validator layer
+    (#603) — even ones that happen to resolve inside the project root.
+    Pre-#603 the runtime guard allowed absolute-inside-cwd, but the
+    field is documented as project-root-relative and absolute paths
+    don't survive ``parbaked deploy`` anyway (the Dockerfile ``COPY``
+    can't reach outside the build context). Tighten config-layer to
+    match the docstring contract."""
     web = tmp_path / "web"
     web.mkdir()
     (web / "index.html").write_text("<h1>OK</h1>")
-    cfg = ParbakedConfig(
-        app_name="x",
-        frontend=FrontendConfig(source_dir=str(web)),
+    with pytest.raises(ValueError, match="absolute path"):
+        FrontendConfig(source_dir=str(web))
+
+
+# -------------------- #603 config-layer containment --------------------
+#
+# #528 closed the runtime-side leak: ``parbaked dev`` refuses to boot
+# when ``frontend.source_dir`` escapes the project root. That guard
+# fires at ``create_app`` time — late enough that misconfigured TOML
+# parses cleanly and ``ParbakedConfig`` constructs without complaint,
+# and any caller that builds a config without then calling
+# ``create_app`` (tests, custom scripts, ``parbaked status``-style
+# introspection) never sees the guard at all.
+#
+# #603 closes the same shape at the Pydantic-validator layer on
+# :class:`FrontendConfig`: absolute paths, ``..`` segments, and NUL
+# bytes are rejected at config-load. The runtime check stays as belt-
+# and-braces. Both layers fire at the right time.
+
+
+def test_603_source_dir_rejects_absolute_path() -> None:
+    """``FrontendConfig(source_dir="/etc")`` must fail at construction.
+
+    The runtime ``_validate_frontend_mount_containment`` would also
+    reject this, but #603 lifts the rejection one layer up so the
+    error fires at TOML-load before any HTTP serving."""
+    with pytest.raises(ValueError, match="absolute path"):
+        FrontendConfig(source_dir="/etc")
+
+
+def test_603_source_dir_rejects_dot_dot_segment() -> None:
+    """``FrontendConfig(source_dir="../etc")`` must fail at construction
+    — ``..`` segments are the documented containment-escape shape from
+    #528 repro 3."""
+    with pytest.raises(ValueError, match=r"\.\."):
+        FrontendConfig(source_dir="../etc")
+
+
+def test_603_source_dir_rejects_embedded_dot_dot_segment() -> None:
+    """``FrontendConfig(source_dir="frontend/../etc")`` — a ``..``
+    segment buried mid-path is still a containment-escape (it would
+    resolve to ``./etc``, dropping the ``frontend/`` prefix). Catch it
+    syntactically rather than relying on resolution semantics that
+    depend on cwd."""
+    with pytest.raises(ValueError, match=r"\.\."):
+        FrontendConfig(source_dir="frontend/../etc")
+
+
+def test_603_source_dir_rejects_nul_byte() -> None:
+    """NUL bytes in path strings crash ``Path``/``StaticFiles`` with a
+    raw stdlib ``ValueError`` from deep inside the mount call. Catch at
+    config-load so the failure surfaces cleanly."""
+    with pytest.raises(ValueError, match="NUL"):
+        FrontendConfig(source_dir="frontend\x00etc")
+
+
+def test_603_source_dir_accepts_normal_case() -> None:
+    """``frontend/dist`` (the canonical relative shape) MUST keep
+    constructing cleanly — pin the regression net so the validator
+    can't over-fire on the documented happy path."""
+    fc = FrontendConfig(source_dir="frontend/dist")
+    assert fc.source_dir == "frontend/dist"
+
+
+def test_603_dist_subpath_rejects_absolute_path() -> None:
+    """``dist_subpath`` mirrors ``source_dir``: absolute paths refused."""
+    with pytest.raises(ValueError, match="absolute path"):
+        FrontendConfig(dist_subpath="/etc")
+
+
+def test_603_dist_subpath_rejects_dot_dot_segment() -> None:
+    """``dist_subpath = ".."`` is #528 repro 2 — the camouflaged variant
+    where ``source_dir`` looks innocuous (``"web"``) but the traversal
+    hides one field down. Caught syntactically at the validator."""
+    with pytest.raises(ValueError, match=r"\.\."):
+        FrontendConfig(dist_subpath="../etc")
+
+
+def test_603_dist_subpath_rejects_embedded_dot_dot_segment() -> None:
+    with pytest.raises(ValueError, match=r"\.\."):
+        FrontendConfig(dist_subpath="frontend/../etc")
+
+
+def test_603_dist_subpath_rejects_nul_byte() -> None:
+    with pytest.raises(ValueError, match="NUL"):
+        FrontendConfig(dist_subpath="frontend\x00etc")
+
+
+def test_603_dist_subpath_accepts_normal_case() -> None:
+    fc = FrontendConfig(dist_subpath="frontend/dist")
+    assert fc.dist_subpath == "frontend/dist"
+
+
+def test_603_validator_fires_before_runtime_containment_check(
+    tmp_path: Path,
+) -> None:
+    """The early Pydantic validator must fire BEFORE the runtime
+    ``_validate_frontend_mount_containment`` (#528) ever runs —
+    construction itself must fail, not just ``create_app``.
+
+    This pins the layering contract: a misconfigured ``parbaked.toml``
+    can never reach the point of building a FastAPI app, even if the
+    consumer constructs ``ParbakedConfig`` programmatically and never
+    calls ``create_app``. The runtime check stays as belt-and-braces."""
+    # The runtime check is at
+    # ``parbaked.app._validate_frontend_mount_containment``. Monkey-spy
+    # on it so we can prove it isn't entered.
+    import parbaked.app as _app_mod
+
+    calls: list[object] = []
+    original = _app_mod._validate_frontend_mount_containment
+
+    def _spy(config: object) -> None:
+        calls.append(config)
+        return original(config)  # type: ignore[arg-type]
+
+    _app_mod._validate_frontend_mount_containment = _spy  # type: ignore[assignment]
+    try:
+        # Each of these must fail at FrontendConfig construction —
+        # before any ParbakedConfig wrap, before any create_app call.
+        for bad in ("/etc", "../etc", "frontend/../etc", "x\x00y"):
+            with pytest.raises(ValueError):
+                FrontendConfig(source_dir=bad)
+        # Zero runtime invocations means the early gate handled all
+        # four shapes — the construction failures short-circuited
+        # everything downstream.
+        assert calls == [], (
+            "runtime _validate_frontend_mount_containment must not be "
+            f"invoked when FrontendConfig itself rejects the value; "
+            f"unexpected calls: {calls!r}"
+        )
+    finally:
+        _app_mod._validate_frontend_mount_containment = original  # type: ignore[assignment]
+
+
+def test_603_runtime_check_still_fires_for_model_construct_bypass(
+    tmp_path: Path,
+) -> None:
+    """The runtime check (#528) stays as belt-and-braces: a caller that
+    uses Pydantic's ``model_construct`` escape hatch (which deliberately
+    skips validators) still hits the runtime containment guard at
+    ``create_app`` time. Both layers fire at the right time."""
+    # model_construct bypasses the field_validator from #603, simulating
+    # the residual case where something gets past the config layer.
+    fc = FrontendConfig.model_construct(
+        source_dir=".", dist_subpath="dist", build_command="", build_image=""
     )
-    app = _build_app(tmp_path, cfg)
-    client = TestClient(app)
-    assert client.get("/").status_code == 200
+    cfg = ParbakedConfig(app_name="x")
+    cfg.frontend = fc
+    with pytest.raises(ParbakedConfigError) as exc_info:
+        _build_app(tmp_path, cfg)
+    assert "containment" in str(exc_info.value).lower()

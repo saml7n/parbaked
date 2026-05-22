@@ -93,7 +93,7 @@ def test_banner_box_is_rectangular_with_frontend_section(
     web.mkdir()
     (web / "index.html").write_text("<h1>spa</h1>")
     cfg = ParbakedConfig(
-        app_name="x", frontend=FrontendConfig(source_dir=str(web))
+        app_name="x", frontend=FrontendConfig(source_dir="web")
     )
     runtime.create_app(
         config=cfg,

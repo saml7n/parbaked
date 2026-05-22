@@ -55,6 +55,28 @@ promises a CHANGELOG migration recipe for every breaking change.
   `app_name`. Operator copy-paste from a password manager that
   trails one space is still fine — only the case where the whole
   secret is whitespace trips the gate.
+- **`FrontendConfig` validates path containment at TOML-load** (#603).
+  The #528 fix added a runtime guard at `create_app` time that refuses to
+  mount a `frontend.source_dir` (or `dist_subpath`) that escapes — or is
+  — the project root. That guard only fires at boot, so misconfigured
+  `parbaked.toml` files still parsed cleanly into a `ParbakedConfig`
+  instance and any caller building a config without then calling
+  `create_app` never saw the check. The Pydantic `@field_validator` on
+  `FrontendConfig.source_dir` / `dist_subpath` now rejects the three
+  containment-escape shapes at construction:
+    - **Absolute paths** (`os.path.isabs(p)`) — the field is documented as
+      project-root-relative and absolute paths don't survive
+      `parbaked deploy` (Docker `COPY` can't reach outside the build
+      context) anyway.
+    - **`..` segments** anywhere in the path — caught syntactically, no
+      cwd resolution required at this layer.
+    - **NUL bytes** (`\x00`) — would otherwise crash `Path`/`StaticFiles`
+      with a raw stdlib `ValueError` deep inside the mount call.
+  The runtime check from #528 stays in place as belt-and-braces (it
+  catches the residual case where a caller uses Pydantic's
+  `model_construct` escape hatch to skip validators), so misconfigs fail
+  consistently whether parbaked is started via `parbaked dev` or
+  programmatically via `create_app`.
 
 ### Fixed
 

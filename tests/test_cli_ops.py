@@ -1768,15 +1768,19 @@ def test_deploy_friendly_error_when_frontend_source_dir_escapes_root(
     assert result.exit_code == 1
     # Friendly typer-style error — the ✗ prefix is the project's house style.
     assert "✗" in result.output
-    # The message body from deploy_gen makes it to stderr (CliRunner mixes).
+    # The message body from the config-load validator (#603) makes it to
+    # stderr (CliRunner mixes). Pre-#603 this fired in ``generate()`` and
+    # said "outside the project root"; post-#603 it fires at
+    # ``FrontendConfig`` construction with a ``..``-segment message. The
+    # shape ("✗ + source_dir + reason") is preserved.
     assert "source_dir" in result.output
-    assert "outside the project root" in result.output
+    assert ".." in result.output
     # And critically: no Python traceback. The whole point of the wrap is
     # to keep the friendly message above the fold rather than buried.
     assert "Traceback" not in result.output
     assert "raise ValueError" not in result.output
     # Must NOT have shelled out to ``fly deploy`` — the validation fires
-    # inside ``generate()`` before any fly invocation.
+    # at config-load (#603), well before any fly invocation.
     assert fly_called["count"] == 0
 
 
