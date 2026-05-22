@@ -9,7 +9,7 @@ from pathlib import Path
 import typer
 
 from parbaked.cli._console import console, error, info, success
-from parbaked.cli._project import require_in_project
+from parbaked.cli._project import NoDoubleSuggestionGroup, require_in_project
 
 # ``-h`` mirrors ``--help`` at every subcommand level (#318 partial) —
 # Typer/click doesn't automatically propagate the root ``context_settings``
@@ -18,6 +18,9 @@ admin_app = typer.Typer(
     help="Manage the admin password and run pending DB migrations.",
     no_args_is_help=True,
     context_settings={"help_option_names": ["-h", "--help"]},
+    # Suppress the doubled "Did you mean X?" on subgroup-level typos
+    # (#557) — see :class:`parbaked.cli._project.NoDoubleSuggestionGroup`.
+    cls=NoDoubleSuggestionGroup,
 )
 
 
@@ -78,7 +81,13 @@ def reset_password(
 
 
 @admin_app.command("signin")
-def signin() -> None:
+def signin(
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit the same JSON envelope the MCP `tool_admin_signin` returns.",
+    ),
+) -> None:
     """Print a one-time admin sign-in URL — break-glass recovery.
 
     Mints a short-lived ``parbaked-admin-signin`` token using the
@@ -104,7 +113,41 @@ def signin() -> None:
     signin`` mints a fresh URL bound to the same nonce — outstanding
     URLs minted earlier this session still work UNTIL one of them is
     used, at which point all peers are invalidated together.
+
+    ``--json`` emits the exact ``{"ok": true, "url": "...",
+    "valid_minutes": 15}`` envelope ``tool_admin_signin`` returns —
+    same keys, same value types — so the CLI and MCP surfaces are
+    byte-for-byte interchangeable (#555). On outside-project / no-
+    secret / never-booted-DB the envelope is the same
+    ``{"ok": false, "error": "..."}`` shape ``tool_admin_signin``
+    returns, mirrored to stderr with exit 1, stdout empty so
+    ``parbaked admin signin --json | jq`` doesn't parse a human
+    banner by accident. ANSI styling is suppressed in JSON mode.
     """
+    if as_json:
+        import json as _json
+        import sys as _sys
+
+        # Delegate to the canonical MCP tool implementation so the CLI
+        # JSON surface and the MCP tool surface stay lockstep — same
+        # keys, same value types, byte-for-byte interchangeable. Same
+        # delegation pattern ``status --json`` / ``deploy status
+        # --json`` / ``email status --json`` already follow.
+        from parbaked.mcp.server import tool_admin_signin as _tool_admin_signin
+
+        payload = _tool_admin_signin()
+        if not payload.get("ok"):
+            # Error envelope (``{"ok": false, "error": "..."}``) —
+            # outside-project, missing secret, never-booted DB.
+            # Mirrored to stderr per the precedent set by
+            # ``users show --json`` (#380): error payload to stderr,
+            # stdout empty, exit 1, so a consumer branching on
+            # ``payload["ok"]`` against either surface works.
+            print(_json.dumps(payload), file=_sys.stderr)
+            raise typer.Exit(1)
+        print(_json.dumps(payload, indent=2))
+        return
+
     # Project-context guard (#501): without this, ``admin signin``
     # runs the JWT-secret check BEFORE confirming a parbaked project
     # exists in cwd — so an operator in the wrong directory sees a

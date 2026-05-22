@@ -22,7 +22,7 @@ from parbaked.auth.models import User
 from parbaked.auth.service import approve_user, reject_user
 from parbaked.cli._console import console, error, info, stderr_console
 from parbaked.cli._db import load_config, make_email_transport, open_session
-from parbaked.cli._project import require_in_project
+from parbaked.cli._project import NoDoubleSuggestionGroup, require_in_project
 from parbaked.email.templates import Templates
 from parbaked.hooks import load_consumer_hooks as _load_consumer_hooks
 
@@ -31,6 +31,11 @@ users_app = typer.Typer(
     no_args_is_help=True,
     # ``-h`` mirrors ``--help`` on this group too (#318 partial).
     context_settings={"help_option_names": ["-h", "--help"]},
+    # Suppress the doubled "Did you mean X?" on subgroup-level typos
+    # (``parbaked users lst`` was printing the suggestion twice) —
+    # see :class:`parbaked.cli._project.NoDoubleSuggestionGroup` for
+    # the full root-cause analysis. #557.
+    cls=NoDoubleSuggestionGroup,
 )
 
 
@@ -243,8 +248,18 @@ def show_user(
             # instead of a raw SQLAlchemy traceback (#514).
             _translate_no_such_table(exc, as_json=True)
         if user is None:
+            # ``{email!r}`` wraps the email in single quotes —
+            # matches the wording every sibling ``users`` subcommand
+            # uses via :func:`_find_user` (#556). Pre-fix the
+            # missing-email JSON envelope said ``no user with email
+            # x@y.com`` while ``approve`` / ``reject`` /
+            # ``issue-reset`` said ``no user with email 'x@y.com'`` —
+            # agents matching on the error substring would diverge
+            # depending on which subcommand they hit. Now all five
+            # subcommands' missing-user envelopes are textually
+            # consistent.
             print(
-                _json.dumps({"ok": False, "error": f"no user with email {email}"}),
+                _json.dumps({"ok": False, "error": f"no user with email {email!r}"}),
                 file=_sys.stderr,
             )
             raise typer.Exit(1)

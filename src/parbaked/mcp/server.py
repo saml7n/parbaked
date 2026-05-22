@@ -48,6 +48,29 @@ def _in_parbaked_project() -> bool:
     return Path("parbaked.toml").exists()
 
 
+def _outside_project(cmd_name: str) -> dict[str, Any]:
+    """Build the canonical outside-project error envelope (#550).
+
+    Single chokepoint so the MCP tool surface and the CLI ``--json``
+    surface emit byte-identical strings for the same ``cmd_name``.
+    Pre-#550 every MCP tool inlined ``"not in a parbaked project (no
+    parbaked.toml)"`` while the CLI helper said ``"No parbaked.toml
+    found. Run `parbaked X` at your project root."`` — same condition,
+    two strings, depending on which surface the agent ran. Now both
+    surfaces route through :func:`parbaked.cli._project.outside_project_envelope`
+    so the wording is drift-free by construction.
+
+    The MCP-only tools (``tool_add_route`` / ``tool_add_model``) use
+    a tool-name remediation hint (the rendered string reads
+    ``Run `parbaked add_route` at your project root``) — even though
+    that's not a literal CLI command, the format conveys the same
+    "be in a parbaked project root" signal as every other surface.
+    """
+    from parbaked.cli._project import outside_project_envelope
+
+    return outside_project_envelope(cmd_name)
+
+
 def _port_in_use(port: int) -> bool:
     """Return True iff something is already accepting connections on ``port``.
 
@@ -237,7 +260,7 @@ def tool_add_route(
     derived automatically by FastAPI).
     """
     if not _in_parbaked_project():
-        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+        return _outside_project('add_route')
     if not path.startswith("/"):
         return {"ok": False, "error": "path must start with /"}
     # Reject consecutive-slash runs (#581). Pre-fix, ``/foo//bar`` was
@@ -781,7 +804,7 @@ def tool_add_model(
     global tables (feature_flags, app_settings, webhook_event_log).
     """
     if not _in_parbaked_project():
-        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+        return _outside_project('add_model')
     if not name:
         return {
             "ok": False,
@@ -1031,7 +1054,7 @@ def tool_users_list() -> dict[str, Any]:
     in the operations layer.
     """
     if not _in_parbaked_project():
-        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+        return _outside_project('users list')
     from sqlalchemy.exc import OperationalError
 
     from parbaked.cli._db import open_session
@@ -1081,7 +1104,7 @@ def tool_users_show(email: str) -> dict[str, Any]:
     the agent already knows the address.
     """
     if not _in_parbaked_project():
-        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+        return _outside_project('users show')
     from sqlalchemy.exc import OperationalError
     from sqlmodel import select
 
@@ -1107,7 +1130,7 @@ def tool_users_show(email: str) -> dict[str, Any]:
             }
         raise
     if user is None:
-        return {"ok": False, "error": f"no user with email {email}"}
+        return {"ok": False, "error": f"no user with email {email!r}"}
     return {
         "ok": True,
         "user": {
@@ -1155,7 +1178,7 @@ def tool_jobs_list(status: str | None = None) -> dict[str, Any]:
     validation failure uses.
     """
     if not _in_parbaked_project():
-        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+        return _outside_project('jobs list')
     if status is not None and status not in _VALID_JOBS_LIST_STATUSES:
         return {
             "ok": False,
@@ -1206,7 +1229,7 @@ def tool_jobs_retry(id: int) -> dict[str, Any]:
     sharing :func:`parbaked.auth.service.approve_user` (#228 / #356).
     """
     if not _in_parbaked_project():
-        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+        return _outside_project('jobs retry')
     from sqlalchemy.exc import OperationalError
 
     from parbaked.cli._db import open_engine
@@ -1236,7 +1259,7 @@ def tool_jobs_cancel(id: int) -> dict[str, Any]:
     :func:`parbaked.queue.cancel_job` implementation with the CLI.
     """
     if not _in_parbaked_project():
-        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+        return _outside_project('jobs cancel')
     from sqlalchemy.exc import OperationalError
 
     from parbaked.cli._db import open_engine
@@ -1275,7 +1298,7 @@ def tool_jobs_purge(
     on a parse or filter rejection.
     """
     if not _in_parbaked_project():
-        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+        return _outside_project('jobs purge')
     from sqlalchemy.exc import OperationalError
 
     from parbaked.cli._db import open_engine
@@ -1407,7 +1430,7 @@ def tool_users_approve(email: str) -> dict[str, Any]:
     corrupt the channel (#330).
     """
     if not _in_parbaked_project():
-        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+        return _outside_project('users approve')
     from sqlalchemy.exc import OperationalError
     from sqlmodel import select
 
@@ -1433,7 +1456,7 @@ def tool_users_approve(email: str) -> dict[str, Any]:
             return translated
         raise
     if user is None:
-        return {"ok": False, "error": f"no user with email {email}"}
+        return {"ok": False, "error": f"no user with email {email!r}"}
     # Autoload the consumer's ``hooks.py`` so ``on_approve`` fires on the
     # MCP path too — fix for #356, the regression-after-#332 where the
     # CLI was patched but the MCP surface was missed. ``load_consumer_hooks``
@@ -1482,7 +1505,7 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
     JSON-RPC transport (#330).
     """
     if not _in_parbaked_project():
-        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+        return _outside_project('users reject')
     from sqlalchemy.exc import OperationalError
     from sqlmodel import select
 
@@ -1521,7 +1544,7 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
             return translated
         raise
     if user is None:
-        return {"ok": False, "error": f"no user with email {email}"}
+        return {"ok": False, "error": f"no user with email {email!r}"}
     # Autoload the consumer's ``hooks.py`` so ``on_reject`` fires on the
     # MCP path too — symmetric with the approve fix above (#356).
     changed = reject_user(
@@ -1567,7 +1590,7 @@ def tool_users_issue_reset(email: str) -> dict[str, Any]:
     either way — same shape as the CLI.
     """
     if not _in_parbaked_project():
-        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+        return _outside_project('users issue-reset')
     from sqlalchemy.exc import OperationalError
     from sqlmodel import select
 
@@ -1608,7 +1631,7 @@ def tool_users_issue_reset(email: str) -> dict[str, Any]:
             return translated
         raise
     if user is None:
-        return {"ok": False, "error": f"no user with email {email}"}
+        return {"ok": False, "error": f"no user with email {email!r}"}
 
     reset_token = create_password_reset_token(user.id, user.password_hash, config)
     # Resolve via the shared helper so the URL auto-targets a sibling
@@ -1655,7 +1678,7 @@ def tool_admin_signin() -> dict[str, Any]:
     (or until another signin burns the nonce).
     """
     if not _in_parbaked_project():
-        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+        return _outside_project('admin signin')
     from sqlalchemy.exc import OperationalError
     from sqlmodel import Session
 
@@ -1791,7 +1814,7 @@ def tool_eject(
     directly if it wants to verify the dump shape.
     """
     if not _in_parbaked_project():
-        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+        return _outside_project('eject')
 
     from parbaked.cli._db import load_config
     from parbaked.eject import DEFAULT_OUTPUT
@@ -1861,7 +1884,7 @@ def tool_email_setup_status() -> dict[str, Any]:
     return the exact same shape (#338).
     """
     if not _in_parbaked_project():
-        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+        return _outside_project('email status')
     from parbaked.cli._db import load_config
     from parbaked.operations.email_status import email_status_dict
 
@@ -1871,7 +1894,7 @@ def tool_email_setup_status() -> dict[str, Any]:
 def tool_deploy_status() -> dict[str, Any]:
     """Report whether ``parbaked deploy`` has run, with the fly URL if so."""
     if not _in_parbaked_project():
-        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+        return _outside_project('deploy status')
     state_path = Path(".parbaked/deploy.json")
     if not state_path.exists():
         return {"ok": True, "deployed": False}
@@ -1908,7 +1931,7 @@ def tool_status() -> dict[str, Any]:
     import json as _json
 
     if not _in_parbaked_project():
-        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+        return _outside_project('status')
 
     from parbaked import __version__
     from parbaked.cli._db import load_config
@@ -2024,7 +2047,7 @@ def tool_dev(port: int = 8000) -> dict[str, Any]:
     interact with the running app and call ``deploy`` when ready.
     """
     if not _in_parbaked_project():
-        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+        return _outside_project('dev')
     # Coerce non-int ``port`` to int up front (#579). Pre-fix,
     # ``tool_dev(port="abc")`` let the raw ``TypeError`` from the
     # downstream ``int(port)`` / ``socket.connect_ex`` escape the tool
@@ -2108,7 +2131,7 @@ def tool_deploy() -> dict[str, Any]:
     and CLI surfaces can't drift.
     """
     if not _in_parbaked_project():
-        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+        return _outside_project('deploy')
     # Reuse the wizard's state to grab the fly app name.
     from parbaked.cli.deploy_wizard import _load_state, already_onboarded
     if not already_onboarded():

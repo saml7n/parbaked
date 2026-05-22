@@ -2971,10 +2971,19 @@ def test_tool_jobs_list_returns_envelope(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_tool_jobs_list_outside_project_fails(tmp_path: Path) -> None:
-    """No parbaked.toml → friendly error envelope, not a crash."""
+    """No parbaked.toml → friendly error envelope, not a crash.
+
+    Post-#550 the MCP envelope text is byte-identical to the CLI
+    ``--json`` envelope for the same condition — both go through
+    :func:`parbaked.cli._project.outside_project_envelope`, which
+    produces ``"No parbaked.toml found. Run `parbaked jobs list` at
+    your project root."`` for this tool. Assert the canonical
+    "No parbaked.toml" substring rather than the pre-fix
+    "not in a parbaked project" phrasing."""
     result = mcp.tool_jobs_list()
     assert result["ok"] is False
-    assert "not in a parbaked project" in result["error"]
+    assert "No parbaked.toml found" in result["error"]
+    assert "parbaked jobs list" in result["error"]
 
 
 # -------------------- tool_jobs_list --status (#497 / parity with CLI #487) ----

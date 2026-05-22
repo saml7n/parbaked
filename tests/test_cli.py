@@ -497,7 +497,12 @@ def test_users_show_json_missing_user_exits_nonzero_with_json_error(
     # surface — KeyError-on-error would break that contract.
     assert err_payload == {
         "ok": False,
-        "error": "no user with email nobody@example.com",
+        # Post-#556 the email is wrapped in single quotes — matches the
+        # wording every sibling ``users`` subcommand (``approve`` /
+        # ``reject`` / ``issue-reset``) already used via ``_find_user``.
+        # Pre-fix ``show`` was the lone outlier emitting the bare
+        # address without quotes.
+        "error": "no user with email 'nobody@example.com'",
     }
 
 
@@ -3225,3 +3230,224 @@ def test_jobs_purge_json_envelope(project_dir: Path) -> None:
     assert payload["deleted"] == 0
     assert "cutoff" in payload
     assert "statuses" in payload
+
+
+# -------------------- eject --json (#551) --------------------
+
+
+def test_eject_json_success_envelope(project_dir: Path, monkeypatch) -> None:
+    """``parbaked eject --json`` emits the same envelope ``tool_eject``
+    returns on success: ``{"ok": true, "target": "...", "files": [...]}``
+    — same keys, same value types, byte-for-byte interchangeable with
+    the MCP surface (#551). ANSI styling is suppressed."""
+    out = project_dir / "myexport"
+    result = runner.invoke(
+        cli_app, ["eject", "--output", str(out), "--json"]
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["ok"] is True
+    assert "target" in payload
+    assert "files" in payload
+    assert isinstance(payload["files"], list)
+    # The MANIFEST sentinel is always written — every export carries it.
+    assert "MANIFEST.md" in payload["files"]
+    # On-disk side-effects matched the envelope's promise.
+    assert (out / "MANIFEST.md").exists()
+
+
+def test_eject_json_outside_project_envelope_on_stderr(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``parbaked eject --json`` outside a project must emit the
+    ``{"ok": false, "error": "..."}`` envelope on STDERR (stdout
+    empty), exit 1 — same contract every other ``--json`` outside-
+    project path follows (#551 + #550)."""
+    monkeypatch.chdir(tmp_path)
+    try:
+        split_runner = CliRunner(mix_stderr=False)
+    except TypeError:
+        split_runner = CliRunner()
+    result = split_runner.invoke(
+        cli_app, ["eject", "--output", str(tmp_path / "out"), "--json"]
+    )
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    payload = json.loads(result.stderr.strip())
+    assert payload["ok"] is False
+    # Canonical wording per #550 — same string MCP ``tool_eject``
+    # returns for the same condition.
+    assert "No parbaked.toml found" in payload["error"]
+    assert "parbaked eject" in payload["error"]
+
+
+def test_eject_json_refused_overwrite_envelope_on_stderr(
+    project_dir: Path,
+) -> None:
+    """``parbaked eject --json`` against a non-empty non-export
+    directory writes the same refused-overwrite error envelope the
+    MCP ``tool_eject`` returns — to STDERR, exit 1, stdout empty."""
+    target = project_dir / "out"
+    target.mkdir()
+    (target / "user-file.txt").write_text("hands off")
+
+    try:
+        split_runner = CliRunner(mix_stderr=False)
+    except TypeError:
+        split_runner = CliRunner()
+    result = split_runner.invoke(
+        cli_app, ["eject", "--output", str(target), "--json"]
+    )
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    payload = json.loads(result.stderr.strip())
+    assert payload["ok"] is False
+    # The user-file is preserved; the envelope cites the refusal.
+    assert (target / "user-file.txt").exists()
+
+
+# -------------------- admin signin --json (#555) --------------------
+
+
+def test_admin_signin_json_outside_project_envelope_on_stderr(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``parbaked admin signin --json`` outside a project emits the
+    canonical outside-project envelope on STDERR, exit 1, stdout
+    empty (#555 + #550). Same contract every other ``--json``
+    outside-project path follows."""
+    import os
+    monkeypatch.chdir(tmp_path)
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+    try:
+        split_runner = CliRunner(mix_stderr=False)
+    except TypeError:
+        split_runner = CliRunner()
+    result = split_runner.invoke(cli_app, ["admin", "signin", "--json"])
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    payload = json.loads(result.stderr.strip())
+    assert payload["ok"] is False
+    assert "No parbaked.toml found" in payload["error"]
+    assert "parbaked admin signin" in payload["error"]
+
+
+# -------------------- canonical outside-project text (#550) --------------------
+
+
+@pytest.mark.parametrize(
+    "argv,cmd_name",
+    [
+        (["status", "--json"], "status"),
+        (["users", "list", "--json"], "users list"),
+        (["users", "show", "alice@example.com", "--json"], "users show"),
+        (["jobs", "list", "--json"], "jobs list"),
+        (["eject", "--json"], "eject"),
+        (["admin", "signin", "--json"], "admin signin"),
+        (["email", "status", "--json"], "email status"),
+        (["deploy", "status", "--json"], "deploy status"),
+    ],
+)
+def test_outside_project_json_envelope_canonical_text(
+    tmp_path: Path, monkeypatch, argv: list[str], cmd_name: str,
+) -> None:
+    """All ``--json`` outside-project envelopes use the same canonical
+    text (#550): ``"No parbaked.toml found. Run `parbaked <cmd>` at
+    your project root."``. Pre-#550 ``status --json`` /
+    ``deploy status --json`` / ``email status --json`` emitted the
+    MCP-shape ``"not in a parbaked project (no parbaked.toml)"``
+    while ``users list --json`` / ``jobs list --json`` emitted the
+    CLI-shape — two strings for the same condition, depending on
+    which subcommand the agent ran. Lock the parity here."""
+    import os
+    monkeypatch.chdir(tmp_path)
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+    try:
+        split_runner = CliRunner(mix_stderr=False)
+    except TypeError:
+        split_runner = CliRunner()
+    result = split_runner.invoke(cli_app, argv)
+    assert result.exit_code == 1, result.stderr or result.output
+    # stdout stays empty so ``| jq`` doesn't see the error envelope.
+    assert result.stdout == "", (
+        f"expected empty stdout for {argv!r}, got: {result.stdout!r}"
+    )
+    payload = json.loads(result.stderr.strip().split("\n")[-1])
+    assert payload == {
+        "ok": False,
+        "error": f"No parbaked.toml found. Run `parbaked {cmd_name}` at your project root.",
+    }
+
+
+# -------------------- users show missing-email JSON quoting (#556) -----------
+
+
+def test_users_show_missing_email_json_wraps_email_in_quotes(
+    project_dir: Path,
+) -> None:
+    """``users show NOBODY --json`` wraps the email in single quotes
+    in the error envelope — matches every sibling ``users``
+    subcommand's wording (``approve`` / ``reject`` /
+    ``issue-reset`` all went through ``_find_user`` which quoted via
+    ``{email!r}``). Pre-#556 ``show`` was the lone outlier emitting
+    the bare address. Agents matching the error substring across
+    subcommands now see the same shape."""
+    try:
+        split_runner = CliRunner(mix_stderr=False)
+    except TypeError:
+        split_runner = CliRunner()
+    result = split_runner.invoke(
+        cli_app, ["users", "show", "nobody@example.com", "--json"]
+    )
+    assert result.exit_code == 1
+    payload = json.loads(result.stderr.strip())
+    assert payload == {
+        "ok": False,
+        "error": "no user with email 'nobody@example.com'",
+    }
+
+
+# -------------------- typo subcommand single suggestion (#557) ---------------
+
+
+def test_typo_top_level_subcommand_emits_one_suggestion_line(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """``parbaked usrers list`` prints ONE "Did you mean X?" line, not
+    two (#557). Pre-fix the rendered error contained both
+    ``Did you mean 'users', 'secrets'?`` (typer) AND
+    ``(Did you mean one of: 'secrets', 'users'?)`` (click) — same
+    suggestion, two phrasings, zero added information. Lock the
+    deduplication so a future typer/click upgrade can't silently
+    reintroduce the doubling."""
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(cli_app, ["usrers", "list"])
+    assert result.exit_code == 2  # click usage-error exit code
+    text = _ANSI_RE.sub("", result.output)
+    # Typer's phrasing must still appear (it's the one we keep).
+    assert "Did you mean" in text
+    # Click's parenthesised duplicate must NOT.
+    assert "Did you mean one of" not in text
+    # Count of "Did you mean" occurrences must be exactly one.
+    assert text.count("Did you mean") == 1, text
+
+
+def test_typo_subgroup_subcommand_emits_one_suggestion_line(
+    project_dir: Path,
+) -> None:
+    """Same single-suggestion contract at the subgroup level: e.g.
+    ``parbaked users lst`` → exactly one ``Did you mean 'list'?``
+    line, no parenthesised duplicate (#557). Pre-fix every
+    subcommand-group typo also doubled the suggestion because the
+    custom ``TyperGroup`` lived only on the root app — the sub-
+    Typers stayed on the stock class."""
+    result = runner.invoke(cli_app, ["users", "lst"])
+    assert result.exit_code == 2
+    text = _ANSI_RE.sub("", result.output)
+    assert "Did you mean" in text
+    assert "Did you mean one of" not in text
+    assert text.count("Did you mean") == 1, text
