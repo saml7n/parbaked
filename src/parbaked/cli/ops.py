@@ -443,11 +443,21 @@ def _identify_port_holder(port: int) -> tuple[int | None, str | None]:
 
 
 def dev(
-    port: int = typer.Option(8000, "--port", "-p", help="Port to bind"),
-    host: str = typer.Option(
-        "127.0.0.1",
+    port: int | None = typer.Option(
+        None,
+        "--port",
+        "-p",
+        help=(
+            "Port to bind. Precedence: --port > PARBAKED_DEV_PORT env > 8000."
+        ),
+    ),
+    host: str | None = typer.Option(
+        None,
         "--host",
-        help="Host interface (default 127.0.0.1; use 0.0.0.0 for LAN access)",
+        help=(
+            "Host interface (default 127.0.0.1; use 0.0.0.0 for LAN access). "
+            "Precedence: --host > PARBAKED_DEV_HOST env > 127.0.0.1."
+        ),
     ),
     reload: bool = typer.Option(
         True, "--reload/--no-reload", help="Auto-reload on source changes (default on)"
@@ -481,6 +491,24 @@ def dev(
     down both. ``parbaked tunnel`` stays as the tunnel-only path for
     when uvicorn already runs somewhere else.
     """
+    # #561: --port / --host > PARBAKED_DEV_PORT / PARBAKED_DEV_HOST env
+    # > built-in default. parbaked.toml.tpl advertises env-var parity
+    # for every PARBAKED_* knob; the dev command was the odd one out.
+    if port is None:
+        env_port = os.environ.get("PARBAKED_DEV_PORT")
+        if env_port is not None:
+            try:
+                port = int(env_port)
+            except ValueError as err:
+                error(
+                    f"PARBAKED_DEV_PORT={env_port!r} is not an integer. "
+                    "Valid ports are 1-65535."
+                )
+                raise typer.Exit(1) from err
+        else:
+            port = 8000
+    if host is None:
+        host = os.environ.get("PARBAKED_DEV_HOST", "127.0.0.1")
     # Validate port range BEFORE any socket probe (#391). connect_ex raises
     # OverflowError (not OSError) for ports outside 0-65535, and the
     # port-in-use pre-flight below only catches OSError — without this
@@ -572,10 +600,25 @@ def dev(
         cmd.extend(["--log-level", "debug"])
     if reload:
         cmd.append("--reload")
-        # Default uvicorn reload only watches ``*.py``. Add the TOML so
-        # editing parbaked.toml triggers a restart — the config change
-        # shows up immediately, not "next time you ctrl-c".
-        cmd.extend(["--reload-include", "*.py", "--reload-include", "parbaked.toml"])
+        # #560: restrict the watcher to source files + parbaked.toml, and
+        # explicitly exclude project artifacts that get written during
+        # normal runs (hook audit logs, the dev_port file, sqlite WAL/SHM
+        # journals, __pycache__). watchfiles fires on every directory
+        # event before include-matching, so without explicit excludes a
+        # plain ``logger.info(...)`` write to ``hook_audit.log`` hard-
+        # shuts-down the server mid-request.
+        cmd.extend([
+            "--reload-include", "*.py",
+            "--reload-include", "parbaked.toml",
+            "--reload-exclude", "*.log",
+            "--reload-exclude", "*.db",
+            "--reload-exclude", "*.db-journal",
+            "--reload-exclude", "*.db-wal",
+            "--reload-exclude", "*.db-shm",
+            "--reload-exclude", ".parbaked.json",
+            "--reload-exclude", ".parbaked/*",
+            "--reload-exclude", "__pycache__/*",
+        ])
     # Prefer ``uv run uvicorn`` when uv is on PATH. This pins uvicorn +
     # parbaked to the project's pyproject.toml/.venv rather than whatever
     # ``uvicorn`` happens to be first on $PATH — a half-broken system
