@@ -42,6 +42,20 @@ promises a CHANGELOG migration recipe for every breaking change.
   are lowercase by convention), and rejects any path containing
   `%00` or a literal NUL byte. Same family as #357 / #532 / #548
   closed for other shapes of the same JSON-consumer-corruption bug.
+- **Per-user nonce burns in-flight email-change tokens** (#542).
+  Pre-fix, `complete_email_change` defended only against the trivial
+  replay where the token's destination equalled the user's current
+  email. A user who issued T1 → typo destination, then T2 → corrected
+  destination could click T1 *after* T2 had landed and silently revert
+  their account to the typo address — both tokens stayed valid for the
+  full password-hash-fingerprint TTL. The fix adds a per-user
+  `email_change_nonce` column to `users` (migration `_010`) that is
+  rotated on every `POST /auth/me/email` and baked into the minted
+  token's `nonce` claim. The verify path rejects any token whose claim
+  no longer matches the live column — so the second request burns
+  every peer in-flight token. Mirrors the per-admin signin-nonce
+  pattern from #205, but per-user. Returns 400 "this email-change link
+  has been superseded by a newer request" on the rejected click.
 
 ### Fixed
 

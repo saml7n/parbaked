@@ -30,6 +30,7 @@ from parbaked.migrations._006_jobs import up as _006
 from parbaked.migrations._007_jobs_run_after import up as _007
 from parbaked.migrations._008_jobs_policy_idem import up as _008
 from parbaked.migrations._009_jobs_idem_unique import up as _009
+from parbaked.migrations._010_email_change_nonce import up as _010
 from parbaked.migrations._runner import LATEST_VERSION, apply_migrations
 
 # Index in the list = migration version number.
@@ -96,6 +97,16 @@ from parbaked.migrations._runner import LATEST_VERSION, apply_migrations
 # Pre-existing duplicates are handled by logging a loud warning + falling
 # back to the non-unique index; the operator reconciles by hand and
 # re-runs migrations. See the migration docstring for the rationale.
-MIGRATIONS = [_001, _002, _003, _004, _005, _006, _007, _008, _009]
+#
+# ``_010`` (added for #542) adds the ``email_change_nonce`` column to
+# ``users``. The column holds the current per-user nonce that gates
+# email-change verify-link replay — mirrors the per-admin
+# ``_parbaked_admin_signin_nonce`` (added in _004 for #205) but
+# per-user rather than single-row. PRAGMA-guarded ``ALTER TABLE ADD
+# COLUMN`` so the migration is a no-op on fresh DBs where ``create_all``
+# already planted the column from the updated :class:`User` model. See
+# the migration docstring for the replay scenario and the service-layer
+# rotation contract.
+MIGRATIONS = [_001, _002, _003, _004, _005, _006, _007, _008, _009, _010]
 
 __all__ = ["MIGRATIONS", "LATEST_VERSION", "apply_migrations"]

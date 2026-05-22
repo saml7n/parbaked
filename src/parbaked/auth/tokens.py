@@ -10,9 +10,12 @@ Six audiences:
   configured ``admin_email`` in email mode (#130)
 - ``parbaked-email-change`` — user clicks the verify link sent to the NEW
   address when requesting an email change via POST /auth/me/email (#275, GDPR
-  Article 16). Replay-defended by ``user.email`` mutation: completing the
-  change moves the user onto ``new_email``, so a second click of the same
-  token fails the stored-state check in the service layer.
+  Article 16). Replay-defended by (a) ``user.email`` mutation — completing
+  the change moves the user onto ``new_email``, so a second click of the
+  same token fails the stored-state check in the service layer — and (b)
+  the per-user ``email_change_nonce`` column rotated on every request
+  (#542), which burns peer in-flight tokens for *other* destinations the
+  same way the per-admin nonce (#205) burns peer admin-signin links.
 
 Audience-scoping means a session JWT can never be replayed as a magic link, an
 approval link can never verify an email, and so on.
@@ -84,7 +87,10 @@ class InvalidEmailChangeToken(Exception):
     after the change request was minted invalidates the outstanding link — same
     one-shot defence the password-reset flow uses. The "already-used" case is
     enforced at the service layer (`complete_email_change`) by checking the
-    user's stored email against the token's ``new_email`` claim (#275).
+    user's stored email against the token's ``new_email`` claim AND comparing
+    the token's ``nonce`` claim against ``user.email_change_nonce`` — the
+    second check is what makes peer tokens (multiple in-flight email-change
+    requests for different destinations) mutually exclusive (#542).
     """
 
 
@@ -420,10 +426,21 @@ def verify_password_reset_token(
         raise InvalidPasswordResetToken("Missing or malformed subject") from exc
 
 
+def _fresh_email_change_nonce() -> str:
+    """Cryptographically random nonce for the per-user email-change nonce (#542).
+
+    Mirrors :func:`_fresh_admin_signin_nonce` — 32 bytes of urlsafe
+    base64 → ~43 chars of entropy. Plenty to make peer in-flight tokens
+    statistically distinct.
+    """
+    return _secrets.token_urlsafe(32)
+
+
 def create_email_change_token(
     user_id: UUID,
     new_email: str,
     password_hash: str,
+    nonce: str,
     config: ParbakedConfig,
 ) -> str:
     """Mint a verify link for an email-change request (#275, GDPR Article 16).
@@ -435,6 +452,11 @@ def create_email_change_token(
     - ``fp`` — fingerprint of the user's current ``password_hash``, so a
       password reset between mint and click invalidates the outstanding
       link (same one-shot trick :func:`verify_password_reset_token` uses)
+    - ``nonce`` — the user's current ``email_change_nonce`` snapshot at
+      mint time (#542). The service layer rotates this row on every
+      ``request_email_change`` call, so a second request burns every
+      peer token: clicking the older link fails the nonce match. Mirrors
+      the per-admin nonce design from #205 but per-user.
 
     Replay defence is layered:
 
@@ -442,6 +464,9 @@ def create_email_change_token(
     2. The service layer (:func:`parbaked.auth.service.complete_email_change`)
        rejects clicks where ``user.email`` already equals ``new_email`` —
        i.e. the swap already happened. Mutating the email IS the burn.
+    3. The ``nonce`` claim rejects clicks against any token whose mint-
+       time snapshot no longer matches the user's live nonce — kills the
+       T1-then-T2 superseded-token replay #542 fixed.
     """
     secret = config.effective_approval_secret()
     if not secret:
@@ -454,6 +479,7 @@ def create_email_change_token(
         "aud": _EMAIL_CHANGE_AUDIENCE,
         "new_email": new_email,
         "fp": _hash_fingerprint(password_hash),
+        "nonce": nonce,
         "iat": datetime.now(UTC),
         "exp": datetime.now(UTC)
         + timedelta(hours=config.password_reset_expiry_hours),
@@ -463,17 +489,21 @@ def create_email_change_token(
 
 def verify_email_change_token(
     token: str, password_hash: str, config: ParbakedConfig
-) -> tuple[UUID, str]:
+) -> tuple[UUID, str, str]:
     """Validate an email-change verify link against the user's current password_hash.
 
-    Returns ``(user_id, new_email)`` on success. Raises
+    Returns ``(user_id, new_email, nonce)`` on success. Raises
     :class:`InvalidEmailChangeToken` for forged, expired, or fingerprint-
     mismatched links — a password reset between mint and click invalidates
     every outstanding email-change link for that user.
 
-    Per-token one-shot replay is enforced one layer up
-    (:func:`parbaked.auth.service.complete_email_change` checks
-    ``user.email == new_email``).
+    The returned ``nonce`` is the value the token was minted with; the
+    service layer compares it against ``user.email_change_nonce`` to
+    enforce per-token one-shot replay defence (#542). A missing /
+    non-string / empty ``nonce`` claim is rejected here as a hard fail
+    so a forged token without the claim can't slip past the service-
+    layer compare (the same hard-fail rule
+    :func:`verify_admin_signin_token` uses for its nonce claim).
     """
     secret = config.effective_approval_secret()
     try:
@@ -487,8 +517,15 @@ def verify_email_change_token(
     new_email = payload.get("new_email")
     if not isinstance(new_email, str) or not new_email:
         raise InvalidEmailChangeToken("Missing or malformed new_email claim")
+    nonce = payload.get("nonce")
+    if not isinstance(nonce, str) or not nonce:
+        # Pre-#542 tokens won't carry the claim; absence is a hard fail
+        # so a forged missing-claim token can't bypass the service-
+        # layer per-user nonce check. Same defence
+        # :func:`verify_admin_signin_token` applies.
+        raise InvalidEmailChangeToken("Token is missing the email-change nonce claim.")
     try:
         user_id = UUID(payload["sub"])
     except (KeyError, ValueError) as exc:
         raise InvalidEmailChangeToken("Missing or malformed subject") from exc
-    return user_id, new_email
+    return user_id, new_email, nonce
