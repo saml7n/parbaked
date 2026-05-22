@@ -470,7 +470,24 @@ def issue_reset(
     session = next(open_session())
     user = _find_user(session, email, as_json=as_json)
 
-    reset_token = create_password_reset_token(user.id, user.password_hash, config)
+    # #662: ``create_password_reset_token`` raises ``RuntimeError`` when
+    # no JWT / approval-token secret is configured. Pre-fix, ``--json``
+    # leaked a raw traceback instead of an envelope — same family as
+    # #627 / #643. Surface the error message via the standard envelope
+    # contract (success on stdout, error on stderr, exit 1).
+    try:
+        reset_token = create_password_reset_token(
+            user.id, user.password_hash, config
+        )
+    except (RuntimeError, ValueError) as exc:
+        if as_json:
+            print(
+                _json.dumps({"ok": False, "error": str(exc)}),
+                file=_sys.stderr,
+            )
+            raise typer.Exit(1) from exc
+        error(str(exc))
+        raise typer.Exit(1) from exc
     # ``resolved_localhost_base_url`` first prefers an explicit user-set
     # ``app_url``, then a sibling ``parbaked dev``'s actual bound port
     # via ``.parbaked/dev_port`` (#333) — covers the

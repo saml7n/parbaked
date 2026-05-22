@@ -683,6 +683,72 @@ def test_users_issue_reset_json_stdout_is_pure_json(project_dir: Path) -> None:
     assert "/auth/reset/" in payload["url"]
 
 
+# -------------------- #662 missing-secret envelope discipline --------------------
+#
+# Pre-fix: `parbaked users issue-reset <id> --json` with no JWT /
+# approval-token secret configured raised RuntimeError from
+# ``create_password_reset_token`` — leaking the raw traceback to the
+# operator instead of the standard ``{ok: false, error: ...}`` envelope
+# the rest of the ``--json`` surface promises. Same family as #627 / #643.
+
+
+def test_users_issue_reset_json_missing_secret_emits_envelope(
+    project_dir: Path, monkeypatch
+) -> None:
+    """#662: ``users issue-reset --json`` with no signing secret must
+    emit the standard envelope on stderr (stdout empty / parseable),
+    exit 1 — not a raw RuntimeError traceback."""
+    import os
+
+    # Wipe any signing secret the operator's shell might have set, then
+    # blank the ones the fixture's ``.parbaked.json`` auto-generated so
+    # ``effective_approval_secret()`` returns the empty string.
+    for k in list(os.environ):
+        if "JWT_SECRET" in k or "APPROVAL_TOKEN_SECRET" in k:
+            monkeypatch.delenv(k, raising=False)
+    secrets_file = project_dir / ".parbaked.json"
+    if secrets_file.exists():
+        stored = json.loads(secrets_file.read_text())
+        stored["jwt_secret"] = ""
+        stored["approval_token_secret"] = ""
+        secrets_file.write_text(json.dumps(stored))
+
+    try:
+        split_runner = CliRunner(mix_stderr=False)
+    except TypeError:
+        split_runner = CliRunner()
+    result = split_runner.invoke(
+        cli_app, ["users", "issue-reset", "alice@example.com", "--json"]
+    )
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    assert result.stdout == "", (
+        f"stdout must stay JSON-parseable / empty under --json on "
+        f"failure; got {result.stdout!r}"
+    )
+    assert "Traceback" not in result.stderr, result.stderr
+    payload = json.loads(result.stderr.strip().splitlines()[-1])
+    assert payload["ok"] is False
+    # The error message originates from
+    # ``create_password_reset_token`` — surface the secret-config hint
+    # verbatim so the operator knows what env var to set.
+    assert "secret" in payload["error"].lower()
+
+
+def test_users_issue_reset_json_happy_path_still_works(
+    project_dir: Path,
+) -> None:
+    """#662 sanity-check: the happy path is unchanged — wrapping the
+    JWT-mint in try/except must NOT corrupt the success envelope."""
+    result = runner.invoke(
+        cli_app, ["users", "issue-reset", "alice@example.com", "--json"]
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout.strip())
+    assert payload["ok"] is True
+    assert payload["email"] == "alice@example.com"
+    assert "/auth/reset/" in payload["url"]
+
+
 def test_jobs_list_unknown_status_wording_matches_mcp(project_dir: Path) -> None:
     """CLI `--status garbage` and MCP `tool_jobs_list(status='garbage')`
     return textually-identical error strings (#516). Pre-fix the CLI
