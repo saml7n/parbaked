@@ -866,8 +866,8 @@ def test_me_returns_user_for_valid_jwt(client, email_buffer) -> None:
 def test_login_jwt_omits_email_and_name_yet_me_still_resolves_them(
     client, email_buffer
 ) -> None:
-    """End-to-end pin for #198: the login JWT carries ONLY the documented
-    claim set (``sub``, ``iat``, ``exp``) — no ``email`` or ``name`` —
+    """End-to-end pin for #198/#537: the login JWT carries ONLY the documented
+    claim set (``sub``, ``iat``, ``exp``, ``iss``) — no ``email`` or ``name`` —
     yet ``GET /auth/me`` still returns the user's email and name, proving
     the user-lookup path works without the JWT smuggling PII."""
     import jwt as jwt_lib
@@ -883,7 +883,7 @@ def test_login_jwt_omits_email_and_name_yet_me_still_resolves_them(
     # Decode without verification — we just want to inspect what a third
     # party would see if they peeked at the bearer token.
     payload = jwt_lib.decode(token, options={"verify_signature": False})
-    assert set(payload.keys()) == {"sub", "iat", "exp"}, (
+    assert set(payload.keys()) == {"sub", "iat", "exp", "iss"}, (
         f"login JWT claim set drifted: {sorted(payload.keys())}"
     )
     assert "email" not in payload
@@ -902,6 +902,28 @@ def test_me_rejects_missing_token(client) -> None:
 
 def test_me_rejects_bad_token(client) -> None:
     r = client.get("/auth/me", headers={"Authorization": "Bearer not-a-jwt"})
+    assert r.status_code == 401
+
+
+def test_me_rejects_jwt_minted_for_another_deployment(client, config) -> None:
+    """Cross-app token confusion (#537): a JWT minted by another deployment
+    that happens to share ``jwt_secret`` must be refused with a clean 401
+    (not a 500). This deployment runs as ``app_name="Test"``; mint a token
+    that claims ``parbaked:Other`` and confirm it's rejected.
+    """
+    from uuid import uuid4
+
+    from parbaked import ParbakedConfig
+    from parbaked.auth.jwt import create_jwt
+
+    other = ParbakedConfig(
+        app_name="Other",
+        admin_email="admin@example.com",
+        jwt_secret=config.jwt_secret,
+        approval_token_secret=config.approval_token_secret,
+    )
+    token = create_jwt(uuid4(), other)
+    r = client.get("/auth/me", headers={"Authorization": f"Bearer {token}"})
     assert r.status_code == 401
 
 

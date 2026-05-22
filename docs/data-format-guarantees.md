@@ -45,6 +45,7 @@ Session JWTs are minted by `POST /auth/login` and verified by `parbaked.current_
   - `sub` — the user UUID as a string
   - `iat` — issued-at, epoch seconds (UTC)
   - `exp` — expiry, epoch seconds (`iat + jwt_expiry_days * 86400`)
+  - `iss` — issuer, the per-deployment string `parbaked:{app_name}`. Verified on decode so a token minted by one deployment is rejected by another even if `jwt_secret` is accidentally shared (#537).
 - **No audience claim** — these are session tokens, not magic links. Magic links (verify / approve / reset / admin sign-in) use the same HS256 algorithm with distinct `aud` values; see [`parbaked.auth.tokens`](../src/parbaked/auth/tokens.py) for the audience strings.
 - **No PII in the token.** Profile fields (email, name, …) are *not* carried in the JWT. Look the user up by `sub` in the local DB, or call `GET /auth/me` with the bearer token.
 
