@@ -31,6 +31,7 @@ from parbaked.migrations._007_jobs_run_after import up as _007
 from parbaked.migrations._008_jobs_policy_idem import up as _008
 from parbaked.migrations._009_jobs_idem_unique import up as _009
 from parbaked.migrations._010_email_change_nonce import up as _010
+from parbaked.migrations._011_approval_decision_nonce import up as _011
 from parbaked.migrations._runner import LATEST_VERSION, apply_migrations
 
 # Index in the list = migration version number.
@@ -107,6 +108,18 @@ from parbaked.migrations._runner import LATEST_VERSION, apply_migrations
 # already planted the column from the updated :class:`User` model. See
 # the migration docstring for the replay scenario and the service-layer
 # rotation contract.
-MIGRATIONS = [_001, _002, _003, _004, _005, _006, _007, _008, _009, _010]
+#
+# ``_011`` (added for #629) adds the ``approval_decision_nonce`` column
+# to ``users``. The admin notification email ships approve + reject
+# magic links that BOTH carry ``aud=parbaked-approval`` and (pre-fix)
+# verified independently — clicking Approve and then Reject from the
+# SAME email silently flipped the user to ``rejected``. The column
+# holds a nonce minted into BOTH tokens at the same time; the first
+# successful click rotates it and burns the peer. Mirrors the #542
+# email-change pattern but per-decision-cycle rather than per-request.
+# PRAGMA-guarded ``ALTER TABLE ADD COLUMN`` so the migration is a no-op
+# on fresh DBs where ``create_all`` already planted the column from the
+# updated :class:`User` model.
+MIGRATIONS = [_001, _002, _003, _004, _005, _006, _007, _008, _009, _010, _011]
 
 __all__ = ["MIGRATIONS", "LATEST_VERSION", "apply_migrations"]

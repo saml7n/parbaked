@@ -76,6 +76,29 @@ class User(SQLModel, table=True):
             "NOT NULL constraint when no value is supplied."
         ),
     )
+    approval_decision_nonce: str = Field(
+        default="",
+        max_length=64,
+        sa_column_kwargs={"server_default": ""},
+        description=(
+            "Per-user nonce that gates admin approve/reject magic-link replay "
+            "(#629). Minted into BOTH the approve and the reject token at the "
+            "same time when the admin-notification email goes out — the "
+            "approve and reject links share the nonce by design, so the first "
+            "click rotates the row and burns its peer. Mirrors the per-user "
+            "``email_change_nonce`` (#542) and per-admin "
+            ":class:`AdminSigninNonce` (#205) patterns. Pre-fix, clicking "
+            "Approve and then the still-outstanding Reject link from the "
+            "same email silently flipped the user to ``rejected`` (both "
+            "tokens shared ``aud=parbaked-approval`` by design — same family "
+            "as #205 admin-signin and #542 email-change). Empty string on "
+            "legacy rows (column added by migration _011); the verify path "
+            "treats the empty value as a hard fail so a forged missing-claim "
+            "token can't bypass the check. ``server_default`` is set so a raw "
+            "SQL INSERT doesn't fail the NOT NULL constraint when no value "
+            "is supplied."
+        ),
+    )
 
 
 class SchemaVersion(SQLModel, table=True):
