@@ -17,6 +17,16 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **`tool_add_model` rejects dotted and tuple annotations** (#635).
+  `ast.Attribute` chains (`datetime.datetime`, `str.__class__`) and
+  top-level `ast.Tuple` annotations (`"(str, int)"`) previously slipped
+  past the root-name auto-import allow-list — the leftmost identifier
+  resolved into the supported set, the tool returned `{ok: true}`, and
+  the next `parbaked dev` boot crashed because the resolved type had no
+  SQLAlchemy mapping. Same write-then-fail family as #524 / #617 /
+  #623; rejection envelope reuses the existing "not in auto-imported
+  set" message.
+
 ## [1.4.0a15] — 2026-05-22
 
 Fifteenth alpha on the 1.4.0 line. Bundles the a14 FULL-SUITE

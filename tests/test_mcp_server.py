@@ -874,21 +874,25 @@ def test_add_model_accepts_real_annotations(tmp_path: Path) -> None:
     over-reject common SQLModel annotations. #623: containers
     (``list`` / ``dict`` / ``tuple`` / ``set``) used to live in this
     test, but they crashed at the next boot with "no matching
-    SQLAlchemy type"; they're now in the negative-test suite below."""
+    SQLAlchemy type"; they're now in the negative-test suite below.
+    #635: ``datetime.datetime`` (the dotted form) used to live here too;
+    it's now in the negative-test suite — ``datetime`` (the bare name)
+    is the supported form because parbaked's auto-import emits
+    ``from datetime import datetime``."""
     (tmp_path / "parbaked.toml").write_text("")
     result = mcp.tool_add_model(
         "Note",
         {
             "body": "str",
             "score": "int | None",
-            "ts": "datetime.datetime",
+            "ts": "datetime",
         },
     )
     assert result["ok"] is True
     body = Path(result["file"]).read_text()
     assert "body: str" in body
     assert "score: int | None" in body
-    assert "ts: datetime.datetime" in body
+    assert "ts: datetime" in body
 
 
 # -------------------- add_model (#301: import hygiene) --------------------
@@ -1021,14 +1025,18 @@ def test_add_model_per_user_false_does_not_add_uuid_import(tmp_path: Path) -> No
 def test_add_model_preserves_existing_unrelated_imports(tmp_path: Path) -> None:
     """If the user has already added their own imports to ``models.py``
     (e.g. ``import datetime``), the tool must not strip or reorder them
-    when it adds the SQLModel imports above the new class block."""
+    when it adds the SQLModel imports above the new class block. #635:
+    the dotted ``datetime.datetime`` form is now rejected at validation
+    time; use the bare ``datetime`` name (which auto-emits
+    ``from datetime import datetime``) for the field annotation. The
+    user-supplied ``import datetime`` still has to survive the merge."""
     (tmp_path / "parbaked.toml").write_text("")
     (tmp_path / "models.py").write_text(
         '"""my models."""\n'
         "\n"
         "import datetime\n"
     )
-    result = mcp.tool_add_model("Note", {"created_at": "datetime.datetime"})
+    result = mcp.tool_add_model("Note", {"created_at": "datetime"})
     assert result["ok"] is True
     body = Path(result["file"]).read_text()
     assert "import datetime" in body
@@ -1562,6 +1570,62 @@ def test_add_model_rejects_other_unsupported_types(
     assert result["ok"] is False
     assert annotation in result["error"]
     assert not (tmp_path / "models.py").exists()
+
+
+# -------------------- add_model (#635: AST attribute/tuple annotations) -------
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        "datetime.datetime",
+        "str.__class__",
+    ],
+)
+def test_add_model_rejects_dotted_attribute_annotation(
+    tmp_path: Path, annotation: str
+) -> None:
+    """#635: dotted annotations parse as ``ast.Attribute`` and the
+    root-name allow-list resolved them to the leftmost identifier
+    (``datetime``, ``str``) which IS in the auto-import set — so the
+    validator passed and ``models.py`` was written. The next
+    ``parbaked dev`` boot then crashed because the auto-import
+    ``from datetime import datetime`` shadows the module (so
+    ``datetime.datetime`` is a ``type`` with no SQLAlchemy mapping)
+    and ``str.__class__`` is ``type``. Same write-then-fail family as
+    #524 / #617 / #623."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {"x": annotation})
+    assert result["ok"] is False, (
+        f"{annotation!r} was accepted but would crash on next boot"
+    )
+    assert "auto-imported set" in result["error"]
+    assert annotation in result["error"]
+    assert not (tmp_path / "models.py").exists()
+
+
+def test_add_model_rejects_top_level_tuple_annotation(tmp_path: Path) -> None:
+    """#635: a top-level tuple annotation (``"(str, int)"``) parses as
+    ``ast.Tuple``. Pre-fix, the root-name walker resolved it to
+    ``{str, int}`` — both in the auto-import set — so the validator
+    passed and ``models.py`` got the literal tuple annotation. The next
+    boot crashed because SQLModel has no mapping for a bare tuple
+    annotation at class construction."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {"x": "(str, int)"})
+    assert result["ok"] is False, (
+        "'(str, int)' was accepted but would crash on next boot"
+    )
+    assert "auto-imported set" in result["error"]
+    assert not (tmp_path / "models.py").exists()
+
+
+def test_add_model_still_accepts_bare_supported_name(tmp_path: Path) -> None:
+    """Sanity check that the #635 reject doesn't over-fire — a plain
+    ``str`` annotation (``ast.Name``) must still pass."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {"x": "str"})
+    assert result["ok"] is True
 
 
 # -------------------- add_model (#531: case-insensitive table collision) ------
