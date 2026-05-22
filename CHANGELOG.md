@@ -15,6 +15,27 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+- **Boot-time validation of `ratelimit_*` format strings** (#622, HIGH).
+  Every `ratelimit_*` field in `ParbakedConfig` (`ratelimit_signup`,
+  `ratelimit_login`, `ratelimit_password_reset`, `ratelimit_reset_token`,
+  `ratelimit_admin_login`, `ratelimit_admin_reset`, `ratelimit_global`)
+  now rejects malformed values at config load instead of letting slowapi
+  silently disable the limiter at request time. Pre-fix, a typo like
+  `PARBAKED_RATELIMIT_LOGIN="5/min"` (missing `ute`) or `"5 / minute"`
+  (interior spaces) pasted into `parbaked.toml` or env vars produced no
+  warning, no log line, no boot-time failure — but the route silently
+  ran unlimited because `limiter.limit(value)` parses the format inside
+  the decorator wrapper at call time, not at decoration time. For
+  brute-force-protected endpoints (`/auth/login`, `/auth/signup`,
+  `/auth/forgot-password`, `/admin/api/users/.../reset-password`) that
+  silent-bypass is the worst possible failure mode for a security
+  control. A new `@field_validator` strips + lowercases the value and
+  requires the strict slowapi `<count>/<period>` shape (`period` ∈
+  {`second`, `seconds`, `minute`, `minutes`, `hour`, `hours`, `day`,
+  `days`}). Trailing whitespace and case noise survive (`"5/MINUTE "`
+  → `"5/minute"`); everything else raises `ValidationError` with a
+  message naming the field and rejected value.
+
 ### Fixed
 
 - **`tool_add_model` rejects container builtins (`list` / `dict` /

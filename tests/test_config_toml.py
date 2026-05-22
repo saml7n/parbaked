@@ -583,3 +583,115 @@ def test_change_email_response_email_delivered_docstring_points_to_email_sent() 
     assert "email_sent" in desc
     # Either word is acceptable — both convey the design intent.
     assert "authenticated" in desc.lower() or "anti-enum" in desc.lower()
+
+
+# -------------------- #622: ratelimit_* format validator --------------------
+
+_RATELIMIT_FIELDS = (
+    "ratelimit_signup",
+    "ratelimit_login",
+    "ratelimit_password_reset",
+    "ratelimit_reset_token",
+    "ratelimit_admin_login",
+    "ratelimit_admin_reset",
+    "ratelimit_global",
+)
+
+
+@pytest.mark.parametrize("field", _RATELIMIT_FIELDS)
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        "5/min",          # missing "ute" — the canonical near-miss
+        "5 / minute",     # interior spaces
+        "abc/minute",     # non-numeric count
+        "5/fortnight",    # period not in slowapi's whitelist
+        "5/",             # empty period
+        "/minute",        # empty count
+        "5",              # no slash at all
+        "",               # empty string
+    ],
+)
+def test_ratelimit_field_rejects_malformed_value(
+    tmp_path: Path, field: str, bad_value: str
+) -> None:
+    """#622: slowapi parses rate-limit strings at call time, so a typo
+    like ``"5/min"`` silently disables brute-force protection on the
+    route. Boot-time validation catches every near-miss across every
+    rate-limit knob in :class:`ParbakedConfig`.
+    """
+    with pytest.raises(ValidationError) as exc:
+        ParbakedConfig(**{field: bad_value})
+    msg = str(exc.value)
+    assert field in msg
+    assert "<count>/<period>" in msg
+
+
+@pytest.mark.parametrize("field", _RATELIMIT_FIELDS)
+@pytest.mark.parametrize(
+    "good_value,expected",
+    [
+        ("5/minute", "5/minute"),
+        ("100/hour", "100/hour"),
+        ("1/second", "1/second"),
+        ("365/days", "365/days"),
+        ("5/MINUTE", "5/minute"),       # case-insensitive period
+        ("5/minute ", "5/minute"),      # trailing space stripped
+        (" 5/minute", "5/minute"),      # leading space stripped
+        ("5/Minute\t", "5/minute"),     # mixed-case + tab edge
+    ],
+)
+def test_ratelimit_field_accepts_well_formed_value(
+    tmp_path: Path, field: str, good_value: str, expected: str
+) -> None:
+    """The validator normalises edge whitespace + case to the canonical
+    slowapi form. Anything matching the strict
+    ``<count>/(second|seconds|minute|minutes|hour|hours|day|days)``
+    regex after that normalisation is accepted.
+    """
+    config = ParbakedConfig(**{field: good_value})
+    assert getattr(config, field) == expected
+
+
+def test_ratelimit_defaults_pass_the_validator(tmp_path: Path) -> None:
+    """Every field's own default must itself satisfy the regex —
+    otherwise CI breaks on a no-config-file boot.
+    """
+    config = ParbakedConfig()
+    for field in _RATELIMIT_FIELDS:
+        value = getattr(config, field)
+        # No exception means the validator ran on the default and
+        # accepted it. Cross-check the shape explicitly so a future
+        # default-value drift trips this test instead of silently
+        # passing.
+        assert "/" in value, f"{field} default {value!r} missing '/'"
+        count, _, period = value.partition("/")
+        assert count.isdigit(), f"{field} default count not numeric: {value!r}"
+        assert period in {
+            "second", "seconds", "minute", "minutes",
+            "hour", "hours", "day", "days",
+        }, f"{field} default period invalid: {value!r}"
+
+
+def test_ratelimit_via_env_var_also_validated(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Operators most often hit this via ``PARBAKED_RATELIMIT_LOGIN``
+    in fly.toml / Docker env — confirm the validator fires there too,
+    not just on the kwarg path.
+    """
+    monkeypatch.setenv("PARBAKED_RATELIMIT_LOGIN", "5/min")
+    with pytest.raises(ValidationError) as exc:
+        ParbakedConfig()
+    assert "ratelimit_login" in str(exc.value)
+
+
+def test_ratelimit_via_toml_also_validated(tmp_path: Path) -> None:
+    """And the TOML loader path — the worst case in the issue brief is
+    a typo pasted into ``parbaked.toml`` that boots cleanly with brute-
+    force protection silently off.
+    """
+    _write_toml(tmp_path, 'ratelimit_signup = "5/min"\n')
+    with pytest.raises(ValidationError) as exc:
+        ParbakedConfig()
+    assert "ratelimit_signup" in str(exc.value)
