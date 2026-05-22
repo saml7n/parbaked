@@ -483,7 +483,6 @@ def test_change_email_t1_then_t2_burns_t1_when_t1_clicked_first(setup) -> None:
     assert "superseded" in r.text.lower(), r.text
 
     # Account email still equals the original — T1 did NOT revert.
-    from uuid import UUID
     with Session(pb.engine) as session:
         user = session.exec(
             __import__("sqlmodel").select(User).where(
