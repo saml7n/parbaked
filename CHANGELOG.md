@@ -44,6 +44,17 @@ promises a CHANGELOG migration recipe for every breaking change.
   capitalisation flip can't sneak namespace pollution through. Same
   case-fold lesson as #584; reserved names are ASCII-only so
   `casefold()` and `lower()` are equivalent.
+- **`PARBAKED_ENV=production` now rejects whitespace-only `jwt_secret`**
+  (#600). The #578 entropy floor was pure-length:
+  `len(" " * 32) == 32` slipped past even though `.strip()` returns
+  the empty string. The production-mode gate now requires
+  `len(jwt_secret.strip()) >= 32` as well, so a 32-space (or 32-tab,
+  or mixed-whitespace) secret fails boot with the same actionable
+  `ParbakedConfigError` that named-but-too-short secrets get. Direct
+  carry-over of the empty-vs-whitespace-only pattern #583 added for
+  `app_name`. Operator copy-paste from a password manager that
+  trails one space is still fine — only the case where the whole
+  secret is whitespace trips the gate.
 
 ### Fixed
 
@@ -65,6 +76,27 @@ promises a CHANGELOG migration recipe for every breaking change.
   prefix); `tool_add_model` now checks both sets and returns a
   structured `{"ok": False, "error": "field name ... conflicts with a
   SQLAlchemy-reserved name; pick a different field name"}` rejection.
+- **`app_name` rejects Unicode bidi / zero-width / control chars**
+  (#604). The #583 validator covered CRLF and `<`/`>` (the email-
+  header-injection vector) but missed the display-spoofing class:
+  U+202E RIGHT-TO-LEFT OVERRIDE, U+200B ZERO WIDTH SPACE, U+FEFF
+  BOM, and other format-category codepoints render as zero-width
+  in admin UIs and email subjects while reordering or hiding
+  adjacent text. The validator now rejects every codepoint in
+  Unicode categories `Cf` (format) and `Cc` (control). Normal
+  names — accents, emoji, curly quotes, em dashes — stay
+  accepted: those live in `L*` / `So` / `P*` categories.
+
+- **`SignupResponse.email_sent` and `ChangeEmailResponse.email_delivered`
+  docstrings now cross-reference each other** (#605). The two
+  fields look similar by name but encode the opposite design intent
+  — `email_sent` is held constant at `True` for anti-enumeration on
+  the unauthenticated signup path, while `email_delivered` reports
+  the honest transport result on the authenticated email-change
+  path. Each field's `description` now explicitly names the other
+  and explains the asymmetry, so a developer reading either one in
+  generated OpenAPI / `/docs` lands on the design rationale one
+  click away.
 
 ## [1.4.0a10] — 2026-05-22
 

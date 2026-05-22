@@ -419,3 +419,167 @@ def test_nested_toml_blocks_still_load(tmp_path: Path) -> None:
     assert config.app_name == "Nested"
     assert config.email.subjects.user_verify == "Welcome to {app_name}"
     assert config.frontend is not None and config.frontend.source_dir == "web"
+
+
+# -------------------- #600: prod jwt_secret strip-aware floor --------------------
+
+
+def test_prod_refuses_whitespace_only_32_char_jwt_secret(tmp_path: Path) -> None:
+    """#600: ``" " * 32`` passed the pure-length check from #578 (``len`` is
+    32) but has zero entropy. The strip-aware floor catches it.
+    """
+    from parbaked.exceptions import ParbakedConfigError
+
+    with pytest.raises(ParbakedConfigError) as exc:
+        ParbakedConfig(env="production", jwt_secret=" " * 32)
+    msg = str(exc.value)
+    assert "jwt_secret" in msg
+    assert "production" in msg.lower()
+
+
+def test_prod_refuses_tab_only_32_char_jwt_secret(tmp_path: Path) -> None:
+    """Same vector with ``\\t`` instead of space — ``.strip()`` removes
+    both, so both must trip the floor.
+    """
+    from parbaked.exceptions import ParbakedConfigError
+
+    with pytest.raises(ParbakedConfigError):
+        ParbakedConfig(env="production", jwt_secret="\t" * 32)
+
+
+def test_prod_refuses_mixed_whitespace_32_char_jwt_secret(tmp_path: Path) -> None:
+    """Mixed whitespace strips to empty just the same."""
+    from parbaked.exceptions import ParbakedConfigError
+
+    with pytest.raises(ParbakedConfigError):
+        ParbakedConfig(env="production", jwt_secret="  \t " * 8)
+
+
+def test_prod_accepts_padded_secret_that_strips_to_32_plus(tmp_path: Path) -> None:
+    """Surrounding whitespace on an otherwise-strong secret should NOT
+    trip the gate — operator copy-paste from a password manager
+    frequently grabs a trailing space. ``"x"*32 + " "`` has 32 real
+    chars after strip and must pass.
+    """
+    secret = ("x" * 32) + "  "
+    config = ParbakedConfig(env="production", jwt_secret=secret)
+    assert config.jwt_secret == secret
+
+
+# -------------------- #604: app_name Unicode format / control rejection --------------------
+
+
+def test_app_name_with_rtl_override_rejected(tmp_path: Path) -> None:
+    """U+202E ``RIGHT-TO-LEFT OVERRIDE`` is the classic display-spoofing
+    char — flips visual rendering so ``"safe\\u202etxt.exe"`` displays
+    as ``"safeexe.txt"``. Category ``Cf`` (format).
+    """
+    with pytest.raises(ValidationError) as exc:
+        ParbakedConfig(app_name="hello‮world")
+    assert "app_name" in str(exc.value)
+
+
+def test_app_name_with_ltr_override_rejected(tmp_path: Path) -> None:
+    """U+202D ``LEFT-TO-RIGHT OVERRIDE`` — mirror of U+202E. Also ``Cf``."""
+    with pytest.raises(ValidationError):
+        ParbakedConfig(app_name="hello‭world")
+
+
+def test_app_name_with_zero_width_space_rejected(tmp_path: Path) -> None:
+    """U+200B ``ZERO WIDTH SPACE`` — invisible char that defeats
+    string-equal checks downstream. Category ``Cf``.
+    """
+    with pytest.raises(ValidationError) as exc:
+        ParbakedConfig(app_name="hello​world")
+    assert "app_name" in str(exc.value)
+
+
+def test_app_name_with_zero_width_joiner_rejected(tmp_path: Path) -> None:
+    """U+200D ``ZERO WIDTH JOINER`` — same family. ``Cf``."""
+    with pytest.raises(ValidationError):
+        ParbakedConfig(app_name="hello‍world")
+
+
+def test_app_name_with_zero_width_non_joiner_rejected(tmp_path: Path) -> None:
+    """U+200C ``ZERO WIDTH NON-JOINER`` — ``Cf``."""
+    with pytest.raises(ValidationError):
+        ParbakedConfig(app_name="hello‌world")
+
+
+def test_app_name_with_bom_rejected(tmp_path: Path) -> None:
+    """U+FEFF ``ZERO WIDTH NO-BREAK SPACE`` (BOM). Category ``Cf``."""
+    with pytest.raises(ValidationError):
+        ParbakedConfig(app_name="hello﻿world")
+
+
+def test_app_name_with_null_byte_rejected(tmp_path: Path) -> None:
+    """U+0000 ``NULL`` — category ``Cc`` (control). Not previously
+    covered by the CRLF check.
+    """
+    with pytest.raises(ValidationError):
+        ParbakedConfig(app_name="hello\x00world")
+
+
+def test_app_name_with_bell_rejected(tmp_path: Path) -> None:
+    """U+0007 ``BELL`` — category ``Cc``. CRLF check missed every
+    sub-``\\x20`` control char except ``\\r``/``\\n``; #604 closes that.
+    """
+    with pytest.raises(ValidationError):
+        ParbakedConfig(app_name="hello\x07world")
+
+
+def test_app_name_accents_still_accepted(tmp_path: Path) -> None:
+    """Category ``Cf``/``Cc`` is precisely the wrong set to reject for
+    accent-bearing names — ``é`` is ``Ll`` (lowercase letter), the
+    combining accent is ``Mn`` (non-spacing mark). Neither bucket
+    intersects the rejection set.
+    """
+    config = ParbakedConfig(app_name="Café Münster")
+    assert config.app_name == "Café Münster"
+
+
+def test_app_name_emoji_still_accepted(tmp_path: Path) -> None:
+    """Emoji live in ``So`` (other symbol). #604's category set
+    deliberately excludes symbols so consumer apps can pick playful
+    names.
+    """
+    config = ParbakedConfig(app_name="My App \U0001f680")
+    assert config.app_name == "My App \U0001f680"
+
+
+def test_app_name_punctuation_still_accepted(tmp_path: Path) -> None:
+    """Curly quotes / em dashes etc. live in ``Pi``/``Pf``/``Pd``,
+    not ``Cf``/``Cc``.
+    """
+    config = ParbakedConfig(app_name="Bob’s Diner — NYC")
+    assert config.app_name == "Bob’s Diner — NYC"
+
+
+# -------------------- #605: email-field cross-reference docstrings --------------------
+
+
+def test_signup_response_email_sent_docstring_points_to_email_delivered() -> None:
+    """#605: ``SignupResponse.email_sent`` description must explicitly
+    name the honest counterpart so a developer reading either field's
+    OpenAPI metadata sees the asymmetry one click away.
+    """
+    from parbaked.auth.router import SignupResponse
+
+    field = SignupResponse.model_fields["email_sent"]
+    desc = field.description or ""
+    assert "email_delivered" in desc
+    assert "anti-enum" in desc.lower() or "anti-enumeration" in desc.lower()
+
+
+def test_change_email_response_email_delivered_docstring_points_to_email_sent() -> None:
+    """#605: ``ChangeEmailResponse.email_delivered`` description must
+    explicitly name the deliberately-opaque counterpart on the
+    unauthenticated signup path.
+    """
+    from parbaked.auth.router import ChangeEmailResponse
+
+    field = ChangeEmailResponse.model_fields["email_delivered"]
+    desc = field.description or ""
+    assert "email_sent" in desc
+    # Either word is acceptable — both convey the design intent.
+    assert "authenticated" in desc.lower() or "anti-enum" in desc.lower()
