@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from parbaked import ParbakedConfig
 
@@ -234,6 +235,170 @@ def test_unknown_env_var_is_still_ignored(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("PARBAKED_DEPLOY_BUILD_ID", "abc123")
     config = ParbakedConfig()
     assert config.app_name == "My App"  # untouched default
+
+
+# -------------------- #578: production jwt_secret entropy floor --------------------
+
+
+def test_prod_refuses_short_jwt_secret(tmp_path: Path) -> None:
+    """#578: ``PARBAKED_ENV=production`` + explicit ``jwt_secret`` < 32 chars
+    raises ``ParbakedConfigError``. Auto-generated dev secrets use 43 chars
+    of base64url so they clear the floor; the trip-wire only catches
+    operators copy-pasting placeholders like ``"secret"`` or ``" "`` into
+    prod TOML / fly secrets.
+    """
+    from parbaked.exceptions import ParbakedConfigError
+
+    with pytest.raises(ParbakedConfigError) as exc:
+        ParbakedConfig(env="production", jwt_secret="x")
+    msg = str(exc.value)
+    assert "jwt_secret" in msg
+    assert "32" in msg
+    assert "production" in msg.lower()
+
+
+def test_prod_refuses_single_space_jwt_secret(tmp_path: Path) -> None:
+    """The motivating case from #578: a single-space jwt_secret in prod.
+    Length-1 trips the floor before any whitespace-stripping happens.
+    """
+    from parbaked.exceptions import ParbakedConfigError
+
+    with pytest.raises(ParbakedConfigError):
+        ParbakedConfig(env="production", jwt_secret=" ")
+
+
+def test_prod_accepts_32_char_jwt_secret(tmp_path: Path) -> None:
+    """Boundary: exactly 32 chars passes — matches ``secrets.token_urlsafe(32)``
+    output length.
+    """
+    config = ParbakedConfig(env="production", jwt_secret="x" * 32)
+    assert config.jwt_secret == "x" * 32
+
+
+def test_dev_allows_short_jwt_secret(tmp_path: Path) -> None:
+    """Gate is production-only. Dev mode (the default) must still accept
+    short or empty secrets — historical auto-gen path + existing test
+    fixtures depend on it.
+    """
+    config = ParbakedConfig(env="development", jwt_secret="short")
+    assert config.jwt_secret == "short"
+
+
+def test_prod_allows_empty_jwt_secret_for_autogen_handoff(tmp_path: Path) -> None:
+    """Empty ``jwt_secret`` in prod is the autogen sentinel — handled by
+    :meth:`Parbaked._enforce_production_safety` with a more actionable
+    error pointing at fly secrets. The config validator must NOT
+    double-fire here, or the Parbaked-level message gets shadowed.
+    """
+    config = ParbakedConfig(env="production", jwt_secret="")
+    assert config.jwt_secret == ""
+
+
+# -------------------- #582: jwt_expiry_days bounds --------------------
+
+
+def test_jwt_expiry_zero_rejected(tmp_path: Path) -> None:
+    """#582: ``jwt_expiry_days=0`` issues already-expired tokens; refused
+    at config load.
+    """
+    with pytest.raises(Exception) as exc:
+        ParbakedConfig(jwt_expiry_days=0)
+    # Pydantic v2 ValidationError mentions the field name.
+    assert "jwt_expiry_days" in str(exc.value)
+
+
+def test_jwt_expiry_negative_rejected(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError):
+        ParbakedConfig(jwt_expiry_days=-1)
+
+
+def test_jwt_expiry_one_accepted(tmp_path: Path) -> None:
+    """Lower bound is inclusive — 1 day is the shortest sensible session."""
+    config = ParbakedConfig(jwt_expiry_days=1)
+    assert config.jwt_expiry_days == 1
+
+
+def test_jwt_expiry_3650_accepted(tmp_path: Path) -> None:
+    """Upper bound is inclusive — ~10 years is the documented ceiling."""
+    config = ParbakedConfig(jwt_expiry_days=3650)
+    assert config.jwt_expiry_days == 3650
+
+
+def test_jwt_expiry_above_ceiling_rejected(tmp_path: Path) -> None:
+    """4000 days > 3650 → refused. Catches the "huge value" arm of #582."""
+    with pytest.raises(Exception) as exc:
+        ParbakedConfig(jwt_expiry_days=4000)
+    assert "jwt_expiry_days" in str(exc.value)
+
+
+# -------------------- #583: app_name shape --------------------
+
+
+def test_app_name_empty_rejected(tmp_path: Path) -> None:
+    """#583: empty ``app_name`` produces ``" <addr@example.com>"`` which
+    some providers' anti-spam pipelines silently drop.
+    """
+    with pytest.raises(Exception) as exc:
+        ParbakedConfig(app_name="")
+    assert "app_name" in str(exc.value)
+
+
+def test_app_name_whitespace_only_rejected(tmp_path: Path) -> None:
+    with pytest.raises(Exception) as exc:
+        ParbakedConfig(app_name="   ")
+    assert "app_name" in str(exc.value)
+
+
+def test_app_name_with_newline_rejected(tmp_path: Path) -> None:
+    """CRLF in a header field is a textbook header-injection vector."""
+    with pytest.raises(Exception) as exc:
+        ParbakedConfig(app_name="x\nspoof")
+    assert "app_name" in str(exc.value)
+
+
+def test_app_name_with_cr_rejected(tmp_path: Path) -> None:
+    with pytest.raises(Exception) as exc:
+        ParbakedConfig(app_name="x\rspoof")
+    assert "app_name" in str(exc.value)
+
+
+def test_app_name_with_angle_bracket_rejected(tmp_path: Path) -> None:
+    """``<`` / ``>`` delimit the address inside the From: header. Embedding
+    one in the display name produces a malformed header AND was the
+    historical admin-dashboard XSS vector (#583 + the test_xss_regression
+    suite's old defence-in-depth case).
+    """
+    with pytest.raises(ValidationError) as exc:
+        ParbakedConfig(app_name="hello<world")
+    assert "app_name" in str(exc.value)
+    with pytest.raises(ValidationError):
+        ParbakedConfig(app_name="hello>world")
+
+
+def test_app_name_too_long_rejected(tmp_path: Path) -> None:
+    """80-char cap via ``Field(max_length=80)`` — longer values risk
+    wrapping into a multi-line header on some transports.
+    """
+    with pytest.raises(Exception) as exc:
+        ParbakedConfig(app_name="x" * 81)
+    assert "app_name" in str(exc.value)
+
+
+def test_app_name_valid_single_char_accepted(tmp_path: Path) -> None:
+    """One non-whitespace char is the minimum; mirrors test fixtures
+    across the suite (e.g. ``app_name="x"`` in test_frontend.py).
+    """
+    config = ParbakedConfig(app_name="x")
+    assert config.app_name == "x"
+
+
+def test_app_name_with_ampersand_still_accepted(tmp_path: Path) -> None:
+    """``&`` is legitimate punctuation ("Foo & Bar Inc.") — HTML-escaped
+    at render time. Reject only the characters that break the email
+    header, not every special character.
+    """
+    config = ParbakedConfig(app_name="Foo & Bar")
+    assert config.app_name == "Foo & Bar"
 
 
 def test_nested_toml_blocks_still_load(tmp_path: Path) -> None:

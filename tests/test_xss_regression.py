@@ -27,10 +27,15 @@ def setup(tmp_path: Path):
     from parbaked import ParbakedConfig
 
     buf = StringIO()
+    # ``app_name`` used to carry ``_INJECTION`` here as a defence-in-depth
+    # check, but #583 now rejects ``<``/``>`` in ``app_name`` at config
+    # load time — the validator IS the protection for the admin-controlled
+    # branding field. The unauthenticated ``user.name`` vector below is
+    # still the real XSS surface and is what these regressions guard.
     config = ParbakedConfig(
         admin_email="admin@example.com",
         app_url="http://testserver",
-        app_name=_INJECTION,  # admin-controlled but worth testing too
+        app_name="Safe App",
         jwt_secret="x" * 32,
         approval_token_secret="x" * 32,
     )
@@ -72,12 +77,23 @@ def test_admin_dashboard_escapes_user_name(setup) -> None:
     # Note: the unverified count is shown in the header but no individual name.
 
 
-def test_admin_dashboard_escapes_app_name(setup) -> None:
-    client = setup
-    body = client.get("/auth/admin").text
-    # app_name was set to the injection payload — must be escaped in the dashboard
-    assert "<script>alert" not in body
-    assert "&lt;script&gt;" in body
+def test_admin_dashboard_app_name_injection_refused_at_config_load() -> None:
+    """#583: ``app_name`` containing ``<`` / ``>`` is refused at config
+    load time (would produce a malformed email From: header AND was the
+    historical admin-dashboard XSS surface). The validator IS the
+    protection — the dashboard escapes ``app_name`` defensively anyway,
+    but the path can no longer be reached through a normal ``ParbakedConfig``
+    construction.
+    """
+    from parbaked import ParbakedConfig
+
+    with pytest.raises(Exception) as exc:
+        ParbakedConfig(app_name=_INJECTION)
+    msg = str(exc.value)
+    assert "app_name" in msg
+    # The validator names < / > explicitly so the operator knows which
+    # character tripped the guard.
+    assert "<" in msg or ">" in msg or "header" in msg.lower()
 
 
 def test_admin_dashboard_pending_row_escapes_user_name(setup, tmp_path: Path) -> None:
