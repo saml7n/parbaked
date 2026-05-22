@@ -756,6 +756,35 @@ This is the **only** thing you should import:
 
 The `Parbaked` class at `parbaked.app.Parbaked` still exists but is no longer part of the public surface; new code should use `create_app()` instead.
 
+## MCP tool surface
+
+The canonical list of MCP tools the `parbaked mcp` server registers. Names here are the registered tool names (no `tool_` prefix — that prefix is internal to the Python function names in `src/parbaked/mcp/server.py`). This table is the **authoritative spec**: an agent reading this list can rely on every name being callable on a running `parbaked mcp` server. Drift between this table and the registered surface fails [`tests/test_mcp_tool_spec.py`](tests/test_mcp_tool_spec.py).
+
+| Tool | Purpose |
+|---|---|
+| `scaffold` | Scaffold a new parbaked project |
+| `add_route` | Generate a `routes/*.py` file with an empty handler |
+| `add_model` | Append a SQLModel table to `models.py` |
+| `dev` | Start the local dev server in the background; returns the URL |
+| `status` | Single-screen project state — app config, email mode, deploy status, migration version, secret names (never values) |
+| `users_list` | Every parbaked user as structured JSON |
+| `users_show` | Look up a single user by email |
+| `users_approve` | Approve a pending user by email |
+| `users_reject` | Reject a user by email (symmetric to `users_approve`) |
+| `users_issue_reset` | Mint a one-shot password-reset URL for a user |
+| `admin_signin` | Mint a one-shot admin sign-in URL — break-glass recovery |
+| `admin_bearer` | Mint an admin Bearer token for `/admin/api/*` — canonical programmatic-admin handshake |
+| `eject` | Run `parbaked eject` — produce a self-contained off-boarding export |
+| `email_setup_status` | Report current email transport mode |
+| `deploy_status` | Whether the project has been deployed to fly.io |
+| `deploy` | Redeploy to fly.io (requires prior `parbaked init`) |
+| `jobs_list` | Every row of the durable job queue (`_parbaked_jobs`) as structured JSON |
+| `jobs_retry` | Reset a terminal-status job back to `pending` with a fresh attempt budget |
+| `jobs_cancel` | Mark a `pending` job as `cancelled` so the worker skips it |
+| `jobs_purge` | Delete terminal-status rows whose `completed_at` is older than the cutoff |
+
+CLI commands without a current MCP surface (intentionally — not every CLI verb belongs in the agent toolbox): `parbaked init` (scaffolding ceremony), `parbaked admin migrate` (run automatically on app boot), `parbaked email setup` / `email test` (interactive Resend wizard), `parbaked tunnel` (cloudflared subprocess), `parbaked version` (read `parbaked.__version__` directly).
+
 ## Testing-only surface (stable but not public)
 
 The following are **stable for tests** but **not** part of the application public API. Application code should use `create_app()` and the public surface above; reach for these only from test setup or internal CLI plumbing. The importable symbols (rows 1–2 of the table below) are listed in `parbaked.__test_api__` for discoverability; row 3 is a behaviour pattern, not a re-exported symbol, so it isn't in the tuple. We won't break any of them without a CHANGELOG note.

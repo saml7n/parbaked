@@ -11,7 +11,22 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Added
 
+- **Authoritative MCP tool surface in [`AGENTS.md`](AGENTS.md#mcp-tool-surface).**
+  Spec-vs-implementation drift caught in the a16 PM verdict: agents
+  reading a non-canonical spec would call tool names that aren't
+  registered. The new section lists every name the live `parbaked mcp`
+  server exposes, plus an explicit note on which CLI verbs do NOT have
+  an MCP surface. Lockstep test in
+  [`tests/test_mcp_tool_spec.py`](tests/test_mcp_tool_spec.py) fails
+  the build the moment the table and `parbaked.mcp.server.TOOLS`
+  disagree in either direction.
+
 ### Changed
+
+- **Spec accurately describes shipped MCP tools.** The AGENTS.md spec
+  now documents the actual 20 registered tools rather than aspirational
+  names — pairs with the new lockstep test so the spec can't drift
+  again silently.
 
 ### Security
 
