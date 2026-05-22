@@ -38,6 +38,7 @@ from parbaked.auth.tokens import (
     InvalidVerifyToken,
     _fresh_approval_decision_nonce,
     _fresh_email_change_nonce,
+    _is_valid_email_shape,
     create_admin_signin_token,
     create_approval_token,
     create_email_change_token,
@@ -1369,6 +1370,25 @@ def complete_email_change(
             extra={"reason": "superseded"},
         )
         return EmailChangeCompleteOutcome.superseded, user
+
+    # Defense-in-depth shape revalidation (#651). ``verify_email_change_token``
+    # already rejects malformed ``new_email`` claims via the same
+    # ``EmailStr`` validator the request model uses, but we re-check here
+    # before mutating the user row — same belt-and-braces pattern as the
+    # per-user nonce check above. Any future refactor that loosens
+    # ``verify_email_change_token`` (or any direct caller that constructs
+    # a claims dict and skips the token verify entirely) can't write a
+    # malformed string to ``user.email``.
+    if not _is_valid_email_shape(claimed_new_email):
+        log_event(
+            "user.email_change.fail",
+            user_id=str(user.id),
+            email=user.email,
+            ip=ip,
+            success=False,
+            extra={"reason": "invalid_new_email_claim"},
+        )
+        return EmailChangeCompleteOutcome.invalid_token, user
 
     normalised_new = claimed_new_email.lower()
 

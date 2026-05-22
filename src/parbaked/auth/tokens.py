@@ -34,10 +34,25 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 import jwt
+from pydantic import EmailStr, TypeAdapter, ValidationError
 from sqlalchemy import text
 from sqlmodel import Session
 
 from parbaked.config import ParbakedConfig
+
+# Same email validator the request models (SignupRequest, ChangeEmailRequest,
+# etc.) use at the HTTP boundary. Reused here on the verify side as defense-
+# in-depth (#651): even though the mint side type-checks ``new_email`` via
+# the ChangeEmailRequest pydantic model, a token forged via a leaked secret
+# or hand-rolled in a Python REPL by an operator could carry a malformed
+# ``new_email`` claim. The verify path independently re-validates the shape
+# so a successfully-signed-but-malformed token can't mutate ``user.email``
+# to garbage. Same pattern as the per-user nonce defense from #542 — the
+# mint side validates AND the verify side independently re-validates.
+_EMAIL_VALIDATOR = TypeAdapter(EmailStr)
+# RFC 5321 / parbaked policy cap; mirrors the ``Field(max_length=254)`` on
+# every ``email`` / ``new_email`` request-model field.
+_EMAIL_MAX_LENGTH = 254
 
 ApprovalAction = Literal["approve", "reject"]
 _AUDIENCE = "parbaked-approval"
@@ -489,6 +504,24 @@ def verify_password_reset_token(
         raise InvalidPasswordResetToken("Missing or malformed subject") from exc
 
 
+def _is_valid_email_shape(value: str) -> bool:
+    """Return True iff ``value`` parses cleanly as an ``EmailStr`` and is <= 254 chars.
+
+    Used by :func:`verify_email_change_token` as defense-in-depth (#651):
+    even though :class:`parbaked.auth.router.ChangeEmailRequest` validates
+    ``new_email`` at the HTTP boundary, the verify side independently re-
+    validates so a forged-or-hand-minted token with a malformed
+    ``new_email`` claim can't slip through to the user-row mutation.
+    """
+    if len(value) > _EMAIL_MAX_LENGTH:
+        return False
+    try:
+        _EMAIL_VALIDATOR.validate_python(value)
+    except ValidationError:
+        return False
+    return True
+
+
 def _fresh_email_change_nonce() -> str:
     """Cryptographically random nonce for the per-user email-change nonce (#542).
 
@@ -567,6 +600,16 @@ def verify_email_change_token(
     so a forged token without the claim can't slip past the service-
     layer compare (the same hard-fail rule
     :func:`verify_admin_signin_token` uses for its nonce claim).
+
+    The ``new_email`` claim is independently re-validated against the
+    same ``pydantic.EmailStr`` validator the request model uses (#651).
+    A token forged with a leaked secret — or hand-rolled by an operator
+    in a Python REPL — could carry a successfully-signed-but-malformed
+    ``new_email`` like ``"not-an-email"`` or ``""``. Without this hard-
+    reject the service layer would write the malformed string straight
+    into ``user.email``. Defense-in-depth mirrors the per-user nonce
+    pattern from #542: the mint side validates AND the verify side
+    independently re-validates.
     """
     secret = config.effective_approval_secret()
     try:
@@ -580,6 +623,16 @@ def verify_email_change_token(
     new_email = payload.get("new_email")
     if not isinstance(new_email, str) or not new_email:
         raise InvalidEmailChangeToken("Missing or malformed new_email claim")
+    # Defense-in-depth shape revalidation (#651). The mint side type-checks
+    # ``new_email`` against ``EmailStr`` via ``ChangeEmailRequest``, but a
+    # token forged with a leaked secret — or hand-rolled in a REPL by an
+    # operator wiring up scripted changes — could carry a successfully-
+    # signed-but-malformed claim like ``"not-an-email"``. Without this
+    # check, the service layer would happily write that string to
+    # ``user.email``. Hard-reject (don't sanitize) so the entire verify
+    # fails rather than silently mutating to a "cleaned" value.
+    if not _is_valid_email_shape(new_email):
+        raise InvalidEmailChangeToken("new_email claim invalid")
     nonce = payload.get("nonce")
     if not isinstance(nonce, str) or not nonce:
         # Pre-#542 tokens won't carry the claim; absence is a hard fail
