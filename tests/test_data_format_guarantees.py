@@ -110,11 +110,11 @@ def test_password_hash_matches_documented_format() -> None:
 
 
 def test_session_jwt_matches_documented_claims() -> None:
-    """Docs commit to RFC 7519 JWT, HS256, with ``sub``/``iat``/``exp``
+    """Docs commit to RFC 7519 JWT, HS256, with ``sub``/``iat``/``exp``/``iss``
     claims. Decode-without-verification against a fresh token to pin
     that promise — including the *negative* commitment that no other
-    claims (email, name, audience, …) ride along (#198)."""
-    config = ParbakedConfig(jwt_secret="x" * 32)
+    claims (email, name, audience, …) ride along (#198, #537)."""
+    config = ParbakedConfig(jwt_secret="x" * 32, app_name="My App")
     from uuid import uuid4
 
     user_id = uuid4()
@@ -123,12 +123,14 @@ def test_session_jwt_matches_documented_claims() -> None:
     # Decode without verification first so we can inspect the raw claims.
     payload = jwt.decode(token, options={"verify_signature": False})
     # The claim set is EXACTLY what the docs promise — nothing more.
-    assert set(payload.keys()) == {"sub", "iat", "exp"}, (
+    assert set(payload.keys()) == {"sub", "iat", "exp", "iss"}, (
         f"session JWT claim set drifted from docs/data-format-guarantees.md: "
         f"{sorted(payload.keys())}"
     )
     # sub is the UUID string (docs commitment).
     assert payload["sub"] == str(user_id)
+    # iss is the per-deployment binding (docs commitment, #537).
+    assert payload["iss"] == "parbaked:My App"
 
     # Verified decode via parbaked's own helper roundtrips.
     decoded = decode_jwt(token, config)

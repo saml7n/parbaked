@@ -214,6 +214,57 @@ def test_verify_and_approval_tokens_share_the_documented_ttl_knob() -> None:
     assert approval_ttl == 11 * 3600
 
 
+def test_session_jwt_carries_per_deployment_issuer() -> None:
+    """Session JWTs MUST be issuer-bound to ``parbaked:{app_name}`` (#537).
+
+    Mint a token under ``app_name="foo"`` and decode it under the same
+    config: it round-trips and the verified ``iss`` claim matches the
+    deployment string. This pins the contract documented in
+    ``docs/data-format-guarantees.md``.
+    """
+    from parbaked.auth.jwt import create_jwt, decode_jwt
+
+    cfg = _cfg(app_name="foo")
+    token = create_jwt(uuid4(), cfg)
+    payload = decode_jwt(token, cfg)
+    assert payload["iss"] == "parbaked:foo"
+
+
+def test_session_jwt_minted_by_other_deployment_is_rejected() -> None:
+    """Cross-app token confusion: a JWT minted by App A's config must NOT
+    verify under App B's config, even when the HMAC secret is shared
+    (#537). Pre-fix, ``decode_jwt`` happily returned the payload because
+    no ``iss`` claim was checked.
+    """
+    from parbaked.auth.jwt import InvalidTokenError, create_jwt, decode_jwt
+
+    shared_secret = "shared-jwt-secret-at-least-32-bytes-long-aaa"
+    cfg_a = _cfg(app_name="App A", jwt_secret=shared_secret)
+    cfg_b = _cfg(app_name="App B", jwt_secret=shared_secret)
+
+    token = create_jwt(uuid4(), cfg_a)
+    # Same secret → signature would verify. Issuer mismatch is what blocks.
+    with pytest.raises(InvalidTokenError):
+        decode_jwt(token, cfg_b)
+
+
+def test_session_jwt_without_iss_claim_is_rejected() -> None:
+    """A legacy/forged token missing the ``iss`` claim is refused (#537).
+
+    PyJWT's ``issuer=`` option also rejects tokens with no ``iss`` at all,
+    so pre-upgrade session tokens won't decode against a fixed deployment —
+    documented in the CHANGELOG as a re-login requirement.
+    """
+    import jwt as pyjwt
+
+    from parbaked.auth.jwt import InvalidTokenError, decode_jwt
+
+    cfg = _cfg(app_name="foo")
+    legacy = pyjwt.encode({"sub": str(uuid4())}, cfg.jwt_secret, algorithm="HS256")
+    with pytest.raises(InvalidTokenError):
+        decode_jwt(legacy, cfg)
+
+
 def test_resolve_secret_caches_ephemeral_value() -> None:
     """When no ``jwt_secret`` is configured, ``_resolve_secret`` mints one
     and reuses it for the lifetime of the process — otherwise every JWT

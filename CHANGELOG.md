@@ -56,6 +56,19 @@ promises a CHANGELOG migration recipe for every breaking change.
   every peer in-flight token. Mirrors the per-admin signin-nonce
   pattern from #205, but per-user. Returns 400 "this email-change link
   has been superseded by a newer request" on the rejected click.
+- **Session JWTs are now bound to the deployment via an `iss` claim**
+  (#537). Pre-fix, `create_jwt` minted tokens with only `{sub, iat,
+  exp}` and `decode_jwt` skipped issuer validation — two deployments
+  that accidentally shared `PARBAKED_JWT_SECRET` would silently accept
+  each other's session tokens (cross-app token confusion). Tokens now
+  carry `iss="parbaked:{app_name}"` and `decode_jwt` rejects any
+  mismatch. Scoped tokens (verify / approval / password-reset /
+  email-change / admin-signin / admin-session) were already audience-
+  bound (`aud`) and are unaffected. **Note:** pre-upgrade session JWTs
+  have no `iss` claim and will fail decode after the upgrade — users
+  with outstanding sessions will need to log in again. The documented
+  claim set in `docs/data-format-guarantees.md` (#198) is widened
+  from `{sub, iat, exp}` to `{sub, iat, exp, iss}`.
 
 ### Fixed
 
