@@ -688,7 +688,19 @@ _PARBAKED_OWNED_TABLES = frozenset({
 #: (an in-app admin dashboard distinct from parbaked's) is a
 #: legitimate client-side path and must still fall back to
 #: ``index.html`` — narrowing to ``/admin/api/`` keeps that working.
-_BACKEND_PREFIXES = ("/auth/", "/api/", "/webhooks/", "/admin/api/")
+_BACKEND_PREFIXES = (
+    "/auth/",
+    "/api/",
+    "/webhooks/",
+    "/admin/api/",
+    # FastAPI auto-doc subpaths (#671): /docs/foo, /redoc/x,
+    # /openapi.json/x — any subpath under these MUST NOT fall to the
+    # SPA. The bare forms are in _BACKEND_EXACT (#664); the prefix
+    # tuple here catches subpaths the same way /auth/* is handled.
+    "/docs/",
+    "/redoc/",
+    "/openapi.json/",
+)
 
 #: Exact-match backend paths the SPA fallback must refuse alongside the
 #: prefix set above. ``/health`` is parbaked-owned and the route resolves

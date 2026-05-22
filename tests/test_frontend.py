@@ -1100,6 +1100,20 @@ def test_redoc_trailing_slash_returns_json_not_html_spa(tmp_path: Path) -> None:
         )
 
 
+def test_docs_subpath_not_spa(tmp_path: Path) -> None:
+    """#671: /docs/foo /redoc/x /openapi.json/x subpaths must NOT fall
+    to SPA. The exact-trailing-slash case is #664; subpaths are the
+    broader-scope extension."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    for path in ("/docs/foo", "/redoc/x", "/openapi.json/x"):
+        r = client.get(path)
+        assert "SPA root" not in r.text, (
+            f"{path} returned SPA HTML (status {r.status_code}, "
+            f"body[:80]={r.text[:80]!r})"
+        )
+
+
 def test_path_looks_like_static_asset_helper(tmp_path: Path) -> None:
     """Pin the helper's decision table — easier to grep than reading
     the integration tests above and the cheapest regression net for
