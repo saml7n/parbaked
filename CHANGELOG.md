@@ -59,6 +59,28 @@ promises a CHANGELOG migration recipe for every breaking change.
   user-row mutation) returns the standard `invalid_token` outcome on
   shape failure. Tests cover the malformed / empty / valid-shape forged-
   token cases.
+- **`/auth/verify` replay no longer discloses the bound email** (#653,
+  LOW, defense-in-depth). Pre-fix, the already-verified branch
+  rendered ``{user.email} is already verified — awaiting approval.``
+  so anyone holding a leaked or shared verify URL after the legit
+  click could re-fetch it and learn the email + registration status.
+  ``invalid_token`` / ``user_not_found`` / ``already_verified`` now
+  collapse to a single opaque 400 page ("Verification link has
+  already been used or is invalid.") that's byte-identical across
+  the three branches — no email, no enumeration. Only the first-click
+  ``verified`` branch reveals identity, and only because that path is
+  the legitimate user's own browser rendering their own success page.
+- **`POST /auth/me/email` duplicate-target returns opaque 202**
+  (#654, LOW, defense-in-depth). Pre-fix, an authenticated user could
+  probe arbitrary addresses by checking 409 (taken) vs 202 (fresh) on
+  the change-email endpoint. The conflict branch now returns the same
+  202 + ``verify_sent`` response shape as a fresh request, with no
+  verify-email actually dispatched to the conflict target. The
+  unique-email DB constraint at verify-click time + the
+  ``conflict_race`` branch in ``complete_email_change`` remain the
+  actual gate — a verify click against a taken address can never swap
+  the row. 409 is now reserved exclusively for the operational
+  ``email_disabled`` branch (#305, dashboard-only mode).
 - **`tool_add_model` annotation-length cap + `fields=None` guard**
   (#642). DoS-priority: pre-fix, a multi-MB nested annotation string
   (e.g. deeply nested generics) blew Python's recursion limit inside

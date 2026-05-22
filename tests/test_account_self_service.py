@@ -605,7 +605,18 @@ def test_change_email_password_reset_invalidates_outstanding_link(setup) -> None
     assert "Link invalid or expired" in r.text
 
 
-def test_change_email_conflict_returns_409(setup) -> None:
+def test_change_email_conflict_returns_opaque_202(setup) -> None:
+    """#654: the duplicate-email branch returns the same 202 +
+    ``verify_sent`` shape as a fresh request so an authenticated user
+    can't probe whether an arbitrary address is registered. The
+    unique-email DB constraint + the ``conflict_race`` branch inside
+    ``complete_email_change`` remain the actual gate — a verify click
+    against a taken address can never swap the row.
+
+    Also asserts that NO verify-email is dispatched to the conflict
+    target (we don't want to spam the other user about a stranger's
+    change request).
+    """
     client, buf, pb, _ = setup
     _, alice_jwt = _sign_up_and_get_token(
         client, buf, pb, "alice@example.com", "originalpassword"
@@ -615,12 +626,23 @@ def test_change_email_conflict_returns_409(setup) -> None:
         client, buf, pb, "bob@example.com", "originalpassword"
     )
 
+    # Snapshot the email buffer so we can assert no verify-email was
+    # dispatched to bob@ on the conflict path.
+    buf.truncate(0)
+    buf.seek(0)
+
     r = client.post(
         "/auth/me/email",
         json={"new_email": "bob@example.com"},
         headers={"Authorization": f"Bearer {alice_jwt}"},
     )
-    assert r.status_code == 409, r.text
+    assert r.status_code == 202, r.text
+    body = r.json()
+    assert body["status"] == "verify_sent"
+    assert body["new_email"] == "bob@example.com"
+
+    # No verify-email mints to bob@: the conflict path is silent.
+    assert "auth/me/email/verify/" not in buf.getvalue(), buf.getvalue()
 
 
 def test_change_email_same_address_returns_400(setup) -> None:
