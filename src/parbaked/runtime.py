@@ -688,7 +688,19 @@ _PARBAKED_OWNED_TABLES = frozenset({
 #: (an in-app admin dashboard distinct from parbaked's) is a
 #: legitimate client-side path and must still fall back to
 #: ``index.html`` — narrowing to ``/admin/api/`` keeps that working.
-_BACKEND_PREFIXES = ("/auth/", "/api/", "/webhooks/", "/admin/api/")
+_BACKEND_PREFIXES = (
+    "/auth/",
+    "/api/",
+    "/webhooks/",
+    "/admin/api/",
+    # FastAPI auto-doc subpaths (#671): /docs/foo, /redoc/x,
+    # /openapi.json/x — any subpath under these MUST NOT fall to the
+    # SPA. The bare forms are in _BACKEND_EXACT (#664); the prefix
+    # tuple here catches subpaths the same way /auth/* is handled.
+    "/docs/",
+    "/redoc/",
+    "/openapi.json/",
+)
 
 #: Exact-match backend paths the SPA fallback must refuse alongside the
 #: prefix set above. ``/health`` is parbaked-owned and the route resolves
@@ -707,8 +719,31 @@ _BACKEND_PREFIXES = ("/auth/", "/api/", "/webhooks/", "/admin/api/")
 #: the gap on #548. Lookalikes like ``/apidocs`` / ``/authentic`` /
 #: ``/admin/apicalypse`` are NOT matched because they're neither
 #: exact-equal nor under the trailing-slash prefix.
+#:
+#: ``/openapi.json``, ``/docs``, ``/redoc``, and ``/docs/oauth2-redirect``
+#: are FastAPI-owned (mounted by ``FastAPI(...)`` itself, see #220
+#: for the prod-disable gating). #650's trailing-slash strip
+#: normalises ``/openapi.json/`` to ``/openapi.json`` and so on, but
+#: that only helps if the bare form is in this exact set. ``/docs/``
+#: + ``/redoc/`` (and any other FastAPI auto-doc trailing-slash form)
+#: were leaking the SPA shell to JSON consumers — same family as
+#: #650, missed because the doc paths weren't on this list (#664).
+#: ``/openapi.json`` was incidentally covered by the static-asset
+#: gate (``.json`` extension shortcut) before but is named here
+#: explicitly now so the ``/openapi.json/`` trailing-slash form
+#: routes through the same normaliser as the rest.
 _BACKEND_EXACT = frozenset(
-    {"/health", "/auth", "/api", "/webhooks", "/admin/api"}
+    {
+        "/health",
+        "/auth",
+        "/api",
+        "/webhooks",
+        "/admin/api",
+        "/openapi.json",
+        "/docs",
+        "/docs/oauth2-redirect",
+        "/redoc",
+    }
 )
 
 
