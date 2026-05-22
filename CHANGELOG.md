@@ -30,6 +30,20 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+- **SPA fallback normalises trailing slash on backend-reserved paths**
+  (#650). Pre-fix, `GET /health/` (trailing slash) returned 200 +
+  `index.html` to monitoring scrapers using the default `Accept: */*`
+  (curl, requests, wget). The `_path_is_backend_reserved` helper only
+  recognised `/health` exactly, so the trailing-slash form fell through
+  the SPA-fallback gate and silently corrupted JSON consumers that
+  parsed the response as JSON. Same JSON-consumer corruption family as
+  #331 / #532 / #548 / #576; a13's #618 added a framework-level POST
+  trailing-slash alias, but GET stayed shadowed for backend-owned
+  routes. The fix strips a single trailing `/` during normalisation
+  (with a `len > 1` guard so the SPA's own `/` entry point is left
+  alone), so `/health/`, `/auth/login/`, `/admin/api/users/`, and
+  related forms now match `_BACKEND_EXACT` / `_BACKEND_PREFIXES` and
+  the backend's JSON 404 propagates instead of the SPA shell.
 - **`tool_add_model` annotation-length cap + `fields=None` guard**
   (#642). DoS-priority: pre-fix, a multi-MB nested annotation string
   (e.g. deeply nested generics) blew Python's recursion limit inside

@@ -1036,6 +1036,17 @@ def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
             an HTML 200. The normalisation is local to this check —
             we don't mutate ``scope["path"]`` because other consumers
             (logging, routing) want the raw form.
+
+            Trailing slash is also collapsed (#650): monitoring
+            scrapers hitting ``GET /health/`` (curl/requests/wget with
+            default ``Accept: */*``) used to fall through to the SPA
+            and receive 200 HTML. ``/openapi.json/`` and
+            ``/admin/api/users/`` had the same shape. a13's #618 added
+            a framework-level POST trailing-slash alias but GET stayed
+            shadowed. Strip a single trailing ``/`` so ``/health/``
+            normalises to ``/health`` and the backend handler runs.
+            Guard ``len > 1`` so the root path ``/`` (the SPA's own
+            entry point) is left alone.
             """
             url_path = scope.get("path", "") or ""
             # NUL byte / %00 in the URL is never a legitimate parbaked
@@ -1047,6 +1058,10 @@ def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
             # for the comparison — parbaked-owned paths are lowercase
             # by convention, so ``/Auth/login`` must not bypass.
             url_path = re.sub(r"/+", "/", url_path).lower()
+            # Strip a single trailing ``/`` so ``/health/`` normalises
+            # to ``/health`` (#650). Keep the root ``/`` intact.
+            if len(url_path) > 1 and url_path.endswith("/"):
+                url_path = url_path.rstrip("/")
             if url_path in _BACKEND_EXACT:
                 return True
             return any(url_path.startswith(p) for p in _BACKEND_PREFIXES)
