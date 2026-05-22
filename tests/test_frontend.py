@@ -920,17 +920,24 @@ def test_spa_fallback_refuses_double_slash_bypass(tmp_path: Path) -> None:
 
 def test_spa_fallback_refuses_health_trailing_slash(tmp_path: Path) -> None:
     """``GET /health/`` with default ``Accept: */*`` (curl/requests/wget
-    monitoring scraper) → JSON 404, not 200 + SPA HTML (#650). Pre-fix
-    the SPA fallback caught the trailing-slash form because
+    monitoring scraper) → never the SPA shell (#650 belt-and-braces,
+    #666 fixes the route itself).
+
+    Pre-#650 the SPA fallback caught the trailing-slash form because
     ``_path_is_backend_reserved`` only knew ``/health`` exactly — and
-    monitoring tooling parsing the response as JSON silently broke."""
+    monitoring tooling parsing the response as JSON silently broke.
+    #650/#656 stripped a single trailing slash inside
+    ``_path_is_backend_reserved`` so the backend's 404 propagated
+    instead of being rewritten to HTML.
+
+    #666 generalised the #618 framework-level alias pass to GET, so
+    ``/health/`` now returns 200 + JSON (the health payload). This
+    test no longer pins the status code — the invariant that matters
+    for the SPA-leak family is "not HTML", which #650/#656 keeps as
+    belt-and-braces for any route the alias pass misses."""
     app = _spa_app(tmp_path)
     client = TestClient(app)
     r = client.get("/health/")
-    assert r.status_code != 200, (
-        f"/health/ returned 200 with body {r.text[:200]!r} — "
-        "SPA fallback shadowed the backend route again"
-    )
     assert "SPA root" not in r.text
     assert "text/html" not in r.headers.get("content-type", "").lower()
 
