@@ -11,6 +11,31 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Added
 
+### Changed
+
+### Security
+
+### Fixed
+
+## [1.4.0a17] — 2026-05-22
+
+Seventeenth alpha on the 1.4.0 line. Bundles the a16 FULL-SUITE
+findings (5 stable-blockers + 4 LOW polish + 1 spec-drift):
+
+- **#640 MED-HIGH** — `tool_add_model` AST validator extended for `ast.Constant` + `ast.Subscript` (closed #649 too)
+- **#641 + #642 + #648 MED/HIGH** — MCP envelope contract on `tool_add_route` path-length + `tool_add_model` annotation-size cap + None-guard (DoS protection)
+- **#650 MED** — SPA fallback normalizes trailing slash on backend-reserved paths (JSON-consumer corruption)
+- **#651 MED-HIGH** — `verify_email_change_token` revalidates `new_email` claim shape; `complete_email_change` belt-and-braces (defense-in-depth on forged tokens)
+- **#643 LOW** — `jobs retry|cancel|purge --json` error envelopes to stderr
+- **#644 LOW UX** — `tool_add_route` path-param hint message
+- **#653 LOW** — `/auth/verify` stale-replay opaque message (defense-in-depth on email enumeration)
+- **#654 LOW** — `/auth/me/email` opaque 202 + rate-limit (option c: both surfaces hardened)
+- **Spec-drift reconciliation** — Authoritative MCP tool surface in `AGENTS.md` + lockstep test
+
+After this lands, TESTER re-fires the FULL 11-phase suite once more.
+
+### Added
+
 - **Authoritative MCP tool surface in [`AGENTS.md`](AGENTS.md#mcp-tool-surface).**
   Spec-vs-implementation drift caught in the a16 PM verdict: agents
   reading a non-canonical spec would call tool names that aren't

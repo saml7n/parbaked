@@ -1,6 +1,6 @@
 [project]
 name = "parbaked"
-version = "1.4.0a16"
+version = "1.4.0a17"
 description = "Agent-native FastAPI kernel for invite-only Python apps — MCP scaffold, auth, admin, dev, deploy to fly.io."
 readme = "README.md"
 license = { text = "MIT" }
