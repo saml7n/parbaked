@@ -15,6 +15,24 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+### Fixed
+
+## [1.4.0a11] — 2026-05-22
+
+Eleventh alpha on the 1.4.0 line. Bundles all 8 a10 Phase-7 pen-test
+findings: 3 HIGH carry-over gaps in the a10 hardening sweep (#598
+admin-bearer TTL coercion, #599 SQLAlchemy reserved-name extension,
+#600 jwt_secret `.strip()`), 2 MED (#601 bool/float port reject,
+#602 reserved-path case-fold), 3 LOW polish (#603 FrontendConfig
+config-layer containment, #604 app_name Unicode Cf/Cc reject, #605
+email-field docs cross-reference).
+
+Per Sam's watertight-1.4.0 directive: zero stagger, every-bug-in-a11.
+After this lands on PyPI, TESTER re-fires Phase-7 pen-test for the
+final sign-off entry. Only then PM clears stable gate.
+
+### Security
+
 - **`tool_admin_bearer(ttl_hours=...)` now coerces + range-checks the
   TTL** (#598, HIGH). The new a10 admin-bearer tool shipped without
   the `_coerce_int_arg` rubric the rest of the MCP int args carry
