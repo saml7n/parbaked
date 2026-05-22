@@ -1127,7 +1127,16 @@ class EmailChangeOutcome(enum.StrEnum):
     """The user submitted their current email. No-op; 400 at the HTTP layer."""
 
     conflict = "conflict"
-    """Another active user already owns this email. 409 Conflict."""
+    """Another active user already owns this email. The HTTP layer
+    returns the same opaque 202 + ``verify_sent`` shape as a fresh
+    request (#654) so an authenticated caller can't probe registration
+    status by inspecting the response code. No verify-email is sent on
+    this branch (we don't want to spam the other user about a stranger's
+    change request), and the row's ``email_change_nonce`` is NOT rotated
+    — the conflict path is observably indistinguishable from a fresh
+    accept. The unique-email DB constraint at verify-click time + the
+    ``conflict_race`` branch in :func:`complete_email_change` remain the
+    actual gate."""
 
     email_disabled = "email_disabled"
     """No email transport configured — the verify-the-new-inbox round-trip

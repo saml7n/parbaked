@@ -770,13 +770,44 @@ def test_invalid_token_error_pages_do_not_leak_jwt_internals(client) -> None:
         assert "Link invalid or expired" in body, f"{path} missing user heading"
 
 
-def test_verify_is_idempotent(client, email_buffer) -> None:
+def test_verify_replay_returns_opaque_message(client, email_buffer) -> None:
+    """#653: a leaked or shared verify URL must not disclose the bound
+    email on stale-replay. Pre-fix, the second-click branch rendered
+    ``{user.email} is already verified — awaiting approval.`` so anyone
+    holding the URL after the legit click could learn the email +
+    registration status. Now the replay returns the same opaque
+    400-page as an invalid token — no email, no enumeration.
+    """
     _signup(client)
     verify_url = _extract_link(email_buffer, "verify")
+    # First click succeeds.
     assert client.get(verify_url).status_code == 200
+    # Second click: opaque error page, no email disclosed, status 400.
     second = client.get(verify_url)
-    assert second.status_code == 200
-    assert "Already verified" in second.text
+    assert second.status_code == 400
+    body = second.text
+    assert "already verified" not in body.lower(), body
+    assert "alice@example.com" not in body, body
+    assert "Verification link has already been used or is invalid." in body
+
+
+def test_verify_invalid_and_replay_return_identical_body(client, email_buffer) -> None:
+    """#653 follow-on: invalid-token AND already-verified must return
+    byte-identical bodies (modulo HTTP response headers) so a probe
+    can't distinguish "this token was real once" from "this token was
+    never real". Closes the enumeration side channel.
+    """
+    _signup(client)
+    verify_url = _extract_link(email_buffer, "verify")
+    # Burn the token by clicking it once.
+    assert client.get(verify_url).status_code == 200
+
+    replay = client.get(verify_url)
+    invalid = client.get("/auth/verify/totally-made-up-token")
+    assert replay.status_code == invalid.status_code == 400
+    # Bodies are byte-identical — same page shell, same heading, same
+    # message. Any divergence would re-open the side channel.
+    assert replay.text == invalid.text
 
 
 # -------------------- approval gating --------------------

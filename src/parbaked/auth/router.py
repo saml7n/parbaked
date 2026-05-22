@@ -522,24 +522,32 @@ def build_auth_router(
             approval_url_prefix=prefix,
             ip=client_ip(request, config),
         )
-        if outcome is VerifyOutcome.invalid_token:
+        # Defense-in-depth (#653): a leaked or shared verify URL must not
+        # disclose the bound email on stale-replay. Pre-fix, the
+        # ``already_verified`` branch echoed ``user.email`` into the
+        # confirmation page so anyone holding the URL after the legit
+        # click could re-fetch it and learn the email + registration
+        # status. Collapse ``invalid_token`` / ``user_not_found`` /
+        # ``already_verified`` into one opaque page — only the
+        # first-click ``verified`` branch reveals identity, and only
+        # because that path is the legitimate user's own browser
+        # rendering their own success page.
+        if outcome in (
+            VerifyOutcome.invalid_token,
+            VerifyOutcome.user_not_found,
+            VerifyOutcome.already_verified,
+        ):
             return _err_page(
                 "Link invalid or expired",
-                "Sign up again to receive a fresh verification link.",
+                "Verification link has already been used or is invalid.",
                 status_code=400,
             )
-        if outcome is VerifyOutcome.user_not_found:
-            return _err_page("User no longer exists", "The signup may have been deleted.", 404)
-        # Service contract: ``verified`` and ``already_verified`` outcomes
-        # always carry a non-None user. Use an explicit guard instead of
-        # ``assert`` so this isn't stripped under ``python -O`` (#261 item 3).
+        # Service contract: ``verified`` outcome always carries a
+        # non-None user. Explicit guard instead of ``assert`` so this
+        # survives ``python -O`` stripping (#261 item 3).
         if user is None:
             raise RuntimeError(
                 f"verify_email returned {outcome!r} without a user — service contract violated"
-            )
-        if outcome is VerifyOutcome.already_verified:
-            return _ok_page(
-                "Already verified", f"{user.email} is already verified — awaiting approval."
             )
         return _ok_page(
             "Email verified",
@@ -854,11 +862,13 @@ def build_auth_router(
             status.HTTP_401_UNAUTHORIZED: _UNAUTHORIZED_RESPONSE,
             status.HTTP_409_CONFLICT: {
                 "description": (
-                    "Another user already owns this email, OR the deployment "
-                    "is in dashboard-only / no-email mode and the verify-new-"
-                    "inbox round-trip can't be completed (#305) — the admin "
-                    "must rotate the email via the ``parbaked users`` CLI or "
-                    "by editing the row directly."
+                    "Deployment is in dashboard-only / no-email mode and the "
+                    "verify-new-inbox round-trip can't be completed (#305) — "
+                    "the admin must rotate the email via the ``parbaked "
+                    "users`` CLI or by editing the row directly. Per #654, "
+                    "the duplicate-email branch returns 202 with the same "
+                    "shape as a real send (anti-enumeration) — the unique "
+                    "constraint at verify-click time enforces uniqueness."
                 ),
                 "model": ErrorResponse,
             },
@@ -877,16 +887,22 @@ def build_auth_router(
             status.HTTP_401_UNAUTHORIZED: _UNAUTHORIZED_RESPONSE,
             status.HTTP_409_CONFLICT: {
                 "description": (
-                    "Another user already owns this email, OR the deployment "
-                    "is in dashboard-only / no-email mode and the verify-new-"
-                    "inbox round-trip can't be completed (#305) — the admin "
-                    "must rotate the email via the ``parbaked users`` CLI or "
-                    "by editing the row directly."
+                    "Deployment is in dashboard-only / no-email mode and the "
+                    "verify-new-inbox round-trip can't be completed (#305) — "
+                    "the admin must rotate the email via the ``parbaked "
+                    "users`` CLI or by editing the row directly. Per #654, "
+                    "the duplicate-email branch returns 202 with the same "
+                    "shape as a real send (anti-enumeration) — the unique "
+                    "constraint at verify-click time enforces uniqueness."
                 ),
                 "model": ErrorResponse,
             },
         },
     )
+    # Rate-limit complements the anti-enum 202-always shape (#654 option c).
+    # A single authed attacker can probe arbitrary emails via this endpoint;
+    # the 202-always closes the binary-signal side, this closes the volume side.
+    @_limit(config.ratelimit_password_reset)
     def change_email(
         request: Request,
         response: Response,  # noqa: ARG001 — slowapi compatibility (rate limit hooks)
@@ -926,14 +942,20 @@ def build_auth_router(
                 detail="That's already your email.",
             )
         if outcome is EmailChangeOutcome.conflict:
-            # Same shape as signup's duplicate-email defence isn't appropriate
-            # here: the user is already authenticated, so there's no
-            # enumeration risk — they'd see a 409 from the unique constraint
-            # eventually anyway. Surface it cleanly.
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="That email is already in use.",
-            )
+            # Anti-enumeration (#654): authenticated users could otherwise
+            # probe arbitrary addresses by checking 409 (taken) vs 202
+            # (fresh). Authed enumeration is less urgent than the
+            # unauthenticated signup channel (#179) but the watertight
+            # directive is to close it anyway — same opaque response
+            # shape as a real send. The unique-email DB constraint and
+            # the conflict_race branch in ``complete_email_change``
+            # remain the actual gate: a verify click for a token whose
+            # ``new_email`` matches another user can't swap the row.
+            # No send is attempted (we don't want to email the other
+            # user about a stranger's change request), but the response
+            # body matches the success shape so the two outcomes are
+            # indistinguishable to the caller.
+            return ChangeEmailResponse(new_email=body.new_email)
         # outcome is EmailChangeOutcome.sent — dispatch the verify email
         # inline so we can report honest delivery status (#573). Authed
         # endpoint, no enumeration risk to protect (unlike signup). The

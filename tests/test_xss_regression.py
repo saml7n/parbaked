@@ -134,11 +134,17 @@ def test_admin_dashboard_pending_row_escapes_user_name(setup, tmp_path: Path) ->
 
 
 def test_ok_page_escapes_user_email(setup) -> None:
-    """The verify-magic-link "Already verified" page interpolates user.email.
+    """Several magic-link pages interpolate user-controlled fields
+    (email / name) into the success body. EmailStr forbids most
+    characters but the LOCAL PART can still contain quote-marks etc.;
+    display names are even more permissive. Direct unit-test on
+    ``_ok_page`` covers every caller in one shot.
 
-    Force an attacker-controlled email into the success body. EmailStr forbids
-    most characters but the LOCAL PART can still contain quote-marks etc.
-    We use Already verified path because it directly embeds user.email in body.
+    Historical note (#653): the verify-replay branch used to render
+    "Already verified — {user.email}" and was the canonical test
+    surface for this escape contract. The replay branch is now
+    opaque (no email disclosed) so this test exercises ``_ok_page``
+    directly instead of going through the verify route.
     """
     client = setup
     # Sign up with an injection-flavoured display name; trigger the "Already
