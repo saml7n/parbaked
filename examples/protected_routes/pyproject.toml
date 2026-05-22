@@ -4,5 +4,5 @@ version = "0.0.1"
 description = "Public + protected routes with `Depends(current_user)`."
 requires-python = ">=3.11"
 dependencies = [
-    "parbaked==1.4.0a14",
+    "parbaked==1.4.0a15",
 ]

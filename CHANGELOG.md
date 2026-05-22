@@ -15,6 +15,60 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+### Fixed
+
+## [1.4.0a15] — 2026-05-22
+
+Fifteenth alpha on the 1.4.0 line. Bundles the a14 FULL-SUITE
+regression output: 2 HIGH stable-blockers + 3 prior-milestone
+follow-ups + 1 LOW polish.
+
+After this lands, TESTER re-fires the FULL 11-phase suite. If
+that verdict is CLEAN, that's the explicit stable-gate sign-off
+entry PM needs.
+
+### Security
+
+- **Per-user nonce burns peer approve/reject tokens** (#629). Each
+  admin-notification email mints ONE `approval_decision_nonce`
+  baked into BOTH the approve and reject tokens. First click
+  rotates the nonce → peer link from same email becomes invalid.
+  Schema v11 migration `_011_approval_decision_nonce.py`. Same
+  family as #205 admin-signin and #542 email-change. Breaking
+  change: pre-upgrade in-flight approval tokens fail with
+  "superseded" after deploy — acceptable since approval emails
+  are reissued on a fresh admin-signup flow.
+
+- **`PARBAKED_ENV=production` rejects empty `jwt_secret`** (#538).
+  Closes the multi-process + restart-invalidates-sessions
+  footgun: empty `jwt_secret` no longer falls through to the
+  ephemeral-fallback path. Production validator chain now checks
+  empty → whitespace-only → length-32 in order.
+
+### Fixed
+
+- **`parbaked users approve|reject|issue-reset --json` keeps stdout
+  clean** (#627). `contextlib.redirect_stdout(sys.stderr)` wrapped
+  around the service call when `--json` is set. Email side-effect
+  preserved on stderr. Same `--json`-discipline family as
+  #514/#515/#555. Stable-blocker per a14 full-suite verdict.
+
+- **`parbaked logs` / `parbaked push-secrets` outside-project guard
+  text canonicalised** (#628) — both now emit the standard "No
+  parbaked.toml found" message instead of the fly-specific text.
+
+- **Admin `/signin/{token}` invalid-link bounce mode-gates on
+  `admin_email`** (#540), matching the `/login` page convention.
+
+- **`_is_revoked()` prune throttled** (#541). The
+  `_prune_expired_revocations()` DELETE only fires probabilistically
+  (1/100). ~100x reduction in SQLite write-lock contention on the
+  hot admin-auth-check path; correctness preserved (revoked-at
+  timestamp comparison still works against unpruned rows).
+
+
+### Security
+
 - **`PARBAKED_ENV=production` with an empty `jwt_secret` is now refused
   at config load** (#538, MED). The previous validator (`#578` + `#600`)
   short-circuited on `and self.jwt_secret`, silently allowing
