@@ -419,6 +419,63 @@ def test_add_route_rejects_reserved_paths_with_trailing_slash(
     assert not routes.exists() or not any(routes.rglob("*.py")), trailing_slash_path
 
 
+@pytest.mark.parametrize(
+    "case_variant_path",
+    [
+        "/Auth",
+        "/AUTH",
+        "/Auth/login",
+        "/Health",
+        "/HEALTH",
+        "/Admin",
+        "/Admin/api",
+        "/Admin/api/users",
+        "/ADMIN/users",
+        "/Docs",
+        "/DOCS",
+        "/Redoc",
+        "/OpenAPI.json",
+        "/openapi.JSON",
+    ],
+)
+def test_add_route_rejects_reserved_paths_case_insensitive(
+    tmp_path: Path, case_variant_path: str
+) -> None:
+    """#602: the #584 case-fold collision check covered consumer-route
+    overwrites, but didn't carry over to the parbaked-RESERVED prefix
+    set (#521 / #530 family). ``tool_add_route("/Auth")`` slipped past
+    ``/auth`` in ``_RESERVED_EXACT`` because the lookup was a raw
+    membership check — same lesson as #584. Case-fold the candidate
+    before the reserved-set comparison so namespace pollution can't
+    sneak through a capitalisation flip. Reserved names are ASCII-only
+    so ``casefold()`` and ``lower()`` behave identically."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route(case_variant_path)
+    assert result["ok"] is False, case_variant_path
+    assert "reserved" in result["error"].lower(), case_variant_path
+    assert case_variant_path in result["error"], case_variant_path
+    # No file written — the rejection branch must short-circuit before
+    # ``rel.write_text(body)``.
+    routes = tmp_path / "routes"
+    assert not routes.exists() or not any(routes.rglob("*.py")), case_variant_path
+
+
+def test_add_route_allows_lookalike_consumer_paths(tmp_path: Path) -> None:
+    """#602 negative control: the case-fold check must only fire on a
+    PATH-SEGMENT boundary match against the reserved set — not on a
+    substring or prefix-into-a-segment. ``/authentic`` shares the
+    ``auth`` prefix textually but is a distinct top-level segment; the
+    consumer must be free to use it. Pins that the fix doesn't over-
+    reach and lock out legitimate route names that happen to start
+    with the letters of a reserved word. Each candidate must pass the
+    Python-identifier segment check (#416) too, so they're all
+    valid leaves the autoloader will mount."""
+    (tmp_path / "parbaked.toml").write_text("")
+    for legitimate in ("/authentic", "/healthy", "/administrators", "/docsite"):
+        result = mcp.tool_add_route(legitimate)
+        assert result["ok"] is True, f"{legitimate}: {result}"
+
+
 # -------------------- add_route (#525, #534: leading underscore) --------------------
 
 

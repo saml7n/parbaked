@@ -32,6 +32,18 @@ promises a CHANGELOG migration recipe for every breaking change.
   `{...float...}` envelope instead. Numeric strings (`"8001"`) still
   coerce — the fix is "reject obviously-wrong types", not "reject
   every string".
+- **`tool_add_route` case-folds the reserved-path comparison** (#602).
+  The #584 fix added a case-insensitive collision check against existing
+  CONSUMER route files, but the parbaked-RESERVED prefix set (`/auth`,
+  `/admin`, `/admin/api`, `/health`, `/docs`, `/redoc`, `/openapi.json`)
+  was still compared raw — so `tool_add_route("/Auth")`,
+  `/Health`, `/Admin/api/users`, `/OpenAPI.json` etc. slipped past the
+  guard and wrote files that shadow the parbaked-owned namespace on
+  case-insensitive filesystems. Apply `casefold()` to the candidate
+  before the `_RESERVED_EXACT` / `_RESERVED_PREFIXES` lookup so a
+  capitalisation flip can't sneak namespace pollution through. Same
+  case-fold lesson as #584; reserved names are ASCII-only so
+  `casefold()` and `lower()` are equivalent.
 
 ### Fixed
 
