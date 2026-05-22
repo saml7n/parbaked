@@ -606,6 +606,25 @@ def build_auth_router(
             ),
         )
 
+    # Defense-in-depth (#665, same family as #653): the approve/reject
+    # error branches must NOT distinguish ``user_not_found`` vs
+    # ``already_decided_other_way`` (peer link burned) vs
+    # ``already_decided_same_way`` (same link replayed after nonce
+    # rotation) vs ``wrong_action`` (token minted for the peer endpoint)
+    # vs ``invalid_token``. Pre-fix each branch had its own heading +
+    # body, so a probe could enumerate "this user exists" vs not, and
+    # "approved" vs "rejected" vs "pending". Collapse them all to one
+    # byte-identical opaque page; the admin sees the truth in audit
+    # logs, the attacker sees nothing. Only the legit first-click
+    # success page reveals identity — that's the admin's own browser
+    # viewing their own decision-success page.
+    def _decision_opaque_page() -> HTMLResponse:
+        return _err_page(
+            "Link invalid or expired",
+            "Decision link has already been used or is invalid.",
+            status_code=400,
+        )
+
     # ----- approve ---------------------------------------------------
     @router.get("/approve/{token}", response_class=HTMLResponse)
     def approve(
@@ -617,32 +636,25 @@ def build_auth_router(
             user_id, action, claimed_nonce = verify_approval_token(token, config)
         except InvalidApprovalToken as exc:
             logger.info("approve rejected: %s", exc)
-            return _err_page(
-                "Link invalid or expired",
-                "Use the admin dashboard to approve this signup instead.",
-                status_code=400,
-            )
+            return _decision_opaque_page()
         if action != "approve":
-            return _err_page("Wrong link", "This link doesn't approve.", status_code=400)
+            logger.info("approve rejected: token action=%s", action)
+            return _decision_opaque_page()
 
         user = session.get(User, user_id)
         if user is None:
-            return _err_page("User no longer exists", "The signup may have been deleted.", 404)
+            logger.info("approve rejected: user %s not found", user_id)
+            return _decision_opaque_page()
         # Per-user nonce check (#629): the token's mint-time nonce must
         # equal ``user.approval_decision_nonce``. Mismatch means the peer
         # approve/reject link from the same email was already clicked
         # (or a newer admin-notification email superseded this one).
-        # Without this check the still-outstanding Reject link from the
-        # SAME email would flip the user to ``rejected`` after Approve
-        # — the bug #629 fixes.
         if claimed_nonce != user.approval_decision_nonce:
-            return _err_page(
-                "Link superseded",
-                "This approval decision has been superseded.",
-                status_code=400,
-            )
+            logger.info("approve rejected: nonce mismatch for user %s", user_id)
+            return _decision_opaque_page()
         if user.status == UserStatus.active:
-            return _ok_page("Already approved", f"{user.email} is already active.")
+            logger.info("approve no-op: user %s already active", user_id)
+            return _decision_opaque_page()
 
         approve_user(
             user, session,
@@ -662,27 +674,23 @@ def build_auth_router(
             user_id, action, claimed_nonce = verify_approval_token(token, config)
         except InvalidApprovalToken as exc:
             logger.info("reject rejected: %s", exc)
-            return _err_page(
-                "Link invalid or expired",
-                "Use the admin dashboard to reject this signup instead.",
-                status_code=400,
-            )
+            return _decision_opaque_page()
         if action != "reject":
-            return _err_page("Wrong link", "This link doesn't reject.", status_code=400)
+            logger.info("reject rejected: token action=%s", action)
+            return _decision_opaque_page()
 
         user = session.get(User, user_id)
         if user is None:
-            return _err_page("User no longer exists", "The signup may have been deleted.", 404)
+            logger.info("reject rejected: user %s not found", user_id)
+            return _decision_opaque_page()
         # Per-user nonce check (#629); see the same block in ``approve``
         # for the rationale.
         if claimed_nonce != user.approval_decision_nonce:
-            return _err_page(
-                "Link superseded",
-                "This approval decision has been superseded.",
-                status_code=400,
-            )
+            logger.info("reject rejected: nonce mismatch for user %s", user_id)
+            return _decision_opaque_page()
         if user.status == UserStatus.rejected:
-            return _ok_page("Already rejected", f"{user.email} was already rejected.")
+            logger.info("reject no-op: user %s already rejected", user_id)
+            return _decision_opaque_page()
 
         reject_user(
             user, session,

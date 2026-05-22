@@ -105,15 +105,18 @@ def _user_status(pb: Parbaked, user_id: str) -> UserStatus:
 # -------------------- the #629 contract --------------------
 
 
-def test_approve_then_peer_reject_returns_superseded_and_status_stays_active(
+def test_approve_then_peer_reject_returns_opaque_and_status_stays_active(
     setup,
 ) -> None:
     """#629 verbatim: admin clicks Approve from the email, then the
     still-outstanding Reject link from the SAME email.
 
     Pre-fix: second click flipped the user to ``rejected`` and sent
-    them a rejection email. Post-fix: 400 ``superseded`` and the
-    user's status STAYS ``active``.
+    them a rejection email. Post-#629: 400 + the peer link is burned
+    and the user's status STAYS ``active``. Post-#665: the response
+    body is the opaque "Decision link has already been used or is
+    invalid." (same as every other error branch) so the click can't
+    be used to enumerate decision state.
     """
     client, pb, buf = setup
     user_id = _signup_and_verify(client, buf)
@@ -126,14 +129,14 @@ def test_approve_then_peer_reject_returns_superseded_and_status_stays_active(
     assert _user_status(pb, user_id) == UserStatus.active
 
     # Second click — the PEER reject link from the same email. Must
-    # 400 "superseded" and leave status untouched.
+    # 400 + the opaque body, status untouched.
     r = client.get(reject_url)
     assert r.status_code == 400, r.text
-    assert "superseded" in r.text.lower(), r.text
+    assert "Decision link has already been used or is invalid." in r.text
     assert _user_status(pb, user_id) == UserStatus.active
 
 
-def test_reject_then_peer_approve_returns_superseded_and_status_stays_rejected(
+def test_reject_then_peer_approve_returns_opaque_and_status_stays_rejected(
     setup,
 ) -> None:
     """Symmetric to the above — Reject first, then Approve must bounce."""
@@ -150,15 +153,16 @@ def test_reject_then_peer_approve_returns_superseded_and_status_stays_rejected(
     # Second click — the PEER approve link from the same email.
     r = client.get(approve_url)
     assert r.status_code == 400, r.text
-    assert "superseded" in r.text.lower(), r.text
+    assert "Decision link has already been used or is invalid." in r.text
     assert _user_status(pb, user_id) == UserStatus.rejected
 
 
 def test_approve_link_clicked_twice_is_one_shot(setup) -> None:
     """Same-link replay also bounces (one-shot semantics) — same contract
     as :func:`verify_admin_signin_token`. Pre-#629 the second click
-    returned 200 "Already approved"; post-#629 it returns 400
-    "superseded" because the nonce was rotated on the first click.
+    returned 200 "Already approved"; post-#629 it returns 400 because
+    the nonce was rotated on the first click. Post-#665 the body is
+    the same opaque message as every other error branch.
 
     The user's status remains ``active`` either way — re-clicking has
     never had a behavioural side-effect, only a confirmation message.
@@ -173,7 +177,7 @@ def test_approve_link_clicked_twice_is_one_shot(setup) -> None:
 
     r = client.get(approve_url)
     assert r.status_code == 400, r.text
-    assert "superseded" in r.text.lower(), r.text
+    assert "Decision link has already been used or is invalid." in r.text
     assert _user_status(pb, user_id) == UserStatus.active
 
 

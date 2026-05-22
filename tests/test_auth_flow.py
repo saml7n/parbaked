@@ -899,9 +899,11 @@ def test_approve_link_is_one_shot_after_first_click(client, email_buffer) -> Non
     """Pre-#629, re-clicking the same approve link returned 200 "Already
     approved". Post-#629 the approve+reject pair shares a one-shot nonce
     that is rotated on the first successful decision — so the SAME link
-    clicked a second time returns 400 "superseded". This is the price of
-    making the peer reject link burn together (the bug #629 fixes); the
-    one-shot model matches the admin-signin and email-change patterns.
+    clicked a second time returns 400. Post-#665 the second-click body
+    is the same opaque "Decision link has already been used or is
+    invalid." as every other error branch (user-not-found, peer-
+    burned, wrong action, invalid token), so the response can't be
+    used to enumerate user-existence or decision state.
 
     The "already approved" idempotency was only ever a confirmation
     affordance, not a security contract — the user's status is still
@@ -913,7 +915,98 @@ def test_approve_link_is_one_shot_after_first_click(client, email_buffer) -> Non
     assert client.get(approve_url).status_code == 200
     second = client.get(approve_url)
     assert second.status_code == 400
-    assert "superseded" in second.text.lower()
+    assert "Decision link has already been used or is invalid." in second.text
+    # The email must NOT appear on the opaque page — that would re-open
+    # the enumeration channel (#665).
+    assert "alice@example.com" not in second.text
+
+
+def test_approve_reject_error_branches_return_byte_identical_body(
+    client, email_buffer
+) -> None:
+    """#665 (same family as #653): collapse every error branch of
+    ``/auth/approve`` and ``/auth/reject`` to the SAME response body so
+    an attacker can't enumerate user-existence ("User not found") or
+    decision state ("Already approved" vs "Already rejected"). The
+    legit first-click success page is the ONLY response that reveals
+    identity, and only because it's the admin's own browser viewing
+    their own decision-success page.
+    """
+    # Branch A: invalid token (no row, no nonce — never even decoded).
+    invalid_approve = client.get("/auth/approve/totally-made-up-token")
+    invalid_reject = client.get("/auth/reject/totally-made-up-token")
+
+    # Branches B + C: legit token, but the nonce was burned by the
+    # first decision. The peer link AND a same-link replay both hit
+    # the same opaque page.
+    _signup_and_verify(client, email_buffer)
+    approve_url = _extract_link(email_buffer, "approve")
+    reject_url = _extract_link(email_buffer, "reject")
+    # Burn the nonce by approving.
+    assert client.get(approve_url).status_code == 200
+    burned_peer_reject = client.get(reject_url)        # peer link
+    burned_same_approve = client.get(approve_url)      # same-link replay
+
+    bodies = [
+        invalid_approve,
+        invalid_reject,
+        burned_peer_reject,
+        burned_same_approve,
+    ]
+    for r in bodies:
+        assert r.status_code == 400, r.text
+    # Byte-identical across every error branch. Any divergence would
+    # re-open the enumeration channel #665 closes.
+    first = bodies[0].text
+    for r in bodies[1:]:
+        assert r.text == first, (
+            f"approve/reject error body diverged — enumeration channel #665"
+        )
+    # Sanity: the user's email must NOT appear in ANY error body.
+    for r in bodies:
+        assert "alice@example.com" not in r.text
+
+
+def test_approve_reject_error_body_matches_spec(client) -> None:
+    """Pin the exact opaque copy. If the wording shifts under a refactor
+    the test catches the regression before it ships."""
+    r = client.get("/auth/approve/INVALID")
+    assert r.status_code == 400
+    assert "Decision link has already been used or is invalid." in r.text
+    assert "Link invalid or expired" in r.text  # the page heading
+    r = client.get("/auth/reject/INVALID")
+    assert r.status_code == 400
+    assert "Decision link has already been used or is invalid." in r.text
+
+
+def test_approve_first_click_success_page_still_reveals_identity(
+    client, email_buffer
+) -> None:
+    """The legit first-click success page MUST remain differentiated —
+    it's the admin's own browser viewing their own success. Pin the
+    contract so a future opacity-tightening pass doesn't also flatten
+    the success page (which would break the admin UX without any
+    security gain — the admin already knows whose signup they're
+    clicking on).
+    """
+    _signup_and_verify(client, email_buffer)
+    approve_url = _extract_link(email_buffer, "approve")
+    r = client.get(approve_url)
+    assert r.status_code == 200
+    assert "Approved" in r.text
+    assert "alice@example.com" in r.text
+
+
+def test_reject_first_click_success_page_still_reveals_identity(
+    client, email_buffer
+) -> None:
+    """Mirror of the approve-success contract."""
+    _signup_and_verify(client, email_buffer)
+    reject_url = _extract_link(email_buffer, "reject")
+    r = client.get(reject_url)
+    assert r.status_code == 200
+    assert "Rejected" in r.text
+    assert "alice@example.com" in r.text
 
 
 def test_tampered_approval_token_is_rejected(client) -> None:
