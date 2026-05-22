@@ -17,6 +17,20 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **`tool_add_model` rejects bare-constant and subscript annotations**
+  (#640). `ast.Constant` (`"42"`, `'"hello"'`, `"None"`, `"True"`) and
+  `ast.Subscript` (`"int[str]"`, nested `"list[list[list[int]]]"`)
+  annotations previously slipped past the root-name auto-import
+  allow-list — constants yield zero `ast.Name` nodes (vacuous pass),
+  and subscripts of allow-listed types (`int[str]`) resolve to root
+  names that are all in the supported set. The tool returned
+  `{ok: true}` and the next `parbaked dev` boot crashed because none
+  of the shapes have a valid SQLAlchemy column-type mapping. Same
+  enumeration discipline as #635, wider: `_top_level_unsupported_annotation`
+  extended with `ast.Constant` + `ast.Subscript`. Same write-then-fail
+  family as #524 / #617 / #623 / #635; rejection envelope reuses the
+  existing "not in auto-imported set" message.
+
 ## [1.4.0a16] — 2026-05-22
 
 Sixteenth alpha on the 1.4.0 line. Bundles both a15 full-suite
