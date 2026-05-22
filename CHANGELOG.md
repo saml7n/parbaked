@@ -11,6 +11,27 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Added
 
+### Changed
+
+### Security
+
+### Fixed
+
+## [1.4.0a10] — 2026-05-22
+
+Tenth alpha on the 1.4.0 line. Bundles the full a9-cycle regression
+output: 32 issues filed against the a9 wheel (plus prior-cycle #542
+and #537, confirmed still open by Phase 7) all closed in 12
+parallel-dispatched fix PRs. 4 HIGH gate-blockers cleared (#576,
+#577, #542, #537), 7 MED hardenings, 19 LOW/INFO polish across the
+CLI / MCP / HTTP / auth / docs surfaces. Detailed entries below.
+
+After this, the 1.4.0 stable gate needs only a fresh Phase-7
+pen-test pass on the a10 wheel (per Sam's 08:30 + 08:48 BST
+directives) plus explicit Sam go.
+
+### Added
+
 - **`tool_admin_bearer` MCP tool** (#562). Mints the same admin-session
   JWT the cookie carries, ready to drop into
   `Authorization: Bearer <token>` against `/admin/api/*`. Closes the
