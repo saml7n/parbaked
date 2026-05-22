@@ -9,6 +9,7 @@ Useful when:
 
 from __future__ import annotations
 
+import contextlib as _contextlib
 import json as _json
 import sys as _sys
 
@@ -325,7 +326,11 @@ def approve(
     ``--json`` emits the same envelope ``tool_users_approve`` returns —
     ``{"ok": true, "email": ..., "status": "active", "changed": bool}`` —
     so the CLI and MCP surfaces are byte-for-byte interchangeable for
-    consumers that ``jq`` either.
+    consumers that ``jq`` either. Under ``--json``, any console-email
+    output the dashboard-only transport would otherwise write to stdout
+    is redirected to stderr so ``parbaked users approve <id> --json |
+    jq`` sees pure JSON on stdout (issue 627). The email side-effect
+    still happens — it just lands on stderr.
 
     Run outside a parbaked project (no ``parbaked.toml`` in cwd) →
     the standard "No parbaked.toml found" error rather than a raw
@@ -376,12 +381,23 @@ def approve(
     # real transport so we can tell the operator whether the send actually
     # landed (``safe_send`` swallows the exception inside ``approve_user``).
     recorder = _RecordingEmail(_NullEmail() if no_email else transport)
+    # #627: in ``--json`` mode the dashboard-only console transport would
+    # otherwise dump the 2KB+ rendered email body to stdout BEFORE we
+    # emit the JSON envelope, breaking ``| jq`` pipelines. Redirect any
+    # stdout writes from inside the service call to stderr so the email
+    # side-effect (operator-visible log surface) is preserved without
+    # polluting the JSON channel. Same ``--json`` discipline as
+    # #514 / #515 / #555.
+    _stdout_guard: _contextlib.AbstractContextManager = (
+        _contextlib.redirect_stdout(_sys.stderr) if as_json else _contextlib.nullcontext()
+    )
     try:
-        changed = approve_user(
-            user, session,
-            config=config, email=recorder,
-            templates=Templates(), hooks=_load_consumer_hooks(), via="cli",
-        )
+        with _stdout_guard:
+            changed = approve_user(
+                user, session,
+                config=config, email=recorder,
+                templates=Templates(), hooks=_load_consumer_hooks(), via="cli",
+            )
     except OperationalError as exc:
         _translate_no_such_table(exc, as_json=as_json)
     if as_json:
@@ -521,7 +537,12 @@ def reject(
 
     ``--json`` emits the same envelope ``tool_users_reject`` returns —
     ``{"ok": true, "email": ..., "status": "rejected", "changed": bool}`` —
-    so the CLI and MCP surfaces are byte-for-byte interchangeable.
+    so the CLI and MCP surfaces are byte-for-byte interchangeable. Under
+    ``--json``, any console-email output the dashboard-only transport
+    would otherwise write to stdout is redirected to stderr so
+    ``parbaked users reject <id> --json | jq`` sees pure JSON on
+    stdout (issue 627). The email side-effect still happens — it just
+    lands on stderr.
 
     Run outside a parbaked project (no ``parbaked.toml`` in cwd) →
     the standard "No parbaked.toml found" error rather than a raw
@@ -549,12 +570,20 @@ def reject(
     user = _find_user(session, email, as_json=as_json)
 
     recorder = _RecordingEmail(_NullEmail() if no_email else transport)
+    # #627: same stdout-guard rationale as ``approve`` above — the
+    # console transport would otherwise dump the rendered rejection
+    # email body to stdout BEFORE the JSON envelope and break
+    # ``parbaked users reject ... --json | jq``.
+    _stdout_guard: _contextlib.AbstractContextManager = (
+        _contextlib.redirect_stdout(_sys.stderr) if as_json else _contextlib.nullcontext()
+    )
     try:
-        changed = reject_user(
-            user, session,
-            config=config, email=recorder,
-            templates=Templates(), hooks=_load_consumer_hooks(), via="cli",
-        )
+        with _stdout_guard:
+            changed = reject_user(
+                user, session,
+                config=config, email=recorder,
+                templates=Templates(), hooks=_load_consumer_hooks(), via="cli",
+            )
     except OperationalError as exc:
         _translate_no_such_table(exc, as_json=as_json)
     if as_json:

@@ -17,6 +17,23 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **`parbaked users approve|reject --json` keep stdout pure JSON in
+  dashboard-only mode** (#627, HIGH). Same `--json` discipline
+  regression family as #514 / #515 / #555: pre-fix, running
+  `parbaked users approve <email> --json | jq` in a project with no
+  `PARBAKED_RESEND_KEY` failed with a JSON parse error because the
+  `ConsoleEmail` transport (selected by `make_email_transport` in
+  dashboard-only mode) wrote the 2KB+ rendered welcome-email preview
+  to stdout BEFORE the JSON envelope. Same surface for `reject` and
+  the rejection email. The fix wraps the service call in
+  `contextlib.redirect_stdout(sys.stderr)` whenever `--json` is set,
+  so the console-email side-effect is preserved on stderr (operators
+  who relied on stdout console-email capture for development logging
+  see it on stderr instead) while stdout stays parseable by `jq`.
+  `parbaked users issue-reset --json` doesn't send an email today but
+  is covered by the same family of regression tests to lock the
+  contract against future drift.
+
 ## [1.4.0a14] — 2026-05-22
 
 Fourteenth alpha on the 1.4.0 line. Bundles both a13 pen-test findings:
