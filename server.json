@@ -7,13 +7,13 @@
     "url": "https://github.com/saml7n/parbaked",
     "source": "github"
   },
-  "version": "1.4.0a8",
+  "version": "1.4.0a9",
   "websiteUrl": "https://github.com/saml7n/parbaked",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "parbaked",
-      "version": "1.4.0a8",
+      "version": "1.4.0a9",
       "transport": {
         "type": "stdio"
       },
