@@ -97,8 +97,23 @@ def _coerce_port(port: Any) -> tuple[int | None, dict[str, Any] | None]:
     downstream ``socket.connect_ex`` (or the formatted ``str(port)`` in
     the uvicorn argv) leaks as an opaque crash rather than a structured
     envelope (#579).
+
+    ``bool`` and ``float`` are rejected explicitly (#601): ``int(True)``
+    is ``1`` and ``int(80.5)`` is ``80``, both of which would silently
+    bypass the agent's intent. JSON has distinct ``true``/``false`` and
+    ``80.5`` literals — if the agent meant a port, they'd pass an int.
     """
-    if isinstance(port, bool) or not isinstance(port, int):
+    if isinstance(port, bool):
+        return None, {
+            "ok": False,
+            "error": f"port must be an integer, got bool ({port!r})",
+        }
+    if isinstance(port, float):
+        return None, {
+            "ok": False,
+            "error": f"port must be an integer, got float ({port!r})",
+        }
+    if not isinstance(port, int):
         try:
             return int(port), None  # type: ignore[arg-type]
         except (TypeError, ValueError):
@@ -1769,10 +1784,35 @@ def tool_admin_bearer(ttl_hours: int = 12) -> dict[str, Any]:
             ),
         }
 
-    if ttl_hours < 1:
+    # Coerce + range-check ttl_hours (#598). Pre-fix, ``ttl_hours="abc"``
+    # leaked a raw ``TypeError`` and ``ttl_hours=2**63`` leaked an
+    # ``OverflowError`` from the JWT ``exp`` claim. Reject ``bool``/
+    # ``float`` explicitly — ``int(True)`` is ``1`` and ``int(0.5)`` is
+    # ``0`` — same rubric as ``_coerce_port`` (#601).
+    if isinstance(ttl_hours, bool):
         return {
             "ok": False,
-            "error": f"ttl_hours must be >= 1; got {ttl_hours}",
+            "error": f"ttl_hours must be an integer, got bool ({ttl_hours!r})",
+        }
+    if isinstance(ttl_hours, float):
+        return {
+            "ok": False,
+            "error": f"ttl_hours must be an integer, got float ({ttl_hours!r})",
+        }
+    if not isinstance(ttl_hours, int):
+        try:
+            ttl_hours = int(ttl_hours)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return {
+                "ok": False,
+                "error": f"ttl_hours must be an integer (got {ttl_hours!r})",
+            }
+    # Cap at one week — anything longer and an agent-minted admin token
+    # is a credential management problem, not a session.
+    if not (1 <= ttl_hours <= 168):
+        return {
+            "ok": False,
+            "error": f"ttl_hours must be between 1 and 168 (got {ttl_hours})",
         }
 
     token = create_admin_session_token(config, ttl_hours=ttl_hours)

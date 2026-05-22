@@ -2209,6 +2209,67 @@ def test_admin_bearer_rejects_nonpositive_ttl(tmp_path: Path, monkeypatch) -> No
     assert "ttl_hours" in result["error"]
 
 
+def test_admin_bearer_rejects_ttl_above_cap(tmp_path: Path, monkeypatch) -> None:
+    """#598: ``ttl_hours`` above the 168h (1 week) cap is rejected —
+    longer than that an agent-minted admin token is a credential
+    management problem, not a session."""
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    result = mcp.tool_admin_bearer(ttl_hours=169)
+    assert result["ok"] is False
+    assert "ttl_hours" in result["error"]
+    assert "168" in result["error"]
+
+
+def test_admin_bearer_rejects_non_int_ttl_with_envelope(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """#598: ``ttl_hours="abc"`` used to let the raw ``TypeError`` from
+    the downstream comparison / JWT exp arithmetic escape. Return a
+    structured envelope instead."""
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    result = mcp.tool_admin_bearer(ttl_hours="abc")
+    assert result["ok"] is False
+    assert "ttl_hours" in result["error"]
+    assert "integer" in result["error"]
+
+
+def test_admin_bearer_rejects_overflow_ttl_with_envelope(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """#598: ``ttl_hours=2**63`` used to escape past the range guard
+    and crash JWT ``exp`` arithmetic with ``OverflowError``. The cap
+    catches it as a friendly envelope."""
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    result = mcp.tool_admin_bearer(ttl_hours=2**63)
+    assert result["ok"] is False
+    assert "ttl_hours" in result["error"]
+
+
+def test_admin_bearer_rejects_bool_ttl(tmp_path: Path, monkeypatch) -> None:
+    """#598/#601 rubric: ``int(True)`` is ``1`` — silently coercing a
+    boolean would bypass the agent's intent. Reject explicitly."""
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    result = mcp.tool_admin_bearer(ttl_hours=True)
+    assert result["ok"] is False
+    assert "bool" in result["error"]
+
+
 def test_admin_bearer_errors_when_no_secret_configured(tmp_path: Path) -> None:
     """Without the JWT secret nothing can be signed — surface a
     structured error rather than a RuntimeError traceback."""
@@ -2713,6 +2774,48 @@ def test_dev_rejects_non_int_port_with_envelope(
     result = mcp.tool_dev(port="abc")
     assert result["ok"] is False
     assert "integer" in result["error"]
+
+
+def test_dev_rejects_bool_port_with_envelope(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """#601: ``tool_dev(port=True)`` used to silently coerce via
+    ``int(True) == 1`` and spawn uvicorn against port 1 — bypassing
+    the agent's intent. Reject ``bool`` explicitly with the structured
+    envelope."""
+    (tmp_path / "parbaked.toml").write_text("")
+    monkeypatch.setattr(
+        mcp, "_port_in_use",
+        lambda _p: (_ for _ in ()).throw(AssertionError("should not probe")),
+    )
+    monkeypatch.setattr(
+        mcp, "_port_bindable",
+        lambda _p: (_ for _ in ()).throw(AssertionError("should not bind")),
+    )
+    result = mcp.tool_dev(port=True)
+    assert result["ok"] is False
+    assert "bool" in result["error"]
+
+
+def test_dev_rejects_float_port_with_envelope(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """#601: ``tool_dev(port=80.5)`` used to silently truncate to ``80``
+    via ``int(80.5)`` — bypassing both the agent's intent and the
+    privileged-port guard. Reject ``float`` explicitly."""
+    (tmp_path / "parbaked.toml").write_text("")
+    monkeypatch.setattr(
+        mcp, "_port_in_use",
+        lambda _p: (_ for _ in ()).throw(AssertionError("should not probe")),
+    )
+    monkeypatch.setattr(
+        mcp, "_port_bindable",
+        lambda _p: (_ for _ in ()).throw(AssertionError("should not bind")),
+    )
+    result = mcp.tool_dev(port=80.5)
+    assert result["ok"] is False
+    assert "integer" in result["error"]
+    assert "float" in result["error"]
 
 
 def test_dev_accepts_numeric_string_port(tmp_path: Path, monkeypatch) -> None:

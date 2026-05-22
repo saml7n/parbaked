@@ -15,6 +15,24 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+- **`tool_admin_bearer(ttl_hours=...)` now coerces + range-checks the
+  TTL** (#598, HIGH). The new a10 admin-bearer tool shipped without
+  the `_coerce_int_arg` rubric the rest of the MCP int args carry
+  (#520 / #579 / #582): `ttl_hours="abc"` leaked a raw `TypeError`
+  past the envelope contract, and `ttl_hours=2**63` leaked an
+  `OverflowError` from JWT `exp` arithmetic. Coerced up front and
+  capped at 168 (1 week) — anything longer and an agent-minted admin
+  token is a credential management problem, not a session. `bool` and
+  `float` rejected explicitly (same rubric as #601).
+- **`tool_dev` now rejects `bool` and `float` ports explicitly**
+  (#601). Pre-fix `tool_dev(port=True)` silently coerced to `1` via
+  `int(True)`, and `tool_dev(port=80.5)` truncated to `80` — both
+  bypassed the agent's stated intent and the privileged-port guard.
+  Returns the structured `{ok: False, error: "...bool..."}` /
+  `{...float...}` envelope instead. Numeric strings (`"8001"`) still
+  coerce — the fix is "reject obviously-wrong types", not "reject
+  every string".
+
 ### Fixed
 
 ## [1.4.0a10] — 2026-05-22
