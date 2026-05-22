@@ -90,6 +90,30 @@ def test_scaffold_refuses_to_overwrite(tmp_path: Path) -> None:
     assert "already exists" in result["error"]
 
 
+def test_scaffold_accepts_name_at_length_cap(tmp_path: Path) -> None:
+    """#580: a 64-character name is the boundary — at the cap, the name
+    must still scaffold cleanly. ``_validate_app_name`` further requires
+    lowercase/letter-start; build a name that satisfies both."""
+    name = "a" + "b" * 63  # 64 chars, starts with letter, all lowercase
+    assert len(name) == 64
+    result = mcp.tool_scaffold(name, parent=str(tmp_path))
+    assert result["ok"] is True, result
+    assert (tmp_path / name / "parbaked.toml").exists()
+
+
+def test_scaffold_rejects_name_over_length_cap(tmp_path: Path) -> None:
+    """#580: pre-fix, ``tool_scaffold`` accepted arbitrarily long names
+    (the tester filed 200-char projects). Cap at 64 to match the
+    PyPI / uv package-name limit."""
+    name = "a" + "b" * 64  # 65 chars
+    assert len(name) == 65
+    result = mcp.tool_scaffold(name, parent=str(tmp_path))
+    assert result["ok"] is False
+    assert "64" in result["error"]
+    assert "65" in result["error"]
+    assert not (tmp_path / name).exists()
+
+
 # -------------------- scaffold (#152: cwd containment) --------------------
 
 
@@ -184,13 +208,14 @@ def test_add_route_rejects_root_path(tmp_path: Path) -> None:
 
 
 def test_add_route_rejects_collapsing_paths(tmp_path: Path) -> None:
-    """``//`` / ``///`` collapse to empty parts the same way ``/`` does
-    — same root-path rejection branch (#416)."""
+    """``//`` / ``///`` now hit the explicit consecutive-slash rejection
+    branch (#581) — pre-#581 they collapsed silently to the root-path
+    rejection. Either way the filesystem stays untouched."""
     (tmp_path / "parbaked.toml").write_text("")
     for path in ("//", "///"):
         result = mcp.tool_add_route(path)
         assert result["ok"] is False, path
-        assert "web/index.html" in result["error"], path
+        assert "consecutive slashes" in result["error"], path
     # The rejection branch never touches the filesystem, so routes/
     # either doesn't exist or is empty.
     routes = tmp_path / "routes"
@@ -464,18 +489,16 @@ def test_add_route_accepts_underscore_intermediate_segments(
 
 
 def test_add_route_mounted_at_normalises_double_slash(tmp_path: Path) -> None:
-    """``/api//foo`` parses to segments ``["api", "foo"]`` and the
-    runtime mounts at ``/api/foo`` (the empty middle segment drops
-    out of ``strip("/").split("/")``). Pre-fix #525, ``mounted_at``
-    echoed the input verbatim — so the response claimed
-    ``/api//foo`` while the kernel mounted ``/api/foo`` and any
-    request driven off the response 404'd. The fix computes
-    ``mounted_at`` from the parsed segments, same as
-    ``runtime._path_to_prefix``."""
+    """``/api//foo`` is now explicitly rejected (#581) — pre-#581 it was
+    silently collapsed to ``/api/foo`` so the ``mounted_at`` response
+    field had to be normalised (#525 sub-bug B) lest it echo the input
+    verbatim and lie about the live URL. With explicit rejection the
+    normalisation branch is unreachable for this input, but the test
+    remains as a pin against re-introducing the silent collapse."""
     (tmp_path / "parbaked.toml").write_text("")
     result = mcp.tool_add_route("/api//foo")
-    assert result["ok"] is True
-    assert result["mounted_at"] == "/api/foo"
+    assert result["ok"] is False
+    assert "consecutive slashes" in result["error"]
 
 
 def test_add_route_mounted_at_normalises_trailing_slash(tmp_path: Path) -> None:
@@ -512,6 +535,37 @@ def test_add_route_rejects_path_without_leading_slash(tmp_path: Path) -> None:
     # Nothing written.
     routes = tmp_path / "routes"
     assert not routes.exists() or not any(routes.rglob("*.py"))
+
+
+def test_add_route_rejects_consecutive_slashes(tmp_path: Path) -> None:
+    """#581: pre-fix, ``/foo//bar`` was silently collapsed to
+    ``/foo/bar`` by ``strip("/").split("/")`` filtering empties — the
+    file landed alongside any existing ``/foo`` leaf with a
+    ``mounted_at`` the operator didn't ask for. Reject the run
+    explicitly so the operator picks the path they meant."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route("/foo//bar")
+    assert result["ok"] is False
+    assert "consecutive slashes" in result["error"]
+    # No file written.
+    routes = tmp_path / "routes"
+    assert not routes.exists() or not any(routes.rglob("*.py"))
+
+
+def test_add_route_rejects_case_insensitive_collision(tmp_path: Path) -> None:
+    """#584: pre-fix, ``add_route("/Foo")`` followed by
+    ``add_route("/foo")`` silently overwrote the first file on macOS's
+    case-insensitive default FS, while Linux CI (ext4, case-sensitive)
+    happily wrote both. Enumerate the routes directory case-insensitively
+    so the rejection is portable."""
+    (tmp_path / "parbaked.toml").write_text("")
+    first = mcp.tool_add_route("/Foo")
+    # The Python-identifier check (#416) requires lowercase-start; but
+    # ``Foo`` is a valid identifier so this should still mount.
+    assert first["ok"] is True, first
+    second = mcp.tool_add_route("/foo")
+    assert second["ok"] is False
+    assert "case" in second["error"]
 
 
 # -------------------- add_model --------------------
@@ -2562,6 +2616,96 @@ def test_dev_short_circuits_when_port_already_in_use(
     assert second["url"] == "http://localhost:8001"
     assert second["admin_url"] == "http://localhost:8001/auth/admin"
     assert len(popen_calls) == 1  # critical: NOT respawned
+
+
+def test_dev_rejects_non_int_port_with_envelope(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """#579: ``tool_dev(port="abc")`` used to let the raw ``TypeError`` /
+    ``ValueError`` escape the tool boundary — the MCP SDK surfaces that
+    as an opaque crash instead of the structured ``{ok: False, error:
+    ...}`` envelope every other tool produces. Coerce up front and
+    return the friendly envelope."""
+    (tmp_path / "parbaked.toml").write_text("")
+    # Should never reach the socket probe.
+    monkeypatch.setattr(
+        mcp, "_port_in_use",
+        lambda _p: (_ for _ in ()).throw(AssertionError("should not probe")),
+    )
+    monkeypatch.setattr(
+        mcp, "_port_bindable",
+        lambda _p: (_ for _ in ()).throw(AssertionError("should not bind")),
+    )
+    result = mcp.tool_dev(port="abc")
+    assert result["ok"] is False
+    assert "integer" in result["error"]
+
+
+def test_dev_accepts_numeric_string_port(tmp_path: Path, monkeypatch) -> None:
+    """Coercion (#579) must accept ``"8001"`` — a numeric string the MCP
+    SDK might pass through verbatim from a JSON arg. The fix is "coerce
+    on the way in", not "reject every string"."""
+    (tmp_path / "parbaked.toml").write_text("")
+    captured: dict[str, list[str]] = {}
+
+    def fake_popen(cmd, *_a, **_kw):
+        captured["cmd"] = cmd
+        return _FakeProc()
+
+    monkeypatch.setattr(mcp.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(mcp.shutil, "which", lambda b: f"/usr/local/bin/{b}")
+    monkeypatch.setattr(mcp, "_port_in_use", lambda _p: False)
+    monkeypatch.setattr(mcp, "_port_bindable", lambda _p: True)
+
+    result = mcp.tool_dev(port="8001")
+    assert result["ok"] is True
+    assert result["url"] == "http://localhost:8001"
+
+
+def test_dev_rejects_privileged_port_with_envelope(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """#559: pre-fix, ``tool_dev(port=80)`` returned ``ok: True`` with a
+    pid because the bind only happens inside the detached uvicorn —
+    which dies with ``PermissionError`` on the privileged-port bind.
+    Probe the bind here so the agent gets a structured rejection
+    instead of a zombie pid."""
+    (tmp_path / "parbaked.toml").write_text("")
+    # Patch the bind probe to simulate "PermissionError → not bindable"
+    # so this test passes whether or not the runner is root.
+    monkeypatch.setattr(mcp, "_port_bindable", lambda _p: False)
+    monkeypatch.setattr(
+        mcp.subprocess, "Popen",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not spawn")),
+    )
+    result = mcp.tool_dev(port=80)
+    assert result["ok"] is False
+    assert "privileged" in result["error"]
+    assert "80" in result["error"]
+
+
+def test_dev_port_bindable_returns_false_on_permission_error(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Real-call regression for the bind probe (#559): monkeypatch
+    ``socket.socket`` so ``.bind`` raises ``PermissionError``, confirm
+    ``_port_bindable`` swallows it and returns ``False``."""
+
+    class _FakeSocket:
+        def __init__(self, *_a, **_kw):
+            self._closed = False
+
+        def setblocking(self, _flag):
+            pass
+
+        def bind(self, _addr):
+            raise PermissionError(13, "Permission denied")
+
+        def close(self):
+            self._closed = True
+
+    monkeypatch.setattr(mcp.socket, "socket", _FakeSocket)
+    assert mcp._port_bindable(80) is False
 
 
 # -------------------- deploy --------------------

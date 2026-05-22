@@ -171,6 +171,52 @@ promises a CHANGELOG migration recipe for every breaking change.
   on some transports). Legitimate punctuation like `&` ("Foo & Bar
   Inc.") is unaffected — only the characters that actually break the
   header are refused.
+- **MCP `tool_dev` rejects privileged ports with a structured envelope
+  instead of spawning a doomed uvicorn** (#559). Pre-fix,
+  `tool_dev(port=80)` returned `ok: True` with a pid because the bind
+  only happens inside the detached uvicorn process — which then died
+  with `PermissionError` on the privileged-port bind, leaving the
+  agent with a zombie pid and no usable signal. The fix probes the
+  bind on `0.0.0.0:port` with a non-blocking socket BEFORE Popen; on
+  `PermissionError` it surfaces
+  `{ok: False, error: "port <N> requires elevated privileges
+  (privileged port; try a port >= 1024)"}`. The probe is closed
+  immediately on success so it never holds the port from uvicorn.
+
+- **MCP `tool_dev` coerces non-int `port` values to int up front**
+  (#579). Pre-fix, `tool_dev(port="abc")` let the raw `TypeError` /
+  `ValueError` from the downstream `int(port)` / `socket.connect_ex`
+  escape the tool boundary — the MCP SDK surfaced that as an opaque
+  crash instead of the structured envelope every other tool produces.
+  The fix coerces with `int(port)` and returns
+  `{ok: False, error: "port must be an integer (got 'abc')"}` on
+  failure. Numeric strings like `"8001"` still coerce cleanly.
+
+- **MCP `tool_scaffold` rejects project names over 64 characters**
+  (#580). Pre-fix, `tool_scaffold` accepted arbitrarily long names —
+  the tester filed 200-char projects that passed every regex check
+  and produced a directory tree no one would want to maintain. The
+  cap matches the conservative PyPI / uv package-name limit and
+  fires before the existing `_validate_app_name` regex check so the
+  rejection message names the length explicitly.
+
+- **MCP `tool_add_route` rejects paths containing consecutive slashes**
+  (#581). Pre-fix, `tool_add_route("/foo//bar")` was silently
+  collapsed by `strip("/").split("/")` filtering empties — the file
+  landed at `routes/foo/bar.py` alongside any existing `/foo` leaf
+  with a `mounted_at` the operator didn't ask for. Explicit
+  rejection (`re.search(r"//", path)`) beats silent collapse; the
+  operator picks the path they meant.
+
+- **MCP `tool_add_route` rejects case-insensitive collisions
+  portably** (#584). Pre-fix, `tool_add_route("/Foo")` followed by
+  `tool_add_route("/foo")` silently overwrote the first file on
+  macOS's default APFS-case-insensitive filesystem (the second call
+  wrote on top of the first), while Linux CI (ext4, case-sensitive)
+  happily wrote both — two modules registered at the same URL
+  prefix. The fix enumerates the routes leaf directory with
+  `os.listdir` + `str.casefold()` so the rejection is consistent
+  regardless of the underlying filesystem's case sensitivity.
 
 ## [1.4.0a9] — 2026-05-22
 
