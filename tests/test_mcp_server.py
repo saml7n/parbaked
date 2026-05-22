@@ -1142,6 +1142,40 @@ def test_add_model_accepts_non_reserved_pydantic_like_field_name(
     assert "config: str" in body
 
 
+# #558: the hand-pinned 7-name set in #543 missed 9 more ``model_*``
+# attributes Pydantic v2 ships on BaseModel. The fix derives the
+# reserved set dynamically from ``dir(BaseModel)`` so every current
+# (and future) Pydantic-reserved name rejects with the structured
+# error rather than write-then-fail on ``import models``.
+@pytest.mark.parametrize(
+    "reserved_field",
+    [
+        "model_construct",
+        "model_post_init",
+        "model_rebuild",
+        "model_validate_json",
+        "model_validate_strings",
+        "model_computed_fields",
+        "model_extra",
+        "model_fields_set",
+        "model_parametrized_name",
+    ],
+)
+def test_add_model_rejects_additional_pydantic_reserved_names(
+    tmp_path: Path, reserved_field: str
+) -> None:
+    """#558: every ``model_*`` name on ``dir(BaseModel)`` outside the
+    original hand-pinned 7-name set must also reject — the dynamic
+    derivation closes the gap so SQLModel doesn't crash at class-
+    construction time on these names."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {reserved_field: "str"})
+    assert result["ok"] is False
+    assert reserved_field in result["error"]
+    assert "Pydantic" in result["error"] or "pydantic" in result["error"]
+    assert not (tmp_path / "models.py").exists()
+
+
 # -------------------- add_model (#524: type names auto-importable) -----------
 
 
