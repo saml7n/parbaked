@@ -13,6 +13,18 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Changed
 
+- **`parbaked eject` now emits per-dialect schema files** (#577).
+  Pre-fix the single `schema.sql` mixed Postgres-only `CREATE TYPE
+  userstatus AS ENUM (...)` with SQLite-dialect consumer tables, so the
+  file parsed on neither pure-Postgres (`psql < schema.sql`) nor
+  pure-SQLite (`sqlite3 < schema.sql`) — operators following the
+  documented recipe hit a syntax error on line 5. The export now writes
+  `schema.postgres.sql` and `schema.sqlite.sql` side-by-side; the
+  SQLite variant enforces `users.status` via a `CHECK (status IN
+  (...))` constraint (same value-set as Postgres's native ENUM). The
+  unsuffixed `schema.sql` is kept as a back-compat copy of whichever
+  dialect matches the live engine. MANIFEST.md documents both files.
+
 ### Security
 
 - **SPA fallback normalises the URL path before the backend-reserved

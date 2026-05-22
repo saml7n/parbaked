@@ -309,6 +309,12 @@ def test_schema_sql_emits_create_type_before_referencing_table(
     resulting schema.sql failed to load into Postgres with
     ``ERROR: type "userstatus" does not exist``.
 
+    Post-#577 the assertion targets ``schema.postgres.sql`` — the
+    PostgreSQL-dialect schema file. ``schema.sql`` mirrors the live
+    engine's dialect (SQLite in this test), so CREATE TYPE is
+    legitimately absent from that file (and replaced by a CHECK
+    constraint in ``schema.sqlite.sql``).
+
     Pin that:
       1. a ``CREATE TYPE userstatus AS ENUM`` statement is emitted,
       2. it lists every value of the live ``UserStatus`` enum, and
@@ -318,7 +324,7 @@ def test_schema_sql_emits_create_type_before_referencing_table(
 
     config = _seed_db(tmp_path)
     out = eject(tmp_path / "export", config=config)
-    ddl = (out / "schema.sql").read_text()
+    ddl = (out / "schema.postgres.sql").read_text()
 
     # The CREATE TYPE line itself.
     create_type_match = re.search(
@@ -357,6 +363,142 @@ def test_schema_sql_is_clean_for_human_consumption(tmp_path: Path) -> None:
     # No trailing whitespace on any column line.
     for line in ddl.splitlines():
         assert line == line.rstrip(), f"trailing whitespace on: {line!r}"
+
+
+# -------------------- per-dialect schema files (#577) --------------------
+
+
+def test_eject_writes_both_dialect_schema_files(tmp_path: Path) -> None:
+    """Regression for #577 — eject writes ``schema.postgres.sql`` AND
+    ``schema.sqlite.sql`` side-by-side, so the operator can pick the
+    file matching their target engine. Pre-fix, the single mixed
+    ``schema.sql`` parsed on neither pure-Postgres nor pure-SQLite —
+    line 5 (``CREATE TYPE userstatus AS ENUM``) is Postgres-only syntax
+    but the consumer-table block immediately below used the SQLite
+    dialect, so the file was broken for either target.
+    """
+    config = _seed_db(tmp_path)
+    out = eject(tmp_path / "export", config=config)
+
+    pg = out / "schema.postgres.sql"
+    sl = out / "schema.sqlite.sql"
+    assert pg.exists(), "schema.postgres.sql must be written (#577)"
+    assert sl.exists(), "schema.sqlite.sql must be written (#577)"
+
+    # The Postgres file keeps the CREATE TYPE preamble for the enum.
+    pg_body = pg.read_text()
+    assert "CREATE TYPE userstatus AS ENUM" in pg_body, pg_body
+
+    # The SQLite file does NOT contain CREATE TYPE (unsupported syntax),
+    # and the enum's value-set is enforced via a CHECK constraint
+    # instead — same semantics, SQLite-parseable.
+    sl_body = sl.read_text()
+    assert "CREATE TYPE" not in sl_body, (
+        f"schema.sqlite.sql must not contain CREATE TYPE: {sl_body}"
+    )
+    assert "CHECK" in sl_body and "userstatus" in sl_body, (
+        f"schema.sqlite.sql must enforce userstatus via CHECK: {sl_body}"
+    )
+
+
+def test_schema_sqlite_sql_loads_into_sqlite_without_parse_error(
+    tmp_path: Path,
+) -> None:
+    """Headline acceptance for #577. Load ``schema.sqlite.sql`` into an
+    in-memory SQLite via the stdlib ``sqlite3`` module — the documented
+    operator workflow (``sqlite3 < schema.sqlite.sql``) must succeed
+    cleanly. Pre-fix the equivalent load of the single mixed
+    ``schema.sql`` raised
+    ``sqlite3.OperationalError: near "TYPE": syntax error`` on line 5.
+    """
+    import sqlite3
+
+    config = _seed_db(tmp_path)
+    out = eject(tmp_path / "export", config=config)
+    ddl = (out / "schema.sqlite.sql").read_text()
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        # ``executescript`` runs the entire file as one batch — mirrors
+        # the ``sqlite3 < schema.sqlite.sql`` invocation parbaked points
+        # operators at in MANIFEST.md.
+        conn.executescript(ddl)
+    finally:
+        conn.close()
+
+
+def test_schema_sqlite_sql_check_constraint_enforces_userstatus_values(
+    tmp_path: Path,
+) -> None:
+    """The SQLite CHECK constraint on ``users.status`` must actually
+    refuse out-of-range values at insert time — otherwise an operator
+    swapping Postgres for SQLite loses the enum guarantee.
+
+    Mirrors the value-set Postgres's native ``CREATE TYPE userstatus
+    AS ENUM`` provides; the #577 fix preserves the contract across the
+    engine swap rather than dropping it.
+    """
+    import sqlite3
+
+    config = _seed_db(tmp_path)
+    out = eject(tmp_path / "export", config=config)
+    ddl = (out / "schema.sqlite.sql").read_text()
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.executescript(ddl)
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO users (id, email, name, password_hash, status, "
+                "created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    "deadbeef" * 4,
+                    "test@example.com",
+                    "Test",
+                    "hash",
+                    "BOGUS",
+                    "2026-01-01",
+                ),
+            )
+        # The three legal values all insert successfully.
+        for i, status in enumerate(("pending", "active", "rejected")):
+            conn.execute(
+                "INSERT INTO users (id, email, name, password_hash, status, "
+                "created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    f"id{i}" + "0" * 28,
+                    f"u{i}@example.com",
+                    "Test",
+                    "hash",
+                    status,
+                    "2026-01-01",
+                ),
+            )
+    finally:
+        conn.close()
+
+
+def test_schema_sql_back_compat_copy_matches_live_engine(tmp_path: Path) -> None:
+    """``schema.sql`` (the unsuffixed file) is kept as a copy of whichever
+    per-dialect file matches the live engine — back-compat with consumers
+    that read the historical filename. The test DB is SQLite, so
+    ``schema.sql`` must equal ``schema.sqlite.sql``."""
+    config = _seed_db(tmp_path)
+    out = eject(tmp_path / "export", config=config)
+    assert (out / "schema.sql").read_text() == (
+        out / "schema.sqlite.sql"
+    ).read_text()
+
+
+def test_manifest_documents_both_dialect_schema_files(tmp_path: Path) -> None:
+    """MANIFEST.md must mention both ``schema.postgres.sql`` and
+    ``schema.sqlite.sql`` so an operator skimming the export knows which
+    file to load against their target engine (#577)."""
+    config = _seed_db(tmp_path)
+    out = eject(tmp_path / "export", config=config)
+    manifest = (out / "MANIFEST.md").read_text()
+    assert "schema.postgres.sql" in manifest
+    assert "schema.sqlite.sql" in manifest
 
 
 # -------------------- CSV data --------------------

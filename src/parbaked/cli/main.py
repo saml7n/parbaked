@@ -909,9 +909,11 @@ def eject_cmd(
 ) -> None:
     """Produce a self-contained export the operator can take anywhere.
 
-    Writes schema.sql + data/*.csv + Dockerfile + fly.toml + .env.example
-    + MANIFEST.md. The MANIFEST points at the Data Format Guarantees
-    doc — the contract every byte in the export is built against.
+    Writes schema.postgres.sql + schema.sqlite.sql + schema.sql (a
+    back-compat copy of the dialect file matching the live engine) +
+    data/*.csv + Dockerfile + fly.toml + .env.example + MANIFEST.md.
+    The MANIFEST points at the Data Format Guarantees doc — the
+    contract every byte in the export is built against.
 
     Idempotent over a prior export — running ``parbaked eject`` again
     against the default ``parbaked-export/`` directory recognises the
