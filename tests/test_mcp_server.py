@@ -4144,3 +4144,104 @@ def test_eject_rejects_non_str_target_dir_with_envelope(
     assert result["ok"] is False
     assert "str" in result["error"]
     assert type(bad).__name__ in result["error"]
+
+
+# -------------- #676: envelope-discipline on the 4 jobs tools --------------
+#
+# #661 carry-over for the jobs tools. The original sweep excluded them
+# because the leak shape was SQLAlchemy ``InvalidRequestError`` (from the
+# ``session.get(JobRecord, id)`` PK lookup or ``JobRecord.status == status``
+# filter), not ``TypeError`` / ``AttributeError``. The envelope-contract
+# gap is the same regardless of the exception type — agent passes a bad-
+# shape value, raw exception leaks past the MCP transport instead of the
+# standard ``{ok: False, error: ...}`` envelope.
+
+
+@pytest.mark.parametrize("bad", [42, [], {}])
+def test_tool_jobs_list_rejects_non_str_status_with_envelope(
+    tmp_path: Path, monkeypatch, bad,
+) -> None:
+    """#676: ``tool_jobs_list(status=42)`` used to leak
+    ``InvalidRequestError`` from the ``JobRecord.status == status``
+    SQLAlchemy filter. ``None`` is the documented default so it stays
+    accepted (``None`` returns every row)."""
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    result = mcp.tool_jobs_list(status=bad)
+    assert result["ok"] is False
+    assert "str" in result["error"]
+    assert type(bad).__name__ in result["error"]
+
+
+@pytest.mark.parametrize("bad", [None, "abc", [], {}])
+def test_tool_jobs_retry_rejects_non_int_id_with_envelope(
+    tmp_path: Path, monkeypatch, bad,
+) -> None:
+    """#676: ``tool_jobs_retry(None)`` / ``tool_jobs_retry("abc")``
+    used to leak ``InvalidRequestError`` from
+    ``session.get(JobRecord, id)``."""
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    result = mcp.tool_jobs_retry(bad)
+    assert result["ok"] is False
+    assert "int" in result["error"]
+    assert type(bad).__name__ in result["error"]
+
+
+@pytest.mark.parametrize("bad", [None, "abc", [], {}])
+def test_tool_jobs_cancel_rejects_non_int_id_with_envelope(
+    tmp_path: Path, monkeypatch, bad,
+) -> None:
+    """#676: same ``InvalidRequestError`` leak as ``tool_jobs_retry``."""
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    result = mcp.tool_jobs_cancel(bad)
+    assert result["ok"] is False
+    assert "int" in result["error"]
+    assert type(bad).__name__ in result["error"]
+
+
+@pytest.mark.parametrize("bad", [42, [], {}])
+def test_tool_jobs_purge_rejects_non_str_status_with_envelope(
+    tmp_path: Path, monkeypatch, bad,
+) -> None:
+    """#676: ``tool_jobs_purge(status=42)`` used to leak raw
+    ``AttributeError`` from ``status.split(',')``. ``None`` stays
+    accepted (default sweeps ``done,failed``)."""
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    result = mcp.tool_jobs_purge(status=bad)
+    assert result["ok"] is False
+    assert "str" in result["error"]
+    assert type(bad).__name__ in result["error"]
+
+
+@pytest.mark.parametrize("bad", [None, 42, [], {}])
+def test_tool_jobs_purge_rejects_non_str_older_than_with_envelope(
+    tmp_path: Path, monkeypatch, bad,
+) -> None:
+    """#676: ``tool_jobs_purge(older_than=None)`` / ``older_than=42``
+    used to leak raw ``TypeError`` from inside ``parse_older_than``.
+    Unlike ``status``, ``older_than`` has no documented ``None``-
+    sentinel so it must always be a str (default ``"7d"``)."""
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    result = mcp.tool_jobs_purge(older_than=bad)
+    assert result["ok"] is False
+    assert "str" in result["error"]
+    assert type(bad).__name__ in result["error"]
+
+
+def test_tool_jobs_bool_id_rejected_not_silently_coerced(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#676 defence: ``isinstance(True, int)`` is ``True`` in Python,
+    so the typeguard explicitly checks ``bool`` first — otherwise
+    ``tool_jobs_retry(True)`` would silently coerce to ``id=1``."""
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    for tool in (mcp.tool_jobs_retry, mcp.tool_jobs_cancel):
+        result = tool(True)
+        assert result["ok"] is False
+        assert "int" in result["error"]
+        assert "bool" in result["error"]

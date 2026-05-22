@@ -17,6 +17,26 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **#676 MED — MCP envelope-discipline on the 4 jobs tools.** Carry-over
+  from #661. The original sweep excluded `tool_jobs_list`,
+  `tool_jobs_retry`, `tool_jobs_cancel`, and `tool_jobs_purge` because
+  their bad-input leak shape was SQLAlchemy `InvalidRequestError` (from
+  the `session.get(JobRecord, id)` PK lookup or the
+  `JobRecord.status == status` filter), not `TypeError` /
+  `AttributeError`. The envelope-contract gap is the same regardless of
+  exception type — an agent passing `None` / `int` / `list` / `dict`
+  where the tool expected a `str` (or a non-int where it expected an
+  `int`) got an opaque MCP crash instead of the standard
+  `{ok: False, error: ...}` envelope. Type-guards added up front on
+  `tool_jobs_list` (status), `tool_jobs_retry` (id, with `bool`-reject
+  before `isinstance(int)`), `tool_jobs_cancel` (id, same `bool` guard),
+  and `tool_jobs_purge` (status + older_than). Belt-and-braces
+  `except (InvalidRequestError, TypeError, AttributeError)` wrapping
+  the underlying queue calls catches anything that slips past the
+  guards. Regression coverage in
+  [`tests/test_mcp_server.py`](tests/test_mcp_server.py) parametrises
+  each tool over `None` / `int` / `str` / `list` / `dict` shapes.
+
 ## [1.4.0a18] — 2026-05-23
 
 Eighteenth alpha on the 1.4.0 line. Bundles the a17 FULL-SUITE

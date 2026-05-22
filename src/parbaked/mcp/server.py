@@ -1526,6 +1526,16 @@ def tool_jobs_list(status: str | None = None) -> dict[str, Any]:
     """
     if not _in_parbaked_project():
         return _outside_project('jobs list')
+    # #676: type-guard ``status`` up front. Pre-fix, ``tool_jobs_list(42)``
+    # leaked a raw SQLAlchemy ``InvalidRequestError`` from the
+    # ``JobRecord.status == status`` filter (same #661 family, different
+    # exception type — #661 excluded the jobs tools because their leak
+    # shape was ``InvalidRequestError``, not ``TypeError`` / ``AttributeError``).
+    if status is not None and not isinstance(status, str):
+        return {
+            "ok": False,
+            "error": f"status must be a str, got {type(status).__name__}",
+        }
     if status is not None and status not in _VALID_JOBS_LIST_STATUSES:
         return {
             "ok": False,
@@ -1534,7 +1544,7 @@ def tool_jobs_list(status: str | None = None) -> dict[str, Any]:
                 "pending, running, done, failed, cancelled."
             ),
         }
-    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.exc import InvalidRequestError, OperationalError
     from sqlmodel import select
 
     from parbaked.cli._db import open_session
@@ -1556,6 +1566,9 @@ def tool_jobs_list(status: str | None = None) -> dict[str, Any]:
                 ),
             }
         raise
+    except (InvalidRequestError, TypeError, AttributeError) as exc:
+        # Defence-in-depth — same #676 rationale as ``tool_jobs_retry``.
+        return {"ok": False, "error": f"jobs list failed: {exc}"}
     return {
         "ok": True,
         "jobs": [_record_to_dict(row) for row in rows],
@@ -1577,7 +1590,17 @@ def tool_jobs_retry(id: int) -> dict[str, Any]:
     """
     if not _in_parbaked_project():
         return _outside_project('jobs retry')
-    from sqlalchemy.exc import OperationalError
+    # #676: type-guard ``id`` up front. Pre-fix, ``tool_jobs_retry(None)``
+    # / ``tool_jobs_retry("abc")`` leaked a raw SQLAlchemy
+    # ``InvalidRequestError`` from ``session.get(JobRecord, id)`` instead
+    # of the standard envelope (same #661 family). ``bool`` is rejected
+    # explicitly so ``True``/``False`` don't silently coerce to ``1``/``0``.
+    if isinstance(id, bool) or not isinstance(id, int):
+        return {
+            "ok": False,
+            "error": f"id must be an int, got {type(id).__name__}",
+        }
+    from sqlalchemy.exc import InvalidRequestError, OperationalError
 
     from parbaked.cli._db import open_engine
     from parbaked.queue import retry_job
@@ -1595,6 +1618,11 @@ def tool_jobs_retry(id: int) -> dict[str, Any]:
                 ),
             }
         raise
+    except (InvalidRequestError, TypeError, AttributeError) as exc:
+        # Defence-in-depth in case a non-int slips past the typeguard
+        # (e.g. a subclass that satisfies ``isinstance(int)`` but breaks
+        # SQLAlchemy's PK lookup). Same #661 envelope discipline.
+        return {"ok": False, "error": f"jobs retry failed: {exc}"}
 
 
 def tool_jobs_cancel(id: int) -> dict[str, Any]:
@@ -1607,7 +1635,15 @@ def tool_jobs_cancel(id: int) -> dict[str, Any]:
     """
     if not _in_parbaked_project():
         return _outside_project('jobs cancel')
-    from sqlalchemy.exc import OperationalError
+    # #676: type-guard ``id`` up front. Same #661 family as
+    # ``tool_jobs_retry`` — a non-int leaked ``InvalidRequestError`` from
+    # the ``session.get(JobRecord, id)`` PK lookup.
+    if isinstance(id, bool) or not isinstance(id, int):
+        return {
+            "ok": False,
+            "error": f"id must be an int, got {type(id).__name__}",
+        }
+    from sqlalchemy.exc import InvalidRequestError, OperationalError
 
     from parbaked.cli._db import open_engine
     from parbaked.queue import cancel_job
@@ -1625,6 +1661,9 @@ def tool_jobs_cancel(id: int) -> dict[str, Any]:
                 ),
             }
         raise
+    except (InvalidRequestError, TypeError, AttributeError) as exc:
+        # Defence-in-depth — same rationale as ``tool_jobs_retry``.
+        return {"ok": False, "error": f"jobs cancel failed: {exc}"}
 
 
 def tool_jobs_purge(
@@ -1646,7 +1685,22 @@ def tool_jobs_purge(
     """
     if not _in_parbaked_project():
         return _outside_project('jobs purge')
-    from sqlalchemy.exc import OperationalError
+    # #676: type-guard ``status`` and ``older_than`` up front. Pre-fix,
+    # ``tool_jobs_purge(status=42)`` leaked raw ``AttributeError`` from
+    # ``status.split(",")`` and ``tool_jobs_purge(older_than=None)``
+    # leaked raw ``TypeError`` from inside ``parse_older_than`` (same
+    # #661 family).
+    if status is not None and not isinstance(status, str):
+        return {
+            "ok": False,
+            "error": f"status must be a str, got {type(status).__name__}",
+        }
+    if not isinstance(older_than, str):
+        return {
+            "ok": False,
+            "error": f"older_than must be a str, got {type(older_than).__name__}",
+        }
+    from sqlalchemy.exc import InvalidRequestError, OperationalError
 
     from parbaked.cli._db import open_engine
     from parbaked.queue import parse_older_than, purge_jobs
@@ -1684,6 +1738,9 @@ def tool_jobs_purge(
                 ),
             }
         raise
+    except (InvalidRequestError, TypeError, AttributeError) as exc:
+        # Defence-in-depth — same rationale as ``tool_jobs_retry``.
+        return {"ok": False, "error": f"jobs purge failed: {exc}"}
 
 
 def _mcp_safe_email_transport(config):
