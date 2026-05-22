@@ -138,6 +138,39 @@ promises a CHANGELOG migration recipe for every breaking change.
   code preserves the method + body per RFC 7231, so a client that
   follows redirects reaches the canonical login handler with its
   original payload intact.
+- **`PARBAKED_ENV=production` now refuses to boot with an explicit
+  `jwt_secret` shorter than 32 characters** (#578). Pre-fix, an operator
+  copy-pasting a placeholder like `"secret"` or `" "` into prod TOML / fly
+  secrets passed the auto-generation trip-wire (the value was set, just
+  near-zero-entropy) and ran prod traffic against a trivially
+  brute-forceable HMAC key. The new validator gates on
+  `PARBAKED_ENV=production` explicitly — dev / test runs still accept
+  short or empty values so the historical auto-gen handoff and test
+  fixtures keep working. 32 chars matches the auto-generated
+  `secrets.token_urlsafe(32)` length so the trip-wire never misfires
+  against parbaked's own secrets. Empty `jwt_secret` in prod still flows
+  to the existing `Parbaked._enforce_production_safety` error (which
+  points at fly secrets) — the two guards don't double-fire.
+
+### Fixed
+
+- **`jwt_expiry_days` now bounded `[1, 3650]` at config load** (#582).
+  Pre-fix, `jwt_expiry_days=0` (or negative) issued already-expired
+  tokens so every login round-tripped to a 401, and absurdly large
+  values overflowed downstream time-math. The pydantic field constraint
+  rejects out-of-range values with the field name in the error so the
+  fix is one line in `parbaked.toml`. Default stays 7 days.
+
+- **`app_name` shape validated at config load to keep the email `From:`
+  header well-formed** (#583). Pre-fix, an empty / whitespace-only /
+  newline-containing / `<`/`>`-containing `app_name` rendered into
+  `effective_mail_from_header` as a malformed RFC 5322 header — some
+  providers silently dropped the mail, and CR/LF in particular was a
+  header-injection class. The validator rejects those shapes plus
+  `max_length=80` (longer values risk wrapping into a multi-line header
+  on some transports). Legitimate punctuation like `&` ("Foo & Bar
+  Inc.") is unaffected — only the characters that actually break the
+  header are refused.
 
 ## [1.4.0a9] — 2026-05-22
 

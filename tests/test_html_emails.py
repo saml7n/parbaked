@@ -209,10 +209,15 @@ def test_user_name_is_escaped_in_rejected_email_html() -> None:
 
 
 def test_app_name_with_html_entities_is_escaped() -> None:
-    cfg = _cfg(app_name="Foo & Bar <Beta>")
+    # ``<`` and ``>`` are rejected outright at config-load time (#583) —
+    # they'd produce a malformed email ``From:`` header. ``&`` is still
+    # allowed because it's legitimate punctuation ("Foo & Bar Inc.")
+    # and stays inside the display-name slot of the From: header, so
+    # the HTML-escaping path is the only thing exercised here.
+    cfg = _cfg(app_name="Foo & Bar")
     msg = render_user_verify_email(_user(), "https://example.com/v/X", cfg)
-    assert "Foo & Bar <Beta>" in msg.body
-    assert "Foo &amp; Bar &lt;Beta&gt;" in msg.html
+    assert "Foo & Bar" in msg.body
+    assert "Foo &amp; Bar" in msg.html
 
 
 # -------------------- From: display name (#224) --------------------

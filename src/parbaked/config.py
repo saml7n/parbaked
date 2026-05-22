@@ -21,7 +21,14 @@ import tomllib
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    EmailStr,
+    Field,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -328,7 +335,21 @@ class ParbakedConfig(BaseSettings):
     )
 
     # ---- Branding -------------------------------------------------------
-    app_name: str = Field(default="My App", description="Used in email subjects and bodies")
+    app_name: str = Field(
+        default="My App",
+        max_length=80,
+        description=(
+            "Used in email subjects and bodies. Renders directly into the "
+            "``From:`` header display name via "
+            ":meth:`effective_mail_from_header` — RFC 5322 reserves "
+            "``<``, ``>``, CR and LF in that position, so an empty / "
+            "whitespace-only / newline-containing value produces a "
+            "malformed header at send time. Validated at config load "
+            "(#583): rejects empty / whitespace-only strings, anything "
+            "containing CR/LF, anything containing ``<`` or ``>`` "
+            "(header-injection class), and anything over 80 chars."
+        ),
+    )
     app_url: str = Field(
         default="http://localhost:8000",
         description="Public base URL — used to build approval magic links",
@@ -354,7 +375,20 @@ class ParbakedConfig(BaseSettings):
             "If empty, a random key is generated at startup (sessions reset on restart)."
         ),
     )
-    jwt_expiry_days: int = Field(default=7)
+    jwt_expiry_days: int = Field(
+        default=7,
+        ge=1,
+        le=3650,
+        description=(
+            "How long a user-session JWT is valid, in days. Bounded "
+            "[1, 3650] (#582): zero / negative renders every issued "
+            "token already-expired (every login round-trips to a 401), "
+            "and values beyond ~10 years overflow downstream time-math "
+            "and defeat the whole point of a session lifetime. The "
+            "default — 7 — matches the welcome-back cadence most "
+            "consumer apps land on."
+        ),
+    )
 
     approval_token_secret: str = Field(
         default="",
@@ -629,6 +663,87 @@ class ParbakedConfig(BaseSettings):
             "8KB → many MB is a much wider DoS surface."
         ),
     )
+
+    @field_validator("app_name")
+    @classmethod
+    def _validate_app_name(cls, value: str) -> str:
+        """Reject ``app_name`` shapes that produce a malformed ``From:`` header (#583).
+
+        ``app_name`` renders directly into the email ``From:`` header
+        display name via :meth:`effective_mail_from_header` —
+        ``"<app_name> <addr@example.com>"``. RFC 5322 disallows
+        ``CR``/``LF`` in any header field (header-injection vector)
+        and treats unbalanced ``<``/``>`` as a syntax error. An empty
+        / whitespace-only name renders as ``" <addr@example.com>"``
+        which fails strict address parsers and silently drops mail in
+        some providers' anti-spam pipelines. Reject these at config
+        load instead of producing a quietly-malformed header at send
+        time.
+
+        ``max_length=80`` is enforced by the ``Field`` constraint; this
+        validator covers the shape constraints that don't fit into
+        scalar Field args.
+        """
+        # ``str.strip() == ""`` catches both empty and whitespace-only
+        # (``" "``, ``"\t"``, ``"\n"``).
+        if not value or not value.strip():
+            raise ValueError(
+                "app_name must not be empty or whitespace-only — it "
+                "renders into the email From: header display name, "
+                "and an empty value produces a malformed header that "
+                "some mail providers silently drop."
+            )
+        for bad in ("\r", "\n"):
+            if bad in value:
+                raise ValueError(
+                    "app_name must not contain CR or LF — these are "
+                    "header-injection characters and produce a "
+                    "malformed email From: header."
+                )
+        for bad in ("<", ">"):
+            if bad in value:
+                raise ValueError(
+                    f"app_name must not contain {bad!r} — the email "
+                    "From: header uses < and > to delimit the address, "
+                    "and an embedded one produces a malformed header."
+                )
+        return value
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        # Post-construction guard for the ``jwt_secret`` prod-entropy
+        # floor (#578). Runs AFTER pydantic finishes parsing so we can
+        # raise :class:`ParbakedConfigError` cleanly — a
+        # ``@model_validator(mode="after")`` or ``model_post_init``
+        # exception gets wrapped inside ``ValidationError`` and the
+        # caller-facing exception class is lost.
+        #
+        # Auto-generated secrets use ``secrets.token_urlsafe(32)``
+        # (~43 chars of base64url) so they never hit this floor. The
+        # check only fires when ``PARBAKED_ENV=production`` AND an
+        # explicit ``jwt_secret`` shorter than 32 chars was supplied
+        # — guarding against operators copy-pasting placeholder
+        # values like ``"secret"`` or ``" "`` into prod TOML / fly
+        # secrets.
+        #
+        # Dev / test mode skip the gate entirely so the historical
+        # ``jwt_secret=""`` autogen path stays intact and short test-
+        # fixture secrets keep working in non-production runs.
+        if self.env == "production" and self.jwt_secret and len(self.jwt_secret) < 32:
+            from parbaked.exceptions import ParbakedConfigError
+
+            raise ParbakedConfigError(
+                "jwt_secret must be at least 32 characters in "
+                "production mode. Got a value of length "
+                f"{len(self.jwt_secret)}. Generate a strong secret "
+                "with `openssl rand -hex 32` and set it via "
+                "PARBAKED_JWT_SECRET (or fly secrets / equivalent). "
+                "The auto-generated dev secrets use ~43 chars of "
+                "base64url for the same reason — short or "
+                "placeholder values like \"secret\" / \" \" have "
+                "near-zero entropy and are trivial to brute-force "
+                "against issued tokens."
+            )
 
     def effective_approval_secret(self) -> str:
         """Return the secret used to sign approval tokens (fallback chain)."""
