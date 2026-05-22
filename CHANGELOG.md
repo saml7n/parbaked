@@ -15,6 +15,22 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+- **SPA fallback normalises the URL path before the backend-reserved
+  check** (#576). Pre-fix, `_path_is_backend_reserved` checked
+  `scope["path"]` literally, but uvicorn does not collapse leading
+  double-slashes, percent-encoded NUL bytes, or apply case folding —
+  so `//health`, `///admin/api`, `//admin/api/users`, `//auth`,
+  `/Auth/login`, and `/health%00` all bypassed the gate and silently
+  fell through to the SPA, returning `200 + index.html` instead of
+  the backend's JSON 404. JS consumers building URLs via
+  `new URL("/admin/api/users", baseURL)` with a trailing-slash
+  baseURL produce `//admin/api/users`, the exact shape that crashes
+  on `JSON.parse` of an HTML body. The fix collapses runs of `/` to
+  a single `/`, lowercases for the comparison (parbaked-owned paths
+  are lowercase by convention), and rejects any path containing
+  `%00` or a literal NUL byte. Same family as #357 / #532 / #548
+  closed for other shapes of the same JSON-consumer-corruption bug.
+
 ### Fixed
 
 - **MCP `tool_add_model` now rejects every Pydantic-reserved `model_*`

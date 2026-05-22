@@ -31,6 +31,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import logging
+import re
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -859,8 +860,29 @@ def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
             (which has stripped its leading ``/`` and applied OS
             separators). Keeping the prefix list in real-URL shape
             (``"/auth/"``) keeps it greppable next to the docs.
+
+            Before the membership check, normalise the scope path
+            (#576): uvicorn does not collapse leading double-slashes,
+            so ``//health`` / ``///admin/api`` / ``/Auth/login`` /
+            ``/health%00`` all reach this helper verbatim and would
+            silently fall through to the SPA. JS consumers building
+            URLs via ``new URL("/admin/api/users", baseURL)`` with a
+            trailing-slash baseURL produce ``//admin/api/users``,
+            which is the exact shape that breaks on ``JSON.parse`` of
+            an HTML 200. The normalisation is local to this check —
+            we don't mutate ``scope["path"]`` because other consumers
+            (logging, routing) want the raw form.
             """
             url_path = scope.get("path", "") or ""
+            # NUL byte / %00 in the URL is never a legitimate parbaked
+            # path. Treat as reserved so the SPA fallback refuses it
+            # and the underlying 404 propagates.
+            if "\x00" in url_path or "%00" in url_path.lower():
+                return True
+            # Collapse runs of ``/`` into a single ``/`` and lowercase
+            # for the comparison — parbaked-owned paths are lowercase
+            # by convention, so ``/Auth/login`` must not bypass.
+            url_path = re.sub(r"/+", "/", url_path).lower()
             if url_path in _BACKEND_EXACT:
                 return True
             return any(url_path.startswith(p) for p in _BACKEND_PREFIXES)
