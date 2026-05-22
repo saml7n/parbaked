@@ -1230,6 +1230,46 @@ def test_add_model_rejects_additional_pydantic_reserved_names(
     assert not (tmp_path / "models.py").exists()
 
 
+# -------------------- add_model (#599: SQLAlchemy-reserved field names) ------
+
+
+@pytest.mark.parametrize(
+    "reserved_field",
+    sorted(mcp._SQLALCHEMY_RESERVED_FIELD_NAMES),
+)
+def test_add_model_rejects_sqlalchemy_reserved_field_name(
+    tmp_path: Path, reserved_field: str
+) -> None:
+    """#599: SQLAlchemy / SQLModel reserve ``metadata`` / ``registry`` /
+    ``__tablename__`` / ``__table__`` / ``__mapper__`` /
+    ``__table_args__`` / ``__abstract__`` on every DeclarativeBase
+    subclass — a SQLModel column with any of these names shadows the
+    class-level attribute and crashes ``import models`` with
+    ``InvalidRequestError``. The #558 fix only covered the Pydantic
+    half of SQLModel's parentage; #599 closes the SQLAlchemy half.
+    Every name in the SQLAlchemy-reserved set must reject with the
+    structured error AND leave models.py unwritten."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {reserved_field: "str"})
+    assert result["ok"] is False
+    assert reserved_field in result["error"]
+    assert "SQLAlchemy" in result["error"] or "reserved" in result["error"]
+    assert not (tmp_path / "models.py").exists()
+
+
+def test_add_model_pydantic_reservation_still_rejects(tmp_path: Path) -> None:
+    """#599 regression: adding the SQLAlchemy-reserved set must not
+    weaken the existing #558 Pydantic-reserved check. ``model_config``
+    is the canonical Pydantic-reserved name — it must keep rejecting
+    with the Pydantic-flavoured error message."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {"model_config": "str"})
+    assert result["ok"] is False
+    assert "model_config" in result["error"]
+    assert "Pydantic" in result["error"] or "pydantic" in result["error"]
+    assert not (tmp_path / "models.py").exists()
+
+
 # -------------------- add_model (#524: type names auto-importable) -----------
 
 
