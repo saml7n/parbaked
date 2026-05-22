@@ -17,6 +17,21 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **`tool_add_model` rejects `ast.BinOp` multi-type union annotations**
+  (#660). PEP 604 multi-type unions (`str|int`, `str|int|None`) parse
+  as `ast.BinOp`; each side's leftmost `ast.Name` resolved into the
+  auto-import set, so the root-name walker passed the validator and
+  the literal union landed in `models.py`. The next `parbaked dev`
+  boot then crashed because SQLModel has no column-type inference
+  for a bare `X | Y` multi-type union at class construction. Same
+  write-then-fail family as #635 / #640;
+  `_top_level_unsupported_annotation` extended to reject multi-type
+  `ast.BinOp` alongside the existing `Attribute` / `Tuple` /
+  `Constant` / `Subscript` shapes, with the same "not in auto-
+  imported set" envelope. The single-Name + `None` Optional idiom
+  (`int | None`) stays accepted — that's the supported SQLModel
+  nullable-column form.
+
 ## [1.4.0a17] — 2026-05-22
 
 Seventeenth alpha on the 1.4.0 line. Bundles the a16 FULL-SUITE

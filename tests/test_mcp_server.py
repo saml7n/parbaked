@@ -1822,6 +1822,84 @@ def test_add_model_still_accepts_bare_datetime(tmp_path: Path) -> None:
     assert result["ok"] is True
 
 
+# -------------------- add_model (#660: AST BinOp union-syntax annotations) ----
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        "str|int",
+        "str|int|None",
+        "str | int",
+        "str | int | None",
+    ],
+)
+def test_add_model_rejects_binop_union_annotation(
+    tmp_path: Path, annotation: str
+) -> None:
+    """#660: multi-type PEP 604 union annotations (``"str|int"``,
+    ``"str|int|None"``) parse as ``ast.BinOp``. Pre-fix, the root-name
+    walker resolved each side to its leftmost ``ast.Name`` — both
+    ``str`` and ``int`` are in the auto-import set — so unsupported
+    was empty and the literal union landed in ``models.py``. The next
+    ``parbaked dev`` boot then crashed because SQLModel has no column-
+    type inference for a bare ``X | Y`` multi-type union at class
+    construction. Same write-then-fail family as #524 / #623 / #635 /
+    #640; ``_top_level_unsupported_annotation`` extended to reject
+    the shape outright. The single-Name + ``None`` Optional idiom
+    (``"int | None"``) stays accepted — see
+    ``test_add_model_still_accepts_optional_binop``."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {"x": annotation})
+    assert result["ok"] is False, (
+        f"{annotation!r} was accepted but would crash on next boot"
+    )
+    assert "auto-imported set" in result["error"]
+    assert not (tmp_path / "models.py").exists()
+
+
+def test_add_model_rejects_typing_union_subscript_annotation(
+    tmp_path: Path,
+) -> None:
+    """#660 sanity check: the typing-module union (``Union[str, int]``)
+    parses as ``ast.Subscript`` and was already rejected via #640. Pin
+    that the BinOp extension doesn't accidentally regress that path."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {"x": "Union[str, int]"})
+    assert result["ok"] is False
+    assert "auto-imported set" in result["error"]
+    assert not (tmp_path / "models.py").exists()
+
+
+def test_add_model_still_accepts_bare_str_after_binop_reject(
+    tmp_path: Path,
+) -> None:
+    """#660 sanity check: the new ``ast.BinOp`` rejection must not
+    over-fire on a plain ``str`` annotation (``ast.Name``)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {"x": "str"})
+    assert result["ok"] is True
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        "int | None",
+        "str | None",
+        "None | int",
+    ],
+)
+def test_add_model_still_accepts_optional_binop(
+    tmp_path: Path, annotation: str
+) -> None:
+    """#660 sanity check: the single-Name + ``None`` form is the
+    SQLModel nullable-column idiom and must still be accepted after the
+    new BinOp rejection — including the reversed form ``None | X``."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {"x": annotation})
+    assert result["ok"] is True
+
+
 # -------------------- add_model (#531: case-insensitive table collision) ------
 
 
