@@ -15,6 +15,24 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+### Fixed
+
+## [1.4.0a14] — 2026-05-22
+
+Fourteenth alpha on the 1.4.0 line. Bundles both a13 pen-test findings:
+- **#622 HIGH** — `PARBAKED_RATELIMIT_*` malformed values silently
+  disabled brute-force protection. Strict regex validator now fires
+  at boot for all 7 rate-limit fields.
+- **#623 MED** — `tool_add_model` auto-import set no longer includes
+  `list`/`dict`/`tuple`/`set`; existing unknown-annotation error fires
+  up front instead of write-then-crash-at-boot.
+
+a13 pen-test confirmed Option A (#618 framework-level POST alias)
+broke the plateau: a13→a14 findings are NEW SURFACES, not adjacent
+scope gaps. After this lands, TESTER re-fires Phase 7.
+
+### Security
+
 - **Boot-time validation of `ratelimit_*` format strings** (#622, HIGH).
   Every `ratelimit_*` field in `ParbakedConfig` (`ratelimit_signup`,
   `ratelimit_login`, `ratelimit_password_reset`, `ratelimit_reset_token`,
