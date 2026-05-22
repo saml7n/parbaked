@@ -499,12 +499,12 @@ def dev(
         if env_port is not None:
             try:
                 port = int(env_port)
-            except ValueError:
+            except ValueError as err:
                 error(
                     f"PARBAKED_DEV_PORT={env_port!r} is not an integer. "
                     "Valid ports are 1-65535."
                 )
-                raise typer.Exit(1)
+                raise typer.Exit(1) from err
         else:
             port = 8000
     if host is None:
