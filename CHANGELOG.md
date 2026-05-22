@@ -35,6 +35,25 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **MCP `tool_add_model` now rejects SQLAlchemy-reserved field names
+  like `metadata` / `registry` / `__tablename__`** (#599). The #558 fix
+  derived `_PYDANTIC_RESERVED_FIELD_NAMES` dynamically from
+  `dir(BaseModel)` filtered to the `model_*` prefix — but SQLModel
+  inherits from `DeclarativeBase` too, and SQLAlchemy reserves its own
+  class-level attributes (`metadata`, `registry`, `__tablename__`,
+  `__table__`, `__mapper__`, `__table_args__`, `__abstract__`) on every
+  mapped class. A consumer-supplied field with any of those names slips
+  past the `isidentifier` check (dunders are valid identifiers), shadows
+  the SQLAlchemy class attribute, and crashes `import models` at
+  class-construction time with `sqlalchemy.exc.InvalidRequestError`.
+  Same write-then-fail family as #523/#558, just the SQLAlchemy half of
+  SQLModel's parentage instead of the Pydantic half. The SQLAlchemy
+  reserved set is hand-pinned (these attributes are stable across
+  SQLModel / SQLAlchemy minor versions, unlike Pydantic's `model_*`
+  prefix); `tool_add_model` now checks both sets and returns a
+  structured `{"ok": False, "error": "field name ... conflicts with a
+  SQLAlchemy-reserved name; pick a different field name"}` rejection.
+
 ## [1.4.0a10] — 2026-05-22
 
 Tenth alpha on the 1.4.0 line. Bundles the full a9-cycle regression

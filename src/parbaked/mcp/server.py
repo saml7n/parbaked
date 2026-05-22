@@ -557,6 +557,33 @@ _PYDANTIC_RESERVED_FIELD_NAMES = frozenset(
     name for name in dir(BaseModel) if name.startswith("model_")
 )
 
+# #599: SQLAlchemy / SQLModel reserve their own class-level attributes
+# on every ``DeclarativeBase`` subclass — ``metadata`` is the registry
+# the ORM walks to discover tables; ``__tablename__`` / ``__table__`` /
+# ``__mapper__`` / ``__table_args__`` are the SQLAlchemy mapping hooks;
+# ``registry`` is the central type registry. A consumer-supplied field
+# with any of these names shadows the class-level attribute and crashes
+# ``import models`` with ``sqlalchemy.exc.InvalidRequestError`` (or
+# silently breaks the mapper). Same family as the #523/#558
+# Pydantic-reserved guard — except the source of the collision is the
+# *SQLAlchemy* half of SQLModel's parentage rather than the Pydantic
+# half. Hand-pinned because these attributes are stable across SQLModel
+# / SQLAlchemy minor versions, unlike Pydantic's ``model_*`` prefix.
+_SQLALCHEMY_RESERVED_FIELD_NAMES = frozenset({
+    "metadata",
+    "registry",
+    "__tablename__",
+    "__table__",
+    "__mapper__",
+    "__table_args__",
+    "__abstract__",
+})
+
+# Combined reserved set used by ``tool_add_model``'s field-name check.
+_RESERVED_FIELD_NAMES = (
+    _PYDANTIC_RESERVED_FIELD_NAMES | _SQLALCHEMY_RESERVED_FIELD_NAMES
+)
+
 
 # Names ``tool_add_model`` is willing to write into a field annotation
 # without crashing the resulting ``models.py`` on import. Two sources:
@@ -890,13 +917,16 @@ def tool_add_model(
                 ),
             }
 
-    # #523: Pydantic v2 reserves ``model_config`` / ``model_fields`` /
-    # ``model_validate`` / etc. on every BaseModel subclass — SQLModel
+    # #523/#558: Pydantic v2 reserves ``model_config`` / ``model_fields``
+    # / ``model_validate`` / etc. on every BaseModel subclass — SQLModel
     # inherits from BaseModel, so a column named ``model_config``
     # collides at class-construction time with ``PydanticUserError``.
-    # The isidentifier check let these through pre-#523 because the
-    # names are syntactically valid identifiers. Reject explicitly so
-    # the agent gets a structured error rather than a write-then-fail.
+    # #599: SQLAlchemy / SQLModel reserve ``metadata`` / ``__tablename__``
+    # / ``__table__`` / etc. on every DeclarativeBase subclass — same
+    # crash mode (``InvalidRequestError`` at class construction), same
+    # carry-over gap (isidentifier let them through). Reject both sets
+    # explicitly so the agent gets a structured error rather than a
+    # write-then-fail on ``import models``.
     for field_name in fields:
         if field_name in _PYDANTIC_RESERVED_FIELD_NAMES:
             return {
@@ -904,6 +934,15 @@ def tool_add_model(
                 "error": (
                     f"field name {field_name!r} conflicts with a "
                     "Pydantic-reserved name; pick a different field name"
+                ),
+            }
+        if field_name in _SQLALCHEMY_RESERVED_FIELD_NAMES:
+            return {
+                "ok": False,
+                "error": (
+                    f"field name {field_name!r} conflicts with a "
+                    "SQLAlchemy-reserved name; pick a different field "
+                    "name"
                 ),
             }
 
