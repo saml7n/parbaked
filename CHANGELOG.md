@@ -34,6 +34,29 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **Framework-level POST trailing-slash alias across the entire app surface**
+  (#618). #568 / #613 landed per-route stacked-decorator aliases on
+  `/auth/login` and its siblings, but the gap stayed open for every
+  other POST surface: admin HTML form posts
+  (`/auth/admin/login`, `/auth/admin/logout`,
+  `/auth/admin/{id}/approve|reject`), the `/admin/api/*` JSON surface
+  (`/admin/api/users/{email}/approve|reject|reset-password`), and any
+  consumer route added via `tool_add_route` or dropped into
+  `routes/*.py` — all returned 405 on the trailing-slash form under
+  real uvicorn. Per-route aliasing would have meant repeating the
+  stacked-decorator pattern on every new POST endpoint forever and
+  still couldn't cover consumer routes. The fix is a single pass in
+  `parbaked.runtime._add_post_trailing_slash_aliases`, called from
+  `create_app` after every router is mounted: walk every registered
+  POST route, register a trailing-slash alias (with
+  `include_in_schema=False`) for any path that doesn't already have
+  one. Preserves the canonical route's `dependencies` (auth,
+  rate-limit), `response_model`, `status_code`, `responses`, and
+  `response_class` so the alias behaves identically — not a stripped-
+  down duplicate. The existing #568 / #613 explicit aliases stay as
+  belt-and-braces; the pass's dedup-set check detects them and skips
+  double registration.
+
 ## [1.4.0a12] — 2026-05-22
 
 Twelfth alpha on the 1.4.0 line. Bundles both a11 pen-test findings:

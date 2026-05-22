@@ -245,6 +245,123 @@ def _discover_routes(app: FastAPI, routes_dir: Path) -> tuple[int, dict[str, int
     return count, by_subdir
 
 
+#: Route attributes that map 1-to-1 to ``FastAPI.add_api_route`` kwargs.
+#: Used by ``_add_post_trailing_slash_aliases`` (#618) so the alias
+#: route preserves the canonical route's dependencies, response model,
+#: status code, response class, OpenAPI metadata, etc. Any kwarg
+#: ``add_api_route`` accepts that maps to a same-named attribute on
+#: :class:`fastapi.routing.APIRoute` belongs here. ``methods`` is
+#: handled separately (hard-coded to ``["POST"]``); ``include_in_schema``
+#: is forced to ``False`` on the alias so ``/openapi.json`` stays
+#: canonical.
+_ALIAS_PRESERVED_ATTRS: tuple[str, ...] = (
+    "response_model",
+    "status_code",
+    "tags",
+    "dependencies",
+    "summary",
+    "description",
+    "response_description",
+    "responses",
+    "deprecated",
+    "operation_id",
+    "response_model_include",
+    "response_model_exclude",
+    "response_model_by_alias",
+    "response_model_exclude_unset",
+    "response_model_exclude_defaults",
+    "response_model_exclude_none",
+    "response_class",
+    "openapi_extra",
+)
+
+
+def _add_post_trailing_slash_aliases(app: FastAPI) -> None:
+    """For every POST route on ``app``, register a trailing-slash alias
+    that points at the same endpoint (#618).
+
+    Why framework-level, not per-route: Starlette's
+    ``redirect_slashes`` doesn't propagate through ``APIRouter`` mount
+    boundaries on POST under real uvicorn (only ``TestClient`` short-
+    circuits the mount stack), so ``POST /auth/login/`` returned 405 in
+    production — the bug #568 originally fixed for ``/auth/login`` and
+    #613 extended to the sibling auth POSTs. Per-route aliasing
+    doesn't cover the admin HTML form posts (``/auth/admin/login``,
+    ``/auth/admin/logout``, ``/auth/admin/{id}/approve|reject``), the
+    JSON admin API (``/admin/api/users/{email}/approve|reject|reset-
+    password``), or consumer routes added by ``tool_add_route``. This
+    pass runs ONCE at boot, after every router is mounted, and adds a
+    trailing-slash duplicate for every POST route that doesn't already
+    have one. The alias is ``include_in_schema=False`` so the canonical
+    form stays the only documented route in ``/openapi.json``.
+
+    Per-route aliases from #568 / #613 are preserved as belt-and-
+    braces: the dedup-set check below skips any POST whose ``path +
+    "/"`` is already registered, so the explicit stacked decorators in
+    ``auth/router.py`` don't double-register.
+
+    Attribute preservation: every kwarg that ``add_api_route`` accepts
+    AND that lives on :class:`fastapi.routing.APIRoute` as a same-named
+    attribute is forwarded from the canonical route to the alias (see
+    :data:`_ALIAS_PRESERVED_ATTRS`). That includes ``dependencies``
+    (auth, rate-limit, CSRF), ``response_model``, ``status_code``,
+    ``responses`` (the 401 / 429 envelope), and ``response_class``.
+    Stripping any of these would silently downgrade the alias relative
+    to the canonical route — e.g. a rate-limited route's alias firing
+    without the rate-limit dependency would be a worse bug than the
+    405 we're fixing.
+
+    Idempotent: re-running the pass on an already-aliased app is a
+    no-op because the dedup check sees the existing trailing form.
+    """
+    from fastapi.routing import APIRoute
+
+    # Snapshot of every registered path so we can skip aliases that
+    # already exist (the #568 / #613 stacked-decorator pattern, or a
+    # consumer who registered both ``/x`` and ``/x/`` themselves).
+    existing_paths: set[str] = {
+        getattr(r, "path", "") for r in app.routes
+    }
+
+    # Collect first, mutate second. ``app.add_api_route`` appends to
+    # ``app.routes``, so iterating-while-appending would alias the
+    # aliases (infinite growth on each ``/x/`` that lacks a ``/x//``).
+    aliases_to_add: list[APIRoute] = []
+    for route in app.routes:
+        if not isinstance(route, APIRoute):
+            continue
+        methods = route.methods or set()
+        if "POST" not in methods:
+            continue
+        path = route.path
+        if not path or path.endswith("/"):
+            # Empty paths shouldn't exist on a real route, and a route
+            # already terminating in ``/`` is the trailing form (or
+            # the bare root ``"/"``) — neither needs an alias.
+            continue
+        alias_path = path + "/"
+        if alias_path in existing_paths:
+            continue
+        aliases_to_add.append(route)
+        # Reserve the alias slot so a second POST route at the same
+        # path (rare but possible) doesn't double-register.
+        existing_paths.add(alias_path)
+
+    for route in aliases_to_add:
+        kwargs: dict[str, Any] = {}
+        for attr in _ALIAS_PRESERVED_ATTRS:
+            if hasattr(route, attr):
+                kwargs[attr] = getattr(route, attr)
+        app.add_api_route(
+            route.path + "/",
+            route.endpoint,
+            methods=["POST"],
+            include_in_schema=False,
+            name=(route.name + "_trailing_slash_alias") if route.name else None,
+            **kwargs,
+        )
+
+
 def create_app(
     *,
     config_path: Path | str | None = None,
@@ -450,6 +567,17 @@ def _create_app_inner(
         Path(routes_dir) if routes_dir is not None else Path(config.routes_dir)
     )
     route_count, route_breakdown = _discover_routes(app, resolved_routes_dir)
+
+    # Framework-level POST trailing-slash alias pass (#618). Runs AFTER
+    # every router is mounted (parbaked-owned + consumer ``routes/*.py``)
+    # so it picks up the entire POST surface — admin HTML form posts,
+    # the ``/admin/api/*`` JSON surface, and consumer routes from
+    # ``tool_add_route`` all get the same NOT-405 contract that #568
+    # landed for ``/auth/login`` and #613 extended to its siblings.
+    # Per-route aliasing (the stacked ``@router.post("/x", "/x/")``
+    # pattern in ``auth/router.py``) doesn't reach admin or consumer
+    # routes; this pass does it once, here, for the whole app.
+    _add_post_trailing_slash_aliases(app)
 
     _mount_frontend(app, config)
 
