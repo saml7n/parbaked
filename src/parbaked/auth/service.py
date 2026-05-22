@@ -1091,13 +1091,15 @@ def request_email_change(
     templates: Templates,
     change_url_prefix: str,
     ip: str | None = None,
-) -> tuple[EmailChangeOutcome, Callable[[], None] | None]:
+) -> tuple[EmailChangeOutcome, Callable[[], bool] | None]:
     """Mint + send a verify link for an email-change request (#275).
 
     Returns ``(outcome, send_verify)``. ``send_verify`` is a zero-arg
-    callable the caller is expected to dispatch (HTTP wraps it in
-    ``BackgroundTasks.add_task``); ``None`` on the non-sending branches
-    (same_email / conflict).
+    callable the caller dispatches inline (#573 — authed endpoint, so
+    delivery status is exposed in the response) or via BackgroundTasks.
+    Returns ``True`` when the transport accepted the message, ``False``
+    on transport failure (still logged). ``None`` on the non-sending
+    branches (same_email / conflict).
 
     The verify link is sent to the NEW address — GDPR-correct flow: prove
     you can read the destination inbox before we move the account onto it.
@@ -1185,8 +1187,13 @@ def request_email_change(
     )
     message = templates.email_change_verify(user, normalised, verify_url, config)
 
-    def send_verify() -> None:
-        safe_send(email_transport, message)
+    def send_verify() -> bool:
+        # Returns the underlying ``safe_send`` boolean so the
+        # authenticated ``POST /auth/me/email`` caller can surface an
+        # honest ``email_delivered`` field (#573). Pre-existing call
+        # sites that ignore the return (no-op pattern from #275) stay
+        # correct — bool is just a stricter ``None``.
+        return safe_send(email_transport, message)
 
     log_event(
         "user.email_change.request",

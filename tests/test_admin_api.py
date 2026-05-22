@@ -211,6 +211,77 @@ def test_users_list_status_filter(setup) -> None:
     assert emails == {"pending@example.com"}
 
 
+def test_users_list_invalid_status_filter_400s(setup) -> None:
+    """#569: garbage ``status_filter`` value returns 400 with a clear
+    detail string — pre-fix it silently returned the empty list, so a
+    caller typo (``?status_filter=Pending``, ``?status_filter=approved``)
+    looked like "no matching users" instead of "you misspelled the
+    parameter."
+    """
+    client, pb = setup
+    _seed_pending(pb, "alice@example.com")
+    r = client.get(
+        "/admin/api/users",
+        params={"status_filter": "approved"},  # legal values are pending/active/rejected
+        headers=_admin_headers(pb),
+    )
+    assert r.status_code == 400, r.text
+    body = r.json()
+    assert "invalid status_filter" in body["detail"]
+    # Detail names the rejected value so the caller can spot the typo.
+    assert "approved" in body["detail"]
+
+
+def test_users_list_hides_tombstoned_by_default(setup) -> None:
+    """#572: soft-deleted (GDPR Article 17) users are filtered out of
+    the default admin listing — their scrubbed rows are noise for the
+    common "show me my users" call. The tombstone signal is the
+    poisoned ``!deleted!`` password_hash sentinel set by
+    ``parbaked.auth.service.delete_user``.
+    """
+    from parbaked.auth.service import delete_user
+    from parbaked.hooks import Hooks
+
+    client, pb = setup
+    alive = _seed_pending(pb, "alive@example.com")  # noqa: F841
+    doomed = _seed_pending(pb, "doomed@example.com")
+    with Session(pb.engine) as s:
+        # Re-read in this session so the scrub commits cleanly.
+        doomed = s.get(User, doomed.id)
+        delete_user(doomed, session=s, config=pb.config, hooks=Hooks())
+
+    r = client.get("/admin/api/users", headers=_admin_headers(pb))
+    assert r.status_code == 200
+    emails = {u["email"] for u in r.json()["users"]}
+    assert emails == {"alive@example.com"}, emails
+
+
+def test_users_list_include_deleted_surfaces_tombstoned(setup) -> None:
+    """#572: ``?include_deleted=true`` opt-in restores the pre-fix
+    behaviour for the rare case operators need to audit deleted rows.
+    """
+    from parbaked.auth.service import delete_user
+    from parbaked.hooks import Hooks
+
+    client, pb = setup
+    _seed_pending(pb, "alive@example.com")
+    doomed = _seed_pending(pb, "doomed@example.com")
+    with Session(pb.engine) as s:
+        doomed = s.get(User, doomed.id)
+        delete_user(doomed, session=s, config=pb.config, hooks=Hooks())
+
+    r = client.get(
+        "/admin/api/users",
+        params={"include_deleted": "true"},
+        headers=_admin_headers(pb),
+    )
+    assert r.status_code == 200
+    emails = {u["email"] for u in r.json()["users"]}
+    assert "alive@example.com" in emails
+    # The scrubbed row's email is ``deleted-{uuid}@parbaked.invalid``.
+    assert any(e.endswith("@parbaked.invalid") for e in emails), emails
+
+
 # ---------------------------------------------------------------------------
 # GET /users/{email} — single user shape
 # ---------------------------------------------------------------------------

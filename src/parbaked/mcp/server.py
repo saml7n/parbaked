@@ -1704,6 +1704,63 @@ def tool_admin_signin() -> dict[str, Any]:
     }
 
 
+def tool_admin_bearer(ttl_hours: int = 12) -> dict[str, Any]:
+    """Mint an admin Bearer token for ``/admin/api/*`` (#562).
+
+    Returns the same admin-session JWT the cookie carries — drop it
+    straight into ``Authorization: Bearer <token>`` against the JSON
+    admin API. No HTML CSRF dance, no cookie scraping; the canonical
+    programmatic-admin handshake.
+
+    Pre-#562 an agent that wanted to drive ``/admin/api/*`` had to
+    either replay the HTML admin login form (scrape the CSRF token off
+    a GET first) or shell out to ``parbaked admin signin`` and follow
+    the magic link in a browser. Both unfriendly for AI-driven
+    workflows. This tool closes the gap: one MCP call, one Bearer
+    token, ready to go.
+
+    Returns ``{"ok": True, "token": "...", "token_type": "Bearer",
+    "valid_hours": N}``. The token is the same shape
+    ``parbaked.auth.tokens.create_admin_session_token`` mints for the
+    cookie — same secret, same audience claim, same revocation table.
+    Logging the cookie-flow out (``POST /auth/admin/logout``) revokes
+    this token too (#359 / #424).
+
+    ``ttl_hours`` defaults to the cookie's 12-hour ceiling; pass a
+    smaller value for short-lived CI tokens.
+    """
+    if not _in_parbaked_project():
+        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+
+    from parbaked.auth.tokens import create_admin_session_token
+    from parbaked.cli._db import load_config
+
+    config = load_config()
+    if not config.effective_approval_secret():
+        return {
+            "ok": False,
+            "error": (
+                "No JWT / approval-token secret configured. Set "
+                "PARBAKED_JWT_SECRET (or PARBAKED_APPROVAL_TOKEN_SECRET) "
+                "and try again."
+            ),
+        }
+
+    if ttl_hours < 1:
+        return {
+            "ok": False,
+            "error": f"ttl_hours must be >= 1; got {ttl_hours}",
+        }
+
+    token = create_admin_session_token(config, ttl_hours=ttl_hours)
+    return {
+        "ok": True,
+        "token": token,
+        "token_type": "Bearer",
+        "valid_hours": ttl_hours,
+    }
+
+
 def tool_eject(
     target_dir: str | None = None,
     *,
@@ -2195,6 +2252,16 @@ TOOLS: dict[str, tuple[str, Callable[..., dict[str, Any]]]] = {
         "genuinely one-shot — first verify burns the nonce, peer "
         "URLs minted off the same prior nonce stop working (#280).",
         tool_admin_signin,
+    ),
+    "admin_bearer": (
+        "Mint an admin Bearer token for `/admin/api/*` — the "
+        "canonical programmatic-admin handshake (#562). Returns "
+        "the same admin-session JWT the cookie carries; drop it "
+        "straight into `Authorization: Bearer <token>` against the "
+        "JSON admin API. No HTML CSRF dance, no cookie scraping. "
+        "Default TTL 12h; pass `ttl_hours` to shorten. Revoked by "
+        "`POST /auth/admin/logout` like any cookie-flow session.",
+        tool_admin_bearer,
     ),
     "eject": (
         "Run `parbaked eject` — produce a self-contained "

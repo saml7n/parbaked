@@ -299,9 +299,15 @@ def build_admin_api_router(
     router = APIRouter(
         prefix=prefix,
         tags=["admin-api"],
-        # Keep the JSON surface out of OpenAPI for now — the HTML admin
-        # tree is already ``include_in_schema=False`` and we want the
-        # JSON shape documented in AGENTS.md before publishing it.
+        # Intentionally hidden from ``GET /openapi.json`` (#570). The
+        # HTML admin tree is already ``include_in_schema=False`` and
+        # the JSON surface inherits the same posture: we don't want
+        # generic OpenAPI-shaped clients pointed at consumer apps to
+        # discover the admin endpoints by spec-scrape. The canonical
+        # shape lives in AGENTS.md ("Admin API at ``/admin/api/*``")
+        # plus the docstrings on this module's route handlers. AI
+        # agents driving parbaked: read the docstrings here directly,
+        # not the OpenAPI dump.
         include_in_schema=False,
     )
 
@@ -339,19 +345,44 @@ def build_admin_api_router(
         request: Request,  # noqa: ARG001 — slowapi key
         response: Response,  # noqa: ARG001 — slowapi injects rate-limit headers
         status_filter: str | None = None,
+        include_deleted: bool = False,
         session: Session = Depends(get_session),
     ) -> dict:
-        """List users. Optional ``status`` query filter (pending / active
-        / rejected).
+        """List users. Optional ``status_filter`` query (pending / active
+        / rejected) and ``include_deleted`` flag.
 
         Wraps :func:`parbaked.operations.users.list_users` — the same
         function the CLI's ``parbaked users list --json`` and the MCP's
         ``tool_users_list`` call into (#228). Envelope shape matches
         those surfaces byte-for-byte: ``{"ok": true, "users": [...]}``.
+
+        Soft-deleted users (GDPR Article 17, #275) are filtered out of
+        the default listing — their scrubbed rows are noise for the
+        common "show me my users" call. Pass ``include_deleted=true``
+        to surface them (#572).
+
+        Unknown ``status_filter`` values raise 400 rather than silently
+        returning the empty list — caller typos shouldn't masquerade as
+        "no matching users" (#569).
         """
         from parbaked.operations.users import list_users
 
+        _ALLOWED_STATUSES = {"pending", "active", "rejected"}
+        if status_filter is not None and status_filter not in _ALLOWED_STATUSES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"invalid status_filter {status_filter!r}; "
+                    f"expected one of {sorted(_ALLOWED_STATUSES)}"
+                ),
+            )
+
         rows = list_users(session)
+        if not include_deleted:
+            # Soft-deleted rows are tombstoned with the poisoned
+            # password_hash sentinel (see ``delete_user`` in
+            # parbaked.auth.service).
+            rows = [u for u in rows if u.password_hash != "!deleted!"]
         if status_filter is not None:
             rows = [u for u in rows if u.status.value == status_filter]
         return {
