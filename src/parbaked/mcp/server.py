@@ -604,6 +604,17 @@ _SQLALCHEMY_RESERVED_FIELD_NAMES = frozenset({
 # so any future dunder is caught without enumerating each one.
 _DUNDER_FIELD_NAME_RE = re.compile(r"^__\w+__$")
 
+# #617: single-leading-underscore names (``_internal`` / ``_cache`` /
+# ``_state`` / etc.) are the conventional Python "private" idiom and
+# Pydantic v2 treats them as ``PrivateAttr`` — the metaclass silently
+# swallows them at class construction so they never become SQLModel
+# columns. Same byte-identical failure mode as #612's dunder case but
+# with a broader trigger surface (single-underscore is the more common
+# Python idiom). Trailing-underscore (``foo_`` / ``class_`` / ``type_``)
+# is a legitimate idiom for sidestepping keyword/builtin collisions and
+# stays accepted — this regex only matches a LEADING single underscore.
+_PRIVATE_FIELD_NAME_RE = re.compile(r"^_[^_]")
+
 # Combined reserved set used by ``tool_add_model``'s field-name check.
 _RESERVED_FIELD_NAMES = (
     _PYDANTIC_RESERVED_FIELD_NAMES | _SQLALCHEMY_RESERVED_FIELD_NAMES
@@ -977,6 +988,10 @@ def tool_add_model(
     # so the explicit reserved dunders (``__tablename__`` etc.) still
     # get the SQLAlchemy-flavoured error; this catch-all then rejects
     # every other ``__*__`` pattern with a dunder-flavoured error.
+    # #617: single-leading-underscore names (``_internal`` / ``_cache``)
+    # are Pydantic v2 PrivateAttr — same silent-swallow failure mode,
+    # broader trigger. Runs AFTER the dunder check so ``__init__`` keeps
+    # the dunder-flavoured error rather than getting recategorised.
     for field_name in fields:
         if _DUNDER_FIELD_NAME_RE.match(field_name):
             return {
@@ -985,6 +1000,17 @@ def tool_add_model(
                     f"field name {field_name!r} is a Python dunder; "
                     "dunder names are absorbed by the metaclass and "
                     "never become columns — pick a different field name"
+                ),
+            }
+        if _PRIVATE_FIELD_NAME_RE.match(field_name):
+            return {
+                "ok": False,
+                "error": (
+                    f"field name {field_name!r} starts with a single "
+                    "underscore; Pydantic v2 treats single-underscore "
+                    "names as PrivateAttr and never creates a column "
+                    "for them — pick a different field name (trailing "
+                    "underscore like 'foo_' is fine)"
                 ),
             }
 

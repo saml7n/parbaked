@@ -15,6 +15,23 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+- **`tool_add_model` rejects single-leading-underscore field names**
+  (#617, HIGH). Same byte-identical correctness/integrity failure mode
+  as #612's dunder case, but with a broader trigger surface:
+  single-leading-underscore is the conventional Python "private"
+  idiom, and Pydantic v2 treats names like `_internal` / `_cache` /
+  `_state` as `PrivateAttr` — the metaclass silently swallows them at
+  class construction, so the column never gets declared. Pre-fix,
+  `tool_add_model("X", {"_internal": "str"})` returned `{ok: True}`,
+  parbaked dev booted cleanly, `CREATE TABLE` ran without the
+  declared column. An agent writing `Cache`, `Settings`, or `Session`
+  models is likely to pick exactly these names, so the trigger
+  surface is broader than #612's dunder-only set. Added a regex
+  check (`^_[^_]`) running after the existing dunder check; the more
+  specific dunder error still wins for `__init__` etc.
+  Trailing-underscore (`foo_` / `class_` / `type_`) is a legitimate
+  idiom and stays accepted.
+
 ### Fixed
 
 ## [1.4.0a12] — 2026-05-22
