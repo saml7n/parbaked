@@ -48,7 +48,16 @@ def test_no_toml_file_uses_defaults(tmp_path: Path) -> None:
 
 
 def test_toml_file_overrides_defaults(tmp_path: Path) -> None:
-    _write_toml(tmp_path, 'app_name = "MyToml"\nenv = "production"\n')
+    # ``env = "production"`` requires a valid jwt_secret under #538 — provide
+    # one so this test stays focused on the TOML-precedence behaviour.
+    _write_toml(
+        tmp_path,
+        '\n'.join([
+            'app_name = "MyToml"',
+            'env = "production"',
+            'jwt_secret = "' + ("x" * 32) + '"',
+        ]),
+    )
     config = ParbakedConfig()
     assert config.app_name == "MyToml"
     assert config.env == "production"
@@ -259,7 +268,9 @@ def test_prod_refuses_short_jwt_secret(tmp_path: Path) -> None:
 
 def test_prod_refuses_single_space_jwt_secret(tmp_path: Path) -> None:
     """The motivating case from #578: a single-space jwt_secret in prod.
-    Length-1 trips the floor before any whitespace-stripping happens.
+    Originally tripped the length floor; under #538 trips the empty/
+    whitespace-only gate first (``" ".strip() == ""``) — either path
+    is a refusal, which is the contract.
     """
     from parbaked.exceptions import ParbakedConfigError
 
@@ -284,14 +295,24 @@ def test_dev_allows_short_jwt_secret(tmp_path: Path) -> None:
     assert config.jwt_secret == "short"
 
 
-def test_prod_allows_empty_jwt_secret_for_autogen_handoff(tmp_path: Path) -> None:
-    """Empty ``jwt_secret`` in prod is the autogen sentinel — handled by
-    :meth:`Parbaked._enforce_production_safety` with a more actionable
-    error pointing at fly secrets. The config validator must NOT
-    double-fire here, or the Parbaked-level message gets shadowed.
+def test_prod_refuses_empty_jwt_secret(tmp_path: Path) -> None:
+    """#538: empty ``jwt_secret`` in prod silently fell back to the
+    per-process ephemeral secret in :func:`parbaked.auth.jwt._resolve_secret`,
+    breaking multi-process deploys (each worker gets a different key)
+    AND invalidating sessions on every restart. The validator now
+    rejects empty BEFORE the ephemeral-fallback path runs. The previous
+    ``_enforce_production_safety`` defense in ``Parbaked`` is now
+    subsumed for the jwt_secret case — empty fails earlier at
+    ``ParbakedConfig`` construction.
     """
-    config = ParbakedConfig(env="production", jwt_secret="")
-    assert config.jwt_secret == ""
+    from parbaked.exceptions import ParbakedConfigError
+
+    with pytest.raises(ParbakedConfigError) as exc:
+        ParbakedConfig(env="production", jwt_secret="")
+    msg = str(exc.value)
+    assert "jwt_secret" in msg
+    assert "production" in msg.lower()
+    assert "empty" in msg.lower()
 
 
 # -------------------- #582: jwt_expiry_days bounds --------------------
@@ -464,6 +485,25 @@ def test_prod_accepts_padded_secret_that_strips_to_32_plus(tmp_path: Path) -> No
     secret = ("x" * 32) + "  "
     config = ParbakedConfig(env="production", jwt_secret=secret)
     assert config.jwt_secret == secret
+
+
+# -------------------- #538: prod jwt_secret empty/whitespace gate --------------------
+
+
+def test_dev_allows_empty_jwt_secret(tmp_path: Path) -> None:
+    """#538 regression pin: dev mode must still accept empty jwt_secret.
+    The ephemeral-fallback path in :func:`parbaked.auth.jwt._resolve_secret`
+    is intentional for dev ergonomics; the #538 gate is production-only.
+    """
+    config = ParbakedConfig(env="development", jwt_secret="")
+    assert config.jwt_secret == ""
+
+
+def test_dev_allows_whitespace_jwt_secret(tmp_path: Path) -> None:
+    """Dev-mode latitude extends to whitespace too — only prod gates
+    empty/whitespace-only values."""
+    config = ParbakedConfig(env="development", jwt_secret="   ")
+    assert config.jwt_secret == "   "
 
 
 # -------------------- #604: app_name Unicode format / control rejection --------------------

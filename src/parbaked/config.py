@@ -478,8 +478,11 @@ class ParbakedConfig(BaseSettings):
     jwt_secret: str = Field(
         default="",
         description=(
-            "HMAC secret for JWT signing. MUST be set in production. "
-            "If empty, a random key is generated at startup (sessions reset on restart)."
+            "HMAC secret for JWT signing. MUST be set in production — "
+            "an empty / whitespace-only value is rejected at config "
+            "load when ``env=production`` (#538). In development the "
+            "field stays empty by default and a random key is generated "
+            "at startup (sessions reset on restart)."
         ),
     )
     jwt_expiry_days: int = Field(
@@ -888,55 +891,61 @@ class ParbakedConfig(BaseSettings):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         # Post-construction guard for the ``jwt_secret`` prod-entropy
-        # floor (#578). Runs AFTER pydantic finishes parsing so we can
-        # raise :class:`ParbakedConfigError` cleanly — a
+        # floor (#578, #600, #538). Runs AFTER pydantic finishes parsing
+        # so we can raise :class:`ParbakedConfigError` cleanly — a
         # ``@model_validator(mode="after")`` or ``model_post_init``
         # exception gets wrapped inside ``ValidationError`` and the
         # caller-facing exception class is lost.
         #
-        # Auto-generated secrets use ``secrets.token_urlsafe(32)``
-        # (~43 chars of base64url) so they never hit this floor. The
-        # check only fires when ``PARBAKED_ENV=production`` AND an
-        # explicit ``jwt_secret`` shorter than 32 chars was supplied
-        # — guarding against operators copy-pasting placeholder
-        # values like ``"secret"`` or ``" "`` into prod TOML / fly
-        # secrets.
+        # In production mode the chain is:
         #
-        # Dev / test mode skip the gate entirely so the historical
-        # ``jwt_secret=""`` autogen path stays intact and short test-
-        # fixture secrets keep working in non-production runs.
+        # 1. **empty / whitespace-only → reject** (#538). The previous
+        #    validator short-circuited on ``and self.jwt_secret`` and
+        #    silently allowed ``jwt_secret=""`` through. That handed the
+        #    empty value to :func:`parbaked.auth.jwt._resolve_secret`,
+        #    which then generated a per-process ephemeral secret —
+        #    breaking multi-process deploys (each worker signs with a
+        #    different key) AND invalidating every session on restart.
+        # 2. **< 32 non-whitespace chars → reject** (#578 + #600). Catches
+        #    placeholders like ``"secret"`` / ``" "`` / 32 spaces.
         #
-        # Length is checked against BOTH the raw value and the
-        # ``.strip()``-ed value (#600). The pure-length check from
-        # #578 lets a 32-space string pass (``len(" " * 32) == 32``)
-        # even though the secret has zero entropy after the standard
-        # whitespace-trim that any sane key-loader applies. Mirrors
-        # the empty-vs-whitespace-only pattern #583 added for
-        # ``app_name``.
-        if (
-            self.env == "production"
-            and self.jwt_secret
-            and (
-                len(self.jwt_secret) < 32
-                or len(self.jwt_secret.strip()) < 32
-            )
-        ):
-            from parbaked.exceptions import ParbakedConfigError
+        # Dev mode is unchanged — the ``jwt_secret=""`` autogen path in
+        # :class:`parbaked.app.Parbaked` is intentional for dev ergonomics
+        # and the ephemeral fallback in ``auth/jwt.py`` is the legitimate
+        # safety net for direct ``ParbakedConfig`` usage in dev.
+        if self.env == "production":
+            stripped = self.jwt_secret.strip()
+            if not stripped:
+                from parbaked.exceptions import ParbakedConfigError
 
-            raise ParbakedConfigError(
-                "jwt_secret must be at least 32 non-whitespace "
-                "characters in production mode. Got a value of "
-                f"length {len(self.jwt_secret)} "
-                f"({len(self.jwt_secret.strip())} after stripping "
-                "whitespace). Generate a strong secret with "
-                "`openssl rand -hex 32` and set it via "
-                "PARBAKED_JWT_SECRET (or fly secrets / equivalent). "
-                "The auto-generated dev secrets use ~43 chars of "
-                "base64url for the same reason — short or "
-                "placeholder values like \"secret\" / \" \" / "
-                "32 spaces have near-zero entropy and are trivial "
-                "to brute-force against issued tokens."
-            )
+                raise ParbakedConfigError(
+                    "jwt_secret must be set in production (got empty). "
+                    "An empty value falls back to a per-process ephemeral "
+                    "secret in parbaked.auth.jwt — that breaks multi-"
+                    "process deploys (each worker signs with a different "
+                    "key, sessions look invalid on the other workers) AND "
+                    "invalidates every issued session on every restart. "
+                    "Generate a strong secret with `openssl rand -hex 32` "
+                    "and set it via PARBAKED_JWT_SECRET (or fly secrets / "
+                    "equivalent)."
+                )
+            if len(stripped) < 32:
+                from parbaked.exceptions import ParbakedConfigError
+
+                raise ParbakedConfigError(
+                    "jwt_secret must be at least 32 non-whitespace "
+                    "characters in production mode. Got a value of "
+                    f"length {len(self.jwt_secret)} "
+                    f"({len(stripped)} after stripping whitespace). "
+                    "Generate a strong secret with "
+                    "`openssl rand -hex 32` and set it via "
+                    "PARBAKED_JWT_SECRET (or fly secrets / equivalent). "
+                    "The auto-generated dev secrets use ~43 chars of "
+                    "base64url for the same reason — short or "
+                    "placeholder values like \"secret\" / \" \" / "
+                    "32 spaces have near-zero entropy and are trivial "
+                    "to brute-force against issued tokens."
+                )
 
     def effective_approval_secret(self) -> str:
         """Return the secret used to sign approval tokens (fallback chain)."""

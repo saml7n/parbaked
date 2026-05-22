@@ -15,6 +15,23 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+- **`PARBAKED_ENV=production` with an empty `jwt_secret` is now refused
+  at config load** (#538, MED). The previous validator (`#578` + `#600`)
+  short-circuited on `and self.jwt_secret`, silently allowing
+  `jwt_secret=""` through to `parbaked.auth.jwt._resolve_secret`, which
+  generated a per-process `secrets.token_urlsafe(32)` ephemeral secret.
+  That ephemeral fallback is a development-mode convenience but in
+  production it is a footgun: under multi-process deploys each worker
+  signs with a different key (a token minted on worker A looks invalid
+  on worker B), AND every issued session is invalidated on every
+  restart. The validator chain in `ParbakedConfig.__init__` now runs
+  empty/whitespace-only → length(32) in production, raising
+  `ParbakedConfigError` with an actionable `openssl rand -hex 32`
+  command before any boot path reaches the ephemeral fallback. Dev
+  mode behaviour is unchanged — the ephemeral fallback in dev is
+  intentional and the `Parbaked` runtime still auto-generates and
+  caches secrets at boot.
+
 ### Fixed
 
 - **`parbaked users approve|reject --json` keep stdout pure JSON in

@@ -29,14 +29,20 @@ def test_dev_defaults_to_text() -> None:
     assert cfg.effective_log_format() == "text"
 
 
+_PROD_SECRET = "x" * 32
+"""Prod-valid jwt_secret. The #538 gate refuses empty jwt_secret in
+``env=production``; tests that only care about log-format resolution
+pass a valid secret so the validator passes."""
+
+
 def test_prod_defaults_to_json() -> None:
-    cfg = ParbakedConfig(env="production")
+    cfg = ParbakedConfig(env="production", jwt_secret=_PROD_SECRET)
     assert cfg.effective_log_format() == "json"
 
 
 def test_explicit_value_wins_in_prod() -> None:
     """Setting ``log_format=text`` in production must NOT be overridden."""
-    cfg = ParbakedConfig(env="production", log_format="text")
+    cfg = ParbakedConfig(env="production", jwt_secret=_PROD_SECRET, log_format="text")
     assert cfg.effective_log_format() == "text"
 
 
@@ -48,6 +54,7 @@ def test_explicit_value_wins_in_dev() -> None:
 def test_env_var_explicit_value_wins(monkeypatch) -> None:
     """``PARBAKED_LOG_FORMAT=text`` overrides the prod auto-default."""
     monkeypatch.setenv("PARBAKED_ENV", "production")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", _PROD_SECRET)
     monkeypatch.setenv("PARBAKED_LOG_FORMAT", "text")
     cfg = ParbakedConfig()
     assert cfg.effective_log_format() == "text"
@@ -58,5 +65,5 @@ def test_unset_log_format_stored_as_empty() -> None:
     happens via ``effective_log_format()``. Pins that we're using the
     sentinel-empty pattern, not a model_validator that would overwrite
     the field."""
-    cfg = ParbakedConfig(env="production")
+    cfg = ParbakedConfig(env="production", jwt_secret=_PROD_SECRET)
     assert cfg.log_format == ""
