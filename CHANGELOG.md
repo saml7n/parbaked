@@ -30,6 +30,18 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+- **`tool_add_model` annotation-length cap + `fields=None` guard**
+  (#642). DoS-priority: pre-fix, a multi-MB nested annotation string
+  (e.g. deeply nested generics) blew Python's recursion limit inside
+  `ast.parse` and raised raw `RecursionError`, crashing the MCP
+  server. `fields=None` likewise raised raw `TypeError` at the first
+  `fields.items()` call. Both shapes now return the standard
+  `{ok: False, error: "..."}` envelope: a 1024-char annotation cap
+  fires BEFORE `ast.parse` (generous for legitimate use, blocks
+  pathological depth) and an explicit None/non-dict guard rejects
+  bad `fields=` payloads at the tool boundary. Closes the DoS vector
+  a malicious or careless tool call could exploit.
+
 ### Fixed
 
 - **`tool_add_model` rejects bare-constant and subscript annotations**
@@ -45,6 +57,14 @@ promises a CHANGELOG migration recipe for every breaking change.
   extended with `ast.Constant` + `ast.Subscript`. Same write-then-fail
   family as #524 / #617 / #623 / #635; rejection envelope reuses the
   existing "not in auto-imported set" message.
+- **`tool_add_route` rejects overly long path segments** (#641).
+  Pre-fix, a path segment ≥255 chars tripped the OS-level
+  filename-length limit during the filesystem write and the tool
+  raised raw `OSError` instead of returning the standard
+  `{ok: False, error: "..."}` envelope — breaking the envelope
+  contract every other validation branch upholds. The pre-write
+  100-char/segment cap (generous vs the 255-char OS limit; route
+  names that long are pathological) closes that hole.
 
 ## [1.4.0a16] — 2026-05-22
 
