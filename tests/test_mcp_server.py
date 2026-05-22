@@ -871,15 +871,16 @@ def test_add_model_per_user_true_still_default(tmp_path: Path) -> None:
 
 def test_add_model_accepts_real_annotations(tmp_path: Path) -> None:
     """Negative tests aren't enough — confirm the validator doesn't
-    over-reject common SQLModel annotations."""
+    over-reject common SQLModel annotations. #623: containers
+    (``list`` / ``dict`` / ``tuple`` / ``set``) used to live in this
+    test, but they crashed at the next boot with "no matching
+    SQLAlchemy type"; they're now in the negative-test suite below."""
     (tmp_path / "parbaked.toml").write_text("")
     result = mcp.tool_add_model(
         "Note",
         {
             "body": "str",
             "score": "int | None",
-            "tags": "list[int]",
-            "meta": "dict[str, str]",
             "ts": "datetime.datetime",
         },
     )
@@ -887,7 +888,7 @@ def test_add_model_accepts_real_annotations(tmp_path: Path) -> None:
     body = Path(result["file"]).read_text()
     assert "body: str" in body
     assert "score: int | None" in body
-    assert "tags: list[int]" in body
+    assert "ts: datetime.datetime" in body
 
 
 # -------------------- add_model (#301: import hygiene) --------------------
@@ -1447,30 +1448,22 @@ def test_add_model_plain_foo_field_still_accepts(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "annotation",
-    ["str", "int", "float", "bool", "bytes", "list", "dict", "tuple", "set"],
+    ["str", "int", "float", "bool", "bytes"],
 )
 def test_add_model_accepts_builtin_type_annotation(
     tmp_path: Path, annotation: str
 ) -> None:
     """#524 positive control: every Python built-in annotation type
-    parbaked claims to support must pass the validator. Bare container
-    types (``list``, ``dict``, etc.) still aren't usable SQLModel
-    columns at runtime — SQLAlchemy rejects them with "no matching
-    SQLAlchemy type" — but that's a separate constraint downstream of
-    parbaked's auto-import check. parbaked's job here is "the
-    rendered models.py won't crash with NameError"; SQLAlchemy column
-    inference is the consumer's problem (and well-served by
-    parameterising the container, ``list[str]`` etc.)."""
+    parbaked claims to support must pass the validator. #623 removed
+    ``list`` / ``dict`` / ``tuple`` / ``set`` from this set because
+    SQLAlchemy's column-type inference rejects them at the next boot
+    with "no matching SQLAlchemy type" — a write-then-fail trap. The
+    rejection regression for those names lives below."""
     (tmp_path / "parbaked.toml").write_text("")
     result = mcp.tool_add_model("Thing", {"x": annotation})
     assert result["ok"] is True, f"{annotation!r} was over-rejected: {result.get('error')}"
     body = Path(result["file"]).read_text()
     assert f"x: {annotation}" in body
-    # All built-in names resolve at module scope without an import,
-    # so the rendered ``models.py`` references them safely (the
-    # NameError class of #524 is what we're guarding against). We
-    # don't load-import here because the bare-container types fail at
-    # the SQLAlchemy layer downstream, which is a separate concern.
 
 
 def test_add_model_accepts_datetime_and_auto_imports_it(tmp_path: Path) -> None:
@@ -1506,22 +1499,39 @@ def test_add_model_accepts_uuid_annotation(tmp_path: Path) -> None:
     )
 
 
-def test_add_model_accepts_parameterised_builtin_annotations(tmp_path: Path) -> None:
-    """Subscripts like ``list[str]`` / ``dict[str, int]`` are still
-    built-ins — both the outer container and the parameters resolve
-    against the auto-importable set, so the validator goes through
-    (#524). SQLAlchemy's column inference still requires a JSON
-    wrapper at runtime for container types, but that's a downstream
-    concern; this test pins the validator surface, not the SQLAlchemy
-    column-type derivation."""
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        "list",
+        "dict",
+        "tuple",
+        "set",
+        "list[str]",
+        "list[int]",
+        "dict[str, str]",
+        "dict[str, int]",
+        "tuple[int, ...]",
+        "tuple[int, int]",
+        "set[str]",
+    ],
+)
+def test_add_model_rejects_container_builtins(
+    tmp_path: Path, annotation: str
+) -> None:
+    """#623: ``list`` / ``dict`` / ``tuple`` / ``set`` (and their
+    parameterised forms) used to pass the validator and write a class
+    body that crashed the next ``parbaked dev`` boot with
+    ``ValueError: <class 'list'> has no matching SQLAlchemy type`` —
+    same write-then-fail family as #524 / #522 / #617. The tool must
+    reject up front rather than scaffold a doomed model; hand-editing
+    ``models.py`` with a JSON column is the documented escape hatch."""
     (tmp_path / "parbaked.toml").write_text("")
-    result = mcp.tool_add_model(
-        "Thing", {"tags": "list[str]", "meta": "dict[str, int]"}
+    result = mcp.tool_add_model("Thing", {"tags": annotation})
+    assert result["ok"] is False, (
+        f"{annotation!r} was accepted but would crash on next boot"
     )
-    assert result["ok"] is True
-    body = Path(result["file"]).read_text()
-    assert "tags: list[str]" in body
-    assert "meta: dict[str, int]" in body
+    assert "auto-imported set" in result["error"]
+    assert not (tmp_path / "models.py").exists()
 
 
 def test_add_model_rejects_decimal_annotation(tmp_path: Path) -> None:

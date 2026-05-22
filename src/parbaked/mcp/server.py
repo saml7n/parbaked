@@ -642,10 +642,13 @@ _AUTO_IMPORTABLE_BUILTIN_TYPES = frozenset({
     "float",
     "bool",
     "bytes",
-    "list",
-    "dict",
-    "tuple",
-    "set",
+    # #623: ``list`` / ``dict`` / ``tuple`` / ``set`` (and their generics)
+    # are deliberately omitted. SQLAlchemy's column-type inference has no
+    # mapping for raw Python containers and the next ``parbaked dev``
+    # boot crashes with ``ValueError: <class 'list'> has no matching
+    # SQLAlchemy type`` — same write-then-fail family as #524 / #522 /
+    # #617. Hand-editing ``models.py`` with a ``sa_column=Column(JSON)``
+    # is the documented escape hatch.
 })
 _AUTO_IMPORTABLE_STDLIB_TYPES: dict[str, str] = {
     "UUID": "from uuid import UUID",
