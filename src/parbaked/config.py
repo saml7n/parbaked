@@ -16,6 +16,7 @@ file values so secrets stay out of git in prod. Existing v0.7 projects with no
 from __future__ import annotations
 
 import logging
+import os
 import re
 import tomllib
 import unicodedata
@@ -178,6 +179,91 @@ class FrontendConfig(BaseModel):
             "(``oven/bun:1``), pnpm, or a pinned Node version."
         ),
     )
+
+    @field_validator("source_dir", "dist_subpath")
+    @classmethod
+    def _reject_containment_violations(cls, value: str, info: Any) -> str:
+        """Reject path shapes that escape the project root at config-load (#603).
+
+        The runtime equivalent of this check
+        (:func:`parbaked.app._validate_frontend_mount_containment`, #528)
+        only fires at boot — late enough that a misconfigured
+        ``parbaked.toml`` will already have been parsed, the
+        :class:`ParbakedConfig` instance constructed, and any caller that
+        builds a config without calling ``create_app`` (tests, custom
+        scripts, ``parbaked status``-style introspection) never sees the
+        guard at all. Mirror the three obvious-bad shapes at the
+        Pydantic-validator layer so they fail at TOML-load, before any
+        HTTP serving, and consistently across ``parbaked dev`` and
+        programmatic ``create_app`` callers.
+
+        Rejected shapes:
+
+        1. **Absolute paths** (``os.path.isabs(p)``). The field is
+           documented as *project-root-relative* — every documented
+           example is ``"web"``, ``"apps/web"``, etc. An absolute path
+           bypasses the project-root abstraction and, even when it
+           happens to land inside cwd, encodes a machine-specific path
+           that doesn't survive ``parbaked deploy`` (the Dockerfile
+           ``COPY`` line can't reach outside the build context).
+        2. **``..`` segments anywhere in the path.** ``../etc``,
+           ``frontend/../etc``, ``frontend/../../../etc`` all open the
+           same containment-escape vector #528 closed at runtime. Reject
+           any segment equal to ``..`` — note we deliberately don't
+           resolve the path (that would require cwd, which the
+           config-layer can't reach); a literal ``..`` segment is the
+           syntactic shape the validator catches.
+        3. **NUL bytes** (``\\x00``). ``Path`` operations on a NUL-
+           containing string raise ``ValueError`` from the stdlib at
+           use time, dumping a confusing traceback from deep inside
+           ``StaticFiles`` instead of from the config layer. Reject
+           at construction so the operator sees a clean
+           ``ValidationError`` naming the field.
+
+        The runtime check in :func:`parbaked.app._validate_frontend_mount_containment`
+        stays in place as belt-and-braces: it catches the residual case
+        where someone constructs the model with ``model_construct`` (the
+        Pydantic escape hatch that skips validators) and then calls
+        ``create_app``. Both layers fire at the right time.
+        """
+        field = info.field_name
+        if not value:
+            # Empty string is the documented "skip the frontend mount"
+            # shape for ``dist_subpath`` when ``build_command`` is also
+            # empty. Don't second-guess the runtime — it has its own
+            # empty-check.
+            return value
+        if "\x00" in value:
+            raise ValueError(
+                f"frontend.{field} must not contain NUL bytes "
+                f"(\\x00) — they crash ``Path``/``StaticFiles`` with a "
+                f"raw stdlib ``ValueError`` deep inside the mount call. "
+                f"Reject at config-load so the failure surfaces here."
+            )
+        if os.path.isabs(value):
+            raise ValueError(
+                f"frontend.{field} = {value!r} is an absolute path. "
+                f"frontend.{field} is documented as project-root-"
+                f"relative (e.g. ``\"web\"``, ``\"apps/web\"``). "
+                f"Absolute paths bypass the project-root containment "
+                f"check (#528) and don't survive ``parbaked deploy`` — "
+                f"the generated Dockerfile can't ``COPY`` from outside "
+                f"the build context. Set a project-root-relative path "
+                f"instead, or remove the [frontend] block."
+            )
+        # Catch ``..`` segments syntactically — no cwd resolution needed
+        # at this layer. ``Path(value).parts`` handles both forward-slash
+        # and platform-native separators and is more reliable than a
+        # naive ``".." in value`` (which would false-positive on
+        # ``..foo``).
+        if any(part == ".." for part in Path(value).parts):
+            raise ValueError(
+                f"frontend.{field} = {value!r} contains a ``..`` "
+                f"segment — that's a containment-escape vector (#528). "
+                f"Set a path that strictly stays inside the project "
+                f"root (e.g. ``\"web\"``, ``\"apps/web\"``)."
+            )
+        return value
 
 
 class EmailSubjects(BaseModel):
