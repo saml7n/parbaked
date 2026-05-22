@@ -58,6 +58,25 @@ class User(SQLModel, table=True):
             "*new* logins; this kills *existing* sessions immediately."
         ),
     )
+    email_change_nonce: str = Field(
+        default="",
+        max_length=64,
+        sa_column_kwargs={"server_default": ""},
+        description=(
+            "Per-user nonce that gates email-change verify-link replay (#542). "
+            "Rotated on every ``request_email_change`` call; every minted "
+            "email-change token carries the current value as a ``nonce`` claim. "
+            "A second request burns every in-flight token for this account — "
+            "mirrors the per-admin :class:`AdminSigninNonce` pattern from #205. "
+            "Empty string on legacy rows (column added by migration _010); the "
+            "verify path treats the empty value as a hard fail so a forged "
+            "missing-claim token can't bypass the check. ``server_default`` is "
+            "set so a raw SQL INSERT (e.g. operator ad-hoc fix-up or a fresh-DB "
+            "``create_all`` followed by direct-DDL seeding) doesn't fail the "
+            "NOT NULL constraint when no value is supplied."
+        ),
+    )
+
 
 class SchemaVersion(SQLModel, table=True):
     """One-row table that records the highest applied migration index (#10).

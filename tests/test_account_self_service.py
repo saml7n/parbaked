@@ -431,6 +431,134 @@ def test_change_email_replay_rejected(setup) -> None:
     assert "Already done" in r2.text
 
 
+def test_change_email_t1_then_t2_burns_t1_when_t1_clicked_first(setup) -> None:
+    """#542: a second email-change request burns the first token even when
+    nothing has been clicked yet.
+
+    Pre-fix the only replay defence was "current email already matches
+    the token's destination". Issuing T1 (typo destination) then T2
+    (corrected destination) left T1 fully valid until something else
+    rotated the password hash. A user clicking T1 (the typo) after
+    issuing T2 would still see the change land — defeating the obvious
+    correction flow.
+
+    Post-fix: T2's mint rotates the per-user nonce, so T1's mint-time
+    nonce snapshot no longer matches. Clicking T1 returns 400
+    "superseded" — the click never reaches the email-mutation path.
+    """
+    client, buf, pb, _ = setup
+    _, jwt = _sign_up_and_get_token(
+        client, buf, pb, "alice@example.com", "originalpassword"
+    )
+
+    # T1 — typo destination.
+    buf.truncate(0)
+    buf.seek(0)
+    client.post(
+        "/auth/me/email",
+        json={"new_email": "alice.typo@example.com"},
+        headers={"Authorization": f"Bearer {jwt}"},
+    )
+    t1_url = _verify_email_change_url(buf)
+
+    # T2 — corrected destination. Note: the original change-email flow
+    # leaves the row's email untouched until verify, so request_email_change
+    # is fine being called twice in a row.
+    buf.truncate(0)
+    buf.seek(0)
+    client.post(
+        "/auth/me/email",
+        json={"new_email": "alice.correct@example.com"},
+        headers={"Authorization": f"Bearer {jwt}"},
+    )
+    t2_url = _verify_email_change_url(buf)
+
+    # Sanity check: T1 and T2 are different URLs (different token payloads).
+    assert t1_url != t2_url
+
+    # Click T1 — must be rejected as superseded. The 400 + the explicit
+    # copy line is the contract the issue + commit message pinned.
+    r = client.get(t1_url)
+    assert r.status_code == 400, r.text
+    assert "superseded" in r.text.lower(), r.text
+
+    # Account email still equals the original — T1 did NOT revert.
+    from uuid import UUID
+    with Session(pb.engine) as session:
+        user = session.exec(
+            __import__("sqlmodel").select(User).where(
+                User.email == "alice@example.com"
+            )
+        ).first()
+        assert user is not None
+        assert user.email == "alice@example.com"
+
+
+def test_change_email_t1_then_t2_burns_t1_after_t2_completes(setup) -> None:
+    """#542 scenario from the issue body verbatim: request T1 → request
+    T2 → click T2 (account moves to T2's destination) → click T1.
+
+    Pre-fix, T1 clicked here silently moved the account onto T1's
+    destination (the typo address), reverting T2's successful change.
+    The "current email == token's new_email" guard didn't catch it
+    because T1's new_email ≠ T2's new_email, and after T2 lands the
+    row's email equals T2's new_email — not T1's.
+
+    Post-fix: T2's mint already burned T1's nonce, and T2's verify
+    leaves ``user.email_change_nonce`` set to T2's nonce. Clicking T1
+    fails the nonce match → 400 superseded, no email mutation.
+    """
+    client, buf, pb, _ = setup
+    _, jwt = _sign_up_and_get_token(
+        client, buf, pb, "alice@example.com", "originalpassword"
+    )
+
+    # T1 — typo destination.
+    buf.truncate(0)
+    buf.seek(0)
+    client.post(
+        "/auth/me/email",
+        json={"new_email": "alice.typo@example.com"},
+        headers={"Authorization": f"Bearer {jwt}"},
+    )
+    t1_url = _verify_email_change_url(buf)
+
+    # T2 — corrected destination.
+    buf.truncate(0)
+    buf.seek(0)
+    client.post(
+        "/auth/me/email",
+        json={"new_email": "alice.correct@example.com"},
+        headers={"Authorization": f"Bearer {jwt}"},
+    )
+    t2_url = _verify_email_change_url(buf)
+
+    # Click T2 — the corrected change lands.
+    r = client.get(t2_url)
+    assert r.status_code == 200, r.text
+    assert "alice.correct@example.com" in r.text
+
+    # Now click T1 — the issue body's "revert" scenario. Must fail
+    # 400 superseded; the account stays on T2's destination.
+    r = client.get(t1_url)
+    assert r.status_code == 400, r.text
+    assert "superseded" in r.text.lower(), r.text
+
+    # Account email is still T2's destination — T1 did NOT revert it.
+    from sqlmodel import select as _select
+    with Session(pb.engine) as session:
+        user = session.exec(
+            _select(User).where(User.email == "alice.correct@example.com")
+        ).first()
+        assert user is not None, "T2's change should have landed and stuck"
+        # And no row exists for the typo address — T1 was burned, not
+        # just rejected at the swap point.
+        typo_row = session.exec(
+            _select(User).where(User.email == "alice.typo@example.com")
+        ).first()
+        assert typo_row is None
+
+
 def test_change_email_password_reset_invalidates_outstanding_link(setup) -> None:
     """Resetting the password between request + verify must kill the link.
 

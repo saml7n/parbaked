@@ -74,6 +74,7 @@ The `users` table is part of parbaked's public API.
 | `created_at` | TEXT (ISO 8601, UTC) | ✓ stable | |
 | `approved_at` | TEXT (ISO 8601, UTC) | ✓ stable | NULL = never approved. |
 | `revoked_at` | TEXT (ISO 8601, UTC) | ✓ stable | NULL = no revocation event. See the session-token section. |
+| `email_change_nonce` | TEXT (urlsafe base64) | ⚠ internal | Per-user nonce that gates email-change verify-link replay (#542). Rotated on every `POST /auth/me/email`; embedded in the minted token's `nonce` claim and checked at `GET /auth/me/email/verify/{token}`. Empty string on rows that have never requested an email change. **Do not** rely on the exact value — treat it as opaque kernel state, same as `_parbaked_admin_signin_nonce.nonce`. Added by migration 0010. |
 
 **Orphaned in v1.3** (#130, mode-conditional admin auth):
 

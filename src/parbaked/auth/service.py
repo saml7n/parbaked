@@ -36,6 +36,7 @@ from parbaked.auth.tokens import (
     InvalidEmailChangeToken,
     InvalidPasswordResetToken,
     InvalidVerifyToken,
+    _fresh_email_change_nonce,
     create_admin_signin_token,
     create_approval_token,
     create_email_change_token,
@@ -1160,8 +1161,23 @@ def request_email_change(
         )
         return EmailChangeOutcome.conflict, None
 
+    # Rotate the per-user email-change nonce BEFORE minting — every new
+    # request burns every in-flight token (#542). Mirrors the per-admin
+    # nonce-rotation pattern from #205, but here the rotation is the
+    # request-side burn (admin-signin rotates on verify because there's
+    # one admin and one canonical "last successful signin"; here a user
+    # can issue many overlapping requests for different destinations and
+    # the latest one wins). The mint snapshots this fresh nonce into the
+    # token; ``complete_email_change`` later compares the token's claim
+    # against the live column value. Persist the rotation before mint
+    # so concurrent verifies of any older token see the new nonce.
+    user.email_change_nonce = _fresh_email_change_nonce()
+    session.add(user)
+    session.commit()
+    session.refresh(user)
+
     token = create_email_change_token(
-        user.id, normalised, user.password_hash, config
+        user.id, normalised, user.password_hash, user.email_change_nonce, config
     )
     verify_url = (
         f"{config.app_url.rstrip('/')}{change_url_prefix}"
@@ -1188,13 +1204,20 @@ class EmailChangeCompleteOutcome(enum.StrEnum):
     Token problems share the generic ``invalid_token`` outcome so the
     rendered HTML doesn't leak which user the link was for. ``conflict``
     handles the rare race where another user grabbed the destination
-    address between mint and click.
+    address between mint and click. ``superseded`` is the #542 branch:
+    the token's nonce claim no longer matches the user's live
+    ``email_change_nonce`` because a subsequent ``request_email_change``
+    rotated the row — i.e. this token was burned by a newer request.
+    Distinct from ``invalid_token`` so the caller can render a copy
+    line the user can act on ("you've already started a newer change —
+    use that link instead").
     """
 
     invalid_token = "invalid_token"
     user_not_found = "user_not_found"
     already_completed = "already_completed"
     conflict = "conflict"
+    superseded = "superseded"
     changed = "changed"
 
 
@@ -1243,7 +1266,7 @@ def complete_email_change(
         return EmailChangeCompleteOutcome.invalid_token, None
 
     try:
-        _, claimed_new_email = verify_email_change_token(
+        _, claimed_new_email, claimed_nonce = verify_email_change_token(
             token, user.password_hash, config
         )
     except InvalidEmailChangeToken as exc:
@@ -1256,6 +1279,29 @@ def complete_email_change(
             extra={"reason": "invalid_token", "detail": str(exc)},
         )
         return EmailChangeCompleteOutcome.invalid_token, user
+
+    # Per-user nonce check (#542): the token's mint-time nonce snapshot
+    # must equal the user's live ``email_change_nonce``. Mismatch means
+    # this token was superseded by a newer ``request_email_change`` call
+    # — that rotation burned this token along with every other in-flight
+    # one. Without this check, a user issuing T1 (typo destination) then
+    # T2 (correct destination) could see T2 verify, then T1 click later
+    # silently revert the account to the typo address. The empty-string
+    # default on legacy rows reads as a mismatch against any token's
+    # non-empty nonce (and ``verify_email_change_token`` rejects tokens
+    # whose nonce claim is empty up-front), so legacy rows can't be
+    # exploited by minting an empty-nonce token. Mirrors the per-admin
+    # nonce-mismatch check in :func:`verify_admin_signin_token`.
+    if claimed_nonce != user.email_change_nonce:
+        log_event(
+            "user.email_change.fail",
+            user_id=str(user.id),
+            email=user.email,
+            ip=ip,
+            success=False,
+            extra={"reason": "superseded"},
+        )
+        return EmailChangeCompleteOutcome.superseded, user
 
     normalised_new = claimed_new_email.lower()
 

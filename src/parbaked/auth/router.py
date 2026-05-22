@@ -843,6 +843,12 @@ def build_auth_router(
                 f"Your email is already {user.email}.",
                 status_code=400,
             )
+        if outcome is EmailChangeCompleteOutcome.superseded:
+            return _err_page(
+                "Link superseded",
+                "This email-change link has been superseded by a newer request.",
+                status_code=400,
+            )
         if outcome is EmailChangeCompleteOutcome.conflict:
             return _err_page(
                 "Email no longer available",
