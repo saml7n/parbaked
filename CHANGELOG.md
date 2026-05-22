@@ -17,6 +17,22 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **`tool_add_model` rejects container builtins (`list` / `dict` /
+  `tuple` / `set`) and their parameterised forms** (#623, MED).
+  Same write-then-fail family as #524 / #522 / #617: pre-fix,
+  `tool_add_model("X", {"tags": "list[int]"})` (or `dict[str, str]`,
+  `tuple[int, ...]`, `set[str]`) cleared the auto-import allow-list,
+  the AST-safety check, and the rendered `models.py` even parsed —
+  the tool returned `{ok: True}`. The next `parbaked dev` boot then
+  crashed with `ValueError: <class 'list'> has no matching SQLAlchemy
+  type` because SQLAlchemy's column-type inference has no mapping
+  for raw Python containers. Removed `list` / `dict` / `tuple` /
+  `set` from `_AUTO_IMPORTABLE_BUILTIN_TYPES`; the existing
+  unknown-annotation error path now catches them up front. Hand-
+  editing `models.py` with a JSON column (`sa_column=Column(JSON)`)
+  remains the documented escape hatch for consumers who need
+  container-typed columns.
+
 ## [1.4.0a13] — 2026-05-22
 
 Thirteenth alpha on the 1.4.0 line. Bundles both a12 pen-test
