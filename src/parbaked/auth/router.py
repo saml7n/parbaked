@@ -493,9 +493,26 @@ def build_auth_router(
         )
 
     # ----- login -----------------------------------------------------
+    # Trailing-slash variant alias (#568): Starlette redirect_slashes=True
+    # does not propagate through APIRouter mount boundaries on POST
+    # under real uvicorn (only TestClient short-circuits the mount stack),
+    # so POST /auth/login/ would 405 in production. The route-level alias
+    # below makes both shapes resolve identically; the trailing form is
+    # hidden from /openapi.json so the canonical /login remains the
+    # documented endpoint.
     @router.post(
         "/login",
         response_model=LoginResponse,
+        responses={
+            status.HTTP_401_UNAUTHORIZED: _UNAUTHORIZED_RESPONSE,
+            status.HTTP_403_FORBIDDEN: _FORBIDDEN_RESPONSE,
+            status.HTTP_429_TOO_MANY_REQUESTS: _RATE_LIMIT_RESPONSE,
+        },
+    )
+    @router.post(
+        "/login/",
+        response_model=LoginResponse,
+        include_in_schema=False,
         responses={
             status.HTTP_401_UNAUTHORIZED: _UNAUTHORIZED_RESPONSE,
             status.HTTP_403_FORBIDDEN: _FORBIDDEN_RESPONSE,

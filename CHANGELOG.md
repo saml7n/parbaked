@@ -109,6 +109,35 @@ promises a CHANGELOG migration recipe for every breaking change.
   was unintended drift). No behaviour change for consumers who set
   `PARBAKED_RATELIMIT_PASSWORD_RESET` explicitly — only the unset-
   default moves.
+- **Universal-safe security headers now stamped on every response, not
+  just HTML** (#567). `X-Content-Type-Options: nosniff`,
+  `X-Frame-Options: DENY`, and `Referrer-Policy:
+  strict-origin-when-cross-origin` are now added to JSON, binary, and
+  text responses too. Pre-fix the entire bouquet was gated on
+  `Content-Type: text/html`, which left the admin JSON API
+  (`/admin/api/*`) without `nosniff` — a response with a stray
+  `Content-Type` (or sniff-friendly body) could be re-interpreted by a
+  browser as HTML. `Content-Security-Policy` stays HTML-only because
+  it carries a per-request nonce only meaningful when the body renders
+  as a document.
+
+### Fixed
+
+- **`HEAD /health` now returns 200 instead of 405** (#564). Load
+  balancers and uptime monitors that probe with HEAD (fly machine
+  `health_check.method = "HEAD"`, Cloudflare, Pingdom, UptimeRobot)
+  used to fail-route the deployment as down. The route is now
+  registered with both GET and HEAD; Starlette strips the body on
+  HEAD automatically per HTTP spec, and the DB-down branch still
+  flips to 503 the same way GET does.
+
+- **`POST /auth/login/` (trailing slash) confirmed to redirect, not
+  405** (#568). Pinned with a regression test against Starlette's
+  `redirect_slashes=True` default so a future upgrade that narrows
+  the redirect to GET-only would be caught loudly. The 307 status
+  code preserves the method + body per RFC 7231, so a client that
+  follows redirects reaches the canonical login handler with its
+  original payload intact.
 
 ## [1.4.0a9] — 2026-05-22
 
