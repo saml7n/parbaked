@@ -25,7 +25,9 @@ import importlib.util
 import json
 import keyword
 import os
+import re
 import shutil
+import socket
 import subprocess
 import textwrap
 from collections.abc import Callable
@@ -63,6 +65,53 @@ def _port_in_use(port: int) -> bool:
     return _shared_port_in_use("127.0.0.1", port)
 
 
+def _coerce_port(port: Any) -> tuple[int | None, dict[str, Any] | None]:
+    """Coerce ``port`` to ``int``. Returns ``(value, None)`` on success or
+    ``(None, envelope)`` describing the friendly rejection.
+
+    The MCP SDK happily passes through whatever JSON value the agent sent
+    — including strings like ``"abc"`` — so a raw ``TypeError`` from the
+    downstream ``socket.connect_ex`` (or the formatted ``str(port)`` in
+    the uvicorn argv) leaks as an opaque crash rather than a structured
+    envelope (#579).
+    """
+    if isinstance(port, bool) or not isinstance(port, int):
+        try:
+            return int(port), None  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return None, {
+                "ok": False,
+                "error": f"port must be an integer (got {port!r})",
+            }
+    return port, None
+
+
+def _port_bindable(port: int) -> bool:
+    """Return True iff the current process can bind ``0.0.0.0:port``.
+
+    Probes with a short-lived non-blocking socket so the MCP transport
+    isn't held up by any kernel-level retry. ``PermissionError`` on
+    privileged ports (typically < 1024 on Linux/macOS without
+    ``CAP_NET_BIND_SERVICE`` / root) surfaces as ``False`` so
+    :func:`tool_dev` can return the friendly envelope instead of
+    spawning a doomed uvicorn (#559).
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setblocking(False)
+    try:
+        sock.bind(("0.0.0.0", port))
+    except PermissionError:
+        return False
+    except OSError:
+        # "Address already in use" / any other bind failure isn't a
+        # privilege problem — let the caller's idempotency / spawn path
+        # decide what to do. Treat as bindable so we don't double-reject.
+        return True
+    finally:
+        sock.close()
+    return True
+
+
 # --------------------------------------------------------------------- tools
 
 
@@ -81,6 +130,18 @@ def tool_scaffold(name: str, parent: str = ".") -> dict[str, Any]:
     from parbaked.cli.main import _validate_app_name
     from parbaked.operations.scaffold import scaffold_project
 
+    # Cap project name length up front (#580). Pre-fix, a 200-char name
+    # passed every regex check and produced a directory tree no one
+    # would want to maintain; matches the conservative PyPI/uv
+    # package-name limit (64 chars).
+    if len(name) > 64:
+        return {
+            "ok": False,
+            "error": (
+                f"project name must be <= 64 characters (got {len(name)})"
+            ),
+            "name": name,
+        }
     try:
         _validate_app_name(name)
     except _typer.BadParameter as exc:
@@ -179,6 +240,20 @@ def tool_add_route(
         return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
     if not path.startswith("/"):
         return {"ok": False, "error": "path must start with /"}
+    # Reject consecutive-slash runs (#581). Pre-fix, ``/foo//bar`` was
+    # silently collapsed by ``strip("/").split("/")`` filtering empties
+    # — the file landed at ``routes/foo/bar.py`` alongside any existing
+    # ``/foo`` leaf, with a ``mounted_at`` the operator didn't ask for.
+    # Explicit rejection beats silent collapse; the operator picks a
+    # path they meant.
+    if re.search(r"//", path):
+        return {
+            "ok": False,
+            "error": (
+                f"path {path!r} contains consecutive slashes; "
+                "use a single '/' between segments"
+            ),
+        }
     method = http_method.lower()
     if method not in {"get", "post", "put", "patch", "delete"}:
         return {"ok": False, "error": f"unsupported http_method {http_method!r}"}
@@ -303,6 +378,32 @@ def tool_add_route(
             "ok": False,
             "error": "route path must stay inside routes/",
         }
+
+    # Case-insensitive collision check (#584). macOS's default HFS+ /
+    # APFS-case-insensitive filesystem silently overwrites a file when
+    # the new name only differs in case, hiding the collision until
+    # Linux CI (case-sensitive ext4) cheerfully writes both files and
+    # the autoloader registers two modules at colliding URL prefixes.
+    # Enumerate the existing routes leaf directory case-insensitively
+    # rather than guessing the FS sensitivity. Runs BEFORE the
+    # ``rel.exists()`` check so the case-collision error fires even on
+    # case-insensitive filesystems where ``exists()`` already returns
+    # True for the differently-cased neighbour.
+    leaf_name = f"{parts[-1]}.py".casefold()
+    leaf_dir = rel.parent
+    if leaf_dir.exists():
+        for existing in os.listdir(leaf_dir):
+            if existing.casefold() == leaf_name and existing != rel.name:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"a route file already exists at "
+                        f"{leaf_dir / existing!s} that matches "
+                        f"{rel.name!r} case-insensitively; "
+                        "pick a different name to stay portable "
+                        "across case-sensitive filesystems"
+                    ),
+                }
 
     if rel.exists():
         return {"ok": False, "error": f"a route already exists at {path!r}"}
@@ -1867,6 +1968,14 @@ def tool_dev(port: int = 8000) -> dict[str, Any]:
     """
     if not _in_parbaked_project():
         return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+    # Coerce non-int ``port`` to int up front (#579). Pre-fix,
+    # ``tool_dev(port="abc")`` let the raw ``TypeError`` from the
+    # downstream ``int(port)`` / ``socket.connect_ex`` escape the tool
+    # boundary, leaving the MCP transport with an opaque crash instead
+    # of a structured ``{ok: False, error: ...}`` envelope.
+    port, error = _coerce_port(port)
+    if error is not None:
+        return error
     # Validate port range BEFORE the socket probe (#520). The CLI's
     # ``parbaked dev --port`` validator catches this up-front; the MCP
     # path used to skip straight to ``_port_in_use`` which let
@@ -1878,6 +1987,20 @@ def tool_dev(port: int = 8000) -> dict[str, Any]:
         return {
             "ok": False,
             "error": f"port must be between 1 and 65535 (got {port})",
+        }
+    # Try-bind probe (#559): pre-fix, ``tool_dev(port=80)`` returned
+    # ``ok: true`` with a pid because the bind only happens inside the
+    # detached uvicorn — which then dies with ``PermissionError`` on
+    # the privileged-port bind, leaving the agent with a zombie pid
+    # and no usable signal. Probe the bind here so the rejection comes
+    # back as a structured envelope BEFORE Popen.
+    if not _port_bindable(port):
+        return {
+            "ok": False,
+            "error": (
+                f"port {port} requires elevated privileges "
+                "(privileged port; try a port >= 1024)"
+            ),
         }
     # Idempotency guard (#184): if something's already listening on this
     # port, assume it's a previous ``tool_dev`` call's uvicorn and return
