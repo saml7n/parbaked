@@ -65,6 +65,27 @@ promises a CHANGELOG migration recipe for every breaking change.
   contract every other validation branch upholds. The pre-write
   100-char/segment cap (generous vs the 255-char OS limit; route
   names that long are pathological) closes that hole.
+- **`parbaked jobs retry|cancel|purge --json` error envelopes now land
+  on stderr** (#643, LOW). Pre-fix, the success envelope went to
+  stdout per #627's stdout-discipline contract but the error envelope
+  still went to stdout — `parbaked jobs retry 999 --json | jq`
+  surfaced the error JSON as a pipeline-corruption symptom rather
+  than letting the shell-level stderr handler catch it. The shared
+  `_emit_envelope` helper now routes failure JSON to stderr (success
+  remains on stdout, unchanged); the never-booted-DB and
+  unknown-`--status` branches got the same treatment. Restores parity
+  with the `users` family the #627 fix established.
+- **`tool_add_route` rejection hints at the path-param manual fix**
+  (#644, LOW UX). Pre-fix, calling `tool_add_route('/board/{user_id}')`
+  failed the isidentifier check on the curly braces and returned the
+  generic "not a valid Python identifier" message — leaving an agent
+  stuck because no spelling fix would resolve it. The rejection now
+  detects curly-brace segments and points at the actual remediation
+  (hand-edit the generated `routes/<name>.py` to change the
+  `@router.get('/board')` decorator to `@router.get('/board/{user_id}')`
+  and add the matching handler parameter). Stay narrow: only
+  curly-brace segments trigger the new wording — plain
+  non-identifier typos keep the original message.
 
 ## [1.4.0a16] — 2026-05-22
 

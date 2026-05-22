@@ -3309,6 +3309,66 @@ def test_jobs_purge_json_envelope(project_dir: Path) -> None:
     assert "statuses" in payload
 
 
+# -------------------- #643: jobs --json error envelopes go to stderr --------------------
+#
+# Same stdout-discipline contract #627 established for `users` — under
+# `--json`, success envelopes land on stdout and error envelopes on
+# stderr so a shell pipeline (`parbaked jobs retry 999 --json | jq`)
+# doesn't choke on error output that jq would otherwise try to parse.
+
+
+def _split_runner() -> CliRunner:
+    try:
+        return CliRunner(mix_stderr=False)
+    except TypeError:
+        # click 8.2+ removed ``mix_stderr`` — stderr is always separate.
+        return CliRunner()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["jobs", "retry", "999999", "--json"],
+        ["jobs", "cancel", "999999", "--json"],
+    ],
+    ids=["retry", "cancel"],
+)
+def test_jobs_mutator_json_error_envelope_lands_on_stderr(
+    project_dir: Path, argv: list[str],
+) -> None:
+    """#643: an unknown-id retry/cancel under --json emits the error
+    envelope on stderr (not stdout), so `parbaked jobs retry 999 --json
+    | jq` sees pure JSON or nothing on stdout. Exit 1."""
+    split_runner = _split_runner()
+    result = split_runner.invoke(cli_app, argv)
+    assert result.exit_code == 1, result.output
+    # Stdout is empty (or pure JSON) — never error prose mid-pipe.
+    assert result.stdout.strip() == "", (
+        f"expected empty stdout under --json error, got {result.stdout!r}"
+    )
+    payload = json.loads(result.stderr)
+    assert payload["ok"] is False
+    assert "error" in payload
+
+
+def test_jobs_purge_json_error_envelope_lands_on_stderr(
+    project_dir: Path,
+) -> None:
+    """#643: a `--older-than` parse failure under --json emits the
+    error envelope on stderr, never on stdout. Exit 1."""
+    split_runner = _split_runner()
+    result = split_runner.invoke(
+        cli_app, ["jobs", "purge", "--older-than", "7min", "--json"]
+    )
+    assert result.exit_code == 1, result.output
+    assert result.stdout.strip() == "", (
+        f"expected empty stdout under --json error, got {result.stdout!r}"
+    )
+    payload = json.loads(result.stderr)
+    assert payload["ok"] is False
+    assert "error" in payload
+
+
 # -------------------- eject --json (#551) --------------------
 
 

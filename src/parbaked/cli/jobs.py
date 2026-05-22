@@ -20,6 +20,7 @@ default output.
 from __future__ import annotations
 
 import json as _json
+import sys as _sys
 
 import typer
 from rich.markup import escape as _rich_escape
@@ -112,7 +113,7 @@ def list_jobs(
             "pending, running, done, failed, cancelled."
         )
         if as_json:
-            print(_json.dumps({"ok": False, "error": msg}))
+            print(_json.dumps({"ok": False, "error": msg}), file=_sys.stderr)
             raise typer.Exit(1)
         error(msg)
         raise typer.Exit(1)
@@ -132,7 +133,8 @@ def list_jobs(
                             "_parbaked_jobs table not initialized — run "
                             "`parbaked dev` once to apply migrations"
                         ),
-                    })
+                    }),
+                    file=_sys.stderr,
                 )
                 raise typer.Exit(1) from exc
             error(
@@ -212,10 +214,19 @@ def _emit_envelope(envelope: dict, *, as_json: bool, success_template: str | Non
     envelope verbatim regardless of the template. On failure we
     always echo ``envelope["error"]`` and exit non-zero — same shape
     the user commands use.
+
+    Stream discipline (#643, extends #627): under ``--json``, success
+    envelopes go to stdout, error envelopes go to stderr. Keeps
+    ``parbaked jobs <verb> --json | jq`` from choking on error output
+    that ``jq`` would otherwise try to parse.
     """
     if as_json:
-        print(_json.dumps(envelope, indent=2))
-        if not envelope.get("ok", False):
+        ok = envelope.get("ok", False)
+        rendered = _json.dumps(envelope, indent=2)
+        if ok:
+            print(rendered)
+        else:
+            print(rendered, file=_sys.stderr)
             raise typer.Exit(1)
         return
     if not envelope.get("ok", False):

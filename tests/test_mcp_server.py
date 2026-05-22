@@ -274,6 +274,51 @@ def test_add_route_rejects_non_identifier_segments(
     assert "identifier" in result["error"], bad_path
 
 
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "/board/{user_id}",
+        "/{id}",
+        "/api/users/{user_id}/posts",
+    ],
+)
+def test_add_route_rejects_path_param_segments_with_hint(
+    tmp_path: Path, bad_path: str
+) -> None:
+    """#644: a curly-brace path-param segment (FastAPI-style) fails the
+    isidentifier check. Pre-fix the rejection prose was the generic
+    "not a valid Python identifier" message — an agent stuck on this
+    didn't know the remediation was to hand-edit the route file. Now
+    the error mentions ``Path parameters`` and points at the manual fix.
+    The plain identifier hint stays for non-brace typos."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route(bad_path)
+    assert result["ok"] is False, bad_path
+    assert "Path parameters are not supported" in result["error"], bad_path
+
+
+def test_add_route_non_brace_identifier_error_unchanged(
+    tmp_path: Path,
+) -> None:
+    """#644 narrowness: the path-param hint only fires on curly-brace
+    segments. A plain non-identifier typo (e.g. ``/foo bar``) keeps the
+    original "not a valid Python identifier" wording — no path-param
+    confusion bolted onto an unrelated error."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route("/foo bar")
+    assert result["ok"] is False
+    assert "not a valid Python identifier" in result["error"]
+    assert "Path parameters" not in result["error"]
+
+
+def test_add_route_plain_segment_still_accepted(tmp_path: Path) -> None:
+    """#644 narrowness: adding the path-param hint must not regress the
+    happy path. ``/board`` (no curly braces) still succeeds."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route("/board")
+    assert result["ok"] is True, result
+
+
 def test_add_route_rejects_overly_long_segment(tmp_path: Path) -> None:
     """#641: a segment ≥255 chars tripped the OS filename-length limit
     and the tool raised raw ``OSError`` instead of returning the

@@ -431,6 +431,27 @@ def tool_add_route(
     # ``parbaked dev`` then refuses to import (#416).
     for segment in parts:
         if not segment.isidentifier() or keyword.iskeyword(segment):
+            # #644: a path-param segment (``/board/{user_id}``) fails
+            # ``isidentifier`` on the curly braces. The bare "not a
+            # valid Python identifier" reply leaves an agent stuck —
+            # the typo-style remediation doesn't apply. Surface the
+            # actual remediation: edit the generated route file by
+            # hand. Stay narrow — only fire when the rejected segment
+            # actually carries curly braces; everything else keeps the
+            # original wording.
+            if "{" in segment or "}" in segment:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"route path segment {segment!r} is not a valid "
+                        "Python identifier. Path parameters are not "
+                        "supported by tool_add_route — add them manually "
+                        "to the generated route file (e.g. edit "
+                        "routes/board.py and change @router.get('/board') "
+                        "to @router.get('/board/{user_id}'), then add a "
+                        "user_id parameter to the handler)."
+                    ),
+                }
             return {
                 "ok": False,
                 "error": (
