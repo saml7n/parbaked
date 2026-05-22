@@ -1327,7 +1327,7 @@ def test_add_model_pydantic_reservation_still_rejects(tmp_path: Path) -> None:
     assert not (tmp_path / "models.py").exists()
 
 
-# -------------------- add_model (#612: _sa_* private + dunder names) ---------
+# ------- add_model (#612: _sa_* private + dunder names; #617: single-_) ------
 
 
 @pytest.mark.parametrize(
@@ -1374,24 +1374,71 @@ def test_add_model_rejects_dunder_field_name(
     assert not (tmp_path / "models.py").exists()
 
 
-def test_add_model_single_underscore_prefix_still_accepts(tmp_path: Path) -> None:
-    """#612 negative control: only ``__*__`` patterns are dunders.
-    A legitimate single-underscore-prefixed field name like ``_my_field``
-    or a trailing-single-underscore name like ``__partial_`` must NOT
-    trip the dunder check — the regex requires double-underscore on
-    BOTH sides."""
+@pytest.mark.parametrize(
+    "private_field",
+    ["_internal", "_cache", "_state", "_anything"],
+)
+def test_add_model_rejects_single_underscore_field_name(
+    tmp_path: Path, private_field: str
+) -> None:
+    """#617: single-leading-underscore names are the conventional Python
+    "private" idiom and Pydantic v2 treats them as ``PrivateAttr`` — the
+    metaclass silently swallows them at class construction so the column
+    never gets declared. Same byte-identical failure mode as #612's
+    dunder case (``tool_add_model`` returns ``ok: True``, models.py
+    boots, ``CREATE TABLE`` runs without the column) but a broader
+    trigger surface: an agent writing a ``Cache`` / ``Settings`` /
+    ``Session`` model is likely to pick names like ``_internal`` /
+    ``_cache`` / ``_state``. Reject up front."""
     (tmp_path / "parbaked.toml").write_text("")
-    result = mcp.tool_add_model("Thing", {"_my_field": "str"})
-    assert result["ok"] is True, f"_my_field over-rejected: {result.get('error')}"
+    result = mcp.tool_add_model("Thing", {private_field: "str"})
+    assert result["ok"] is False
+    assert private_field in result["error"]
+    assert "private" in result["error"].lower() or "underscore" in result["error"].lower()
+    assert not (tmp_path / "models.py").exists()
+
+
+def test_add_model_dunder_check_runs_before_private_check(tmp_path: Path) -> None:
+    """#617 ordering control: ``__init__`` matches both the dunder
+    regex (``^__\\w+__$``) and the single-underscore regex (``^_[^_]``
+    technically does not — leading underscore but second char is also
+    underscore). The dunder check must run first so the more specific
+    dunder-flavoured error wins for ``__init__`` etc."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {"__init__": "str"})
+    assert result["ok"] is False
+    assert "__init__" in result["error"]
+    assert "dunder" in result["error"].lower()
+
+
+def test_add_model_trailing_underscore_field_still_accepts(tmp_path: Path) -> None:
+    """#617 negative control: trailing-underscore (``foo_`` /
+    ``class_`` / ``type_``) is a legitimate Python idiom for
+    sidestepping keyword/builtin collisions. The single-underscore
+    regex matches LEADING underscore only — trailing-underscore stays
+    accepted."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {"foo_": "str"})
+    assert result["ok"] is True, f"foo_ over-rejected: {result.get('error')}"
+    assert (tmp_path / "models.py").exists()
 
 
 def test_add_model_normal_field_still_accepts(tmp_path: Path) -> None:
-    """#612 positive control: adding the dunder + ``_sa_*`` guards must
-    not weaken the happy path — a plain ``body: str`` field still
-    writes models.py successfully."""
+    """#612/#617 positive control: adding the dunder + ``_sa_*`` +
+    single-underscore guards must not weaken the happy path — a plain
+    ``body: str`` field still writes models.py successfully."""
     (tmp_path / "parbaked.toml").write_text("")
     result = mcp.tool_add_model("Note", {"body": "str"})
     assert result["ok"] is True, f"normal field over-rejected: {result.get('error')}"
+    assert (tmp_path / "models.py").exists()
+
+
+def test_add_model_plain_foo_field_still_accepts(tmp_path: Path) -> None:
+    """#617 positive control: a vanilla ``foo: str`` field name (no
+    underscores at all) is the most common case and must pass."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {"foo": "str"})
+    assert result["ok"] is True, f"foo over-rejected: {result.get('error')}"
     assert (tmp_path / "models.py").exists()
 
 
