@@ -391,8 +391,13 @@ def approve(
     _stdout_guard: _contextlib.AbstractContextManager = (
         _contextlib.redirect_stdout(_sys.stderr) if as_json else _contextlib.nullcontext()
     )
+    # Install the CLI engine as the active Parbaked surface so a
+    # consumer ``on_approve`` hook that reaches for ``session_scope()``
+    # (the #636 contract) actually gets a session instead of
+    # RuntimeError. #663.
+    from parbaked.runtime import _cli_active_scope
     try:
-        with _stdout_guard:
+        with _stdout_guard, _cli_active_scope(session.bind):
             changed = approve_user(
                 user, session,
                 config=config, email=recorder,
@@ -594,8 +599,12 @@ def reject(
     _stdout_guard: _contextlib.AbstractContextManager = (
         _contextlib.redirect_stdout(_sys.stderr) if as_json else _contextlib.nullcontext()
     )
+    # Same #663 scope as ``approve`` — without it a consumer
+    # ``on_reject`` hook calling ``session_scope()`` would hit
+    # "no active instance" on the CLI path.
+    from parbaked.runtime import _cli_active_scope
     try:
-        with _stdout_guard:
+        with _stdout_guard, _cli_active_scope(session.bind):
             changed = reject_user(
                 user, session,
                 config=config, email=recorder,

@@ -102,6 +102,20 @@ promises a CHANGELOG migration recipe for every breaking change.
   (email), and `tool_eject` (target_dir). Regression coverage in
   [`tests/test_mcp_server.py`](tests/test_mcp_server.py) parametrises
   each over `None` / `int` / `list` / `dict` shapes.
+- **#663 MED** — `session_scope()` now works inside lifecycle hooks
+  fired from the CLI / MCP surfaces. a16 #636 added the
+  `session_scope` context manager but late-binds to `runtime._active`,
+  which is only set by `create_app()` on the HTTP path. CLI commands
+  like `parbaked users approve` (and the matching MCP tools) bring up
+  a service-layer session directly, so a consumer `on_approve` hook
+  that reached for `with session_scope() as s:` raised
+  `RuntimeError("no active instance")` — silently swallowed by
+  `Hooks.fire`, leaving the CLI claiming success while the
+  side-effect never landed. The CLI / MCP `approve`/`reject` paths
+  now wrap the hook-firing service call in a small
+  `_cli_active_scope(engine)` context that installs a minimal
+  active-Parbaked proxy and restores the previous value on exit; the
+  public `session_scope` signature is unchanged.
 
 ## [1.4.0a17] — 2026-05-22
 

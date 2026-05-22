@@ -1817,11 +1817,16 @@ def tool_users_approve(email: str) -> dict[str, Any]:
     # CLI was patched but the MCP surface was missed. ``load_consumer_hooks``
     # lazy-imports ``parbaked.runtime`` so the FastAPI cost only lands when
     # an MCP tool actually needs it (boot stays slim).
-    changed = approve_user(
-        user, session,
-        config=config, email=transport,
-        templates=Templates(), hooks=load_consumer_hooks(), via="mcp",
-    )
+    # ``_cli_active_scope`` installs a minimal active-Parbaked proxy so
+    # consumer hooks calling ``session_scope()`` (the #636 contract)
+    # don't hit "no active instance" on the MCP path. #663.
+    from parbaked.runtime import _cli_active_scope
+    with _cli_active_scope(session.bind):
+        changed = approve_user(
+            user, session,
+            config=config, email=transport,
+            templates=Templates(), hooks=load_consumer_hooks(), via="mcp",
+        )
     response: dict[str, Any] = {
         "ok": True,
         # Return the canonical (stored, lower-cased) form, not the caller's
@@ -1910,11 +1915,14 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
         return {"ok": False, "error": f"no user with email {email!r}"}
     # Autoload the consumer's ``hooks.py`` so ``on_reject`` fires on the
     # MCP path too — symmetric with the approve fix above (#356).
-    changed = reject_user(
-        user, session,
-        config=config, email=transport,
-        templates=Templates(), hooks=load_consumer_hooks(), via="mcp",
-    )
+    # ``_cli_active_scope``: same #663 rationale as ``tool_users_approve``.
+    from parbaked.runtime import _cli_active_scope
+    with _cli_active_scope(session.bind):
+        changed = reject_user(
+            user, session,
+            config=config, email=transport,
+            templates=Templates(), hooks=load_consumer_hooks(), via="mcp",
+        )
     response: dict[str, Any] = {
         "ok": True,
         # Return the canonical (lower-cased, stored) email — mirrors
