@@ -4,5 +4,5 @@ version = "0.0.1"
 description = "The smallest possible parbaked kernel-runtime project."
 requires-python = ">=3.11"
 dependencies = [
-    "parbaked==1.4.0a15",
+    "parbaked==1.4.0a16",
 ]

@@ -11,6 +11,27 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Added
 
+### Changed
+
+### Security
+
+### Fixed
+
+## [1.4.0a16] — 2026-05-22
+
+Sixteenth alpha on the 1.4.0 line. Bundles both a15 full-suite
+findings: #635 MED-HIGH (`tool_add_model` AST validator gaps —
+`ast.Attribute` chains and top-level `ast.Tuple` annotations
+silently accepted, write-then-fail at boot) and #636 LOW (the
+`session_scope()` ctx-manager + `admin migrate --json` + duplicate-
+signup user_id randomization polish bundle).
+
+Convergence trajectory: a14 (2 HIGH) → a15 (1 MED-HIGH + 1 LOW) →
+a16 (now). Severity dropping. After this lands, TESTER re-fires
+the FULL 11-phase suite once more.
+
+### Added
+
 - **`session_scope()` context-manager sibling of `get_session()`**
   (#636). Agents writing lifecycle hooks instinctively reached for
   `with get_session() as s:`, which raised `TypeError` (`get_session`
