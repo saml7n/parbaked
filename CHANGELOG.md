@@ -15,6 +15,27 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+### Fixed
+
+## [1.4.0a18] — 2026-05-23
+
+Eighteenth alpha on the 1.4.0 line. Bundles the a17 FULL-SUITE
+findings (6 same-family-extensions; 5 MED + 1 LOW) per Sam's
+pipelining rule (PRs opened mid-sweep, held until consolidated
+verdict, batch-merged):
+
+- **#660 MED-HIGH** — `tool_add_model` rejects multi-arg `ast.BinOp` (with `X | None` Optional carve-out)
+- **#661 MED** — Envelope-discipline sweep across 7 MCP tools (str-typeguard)
+- **#662 MED** — `users issue-reset --json` envelope on missing JWT secret
+- **#663 MED** — `session_scope()` works in CLI hook context (`_active` proxy)
+- **#664 MED + #671** — `/docs/` `/redoc/` trailing-slash + subpath SPA-shadow closure
+- **#665 MED** — `/auth/approve` `/auth/reject` byte-identical opaque error responses
+- **#666 LOW** — Framework-level GET trailing-slash alias (generalises #618 POST-only)
+
+After this lands, TESTER runs the FULL 11-phase suite per Sam's permanent policy. Trajectory: a17 6 findings → a18 ??.
+
+### Security
+
 - **SPA fallback also covers `/docs/` + `/redoc/` trailing-slash form**
   (#664). Carry-over from #650. The a17 fix added a single-trailing-`/`
   strip to `_path_is_backend_reserved`, but it only routed to the
