@@ -528,7 +528,21 @@ class Parbaked:
         # IP and starve real traffic.
         engine = self.engine
 
-        @app.get("/health", include_in_schema=False)
+        # ``methods=["GET", "HEAD"]`` so HEAD probes get the same 200 as
+        # GET (with no body, per HTTP spec / Starlette behaviour) instead
+        # of the default 405 (#564). Starlette/FastAPI doesn't auto-route
+        # HEAD to GET unless the route is registered with HEAD in its
+        # methods set; load balancers and uptime monitors (fly.io machine
+        # health checks, Cloudflare ``health_check.method = "HEAD"``,
+        # Pingdom / UptimeRobot HEAD probes) would otherwise fail-route
+        # the deployment as unhealthy. ``include_in_schema=False`` because
+        # the endpoint isn't part of the public API contract; uptime
+        # probes hit a known path, not an OpenAPI doc.
+        @app.api_route(
+            "/health",
+            methods=["GET", "HEAD"],
+            include_in_schema=False,
+        )
         @limiter.exempt
         def _health() -> JSONResponse:
             # NOT ``async def``: the body does blocking DB I/O via

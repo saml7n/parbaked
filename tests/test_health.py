@@ -118,3 +118,53 @@ def test_health_is_exempt_from_rate_limit(secrets_file: Path, db_url: str) -> No
     statuses = [client.get("/health").status_code for _ in range(100)]
     assert statuses == [200] * 100
     assert 429 not in statuses
+
+
+# -------------------- HEAD probe (#564) --------------------
+
+
+def test_head_health_returns_200_with_empty_body(
+    secrets_file: Path, db_url: str
+) -> None:
+    """Load balancers and uptime monitors that probe with HEAD (fly's
+    machine ``health_check.method = "HEAD"``, Cloudflare, Pingdom,
+    UptimeRobot) used to get a 405 because the route was registered
+    GET-only and FastAPI / Starlette doesn't auto-route HEAD to GET
+    unless HEAD is in the route's methods set. A 405 fail-routes the
+    deployment as down.
+
+    HEAD must:
+    1. return the same 200 status code as GET on the healthy path,
+    2. carry no body (per HTTP spec — Starlette strips it
+       automatically once HEAD is in the route's methods).
+    """
+    app, _ = _build(secrets_file, db_url)
+    client = TestClient(app)
+    r = client.head("/health")
+    assert r.status_code == 200
+    assert r.content == b"", (
+        f"HEAD must carry no body per HTTP spec, got {r.content!r}"
+    )
+
+
+def test_head_health_returns_503_when_db_unreachable(
+    secrets_file: Path, db_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """HEAD must walk the same code path as GET — including the DB ping
+    that flips to 503 when the engine raises. Otherwise an uptime probe
+    using HEAD would silently miss the DB-down failure mode #419 / #272
+    item 3 added the ping to catch.
+    """
+    app, pb = _build(secrets_file, db_url)
+
+    def _raise(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(pb.engine, "connect", _raise)
+
+    client = TestClient(app)
+    r = client.head("/health")
+    assert r.status_code == 503
+    # HEAD must still carry no body (the 503 body would be the
+    # sanitised JSON GET returns, stripped on the way out).
+    assert r.content == b""

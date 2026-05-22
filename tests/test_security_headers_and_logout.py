@@ -265,10 +265,42 @@ def test_starter_template_uses_nonce_placeholder() -> None:
     )
 
 
-def test_json_response_does_not_have_html_only_headers(setup) -> None:
-    """``POST /auth/signup`` returns JSON. The CSP and ``X-Frame-Options``
-    would be pointless on a JSON body (no browser ever renders it as a
-    document) and could noise up logging in API clients. Skip them.
+def test_admin_api_json_carries_nosniff(setup) -> None:
+    """The admin JSON API at ``/admin/api/*`` — the most security-critical
+    JSON surface parbaked exposes — must carry ``X-Content-Type-Options:
+    nosniff`` (#567). Pre-fix the bouquet was gated on HTML, leaving
+    the admin API headers-naked.
+
+    Uses the 401 path (no bearer token) so we don't need a full login
+    dance — the middleware fires regardless of status code, and the
+    401 JSON body is precisely the response a misconfigured client
+    would receive in production.
+    """
+    client, _ = setup
+    r = client.get("/admin/api/users")
+    # Don't assume 401 vs 403 — what matters is the response is JSON
+    # and the middleware stamped the universal-safe headers on it.
+    assert r.headers["content-type"].startswith("application/json")
+    assert r.headers["X-Content-Type-Options"] == "nosniff"
+    assert r.headers["X-Frame-Options"] == "DENY"
+    assert (
+        r.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
+    )
+
+
+def test_json_response_has_universal_safe_headers_but_no_csp(setup) -> None:
+    """JSON responses now carry the universal-safe headers (#567) but
+    still skip the HTML-only ``Content-Security-Policy``.
+
+    Before #567 the entire bouquet (including ``nosniff`` /
+    ``X-Frame-Options`` / ``Referrer-Policy``) was gated on
+    ``Content-Type: text/html``, which left the admin JSON API without
+    ``X-Content-Type-Options: nosniff``. A response with a stray
+    ``Content-Type`` (or a sniff-friendly body) could be re-interpreted
+    by the browser as HTML — exactly the case ``nosniff`` exists to
+    block. The CSP stays HTML-only because it carries a per-request
+    nonce that's meaningful only when the response body is rendered as
+    a document.
     """
     client, _ = setup
     r = client.post(
@@ -280,10 +312,14 @@ def test_json_response_does_not_have_html_only_headers(setup) -> None:
         },
     )
     # The exact status code isn't load-bearing — what matters is the
-    # response is JSON and didn't pick up the HTML-only headers.
+    # response is JSON and carries the universal-safe set but no CSP.
     assert r.headers["content-type"].startswith("application/json")
+    assert r.headers["X-Content-Type-Options"] == "nosniff"
+    assert r.headers["X-Frame-Options"] == "DENY"
+    assert (
+        r.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
+    )
     assert "Content-Security-Policy" not in r.headers
-    assert "X-Frame-Options" not in r.headers
 
 
 # -------------------- logout JWT revocation --------------------
