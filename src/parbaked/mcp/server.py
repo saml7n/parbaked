@@ -33,6 +33,8 @@ from io import StringIO
 from pathlib import Path
 from typing import Any
 
+from pydantic import BaseModel
+
 from parbaked._net import port_in_use as _shared_port_in_use
 
 
@@ -410,15 +412,11 @@ _RESERVED_AUTO_FIELD_NAMES_GLOBAL = frozenset({"id"})
 # ``model_*`` attributes Pydantic v2 ships on every BaseModel subclass.
 # A consumer who wants a literal ``config`` column is fine — only the
 # specific ``model_config`` / ``model_fields`` / etc. set collides.
-_PYDANTIC_RESERVED_FIELD_NAMES = frozenset({
-    "model_config",
-    "model_fields",
-    "model_validate",
-    "model_dump",
-    "model_dump_json",
-    "model_copy",
-    "model_json_schema",
-})
+# Derived dynamically from ``dir(BaseModel)`` so the set auto-tracks
+# future Pydantic releases that add new ``model_*`` attributes (#558).
+_PYDANTIC_RESERVED_FIELD_NAMES = frozenset(
+    name for name in dir(BaseModel) if name.startswith("model_")
+)
 
 
 # Names ``tool_add_model`` is willing to write into a field annotation

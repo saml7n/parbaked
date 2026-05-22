@@ -17,6 +17,20 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **MCP `tool_add_model` now rejects every Pydantic-reserved `model_*`
+  name, not just the hand-pinned 7** (#558). Pre-fix, `_PYDANTIC_RESERVED_FIELD_NAMES`
+  enumerated only 7 names (`model_config`, `model_fields`, `model_validate`,
+  `model_dump`, `model_dump_json`, `model_copy`, `model_json_schema`).
+  Nine more `model_*` attributes on `pydantic.BaseModel`
+  (`model_construct`, `model_post_init`, `model_rebuild`,
+  `model_validate_json`, `model_validate_strings`,
+  `model_computed_fields`, `model_extra`, `model_fields_set`,
+  `model_parametrized_name`) slipped through the guard and crashed
+  `import models` at class-construction time with `PydanticUserError`
+  — same write-then-fail family as #523. The reserved set is now
+  derived dynamically from `dir(BaseModel)` at import time, so it
+  auto-tracks future Pydantic releases without another hand-pin pass.
+
 ## [1.4.0a9] — 2026-05-22
 
 Ninth alpha on the 1.4.0 line. Massive cleanup of 17 bugs the
