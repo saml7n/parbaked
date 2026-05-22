@@ -55,6 +55,23 @@ promises a CHANGELOG migration recipe for every breaking change.
   `try/except (RuntimeError, ValueError)`, surfaces the original
   remediation hint via the envelope on stderr, and exits 1. Same
   envelope-discipline family as #627 / #643.
+- **`GET /health/` (and other trailing-slash backend paths) now return
+  200, not 404** (#666). Completes the #650/#656 + #618 family. a17
+  closed the SPA-leak (`/health/` was returning HTML to monitoring
+  scrapers) by normalising the trailing slash inside
+  `_path_is_backend_reserved` — but the route handler itself still
+  rejected the slash form, so the backend returned 404 with a JSON
+  body. #618 had already solved the equivalent problem for POST via
+  a framework-level alias pass in `runtime._add_post_trailing_slash_aliases`
+  (renamed to `_add_trailing_slash_aliases`); #666 extends the same
+  pass to cover GET. Now `GET /health/`, `GET /openapi.json/`, and
+  `GET /admin/api/users/` reach their canonical handlers with the
+  same payload as the non-slash form, while #650/#656's SPA-fallback
+  normalisation stays in place as belt-and-braces for any route the
+  pass misses. The alias preserves the canonical route's
+  `dependencies` (so `/admin/api/users/` still requires admin auth),
+  `response_model`, and `responses`; `include_in_schema=False` keeps
+  `/openapi.json` canonical.
 
 ## [1.4.0a17] — 2026-05-22
 
