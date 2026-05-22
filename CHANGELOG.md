@@ -15,6 +15,27 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+### Fixed
+
+## [1.4.0a9] — 2026-05-22
+
+Ninth alpha on the 1.4.0 line. Massive cleanup of 17 bugs the
+tester's pre-stable regression filed against the a7 / a8 wheels.
+Two security fixes (#528 static-mount containment, #533 chunked-body
+DoS bypass), six MCP `add_route` / `add_model` validation hardenings
+(#521, #522, #523, #524, #525, #530, #531, #534), six discrete
+correctness bugs (#519 monorepo `config_path`, #520 MCP port range,
+#526 MCP user-mutating raw traceback, #529 scaffold `.pyc` crash,
+#532 SPA `/admin/api` prefix, #535 eject admin-tables export), plus
+the #548-review-caught `/admin/api` exact-match gap that mirrored
+#357's pattern for the other three backend prefixes.
+
+After this, the 1.4.0 stable gate clears from the tester surface
+(per the testers' LGTM verdicts on each constituent PR). Final go
+is the PM/user call per the alphas-only autonomous-loop rule.
+
+### Security
+
 - **`parbaked dev` static mount now refuses to serve outside the
   project root** (#528). `frontend.source_dir` is now validated at
   boot — `.` (project root), `..*` (parent escapes), and absolute
