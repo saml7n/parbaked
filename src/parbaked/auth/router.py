@@ -452,10 +452,21 @@ def build_auth_router(
     # Signup intentionally does NOT declare a 409 response: the duplicate-
     # email branch returns the same 201 + SignupResponse shape as a fresh
     # signup so the API doesn't enumerate existing accounts (#179).
+    # Trailing-slash alias mirrors #568's login fix — carried over to
+    # signup / forgot-password / me-email under #613.
     @router.post(
         "/signup",
         response_model=SignupResponse,
         status_code=status.HTTP_201_CREATED,
+        responses={
+            status.HTTP_429_TOO_MANY_REQUESTS: _RATE_LIMIT_RESPONSE,
+        },
+    )
+    @router.post(
+        "/signup/",
+        response_model=SignupResponse,
+        status_code=status.HTTP_201_CREATED,
+        include_in_schema=False,
         responses={
             status.HTTP_429_TOO_MANY_REQUESTS: _RATE_LIMIT_RESPONSE,
         },
@@ -644,10 +655,20 @@ def build_auth_router(
         return _ok_page("Rejected", f"{user.email} has been rejected and notified.")
 
     # ----- forgot password ------------------------------------------
+    # Trailing-slash alias mirrors #568 (see signup above) — #613.
     @router.post(
         "/forgot-password",
         response_model=ForgotPasswordResponse,
         status_code=status.HTTP_202_ACCEPTED,
+        responses={
+            status.HTTP_429_TOO_MANY_REQUESTS: _RATE_LIMIT_RESPONSE,
+        },
+    )
+    @router.post(
+        "/forgot-password/",
+        response_model=ForgotPasswordResponse,
+        status_code=status.HTTP_202_ACCEPTED,
+        include_in_schema=False,
         responses={
             status.HTTP_429_TOO_MANY_REQUESTS: _RATE_LIMIT_RESPONSE,
         },
@@ -790,10 +811,35 @@ def build_auth_router(
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     # ----- change me/email (GDPR Article 16 rectification, #275) ----
+    # Trailing-slash alias mirrors #568 (see signup / forgot-password
+    # above) — #613.
     @router.post(
         "/me/email",
         response_model=ChangeEmailResponse,
         status_code=status.HTTP_202_ACCEPTED,
+        responses={
+            status.HTTP_400_BAD_REQUEST: {
+                "description": "new_email matches the user's current email — no change needed.",
+                "model": ErrorResponse,
+            },
+            status.HTTP_401_UNAUTHORIZED: _UNAUTHORIZED_RESPONSE,
+            status.HTTP_409_CONFLICT: {
+                "description": (
+                    "Another user already owns this email, OR the deployment "
+                    "is in dashboard-only / no-email mode and the verify-new-"
+                    "inbox round-trip can't be completed (#305) — the admin "
+                    "must rotate the email via the ``parbaked users`` CLI or "
+                    "by editing the row directly."
+                ),
+                "model": ErrorResponse,
+            },
+        },
+    )
+    @router.post(
+        "/me/email/",
+        response_model=ChangeEmailResponse,
+        status_code=status.HTTP_202_ACCEPTED,
+        include_in_schema=False,
         responses={
             status.HTTP_400_BAD_REQUEST: {
                 "description": "new_email matches the user's current email — no change needed.",
