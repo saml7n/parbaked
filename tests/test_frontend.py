@@ -999,6 +999,107 @@ def test_spa_fallback_still_fires_for_non_backend_trailing_slash(
     assert "SPA root" in r.text
 
 
+# -------------------- SPA fallback /docs/ + /redoc/ gating (#664) --------------------
+#
+# Same family as #650: a13's trailing-slash strip in
+# ``_path_is_backend_reserved`` only helps if the normalised bare form
+# is in ``_BACKEND_EXACT``. ``/docs`` / ``/redoc`` (FastAPI's swagger /
+# redoc UIs) weren't on that list, so ``GET /docs/`` and
+# ``GET /redoc/`` still fell to the SPA shell and JSON consumers got
+# 200 HTML instead of FastAPI's response. #664 adds the doc paths to
+# the exact set so the strip kicks in and the FastAPI handler (or
+# its 404 when ``docs_url=None`` in prod) runs.
+
+
+def test_spa_fallback_refuses_docs_trailing_slash(tmp_path: Path) -> None:
+    """``GET /docs/`` → not the SPA shell (#664). In dev FastAPI serves
+    the Swagger UI HTML at ``/docs``; #650's trailing-slash strip now
+    routes ``/docs/`` to that handler. In prod (``docs_url=None``)
+    FastAPI 404s, which is still strictly better than handing back the
+    parbaked SPA shell with status 200."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get("/docs/")
+    assert "SPA root" not in r.text, (
+        f"/docs/ returned the SPA shell (status {r.status_code}, "
+        f"body {r.text[:200]!r}) — _BACKEND_EXACT is missing /docs"
+    )
+
+
+def test_spa_fallback_refuses_redoc_trailing_slash(tmp_path: Path) -> None:
+    """``GET /redoc/`` → not the SPA shell (#664). Mirror of the /docs/
+    case for FastAPI's ReDoc UI."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get("/redoc/")
+    assert "SPA root" not in r.text, (
+        f"/redoc/ returned the SPA shell (status {r.status_code}, "
+        f"body {r.text[:200]!r}) — _BACKEND_EXACT is missing /redoc"
+    )
+
+
+def test_docs_no_trailing_slash_still_serves_swagger(tmp_path: Path) -> None:
+    """Sanity: ``GET /docs`` (no trailing slash) keeps working in dev
+    after the #664 change. The trailing-slash strip only fires when the
+    URL ends in ``/`` — adding ``/docs`` to ``_BACKEND_EXACT`` must not
+    interfere with FastAPI's own ``/docs`` handler resolving first
+    (route order: FastAPI routes precede the SPA mount)."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get("/docs")
+    # Dev default: FastAPI serves the Swagger UI HTML — pin that the
+    # response is the swagger UI, NOT the parbaked SPA.
+    assert r.status_code == 200
+    assert "SPA root" not in r.text
+    assert "swagger-ui" in r.text.lower()
+
+
+def test_docs_trailing_slash_returns_json_not_html_spa(tmp_path: Path) -> None:
+    """Tighter: ``GET /docs/`` returns JSON-shaped content (FastAPI's
+    404 envelope or its swagger HTML — either way NOT the parbaked SPA
+    ``index.html``). The SPA mount's static handler is what intercepts
+    the request before FastAPI's own redirect_slashes can run, so the
+    backend-reserved check is the only gate between ``/docs/`` and the
+    SPA shell. Pin the content-type to ensure HTML SPA can never leak
+    here (#664)."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get("/docs/")
+    assert "SPA root" not in r.text
+    # Either FastAPI's 404 JSON envelope, or its swagger HTML — both
+    # are acceptable. What's NOT acceptable is the parbaked SPA HTML
+    # shell with a 200 status code.
+    content_type = r.headers.get("content-type", "").lower()
+    if r.status_code == 200:
+        # If anything 200s, it must be the swagger UI, not the SPA.
+        assert "swagger-ui" in r.text.lower()
+    else:
+        # Otherwise it's a 404 envelope — must be JSON, not HTML.
+        assert "application/json" in content_type, (
+            f"/docs/ {r.status_code} response should be JSON envelope, "
+            f"got content-type {content_type!r}, body {r.text[:200]!r}"
+        )
+
+
+def test_redoc_trailing_slash_returns_json_not_html_spa(tmp_path: Path) -> None:
+    """Mirror of /docs/ — ``GET /redoc/`` must not return the parbaked
+    SPA shell (#664). Either FastAPI's redoc HTML or a JSON 404 is fine;
+    HTML SPA at 200 is the bug."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get("/redoc/")
+    assert "SPA root" not in r.text
+    content_type = r.headers.get("content-type", "").lower()
+    if r.status_code == 200:
+        # FastAPI's redoc handler embeds "redoc" in script/title.
+        assert "redoc" in r.text.lower()
+    else:
+        assert "application/json" in content_type, (
+            f"/redoc/ {r.status_code} response should be JSON envelope, "
+            f"got content-type {content_type!r}, body {r.text[:200]!r}"
+        )
+
+
 def test_path_looks_like_static_asset_helper(tmp_path: Path) -> None:
     """Pin the helper's decision table — easier to grep than reading
     the integration tests above and the cheapest regression net for

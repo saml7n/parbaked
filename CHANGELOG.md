@@ -15,6 +15,20 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+- **SPA fallback also covers `/docs/` + `/redoc/` trailing-slash form**
+  (#664). Carry-over from #650. The a17 fix added a single-trailing-`/`
+  strip to `_path_is_backend_reserved`, but it only routed to the
+  backend when the normalised path was already in `_BACKEND_EXACT`.
+  FastAPI's auto-generated `/docs` (Swagger UI) and `/redoc` paths
+  weren't on that list, so `GET /docs/` and `GET /redoc/` still fell
+  through to the SPA fallback and JSON consumers received 200 HTML
+  instead of the swagger/redoc HTML (or the prod 404 when
+  `docs_url=None`). #664 adds `/docs`, `/redoc`,
+  `/docs/oauth2-redirect`, and (for explicitness) `/openapi.json` to
+  `_BACKEND_EXACT` so the strip behaviour now applies uniformly to
+  every FastAPI-owned path. Same JSON-consumer-corruption family as
+  #331 / #532 / #548 / #576 / #650.
+
 ### Fixed
 
 - **`tool_add_model` rejects `ast.BinOp` multi-type union annotations**
