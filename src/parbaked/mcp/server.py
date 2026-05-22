@@ -695,7 +695,7 @@ def _collect_annotation_root_names(value: str) -> set[str]:
 
 
 def _top_level_unsupported_annotation(value: str) -> str | None:
-    """Detect top-level ``ast.Attribute`` / ``ast.Tuple`` annotations.
+    """Detect top-level annotation shapes that slip past the root-name walker.
 
     #635: ``_collect_annotation_root_names`` resolves dotted chains
     (``datetime.datetime``, ``str.__class__``) to their leftmost
@@ -705,10 +705,24 @@ def _top_level_unsupported_annotation(value: str) -> str | None:
     no SQLAlchemy mapping; ``str.__class__`` resolves to ``type`` too.
     Top-level ``ast.Tuple`` (``"(str, int)"``) lands in ``models.py``
     as a literal tuple annotation, which SQLModel rejects at class
-    construction. None of these node shapes are auto-importable in the
-    sense parbaked promises, so return the offending source so the
-    caller can surface it in the same "not in auto-imported set"
-    envelope used by #524 / #623.
+    construction.
+
+    #640: same enumeration discipline, wider. ``ast.Constant`` at the
+    top level (``"42"``, ``'"hello"'``) yields zero ``ast.Name`` nodes,
+    so the root-name walker returns an empty set and the validator
+    passes; the literal constant lands in ``models.py`` and the next
+    boot crashes with SQLAlchemy's "no matching SQLAlchemy type" /
+    invalid-annotation error. ``ast.Subscript`` at the top level is
+    also rejected outright: since #623 dropped ``list`` / ``dict`` /
+    ``tuple`` / ``set`` from the auto-import set, no remaining
+    auto-importable type (``str``, ``int``, ``UUID``, ``datetime``…)
+    is meaningfully subscriptable — ``int[str]`` and friends are
+    pathological and crash the next boot.
+
+    None of these node shapes are auto-importable in the sense
+    parbaked promises, so return the offending source so the caller
+    can surface it in the same "not in auto-imported set" envelope
+    used by #524 / #623 / #635.
     """
     try:
         tree = ast.parse(f"x: {value}", mode="exec")
@@ -717,7 +731,10 @@ def _top_level_unsupported_annotation(value: str) -> str | None:
     if len(tree.body) != 1 or not isinstance(tree.body[0], ast.AnnAssign):
         return None
     annotation = tree.body[0].annotation
-    if isinstance(annotation, (ast.Attribute, ast.Tuple)):
+    if isinstance(
+        annotation,
+        (ast.Attribute, ast.Tuple, ast.Constant, ast.Subscript),
+    ):
         return ast.unparse(annotation)
     return None
 
@@ -1061,12 +1078,16 @@ def tool_add_model(
     # on import. Hand-editing ``models.py`` is the documented escape
     # hatch and the rejection message points there.
     for annotation in fields.values():
-        # #635: reject dotted (``datetime.datetime``, ``str.__class__``)
-        # and top-level tuple (``"(str, int)"``) annotations before the
-        # root-name allow-list — both currently resolve to a leftmost
-        # ``ast.Name`` that IS in the auto-import set, then crash the
-        # next ``parbaked dev`` boot because the resolved type has no
-        # SQLAlchemy mapping. Same write-then-fail family as #524 / #623.
+        # #635/#640: reject dotted (``datetime.datetime``,
+        # ``str.__class__``), top-level tuple (``"(str, int)"``),
+        # bare ``ast.Constant`` (``"42"``, ``'"hello"'``) and
+        # ``ast.Subscript`` (``"int[str]"``, ``"list[list[int]]"``)
+        # annotations before the root-name allow-list — each slips past
+        # ``_collect_annotation_root_names`` (resolving to a leftmost
+        # ``ast.Name`` that IS in the auto-import set, or to no Name at
+        # all) and crashes the next ``parbaked dev`` boot because the
+        # resolved type has no SQLAlchemy mapping. Same write-then-fail
+        # family as #524 / #623.
         offending = _top_level_unsupported_annotation(annotation)
         if offending is None:
             unsupported = sorted(

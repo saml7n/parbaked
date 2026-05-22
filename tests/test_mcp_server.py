@@ -1628,6 +1628,78 @@ def test_add_model_still_accepts_bare_supported_name(tmp_path: Path) -> None:
     assert result["ok"] is True
 
 
+# -------------------- add_model (#640: AST constant/subscript annotations) ----
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        "42",
+        '"hello"',
+        "None",
+        "True",
+    ],
+)
+def test_add_model_rejects_bare_constant_annotation(
+    tmp_path: Path, annotation: str
+) -> None:
+    """#640: bare ``ast.Constant`` annotations (``"42"``, ``'"hello"'``)
+    yield zero ``ast.Name`` nodes — ``_collect_annotation_root_names``
+    returns an empty set, the root-name allow-list passes vacuously,
+    and the literal constant lands in ``models.py``. The next
+    ``parbaked dev`` boot then crashes because SQLModel/SQLAlchemy has
+    no column-type inference for a bare constant. Same write-then-fail
+    family as #524 / #623 / #635; ``_top_level_unsupported_annotation``
+    extended to reject the shape outright."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {"x": annotation})
+    assert result["ok"] is False, (
+        f"{annotation!r} was accepted but would crash on next boot"
+    )
+    assert "auto-imported set" in result["error"]
+    assert not (tmp_path / "models.py").exists()
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    [
+        "int[str]",
+        "str[int]",
+        "datetime[int]",
+        "list[list[list[int]]]",
+    ],
+)
+def test_add_model_rejects_subscript_annotation(
+    tmp_path: Path, annotation: str
+) -> None:
+    """#640: ``ast.Subscript`` annotations parameterising auto-importable
+    types (``int[str]``) used to pass the root-name walker — both
+    ``int`` and ``str`` are in the auto-import set, so unsupported was
+    empty and the literal subscript landed in ``models.py``. The next
+    boot crashed because none of parbaked's auto-import set is
+    meaningfully subscriptable. ``list[list[list[int]]]`` already
+    rejected via the #623 ``list``-dropped path, but the new
+    ``ast.Subscript`` rejection catches it earlier and uniformly. Same
+    write-then-fail family as #524 / #623 / #635."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {"x": annotation})
+    assert result["ok"] is False, (
+        f"{annotation!r} was accepted but would crash on next boot"
+    )
+    assert "auto-imported set" in result["error"]
+    assert not (tmp_path / "models.py").exists()
+
+
+def test_add_model_still_accepts_bare_datetime(tmp_path: Path) -> None:
+    """#640 sanity check: the new ``ast.Constant`` / ``ast.Subscript``
+    rejection must not over-fire on the bare ``datetime`` name —
+    ``datetime`` parses as ``ast.Name`` and is in the auto-import set
+    via the on-demand stdlib import."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {"created": "datetime"})
+    assert result["ok"] is True
+
+
 # -------------------- add_model (#531: case-insensitive table collision) ------
 
 
