@@ -509,6 +509,8 @@ Use `parbaked.toml` for non-secret config (app_name, app_url, rate-limit tuning,
 | `PARBAKED_MAIL_FROM` | `onboarding@resend.dev` | From address. Resend sandbox by default. |
 | `PARBAKED_RATELIMIT_SIGNUP` | `5/minute` | Per-IP signup limit (slowapi syntax). |
 | `PARBAKED_RATELIMIT_LOGIN` | `10/minute` | Per-IP login limit. |
+| `PARBAKED_RATELIMIT_PASSWORD_RESET` | `5/minute` | Per-IP limit on `/auth/forgot-password`. |
+| `PARBAKED_RATELIMIT_RESET_TOKEN` | `10/minute` | Per-IP limit on `/auth/reset/{token}` (GET + POST, #566). |
 | `PARBAKED_RATELIMIT_GLOBAL` | `100/minute` | Per-IP default for everything. |
 | `PARBAKED_JWT_EXPIRY_DAYS` | `7` | Session token lifetime. |
 | `PARBAKED_TRUST_PROXY_HEADERS` | `false` | When `true`, use leftmost `X-Forwarded-For` as client IP and rate-limiter key. `parbaked deploy` sets this in the generated fly.toml; flip on manually when running behind your own proxy (Cloudflare / nginx). Leaving it `false` is safe-by-default for raw-VPS / direct-port exposure. |

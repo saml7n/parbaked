@@ -562,11 +562,28 @@ class ParbakedConfig(BaseSettings):
     ratelimit_signup: str = Field(default="5/minute", description="Per-IP limit on /auth/signup")
     ratelimit_login: str = Field(default="10/minute", description="Per-IP limit on /auth/login")
     ratelimit_password_reset: str = Field(
-        default="3/minute",
+        default="5/minute",
         description=(
             "Per-IP limit on /auth/forgot-password. Tight by default — the "
             "endpoint sends real email + always returns 202, so it's a free "
-            "email-flood weapon if left unlimited."
+            "email-flood weapon if left unlimited. 5/minute matches the "
+            "documented value the regression brief / AGENTS.md table promise "
+            "(#565); the prior 3/minute was unintended drift and slightly "
+            "hostile to legit users on slow typing."
+        ),
+    )
+    ratelimit_reset_token: str = Field(
+        default="10/minute",
+        description=(
+            "Per-IP limit on GET/POST /auth/reset/{token}. The reset link "
+            "carries a TTL'd, fingerprint-bound token, but without an "
+            "endpoint-specific cap the route falls under the global "
+            "100/minute — wide enough for a same-IP attacker to attempt "
+            "many guesses against intercepted prefixes or to flood the "
+            "form-render path. 10/minute is the same conservative-but-"
+            "usable default used elsewhere on the auth flow (#566). "
+            "Note: keying is per-IP (see ``parbaked.ratelimit`` docstring) "
+            "— shared NATs share the bucket."
         ),
     )
     ratelimit_admin_login: str = Field(
