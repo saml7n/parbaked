@@ -616,9 +616,17 @@ def build_auth_router(
         return ForgotPasswordResponse(email_enabled=email_enabled)
 
     # ----- reset form (GET) -----------------------------------------
+    # Both the GET (form render) and POST (form submit) are rate-limited
+    # so an attacker can't spray the route to brute-force tokens or
+    # flood the form-render path (#566). Pre-fix the route fell under
+    # the wide global 100/minute. Keying is per-IP (see
+    # ``parbaked.ratelimit`` docstring) — combined with the token's
+    # TTL + per-user-hash fingerprint this is sufficient hardening; a
+    # per-token key_func is a larger change deferred to a follow-up.
     @router.get("/reset/{token}", response_class=HTMLResponse)
+    @_limit(config.ratelimit_reset_token)
     def reset_form(
-        request: Request,  # noqa: ARG001 — kept for symmetry with POST
+        request: Request,  # noqa: ARG001 — slowapi needs the Request to key the bucket
         token: str,
         session: Session = Depends(get_session),
     ) -> HTMLResponse:
@@ -645,6 +653,7 @@ def build_auth_router(
 
     # ----- reset submit (POST) --------------------------------------
     @router.post("/reset/{token}", response_class=HTMLResponse)
+    @_limit(config.ratelimit_reset_token)
     def reset_submit(
         request: Request,
         token: str,

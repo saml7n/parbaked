@@ -3,6 +3,34 @@
 Sets sensible defaults on signup/login that block credential-stuffing and the
 sort of accidental DDOS that runs up a fly.io bill. Per-route overrides come
 straight from :class:`ParbakedConfig` so you can dial them per environment.
+
+Keying model — IP only (known limitation, #566)
+-----------------------------------------------
+The slowapi ``key_func`` installed below derives the bucket from
+:func:`parbaked._clientip.client_ip` exclusively. **Every parbaked rate
+limit is per-IP** — there is no per-user / per-token / per-account
+keying. Consequences:
+
+- **Shared NATs share a bucket.** Users behind the same corporate /
+  university / mobile-carrier NAT contend with each other. On busy
+  shared egress the per-route limits can become a noisy-neighbour
+  ceiling instead of a per-user safety net.
+- **Logged-in users get no relief.** Even after authentication the
+  bucket key stays at IP — a signed-in user behind a busy NAT can be
+  blocked by another tenant's bad behaviour.
+- **The token-bound reset endpoint shares the IP bucket too.**
+  :http:get:`/auth/reset/{token}` and the POST submit are IP-keyed even
+  though the natural unit is per-token. Combined with the token's TTL
+  + per-user-hash fingerprint this is acceptable; a per-token key func
+  is a larger change (slowapi requires either a custom limiter
+  subclass or a route-specific override) that's deliberately deferred.
+
+Switching to per-user keying is on the roadmap but out of scope for
+the #566 hardening — that ticket adds an explicit
+:http:any:`/auth/reset/{token}` decorator so the route stops falling
+under the wide global 100/minute, and documents the per-IP keying
+here so consumers don't expect the per-user behaviour the regression
+brief used to imply.
 """
 
 from __future__ import annotations

@@ -85,6 +85,30 @@ promises a CHANGELOG migration recipe for every breaking change.
   — same write-then-fail family as #523. The reserved set is now
   derived dynamically from `dir(BaseModel)` at import time, so it
   auto-tracks future Pydantic releases without another hand-pin pass.
+- **`/auth/reset/{token}` is now rate-limited** (#566). Pre-fix both
+  the GET form-render and POST submit routes had no slowapi decorator
+  at all — the endpoints fell under the global 100/minute per-IP
+  bucket, leaving a same-IP attacker free to spray brute-force token
+  guesses or flood the form-render path. Now both verbs are capped at
+  `PARBAKED_RATELIMIT_RESET_TOKEN` (default `10/minute`, matching the
+  conservative-but-usable defaults used elsewhere on the auth flow).
+  The token's TTL + per-user-hash fingerprint remain the primary
+  defences; this closes the wide-bucket gap. Also documents in the
+  `parbaked.ratelimit` module docstring that **all** parbaked rate
+  limits are per-IP (no per-user / per-token keying) — shared NATs
+  share the bucket. Switching to per-user keying is on the roadmap
+  but out of scope for this hardening.
+
+### Fixed
+
+- **`/auth/forgot-password` rate-limit default standardised on
+  `5/minute`** (#565). The code default was `3/minute` while the
+  regression brief / AGENTS.md table promised `5/minute` — empirically
+  the 4th request 429'd against legit users on slow typing. Standardised
+  on the documented `5/minute` (the more forgiving value; `3/minute`
+  was unintended drift). No behaviour change for consumers who set
+  `PARBAKED_RATELIMIT_PASSWORD_RESET` explicitly — only the unset-
+  default moves.
 
 ## [1.4.0a9] — 2026-05-22
 

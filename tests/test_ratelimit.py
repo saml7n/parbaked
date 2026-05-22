@@ -20,7 +20,14 @@ def _tight_client(
     trust_proxy_headers: bool = False,
     ratelimit_signup: str = "2/minute",
     ratelimit_login: str = "2/minute",
+    ratelimit_password_reset: str | None = None,
+    ratelimit_reset_token: str | None = None,
 ) -> TestClient:
+    extra: dict = {}
+    if ratelimit_password_reset is not None:
+        extra["ratelimit_password_reset"] = ratelimit_password_reset
+    if ratelimit_reset_token is not None:
+        extra["ratelimit_reset_token"] = ratelimit_reset_token
     config = ParbakedConfig(
         app_name="Test",
         app_url="http://testserver",
@@ -31,6 +38,7 @@ def _tight_client(
         ratelimit_login=ratelimit_login,
         ratelimit_global="100/minute",
         trust_proxy_headers=trust_proxy_headers,
+        **extra,
     )
     engine = create_engine(
         "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
@@ -198,3 +206,88 @@ def test_ratelimit_policy_header_on_429() -> None:
     third = client.post("/auth/signup", json=_signup_payload("c"))
     assert third.status_code == 429
     assert third.headers["x-ratelimit-policy"] == "2/minute"
+
+
+# --- #565: forgot-password default standardised on 5/minute -------------
+
+
+def test_forgot_password_default_is_five_per_minute() -> None:
+    """#565: ``ratelimit_password_reset`` default was 3/minute in code while
+    the docs / regression brief promised 5/minute. The standard is now
+    5/minute (more forgiving for legit users on slow typing; the prior
+    3/minute was unintended drift). The 6th request in 60s from the same
+    IP returns 429."""
+    config = ParbakedConfig(
+        app_name="Test",
+        app_url="http://testserver",
+        admin_email="admin@example.com",
+        jwt_secret="test-jwt-secret-at-least-32-bytes-long",
+        approval_token_secret="test-approval-secret-at-least-32-bytes-long",
+    )
+    # Sanity: the default value carried in the model itself is "5/minute",
+    # not "3/minute". If this changes we want the test to be the one that
+    # breaks rather than letting silent drift back in.
+    assert config.ratelimit_password_reset == "5/minute"
+
+    client = _tight_client(ratelimit_password_reset="5/minute")
+    # 5 requests should succeed; the 6th should 429.
+    for i in range(5):
+        r = client.post("/auth/forgot-password", json={"email": f"u{i}@example.com"})
+        assert r.status_code == 202, (i, r.status_code, r.text)
+    sixth = client.post("/auth/forgot-password", json={"email": "u5@example.com"})
+    assert sixth.status_code == 429
+    assert sixth.headers["x-ratelimit-policy"] == "5/minute"
+
+
+# --- #566: /auth/reset/{token} now has its own rate-limit decorator -----
+
+
+def test_reset_token_route_has_rate_limit_decorator() -> None:
+    """#566: pre-fix ``POST /auth/reset/{token}`` had no ``@_limit``
+    decorator at all — the route fell under the wide global 100/minute,
+    leaving a same-IP attacker free to spray brute-force token guesses.
+    Post-fix the route is capped at ``ratelimit_reset_token`` (default
+    10/minute). With the limit dialled down to 10/minute, the 11th
+    request from the same IP returns 429."""
+    client = _tight_client(ratelimit_reset_token="10/minute")
+    # POST against an invalid token would normally return 400 (form
+    # error). Slowapi runs first so we observe the rate-limit transition
+    # at the 11th request regardless of the underlying token-validity
+    # response.
+    statuses = []
+    for _ in range(11):
+        r = client.post(
+            "/auth/reset/not-a-real-token",
+            data={"password": "longenoughpassword", "confirm": "longenoughpassword"},
+        )
+        statuses.append(r.status_code)
+    # First 10 must NOT be 429 (any 4xx for bad token is fine — the point
+    # is they passed slowapi). The 11th must be 429.
+    assert all(s != 429 for s in statuses[:10]), statuses
+    assert statuses[10] == 429, statuses
+
+
+def test_reset_token_get_form_also_rate_limited() -> None:
+    """#566 (companion): the GET form-render share the bucket with POST
+    — both are decorated. With a tight 2/minute limit the 3rd GET trips."""
+    client = _tight_client(ratelimit_reset_token="2/minute")
+    r1 = client.get("/auth/reset/not-a-real-token")
+    r2 = client.get("/auth/reset/not-a-real-token")
+    r3 = client.get("/auth/reset/not-a-real-token")
+    # The bad token returns 400 from the route handler; what matters is
+    # slowapi fires before the 3rd request resolves.
+    assert r1.status_code != 429
+    assert r2.status_code != 429
+    assert r3.status_code == 429
+
+
+def test_reset_token_default_is_ten_per_minute() -> None:
+    """#566: document the default so future drift gets caught."""
+    config = ParbakedConfig(
+        app_name="Test",
+        app_url="http://testserver",
+        admin_email="admin@example.com",
+        jwt_secret="test-jwt-secret-at-least-32-bytes-long",
+        approval_token_secret="test-approval-secret-at-least-32-bytes-long",
+    )
+    assert config.ratelimit_reset_token == "10/minute"
