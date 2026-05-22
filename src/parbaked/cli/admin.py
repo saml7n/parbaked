@@ -195,7 +195,18 @@ def signin(
 
 
 @admin_app.command("migrate")
-def migrate() -> None:
+def migrate(
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help=(
+            "Emit a structured JSON envelope on stdout instead of the "
+            "human banner — same ``{\"ok\": true, ...}`` / ``{\"ok\": "
+            "false, \"error\": \"...\"}`` shape the other ``--json`` "
+            "commands use."
+        ),
+    ),
+) -> None:
     """Run pending schema migrations against parbaked's DB.
 
     Normally migrations run automatically on boot — this command is the
@@ -206,7 +217,53 @@ def migrate() -> None:
     ``load_config()``'s defaults silently created
     ``sqlite:///./parbaked.db`` in cwd and reported "schema is up to
     date" against an empty new DB. Tester caught the gap.
+
+    ``--json`` emits ``{"ok": true, "status": "up_to_date",
+    "schema_version": <int>, "database_url": "<...>"}`` on stdout so
+    scripts and agents can branch on the result without parsing the
+    human banner. Outside-project / load errors emit the standard
+    ``{"ok": false, "error": "..."}`` envelope to stderr with exit
+    1 — same shape every other ``--json`` command on this CLI
+    uses (``status --json``, ``admin signin --json``, …). ANSI styling
+    is suppressed in JSON mode.
     """
+    if as_json:
+        import json as _json
+        import sys as _sys
+
+        from parbaked.cli._project import outside_project_envelope
+
+        if not Path("parbaked.toml").exists():
+            print(
+                _json.dumps(outside_project_envelope("admin migrate")),
+                file=_sys.stderr,
+            )
+            raise typer.Exit(1)
+
+        from parbaked.cli._db import load_config, open_engine
+        from parbaked.migrations import LATEST_VERSION, apply_migrations
+
+        try:
+            config = load_config()
+            engine = open_engine()
+            apply_migrations(engine)
+        except Exception as exc:  # noqa: BLE001 — surface anything as an envelope
+            print(
+                _json.dumps({"ok": False, "error": str(exc)}),
+                file=_sys.stderr,
+            )
+            raise typer.Exit(1) from exc
+
+        latest = LATEST_VERSION() if callable(LATEST_VERSION) else LATEST_VERSION
+        payload = {
+            "ok": True,
+            "status": "up_to_date",
+            "schema_version": int(latest),
+            "database_url": config.database_url,
+        }
+        print(_json.dumps(payload, indent=2))
+        return
+
     require_in_project("admin migrate")
 
     from parbaked.cli._db import load_config, open_engine
