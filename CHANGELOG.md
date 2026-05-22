@@ -72,6 +72,18 @@ promises a CHANGELOG migration recipe for every breaking change.
   `dependencies` (so `/admin/api/users/` still requires admin auth),
   `response_model`, and `responses`; `include_in_schema=False` keeps
   `/openapi.json` canonical.
+- **#661 MED — MCP envelope-discipline sweep across 7 more tools.** The
+  #642 type-guard pattern (added to `tool_add_model` for `fields=None`)
+  applied only to that one tool; seven peers still leaked raw
+  `TypeError` / `AttributeError` past the tool boundary when an agent
+  passed `None` / `int` / `list` where a `str` was expected — opaque MCP
+  crashes instead of the standard `{ok: False, error: ...}` envelope.
+  Type-guards added up front on `tool_scaffold` (name), `tool_add_route`
+  (path / http_method), `tool_users_show` (email), `tool_users_approve`
+  (email), `tool_users_reject` (email), `tool_users_issue_reset`
+  (email), and `tool_eject` (target_dir). Regression coverage in
+  [`tests/test_mcp_server.py`](tests/test_mcp_server.py) parametrises
+  each over `None` / `int` / `list` / `dict` shapes.
 
 ## [1.4.0a17] — 2026-05-22
 

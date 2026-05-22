@@ -168,6 +168,19 @@ def tool_scaffold(name: str, parent: str = ".") -> dict[str, Any]:
     from parbaked.cli.main import _validate_app_name
     from parbaked.operations.scaffold import scaffold_project
 
+    # #661: type-guard ``name`` up front. Pre-fix, ``tool_scaffold(None)``
+    # / ``tool_scaffold(42)`` leaked raw ``TypeError`` from ``len(name)``
+    # instead of the standard envelope (same #642 family).
+    if not isinstance(name, str):
+        return {
+            "ok": False,
+            "error": f"name must be a str, got {type(name).__name__}",
+        }
+    if not isinstance(parent, str):
+        return {
+            "ok": False,
+            "error": f"parent must be a str, got {type(parent).__name__}",
+        }
     # Cap project name length up front (#580). Pre-fix, a 200-char name
     # passed every regex check and produced a directory tree no one
     # would want to maintain; matches the conservative PyPI/uv
@@ -286,6 +299,22 @@ def tool_add_route(
     """
     if not _in_parbaked_project():
         return _outside_project('add_route')
+    # #661: type-guard ``path`` up front. Pre-fix, ``tool_add_route(None)``
+    # / ``tool_add_route(42)`` / ``tool_add_route([])`` leaked raw
+    # ``AttributeError`` from ``path.startswith("/")`` instead of the
+    # standard envelope (same #642 family).
+    if not isinstance(path, str):
+        return {
+            "ok": False,
+            "error": f"path must be a str, got {type(path).__name__}",
+        }
+    if not isinstance(http_method, str):
+        return {
+            "ok": False,
+            "error": (
+                f"http_method must be a str, got {type(http_method).__name__}"
+            ),
+        }
     if not path.startswith("/"):
         return {"ok": False, "error": "path must start with /"}
     # Reject consecutive-slash runs (#581). Pre-fix, ``/foo//bar`` was
@@ -1415,6 +1444,14 @@ def tool_users_show(email: str) -> dict[str, Any]:
     """
     if not _in_parbaked_project():
         return _outside_project('users show')
+    # #661: type-guard ``email`` up front. Pre-fix, a non-str argument
+    # leaked raw ``AttributeError`` from ``email.lower()`` instead of
+    # the standard envelope (same #642 family).
+    if not isinstance(email, str):
+        return {
+            "ok": False,
+            "error": f"email must be a str, got {type(email).__name__}",
+        }
     from sqlalchemy.exc import OperationalError
     from sqlmodel import select
 
@@ -1741,6 +1778,14 @@ def tool_users_approve(email: str) -> dict[str, Any]:
     """
     if not _in_parbaked_project():
         return _outside_project('users approve')
+    # #661: type-guard ``email`` up front. Pre-fix, a non-str argument
+    # leaked raw ``AttributeError`` from ``email.lower()`` instead of
+    # the standard envelope (same #642 family).
+    if not isinstance(email, str):
+        return {
+            "ok": False,
+            "error": f"email must be a str, got {type(email).__name__}",
+        }
     from sqlalchemy.exc import OperationalError
     from sqlmodel import select
 
@@ -1816,6 +1861,14 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
     """
     if not _in_parbaked_project():
         return _outside_project('users reject')
+    # #661: type-guard ``email`` up front. Pre-fix, a non-str argument
+    # leaked raw ``AttributeError`` from ``email.lower()`` instead of
+    # the standard envelope (same #642 family).
+    if not isinstance(email, str):
+        return {
+            "ok": False,
+            "error": f"email must be a str, got {type(email).__name__}",
+        }
     from sqlalchemy.exc import OperationalError
     from sqlmodel import select
 
@@ -1901,6 +1954,14 @@ def tool_users_issue_reset(email: str) -> dict[str, Any]:
     """
     if not _in_parbaked_project():
         return _outside_project('users issue-reset')
+    # #661: type-guard ``email`` up front. Pre-fix, a non-str argument
+    # leaked raw ``AttributeError`` from ``email.lower()`` instead of
+    # the standard envelope (same #642 family).
+    if not isinstance(email, str):
+        return {
+            "ok": False,
+            "error": f"email must be a str, got {type(email).__name__}",
+        }
     from sqlalchemy.exc import OperationalError
     from sqlmodel import select
 
@@ -2150,6 +2211,17 @@ def tool_eject(
     """
     if not _in_parbaked_project():
         return _outside_project('eject')
+    # #661: type-guard ``target_dir`` up front. Pre-fix, a non-str /
+    # non-None argument leaked raw ``TypeError`` from the ``Path(...)``
+    # construction instead of the standard envelope (same #642 family).
+    if target_dir is not None and not isinstance(target_dir, str):
+        return {
+            "ok": False,
+            "error": (
+                f"target_dir must be a str or None, got "
+                f"{type(target_dir).__name__}"
+            ),
+        }
 
     from parbaked.cli._db import load_config
     from parbaked.eject import DEFAULT_OUTPUT
