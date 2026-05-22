@@ -31,6 +31,16 @@ promises a CHANGELOG migration recipe for every breaking change.
   imported set" envelope. The single-Name + `None` Optional idiom
   (`int | None`) stays accepted — that's the supported SQLModel
   nullable-column form.
+- **`parbaked users issue-reset <id> --json` envelope on missing JWT
+  secret** (#662). Pre-fix, with no `PARBAKED_JWT_SECRET` /
+  `PARBAKED_APPROVAL_TOKEN_SECRET` configured,
+  `create_password_reset_token` raised `RuntimeError` and the CLI
+  leaked the raw traceback to stderr — instead of the standard
+  `{"ok": false, "error": "..."}` envelope the rest of the `--json`
+  surface promises. The handler now wraps the JWT-mint in
+  `try/except (RuntimeError, ValueError)`, surfaces the original
+  remediation hint via the envelope on stderr, and exits 1. Same
+  envelope-discipline family as #627 / #643.
 
 ## [1.4.0a17] — 2026-05-22
 
