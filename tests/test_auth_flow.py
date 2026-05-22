@@ -960,7 +960,7 @@ def test_approve_reject_error_branches_return_byte_identical_body(
     first = bodies[0].text
     for r in bodies[1:]:
         assert r.text == first, (
-            f"approve/reject error body diverged — enumeration channel #665"
+            "approve/reject error body diverged — enumeration channel #665"
         )
     # Sanity: the user's email must NOT appear in ANY error body.
     for r in bodies:
