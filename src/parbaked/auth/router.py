@@ -134,17 +134,23 @@ class SignupResponse(BaseModel):
     email_sent: bool = Field(
         default=True,
         description=(
-            "Always ``True`` when email is configured — the value does NOT "
-            "reflect actual transport delivery. Held constant by design to "
-            "prevent account-enumeration (#179): a broken Resend key used "
-            "to return False for fresh signups and True for duplicates, "
-            "letting an attacker probe known-vs-unknown emails by checking "
-            "one fresh address. Actual delivery failures are logged in the "
-            "audit event (``extra={'email_sent': ..., 'email_enabled': "
-            "...}``) and surface as warnings in the server log — the admin "
-            "sees them, the attacker doesn't. For honest send status use "
-            "the authenticated ``POST /auth/me/email`` endpoint, which "
-            "returns ``email_delivered: bool`` (#573)."
+            "Held constant for anti-enumeration (#179, #605). Always "
+            "``True`` when email is configured — the value does NOT "
+            "reflect actual transport delivery. A broken Resend key "
+            "used to return False for fresh signups and True for "
+            "duplicates, letting an attacker probe known-vs-unknown "
+            "emails by checking one fresh address. Actual delivery "
+            "failures are logged in the audit event "
+            "(``extra={'email_sent': ..., 'email_enabled': ...}``) and "
+            "surface as warnings in the server log — the admin sees "
+            "them, the attacker doesn't. "
+            ""
+            "See ``email_delivered`` on ``ChangeEmailResponse`` "
+            "(``POST /auth/me/email``, #573) for honest send status "
+            "on authenticated paths — that endpoint already requires a "
+            "session cookie, so there's no enumeration channel to "
+            "protect and the truthful boolean is operator-actionable "
+            "feedback the user can use to retry."
         ),
     )
 
@@ -213,12 +219,30 @@ class ChangeEmailResponse(BaseModel):
     protect: a transport failure here is just operational information
     the user (and their support agent) can act on. The unauthenticated
     signup / forgot-password endpoints deliberately *don't* expose this
-    truth value — see ``SignupResponse.email_sent`` (#179).
+    truth value — see ``SignupResponse.email_sent`` (#179, #605).
     """
 
     status: str = "verify_sent"
     new_email: EmailStr
-    email_delivered: bool = True
+    email_delivered: bool = Field(
+        default=True,
+        description=(
+            "Honest delivery status (#573, #605) — safe to expose "
+            "because the user is authenticated, so revealing the "
+            "transport result can't be turned into an account-"
+            "enumeration oracle. ``True`` when the underlying "
+            "transport accepted the verify message; ``False`` if it "
+            "failed (the new-email change is still recorded as "
+            "pending so the user can retry from the same UI). "
+            ""
+            "Compare to the deliberately-opaque ``email_sent`` on "
+            "``SignupResponse`` (``POST /auth/signup``, #179) — that "
+            "field is held constant at ``True`` to prevent attackers "
+            "from probing which addresses are registered. The two "
+            "fields look similar by name but encode the opposite "
+            "design intent."
+        ),
+    )
 
 
 class ForgotPasswordRequest(BaseModel):

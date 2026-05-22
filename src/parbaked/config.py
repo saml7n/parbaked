@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import re
 import tomllib
+import unicodedata
 from pathlib import Path
 from typing import Any, Literal
 
@@ -347,7 +348,13 @@ class ParbakedConfig(BaseSettings):
             "malformed header at send time. Validated at config load "
             "(#583): rejects empty / whitespace-only strings, anything "
             "containing CR/LF, anything containing ``<`` or ``>`` "
-            "(header-injection class), and anything over 80 chars."
+            "(header-injection class), and anything over 80 chars. "
+            "Also rejects Unicode format / control characters "
+            "(categories ``Cf`` and ``Cc``, #604) — RTL overrides "
+            "(U+202E), zero-width joiners (U+200B/C/D), and BOM "
+            "(U+FEFF) are display-spoofing vectors when ``app_name`` "
+            "is rendered in admin UIs or email subjects. Normal "
+            "accents, emoji, and non-ASCII punctuation stay accepted."
         ),
     )
     app_url: str = Field(
@@ -707,6 +714,33 @@ class ParbakedConfig(BaseSettings):
                     "From: header uses < and > to delimit the address, "
                     "and an embedded one produces a malformed header."
                 )
+        # Unicode format / control character rejection (#604). The
+        # CRLF check above already catches the two ``Cc`` cases that
+        # matter for the email header (``\r``, ``\n``), but ``app_name``
+        # also renders into admin UIs and email subjects where bidi
+        # overrides (U+202E ``RIGHT-TO-LEFT OVERRIDE``) and zero-width
+        # chars (U+200B ``ZERO WIDTH SPACE``, U+FEFF ``BOM``) become
+        # display-spoofing vectors — an attacker who controls
+        # ``app_name`` can make ``"safe"`` render as ``"efas"`` in a
+        # browser or hide invisible joiners that defeat string-equal
+        # checks downstream. ``Cf`` (format) and ``Cc`` (control) is
+        # the right pair to reject as a category: it covers every
+        # currently-defined bidi / zero-width / BOM codepoint plus any
+        # future format chars Unicode adds, without touching letters
+        # (``L*``), marks (``M*`` — accents), punctuation, or symbols
+        # (emoji live in ``So`` / ``Sm``).
+        for ch in value:
+            if unicodedata.category(ch) in {"Cf", "Cc"}:
+                raise ValueError(
+                    "app_name must not contain Unicode format or "
+                    "control characters (e.g. U+202E right-to-left "
+                    "override, U+200B zero-width space, U+FEFF byte-"
+                    "order mark). These are invisible in most "
+                    "renderers but reorder or hide adjacent "
+                    "characters, making the displayed app_name a "
+                    "spoofing vector. Got codepoint "
+                    f"U+{ord(ch):04X} ({unicodedata.name(ch, 'unnamed')!r})."
+                )
         return value
 
     def __init__(self, **kwargs: Any) -> None:
@@ -729,20 +763,37 @@ class ParbakedConfig(BaseSettings):
         # Dev / test mode skip the gate entirely so the historical
         # ``jwt_secret=""`` autogen path stays intact and short test-
         # fixture secrets keep working in non-production runs.
-        if self.env == "production" and self.jwt_secret and len(self.jwt_secret) < 32:
+        #
+        # Length is checked against BOTH the raw value and the
+        # ``.strip()``-ed value (#600). The pure-length check from
+        # #578 lets a 32-space string pass (``len(" " * 32) == 32``)
+        # even though the secret has zero entropy after the standard
+        # whitespace-trim that any sane key-loader applies. Mirrors
+        # the empty-vs-whitespace-only pattern #583 added for
+        # ``app_name``.
+        if (
+            self.env == "production"
+            and self.jwt_secret
+            and (
+                len(self.jwt_secret) < 32
+                or len(self.jwt_secret.strip()) < 32
+            )
+        ):
             from parbaked.exceptions import ParbakedConfigError
 
             raise ParbakedConfigError(
-                "jwt_secret must be at least 32 characters in "
-                "production mode. Got a value of length "
-                f"{len(self.jwt_secret)}. Generate a strong secret "
-                "with `openssl rand -hex 32` and set it via "
+                "jwt_secret must be at least 32 non-whitespace "
+                "characters in production mode. Got a value of "
+                f"length {len(self.jwt_secret)} "
+                f"({len(self.jwt_secret.strip())} after stripping "
+                "whitespace). Generate a strong secret with "
+                "`openssl rand -hex 32` and set it via "
                 "PARBAKED_JWT_SECRET (or fly secrets / equivalent). "
                 "The auto-generated dev secrets use ~43 chars of "
                 "base64url for the same reason — short or "
-                "placeholder values like \"secret\" / \" \" have "
-                "near-zero entropy and are trivial to brute-force "
-                "against issued tokens."
+                "placeholder values like \"secret\" / \" \" / "
+                "32 spaces have near-zero entropy and are trivial "
+                "to brute-force against issued tokens."
             )
 
     def effective_approval_secret(self) -> str:
