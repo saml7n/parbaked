@@ -412,6 +412,17 @@ def tool_add_route(
                     "(max 100)"
                 ),
             }
+    # Total path length cap (#648). Per-segment cap alone leaves
+    # many-short-segments bypass open (e.g. 50 × 80-char segments
+    # individually pass but jointly bust PATH_MAX on disk write).
+    total_len = sum(len(s) for s in parts) + len(parts)
+    if total_len > 240:
+        return {
+            "ok": False,
+            "error": (
+                f"path too long: {total_len} chars (max 240)"
+            ),
+        }
 
     # Each segment must be a valid Python module name — the autoloader
     # imports route files via ``importlib`` and derives module names

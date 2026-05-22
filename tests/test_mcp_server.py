@@ -296,6 +296,21 @@ def test_add_route_accepts_normal_path_after_length_cap(tmp_path: Path) -> None:
     assert result["ok"] is True
 
 
+def test_add_route_rejects_many_short_segments(tmp_path: Path) -> None:
+    """#648: many-short-segments bypassed the #641 per-segment cap and
+    hit PATH_MAX on disk write. Total path-length cap (240 chars)
+    closes the bypass."""
+    (tmp_path / "parbaked.toml").write_text("")
+    # 50 × 6-char segments (each passes the 100-char per-segment cap)
+    # totals 300 chars — over the 240-char total cap.
+    path = "/" + "/".join(f"seg{i:03d}" for i in range(50))
+    result = mcp.tool_add_route(path)
+    assert result["ok"] is False
+    assert "too long" in result["error"]
+    routes = tmp_path / "routes"
+    assert not routes.exists() or not any(routes.rglob("*.py"))
+
+
 def test_add_route_nested_path(tmp_path: Path) -> None:
     (tmp_path / "parbaked.toml").write_text("")
     result = mcp.tool_add_route("/api/users")
