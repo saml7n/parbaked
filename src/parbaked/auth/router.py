@@ -899,6 +899,10 @@ def build_auth_router(
             },
         },
     )
+    # Rate-limit complements the anti-enum 202-always shape (#654 option c).
+    # A single authed attacker can probe arbitrary emails via this endpoint;
+    # the 202-always closes the binary-signal side, this closes the volume side.
+    @_limit(config.ratelimit_password_reset)
     def change_email(
         request: Request,
         response: Response,  # noqa: ARG001 — slowapi compatibility (rate limit hooks)
