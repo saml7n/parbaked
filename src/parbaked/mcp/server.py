@@ -766,6 +766,17 @@ def _top_level_unsupported_annotation(value: str) -> str | None:
     is meaningfully subscriptable — ``int[str]`` and friends are
     pathological and crash the next boot.
 
+    #660: multi-type ``ast.BinOp`` unions (``"str|int"``,
+    ``"str|int|None"``) are the PEP 604 union-syntax form. The root-
+    name walker resolves each side to its leftmost ``ast.Name`` — both
+    ``str`` and ``int`` are in the auto-import set — so the validator
+    passed and the literal union landed in ``models.py``. SQLModel has
+    no column-type inference for a bare ``X | Y`` multi-type union at
+    class construction, so the next ``parbaked dev`` boot crashed with
+    the same write-then-fail shape as #635 / #640. The single-Name +
+    ``None`` form (``"int | None"``) is the supported nullable-column
+    idiom and is allowed through — only multi-Name unions are rejected.
+
     None of these node shapes are auto-importable in the sense
     parbaked promises, so return the offending source so the caller
     can surface it in the same "not in auto-imported set" envelope
@@ -783,7 +794,36 @@ def _top_level_unsupported_annotation(value: str) -> str | None:
         (ast.Attribute, ast.Tuple, ast.Constant, ast.Subscript),
     ):
         return ast.unparse(annotation)
+    if isinstance(annotation, ast.BinOp) and not _is_safe_optional_binop(
+        annotation
+    ):
+        return ast.unparse(annotation)
     return None
+
+
+def _is_safe_optional_binop(node: ast.BinOp) -> bool:
+    """Return True iff ``node`` is the supported ``X | None`` nullable
+    idiom — a single ``ast.Name`` on one side and ``Constant(None)`` on
+    the other. Anything else (``str | int``, ``str | int | None``, …)
+    is a multi-type union that SQLModel can't infer a column type for
+    and #660 rejects.
+    """
+    if not isinstance(node.op, ast.BitOr):
+        return False
+    left, right = node.left, node.right
+    name_side: ast.AST
+    none_side: ast.AST
+    # Either side may carry the ``None`` constant.
+    if isinstance(right, ast.Constant) and right.value is None:
+        name_side, none_side = left, right
+    elif isinstance(left, ast.Constant) and left.value is None:
+        name_side, none_side = right, left
+    else:
+        return False
+    # Reject the chained form ``X | Y | None`` — the non-None side must
+    # be a bare ``ast.Name`` (a nested BinOp here means a multi-type
+    # union dressed as Optional).
+    return isinstance(name_side, ast.Name) and isinstance(none_side, ast.Constant)
 
 
 def _collect_top_level_class_names(source: str) -> set[str]:
