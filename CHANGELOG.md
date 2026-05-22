@@ -28,6 +28,24 @@ promises a CHANGELOG migration recipe for every breaking change.
   `_BACKEND_EXACT` so the strip behaviour now applies uniformly to
   every FastAPI-owned path. Same JSON-consumer-corruption family as
   #331 / #532 / #548 / #576 / #650.
+- **`/auth/approve/{token}` and `/auth/reject/{token}` error responses
+  are now byte-identical and opaque** (#665, defense-in-depth on the
+  same family as #653). Pre-fix, the admin decision endpoints emitted
+  three distinct error titles — `"User no longer exists"` (404),
+  `"Already approved"` (200), `"Already rejected"` (200), plus
+  `"Link superseded"` (400) on peer-burn / replay and `"Wrong link"`
+  (400) on a token minted for the peer endpoint. An attacker holding
+  (or guessing) an approval token could distinguish "this user_id
+  exists vs not", "approved vs rejected vs pending", and "the
+  approve/reject pair from this email has already been clicked".
+  Same enumeration shape as the pre-#653 `/auth/verify` leak. Every
+  error branch now collapses to the same opaque 400 body — `"Decision
+  link has already been used or is invalid."` — and only the
+  legitimate first-click success page (rendered in the admin's own
+  browser viewing their own decision) reveals identity. Audit logs
+  still differentiate every branch internally so the admin can trace
+  what actually happened; only the public-facing HTTP response is
+  flattened.
 
 ### Fixed
 
