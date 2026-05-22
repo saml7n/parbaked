@@ -745,6 +745,134 @@ def test_path_is_backend_reserved_helper(tmp_path: Path) -> None:
     assert reserved({}) is False
 
 
+def test_path_is_backend_reserved_normalises_bypass_shapes(tmp_path: Path) -> None:
+    """#576: uvicorn does not collapse leading double-slashes, percent-encoded
+    NUL bytes, or apply lowercase, so ``//health`` / ``///admin/api`` /
+    ``/Auth/login`` / ``/health%00`` all reached the SPA fallback verbatim
+    and silently returned 200 + ``index.html`` instead of the backend's
+    JSON 404. JS consumers building URLs via
+    ``new URL("/admin/api/users", baseURL)`` with a trailing-slash baseURL
+    produce ``//admin/api/users``, which is the exact shape that breaks on
+    ``JSON.parse``. The helper must treat each as backend-reserved.
+    """
+    app = _spa_app(tmp_path)
+    spa_mount = next(r for r in app.routes if getattr(r, "name", None) == "frontend")
+    spa_app = spa_mount.app  # type: ignore[attr-defined]
+    reserved = spa_app._path_is_backend_reserved
+    # Leading double-/triple-slash (uvicorn passes verbatim) — the
+    # ``new URL(..., baseURL-with-trailing-slash)`` shape.
+    assert reserved({"path": "//health"}) is True
+    assert reserved({"path": "///health"}) is True
+    assert reserved({"path": "//admin/api"}) is True
+    assert reserved({"path": "///admin/api"}) is True
+    assert reserved({"path": "//admin/api/users"}) is True
+    assert reserved({"path": "//auth"}) is True
+    assert reserved({"path": "//auth/login"}) is True
+    assert reserved({"path": "//api"}) is True
+    assert reserved({"path": "//webhooks"}) is True
+    # Internal runs of ``/`` (less common but same normalisation).
+    assert reserved({"path": "/admin//api"}) is True
+    assert reserved({"path": "/auth//login"}) is True
+    # Case mismatch — parbaked-owned paths are lowercase by convention.
+    assert reserved({"path": "/Auth/login"}) is True
+    assert reserved({"path": "/AUTH/login"}) is True
+    assert reserved({"path": "/Health"}) is True
+    assert reserved({"path": "/Admin/Api/users"}) is True
+    # Percent-encoded NUL — never legitimate, always reserved so the
+    # underlying 404 propagates instead of an SPA 200.
+    assert reserved({"path": "/health%00"}) is True
+    assert reserved({"path": "/auth/login%00"}) is True
+    assert reserved({"path": "/admin/api%00"}) is True
+    # Upper-case percent-encoding of NUL.
+    assert reserved({"path": "/health%00extra"}) is True
+    # Literal NUL byte in the path string (belt-and-braces).
+    assert reserved({"path": "/health\x00"}) is True
+    # Lookalikes that should still fall through to the SPA — the
+    # normalisation must not over-reach.
+    assert reserved({"path": "//dashboard"}) is False
+    assert reserved({"path": "//admin"}) is False
+    assert reserved({"path": "//admin/dashboard"}) is False
+    assert reserved({"path": "//apidocs"}) is False
+    assert reserved({"path": "//healthcheck"}) is False
+
+
+def test_spa_fallback_refuses_double_slash_bypass(tmp_path: Path) -> None:
+    """End-to-end check that the bypass shapes from #576 do NOT return
+    the SPA shell. We construct the ASGI scope directly because
+    httpx-based TestClient normalises ``//path`` -> ``/path`` before
+    the request leaves the client — uvicorn (which the issue
+    repro'd against) preserves the bypass shape verbatim, so a raw
+    ASGI scope is the only honest reproduction.
+
+    Browser-style Accept header is the worst-case — that's the path
+    the original gate only blocked for the canonical form. The exact
+    status code depends on which backend route the normalised path
+    resolves to (404 for typos, 401 if the route exists but requires
+    auth) — what matters is the response is NOT the SPA index.
+    """
+    import asyncio
+
+    app = _spa_app(tmp_path)
+
+    async def request(path: str) -> tuple[int, bytes]:
+        scope = {
+            "type": "http",
+            "http_version": "1.1",
+            "asgi": {"version": "3.0"},
+            "method": "GET",
+            "scheme": "http",
+            "server": ("testserver", 80),
+            "client": ("testclient", 50000),
+            "root_path": "",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "headers": [
+                (b"accept", b"text/html,application/xhtml+xml,*/*;q=0.8"),
+                (b"host", b"testserver"),
+            ],
+        }
+        messages: list[dict] = []
+
+        async def receive() -> dict:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message: dict) -> None:
+            messages.append(message)
+
+        await app(scope, receive, send)
+        status = next(
+            m["status"] for m in messages if m["type"] == "http.response.start"
+        )
+        body = b"".join(
+            m.get("body", b"") for m in messages if m["type"] == "http.response.body"
+        )
+        return status, body
+
+    for bypass in (
+        "//health",
+        "///health",
+        "//admin/api",
+        "///admin/api",
+        "//admin/api/users",
+        "//auth",
+        "//auth/loginz",
+        "//api/userz",
+        "//webhooks/stripe",
+        "/Auth/login",
+        "/health%00",
+    ):
+        status, body = asyncio.run(request(bypass))
+        assert b"SPA root" not in body, (
+            f"{bypass!r} fell through to SPA shell — got status "
+            f"{status} with body {body[:200]!r}"
+        )
+        assert status != 200, (
+            f"{bypass!r} returned 200 — likely SPA fallback "
+            f"(body: {body[:200]!r})"
+        )
+
+
 def test_path_looks_like_static_asset_helper(tmp_path: Path) -> None:
     """Pin the helper's decision table — easier to grep than reading
     the integration tests above and the cheapest regression net for
