@@ -790,6 +790,21 @@ def test_path_is_backend_reserved_normalises_bypass_shapes(tmp_path: Path) -> No
     assert reserved({"path": "/health%00extra"}) is True
     # Literal NUL byte in the path string (belt-and-braces).
     assert reserved({"path": "/health\x00"}) is True
+    # Trailing slash on backend-reserved paths (#650). ``GET /health/``
+    # used to fall through to the SPA fallback and return 200 HTML to
+    # monitoring scrapers (curl/requests default ``Accept: */*``). The
+    # helper now strips a single trailing ``/`` so ``/health/`` matches
+    # ``_BACKEND_EXACT``.
+    assert reserved({"path": "/health/"}) is True
+    assert reserved({"path": "/auth/"}) is True
+    assert reserved({"path": "/api/"}) is True
+    assert reserved({"path": "/webhooks/"}) is True
+    assert reserved({"path": "/admin/api/"}) is True
+    assert reserved({"path": "/auth/login/"}) is True
+    assert reserved({"path": "/admin/api/users/"}) is True
+    # Combined: double-slash, case mismatch, trailing slash.
+    assert reserved({"path": "//Health/"}) is True
+    assert reserved({"path": "/Auth/Login/"}) is True
     # Lookalikes that should still fall through to the SPA — the
     # normalisation must not over-reach.
     assert reserved({"path": "//dashboard"}) is False
@@ -797,6 +812,16 @@ def test_path_is_backend_reserved_normalises_bypass_shapes(tmp_path: Path) -> No
     assert reserved({"path": "//admin/dashboard"}) is False
     assert reserved({"path": "//apidocs"}) is False
     assert reserved({"path": "//healthcheck"}) is False
+    # Trailing slash on a non-backend path stays non-reserved — a
+    # consumer SPA route at ``/dashboard/`` must still fall back to
+    # ``index.html``.
+    assert reserved({"path": "/dashboard/"}) is False
+    assert reserved({"path": "/healthcheck/"}) is False
+    assert reserved({"path": "/admin/"}) is False
+    assert reserved({"path": "/admin/dashboard/"}) is False
+    # The root path ``/`` is len==1 and MUST NOT be stripped to empty —
+    # the SPA's own entry point. Stays non-reserved.
+    assert reserved({"path": "/"}) is False
 
 
 def test_spa_fallback_refuses_double_slash_bypass(tmp_path: Path) -> None:
@@ -874,6 +899,104 @@ def test_spa_fallback_refuses_double_slash_bypass(tmp_path: Path) -> None:
             f"{bypass!r} returned 200 — likely SPA fallback "
             f"(body: {body[:200]!r})"
         )
+
+
+# -------------------- SPA fallback trailing-slash gating (#650) --------------------
+#
+# Monitoring scrapers (curl/requests/wget with default ``Accept: */*``)
+# hitting ``GET /health/`` used to receive 200 HTML — the SPA shell —
+# instead of the expected JSON health payload. Same JSON-consumer
+# corruption family as #331 / #532 / #548 / #576 but specifically the
+# GET trailing-slash case. a13's #618 added a framework-level POST
+# trailing-slash alias; GET stayed shadowed for backend-owned routes.
+#
+# The fix lives in ``_path_is_backend_reserved`` (Option B): strip a
+# single trailing ``/`` during normalisation so ``/health/`` matches
+# ``_BACKEND_EXACT``. The 404 JSON propagates instead of the SPA shell,
+# stopping the HTML-to-JSON-consumer corruption. (Returning the actual
+# health payload would require Option A — GET trailing-slash route
+# aliases — which is broader scope than the SPA bug.)
+
+
+def test_spa_fallback_refuses_health_trailing_slash(tmp_path: Path) -> None:
+    """``GET /health/`` with default ``Accept: */*`` (curl/requests/wget
+    monitoring scraper) → JSON 404, not 200 + SPA HTML (#650). Pre-fix
+    the SPA fallback caught the trailing-slash form because
+    ``_path_is_backend_reserved`` only knew ``/health`` exactly — and
+    monitoring tooling parsing the response as JSON silently broke."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get("/health/")
+    assert r.status_code != 200, (
+        f"/health/ returned 200 with body {r.text[:200]!r} — "
+        "SPA fallback shadowed the backend route again"
+    )
+    assert "SPA root" not in r.text
+    assert "text/html" not in r.headers.get("content-type", "").lower()
+
+
+def test_spa_fallback_refuses_openapi_trailing_slash(tmp_path: Path) -> None:
+    """``GET /openapi.json/`` → not the SPA shell (#650). The static-asset
+    gate already caught the canonical form via the ``.json`` extension on
+    ``openapi.json`` (Starlette's ``get_path`` strips trailing slashes
+    before the helper sees the path), so this is regression-pinning."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get("/openapi.json/")
+    assert "SPA root" not in r.text
+    assert "text/html" not in r.headers.get("content-type", "").lower()
+
+
+def test_spa_fallback_refuses_auth_trailing_slash(tmp_path: Path) -> None:
+    """``GET /auth/login/`` → not the SPA shell (#650). The ``/auth/``
+    prefix already covered this baseline; pin the GET form alongside
+    the POST alias from #618 so a future refactor can't regress it."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get("/auth/login/")
+    assert "SPA root" not in r.text
+    assert "text/html" not in r.headers.get("content-type", "").lower()
+
+
+def test_spa_fallback_refuses_admin_api_trailing_slash(tmp_path: Path) -> None:
+    """``GET /admin/api/users/`` (admin JSON API with trailing slash) →
+    not the SPA shell (#650). The ``/admin/api/`` prefix already covered
+    this baseline; pin it alongside the new ``/health/`` case."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get("/admin/api/users/")
+    assert "SPA root" not in r.text
+    assert "text/html" not in r.headers.get("content-type", "").lower()
+
+
+def test_root_path_still_serves_spa(tmp_path: Path) -> None:
+    """``GET /`` (root) is the SPA's own entry point — the ``len > 1``
+    guard on the trailing-slash strip ensures the root path is left
+    alone and ``index.html`` still serves (#650)."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get("/")
+    assert r.status_code == 200
+    assert "SPA root" in r.text
+
+
+def test_spa_fallback_still_fires_for_non_backend_trailing_slash(
+    tmp_path: Path,
+) -> None:
+    """The trailing-slash strip must NOT regress SPA client-side
+    routing. A consumer SPA route ending in ``/`` (e.g.
+    ``/dashboard/`` from React Router's ``<NavLink to="/dashboard/">``)
+    must still fall back to ``index.html`` (#650)."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get(
+        "/dashboard/",
+        headers={
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        },
+    )
+    assert r.status_code == 200
+    assert "SPA root" in r.text
 
 
 def test_path_looks_like_static_asset_helper(tmp_path: Path) -> None:
