@@ -587,7 +587,22 @@ _SQLALCHEMY_RESERVED_FIELD_NAMES = frozenset({
     "__mapper__",
     "__table_args__",
     "__abstract__",
+    # #612: SQLAlchemy private state names that the metaclass silently
+    # swallows at class construction. Worse than #599's crash: the field
+    # vanishes from the class body, ``CREATE TABLE`` runs without the
+    # column, and any consumer write to ``obj._sa_instance_state`` then
+    # corrupts the ORM's session-tracking machinery.
+    "_sa_instance_state",
+    "_sa_class_manager",
+    "_sa_registry",
 })
+
+# #612: Python dunder names (``__init__`` / ``__init_subclass__`` /
+# ``__class_getitem__`` / ``__set_name__`` / etc.) are class-protocol
+# hooks the metaclass silently absorbs at class construction — they
+# never become columns. Reject the whole ``__*__`` pattern with a regex
+# so any future dunder is caught without enumerating each one.
+_DUNDER_FIELD_NAME_RE = re.compile(r"^__\w+__$")
 
 # Combined reserved set used by ``tool_add_model``'s field-name check.
 _RESERVED_FIELD_NAMES = (
@@ -953,6 +968,23 @@ def tool_add_model(
                     f"field name {field_name!r} conflicts with a "
                     "SQLAlchemy-reserved name; pick a different field "
                     "name"
+                ),
+            }
+
+    # #612: dunder names (``__*__``) are Python class-protocol hooks the
+    # metaclass silently absorbs at class construction — they never
+    # become SQLModel columns. Runs AFTER the SQLAlchemy-reserved check
+    # so the explicit reserved dunders (``__tablename__`` etc.) still
+    # get the SQLAlchemy-flavoured error; this catch-all then rejects
+    # every other ``__*__`` pattern with a dunder-flavoured error.
+    for field_name in fields:
+        if _DUNDER_FIELD_NAME_RE.match(field_name):
+            return {
+                "ok": False,
+                "error": (
+                    f"field name {field_name!r} is a Python dunder; "
+                    "dunder names are absorbed by the metaclass and "
+                    "never become columns — pick a different field name"
                 ),
             }
 
