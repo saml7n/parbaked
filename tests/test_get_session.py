@@ -123,9 +123,8 @@ def test_get_session_bare_generator_raises_typeerror_under_with(tmp_path: Path) 
         email=ConsoleEmail(buffer=StringIO()),
         banner=False,
     )
-    with pytest.raises(TypeError):
-        with parbaked.get_session() as _s:  # type: ignore[attr-defined]
-            pass
+    with pytest.raises(TypeError), parbaked.get_session() as _s:  # type: ignore[attr-defined]
+        pass
 
 
 def test_session_scope_is_public_context_manager() -> None:
@@ -184,9 +183,8 @@ def test_session_scope_closes_session_on_exit(tmp_path: Path, monkeypatch) -> No
     assert session_a in closed, "session_scope must close on normal exit"
 
     # Exception path.
-    with pytest.raises(RuntimeError, match="boom"):
-        with parbaked.session_scope() as session_b:
-            raise RuntimeError("boom")
+    with pytest.raises(RuntimeError, match="boom"), parbaked.session_scope() as session_b:
+        raise RuntimeError("boom")
     assert session_b in closed, "session_scope must close even when the body raises"
 
 
@@ -197,6 +195,5 @@ def test_session_scope_before_create_app_raises_runtimeerror() -> None:
     than a confusing ``AttributeError`` on ``None.engine`` (#636)."""
     # The ``_isolated`` fixture above clears ``_active`` at setup, so
     # we're guaranteed to enter this test with no active instance.
-    with pytest.raises(RuntimeError, match="no active instance"):
-        with parbaked.session_scope():
-            pass
+    with pytest.raises(RuntimeError, match="no active instance"), parbaked.session_scope():
+        pass
