@@ -606,6 +606,83 @@ def test_users_issue_reset_json_envelope_matches_mcp(project_dir: Path) -> None:
     assert isinstance(payload["valid_for_hours"], int)
 
 
+# -------------------- #627 stdout-leak under --json --------------------
+#
+# Pre-fix: `parbaked users approve <id> --json` in dashboard-only mode
+# (no PARBAKED_RESEND_KEY) called ConsoleEmail.send() during
+# approve_user() — which dumps the 2KB+ rendered welcome-email preview
+# to stdout BEFORE the JSON envelope. `parbaked users approve alice
+# --json | jq` failed with "parse error: Invalid numeric literal" on
+# the first non-JSON line of email body. Same `--json` discipline
+# regression family as #514 / #515 / #555: stdout must be pure JSON
+# under `--json` so shell pipelines work. Fix redirects stdout to
+# stderr inside the service call when `--json` is set, so the email
+# side-effect (console log surface) is preserved.
+
+
+def test_users_approve_json_stdout_is_pure_json(project_dir: Path) -> None:
+    """#627: with the default (console-email) transport, `parbaked
+    users approve <id> --json` previously leaked the 60+ line rendered
+    welcome email to stdout before the JSON envelope. stdout must
+    parse as JSON cleanly."""
+    # NB: no --no-email — we want the real console transport to fire so
+    # the regression has something to leak.
+    result = runner.invoke(
+        cli_app,
+        ["users", "approve", "alice@example.com", "--json"],
+    )
+    assert result.exit_code == 0, result.output
+    # Pre-fix this raises json.JSONDecodeError because the divider
+    # line "──...──" is the first thing on stdout.
+    payload = json.loads(result.stdout.strip())
+    assert payload["ok"] is True
+    assert payload["email"] == "alice@example.com"
+    assert payload["status"] == "active"
+    assert payload["changed"] is True
+    # The email side-effect must still happen — assert it landed on
+    # stderr (or the captured-non-stdout surface), not silently dropped.
+    combined_non_stdout = result.stderr if hasattr(result, "stderr") else ""
+    assert "Subject:" in combined_non_stdout, (
+        f"console-email body should land on stderr under --json, "
+        f"got stderr={combined_non_stdout!r}"
+    )
+
+
+def test_users_reject_json_stdout_is_pure_json(project_dir: Path) -> None:
+    """#627 mirror for reject — same stdout-leak diagnosis, same fix."""
+    result = runner.invoke(
+        cli_app,
+        ["users", "reject", "alice@example.com", "--json"],
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout.strip())
+    assert payload["ok"] is True
+    assert payload["email"] == "alice@example.com"
+    assert payload["status"] == "rejected"
+    assert payload["changed"] is True
+    combined_non_stdout = result.stderr if hasattr(result, "stderr") else ""
+    assert "Subject:" in combined_non_stdout, (
+        f"console-email body should land on stderr under --json, "
+        f"got stderr={combined_non_stdout!r}"
+    )
+
+
+def test_users_issue_reset_json_stdout_is_pure_json(project_dir: Path) -> None:
+    """#627 family-check: `issue-reset --json` doesn't send an email
+    (it just mints a URL), but the contract is the same — stdout must
+    be pure JSON so ``| jq`` works. Locks the contract against any
+    future addition of a transactional email on this path."""
+    result = runner.invoke(
+        cli_app,
+        ["users", "issue-reset", "alice@example.com", "--json"],
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout.strip())
+    assert payload["ok"] is True
+    assert payload["email"] == "alice@example.com"
+    assert "/auth/reset/" in payload["url"]
+
+
 def test_jobs_list_unknown_status_wording_matches_mcp(project_dir: Path) -> None:
     """CLI `--status garbage` and MCP `tool_jobs_list(status='garbage')`
     return textually-identical error strings (#516). Pre-fix the CLI
