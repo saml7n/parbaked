@@ -4040,3 +4040,107 @@ def test_mcp_server_reports_parbaked_version() -> None:
     # reads ``version`` from when answering Initialize.
     inner = server._mcp_server
     assert inner.version == __version__
+
+
+# -------------- #661: envelope-discipline sweep across 7 more tools ---------
+#
+# #642 hardened tool_add_model against ``fields=None`` (raw TypeError leaked
+# through the MCP transport). The same family of "bad-type input crashes
+# the tool" lives across seven other MCP tools that accept string args.
+# Each carry-over reproduces the same shape: pass None / int / list where
+# a str is expected → raw TypeError or AttributeError leaks past the
+# tool boundary instead of the standard ``{ok: False, error: ...}``
+# envelope every other validation failure produces.
+
+
+@pytest.mark.parametrize("bad", [None, 42, [], {}])
+def test_scaffold_rejects_non_str_name_with_envelope(
+    tmp_path: Path, bad,
+) -> None:
+    """#661: ``tool_scaffold(name=None)`` / ``name=42`` used to leak raw
+    ``TypeError`` from ``len(name)`` instead of the standard envelope."""
+    result = mcp.tool_scaffold(bad)
+    assert result["ok"] is False
+    assert "str" in result["error"]
+    assert type(bad).__name__ in result["error"]
+
+
+@pytest.mark.parametrize("bad", [None, 42, [], {}])
+def test_add_route_rejects_non_str_path_with_envelope(
+    tmp_path: Path, bad,
+) -> None:
+    """#661: ``tool_add_route(path=None)`` used to leak raw
+    ``AttributeError`` from ``path.startswith("/")``."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route(bad)
+    assert result["ok"] is False
+    assert "str" in result["error"]
+    assert type(bad).__name__ in result["error"]
+
+
+@pytest.mark.parametrize("bad", [None, 42, [], {}])
+def test_users_show_rejects_non_str_email_with_envelope(
+    tmp_path: Path, bad,
+) -> None:
+    """#661: ``tool_users_show(email=None)`` used to leak raw
+    ``AttributeError`` from ``email.lower()``."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_users_show(bad)
+    assert result["ok"] is False
+    assert "str" in result["error"]
+    assert type(bad).__name__ in result["error"]
+
+
+@pytest.mark.parametrize("bad", [None, 42, [], {}])
+def test_users_approve_rejects_non_str_email_with_envelope(
+    tmp_path: Path, bad,
+) -> None:
+    """#661: ``tool_users_approve(email=None)`` used to leak raw
+    ``AttributeError`` from ``email.lower()``."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_users_approve(bad)
+    assert result["ok"] is False
+    assert "str" in result["error"]
+    assert type(bad).__name__ in result["error"]
+
+
+@pytest.mark.parametrize("bad", [None, 42, [], {}])
+def test_users_reject_rejects_non_str_email_with_envelope(
+    tmp_path: Path, bad,
+) -> None:
+    """#661: ``tool_users_reject(email=None)`` used to leak raw
+    ``AttributeError`` from ``email.lower()``."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_users_reject(bad)
+    assert result["ok"] is False
+    assert "str" in result["error"]
+    assert type(bad).__name__ in result["error"]
+
+
+@pytest.mark.parametrize("bad", [None, 42, [], {}])
+def test_users_issue_reset_rejects_non_str_email_with_envelope(
+    tmp_path: Path, bad, monkeypatch,
+) -> None:
+    """#661: ``tool_users_issue_reset(email=None)`` used to leak raw
+    ``AttributeError`` from ``email.lower()`` whenever the JWT secret
+    was configured (the secret-guard short-circuit hid it otherwise)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 64)
+    result = mcp.tool_users_issue_reset(bad)
+    assert result["ok"] is False
+    assert "str" in result["error"]
+    assert type(bad).__name__ in result["error"]
+
+
+@pytest.mark.parametrize("bad", [42, [], {}])
+def test_eject_rejects_non_str_target_dir_with_envelope(
+    tmp_path: Path, bad,
+) -> None:
+    """#661: ``tool_eject(target_dir=42)`` used to leak raw ``TypeError``
+    from the ``Path(target_dir)`` construction. ``None`` is the documented
+    default-sentinel so it stays accepted."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_eject(bad)
+    assert result["ok"] is False
+    assert "str" in result["error"]
+    assert type(bad).__name__ in result["error"]
