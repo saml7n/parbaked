@@ -35,6 +35,18 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **Trailing-slash POST alias on `/auth/signup`, `/auth/forgot-password`,
+  and `/auth/me/email`** (#613). #568 added the route-level alias
+  pattern to `/auth/login` so both `POST /auth/login` and
+  `POST /auth/login/` reach the handler under real uvicorn
+  (Starlette's `redirect_slashes=True` doesn't propagate through
+  `APIRouter` mount boundaries on POST under uvicorn — only TestClient
+  short-circuits the mount stack). That fix was scoped to login only;
+  the sibling POST endpoints kept returning 405 on the trailing-slash
+  form. Carry the alias to the three siblings — same `include_in_schema=False`
+  on the trailing form so `/openapi.json` still documents only the
+  canonical paths.
+
 ## [1.4.0a11] — 2026-05-22
 
 Eleventh alpha on the 1.4.0 line. Bundles all 8 a10 Phase-7 pen-test
