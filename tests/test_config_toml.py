@@ -13,6 +13,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from pydantic import ValidationError
+
 import pytest
 
 from parbaked import ParbakedConfig
@@ -307,7 +309,7 @@ def test_jwt_expiry_zero_rejected(tmp_path: Path) -> None:
 
 
 def test_jwt_expiry_negative_rejected(tmp_path: Path) -> None:
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         ParbakedConfig(jwt_expiry_days=-1)
 
 
@@ -367,10 +369,10 @@ def test_app_name_with_angle_bracket_rejected(tmp_path: Path) -> None:
     historical admin-dashboard XSS vector (#583 + the test_xss_regression
     suite's old defence-in-depth case).
     """
-    with pytest.raises(Exception) as exc:
+    with pytest.raises(ValidationError) as exc:
         ParbakedConfig(app_name="hello<world")
     assert "app_name" in str(exc.value)
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         ParbakedConfig(app_name="hello>world")
 
 
