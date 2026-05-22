@@ -702,9 +702,17 @@ def _onboard(tmp_path, fly_app_name: str = "demo-abcde") -> None:
     ``push-secrets`` / ``destroy`` (and tightened the existing one on
     ``deploy``). Tests that exercise the post-onboarding happy paths
     need to seed the state file so the precondition doesn't short-circuit.
+
+    Also seeds ``parbaked.toml`` (#628) so the outside-project guard
+    upstream of the onboarding check doesn't short-circuit either —
+    onboarded-ness implies the directory IS a parbaked project, so
+    every realistic onboarded-path test needs both files.
     """
     import json as _json
 
+    toml = tmp_path / "parbaked.toml"
+    if not toml.exists():
+        toml.write_text('app_name = "demo"\n')
     (tmp_path / ".parbaked").mkdir(exist_ok=True)
     (tmp_path / ".parbaked" / "deploy.json").write_text(
         _json.dumps({"fly_app_name": fly_app_name})
@@ -1852,6 +1860,10 @@ def test_logs_errors_without_onboarding(runner, tmp_path, monkeypatch) -> None:
     must point at ``parbaked init`` instead of falling through to fly's
     cryptic "no app specified" error. And it must NOT shell out to fly."""
     monkeypatch.chdir(tmp_path)
+    # #628: the not-onboarded path is downstream of the parbaked.toml
+    # check, so seed the file or the canonical "No parbaked.toml" branch
+    # short-circuits before we hit the onboarding pointer.
+    (tmp_path / "parbaked.toml").write_text('app_name = "demo"\n')
     fly_called: dict = {"count": 0}
 
     def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
@@ -1869,6 +1881,35 @@ def test_logs_errors_without_onboarding(runner, tmp_path, monkeypatch) -> None:
     assert result.exit_code == 1
     assert "parbaked init" in result.output
     assert "first" in result.output
+    assert fly_called["count"] == 0
+
+
+def test_logs_errors_outside_project_with_canonical_text(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """#628: ``parbaked logs`` outside a project must emit the canonical
+    ``No parbaked.toml found. Run `parbaked logs` at your project root.``
+    instead of the downstream "not onboarded to fly" pointer, matching
+    every other project-scoped command's outside-project envelope."""
+    monkeypatch.chdir(tmp_path)
+    fly_called: dict = {"count": 0}
+
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
+        if cmd[:1] == ["fly"]:
+            fly_called["count"] += 1
+        class _R:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+        return _R()
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(app, ["logs"])
+    assert result.exit_code == 1
+    assert "No parbaked.toml found" in result.output
+    assert "parbaked logs" in result.output
+    assert "onboarded to fly" not in result.output
     assert fly_called["count"] == 0
 
 
@@ -1916,7 +1957,12 @@ def test_push_secrets_pipes_env_file_to_fly_secrets_import(
     assert b"PARBAKED_ADMIN_PASSWORD=secret" in captured["stdin_bytes"]
 
 
-def test_push_secrets_errors_when_fly_missing(runner, tmp_path: Path) -> None:
+def test_push_secrets_errors_when_fly_missing(runner, tmp_path: Path, monkeypatch) -> None:
+    # #628: the outside-project guard now runs before the fly binary
+    # check, so cd into a project root with parbaked.toml to exercise
+    # the fly-missing path the test is named for.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "demo"\n')
     env = tmp_path / ".env"
     env.write_text("X=1\n")
     with patch("parbaked.cli.ops.shutil.which", return_value=None):
@@ -1930,6 +1976,10 @@ def test_push_secrets_errors_without_onboarding(runner, tmp_path, monkeypatch) -
     to — point at the right next command instead of letting fly error
     with "no app specified". Must NOT shell out to fly."""
     monkeypatch.chdir(tmp_path)
+    # #628: the not-onboarded path is downstream of the parbaked.toml
+    # check, so seed the file or the canonical "No parbaked.toml" branch
+    # short-circuits before we hit the onboarding pointer.
+    (tmp_path / "parbaked.toml").write_text('app_name = "demo"\n')
     env = tmp_path / ".env"
     env.write_text("PARBAKED_RESEND_KEY=re_xxx\n")
     fly_called: dict = {"count": 0}
@@ -1948,6 +1998,38 @@ def test_push_secrets_errors_without_onboarding(runner, tmp_path, monkeypatch) -
         result = runner.invoke(app, ["push-secrets", "--env-file", str(env)])
     assert result.exit_code == 1
     assert "parbaked init" in result.output
+    assert fly_called["count"] == 0
+
+
+def test_push_secrets_errors_outside_project_with_canonical_text(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """#628: ``parbaked push-secrets`` outside a project must emit the
+    canonical ``No parbaked.toml found. Run `parbaked push-secrets` at
+    your project root.`` instead of the downstream "not onboarded to
+    fly" pointer, matching every other project-scoped command's
+    outside-project envelope."""
+    monkeypatch.chdir(tmp_path)
+    env = tmp_path / ".env"
+    env.write_text("PARBAKED_RESEND_KEY=re_xxx\n")
+    fly_called: dict = {"count": 0}
+
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
+        if cmd[:1] == ["fly"]:
+            fly_called["count"] += 1
+        class _R:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+        return _R()
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(app, ["push-secrets", "--env-file", str(env)])
+    assert result.exit_code == 1
+    assert "No parbaked.toml found" in result.output
+    assert "parbaked push-secrets" in result.output
+    assert "onboarded to fly" not in result.output
     assert fly_called["count"] == 0
 
 

@@ -33,6 +33,34 @@ promises a CHANGELOG migration recipe for every breaking change.
   `parbaked users issue-reset --json` doesn't send an email today but
   is covered by the same family of regression tests to lock the
   contract against future drift.
+- **`parbaked logs` and `parbaked push-secrets` outside-project text is
+  now canonical** (#628). Both commands previously surfaced the
+  downstream "this project hasn't been onboarded to fly.io yet"
+  pointer when invoked outside a parbaked project — diverging from
+  every other project-scoped CLI command's
+  `No parbaked.toml found. Run `parbaked X` at your project root.`
+  envelope (#550). They now route through the shared
+  `require_in_project()` helper before the onboarding check, so the
+  outside-project remediation hint names the command the user
+  actually typed.
+- **Admin `/signin/{token}` invalid-link bounce now mode-gates on
+  `admin_email`, matching `/login`** (#540). Pre-fix the bounce used
+  `config.email_enabled` (true whenever any transport is configured)
+  while the login form used `config.admin_email`. With `resend_key`
+  set but no admin address, the login page rendered the password
+  form while the invalid-link bounce one click away rendered the
+  email form — same condition, two different forms. The bounce now
+  mirrors the login page's `admin_email` gate.
+- **Admin auth check no longer issues a SQLite write on every request**
+  (#541). `_is_revoked()` previously called `_prune_expired_revocations`
+  on every admin auth check, running a write-locking `DELETE` against
+  the revocation table for read-only admin requests. The prune now
+  fires on ~1% of calls (`random.random() < 0.01`), reducing the
+  per-request DELETE rate by ~100x while still keeping the table
+  bounded over time. Correctness holds because the JWT's own `exp`
+  check rejects expired cookies before `_is_revoked` reads their
+  `jti`, so an un-pruned but expired row of a different `jti` cannot
+  cause a live token to read back as revoked.
 
 ## [1.4.0a14] — 2026-05-22
 
