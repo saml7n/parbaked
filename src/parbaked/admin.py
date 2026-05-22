@@ -23,6 +23,7 @@ path, there is no shadow password.
 
 from __future__ import annotations
 
+import random as _random
 import secrets as _secrets
 import time
 from collections.abc import Callable
@@ -117,13 +118,19 @@ def _revoke_jti(session: Session, jti: str, exp_unix: float) -> None:
 def _is_revoked(session: Session, jti: str, *, now: float | None = None) -> bool:
     """Return True if ``jti`` is in the live revocation set.
 
-    Prunes expired rows first — cheap on a tiny table and keeps the
-    table's row count proportional to live-token population. A row
-    whose ``exp`` is already past is functionally indistinguishable
-    from no row at all (the JWT's own ``exp`` validation already
-    rejected the cookie before we got here), so dropping it is safe.
+    Prunes expired rows on ~1% of calls (#541). Pre-#541 the prune
+    fired on every admin auth check, issuing a write-locking DELETE on
+    SQLite for every read-only request. Probabilistic GC keeps the
+    table bounded over time without contending for the write lock on
+    every request. Correctness holds because the JWT's own ``exp``
+    check has already rejected an expired cookie before we read its
+    ``jti`` here, so an un-pruned but expired revocation row cannot
+    cause a live token to read back as revoked — by the time the
+    matching ``jti`` could show up in this query, the cookie carrying
+    it has already been rejected upstream.
     """
-    _prune_expired_revocations(session, now=now)
+    if _random.random() < 0.01:
+        _prune_expired_revocations(session, now=now)
     row = session.exec(
         text(
             "SELECT 1 FROM _parbaked_admin_revocations WHERE jti = :jti"
@@ -833,7 +840,13 @@ def build_admin_router(
                 extra={"reason": "invalid_token", "detail": str(exc)},
             )
             csrf = _mint_csrf()
-            if config.email_enabled:
+            # #540: gate on admin_email (not email_enabled) to match the
+            # /login form's convention. email_enabled is True whenever
+            # any transport is configured (e.g. resend_key for user-
+            # verification mail); using it here would render the email-
+            # mode bounce when the operator hasn't configured an admin
+            # address, contradicting the /login form one click away.
+            if bool(config.admin_email):
                 html = _render_email_login_form(
                     login_url,
                     csrf,

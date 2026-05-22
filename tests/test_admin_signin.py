@@ -232,6 +232,53 @@ def test_signin_expired_token_is_rejected(email_mode_app) -> None:
     assert r.status_code == 400
 
 
+def test_signin_invalid_token_bounce_gates_on_admin_email_not_email_enabled(
+    tmp_path: Path,
+) -> None:
+    """#540: the ``/signin/{token}`` invalid-link bounce renders the
+    same form the ``/login`` page does — gated on ``admin_email``, NOT
+    on ``email_enabled``. With ``resend_key`` set but ``admin_email``
+    unset, ``email_enabled`` is True but the login page intentionally
+    renders the password form. The invalid-token bounce must match,
+    or the operator sees an email field on the bounce page that the
+    /login one click away doesn't show.
+    """
+    config = ParbakedConfig(
+        # admin_email deliberately unset; resend_key is enough to flip
+        # ``email_enabled`` to True without changing the admin mode.
+        resend_key="re_test_xxx",
+        app_url="http://testserver",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+    )
+    assert config.email_enabled is True
+    assert not config.admin_email
+
+    app = FastAPI()
+    Parbaked(
+        app,
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="legacypassword",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    client = TestClient(app)
+
+    # The /login page is the convention: in this config it renders the
+    # password form (admin_email is unset).
+    login_page = client.get("/auth/admin/login").text
+    assert 'name="password"' in login_page
+    assert 'name="email"' not in login_page
+
+    # The invalid-token bounce must agree.
+    r = client.get("/auth/admin/signin/not-a-real-token", follow_redirects=False)
+    assert r.status_code == 400
+    assert 'name="password"' in r.text
+    assert 'name="email"' not in r.text
+
+
 # -------------------- mode switch mid-project --------------------
 
 

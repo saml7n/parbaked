@@ -165,13 +165,16 @@ def test_revoke_and_is_revoked_roundtrip(db_session: Session) -> None:
     assert _is_revoked(db_session, "different-jti") is False
 
 
-def test_expired_revocations_are_pruned_on_lookup(db_session: Session) -> None:
-    """A row whose ``exp`` is in the past is dropped on the next
-    ``_is_revoked`` call.
+def test_expired_revocations_are_pruned_on_lookup(db_session: Session, monkeypatch) -> None:
+    """A row whose ``exp`` is in the past is dropped when ``_is_revoked``
+    fires its (probabilistic, #541) prune.
 
     Operator-visible consequence: the table can't grow without bound
-    even on a long-running deploy with frequent logouts — every
-    request's revocation check also runs GC.
+    even on a long-running deploy with frequent logouts — the
+    revocation check periodically runs GC. Post-#541 the prune is
+    probabilistic (~1% of calls) so this test pins ``random.random``
+    to fire the prune deterministically; the per-call coin flip is the
+    throughput optimisation, not the GC contract.
     """
     past = time.time() - 60  # 60s ago — well past exp
     _revoke_jti(db_session, "stale-jti", past)
@@ -182,6 +185,9 @@ def test_expired_revocations_are_pruned_on_lookup(db_session: Session) -> None:
         .bindparams(jti="stale-jti")
     ).first()
     assert row is not None, "fixture sanity — the row should be present pre-prune"
+
+    # Force the probabilistic prune to fire (#541).
+    monkeypatch.setattr("parbaked.admin._random.random", lambda: 0.0)
 
     # _is_revoked should return False AND prune the row in the process.
     assert _is_revoked(db_session, "stale-jti") is False
@@ -194,6 +200,46 @@ def test_expired_revocations_are_pruned_on_lookup(db_session: Session) -> None:
     assert row_after is None, (
         "stale row should have been GC'd by _is_revoked — see "
         "_prune_expired_revocations"
+    )
+
+
+def test_is_revoked_works_without_pruning(db_session: Session, monkeypatch) -> None:
+    """#541: ``_is_revoked`` correctness must not depend on the prune
+    firing. With ``random.random`` pinned at 0.99 the probabilistic
+    prune is suppressed, but live revocations still read back True and
+    un-revoked jtis still read back False.
+
+    This is the load-bearing invariant for the throttle: SQLite write-
+    lock contention drops by ~100x because the DELETE rarely runs, and
+    the revocation check stays correct on every call regardless of
+    whether the coin flipped to prune or not.
+    """
+    monkeypatch.setattr("parbaked.admin._random.random", lambda: 0.99)
+
+    exp = time.time() + 3600
+    # Unrevoked jti reads False even with prune suppressed.
+    assert _is_revoked(db_session, "fresh-jti") is False
+
+    # Revoke and re-check — read-back is True with no prune in between.
+    _revoke_jti(db_session, "revoked-jti", exp)
+    assert _is_revoked(db_session, "revoked-jti") is True
+    # Unrelated jti still reads False (no over-broad rejection from the
+    # un-pruned table).
+    assert _is_revoked(db_session, "different-jti") is False
+
+    # An expired-but-unpruned row of a *different* jti must not leak
+    # into the query result — the SELECT is by-jti, not by-time.
+    past = time.time() - 60
+    _revoke_jti(db_session, "stale-jti", past)
+    assert _is_revoked(db_session, "still-different") is False
+    # The stale row is still in the table (no prune fired).
+    row = db_session.exec(
+        text("SELECT 1 FROM _parbaked_admin_revocations WHERE jti = :jti")
+        .bindparams(jti="stale-jti")
+    ).first()
+    assert row is not None, (
+        "with random.random pinned at 0.99 the probabilistic prune "
+        "must not fire — stale row should still be present"
     )
 
 

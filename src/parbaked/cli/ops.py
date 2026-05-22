@@ -980,6 +980,13 @@ def deploy(skip_frontend_preflight: bool = False) -> None:
 
 def logs() -> None:
     """Tail fly.io application logs."""
+    # #628: when called outside a parbaked project, surface the canonical
+    # "No parbaked.toml found" text — not the downstream "not onboarded
+    # to fly" message — so the remediation hint matches every other
+    # project-scoped command.
+    from parbaked.cli._project import require_in_project
+
+    require_in_project("logs")
     _require("fly", "Install flyctl: https://fly.io/docs/flyctl/install/")
     # #193: before `parbaked init`, there's no fly app to tail logs from —
     # ``fly logs`` would surface a cryptic "no app specified" error. Point
@@ -1008,6 +1015,13 @@ def secrets(
 
     Wraps ``fly secrets import`` which reads ``KEY=VALUE`` lines from stdin.
     """
+    # #628: when called outside a parbaked project, surface the canonical
+    # "No parbaked.toml found" text — not the downstream "not onboarded
+    # to fly" message — so the remediation hint matches every other
+    # project-scoped command.
+    from parbaked.cli._project import require_in_project
+
+    require_in_project("push-secrets")
     _require("fly", "Install flyctl: https://fly.io/docs/flyctl/install/")
     # #193: before `parbaked init`, there's no fly app to push secrets to.
     # ``fly secrets import`` would error with "no app specified" — point
