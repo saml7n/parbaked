@@ -15,6 +15,27 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+### Fixed
+
+## [1.4.0a13] — 2026-05-22
+
+Thirteenth alpha on the 1.4.0 line. Bundles both a12 pen-test
+findings: #617 HIGH (`tool_add_model` silently absorbs single-
+leading-underscore field names — broader trigger than #612 dunder)
+and #618 MED (trailing-slash POST 405 across ALL surfaces — escalated
+beyond #568/#613 per-route aliasing). #618 lands as a framework-level
+fix in `runtime._add_post_trailing_slash_aliases` that walks every
+POST route once at boot and registers the trailing form for any
+without one — covers admin HTML, admin API, and consumer routes
+added via `tool_add_route` forever. Per tester + PM endorsement of
+Option A (structural fix breaks the plateau).
+
+Convergence trajectory: a9→32, a10→8, a11→2, a12→2, a13→? After
+this lands, TESTER re-fires Phase 7 once more. If clean, PM clears
+the stable gate.
+
+### Security
+
 - **`tool_add_model` rejects single-leading-underscore field names**
   (#617, HIGH). Same byte-identical correctness/integrity failure mode
   as #612's dunder case, but with a broader trigger surface:
