@@ -15,6 +15,22 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+### Fixed
+
+## [1.4.0a12] — 2026-05-22
+
+Twelfth alpha on the 1.4.0 line. Bundles both a11 pen-test findings:
+#612 HIGH (tool_add_model silently swallows `_sa_*` private + Python
+dunder field names — worse than #599's crash because the SQLAlchemy
+metaclass just absorbs the column) and #613 LOW (trailing-slash POST
+405 on sibling endpoints — #568 alias only covered /auth/login).
+
+Convergence trend: a9-cycle 32 → a10-cycle 8 → a11-cycle 2. After
+this lands on PyPI, TESTER re-fires Phase-7 once more. If CLEAN,
+that's the sign-off entry PM needs to clear the stable gate to Sam.
+
+### Security
+
 - **`tool_add_model` rejects `_sa_*` private + Python dunder field names**
   (#612, HIGH). Worse than #599's crash: the SQLAlchemy metaclass
   silently absorbs `_sa_instance_state` / `_sa_class_manager` /
