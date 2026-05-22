@@ -59,14 +59,22 @@ def _build(tmp_path: Path, config: ParbakedConfig, **kwargs) -> Parbaked:
 
 
 def test_prod_refuses_when_jwt_secret_auto_generated(tmp_path: Path) -> None:
-    """The whole point of PARBAKED_ENV=production: refuse silent insecurity."""
-    config = _prod_config(jwt_secret="")  # Missing → would be auto-generated
-    with pytest.raises(RuntimeError) as exc:
-        _build(tmp_path, config)
+    """The whole point of PARBAKED_ENV=production: refuse silent insecurity.
+
+    Under #538 the empty ``jwt_secret`` is rejected at ``ParbakedConfig``
+    construction (before any ``Parbaked()`` build) — strictly earlier and
+    more actionable than the previous ``_enforce_production_safety``
+    RuntimeError. The contract (refuse to boot with an empty / auto-
+    generated jwt_secret in prod) is unchanged; only the exception path
+    moved.
+    """
+    from parbaked.exceptions import ParbakedConfigError
+
+    with pytest.raises(ParbakedConfigError) as exc:
+        _prod_config(jwt_secret="")  # Missing → refused at config load
     msg = str(exc.value)
     assert "production" in msg.lower()
-    assert "PARBAKED_JWT_SECRET" in msg
-    assert "openssl rand" in msg  # actionable command in the error
+    assert "jwt_secret" in msg
 
 
 def test_prod_refuses_when_approval_secret_auto_generated(tmp_path: Path) -> None:
@@ -84,12 +92,18 @@ def test_prod_refuses_when_admin_password_auto_generated(tmp_path: Path) -> None
 
 
 def test_prod_lists_every_unset_secret_at_once(tmp_path: Path) -> None:
-    """Operator should learn about all missing secrets in one boot."""
-    config = _prod_config(jwt_secret="", approval_token_secret="")
+    """Operator should learn about all missing secrets in one boot.
+
+    Under #538 the ``jwt_secret=""`` case fails at ``ParbakedConfig``
+    construction (earlier, more actionable). With a valid ``jwt_secret``
+    set, the remaining empty secrets still fall through to
+    ``_enforce_production_safety`` and the multi-secret listing
+    behaviour is preserved for the operator.
+    """
+    config = _prod_config(approval_token_secret="")
     with pytest.raises(RuntimeError) as exc:
         _build(tmp_path, config, admin_password=None)
     msg = str(exc.value)
-    assert "PARBAKED_JWT_SECRET" in msg
     assert "PARBAKED_APPROVAL_TOKEN_SECRET" in msg
     assert "PARBAKED_ADMIN_PASSWORD" in msg
 
@@ -109,22 +123,28 @@ def test_prod_refuses_when_jwt_secret_came_from_parbaked_json(tmp_path: Path) ->
     not satisfy the prod-mode contract. Without this guard the auto-
     generation trip-wire never fires (the secret IS set, just from disk),
     so the container boots with dev-quality credentials.
+
+    Under #538 ``jwt_secret`` itself can no longer be empty in
+    ``ParbakedConfig(env="production")`` — that path is closed at config
+    load. The disk-handoff defense remains relevant for the OTHER
+    persisted secrets (``approval_token_secret``, ``admin_password``);
+    this test pins the multi-secret listing for those.
     """
     secrets_file = tmp_path / ".parbaked.json"
     secrets_file.write_text(
         json.dumps(
             {
-                "jwt_secret": "dev-jwt-secret-from-prior-boot-aaaaaaaaaaaaa",
                 "approval_token_secret": "dev-approval-secret-from-prior-bbbbbbb",
                 "admin_password": "dev-admin-password-from-prior-boot-ccccc",
             }
         )
     )
-    # Config has env=production but NO explicit secrets (env vars unset) —
-    # the only place the runtime can find them is .parbaked.json.
+    # Config has env=production with a valid env-supplied jwt_secret —
+    # approval_token_secret + admin_password come from disk only.
     config = ParbakedConfig(
         env="production",
         app_url="https://prod.example.com",
+        jwt_secret="x" * 32,
     )
     with pytest.raises(RuntimeError) as exc:
         Parbaked(
@@ -141,12 +161,11 @@ def test_prod_refuses_when_jwt_secret_came_from_parbaked_json(tmp_path: Path) ->
     # how to remediate (rm .parbaked.json, set fly secrets).
     assert ".parbaked.json" in msg
     assert "production" in msg.lower()
-    # All three secrets came from disk → all three listed.
-    assert "jwt_secret" in msg
+    # Both remaining persisted secrets came from disk → both listed.
     assert "approval_token_secret" in msg
     assert "admin_password" in msg
     # Env var name hint so the fix is one paste away.
-    assert "PARBAKED_JWT_SECRET" in msg
+    assert "PARBAKED_APPROVAL_TOKEN_SECRET" in msg
 
 
 def test_prod_refuses_when_only_one_secret_came_from_parbaked_json(
@@ -154,18 +173,23 @@ def test_prod_refuses_when_only_one_secret_came_from_parbaked_json(
 ) -> None:
     """Even a single persisted secret is a refusal — the contract is
     env-vars-only, not "mostly env vars".
+
+    Under #538 ``jwt_secret`` is now mandatory at config load, so the
+    disk-handoff path is exercised here against ``approval_token_secret``
+    instead — same contract, same defense, just on the remaining secret
+    that can still flow via .parbaked.json.
     """
     secrets_file = tmp_path / ".parbaked.json"
     secrets_file.write_text(
         json.dumps(
-            {"jwt_secret": "dev-jwt-secret-from-prior-boot-aaaaaaaaaaaaa"}
+            {"approval_token_secret": "dev-approval-secret-from-prior-bbbbbbbb"}
         )
     )
-    # approval_token_secret + admin_password come from env / kwarg.
+    # jwt_secret + admin_password come from env / kwarg.
     config = ParbakedConfig(
         env="production",
         app_url="https://prod.example.com",
-        approval_token_secret="x" * 32,
+        jwt_secret="x" * 32,
     )
     with pytest.raises(RuntimeError) as exc:
         Parbaked(
@@ -179,7 +203,7 @@ def test_prod_refuses_when_only_one_secret_came_from_parbaked_json(
         )
     msg = str(exc.value)
     assert ".parbaked.json" in msg
-    assert "jwt_secret" in msg
+    assert "approval_token_secret" in msg
 
 
 def test_prod_happy_path_env_vars_no_parbaked_json(tmp_path: Path) -> None:
