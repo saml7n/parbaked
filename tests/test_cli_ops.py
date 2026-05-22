@@ -241,6 +241,58 @@ def test_dev_disables_reload_when_no_reload_passed(runner, tmp_path, monkeypatch
     assert "--reload" not in captured["cmd"]
 
 
+def test_dev_reload_includes_py_and_parbaked_toml(runner, tmp_path, monkeypatch) -> None:
+    """#560: reload watcher MUST cover *.py and parbaked.toml so source/
+    config edits trigger a restart."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev"])
+    assert result.exit_code == 0
+    cmd = captured["cmd"]
+    # Build (flag, value) pairs of every --reload-include occurrence.
+    includes = [
+        cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "--reload-include"
+    ]
+    assert "*.py" in includes
+    assert "parbaked.toml" in includes
+
+
+def test_dev_reload_excludes_log_and_artifact_files(runner, tmp_path, monkeypatch) -> None:
+    """#560: writes to log files / sqlite journals / __pycache__ / the
+    dev_port artifact MUST NOT hard-shut-down the reload watcher. The
+    regression sweep touches ``hook_audit.log`` and ``.parbaked.json``
+    during test runs, which used to kill ``parbaked dev`` mid-request."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev"])
+    assert result.exit_code == 0
+    cmd = captured["cmd"]
+    excludes = [
+        cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "--reload-exclude"
+    ]
+    # Touching any of these inside a dev-served project MUST NOT trigger
+    # a reload. The patterns match uvicorn's fnmatch-style filter.
+    for pattern in (
+        "*.log",
+        "*.db",
+        "*.db-journal",
+        "*.db-wal",
+        "*.db-shm",
+        ".parbaked.json",
+        ".parbaked/*",
+        "__pycache__/*",
+    ):
+        assert pattern in excludes, (
+            f"expected --reload-exclude {pattern!r} in argv, got excludes={excludes!r}"
+        )
+
+
 def test_dev_falls_back_to_uv_run_when_uvicorn_not_on_path(runner, tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
@@ -447,6 +499,99 @@ def test_dev_accepts_boundary_ports(
     assert result.exit_code == 0, result.output
     assert "--port" in captured["cmd"]
     assert boundary_port in captured["cmd"]
+
+
+# -------------------- dev: PARBAKED_DEV_PORT / PARBAKED_DEV_HOST (#561) --------------------
+#
+# parbaked.toml.tpl advertises ``Every PARBAKED_* env var also works
+# here as a toml key`` — but ``parbaked dev`` itself ignored the
+# PARBAKED_DEV_PORT / PARBAKED_DEV_HOST knobs pre-#561 and only honoured
+# the ``--port`` / ``--host`` CLI flags. Precedence: CLI > env > default.
+
+
+def test_dev_uses_parbaked_dev_port_env_when_no_cli_flag(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """``PARBAKED_DEV_PORT=9876 parbaked dev`` (no --port) → uvicorn on 9876."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DEV_PORT", "9876")
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev"])
+    assert result.exit_code == 0, result.output
+    cmd = captured["cmd"]
+    assert "--port" in cmd
+    assert cmd[cmd.index("--port") + 1] == "9876"
+
+
+def test_dev_cli_port_beats_parbaked_dev_port_env(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """``PARBAKED_DEV_PORT=9876 parbaked dev --port 5000`` → uvicorn on 5000.
+    CLI flag wins. Documented precedence: --port > env > default."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DEV_PORT", "9876")
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev", "--port", "5000"])
+    assert result.exit_code == 0, result.output
+    cmd = captured["cmd"]
+    assert "--port" in cmd
+    assert cmd[cmd.index("--port") + 1] == "5000"
+
+
+def test_dev_uses_parbaked_dev_host_env_when_no_cli_flag(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """Symmetric host env fallback: PARBAKED_DEV_HOST → --host value."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DEV_HOST", "0.0.0.0")
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev"])
+    assert result.exit_code == 0, result.output
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("--host") + 1] == "0.0.0.0"
+
+
+def test_dev_rejects_non_integer_parbaked_dev_port(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """A non-integer ``PARBAKED_DEV_PORT`` must exit non-zero with a
+    clean message naming the offending value — never crash with a
+    raw ``ValueError`` traceback."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DEV_PORT", "not-a-port")
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run") as run_mock:
+        result = runner.invoke(app, ["dev"])
+    assert result.exit_code != 0
+    assert "not-a-port" in result.output
+    assert "Traceback" not in result.output
+    assert run_mock.call_count == 0
+
+
+def test_dev_default_port_when_no_cli_and_no_env(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """No ``--port``, no ``PARBAKED_DEV_PORT`` → falls back to 8000."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    monkeypatch.delenv("PARBAKED_DEV_PORT", raising=False)
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev"])
+    assert result.exit_code == 0, result.output
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("--port") + 1] == "8000"
 
 
 @pytest.fixture

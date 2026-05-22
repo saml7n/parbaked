@@ -294,6 +294,26 @@ promises a CHANGELOG migration recipe for every breaking change.
   "no matching users" instead of "you misspelled the parameter."
   Validated against the legal set `{pending, active, rejected}` with
   a structured 400 detail string that names the rejected value.
+- **`parbaked dev --reload` no longer hard-shuts-down on writes to
+  non-`.py` files** (#560). The reload watcher now restricts to `*.py`
+  + `parbaked.toml` and explicitly excludes `*.log`, `*.db`,
+  `*.db-journal`, `*.db-wal`, `*.db-shm`, `.parbaked.json`,
+  `.parbaked/*`, and `__pycache__/*`. Pre-fix, the regression sweep's
+  test scripts that touched `hook_audit.log` or `.parbaked.json` while
+  a sibling `parbaked dev` was running killed the server mid-request.
+  Now those writes are silently ignored; only source / config edits
+  trigger a restart.
+
+- **`parbaked dev` honours `PARBAKED_DEV_PORT` / `PARBAKED_DEV_HOST`
+  env vars** (#561). `parbaked.toml`'s docstring advertises
+  `Every PARBAKED_* env var also works here as a toml key`, but the
+  `dev` command was the odd one out: only `--port` / `--host` worked,
+  the env vars were silently ignored. Precedence (CLI > env >
+  built-in default) now matches the rest of the parbaked surface: a
+  `PARBAKED_DEV_PORT=9876 parbaked dev` invocation binds 9876,
+  `parbaked dev --port 5000` still wins when both are set, and a
+  non-integer env value exits 1 with a clean message instead of a
+  raw `ValueError` traceback.
 
 ## [1.4.0a9] — 2026-05-22
 
