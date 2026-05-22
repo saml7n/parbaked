@@ -717,6 +717,15 @@ def register(
     is far more debuggable than discovering at runtime that a row sat
     in ``pending`` forever because its ``max_attempts=0`` policy made
     every pickup ineligible.
+
+    Note (#563): Python threads cannot be killed mid-execution. When a
+    job exceeds ``timeout=N``, parbaked marks the job row as ``failed``
+    and returns control to the worker so the next pickup can start, but
+    the underlying function continues running until it returns. Side
+    effects (DB writes, network calls, file writes) may still occur
+    after the failure mark — design your jobs to be re-entrant and
+    idempotent. See :meth:`JobWorker._run_with_timeout` for the
+    implementation detail behind this asymmetry.
     """
     policy = JobPolicy(
         max_attempts=max_attempts,

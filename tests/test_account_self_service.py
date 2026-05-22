@@ -325,6 +325,8 @@ def test_change_email_sends_verify_to_new_address(setup) -> None:
     body = r.json()
     assert body["status"] == "verify_sent"
     assert body["new_email"] == "alice.new@example.com"
+    # #573: honest delivery status. ConsoleEmail accepts the send, so True.
+    assert body["email_delivered"] is True
 
     # Email landed in the buffer addressed to the NEW address.
     log = buf.getvalue()
@@ -632,6 +634,51 @@ def test_change_email_same_address_returns_400(setup) -> None:
         headers={"Authorization": f"Bearer {jwt}"},
     )
     assert r.status_code == 400
+
+
+def test_change_email_reports_delivered_false_on_send_failure(setup) -> None:
+    """#573: when the underlying transport raises, the authenticated
+    ``POST /auth/me/email`` endpoint returns ``email_delivered: false``
+    so the user (and their support agent) can see the failure honestly.
+    The user is already logged in, so there's no enumeration channel to
+    protect — the prior "lie about success" behaviour just made the
+    flow look broken when it merely failed.
+
+    Implementation: monkey-patch ``safe_send`` to return False (the
+    return value the production code uses to signal transport failure)
+    so we exercise the exact downstream branch in the route handler
+    without rebuilding the transport on a live app.
+    """
+    client, buf, pb, _ = setup
+    _, jwt = _sign_up_and_get_token(
+        client, buf, pb, "alice@example.com", "originalpassword"
+    )
+
+    import parbaked.auth.service as auth_service
+
+    real = auth_service.safe_send
+
+    def fake_safe_send(_email, _message) -> bool:
+        return False
+
+    auth_service.safe_send = fake_safe_send
+    try:
+        r = client.post(
+            "/auth/me/email",
+            json={"new_email": "alice.new@example.com"},
+            headers={"Authorization": f"Bearer {jwt}"},
+        )
+    finally:
+        auth_service.safe_send = real
+
+    assert r.status_code == 202, r.text
+    body = r.json()
+    # Honest: the transport refused, so email_delivered reflects it.
+    assert body["email_delivered"] is False
+    # The status string is still verify_sent — same shape, just the
+    # delivery boolean carries the truth.
+    assert body["status"] == "verify_sent"
+    assert body["new_email"] == "alice.new@example.com"
 
 
 def test_change_email_audit_event_records_old_and_new(setup, caplog) -> None:

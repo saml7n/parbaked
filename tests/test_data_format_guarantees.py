@@ -283,6 +283,78 @@ def test_documented_audit_events_match_emitted_events() -> None:
     )
 
 
+def test_doc_documents_password_change_intent() -> None:
+    """#571: there's no authenticated ``POST /auth/me/password`` endpoint;
+    password changes go exclusively through forgot-password → reset-token.
+    The data-format-guarantees doc must spell out that this is a deliberate
+    choice (not a missing feature) — agents reading the source for a
+    "change password" entry point should land on the docs explanation
+    instead of trying to implement it themselves.
+    """
+    body = DOC.read_text()
+    assert "Password change flow" in body, (
+        "data-format-guarantees.md missing the '### Password change flow' section (#571)"
+    )
+    # Pin the two load-bearing words so the rationale can't be silently
+    # rewritten into a "TODO add this endpoint" stub.
+    assert "/auth/forgot-password" in body
+    assert "/auth/me/password" in body
+    assert "CSRF" in body
+
+
+def test_agents_md_lists_admin_api_intentionally_hidden() -> None:
+    """#570: ``/admin/api/*`` is intentionally hidden from /openapi.json.
+    AGENTS.md must explain that to AI agents driving parbaked, with a
+    pointer at the source. Without this, agents that hit /openapi.json
+    and don't see admin routes assume parbaked has no admin API.
+    """
+    body = (REPO_ROOT / "AGENTS.md").read_text()
+    assert "/admin/api" in body
+    assert "openapi.json" in body
+    assert "include_in_schema" in body or "intentionally hidden" in body.lower()
+
+
+def test_agents_md_catalogue_lists_all_email_templates() -> None:
+    """#575: the transactional email catalogue in AGENTS.md must list all
+    eight templates parbaked actually renders. Pre-fix the catalogue was
+    just the ``[email.subjects]`` toml block, which only enumerated six —
+    the two email-change templates (#275) weren't listed anywhere as
+    "transactional emails parbaked sends."
+    """
+    body = (REPO_ROOT / "AGENTS.md").read_text()
+    assert "Transactional email catalogue" in body
+    for template_key in (
+        "user_verify",
+        "admin_approval_request",
+        "user_approved",
+        "user_rejected",
+        "password_reset",
+        "admin_signin",
+        "email_change_verify",
+        "email_changed_notice",
+    ):
+        assert f"`{template_key}`" in body, (
+            f"AGENTS.md email catalogue missing template `{template_key}` (#575)"
+        )
+
+
+def test_register_docstring_warns_about_thread_kill_asymmetry() -> None:
+    """#563: ``@register(timeout=N)`` users need to know Python threads
+    can't be killed mid-execution. The job row is marked failed when
+    the timeout fires, but the underlying function keeps running until
+    it returns — side effects can land *after* the failure mark. The
+    docstring is the only surface where users learn this; pin the text
+    so a future cleanup doesn't strip it.
+    """
+    from parbaked.queue import register
+    # Newlines in the docstring break naïve substring matches — normalise
+    # whitespace first so the test pins meaning, not formatting.
+    doc = " ".join((register.__doc__ or "").lower().split())
+    assert "cannot be killed" in doc
+    assert "idempotent" in doc
+    assert "side effects" in doc or "side-effect" in doc
+
+
 def test_doc_lists_users_table_columns_we_actually_ship() -> None:
     """Every column on the User model must appear in the docs schema
     table. Catches the case where we add a column and forget to

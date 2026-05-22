@@ -2153,6 +2153,80 @@ def test_admin_signin_outside_project_fails(tmp_path: Path) -> None:
     assert "parbaked.toml" in result["error"]
 
 
+# -------------------- admin_bearer (#562) --------------------
+
+
+def test_admin_bearer_mints_a_session_jwt(tmp_path: Path, monkeypatch) -> None:
+    """#562: ``tool_admin_bearer`` returns the same admin-session JWT
+    the cookie carries, ready to drop into ``Authorization: Bearer
+    <token>`` against ``/admin/api/*``. The token decodes via
+    ``verify_admin_session_token`` so the running app accepts it
+    without any test-only forgery.
+    """
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
+
+    result = mcp.tool_admin_bearer()
+    assert result["ok"] is True, result
+    assert result["token_type"] == "Bearer"
+    assert result["valid_hours"] == 12
+
+    from parbaked.auth.tokens import verify_admin_session_token
+    from parbaked.cli._db import load_config
+
+    config = load_config()
+    payload = verify_admin_session_token(result["token"], config)
+    # The admin-session JWT carries ``sub == "admin"`` per
+    # create_admin_session_token's contract.
+    assert payload["sub"] == "admin"
+
+
+def test_admin_bearer_custom_ttl(tmp_path: Path, monkeypatch) -> None:
+    """Pass ``ttl_hours`` to mint a short-lived CI token."""
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    result = mcp.tool_admin_bearer(ttl_hours=1)
+    assert result["ok"] is True
+    assert result["valid_hours"] == 1
+
+
+def test_admin_bearer_rejects_nonpositive_ttl(tmp_path: Path, monkeypatch) -> None:
+    """0/negative ``ttl_hours`` would mint an instantly-expired token —
+    surface a structured error instead."""
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    result = mcp.tool_admin_bearer(ttl_hours=0)
+    assert result["ok"] is False
+    assert "ttl_hours" in result["error"]
+
+
+def test_admin_bearer_errors_when_no_secret_configured(tmp_path: Path) -> None:
+    """Without the JWT secret nothing can be signed — surface a
+    structured error rather than a RuntimeError traceback."""
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    # Deliberately don't set PARBAKED_JWT_SECRET / PARBAKED_APPROVAL_TOKEN_SECRET.
+
+    result = mcp.tool_admin_bearer()
+    assert result["ok"] is False
+    assert "secret" in result["error"].lower()
+
+
+def test_admin_bearer_outside_project_fails(tmp_path: Path) -> None:
+    """No parbaked.toml → friendly error, not a crash."""
+    result = mcp.tool_admin_bearer()
+    assert result["ok"] is False
+    assert "parbaked.toml" in result["error"]
+
+
 # -------------------- eject (#280) --------------------
 
 

@@ -35,6 +35,15 @@ parbaked stores password hashes in `users.password_hash` using **bcrypt** (via t
 
 Reference: [bcrypt spec / OWASP](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#bcrypt).
 
+### Password change flow (#571)
+
+There is intentionally **no authenticated `POST /auth/me/password` endpoint**. Password changes go exclusively through the `POST /auth/forgot-password` → emailed reset link → `POST /auth/reset/{token}` flow. The deliberate choice trades a tiny ergonomic loss (the user takes one extra hop through their inbox) for two concrete wins:
+
+- **No UI-CSRF surface for the most security-critical mutation.** A browser-form-mounted change-password endpoint is the prototypical target for cross-site form forgery; routing every change through a one-shot emailed token sidesteps the class of bug entirely.
+- **Re-confirms inbox control on every rotation.** A leaked session can't silently mint a new password — the attacker would also need to receive the reset email at the registered address.
+
+If you call `POST /auth/me/password` on a running parbaked you'll get a 405 (method not allowed). That's the documented contract, not a missing feature.
+
 ## Session tokens
 
 Session JWTs are minted by `POST /auth/login` and verified by `parbaked.current_user`.

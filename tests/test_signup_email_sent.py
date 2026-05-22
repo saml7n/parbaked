@@ -191,6 +191,22 @@ def test_signup_no_enumeration_under_broken_transport(
     )
 
 
+def test_signup_response_email_sent_field_carries_anti_enumeration_docstring() -> None:
+    """#574: the ``email_sent`` field name reads like a delivery
+    confirmation, but it's held constant for anti-enumeration. Pin the
+    docstring so the next consumer reading the OpenAPI schema or the
+    Pydantic model docstring lands on the explanation instead of
+    misreading the boolean.
+    """
+    from parbaked.auth.router import SignupResponse
+
+    description = SignupResponse.model_fields["email_sent"].description or ""
+    assert "enumeration" in description.lower(), description
+    # Pointer at the honest-delivery alternative for authed flows (#573).
+    assert "/auth/me/email" in description, description
+    assert "#179" in description, description
+
+
 # The pre-v1.0 starter shipped Jinja signup.html with two success
 # panels gated on ``email_sent``. v1.0 #49 strips the starter to a
 # kernel layout (no user-facing HTML templates) — the boolean is still

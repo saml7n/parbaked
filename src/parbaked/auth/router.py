@@ -131,19 +131,22 @@ class SignupRequest(BaseModel):
 class SignupResponse(BaseModel):
     user_id: str
     status: UserStatus
-    # ``email_sent`` reflects whether the deployment is in email-mode
-    # (``config.email_enabled``), NOT whether the transport actually
-    # succeeded. The previous "true return of _safe_send" semantics (#88)
-    # leaked enumeration: a broken Resend key meant fresh signups
-    # returned False while duplicates returned True, letting an attacker
-    # distinguish known-vs-unknown emails by probing one fresh address
-    # to confirm the transport is broken (#179).
-    #
-    # Actual transport failures are still logged in the audit event
-    # (``extra={'email_sent': ..., 'email_enabled': ...}``) and surface
-    # as a warning in the server logs — the admin sees them, the
-    # attacker doesn't.
-    email_sent: bool = True
+    email_sent: bool = Field(
+        default=True,
+        description=(
+            "Always ``True`` when email is configured — the value does NOT "
+            "reflect actual transport delivery. Held constant by design to "
+            "prevent account-enumeration (#179): a broken Resend key used "
+            "to return False for fresh signups and True for duplicates, "
+            "letting an attacker probe known-vs-unknown emails by checking "
+            "one fresh address. Actual delivery failures are logged in the "
+            "audit event (``extra={'email_sent': ..., 'email_enabled': "
+            "...}``) and surface as warnings in the server log — the admin "
+            "sees them, the attacker doesn't. For honest send status use "
+            "the authenticated ``POST /auth/me/email`` endpoint, which "
+            "returns ``email_delivered: bool`` (#573)."
+        ),
+    )
 
 
 class LoginRequest(BaseModel):
@@ -203,10 +206,19 @@ class ChangeEmailResponse(BaseModel):
 
     Returned with status 202 — the change isn't applied until the user
     clicks the verify link sent to the new address.
+
+    ``email_delivered`` reports whether the underlying transport accepted
+    the verify message (#573). Honest on this endpoint because the user
+    is already authenticated, so there's no enumeration channel to
+    protect: a transport failure here is just operational information
+    the user (and their support agent) can act on. The unauthenticated
+    signup / forgot-password endpoints deliberately *don't* expose this
+    truth value — see ``SignupResponse.email_sent`` (#179).
     """
 
     status: str = "verify_sent"
     new_email: EmailStr
+    email_delivered: bool = True
 
 
 class ForgotPasswordRequest(BaseModel):
@@ -824,11 +836,18 @@ def build_auth_router(
                 detail="That email is already in use.",
             )
         # outcome is EmailChangeOutcome.sent — dispatch the verify email
-        # via BackgroundTasks so the 202 returns before the Resend HTTP
-        # call (same pattern as the signup verify dispatch, #261 item 2).
+        # inline so we can report honest delivery status (#573). Authed
+        # endpoint, no enumeration risk to protect (unlike signup). The
+        # ``safe_send`` inside the closure swallows the underlying error
+        # (still logged) and returns False so the caller learns the
+        # transport failed without learning *why*. ``background_tasks``
+        # stays in the signature for parity with sibling handlers that
+        # do queue work.
+        _ = background_tasks  # noqa: F841 — see comment above
+        delivered = True
         if send_verify is not None:
-            background_tasks.add_task(send_verify)
-        return ChangeEmailResponse(new_email=body.new_email)
+            delivered = bool(send_verify())
+        return ChangeEmailResponse(new_email=body.new_email, email_delivered=delivered)
 
     # ----- verify email-change (#275) ------------------------------
     @router.get("/me/email/verify/{token}", response_class=HTMLResponse)

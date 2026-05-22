@@ -11,6 +11,33 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Added
 
+- **`tool_admin_bearer` MCP tool** (#562). Mints the same admin-session
+  JWT the cookie carries, ready to drop into
+  `Authorization: Bearer <token>` against `/admin/api/*`. Closes the
+  agent-ergonomics gap where the only programmatic path to an admin
+  Bearer was replaying the HTML admin login form (CSRF token scrape) or
+  shelling out to `parbaked admin signin` + opening the magic link in
+  a browser. Default TTL 12h (matches the cookie); pass `ttl_hours` to
+  shorten for CI tokens. Revoked by `POST /auth/admin/logout` like any
+  cookie-flow session — shares the `_parbaked_admin_revocations` table
+  (#424).
+
+- **`GET /admin/api/users?include_deleted=true`** (#572). Opt-in flag
+  surfaces soft-deleted (GDPR Article 17) rows for the rare admin-audit
+  use case. Default listing now filters them out — pre-fix the
+  scrubbed `deleted-{uuid}@parbaked.invalid` rows were mixed in with
+  live users, making the common "show me my users" call noisy.
+
+- **`POST /auth/me/email` returns `email_delivered: bool`** (#573).
+  Honest delivery status on the authenticated endpoint: the user is
+  already logged in, so there's no enumeration channel to protect. A
+  Resend rejection now surfaces as `email_delivered: false` so the
+  user (and their support agent) can see the failure instead of
+  staring at a "verify_sent" status while no email arrives. The
+  unauthenticated signup / forgot-password paths still hold their
+  responses constant per the #179 anti-enumeration contract — see
+  `SignupResponse.email_sent` docstring.
+
 ### Changed
 
 - **`parbaked eject` now emits per-dialect schema files** (#577).
@@ -24,6 +51,49 @@ promises a CHANGELOG migration recipe for every breaking change.
   (...))` constraint (same value-set as Postgres's native ENUM). The
   unsuffixed `schema.sql` is kept as a back-compat copy of whichever
   dialect matches the live engine. MANIFEST.md documents both files.
+- **Email catalogue in AGENTS.md is now exhaustive** (#575). The eight
+  transactional emails parbaked actually renders — including the two
+  email-change templates (#275) added in v1.4 — are now listed with
+  trigger, recipient, and template key in a single table under
+  `## Email → Transactional email catalogue`. Pre-fix the
+  `[email.subjects]` block was the de-facto catalogue and listed only
+  six.
+
+- **`/admin/api/*` `include_in_schema=False` posture is now documented**
+  (#570). The JSON+Bearer admin tree was deliberately hidden from
+  `/openapi.json` since #359 but the posture wasn't called out
+  anywhere, so AI agents hitting `/openapi.json` and not seeing admin
+  routes assumed parbaked had no admin API. AGENTS.md now has a
+  dedicated `### Admin JSON+Bearer API (/admin/api/*) — hidden from
+  /openapi.json (#570)` section pointing agents at the source
+  docstrings + the new `tool_admin_bearer` MCP tool (#562). The
+  source-side `include_in_schema=False` comment is similarly fleshed
+  out.
+
+- **No authenticated change-password endpoint is now documented**
+  (#571). `POST /auth/me/password` returns 405 by design — password
+  changes go exclusively through `POST /auth/forgot-password` → emailed
+  reset link → `POST /auth/reset/{token}`. Trade-off: tiny ergonomic
+  loss for a UI-CSRF-resistant rotation path that also re-confirms
+  inbox control. New `### Password change flow (#571)` section in
+  `docs/data-format-guarantees.md` spells out the rationale.
+
+- **`@register(timeout=N)` docstring now warns about thread-kill
+  asymmetry** (#563). Python threads cannot be killed mid-execution.
+  When a job exceeds its timeout, parbaked marks the row failed and
+  returns control to the worker so the next pickup can start — but
+  the underlying function keeps running until it returns. Side
+  effects (DB writes, network calls) can land *after* the failure
+  mark; the new docstring tells consumers to design jobs as
+  re-entrant + idempotent. Pure docs change.
+
+- **`SignupResponse.email_sent` field carries an explicit anti-
+  enumeration docstring** (#574). The field is held constant for
+  enumeration defence (#179) — consumers had been misreading it as
+  outbound dispatch confirmation. The new pydantic `description=`
+  spells out the constancy contract and points at
+  `POST /auth/me/email`'s `email_delivered: bool` for the honest
+  authenticated alternative (#573).
 
 ### Security
 
@@ -217,6 +287,13 @@ promises a CHANGELOG migration recipe for every breaking change.
   prefix. The fix enumerates the routes leaf directory with
   `os.listdir` + `str.casefold()` so the rejection is consistent
   regardless of the underlying filesystem's case sensitivity.
+- **`GET /admin/api/users?status_filter=garbage` returns 400 instead
+  of an empty list** (#569). The filter accepted any string and
+  silently dropped rows that didn't match — a caller typo
+  (`?status_filter=Pending`, `?status_filter=approved`) looked like
+  "no matching users" instead of "you misspelled the parameter."
+  Validated against the legal set `{pending, active, rejected}` with
+  a structured 400 detail string that names the rejected value.
 
 ## [1.4.0a9] — 2026-05-22
 

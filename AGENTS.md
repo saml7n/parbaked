@@ -446,13 +446,18 @@ The kernel runtime mounts these without you doing anything:
 - `POST /auth/forgot-password` — always 202 (no email enumeration); emails a reset link if the address is on file.
 - `GET /auth/reset/{token}` / `POST /auth/reset/{token}` — set a new password; token bound to current `password_hash` so it's single-use.
 - `DELETE /auth/me` — soft-delete the current user (GDPR Article 17, #275). Returns 204. Scrubs the parbaked-owned `users` row (`email`, `name`, `password_hash`), flips `status` to `rejected`, sets `revoked_at` so outstanding JWTs are killed. The row stays so foreign keys onto `users.id` from consumer tables don't orphan. Audit event `user.deleted` fires; an optional `on_delete` hook fires after with the scrubbed user (see "GDPR account self-service" below).
-- `POST /auth/me/email` — request an email change (GDPR Article 16, #275). Returns 202. Mints a verify link bound to the user's current `password_hash`, sends it to the **new** address (prove inbox access before we move), and returns. The current email doesn't change until the user clicks through. 409 if another user owns the address; 400 if the new email matches the user's current one.
+- `POST /auth/me/email` — request an email change (GDPR Article 16, #275). Returns 202. Mints a verify link bound to the user's current `password_hash`, sends it to the **new** address (prove inbox access before we move), and returns. The current email doesn't change until the user clicks through. 409 if another user owns the address; 400 if the new email matches the user's current one. Response body carries `email_delivered: bool` — unlike signup's `email_sent` (which is held constant for anti-enumeration), this is honest because the user is already authenticated and there's no enumeration channel to protect (#573).
+- `POST /auth/me/password` — **deliberately NOT exposed** (405 Method Not Allowed). Password changes go exclusively through the `POST /auth/forgot-password` → reset-token flow; see [`docs/data-format-guarantees.md` → Password change flow](docs/data-format-guarantees.md#password-change-flow-571) for the rationale (#571).
 - `GET /auth/me/email/verify/{token}` — landing route for the email-change verify link. Swaps the user's email to the new address, revokes outstanding JWTs, sends a courtesy notice to the **old** address. Audit event `user.email_changed` records both addresses.
 - `GET /auth/admin/login` / `POST /auth/admin/login` — admin sign-in form. Per-mode: in **email mode** (`PARBAKED_ADMIN_EMAIL` set) the form asks for the admin email and submitting the matching address sends a 15-minute magic link to that inbox. In **no-email mode** the form asks for the shared `PARBAKED_ADMIN_PASSWORD`. Either way a signed HttpOnly session cookie (12h) is set on success.
 - `GET /auth/admin/signin/{token}` — landing route for the email-mode magic link; verifies the token, sets the session cookie, redirects to `/auth/admin`.
 - `GET /auth/admin` — pending / active / rejected dashboard, gated by the admin cookie. Includes Suspend / Restore buttons.
 - `POST /auth/admin/logout` — clears the cookie.
 - `GET /health` — uptime probe.
+
+### Admin JSON+Bearer API (`/admin/api/*`) — hidden from `/openapi.json` (#570)
+
+The JSON+Bearer admin tree (`POST /admin/api/users/{email}/approve`, `.../reject`, `.../reset-password`, `GET /admin/api/users`, `GET /admin/api/users/{email}`) mounts at boot but is intentionally `include_in_schema=False`. The HTML admin tree (`/auth/admin*`) is hidden on the same principle: generic OpenAPI-shaped clients pointed at consumer apps shouldn't discover admin endpoints by spec-scrape. AI agents driving parbaked: read the route docstrings in [`src/parbaked/admin_api.py`](src/parbaked/admin_api.py) directly, or use the MCP tools that wrap them (`tool_users_approve`, `tool_users_reject`, `tool_users_issue_reset`, etc.). To mint an admin Bearer programmatically, call the `admin_bearer` MCP tool — same admin-session JWT the cookie carries, ready for `Authorization: Bearer <…>` (#562).
 
 ## Admin
 
@@ -540,6 +545,23 @@ Interactive walkthrough — opens Resend's signup, takes the API key, writes `PA
 2. Set `PARBAKED_MAIL_FROM=hello@yourdomain.com`.
 3. Done.
 
+### Transactional email catalogue (#575)
+
+Every transactional email parbaked sends — the renderer that builds it (`src/parbaked/email/templates.py`), the trigger, and the recipient:
+
+| Template key | Trigger | Recipient |
+|---|---|---|
+| `user_verify` | `POST /auth/signup` — fresh signup, or duplicate signup against a still-pending unverified row (#314 re-send) | The signing-up user |
+| `admin_approval_request` | `GET /auth/verify/{token}` — user clicks the verify link, admin now sees them | `PARBAKED_ADMIN_EMAIL` (the configured admin) |
+| `user_approved` | Admin approves a pending user (HTML dashboard, magic-link, CLI `users approve`, MCP `tool_users_approve`, `POST /admin/api/users/{email}/approve`) | The approved user |
+| `user_rejected` | Admin rejects a pending user (same four surfaces as approve) | The rejected user (unless the caller suppresses via `--no-email` / `email_user=False`) |
+| `password_reset` | `POST /auth/forgot-password` — user requests a reset link, OR admin issues one via `users issue-reset` / `tool_users_issue_reset` / `POST /admin/api/users/{email}/reset-password` | The user |
+| `admin_signin` | `POST /auth/admin/login` in email-mode (admin email entered into the dashboard form), or `parbaked admin signin` / `tool_admin_signin` break-glass | `PARBAKED_ADMIN_EMAIL` |
+| `email_change_verify` | `POST /auth/me/email` — user requests an email change (GDPR Article 16, #275) | The **new** address (proof of inbox control before the swap) |
+| `email_changed_notice` | `GET /auth/me/email/verify/{token}` — user clicks through and the swap commits | The **old** address (courtesy / breach-detection signal) |
+
+All eight are rendered by `parbaked.email.templates`. Override copy or HTML wholesale by building a `Templates(...)` instance with your own callable and passing it to `create_app(templates=...)`. Override just the subject line via `[email.subjects]` below.
+
 ### Subject-line overrides (one-liner copy tweaks)
 
 Want to change a subject string without writing a `Templates(callable=...)` override? Drop an `[email.subjects]` block in `parbaked.toml`:
@@ -552,6 +574,8 @@ user_rejected = "About your {app_name} signup"
 admin_approval_request = "New {app_name} signup: {user_name} <{user_email}>"
 password_reset = "Reset your {app_name} password"
 admin_signin = "Sign in to {app_name} admin"
+email_change_verify = "Confirm your new {app_name} email"
+email_changed_notice = "Your {app_name} email was changed"
 ```
 
 Any subset works — omitted keys keep parbaked's default subject. Each template also has a matching `PARBAKED_EMAIL_SUBJECTS_*` env var that wins over toml (e.g. `PARBAKED_EMAIL_SUBJECTS_USER_VERIFY="..."`).
