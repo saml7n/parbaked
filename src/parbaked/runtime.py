@@ -62,6 +62,53 @@ def _get_active() -> Parbaked:
     return _active
 
 
+class _CliActiveProxy:
+    """Minimal stand-in for :class:`Parbaked` covering the engine-only
+    surface :func:`session_scope` / :func:`get_session` read (#663).
+
+    The CLI and MCP surfaces don't go through ``create_app()`` — they
+    bring up a service-layer engine via
+    :func:`parbaked.cli._db.open_engine` and call into
+    ``approve_user`` / ``reject_user`` / ``delete_user`` directly. Those
+    service functions can fire consumer lifecycle hooks, and a hook
+    body that reaches for ``with session_scope() as s:`` (the #636
+    surface) would otherwise raise ``RuntimeError("no active
+    instance")`` because ``_active`` is unset on the CLI / MCP path.
+
+    :func:`_cli_active_scope` installs one of these as the active
+    instance for the duration of a hook-firing call; on exit the
+    previous ``_active`` is restored, so HTTP tests that share the
+    process aren't affected.
+    """
+
+    __slots__ = ("engine",)
+
+    def __init__(self, engine: Any) -> None:
+        self.engine = engine
+
+
+@contextlib.contextmanager
+def _cli_active_scope(engine: Any):
+    """Temporarily install a :class:`_CliActiveProxy` as the module-level
+    active instance so :func:`session_scope` works inside hooks fired
+    from CLI / MCP commands (#663). Restores the previous value on
+    exit, including on exceptions.
+    """
+    global _active
+    if _active is not None:
+        # A real Parbaked is already installed (HTTP test sharing the
+        # process, or a wrapping command that already set one up).
+        # Leave it alone — that engine is the authoritative one.
+        yield
+        return
+    previous = _active
+    _active = _CliActiveProxy(engine)  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        _active = previous
+
+
 def current_user(
     creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
 ) -> User:

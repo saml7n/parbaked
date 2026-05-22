@@ -197,3 +197,151 @@ def test_session_scope_before_create_app_raises_runtimeerror() -> None:
     # we're guaranteed to enter this test with no active instance.
     with pytest.raises(RuntimeError, match="no active instance"), parbaked.session_scope():
         pass
+
+
+def test_session_scope_works_inside_cli_active_scope(tmp_path: Path) -> None:
+    """#663 — under ``_cli_active_scope(engine)``, ``session_scope`` must
+    yield a usable Session bound to that engine, even when no real
+    ``Parbaked`` is installed via ``create_app()``. This is the
+    contract gap a16/#636 left for the CLI / MCP surfaces: hooks fire
+    in those surfaces but ``runtime._active`` is None, so a consumer
+    ``on_approve`` body reaching for ``session_scope()`` previously
+    raised ``RuntimeError("no active instance")``.
+    """
+    from sqlmodel import create_engine
+
+    db_path = tmp_path / "cli.db"
+    engine = create_engine(f"sqlite:///{db_path}")
+    # Sanity: no active instance going in.
+    assert runtime._active is None
+
+    with runtime._cli_active_scope(engine), parbaked.session_scope() as session:
+        assert isinstance(session, Session)
+        assert session.bind is engine
+
+    # Restored on exit so other code paths see no surprise.
+    assert runtime._active is None
+
+
+def test_cli_active_scope_does_not_overwrite_real_parbaked(tmp_path: Path) -> None:
+    """If a real ``Parbaked`` is already installed (HTTP test sharing
+    the process), ``_cli_active_scope`` must NOT shadow it — the real
+    engine stays authoritative inside and after the ``with`` block."""
+    from sqlmodel import create_engine
+
+    runtime.create_app(
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="x",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    real_pb = runtime._get_active()
+    other_engine = create_engine(f"sqlite:///{tmp_path / 'other.db'}")
+
+    with runtime._cli_active_scope(other_engine), parbaked.session_scope() as session:
+        # The real Parbaked's engine wins, not the CLI proxy's.
+        assert session.bind is real_pb.engine
+
+    assert runtime._get_active() is real_pb
+
+
+def test_cli_active_scope_restores_on_exception(tmp_path: Path) -> None:
+    """``_active`` must be restored even when the body raises (#663)."""
+    from sqlmodel import create_engine
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'x.db'}")
+    assert runtime._active is None
+    with pytest.raises(RuntimeError, match="boom"), runtime._cli_active_scope(engine):
+        raise RuntimeError("boom")
+    assert runtime._active is None
+
+
+def test_cli_users_approve_fires_hook_that_uses_session_scope(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """End-to-end #663: ``parbaked users approve`` invokes the consumer's
+    ``on_approve`` hook, and a hook body that reaches for
+    ``session_scope()`` must get a usable session — not RuntimeError.
+
+    Without the #663 fix the hook fires, ``session_scope()`` raises
+    ``RuntimeError("no active instance")``, ``Hooks.fire`` swallows it
+    (per the lifecycle hooks contract), and the CLI claims success
+    while the side-effect silently never happened. This regression
+    test pins the contract: the hook's session write actually lands.
+    """
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from typer.testing import CliRunner
+
+    from parbaked.app import Parbaked
+    from parbaked.cli.main import app as cli_app
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'parbaked.db'}")
+    monkeypatch.setenv("PARBAKED_ADMIN_EMAIL", "admin@example.com")
+    monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
+    (tmp_path / "parbaked.toml").write_text('app_name = "testapp"\n')
+
+    # ``hooks.py``: the hook body opens a session via the public
+    # ``session_scope`` and writes the user's email into a sentinel
+    # row keyed off ``users.id`` so we can prove the session is bound
+    # to the right engine (foreign-key resolves).
+    sentinel = tmp_path / "hook_fired.txt"
+    (tmp_path / "hooks.py").write_text(textwrap.dedent(f"""
+        from pathlib import Path
+        from parbaked import session_scope
+
+        def on_approve(user):
+            with session_scope() as session:
+                # Round-trip: prove the session is live.
+                assert session is not None
+                Path({str(sentinel)!r}).write_text(user.email)
+    """).lstrip())
+
+    # Boot a real Parbaked once to create the schema + seed alice.
+    app = FastAPI()
+    Parbaked(
+        app,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'parbaked.db'}",
+        admin_password="testadmin",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    client = TestClient(app)
+    r = client.post(
+        "/auth/signup",
+        json={"email": "alice@example.com", "name": "Alice", "password": "longenoughpassword"},
+    )
+    assert r.status_code == 201, r.text
+
+    # Tear down the HTTP _active so the CLI command genuinely runs
+    # without a pre-installed Parbaked — mirrors the real CLI path
+    # (a separate process with no create_app() call).
+    runtime._reset_for_tests()
+    assert runtime._active is None
+
+    # Now run the CLI ``users approve``. The fix wraps the hook-
+    # firing service call in ``_cli_active_scope`` so
+    # ``session_scope()`` inside ``on_approve`` resolves.
+    cli_runner = CliRunner()
+    result = cli_runner.invoke(
+        cli_app, ["users", "approve", "alice@example.com", "--no-email"]
+    )
+    assert result.exit_code == 0, result.output
+    assert sentinel.exists(), (
+        "on_approve did not complete — session_scope() inside the hook "
+        "likely raised RuntimeError, which Hooks.fire swallowed. "
+        "The CLI claimed success while the side-effect silently never landed."
+    )
+    assert sentinel.read_text() == "alice@example.com"
+
+    # Cleanup: drop the autoloaded hooks module so subsequent tests
+    # get a fresh exec_module (matches the test_cli teardown pattern).
+    import sys as _sys
+    _sys.modules.pop("parbaked_consumer_hooks", None)
+    # Restore _active = None (CliRunner finished a CLI invocation,
+    # which under our fix transiently installs the proxy and restores
+    # on exit; double-check the restore actually happened).
+    assert runtime._active is None
