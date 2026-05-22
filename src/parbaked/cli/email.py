@@ -9,7 +9,7 @@ from pathlib import Path
 import typer
 
 from parbaked.cli._console import console, error, info, success
-from parbaked.cli._project import require_in_project
+from parbaked.cli._project import NoDoubleSuggestionGroup, require_in_project
 from parbaked.email._http import HTTPEmailError, post_json
 from parbaked.email.base import EmailMessage
 
@@ -18,6 +18,9 @@ email_app = typer.Typer(
     no_args_is_help=True,
     # ``-h`` mirrors ``--help`` on this group too (#318 partial).
     context_settings={"help_option_names": ["-h", "--help"]},
+    # Suppress the doubled "Did you mean X?" on subgroup-level typos
+    # (#557) — see :class:`parbaked.cli._project.NoDoubleSuggestionGroup`.
+    cls=NoDoubleSuggestionGroup,
 )
 
 

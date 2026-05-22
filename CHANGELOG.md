@@ -37,6 +37,22 @@ promises a CHANGELOG migration recipe for every breaking change.
   unauthenticated signup / forgot-password paths still hold their
   responses constant per the #179 anti-enumeration contract — see
   `SignupResponse.email_sent` docstring.
+- **`parbaked eject --json`** (#551). Mirrors the envelope shape
+  `tool_eject` already returns on the MCP surface —
+  `{"ok": true, "target": "...", "files": [...]}` on success,
+  `{"ok": false, "error": "..."}` on outside-project / refused
+  overwrite. Same CLI ↔ MCP byte-for-byte parity goal `status --json` /
+  `users list --json` / `jobs list --json` already meet. Error
+  envelopes land on STDERR (stdout empty) so
+  `parbaked eject --json | jq` doesn't parse a human banner.
+
+- **`parbaked admin signin --json`** (#555). Mirrors the envelope
+  shape `tool_admin_signin` already returns —
+  `{"ok": true, "url": "...", "valid_minutes": 15}` on success,
+  `{"ok": false, "error": "..."}` on outside-project / missing
+  signing-secret / never-booted DB. Same delegation pattern as
+  `eject --json`: the CLI flag calls into the MCP tool function so
+  the two surfaces can't drift.
 
 ### Changed
 
@@ -94,6 +110,18 @@ promises a CHANGELOG migration recipe for every breaking change.
   spells out the constancy contract and points at
   `POST /auth/me/email`'s `email_delivered: bool` for the honest
   authenticated alternative (#573).
+- **Canonical outside-project error text across CLI + MCP** (#550).
+  Pre-fix `status --json` / `deploy status --json` /
+  `email status --json` emitted the MCP-shape
+  `"not in a parbaked project (no parbaked.toml)"` while
+  `users list --json` / `jobs list --json` /
+  `admin reset-password --json` emitted the CLI-shape
+  `"No parbaked.toml found. Run \`parbaked X\` at your project
+  root."` — two strings for the same condition, depending on which
+  subcommand the agent ran. Both surfaces now route through the
+  shared `parbaked.cli._project.outside_project_envelope` helper so
+  the wording is drift-free by construction. The CLI shape (with the
+  self-referencing remediation hint) is the canonical winner.
 
 ### Security
 
@@ -314,6 +342,28 @@ promises a CHANGELOG migration recipe for every breaking change.
   `parbaked dev --port 5000` still wins when both are set, and a
   non-integer env value exits 1 with a clean message instead of a
   raw `ValueError` traceback.
+- **`parbaked users show <missing> --json` now quotes the email** in
+  the error envelope (#556). Pre-fix the envelope read
+  `"no user with email x@y.com"` while every sibling `users`
+  subcommand (`approve` / `reject` / `issue-reset`) said
+  `"no user with email 'x@y.com'"` via the shared `_find_user`
+  helper. The MCP `tool_users_show` / `tool_users_approve` /
+  `tool_users_reject` / `tool_users_issue_reset` envelopes are
+  updated to the same quoted form too — agents matching on the
+  error substring across both surfaces now see one shape.
+
+- **Typo subcommand error no longer doubles the "Did you mean X?"
+  suggestion** (#557). Pre-fix `parbaked usrers list` produced both
+  typer's `Did you mean 'users', 'secrets'?` AND click's
+  `(Did you mean one of: 'secrets', 'users'?)` — same suggestion,
+  two phrasings, zero extra signal. Same doubling fired on every
+  subgroup-level typo (`parbaked users lst`). Fixed by a custom
+  `TyperGroup` subclass that clears the click-built `possibilities`
+  list after typer's parent has already woven the suggestion into
+  the error message, so click's `format_message` has nothing left
+  to append. Applied at the root app and every subcommand group
+  (users / admin / email / jobs / deploy) so the dedup holds
+  regardless of where in the command tree the typo lands.
 
 ## [1.4.0a9] — 2026-05-22
 

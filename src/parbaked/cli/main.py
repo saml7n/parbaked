@@ -91,12 +91,21 @@ _ensure_utf8_stdout()
 # typer's internal ``None``.
 _HELP_OPTION_NAMES = ["-h", "--help"]
 
+
+# Custom Typer group class that suppresses the doubled "Did you mean
+# X?" suggestion on typo subcommand errors (#557). Lives in
+# ``cli._project`` so every sub-Typer module can share it without
+# circular imports — see :class:`NoDoubleSuggestionGroup` for the
+# full root-cause analysis.
+from parbaked.cli._project import NoDoubleSuggestionGroup  # noqa: E402
+
 app = typer.Typer(
     name="parbaked",
     help="Signup + admin approval + fly.io deploy for indie FastAPI PoCs. Agent-friendly.",
     add_completion=False,
     no_args_is_help=True,
     context_settings={"help_option_names": _HELP_OPTION_NAMES},
+    cls=NoDoubleSuggestionGroup,
 )
 
 
@@ -709,6 +718,9 @@ deploy_app = typer.Typer(
     invoke_without_command=True,
     # ``-h`` mirrors ``--help`` on this group too (#318 partial).
     context_settings={"help_option_names": _HELP_OPTION_NAMES},
+    # Suppress the doubled "Did you mean X?" on subgroup-level typos
+    # (#557) — same shape applied to every subcommand group below.
+    cls=NoDoubleSuggestionGroup,
 )
 
 
@@ -906,6 +918,11 @@ def eject_cmd(
             "(no rmtree)."
         ),
     ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit the same JSON envelope the MCP `tool_eject` returns.",
+    ),
 ) -> None:
     """Produce a self-contained export the operator can take anywhere.
 
@@ -920,7 +937,45 @@ def eject_cmd(
     prior MANIFEST.md sentinel and overwrites in place. Pointing at a
     non-empty arbitrary directory is refused unless you pass
     ``--force`` (#290).
+
+    ``--json`` emits the exact ``{"ok": true, "target": "...",
+    "files": [...]}`` envelope ``tool_eject`` returns — same keys,
+    same value types — so the CLI and MCP surfaces are byte-for-byte
+    interchangeable (#551). On failure ``--json`` writes the
+    ``{"ok": false, "error": "..."}`` envelope to stderr with exit 1
+    (outside-project, refused overwrite, etc.), keeping stdout empty
+    so ``parbaked eject --json | jq`` doesn't parse a human banner by
+    accident. ANSI styling is suppressed in JSON mode.
     """
+    import json as _json
+
+    if as_json:
+        # Delegate to the canonical MCP tool implementation so the CLI
+        # JSON surface and the MCP tool surface stay lockstep — same
+        # keys, same value types, byte-for-byte interchangeable. Use
+        # plain ``print`` rather than ``console.print`` so rich's
+        # terminal-width line-wrapping doesn't break
+        # ``parbaked eject --json | jq`` on narrow terminals / CI.
+        # Same delegation pattern ``status --json`` / ``deploy status
+        # --json`` / ``email status --json`` already follow.
+        from parbaked.mcp.server import tool_eject as _tool_eject
+
+        # ``tool_eject`` honours the same default (``parbaked-export``)
+        # but resolves relative paths against cwd internally — pass
+        # the raw ``output`` string so the containment check there
+        # treats the path identically to a fresh MCP call.
+        payload = _tool_eject(target_dir=str(output), force=force)
+        if not payload.get("ok"):
+            # Error envelope (``{"ok": false, "error": "..."}``) —
+            # same shape ``tool_eject`` returns on outside-project /
+            # refused overwrite. Mirrored to stderr per the precedent
+            # set by ``users show --json`` (#380) and ``status --json``
+            # (#383): error payload to stderr, stdout empty, exit 1.
+            print(_json.dumps(payload), file=sys.stderr)
+            raise typer.Exit(1)
+        print(_json.dumps(payload, indent=2))
+        return
+
     from parbaked.cli._project import require_in_project
     from parbaked.config import ParbakedConfig
     from parbaked.eject import eject as _eject

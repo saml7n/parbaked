@@ -422,6 +422,70 @@ def test_admin_signin_cli_errors_when_no_secret_configured(
     assert "secret" in result.output.lower()
 
 
+def test_admin_signin_cli_json_success_envelope_matches_mcp(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``parbaked admin signin --json`` emits the same envelope shape
+    the MCP ``tool_admin_signin`` returns on success:
+    ``{"ok": true, "url": "...", "valid_minutes": 15}`` — same keys,
+    same value types, byte-for-byte interchangeable with the MCP
+    surface (#555).
+
+    Locks the CLI/MCP parity goal so a future refactor that diverges
+    the envelope shape fails this test before it ships."""
+    import json
+    import os
+    import re
+
+    from typer.testing import CliRunner
+
+    from parbaked.cli.main import app as cli_app
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "x"\n')
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_"):
+            monkeypatch.delenv(k, raising=False)
+
+    # Boot a real app so the CLI's load_config() picks up the same
+    # secrets the MCP tool would — identical to
+    # ``test_admin_signin_cli_prints_a_working_url`` above.
+    config = ParbakedConfig(
+        admin_email="ops@example.com",
+        app_url="http://testserver",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+    )
+    app = FastAPI()
+    Parbaked(
+        app,
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="x",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
+    monkeypatch.setenv("PARBAKED_ADMIN_EMAIL", "ops@example.com")
+
+    runner = CliRunner()
+    result = runner.invoke(cli_app, ["admin", "signin", "--json"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["ok"] is True
+    assert isinstance(payload["url"], str)
+    assert re.match(
+        r"http://[^/]+/auth/admin/signin/[A-Za-z0-9._-]+", payload["url"]
+    )
+    assert isinstance(payload["valid_minutes"], int)
+    assert payload["valid_minutes"] > 0
+
+
 # -------------------- audit-event accuracy (#206 item 4) --------------------
 
 

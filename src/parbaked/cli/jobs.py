@@ -29,7 +29,7 @@ from sqlmodel import select
 
 from parbaked.cli._console import console, error, info
 from parbaked.cli._db import open_engine, open_session
-from parbaked.cli._project import require_in_project
+from parbaked.cli._project import NoDoubleSuggestionGroup, require_in_project
 from parbaked.queue import (
     JobRecord,
     _record_to_dict,
@@ -53,6 +53,9 @@ jobs_app = typer.Typer(
     # ``-h`` mirrors ``--help`` on this group too — convention across
     # every other parbaked subcommand group.
     context_settings={"help_option_names": ["-h", "--help"]},
+    # Suppress the doubled "Did you mean X?" on subgroup-level typos
+    # (#557) — see :class:`parbaked.cli._project.NoDoubleSuggestionGroup`.
+    cls=NoDoubleSuggestionGroup,
 )
 
 
