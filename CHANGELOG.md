@@ -15,6 +15,23 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+### Fixed
+
+## [1.4.0a23] — 2026-05-23
+
+Twenty-third alpha. Bundles all 4 a22 FULL-SUITE findings via the pipelining batch-merge:
+
+- **#735 STABLE-BLOCKER (security-relevant, NEW family)** — `parbaked dev --host ''` no longer silently binds to ALL interfaces; empty/whitespace/control-char hosts rejected with friendly `✗ ...` + exit 2.
+- **#734 STABLE-BLOCKER (NEW family)** — invalid `PARBAKED_*` env vars return the standard envelope instead of raw pydantic/sqlalchemy tracebacks. Cross-cutting fix at the config-load layer.
+- **#737 MED (NEW family)** — WebSocket upgrades to any path close cleanly with code 1008 instead of crashing the static-files mount with a 500 + bypassing the rate-limit. `SPAStaticFiles.__call__` short-circuits non-HTTP scopes.
+- **#736 MED** — `parbaked new` rejects NUL/control chars in `name` + `--parent` and wraps `--parent` filesystem errors in the friendly `✗ ...` envelope. CLI/MCP parity with #693.
+
+Trajectory: a22 (1 SEC + 3 MED) → a23. 8 of 11 phases CLEAN on a22; all 4 a23 findings are NEW-family axes (envelope discipline at config layer, host-flag validation parity, scope/transport-layer confusion). After this lands, TESTER runs FULL 11-phase suite again.
+
+### Added
+
+### Security
+
 - **#735 STABLE-BLOCKER — `parbaked dev --host ''` (and
   `PARBAKED_DEV_HOST=''`) no longer silently binds to ALL interfaces.**
   Pre-fix, the empty-string host bypassed the safe `127.0.0.1`
