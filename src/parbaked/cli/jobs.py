@@ -117,7 +117,7 @@ def list_jobs(
             raise typer.Exit(1)
         error(msg)
         raise typer.Exit(1)
-    session = next(open_session())
+    session = next(open_session(as_json=as_json))
     try:
         query = select(JobRecord)
         if status is not None:
@@ -258,7 +258,7 @@ def retry_job(
     was idempotent rather than effective.
     """
     require_in_project("jobs retry", as_json=as_json)
-    engine = open_engine()
+    engine = open_engine(as_json=as_json)
     try:
         envelope = _retry_job(id, engine)
     except OperationalError as exc:
@@ -308,7 +308,7 @@ def cancel_job(
     later if you don't want them in the audit trail forever.
     """
     require_in_project("jobs cancel", as_json=as_json)
-    engine = open_engine()
+    engine = open_engine(as_json=as_json)
     try:
         envelope = _cancel_job(id, engine)
     except OperationalError as exc:
@@ -397,7 +397,7 @@ def purge_jobs(
     else:
         statuses = None  # purge_jobs picks its own default
 
-    engine = open_engine()
+    engine = open_engine(as_json=as_json)
     try:
         envelope = _purge_jobs(
             engine,

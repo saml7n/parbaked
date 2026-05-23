@@ -121,7 +121,7 @@ def list_users(
     require_in_project("users list", as_json=as_json)
     from parbaked.operations.users import list_users as _list_users
 
-    session = next(open_session())
+    session = next(open_session(as_json=as_json))
     # Translate the "users table doesn't exist yet" SQLAlchemy error
     # into the standard friendly hint — see :func:`_translate_no_such_table`
     # for the rationale (#500). Extended to every ``users`` subcommand
@@ -236,7 +236,7 @@ def show_user(
     # #498: guard before any DB work so an outside-project invocation
     # doesn't leak a 0-byte ``parbaked.db`` into cwd.
     require_in_project("users show", as_json=as_json)
-    session = next(open_session())
+    session = next(open_session(as_json=as_json))
     # In --json mode we must NOT let _find_user's rich ✗-prefixed
     # stderr leak — replace the human error with a JSON object on
     # stderr and exit 1, matching ``tool_users_show``'s error envelope
@@ -341,7 +341,7 @@ def approve(
     require_in_project("users approve", as_json=as_json)
     from parbaked.cli.ops import resolved_localhost_base_url
 
-    config = load_config()
+    config = load_config(as_json=as_json)
     # CLI-issued welcome email URL must match what a sibling
     # ``parbaked dev`` is bound to (#491). In-process emails get this
     # for free — the auth/admin route handlers thread the live
@@ -374,7 +374,7 @@ def approve(
     # ``config`` reused across requests.
     config.app_url = resolved_localhost_base_url(config)
     transport = make_email_transport(config)
-    session = next(open_session())
+    session = next(open_session(as_json=as_json))
     user = _find_user(session, email, as_json=as_json)
 
     # ``--no-email`` swaps in a do-nothing transport; otherwise we wrap the
@@ -471,8 +471,8 @@ def issue_reset(
         resolved_localhost_base_url,
     )
 
-    config = load_config()
-    session = next(open_session())
+    config = load_config(as_json=as_json)
+    session = next(open_session(as_json=as_json))
     user = _find_user(session, email, as_json=as_json)
 
     # #662: ``create_password_reset_token`` raises ``RuntimeError`` when
@@ -574,7 +574,7 @@ def reject(
     require_in_project("users reject", as_json=as_json)
     from parbaked.cli.ops import resolved_localhost_base_url
 
-    config = load_config()
+    config = load_config(as_json=as_json)
     # Same dev-port-aware app_url override the ``approve`` command
     # applies (#491). The rejection email is the other CLI-issued
     # transactional mail that the tester's report flagged could
@@ -588,7 +588,7 @@ def reject(
     # symmetrically; bug-prone to apply on approve only.
     config.app_url = resolved_localhost_base_url(config)
     transport = make_email_transport(config)
-    session = next(open_session())
+    session = next(open_session(as_json=as_json))
     user = _find_user(session, email, as_json=as_json)
 
     recorder = _RecordingEmail(_NullEmail() if no_email else transport)

@@ -1035,6 +1035,15 @@ def status(
         # rather than ``console.print`` so rich's terminal-width
         # line-wrapping doesn't insert newlines mid-string and break
         # ``parbaked status --json | jq`` on narrow terminals / CI.
+        #
+        # Pre-validate via ``load_config(as_json=True)`` so an invalid
+        # ``PARBAKED_*`` env var surfaces as the standard ``{"ok": false,
+        # "error": "..."}`` envelope on stdout rather than a raw pydantic
+        # / sqlalchemy traceback leaking through ``tool_status``'s own
+        # ``load_config()`` call (#734).
+        from parbaked.cli._db import load_config as _load_config_for_json
+
+        _load_config_for_json(as_json=True)
         from parbaked.mcp.server import tool_status as _tool_status
 
         payload = _tool_status()
@@ -1056,7 +1065,7 @@ def status(
 
     from parbaked.cli._db import load_config
 
-    config = load_config()
+    config = load_config(as_json=as_json)
 
     # ``markup=False`` because user-supplied values (database URLs with
     # square-bracketed IPv6 hosts, app names containing brackets, etc.)

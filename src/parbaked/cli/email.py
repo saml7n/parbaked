@@ -195,6 +195,15 @@ def status(
         # terminal-width line-wrapping doesn't insert newlines mid-
         # string and break ``parbaked email status --json | jq`` on
         # narrow terminals / CI.
+        #
+        # Pre-validate via ``load_config(as_json=True)`` so an invalid
+        # ``PARBAKED_*`` env var surfaces as the standard ``{"ok": false,
+        # "error": "..."}`` envelope on stdout rather than a raw pydantic
+        # / sqlalchemy traceback leaking through the MCP tool's own
+        # ``load_config()`` call (#734).
+        from parbaked.cli._db import load_config as _load_config_for_json
+
+        _load_config_for_json(as_json=True)
         from parbaked.mcp.server import (
             tool_email_setup_status as _tool_email_setup_status,
         )
@@ -218,7 +227,7 @@ def status(
     from parbaked.cli._db import load_config
     from parbaked.operations.email_status import get_email_status
 
-    config = load_config()
+    config = load_config(as_json=as_json)
 
     status = get_email_status(config)
 
