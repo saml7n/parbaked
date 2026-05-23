@@ -74,6 +74,23 @@ promises a CHANGELOG migration recipe for every breaking change.
   translation so direct `uvicorn parbaked.runtime:create_app
   --factory` invocations also surface cleanly. Sibling-family
   completion of #734.
+- **#750 LOW — `parbaked dev --host 0.0.0.0` banner now warns about
+  LAN exposure.** Pre-fix, the banner showed `Admin pass: <cleartext>`
+  without flagging that the admin UI was reachable from the LAN.
+  Now `host in {0.0.0.0, ::}` triggers a one-line warning above
+  the password line.
+- **#751 LOW — `PARBAKED_APP_URL` is now validated as a URL.** Pre-
+  fix, arbitrary junk (`'not a url'`, whitespace) was accepted and
+  silently corrupted magic-link emails. Now the config field is
+  pinned to `pydantic.HttpUrl` (or equivalent validator) and bad
+  values surface via the #734 envelope.
+- **#752 LOW — `parbaked completions <invalid-shell>` exits 2 instead
+  of 1.** Matches the rest of the CLI's argv-error convention.
+- **#753 LOW — `parbaked new --parent <bad>` distinguishes ENOENT /
+  EACCES / EROFS in the friendly error.** Pre-fix, the #736 OSError
+  wrap surfaced misleading "Read-only file system" for non-existent
+  parents. Now ENOENT → "does not exist", EACCES → "not writable",
+  EROFS → "read-only filesystem".
 
 ## [1.4.0a23] — 2026-05-23
 

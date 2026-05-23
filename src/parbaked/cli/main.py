@@ -666,6 +666,52 @@ def new(
         error(f"Starter templates not found at {src}. parbaked install is broken?")
         raise typer.Exit(1)
 
+    # #753: pre-flight stat on ``--parent`` so we can distinguish
+    # the three common failure modes (ENOENT / EACCES / EROFS) BEFORE
+    # ``mkdir(parents=True)`` falls into the #736 catch and surfaces
+    # the wrong message. The triggering bug: ``parbaked new myapp
+    # --parent /does/not/exist`` ran mkdir, hit EROFS on macOS's
+    # read-only ``/`` (because parents=True walked up and hit the
+    # root), and the operator saw "Read-only file system" — a
+    # completely misleading hint when the real fix is "the parent
+    # directory you named doesn't exist". Distinguish the three by
+    # stat-ing the resolved parent path first; the existing #736
+    # OSError catch on mkdir below stays as the catch-all for
+    # everything else (mid-path EACCES, ENOSPC, EMLINK, …).
+    #
+    # ``parent_path`` is what the user typed (``parent_path = Path(parent)``
+    # above). We stat the raw form so the error message echoes the
+    # operator's literal ``--parent`` value rather than the
+    # ``.resolve()``-normalised one — easier to act on at a glance.
+    import errno as _errno
+
+    if parent_path != Path("."):
+        # Skip the stat when ``--parent`` defaults to ``.`` (the cwd
+        # always exists and is writable in any realistic invocation;
+        # stat-ing it just adds a syscall to the common path). Any
+        # explicit ``--parent`` value flows through the distinguisher.
+        try:
+            parent_path.stat()
+        except FileNotFoundError as exc:
+            error(f"--parent {parent!r} does not exist")
+            raise typer.Exit(1) from exc
+        except PermissionError as exc:
+            error(f"--parent {parent!r} is not writable (permission denied)")
+            raise typer.Exit(1) from exc
+        except OSError as exc:
+            # EROFS / ENOTDIR / ELOOP / etc. — surface the platform
+            # strerror but lead with the friendly ``--parent ...``
+            # prefix so the operator knows which arg the OS is
+            # complaining about. EROFS in particular is the one the
+            # #753 brief calls out by name; the others share the
+            # same envelope.
+            if exc.errno == _errno.EROFS:
+                error(f"--parent {parent!r} is on a read-only filesystem")
+            else:
+                reason = exc.strerror or str(exc)
+                error(f"--parent {parent!r}: {reason}")
+            raise typer.Exit(1) from exc
+
     # No rmtree (#402). The per-file render in ``scaffold_project``
     # below overwrites scaffold-owned files in place and never touches
     # anything outside the template manifest, so user-added files
@@ -679,7 +725,11 @@ def new(
     # instead of a Rich-formatted ``PermissionError`` / ``OSError``
     # traceback. ``PermissionError`` / ``IsADirectoryError`` /
     # ``FileNotFoundError`` are all ``OSError`` subclasses — one catch
-    # covers them.
+    # covers them. The #753 distinguisher above already classifies the
+    # common ``--parent``-pointing-at-bad-path cases; this catch
+    # handles everything that slips past (mid-path failure during the
+    # mkdir walk, target ``name`` colliding with a regular file
+    # somewhere along the path, …).
     try:
         target.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
