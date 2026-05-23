@@ -509,7 +509,14 @@ def build_auth_router(
         )
 
     # ----- verify email ---------------------------------------------
+    # #730: same per-IP rate-limit as ``/auth/reset/{token}`` (#566). The
+    # decorator caps token-click GET sprays so an attacker can't burn
+    # audit-log lines / DB lookups / future timing-oracle surfaces by
+    # rotating garbage tokens. Re-uses ``ratelimit_reset_token`` for v1.4.0
+    # — a dedicated ``ratelimit_token_click`` knob is a post-stable knob
+    # we may add if the two families need to diverge.
     @router.get("/verify/{token}", response_class=HTMLResponse)
+    @_limit(config.ratelimit_reset_token)
     def verify(
         request: Request,
         token: str,
@@ -626,7 +633,10 @@ def build_auth_router(
         )
 
     # ----- approve ---------------------------------------------------
+    # #730: per-IP rate-limit on the approval click path — see ``verify``
+    # above for the rationale.
     @router.get("/approve/{token}", response_class=HTMLResponse)
+    @_limit(config.ratelimit_reset_token)
     def approve(
         request: Request,
         token: str,
@@ -664,7 +674,10 @@ def build_auth_router(
         return _ok_page("Approved", f"{user.email} can now sign in.")
 
     # ----- reject ----------------------------------------------------
+    # #730: per-IP rate-limit on the reject click path — see ``verify``
+    # above for the rationale.
     @router.get("/reject/{token}", response_class=HTMLResponse)
+    @_limit(config.ratelimit_reset_token)
     def reject(
         request: Request,
         token: str,
@@ -979,7 +992,10 @@ def build_auth_router(
         return ChangeEmailResponse(new_email=body.new_email, email_delivered=delivered)
 
     # ----- verify email-change (#275) ------------------------------
+    # #730: per-IP rate-limit on the email-change confirm click path —
+    # see ``verify`` above for the rationale.
     @router.get("/me/email/verify/{token}", response_class=HTMLResponse)
+    @_limit(config.ratelimit_reset_token)
     def verify_email_change(
         request: Request,
         token: str,

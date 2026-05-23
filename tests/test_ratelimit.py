@@ -414,3 +414,103 @@ def test_trailing_slash_alias_combined_budget_matches_documented_limit() -> None
     # Exactly 5 requests should have passed slowapi — anything more means
     # the buckets weren't deduped.
     assert len(non_429) == 5, statuses
+
+
+# --- #730: 5 sibling token-click GETs now share the #566 rate-limit -----
+#
+# Pre-fix only ``/auth/reset/{token}`` carried the per-IP decorator added
+# in #566. The 5 sibling token-click GET routes (``/auth/verify/{token}``,
+# ``/auth/approve/{token}``, ``/auth/reject/{token}``,
+# ``/auth/admin/signin/{token}``, ``/auth/me/email/verify/{token}``) all
+# accepted 250+ rotating-garbage requests with zero 429s — exposing
+# audit-log spam, DB-lookup amplification, and timing-oracle surface.
+# Option A close: same ``@_limit(config.ratelimit_reset_token)`` decorator
+# applied to every sibling. Each test below mirrors
+# ``test_reset_token_get_form_also_rate_limited`` exactly — tight 2/minute
+# bucket, hit the route 3 times with garbage tokens, assert the 3rd is
+# 429. Per-route to make any future regression point at the offending
+# endpoint directly.
+
+
+def test_verify_token_endpoint_rate_limited() -> None:
+    """#730: ``GET /auth/verify/{token}`` MUST share the #566 per-IP
+    rate-limit. Pre-fix it sat under the wide global 100/minute and
+    accepted 250 rotating-garbage requests with zero 429s."""
+    client = _tight_client(ratelimit_reset_token="2/minute")
+    r1 = client.get("/auth/verify/not-a-real-token-1")
+    r2 = client.get("/auth/verify/not-a-real-token-2")
+    r3 = client.get("/auth/verify/not-a-real-token-3")
+    # First 2 fall through to the route handler (400 opaque page); the
+    # 3rd must be intercepted by slowapi.
+    assert r1.status_code != 429, r1.status_code
+    assert r2.status_code != 429, r2.status_code
+    assert r3.status_code == 429, r3.status_code
+
+
+def test_approve_token_endpoint_rate_limited() -> None:
+    """#730: ``GET /auth/approve/{token}`` MUST share the #566 per-IP
+    rate-limit."""
+    client = _tight_client(ratelimit_reset_token="2/minute")
+    r1 = client.get("/auth/approve/not-a-real-token-1")
+    r2 = client.get("/auth/approve/not-a-real-token-2")
+    r3 = client.get("/auth/approve/not-a-real-token-3")
+    assert r1.status_code != 429, r1.status_code
+    assert r2.status_code != 429, r2.status_code
+    assert r3.status_code == 429, r3.status_code
+
+
+def test_reject_token_endpoint_rate_limited() -> None:
+    """#730: ``GET /auth/reject/{token}`` MUST share the #566 per-IP
+    rate-limit."""
+    client = _tight_client(ratelimit_reset_token="2/minute")
+    r1 = client.get("/auth/reject/not-a-real-token-1")
+    r2 = client.get("/auth/reject/not-a-real-token-2")
+    r3 = client.get("/auth/reject/not-a-real-token-3")
+    assert r1.status_code != 429, r1.status_code
+    assert r2.status_code != 429, r2.status_code
+    assert r3.status_code == 429, r3.status_code
+
+
+def test_me_email_verify_token_endpoint_rate_limited() -> None:
+    """#730: ``GET /auth/me/email/verify/{token}`` MUST share the #566
+    per-IP rate-limit."""
+    client = _tight_client(ratelimit_reset_token="2/minute")
+    r1 = client.get("/auth/me/email/verify/not-a-real-token-1")
+    r2 = client.get("/auth/me/email/verify/not-a-real-token-2")
+    r3 = client.get("/auth/me/email/verify/not-a-real-token-3")
+    assert r1.status_code != 429, r1.status_code
+    assert r2.status_code != 429, r2.status_code
+    assert r3.status_code == 429, r3.status_code
+
+
+def test_admin_signin_token_endpoint_rate_limited(tmp_path) -> None:
+    """#730: ``GET /auth/admin/signin/{token}`` MUST share the #566 per-IP
+    rate-limit. Uses the full ``Parbaked`` harness because the admin
+    router is wired by it (not by ``build_auth_router`` directly)."""
+    from parbaked.app import Parbaked
+
+    config = ParbakedConfig(
+        app_name="Test",
+        app_url="http://testserver",
+        admin_email="ops@example.com",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+        ratelimit_reset_token="2/minute",
+    )
+    app = FastAPI()
+    Parbaked(
+        app,
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="x" * 16,
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    client = TestClient(app)
+    r1 = client.get("/auth/admin/signin/not-a-real-token-1", follow_redirects=False)
+    r2 = client.get("/auth/admin/signin/not-a-real-token-2", follow_redirects=False)
+    r3 = client.get("/auth/admin/signin/not-a-real-token-3", follow_redirects=False)
+    assert r1.status_code != 429, r1.status_code
+    assert r2.status_code != 429, r2.status_code
+    assert r3.status_code == 429, r3.status_code

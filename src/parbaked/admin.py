@@ -867,7 +867,14 @@ def build_admin_router(
         log_event("admin.login.success", ip=ip, success=True)
         return response
 
+    # #730: per-IP rate-limit on the admin magic-link click path. Same
+    # ``ratelimit_reset_token`` knob as the 4 user-side token-click GETs
+    # in ``auth/router.py`` so all five sibling endpoints share the
+    # #566 precedent. Pre-fix the admin signin click landed under the
+    # wide global 100/minute, leaving an attacker free to spray rotating
+    # garbage tokens against this route.
     @router.get("/signin/{token}")
+    @_limit(config.ratelimit_reset_token)
     def signin(
         request: Request,
         token: str,
