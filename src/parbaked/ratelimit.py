@@ -111,6 +111,19 @@ def install_rate_limiting(app: FastAPI, config: ParbakedConfig) -> Limiter:
     (the proxy's IP) and ``ratelimit_signup`` becomes a global cap rather
     than per-client (#131).
 
+    Safety contract — uvicorn must NOT pre-mutate ``request.client.host``
+    (#722). uvicorn's ``ProxyHeadersMiddleware`` defaults to
+    ``proxy_headers=True`` with ``forwarded_allow_ips="127.0.0.1"``; on any
+    loopback peer (``parbaked dev``, ``nginx → 127.0.0.1:8000 → uvicorn``)
+    it rewrites ``request.client.host`` from ``X-Forwarded-For`` BEFORE
+    this ``key_func`` runs. Default-mode parbaked then falls back to that
+    already-spoofed value and an attacker rotates XFF to get a fresh
+    rate-limit bucket per request — a brute-force-protection bypass on
+    every limited auth route. ``parbaked dev`` and the deploy-gen Dockerfile
+    CMD both pass ``--no-proxy-headers`` to disable uvicorn's rewrite, so
+    this ``key_func``'s ``trust_proxy_headers`` gating is the only XFF-
+    trust decision in the chain.
+
     Also installs a tiny middleware that adds an ``x-ratelimit-policy``
     header (e.g. ``"20/hour"``) alongside slowapi's ``x-ratelimit-limit``
     on every rate-limited response, so the count is interpretable without
@@ -122,6 +135,11 @@ def install_rate_limiting(app: FastAPI, config: ParbakedConfig) -> Limiter:
             # Fall back to the proxy's IP rather than None — slowapi keys must
             # be strings. An anonymous "unknown" bucket is still safer than
             # crashing the limiter or letting un-IP'd requests bypass it.
+            # ``client_ip`` consults ``X-Forwarded-For`` iff
+            # ``config.trust_proxy_headers`` is True; otherwise it returns
+            # the raw socket peer (``request.client.host``), which is the
+            # uvicorn-untouched value as long as ``--no-proxy-headers`` is
+            # set at spawn time (see docstring, #722).
             return client_ip(request, config) or "unknown"
 
         limiter = Limiter(

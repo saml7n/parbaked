@@ -115,6 +115,24 @@ def test_generated_dockerfile_uses_kernel_runtime() -> None:
     assert "main:app" not in body
 
 
+def test_generated_dockerfile_passes_no_proxy_headers(tmp_path: Path) -> None:
+    """#722: the CMD line MUST include ``--no-proxy-headers`` so
+    uvicorn's ProxyHeadersMiddleware doesn't pre-mutate
+    ``request.client.host`` from a request-supplied ``X-Forwarded-For``.
+    parbaked owns the trust decision via ``trust_proxy_headers`` (the
+    deploy generator sets ``PARBAKED_TRUST_PROXY_HEADERS=true`` in
+    fly.toml's ``[env]``, and ``_clientip.client_ip`` then reads XFF
+    directly). Letting uvicorn rewrite the scope opens a rate-limit
+    bucket bypass on any deploy whose immediate uvicorn peer is loopback
+    (``nginx → 127.0.0.1:8000 → uvicorn``)."""
+    cfg = ParbakedConfig(app_name="testapp")
+    dockerfile, _ = generate(tmp_path / "build", cfg)
+    body = dockerfile.read_text()
+    assert "--no-proxy-headers" in body, (
+        f"--no-proxy-headers missing from Dockerfile CMD:\n{body}"
+    )
+
+
 # -------------------- v1.3 #158: reproducible Docker builds --------------------
 
 
@@ -203,6 +221,27 @@ def test_multistage_dockerfile_uses_uv_image_and_lockfile(tmp_path: Path) -> Non
     assert "pip install --no-cache-dir uv" not in body
     # #247: `--frozen` must NOT regress onto `uv pip install`
     assert "uv pip install --system --no-cache --frozen" not in body
+
+
+def test_multistage_dockerfile_passes_no_proxy_headers() -> None:
+    """#722 companion to the single-stage test: the multistage (frontend)
+    Dockerfile CMD also passes ``--no-proxy-headers`` so the deploy is
+    consistent across the with/without-frontend templates."""
+    from parbaked.cli.deploy_gen import _render_multistage_dockerfile
+    from parbaked.config import FrontendConfig
+
+    cfg = ParbakedConfig(
+        app_name="testapp",
+        frontend=FrontendConfig(
+            source_dir="web",
+            build_command="npm ci && npm run build",
+            dist_subpath="dist",
+        ),
+    )
+    body = _render_multistage_dockerfile(cfg)
+    assert "--no-proxy-headers" in body, (
+        f"--no-proxy-headers missing from multistage Dockerfile:\n{body}"
+    )
 
 
 def test_generated_fly_toml_substitutes_app_name() -> None:

@@ -22,4 +22,11 @@ EXPOSE 8000
 # auth/admin/health routers itself. No main.py needed. ``uv sync``
 # installs into ``.venv`` (no --system flag exists on sync), so invoke
 # uvicorn from that venv rather than expecting a system install.
-CMD [".venv/bin/uvicorn", "parbaked.runtime:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+#
+# ``--no-proxy-headers`` (#722): parbaked owns the X-Forwarded-For
+# trust decision via ``ParbakedConfig.trust_proxy_headers`` — letting
+# uvicorn pre-mutate ``request.client.host`` opens a rate-limit-bucket
+# bypass on any deploy whose immediate peer is loopback (``nginx →
+# 127.0.0.1:8000``). ``parbaked deploy`` sets PARBAKED_TRUST_PROXY_HEADERS
+# in fly.toml; parbaked reads XFF itself when that's true.
+CMD [".venv/bin/uvicorn", "parbaked.runtime:create_app", "--factory", "--no-proxy-headers", "--host", "0.0.0.0", "--port", "8000"]

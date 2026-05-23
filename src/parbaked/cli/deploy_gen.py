@@ -110,7 +110,11 @@ EXPOSE 8000
 
 # ``uv sync`` installs into ``.venv`` (no --system flag exists on sync);
 # invoke uvicorn from that venv rather than expecting a system install.
-CMD [".venv/bin/uvicorn", "parbaked.runtime:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+# ``--no-proxy-headers`` (#722) keeps the X-Forwarded-For trust decision
+# inside parbaked (``trust_proxy_headers``) rather than letting uvicorn
+# pre-mutate ``request.client.host`` — uvicorn's loopback-peer default
+# otherwise lets a request-supplied XFF buy a fresh rate-limit bucket.
+CMD [".venv/bin/uvicorn", "parbaked.runtime:create_app", "--factory", "--no-proxy-headers", "--host", "0.0.0.0", "--port", "8000"]
 """
 
 
