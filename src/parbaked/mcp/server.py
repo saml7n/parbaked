@@ -1755,6 +1755,12 @@ def tool_jobs_retry(id: int) -> dict[str, Any]:
                 ),
             }
         raise
+    except (OverflowError, ValueError):
+        # #725: an out-of-range id (huge int) overflows SQLite's INTEGER
+        # binding. Surface the standard envelope instead of leaking the
+        # raw traceback. Mirrors the #718 CLI fix on the MCP side; same
+        # envelope-discipline family as #661 / #676.
+        return {"ok": False, "error": f"job id {id} is out of range"}
     except (InvalidRequestError, TypeError, AttributeError) as exc:
         # Defence-in-depth in case a non-int slips past the typeguard
         # (e.g. a subclass that satisfies ``isinstance(int)`` but breaks
@@ -1798,6 +1804,11 @@ def tool_jobs_cancel(id: int) -> dict[str, Any]:
                 ),
             }
         raise
+    except (OverflowError, ValueError):
+        # #725: huge-int id overflows SQLite INTEGER binding. Same
+        # envelope-discipline family as #661 / #676; mirrors the #718
+        # CLI fix on the MCP side.
+        return {"ok": False, "error": f"job id {id} is out of range"}
     except (InvalidRequestError, TypeError, AttributeError) as exc:
         # Defence-in-depth — same rationale as ``tool_jobs_retry``.
         return {"ok": False, "error": f"jobs cancel failed: {exc}"}
@@ -1844,8 +1855,14 @@ def tool_jobs_purge(
 
     try:
         older_than_seconds = parse_older_than(older_than)
-    except ValueError as exc:
-        return {"ok": False, "error": str(exc)}
+    except (OverflowError, ValueError) as exc:
+        # #725: a huge ``older_than`` value parses fine in Python
+        # (arbitrary-precision ints) but overflows ``timedelta`` later.
+        # Mirrors the #718 CLI fix on the MCP side.
+        return {
+            "ok": False,
+            "error": str(exc) or "older_than out of range; use <= 36500d (100 years)",
+        }
 
     if status is not None:
         raw_statuses = {s.strip() for s in status.split(",") if s.strip()}
@@ -1875,6 +1892,14 @@ def tool_jobs_purge(
                 ),
             }
         raise
+    except (OverflowError, ValueError):
+        # #725: huge ``older_than`` overflows ``timedelta(seconds=...)``
+        # inside ``purge_jobs``. Surface the standard envelope instead
+        # of the raw traceback. Mirrors the #718 CLI fix on the MCP side.
+        return {
+            "ok": False,
+            "error": "older_than out of range; use <= 36500d (100 years)",
+        }
     except (InvalidRequestError, TypeError, AttributeError) as exc:
         # Defence-in-depth — same rationale as ``tool_jobs_retry``.
         return {"ok": False, "error": f"jobs purge failed: {exc}"}
