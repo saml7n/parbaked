@@ -15,6 +15,23 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+- **#726 SECURITY/HIGH — Fly deploys no longer trust X-Forwarded-For.**
+  The #722 fix closed the uvicorn-layer XFF rewrite via
+  `--no-proxy-headers`, but the deploy template hardcoded
+  `PARBAKED_TRUST_PROXY_HEADERS=true` in the generated `fly.toml`,
+  which made parbaked's own `_clientip.client_ip()` read the
+  attacker-controlled `X-Forwarded-For` header directly at the
+  application layer. The justification ("fly.io strips inbound XFF")
+  was empirically false — Fly's edge appends to XFF rather than
+  stripping it. The generated `fly.toml` no longer sets
+  `PARBAKED_TRUST_PROXY_HEADERS`, so the safe-default
+  `trust_proxy_headers=False` applies on Fly and the rate-limiter
+  buckets on the Fly edge IP (closing the brute-force bypass).
+  Per-real-client granularity behind a single trusted proxy will
+  return in v1.5 via a rightmost-XFF + trusted-hop-count model
+  (option B in #726). Existing #722 tests + `--no-proxy-headers`
+  behaviour unchanged.
+
 ### Fixed
 
 - **#725 MED** — `tool_jobs_retry`, `tool_jobs_cancel`, `tool_jobs_purge`
