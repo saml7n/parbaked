@@ -77,6 +77,20 @@ promises a CHANGELOG migration recipe for every breaking change.
   the `Path(...)` constructor on POSIX. The new pre-check rejects any
   control char (`\x00`-`\x1f` or `\x7f`) with the standard envelope
   before the `Path()` call.
+- **`HEAD /health/` returns 200 instead of 404** (#685). Verb-asymmetry
+  carry-over from #666 + #564. #564 added HEAD to the canonical
+  `/health` route so load-balancer HEAD probes (fly machine
+  `health_check.method = "HEAD"`, Cloudflare, Pingdom, UptimeRobot)
+  don't fail-route the deployment. #666 generalised the framework-level
+  trailing-slash alias pass from POST-only to {GET, POST} so
+  `GET /health/` joined the canonical, but the method filter
+  `_ALIAS_METHODS` didn't include HEAD. Net effect: `GET /health/`
+  returned 200 while `HEAD /health/` returned 404 — the standard LB
+  verb on the standard LB path-shape. #685 adds HEAD to
+  `_ALIAS_METHODS`. The walker's `methods & _ALIAS_METHODS`
+  intersection means HEAD aliases only register for routes that
+  declare HEAD canonically (POST-only routes stay HEAD-free, matching
+  their canonical behaviour). Same alias-pass family as #618 / #666.
 
 ## [1.4.0a18] — 2026-05-23
 
