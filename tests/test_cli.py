@@ -3435,6 +3435,81 @@ def test_jobs_purge_json_error_envelope_lands_on_stderr(
     assert "error" in payload
 
 
+# -------------------- #718: jobs CLI huge-int overflow envelope --------------------
+#
+# A `<huge-int>` job id (or `--older-than <huge>m`) used to leak a raw
+# OverflowError traceback out of SQLite's INTEGER binding (or
+# ``timedelta(seconds=...)``). Surface the standard envelope instead —
+# same family as #662 / #643.
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["jobs", "retry", "99999999999999999999", "--json"],
+        ["jobs", "cancel", "99999999999999999999", "--json"],
+    ],
+    ids=["retry", "cancel"],
+)
+def test_jobs_mutator_huge_id_json_envelope(
+    project_dir: Path, argv: list[str],
+) -> None:
+    """#718: a huge-int id under --json emits the standard envelope on
+    stderr (stdout empty) and exits 1 — never leaks the raw
+    OverflowError traceback from SQLite's INTEGER binding."""
+    split_runner = _split_runner()
+    result = split_runner.invoke(cli_app, argv)
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    assert result.stdout.strip() == "", (
+        f"expected empty stdout under --json error, got {result.stdout!r}"
+    )
+    assert "Traceback" not in result.stderr, result.stderr
+    assert "OverflowError" not in result.stderr, result.stderr
+    payload = json.loads(result.stderr)
+    assert payload["ok"] is False
+    assert "error" in payload
+
+
+def test_jobs_purge_huge_older_than_json_envelope(project_dir: Path) -> None:
+    """#718: a huge ``--older-than <N>m`` under --json emits the
+    standard envelope on stderr (stdout empty), exits 1 — never leaks
+    the raw OverflowError traceback from ``timedelta(seconds=...)``."""
+    split_runner = _split_runner()
+    result = split_runner.invoke(
+        cli_app,
+        ["jobs", "purge", "--older-than", "99999999999999999999m", "--json"],
+    )
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    assert result.stdout.strip() == "", (
+        f"expected empty stdout under --json error, got {result.stdout!r}"
+    )
+    assert "Traceback" not in result.stderr, result.stderr
+    assert "OverflowError" not in result.stderr, result.stderr
+    payload = json.loads(result.stderr)
+    assert payload["ok"] is False
+    assert "error" in payload
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["jobs", "retry", "99999999999999999999"],
+        ["jobs", "cancel", "99999999999999999999"],
+        ["jobs", "purge", "--older-than", "99999999999999999999m"],
+    ],
+    ids=["retry", "cancel", "purge"],
+)
+def test_jobs_huge_int_plain_output_no_traceback(
+    project_dir: Path, argv: list[str],
+) -> None:
+    """#718 (non-JSON path): a huge int yields a clean error line and
+    exit 1, no raw traceback."""
+    result = runner.invoke(cli_app, argv)
+    assert result.exit_code == 1, result.output
+    assert "Traceback" not in result.output, result.output
+    assert "OverflowError" not in result.output, result.output
+
+
 # -------------------- eject --json (#551) --------------------
 
 
