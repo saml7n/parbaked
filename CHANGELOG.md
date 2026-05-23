@@ -31,6 +31,17 @@ promises a CHANGELOG migration recipe for every breaking change.
   return in v1.5 via a rightmost-XFF + trusted-hop-count model
   (option B in #726). Existing #722 tests + `--no-proxy-headers`
   behaviour unchanged.
+- **#730 SECURITY/HIGH — 5 token-click GET endpoints now share the
+  #566 rate-limit.** `/auth/verify/{token}`, `/auth/approve/{token}`,
+  `/auth/reject/{token}`, `/auth/admin/signin/{token}`, and
+  `/auth/me/email/verify/{token}` lacked the per-IP rate-limit that
+  `/auth/reset/{token}` got in #566. Pre-fix, 250 sequential requests
+  with rotating garbage tokens all returned 400 with zero 429s,
+  exposing audit-log spam, DB-lookup amplification, and future
+  token-replay timing-oracle surfaces. Same `@_limit(config.ratelimit_reset_token)`
+  decorator + config knob as #566 — surgical sweep-gap close. Broader
+  `SlowAPIMiddleware` registration so `default_limits` actually fires
+  is a v1.5 follow-up (option B in #730).
 
 ### Fixed
 
