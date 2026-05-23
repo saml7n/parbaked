@@ -222,7 +222,11 @@ def _emit_envelope(envelope: dict, *, as_json: bool, success_template: str | Non
     """
     if as_json:
         ok = envelope.get("ok", False)
-        rendered = _json.dumps(envelope, indent=2)
+        # #720: compact single-line JSON to match the rest of the CLI's
+        # --json envelopes (status, users *, eject, admin signin). The
+        # previous indent=2 broke `parbaked jobs ... --json | jq` pipeline
+        # consistency (other verbs emitted single-line).
+        rendered = _json.dumps(envelope)
         if ok:
             print(rendered)
         else:
