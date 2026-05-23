@@ -980,8 +980,8 @@ app.command(name="destroy", help="Permanently destroy this project's fly.io app.
 
 @app.command(name="eject", help="Export parbaked data + deploy files (off-board).")
 def eject_cmd(
-    output: Path = typer.Option(
-        Path("parbaked-export"),
+    output: str = typer.Option(
+        "parbaked-export",
         "--output", "-o",
         help=(
             "Directory to write the export into. Refuses to overwrite "
@@ -1029,6 +1029,34 @@ def eject_cmd(
     """
     import json as _json
 
+    # #744: sibling-family completion of #736. Pre-fix, ``parbaked eject
+    # --output /usr/parbaked-export-test`` dumped a raw Rich
+    # ``PermissionError`` traceback (output_dir.mkdir(parents=True,
+    # exist_ok=True) past the friendly-error envelope in non-JSON mode),
+    # and Cf/Cc-category chars (U+202E RLO, U+200B ZWSP, U+FEFF BOM)
+    # produced spoofable export directories (RLO is arbitrary-write-
+    # adjacent — the directory the operator scans during off-boarding
+    # has a reversed-display name). Apply the same path-arg guards
+    # ``new`` got in #736 to ``eject``'s ``--output``. The ``--json``
+    # path already hits the same guards via ``tool_eject`` (#683 / #714
+    # / #715); this catches the human path.
+    #
+    # ``output`` is typed as ``str`` (not ``Path``) so this validator
+    # runs BEFORE click's ``Path`` type-cast — keeping the friendly
+    # envelope on a NUL-containing string (``Path(...)`` itself raises
+    # ``ValueError('embedded null character in path')`` past the
+    # error-handler chain).
+    reason = _validate_path_arg(output, "--output")
+    if reason is not None:
+        if as_json:
+            print(
+                _json.dumps({"ok": False, "error": reason}),
+                file=sys.stderr,
+            )
+            raise typer.Exit(1)
+        error(reason)
+        raise typer.Exit(2)
+
     if as_json:
         # Delegate to the canonical MCP tool implementation so the CLI
         # JSON surface and the MCP tool surface stay lockstep — same
@@ -1065,7 +1093,7 @@ def eject_cmd(
 
     config = ParbakedConfig()
     try:
-        out = _eject(output, config=config, force=force)
+        out = _eject(Path(output), config=config, force=force)
     except EjectError as exc:
         error(str(exc))
         raise typer.Exit(1) from exc

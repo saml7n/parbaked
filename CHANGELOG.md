@@ -15,6 +15,16 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+- **#744 STABLE-BLOCKER HIGH — `parbaked eject --output` rejects
+  NUL / Cf / Cc (RLO, ZWSP, BEL, BOM) chars and wraps mkdir errors
+  in the friendly `✗ ...` envelope.** Pre-fix, the #736 path-guard
+  family (NUL + control chars + Unicode bidi/format chars + surrogate)
+  only covered `parbaked new --parent`; the `eject --output` sibling
+  was missed. The U+202E RLO case (creating a `bad‮path` directory
+  with reversed-display name) was security-adjacent — an arbitrary-
+  write primitive in a context the operator scans manually before
+  off-boarding. Sibling-family completion of #736.
+
 ### Fixed
 
 ## [1.4.0a23] — 2026-05-23
