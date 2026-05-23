@@ -37,6 +37,21 @@ promises a CHANGELOG migration recipe for every breaking change.
   intentionally dropped: the operator clicks back to /login
   themselves, which is a one-extra-click trade for closing the
   admin-tier enumeration surface.
+- **#691 HIGH — rate-limit aliases share their bucket with the canonical
+  route.** The framework-level POST/GET/HEAD trailing-slash alias pass
+  (#618 / #666 / #685) registered ``/auth/login/`` as a second
+  ``APIRoute`` pointing at the same endpoint function, but slowapi's
+  default ``key_style="url"`` keyed each bucket off ``request["path"]``
+  — so ``/auth/login`` and ``/auth/login/`` resolved to **separate**
+  buckets and effectively **doubled** the configured brute-force budget.
+  Same vector on every rate-limited POST that's also wired to a
+  trailing-slash alias (signup / login / forgot-password /
+  ``/auth/admin/login`` / the JSON admin API). The ``Limiter`` now
+  installs with ``key_style="endpoint"`` so the bucket key derives from
+  the wrapped endpoint function's qualified name, which is shared
+  between canonical and alias. Combined budget across the alias pair
+  now matches the documented per-route limit, not 2x it.
+  ([CHANGELOG.md](CHANGELOG.md), [src/parbaked/ratelimit.py](src/parbaked/ratelimit.py)).
 
 ### Fixed
 
