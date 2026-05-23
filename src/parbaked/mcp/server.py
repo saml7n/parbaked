@@ -31,7 +31,6 @@ import shutil
 import socket
 import subprocess
 import textwrap
-import unicodedata
 from collections.abc import Callable
 from io import StringIO
 from pathlib import Path
@@ -40,6 +39,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from parbaked._net import port_in_use as _shared_port_in_use
+from parbaked.cli._paths import validate_path_arg
 from parbaked.exceptions import ParbakedConfigError
 
 
@@ -225,64 +225,29 @@ def tool_scaffold(name: str, parent: str = ".") -> dict[str, Any]:
             "ok": False,
             "error": f"parent must be a str, got {type(parent).__name__}",
         }
-    # #693: control-char + long-path guards on ``parent`` BEFORE any
-    # filesystem write. Same family as #683 (NUL byte / control chars)
-    # and #641 / #648 (path-length). Pre-fix, ``tool_scaffold(parent=
-    # "dir\\x00bad")`` succeeded and materialised a literal NUL-byte
-    # directory on disk; ``parent="a"*300`` leaked raw ``OSError`` from
-    # the OS-level filename limit. Mirror the ``tool_eject`` (#683)
-    # control-char guard and the ``tool_add_route`` (#641 / #648)
-    # length cap.
-    if any(ord(c) < 0x20 or c == "\x7f" for c in parent):
-        return {
-            "ok": False,
-            "error": (
-                "parent must not contain NUL bytes or other ASCII "
-                "control characters"
-            ),
-        }
-    # #714: surrogate-codepoint guard. A surrogate (U+D800–U+DFFF) is a
-    # valid Python str but invalid UTF-8 — encoding to bytes for the
-    # filesystem write raises raw ``UnicodeEncodeError`` past the MCP
-    # envelope contract. Same family as #683 (NUL byte) / #693 (control
-    # chars).
-    if any(0xD800 <= ord(c) <= 0xDFFF for c in parent):
-        return {
-            "ok": False,
-            "error": "parent contains surrogate codepoints (not valid UTF-8)",
-        }
-    # #715: reject Unicode format / control chars (categories Cf / Cc).
-    # Same family as #604 (app_name): bidi overrides (U+202E), zero-
-    # width spaces (U+200B), BOM (U+FEFF) are invisible-but-present
-    # codepoints that produce spoofable directory names on disk. ``Cc``
-    # overlaps the ASCII control-char check above for codepoints < 0x80;
-    # the explicit category check catches the non-ASCII range (U+0080+)
-    # plus every ``Cf`` codepoint. Normal Unicode (e.g. ``café``) stays
-    # accepted on filesystem args — only format / control categories are
-    # rejected.
-    for ch in parent:
-        if unicodedata.category(ch) in {"Cf", "Cc"}:
-            return {
-                "ok": False,
-                "error": (
-                    "parent must not contain Unicode format or control "
-                    "characters (e.g. U+202E right-to-left override, "
-                    "U+200B zero-width space) — they produce spoofable "
-                    f"directory names. Got codepoint U+{ord(ch):04X}."
-                ),
-            }
-    if len(parent) > 240:
-        return {
-            "ok": False,
-            "error": f"parent too long: {len(parent)} chars (max 240)",
-        }
-    # #714: same surrogate guard on ``name`` — the project name is also
-    # used in filesystem writes (the target directory + template renders).
-    if any(0xD800 <= ord(c) <= 0xDFFF for c in name):
-        return {
-            "ok": False,
-            "error": "name contains surrogate codepoints (not valid UTF-8)",
-        }
+    # #693 / #714 / #715 / #648: path-arg + length guards on ``parent``
+    # BEFORE any filesystem write. Lifted to ``validate_path_arg`` in
+    # #755 Lift 1 — the shared helper covers NUL / control chars
+    # (#683), surrogate codepoints (#714), Unicode Cf/Cc (#715), and
+    # the 240-char total-length cap (#648). Pre-fix, ``tool_scaffold
+    # (parent="dir\\x00bad")`` succeeded and materialised a literal
+    # NUL-byte directory on disk; ``parent="a"*300`` leaked raw
+    # ``OSError`` from the OS-level filename limit. Empty ``parent``
+    # is still allowed here (the default ``"."`` already means "cwd")
+    # — skip the shared helper's empty rejection by short-circuiting
+    # before the call.
+    if parent != "":
+        reason = validate_path_arg(parent, "parent", max_total_len=240)
+        if reason is not None:
+            return {"ok": False, "error": reason}
+    # #714: same surrogate + Unicode-category + control-char guards
+    # on ``name`` — the project name is also used in filesystem
+    # writes (the target directory + template renders). Length cap
+    # for ``name`` lives below in the explicit 64-char check (the
+    # PyPI/uv package-name limit is tighter than the 240-char path cap).
+    reason = validate_path_arg(name, "name")
+    if reason is not None:
+        return {"ok": False, "error": reason}
     # Cap project name length up front (#580). Pre-fix, a 200-char name
     # passed every regex check and produced a directory tree no one
     # would want to maintain; matches the conservative PyPI/uv
@@ -432,6 +397,20 @@ def tool_add_route(
                 f"{type(requires_auth).__name__}"
             ),
         }
+    # #755 Lift 1: shared path-arg guards (NUL / control chars,
+    # surrogate codepoints, Unicode Cf/Cc) BEFORE the structural
+    # checks below. Pre-#755 ``tool_add_route`` had no NUL / surrogate
+    # / Cf-Cc guard at all — a path like ``/foo\x00bad`` would either
+    # be silently truncated or leak a raw ``ValueError`` past the MCP
+    # envelope. Family carry-over from #683 / #693 / #714 / #715,
+    # closed structurally by the shared helper. The per-segment +
+    # total-length caps (#641 / #648) are also threaded through here
+    # so every guard lives in one place.
+    reason = validate_path_arg(
+        path, "path", max_segment_len=100, max_total_len=240,
+    )
+    if reason is not None:
+        return {"ok": False, "error": reason}
     if not path.startswith("/"):
         return {"ok": False, "error": "path must start with /"}
     # Reject consecutive-slash runs (#581). Pre-fix, ``/foo//bar`` was
@@ -544,31 +523,11 @@ def tool_add_route(
                 "'home', 'main') or write the route file by hand."
             ),
         }
-    # #641: cap segment length BEFORE the filesystem write. Pre-fix, a
-    # segment ≥255 chars tripped the OS-level filename limit and the
-    # tool raised raw ``OSError`` instead of returning the standard
-    # ``{ok: False, error: ...}`` envelope. 100 is generous (the OS
-    # limit is 255) but route names that long are pathological.
-    for segment in parts:
-        if len(segment) > 100:
-            return {
-                "ok": False,
-                "error": (
-                    f"path segment too long: {len(segment)} chars "
-                    "(max 100)"
-                ),
-            }
-    # Total path length cap (#648). Per-segment cap alone leaves
-    # many-short-segments bypass open (e.g. 50 × 80-char segments
-    # individually pass but jointly bust PATH_MAX on disk write).
-    total_len = sum(len(s) for s in parts) + len(parts)
-    if total_len > 240:
-        return {
-            "ok": False,
-            "error": (
-                f"path too long: {total_len} chars (max 240)"
-            ),
-        }
+    # #641 / #648: per-segment and total-length caps moved up into
+    # the shared ``validate_path_arg`` call earlier in this function
+    # (#755 Lift 1). The guards still fire before the filesystem
+    # write; they just live in the shared helper now so every CLI
+    # verb + MCP tool inherits the same cap surface.
 
     # Each segment must be a valid Python module name — the autoloader
     # imports route files via ``importlib`` and derives module names
@@ -1173,6 +1132,19 @@ def tool_add_model(
             "ok": False,
             "error": f"name must be a str, got {type(name).__name__}",
         }
+    # #755 Lift 1: shared path-arg / identifier guards on ``name``
+    # BEFORE the structural identifier checks below. The ASCII-only
+    # rule below (#716) is the tighter constraint for model class
+    # names — but the shared validator runs first so NUL / control
+    # chars / surrogate codepoints / Cf-Cc category get the standard
+    # rejection wording (`name must not contain ...`) consistent
+    # with every other CLI / MCP path-arg site. Empty ``name`` is
+    # rejected below with the model-specific "must be a valid Python
+    # identifier" message; let that path own the empty case.
+    if name != "":
+        reason = validate_path_arg(name, "name")
+        if reason is not None:
+            return {"ok": False, "error": reason}
     # #716: reject non-ASCII identifiers. Python's ``str.isidentifier()``
     # accepts a wide range of Unicode identifier characters (UAX #31),
     # which lets NFC/NFD-collision and homoglyph-paired class names slip
@@ -2550,65 +2522,28 @@ def tool_eject(
                 f"{type(target_dir).__name__}"
             ),
         }
-    # #683: NUL byte (and other ASCII control chars) leak raw ``ValueError``
-    # from ``Path(...)`` construction on POSIX. Reject up front with the
-    # standard envelope (same #661 family).
-    if target_dir is not None and any(
-        ord(c) < 0x20 or c == "\x7f" for c in target_dir
-    ):
-        return {
-            "ok": False,
-            "error": (
-                "target_dir must not contain NUL bytes or other ASCII "
-                "control characters"
-            ),
-        }
-    # #714: surrogate-codepoint guard. A surrogate (U+D800–U+DFFF) is a
-    # valid Python str but invalid UTF-8 — encoding to bytes for the
-    # filesystem write raises raw ``UnicodeEncodeError`` past the MCP
-    # envelope contract. Same family as #683 (NUL byte) / #693 (control
-    # chars).
-    if target_dir is not None and any(
-        0xD800 <= ord(c) <= 0xDFFF for c in target_dir
-    ):
-        return {
-            "ok": False,
-            "error": (
-                "target_dir contains surrogate codepoints (not valid UTF-8)"
-            ),
-        }
-    # #715: reject Unicode format / control chars (categories Cf / Cc).
-    # Same family as #604 (app_name): bidi overrides (U+202E), zero-
-    # width spaces (U+200B), BOM (U+FEFF) are invisible-but-present
-    # codepoints that produce spoofable directory names. The ASCII
-    # control-char check above only covers codepoints < 0x80; this
-    # extends the rejection across the full Unicode range. Normal
-    # Unicode (e.g. ``café``) stays accepted on filesystem args — only
-    # format / control categories are rejected.
-    if target_dir is not None:
-        for ch in target_dir:
-            if unicodedata.category(ch) in {"Cf", "Cc"}:
-                return {
-                    "ok": False,
-                    "error": (
-                        "target_dir must not contain Unicode format or "
-                        "control characters (e.g. U+202E right-to-left "
-                        "override, U+200B zero-width space) — they "
-                        "produce spoofable directory names. Got "
-                        f"codepoint U+{ord(ch):04X}."
-                    ),
-                }
-    # #693: long-path guard. Pre-fix, a ≥255-char ``target_dir`` tripped
-    # the OS-level filename limit and leaked raw ``OSError`` instead of
-    # the standard envelope. Same family as #641 / #648 (route path
-    # length).
-    if target_dir is not None and len(target_dir) > 240:
-        return {
-            "ok": False,
-            "error": (
-                f"target_dir too long: {len(target_dir)} chars (max 240)"
-            ),
-        }
+    # #683 / #714 / #715 / #693: path-arg + length guards on
+    # ``target_dir`` BEFORE any filesystem write. Lifted to
+    # ``validate_path_arg`` in #755 Lift 1 — the shared helper
+    # covers NUL / control chars (#683), surrogate codepoints
+    # (#714), Unicode Cf/Cc (#715), and the 240-char total-length
+    # cap (#641 / #648). Pre-#755 these rules were duplicated
+    # inline; #765 was the empirical surface drift (text-mode
+    # ``parbaked eject --output`` applied a subset of the guards
+    # JSON-mode applied via this tool).
+    #
+    # Skip when ``target_dir`` is ``None`` (CLI default) or empty
+    # string — empty ``target_dir`` is intentionally permitted to
+    # fall through to the cwd-rejection branch below (the #280 /
+    # #290 contract treats empty as "."), so we preserve that
+    # legacy semantic and let the explicit cwd-equality check own
+    # the rejection wording.
+    if target_dir not in (None, ""):
+        reason = validate_path_arg(
+            target_dir, "target_dir", max_total_len=240,
+        )
+        if reason is not None:
+            return {"ok": False, "error": reason}
     # #695: type-guard ``force`` BEFORE the eject export below. Pre-fix,
     # ``tool_eject(force=None)`` (and 42 / "true" / []) was silently
     # truthy-coerced — eject would overwrite a non-empty target_dir

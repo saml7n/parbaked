@@ -34,6 +34,19 @@ promises a CHANGELOG migration recipe for every breaking change.
   caps + no leading-hyphen). `_port_in_use`'s except clause stays
   widened (from #743). Closes #771/#773/#774 family + makes future
   host-shape siblings impossible.
+- **#755 Lift 1 — shared `validate_path_arg()` helper extracted into
+  `parbaked/cli/_paths.py`.** Every CLI verb + MCP tool that accepts
+  a path/identifier string now goes through the same validator —
+  NUL byte rejection (#683 family), ASCII control chars (#693), Cf/Cc
+  category Unicode (#715), surrogate codepoints (#714), and optional
+  length caps (#641/#648). Pre-fix, the rules were duplicated across
+  4 CLI sites + 4 MCP sites with slight drift between them (#765 was
+  the empirical surface for this). Now there's one validator. New
+  verbs / new MCP tools that accept paths inherit the protection
+  automatically.
+- **#765 STABLE-BLOCKER HIGH** — eject --output text vs JSON guard
+  drift closed as side-effect of the Lift 1 extract (both paths now
+  call the shared validator).
 
 ### Security
 
