@@ -91,6 +91,17 @@ promises a CHANGELOG migration recipe for every breaking change.
   intersection means HEAD aliases only register for routes that
   declare HEAD canonically (POST-only routes stay HEAD-free, matching
   their canonical behaviour). Same alias-pass family as #618 / #666.
+- **`parbaked destroy` outside-project text is now canonical** (#677).
+  Same family as #628 (logs / push-secrets): pre-fix, running
+  `parbaked destroy` outside a parbaked project surfaced the downstream
+  "this project hasn't been onboarded to fly.io yet" pointer instead of
+  the standard
+  `No parbaked.toml found. Run `parbaked destroy` at your project root.`
+  envelope every other project-scoped CLI command emits (#550). The
+  handler now routes through the shared `require_in_project()` helper
+  before the onboarding check. The `--app NAME` orphan-cleanup escape
+  hatch is preserved — it bypasses the guard exactly like it bypasses
+  the onboarding precondition (#193).
 
 ## [1.4.0a18] — 2026-05-23
 

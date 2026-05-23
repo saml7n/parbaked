@@ -2033,6 +2033,37 @@ def test_push_secrets_errors_outside_project_with_canonical_text(
     assert fly_called["count"] == 0
 
 
+def test_destroy_errors_outside_project_with_canonical_text(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """#677: ``parbaked destroy`` (no ``--app``) outside a project must
+    emit the canonical ``No parbaked.toml found. Run `parbaked destroy`
+    at your project root.`` instead of the downstream "not onboarded to
+    fly" pointer, matching every other project-scoped command's
+    outside-project envelope. Same family as #628 (logs / push-secrets).
+    """
+    monkeypatch.chdir(tmp_path)
+    fly_called: dict = {"count": 0}
+
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
+        if cmd[:1] == ["fly"]:
+            fly_called["count"] += 1
+        class _R:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+        return _R()
+
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(app, ["destroy"])
+    assert result.exit_code == 1
+    assert "No parbaked.toml found" in result.output
+    assert "parbaked destroy" in result.output
+    assert "onboarded to fly" not in result.output
+    assert fly_called["count"] == 0
+
+
 def test_push_secrets_help_lists_command(runner) -> None:
     """The new verb-first command must be discoverable via ``--help``."""
     result = runner.invoke(app, ["push-secrets", "--help"])
