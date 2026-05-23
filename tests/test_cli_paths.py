@@ -21,7 +21,6 @@ import pytest
 
 from parbaked.cli._paths import validate_path_arg
 
-
 # --- rejection cases ---------------------------------------------------------
 
 
