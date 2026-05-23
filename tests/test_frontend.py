@@ -1430,3 +1430,154 @@ def test_603_runtime_check_still_fires_for_model_construct_bypass(
     with pytest.raises(ParbakedConfigError) as exc_info:
         _build_app(tmp_path, cfg)
     assert "containment" in str(exc_info.value).lower()
+
+
+# -------------------- #737: WS upgrades to the SPA mount --------------------
+#
+# Pre-fix, starlette's ``StaticFiles.__call__`` asserts
+# ``scope["type"] == "http"`` (starlette/staticfiles.py:91). Any WS
+# upgrade routed through the catch-all SPA mount crashed with a 500 +
+# raw ``AssertionError`` traceback BEFORE slowapi's ``@_limit``
+# decorators could see the request. That gave attackers two free
+# wins: ~150x log-volume amplification (~30 lines of Rich traceback
+# per probe) and a fresh-bucket brute-force-protection bypass on
+# ``/auth/login`` etc. The ``SPAStaticFiles.__call__`` override
+# short-circuits non-``http`` scopes (1008 close for websocket,
+# silent passthrough otherwise).
+
+
+def test_websocket_upgrade_does_not_crash_static_mount(tmp_path: Path) -> None:
+    """#737: WS upgrades to the catch-all SPA mount close cleanly
+    instead of bubbling a starlette ``AssertionError`` (500). Probe
+    several paths — root, an auth-prefixed path (most attacker-
+    interesting), and a nonexistent path — they all share the same
+    catch-all routing through ``SPAStaticFiles``."""
+    from starlette.testclient import WebSocketDisconnect
+
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+
+    for path in ("/", "/auth/login", "/nonexistent"):
+        # Starlette's TestClient.websocket_connect surfaces the close
+        # frame as a WebSocketDisconnect when the server refuses the
+        # handshake. The PRE-fix behaviour was a 500 with an
+        # AssertionError — TestClient surfaces that as a raw
+        # AssertionError bubbling out of the call. Any clean exception
+        # (or successful close) is acceptable; an AssertionError is
+        # the bug.
+        try:
+            with client.websocket_connect(path):
+                # If the WS happened to accept (it should not — there
+                # are no @router.websocket endpoints), close it
+                # explicitly so the test cleans up.
+                pass
+        except WebSocketDisconnect as exc:
+            # Cleanly rejected — that's the post-fix behaviour. 1008
+            # is what the override sends; accept any close code other
+            # than the test client's "no close frame" sentinel.
+            assert exc.code == 1008, (
+                f"WS upgrade to {path} closed with unexpected code {exc.code}"
+            )
+        except AssertionError:  # pragma: no cover - regression sentinel
+            pytest.fail(
+                f"WS upgrade to {path} raised AssertionError — #737 regression "
+                "(SPAStaticFiles inherited the HTTP-only assertion)"
+            )
+
+
+def test_websocket_upgrade_does_not_consume_ratelimit(tmp_path: Path) -> None:
+    """#737: malicious WS upgrades to ``/auth/login`` must not consume
+    the brute-force rate-limit bucket. Pre-fix, the limiter never saw
+    them (the static mount crashed first), so attackers got both a
+    crashy 500 AND an empty bucket to brute-force from.
+
+    Post-fix the limiter still doesn't see them — but for the right
+    reason (the SPA mount refuses the upgrade cleanly, the request
+    never reaches the auth router, and the bucket stays at 0). This
+    test pins the user-facing invariant: 20 WS upgrades + 1 bad-creds
+    POST must NOT 429.
+    """
+    from starlette.testclient import WebSocketDisconnect
+
+    # Build a real create_app() with a TIGHT login limit so a 429
+    # would surface obviously if the limiter accidentally counted WS
+    # upgrades against it. ``_spa_app`` uses the loosened conftest
+    # defaults — we need our own config here.
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "index.html").write_text("<h1>SPA root</h1>")
+    cfg = ParbakedConfig(
+        app_name="x",
+        admin_email="admin@example.com",
+        jwt_secret="test-jwt-secret-at-least-32-bytes-long",
+        approval_token_secret="test-approval-secret-at-least-32-bytes-long",
+        ratelimit_login="3/minute",
+        ratelimit_signup="3/minute",
+        ratelimit_global="100/minute",
+        frontend=FrontendConfig(source_dir="web"),
+    )
+    app = _build_app(tmp_path, cfg)
+    client = TestClient(app)
+
+    # Fire 20 WS upgrades to /auth/login. Each should close cleanly
+    # without raising AssertionError and without ticking the limiter.
+    for _ in range(20):
+        try:
+            with client.websocket_connect("/auth/login"):
+                pass
+        except WebSocketDisconnect:
+            pass
+        except AssertionError:  # pragma: no cover - regression sentinel
+            pytest.fail("WS upgrade raised AssertionError — #737 regression")
+
+    # Now a regular POST with bad creds — should be 401 (unauthenticated),
+    # NOT 429 (rate-limited). If this returned 429 the WS upgrades
+    # consumed the bucket — that's the bug.
+    r = client.post(
+        "/auth/login", json={"email": "nobody@example.com", "password": "wrong"}
+    )
+    assert r.status_code != 429, (
+        f"POST /auth/login returned 429 — WS upgrades incorrectly "
+        f"consumed the rate-limit bucket. Body: {r.text!r}"
+    )
+    # The endpoint typically responds 401 for bad creds; pin that as
+    # the expected shape so a future refactor that flips the error
+    # code surfaces.
+    assert r.status_code in (400, 401, 403), (
+        f"unexpected status {r.status_code} for bad-creds login: {r.text!r}"
+    )
+
+
+def test_static_http_request_still_works_after_ws_guard(tmp_path: Path) -> None:
+    """#737 sanity: the scope-guard short-circuits only non-HTTP
+    scopes — a regular GET / still serves the SPA's index.html."""
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+    r = client.get("/")
+    assert r.status_code == 200
+    assert "SPA root" in r.text
+
+
+def test_websocket_upgrade_to_static_asset_path_does_not_crash(
+    tmp_path: Path,
+) -> None:
+    """#737: probe extension-bearing paths too — pre-fix every path
+    reached the assertion (the scope check fires before any path-
+    specific logic). Pin the invariant for /favicon.ico-shaped paths
+    as well so a future refactor that reorders the override doesn't
+    silently reintroduce the bug on a subset of paths."""
+    from starlette.testclient import WebSocketDisconnect
+
+    app = _spa_app(tmp_path)
+    client = TestClient(app)
+
+    for path in ("/favicon.ico", "/robots.txt", "/static/main.js"):
+        try:
+            with client.websocket_connect(path):
+                pass
+        except WebSocketDisconnect as exc:
+            assert exc.code == 1008
+        except AssertionError:  # pragma: no cover - regression sentinel
+            pytest.fail(
+                f"WS upgrade to {path} raised AssertionError — #737 regression"
+            )
