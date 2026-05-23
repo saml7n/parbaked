@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import sys
+import unicodedata
 from pathlib import Path
 
 import typer
@@ -400,6 +401,50 @@ def _bootstrap_project_venv(target: Path) -> None:
 _APP_NAME_RE = re.compile(r"[a-z][a-z0-9-]*[a-z0-9]")
 
 
+def _validate_path_arg(value: str, field: str) -> str | None:
+    """CLI-side mirror of ``tool_scaffold``'s #693 path-arg guards.
+
+    Returns ``None`` if ``value`` is clean; otherwise returns the
+    human-readable rejection reason for the caller to surface via
+    ``error(...)`` + ``typer.Exit(2)``. Pre-fix, the CLI ``new`` verb
+    didn't enforce these rules — a NUL byte in ``name`` got silently
+    truncated by Typer's argv handling and an OS-rejected ``--parent``
+    leaked a raw ``OSError`` traceback. Same family as #693 (MCP /
+    ``tool_scaffold``), #683 (NUL byte / control chars), #714
+    (surrogate codepoints), and #715 (Unicode Cf/Cc).
+
+    Returns a string ``"<field> must not contain ..."`` so the caller
+    can pass it straight to ``error()``.
+    """
+    # ASCII NUL / control / DEL — these silently truncate at NUL on
+    # POSIX argv (the #736 trigger) and produce unreadable directory
+    # names on disk for non-NUL control bytes (BEL, ESC, etc.).
+    if any(ord(c) < 0x20 or c == "\x7f" for c in value):
+        return (
+            f"{field} must not contain NUL bytes or other ASCII "
+            "control characters"
+        )
+    # Surrogate codepoints (U+D800–U+DFFF) — valid Python str but
+    # invalid UTF-8, so the filesystem write raises raw
+    # ``UnicodeEncodeError`` past the friendly-error envelope.
+    if any(0xD800 <= ord(c) <= 0xDFFF for c in value):
+        return f"{field} contains surrogate codepoints (not valid UTF-8)"
+    # Unicode format / control category (Cf / Cc) — bidi overrides,
+    # zero-width spaces, BOM — invisible-but-present codepoints that
+    # produce spoofable directory names. Cc overlaps the ASCII check
+    # above for codepoints < 0x80; the explicit category check covers
+    # the non-ASCII range (U+0080+) plus every Cf codepoint.
+    for ch in value:
+        if unicodedata.category(ch) in {"Cf", "Cc"}:
+            return (
+                f"{field} must not contain Unicode format or control "
+                "characters (e.g. U+202E right-to-left override, "
+                "U+200B zero-width space) — they produce spoofable "
+                f"directory names. Got codepoint U+{ord(ch):04X}."
+            )
+    return None
+
+
 def _validate_app_name(name: str) -> None:
     """Reject names that would break fly / Dockerfile / shell tooling .
 
@@ -433,8 +478,8 @@ def _validate_app_name(name: str) -> None:
 @app.command()
 def new(
     name: str = typer.Argument(..., help="Project name (becomes the directory)"),
-    parent: Path = typer.Option(
-        Path("."), "--parent", "-p", help="Parent directory for the new project"
+    parent: str = typer.Option(
+        ".", "--parent", "-p", help="Parent directory for the new project"
     ),
     force: bool = typer.Option(
         False,
@@ -503,7 +548,25 @@ def new(
 
     working signup + admin approval at http://localhost:8000.
     """
+    # #736: control-char + surrogate guards on ``name`` + ``--parent``,
+    # mirroring ``tool_scaffold`` (#693 / #714 / #715). The bulk of the
+    # NUL-byte case is caught earlier by ``_argv_check_new_path_args``
+    # (raw-argv scan, since Typer strips at NUL before this body runs),
+    # but the in-body check is the belt-and-braces for CliRunner /
+    # programmatic invocation paths that don't go through the
+    # ``cli_entry`` argv-scan layer.
+    #
+    # ``parent`` is typed as ``str`` (not ``Path``) so this validator
+    # runs BEFORE click's ``Path`` type-cast calls ``os.stat`` — which
+    # raises raw ``ValueError('embedded null character in path')`` on
+    # a NUL-containing string, past the friendly-error envelope.
+    for field, value in (("name", name), ("--parent", parent)):
+        reason = _validate_path_arg(value, field)
+        if reason is not None:
+            error(reason)
+            raise typer.Exit(2)
     _validate_app_name(name)
+    parent_path = Path(parent)
     # ``--skip-onboarding`` only makes sense in tandem with ``--deploy`` —
     # without the deploy wizard there's nothing to skip. Typer can't express
     # this conditional in its option declarations, so we validate at command
@@ -515,7 +578,7 @@ def new(
             "post-scaffold deploy wizard; without --deploy there's no wizard "
             "to skip)."
         )
-    target = (parent / name).resolve()
+    target = (parent_path / name).resolve()
     # Sentinel-or-force gating (#389), mirroring eject's #290 model;
     # extended in #402 to be non-destructive at the directory level.
     #
@@ -609,7 +672,23 @@ def new(
     # survive ``--force`` against a prior scaffold. Empty / non-existent
     # targets just need the directory; ``mkdir(parents=True,
     # exist_ok=True)`` is idempotent and non-destructive.
-    target.mkdir(parents=True, exist_ok=True)
+    #
+    # #736: wrap the mkdir in ``except OSError`` so a read-only ``/``,
+    # a permission-denied ``/usr``, or a vanishing ``/zz/nonexistent``
+    # surfaces as the friendly ``✗ cannot create ...`` line + exit 1
+    # instead of a Rich-formatted ``PermissionError`` / ``OSError``
+    # traceback. ``PermissionError`` / ``IsADirectoryError`` /
+    # ``FileNotFoundError`` are all ``OSError`` subclasses — one catch
+    # covers them.
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        # ``exc.strerror`` is the human-readable reason ("Read-only
+        # file system", "Permission denied"); fall back to ``str(exc)``
+        # if the platform omits it.
+        reason = exc.strerror or str(exc)
+        error(f"cannot create {str(target)!r}: {reason}")
+        raise typer.Exit(1) from exc
 
     # Template walk (#188 item 3, #228) — shared with mcp.tool_scaffold via
     # ``parbaked.operations.scaffold.scaffold_project``.
@@ -1416,6 +1495,83 @@ def _argv_hint_leading_hyphen_name() -> None:
     sys.exit(2)
 
 
+def _argv_check_new_path_args() -> None:
+    """Pre-flight NUL / control-char guard on ``parbaked new``'s
+    positional ``name`` and ``--parent`` value (#736).
+
+    Typer/click's argv handling strips strings at NUL before
+    ``_validate_app_name`` ever sees them, so ``parbaked new
+    $'bad\\x00inj' --parent /tmp`` silently scaffolds ``/tmp/bad``. The
+    CLI-side ``_validate_path_arg`` call inside ``new()`` runs against
+    the post-strip value and never sees the NUL.
+
+    Mirror the ``_argv_hint_leading_hyphen_name`` pattern: scan raw
+    ``sys.argv`` before typer dispatches, apply the same #693 /
+    ``tool_scaffold`` rules, and bail with exit 2 if either field
+    contains a NUL byte / ASCII control char / surrogate codepoint /
+    Cf|Cc category char. Same rejection text as
+    ``_validate_path_arg`` for parity with the MCP envelope.
+    """
+    argv = sys.argv[1:]
+    try:
+        new_idx = argv.index("new")
+    except ValueError:
+        return
+    rest = argv[new_idx + 1:]
+    # Honour ``--`` terminator — everything after is a positional.
+    # We still want to validate the name positional (it can sit after
+    # ``--``), but we should stop looking for ``--parent`` past the
+    # terminator since downstream tokens are values, not flags.
+    parent_value: str | None = None
+    name_value: str | None = None
+    saw_terminator = False
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--" and not saw_terminator:
+            saw_terminator = True
+            i += 1
+            continue
+        if not saw_terminator and (tok == "--parent" or tok == "-p"):
+            if i + 1 < len(rest):
+                parent_value = rest[i + 1]
+                i += 2
+                continue
+            i += 1
+            continue
+        if not saw_terminator and (tok.startswith("--parent=") or tok.startswith("-p=")):
+            parent_value = tok.split("=", 1)[1]
+            i += 1
+            continue
+        # Skip other recognised ``new`` flags so we don't mistake a
+        # flag-token like ``--no-install`` for the positional name.
+        if not saw_terminator and tok in {
+            "--force", "-f",
+            "--deploy",
+            "--skip-onboarding",
+            "--open",
+            "--yes", "-y",
+            "--no-install",
+            "-h", "--help",
+        }:
+            i += 1
+            continue
+        # First non-flag token (or first token after ``--``) is the
+        # positional ``name``.
+        if name_value is None and (saw_terminator or not tok.startswith("-")):
+            name_value = tok
+            i += 1
+            continue
+        i += 1
+    for field, value in (("name", name_value), ("--parent", parent_value)):
+        if value is None:
+            continue
+        reason = _validate_path_arg(value, field)
+        if reason is not None:
+            error(reason)
+            sys.exit(2)
+
+
 def _argv_has_json_flag() -> bool:
     """Return True if ``--json`` appears as a bare token in argv (#678).
 
@@ -1452,6 +1608,11 @@ def cli_entry() -> None:
       the project-name rules error for ``parbaked new -<bareword>``
       before typer's parser misreads the leading-hyphen token as a
       short flag and crashes with ``No such option '-l'``.
+    - :func:`_argv_check_new_path_args` (#736) — reject NUL bytes
+      / ASCII control chars / surrogate codepoints / Cf|Cc category
+      chars in ``name`` / ``--parent`` BEFORE typer's argv-handling
+      strips at the NUL (which would silently truncate the project
+      name and scaffold a malformed directory).
 
     Also wraps ``app()`` in a top-level ``ParbakedConfigError`` catch
     (#678) so a malformed ``parbaked.toml`` (e.g. empty ``jwt_secret``
@@ -1466,6 +1627,7 @@ def cli_entry() -> None:
     """
     _argv_check_verbosity_mutex()
     _argv_hint_leading_hyphen_name()
+    _argv_check_new_path_args()
     try:
         app()
     except ParbakedConfigError as exc:

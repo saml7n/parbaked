@@ -606,3 +606,210 @@ def test_leading_hyphen_no_new_subcommand_is_not_flagged(monkeypatch) -> None:
 
     monkeypatch.setattr(_sys, "argv", ["parbaked", "version", "--json"])
     cli_main._argv_hint_leading_hyphen_name()  # no exception expected
+
+
+# ---------------------------------------------------------------------------
+# #736 — CLI/MCP parity on ``parbaked new`` path-arg guards.
+#
+# Pre-fix, ``parbaked new $'bad\x00inj' --parent /tmp --no-install``
+# silently scaffolded ``/tmp/bad`` (Typer's argv handling strips at the
+# NUL byte before the validator sees it), and OS-rejected ``--parent``
+# values (``/``, ``/usr``, ``/zz/nonexistent``) dumped a raw Rich +
+# ``OSError`` traceback past the friendly-error envelope. Same family
+# as #693 (MCP ``tool_scaffold``) — these tests lock down the CLI side.
+# ---------------------------------------------------------------------------
+
+
+def test_new_rejects_nul_in_name(tmp_path: Path) -> None:
+    """NUL byte in ``name`` is rejected with the friendly ``✗`` line
+    + exit 2; no project directory materialises on disk (#736).
+
+    Note: real-argv invocation can't repro the NUL case (POSIX execve
+    truncates argv strings at NUL before Python sees them), but the
+    in-body ``_validate_path_arg`` check catches it via the CliRunner
+    / programmatic path that DOES preserve the NUL byte in the str.
+    """
+    result = runner.invoke(
+        cli_app,
+        ["new", "bad\x00inj", "--parent", str(tmp_path), "--no-install"],
+    )
+    assert result.exit_code != 0, result.output
+    assert "NUL" in result.output or "control" in result.output
+    # No project directory landed on disk under either the truncated
+    # or the full name.
+    assert not (tmp_path / "bad").exists()
+    assert not (tmp_path / "bad\x00inj").exists()
+
+
+def test_new_rejects_nul_in_parent(tmp_path: Path) -> None:
+    """NUL byte in ``--parent`` rejected with the friendly ``✗`` line
+    + exit 2; no scaffold runs (#736).
+    """
+    result = runner.invoke(
+        cli_app,
+        ["new", "myapp", "--parent", f"{tmp_path}\x00bad", "--no-install"],
+    )
+    assert result.exit_code != 0, result.output
+    assert "NUL" in result.output or "control" in result.output
+    # The clean ``tmp_path`` must stay empty — the scaffold never ran.
+    assert not (tmp_path / "myapp").exists()
+
+
+def test_new_rejects_control_chars_in_name(tmp_path: Path) -> None:
+    """Non-NUL ASCII control chars (BEL ``\\x07``, ESC ``\\x1b``) in
+    ``name`` are also rejected up front — same family as the NUL
+    case, same friendly-envelope shape (#736).
+    """
+    for bad in ("evil\x07name", "esc\x1bname", "del\x7fname"):
+        result = runner.invoke(
+            cli_app,
+            ["new", bad, "--parent", str(tmp_path), "--no-install"],
+        )
+        assert result.exit_code != 0, f"{bad!r}: {result.output}"
+        assert "control" in result.output or "NUL" in result.output, (
+            f"{bad!r}: {result.output}"
+        )
+
+
+def test_new_rejects_control_chars_in_parent(tmp_path: Path) -> None:
+    """Non-NUL ASCII control chars in ``--parent`` are also rejected
+    up front (#736).
+    """
+    result = runner.invoke(
+        cli_app,
+        ["new", "myapp", "--parent", f"{tmp_path}\x07bad", "--no-install"],
+    )
+    assert result.exit_code != 0, result.output
+    assert "control" in result.output or "NUL" in result.output
+
+
+def test_new_handles_readonly_parent(tmp_path: Path, monkeypatch) -> None:
+    """``--parent`` pointing at a path the OS refuses to write to
+    (read-only fs, permission-denied) surfaces as the friendly
+    ``✗ cannot create '<target>': <reason>`` line + exit 1, not a
+    raw Rich/``OSError`` traceback (#736).
+    """
+    real_mkdir = Path.mkdir
+
+    def fake_mkdir(self, *args, **kwargs):
+        # Only intercept the scaffold-target mkdir; let setup mkdirs
+        # under tmp_path proceed normally so the test scaffolding isn't
+        # broken by the patch.
+        if self.name == "myapp":
+            raise PermissionError(13, "Permission denied")
+        return real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", fake_mkdir)
+    result = runner.invoke(
+        cli_app,
+        ["new", "myapp", "--parent", str(tmp_path), "--no-install"],
+    )
+    assert result.exit_code == 1, result.output
+    assert "cannot create" in result.output
+    assert "Permission denied" in result.output
+    # Friendly envelope only — no Rich traceback panel.
+    assert "Traceback" not in result.output
+    assert "PermissionError" not in result.output
+
+
+def test_new_handles_nonexistent_parent(tmp_path: Path, monkeypatch) -> None:
+    """``--parent`` pointing at a path that can't be created (parent
+    chain unwritable) surfaces as the friendly ``✗ cannot create ...``
+    line + exit 1 (#736).
+    """
+    real_mkdir = Path.mkdir
+
+    def fake_mkdir(self, *args, **kwargs):
+        if self.name == "myapp":
+            # Mimic the macOS read-only-fs errno the issue reports for
+            # ``--parent /zz/nonexistent``.
+            raise OSError(30, "Read-only file system")
+        return real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", fake_mkdir)
+    result = runner.invoke(
+        cli_app,
+        ["new", "myapp", "--parent", str(tmp_path), "--no-install"],
+    )
+    assert result.exit_code == 1, result.output
+    assert "cannot create" in result.output
+    assert "Read-only file system" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_new_with_valid_parent_works(tmp_path: Path) -> None:
+    """Sanity: the path-arg guards + mkdir-wrap don't break the
+    common-case (valid parent, normal name) — the scaffold still
+    materialises (#736).
+    """
+    result = runner.invoke(
+        cli_app,
+        ["new", "myapp", "--parent", str(tmp_path), "--no-install"],
+    )
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "myapp" / "parbaked.toml").exists()
+
+
+def test_argv_check_new_path_args_rejects_nul_in_name(monkeypatch) -> None:
+    """Direct call: ``_argv_check_new_path_args`` rejects a NUL byte
+    in the positional ``name`` with ``sys.exit(2)`` (#736).
+    """
+    import sys as _sys
+
+    from parbaked.cli import main as cli_main
+
+    monkeypatch.setattr(
+        _sys, "argv", ["parbaked", "new", "bad\x00inj", "--parent", "/tmp"]
+    )
+    try:
+        cli_main._argv_check_new_path_args()
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError("expected SystemExit(2)")
+
+
+def test_argv_check_new_path_args_rejects_nul_in_parent(monkeypatch) -> None:
+    """Direct call: ``_argv_check_new_path_args`` rejects a NUL byte
+    in ``--parent`` with ``sys.exit(2)`` (#736).
+    """
+    import sys as _sys
+
+    from parbaked.cli import main as cli_main
+
+    monkeypatch.setattr(
+        _sys, "argv", ["parbaked", "new", "ok", "--parent", "/tmp\x00bad"]
+    )
+    try:
+        cli_main._argv_check_new_path_args()
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError("expected SystemExit(2)")
+
+
+def test_argv_check_new_path_args_accepts_clean_args(monkeypatch) -> None:
+    """Clean ``name`` + ``--parent`` argv must pass the pre-flight
+    check unchanged — only NUL / control / surrogate / Cf|Cc category
+    chars trip the guard (#736).
+    """
+    import sys as _sys
+
+    from parbaked.cli import main as cli_main
+
+    monkeypatch.setattr(
+        _sys,
+        "argv",
+        ["parbaked", "new", "myapp", "--parent", "/tmp", "--no-install"],
+    )
+    cli_main._argv_check_new_path_args()  # no exception expected
+
+
+def test_argv_check_new_path_args_skips_when_no_new_subcommand(monkeypatch) -> None:
+    """If ``new`` isn't in argv, the pre-flight check is a no-op (#736)."""
+    import sys as _sys
+
+    from parbaked.cli import main as cli_main
+
+    monkeypatch.setattr(_sys, "argv", ["parbaked", "version"])
+    cli_main._argv_check_new_path_args()  # no exception expected
