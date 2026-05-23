@@ -1,0 +1,262 @@
+"""Tests for ``parbaked dev`` host validation (#735).
+
+#735 STABLE-BLOCKER (security-relevant) — pre-fix, ``parbaked dev
+--host '' --port N`` (and ``env PARBAKED_DEV_HOST='' parbaked dev``)
+silently bypassed the safe ``127.0.0.1`` default and bound to ALL
+interfaces (LAN-exposed) while the banner printed the malformed URL
+``http://:PORT/``. This is the input-validation parity gap that the
+existing ``--port`` family hardening (#391) had closed for ports but
+left open on the host side.
+
+Post-fix, the CLI rejects:
+
+- empty ``--host ''``
+- empty ``PARBAKED_DEV_HOST=''``
+- whitespace-only ``--host '  '`` (after ``.strip()`` → empty)
+- control characters (NUL, newline, anything ``ord(c) < 0x20``, plus
+  DEL ``0x7f``)
+
+… with the friendly ``✗ --host …`` line on stderr + exit code 2
+(Typer's usage-error code, matching how Typer surfaces bad option
+values).
+
+Sanity tests cover the unchanged happy paths (default ``127.0.0.1``,
+explicit ``localhost``, explicit ``0.0.0.0``) so the validator can't
+regress into rejecting valid hosts. Sanity tests mock ``subprocess.run``
+at the boundary the rest of ``test_cli_ops.py`` mocks — uvicorn is
+never actually exec'd, we only verify the CLI argv gets built.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from typer.testing import CliRunner
+
+from parbaked.cli.main import app
+
+
+# ---------- helpers (mirror test_cli_ops.py shape) ----------
+
+
+def _kernel_project(tmp_path: Path) -> None:
+    """Seed the cwd so ``parbaked dev`` thinks it's inside a project.
+
+    Same shape as ``test_cli_ops.py::_kernel_project`` — without
+    ``parbaked.toml`` the command short-circuits with "no parbaked.toml"
+    before the host validator (or argv builder) ever runs.
+    """
+    toml = tmp_path / "parbaked.toml"
+    if not toml.exists():
+        toml.write_text('app_name = "demo"\n')
+    (tmp_path / "routes").mkdir(exist_ok=True)
+
+
+def _capture_run(captured: dict):
+    """Stub ``subprocess.run`` so the happy-path sanity tests don't
+    actually exec uvicorn. Mirrors the helper of the same name in
+    ``test_cli_ops.py`` (kept local so this file is self-contained
+    and the issue's "create if missing" instruction holds).
+    """
+    def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = env
+
+        class _R:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+        return _R()
+    return fake_run
+
+
+# Pre-flight port probe stub: default "port free" so the host-validator
+# tests aren't gated on whether port 8000 happens to be free on the
+# test runner.
+class _FakeSocketFree:
+    def __init__(self, *args, **kwargs) -> None:
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        pass
+
+    def settimeout(self, _t) -> None:
+        pass
+
+    def connect_ex(self, _addr) -> int:
+        # Non-zero = port free (matches the _port_in_use semantics).
+        return 1
+
+
+@pytest.fixture
+def runner() -> CliRunner:
+    # ``error()`` writes to ``stderr_console`` (a rich Console with
+    # ``stderr=True``). The default CliRunner mixes stderr into the
+    # captured ``output`` stream, which is what the rest of the
+    # parbaked test suite asserts against (see
+    # ``test_cli_ops.py::test_dev_exits_with_friendly_error_when_port_in_use``).
+    # Newer Click drops ``mix_stderr`` — mixing is the default — so we
+    # rely on ``result.output`` to contain both streams.
+    return CliRunner()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_os_environ():
+    """Same env-snapshot/restore pattern as ``test_cli_ops.py``.
+
+    Tests that set ``PARBAKED_DEV_HOST=''`` must not leak it into
+    subsequent tests (or into any concurrent test session that reads
+    ``os.environ`` at parbaked import time).
+    """
+    import os as _os
+    snapshot = dict(_os.environ)
+    try:
+        yield
+    finally:
+        for key in list(_os.environ.keys()):
+            if key not in snapshot:
+                del _os.environ[key]
+        for key, value in snapshot.items():
+            if _os.environ.get(key) != value:
+                _os.environ[key] = value
+
+
+@pytest.fixture(autouse=True)
+def _port_free_by_default():
+    """Default the port-probe to "free" for every test in this file.
+
+    The sanity tests would otherwise trip the lsof code path if the
+    test runner happens to have port 8000 listening (a stale dev from
+    a prior session is the common case). The rejection tests don't
+    reach the port-probe at all — the host validator fires first —
+    but patching here keeps the picture symmetric.
+    """
+    with patch("parbaked.cli.ops.socket.socket", _FakeSocketFree):
+        yield
+
+
+# ---------- rejection tests (the #735 fix) ----------
+
+
+def test_dev_rejects_empty_host_flag(runner, tmp_path, monkeypatch) -> None:
+    """``parbaked dev --host ''`` must exit non-zero with the friendly
+    rejection. Pre-fix this bound to ALL interfaces."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    # Random-ish port to avoid colliding with anything the test runner
+    # has stale on 8000 — irrelevant since we never reach the bind, but
+    # makes the test name's "<random>" intent explicit.
+    result = runner.invoke(app, ["dev", "--host", "", "--port", "8923"])
+    assert result.exit_code != 0, result.output
+    assert "must not be empty" in result.output
+
+
+def test_dev_rejects_empty_host_env(runner, tmp_path, monkeypatch) -> None:
+    """``env PARBAKED_DEV_HOST='' parbaked dev`` — same bypass shape,
+    same rejection. The precedence chain resolves to '' from the env,
+    which the validator then catches."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DEV_HOST", "")
+    result = runner.invoke(app, ["dev"])
+    assert result.exit_code != 0, result.output
+    assert "must not be empty" in result.output
+
+
+def test_dev_rejects_whitespace_only_host(runner, tmp_path, monkeypatch) -> None:
+    """``--host '  '`` after ``.strip()`` becomes empty → same
+    rejection. Without the strip, uvicorn would receive a literal
+    space-string and uvicorn surfaces an opaque ``[Errno 8]
+    nodename nor servname provided, or not known``."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    result = runner.invoke(app, ["dev", "--host", "  "])
+    assert result.exit_code != 0, result.output
+    assert "must not be empty" in result.output
+
+
+def test_dev_rejects_control_char_host(runner, tmp_path, monkeypatch) -> None:
+    """``--host $'evil\\x00host'`` rejected with "control characters".
+
+    NUL in particular is the classic injection surface — many libc
+    string parsers truncate at the first NUL, so an attacker who can
+    set this env var via a less-validated upstream can desync what
+    parbaked thinks the bind host is vs what uvicorn / the kernel
+    sees."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    result = runner.invoke(app, ["dev", "--host", "evil\x00host"])
+    assert result.exit_code != 0, result.output
+    assert "control characters" in result.output
+
+
+def test_dev_rejects_newline_in_host(runner, tmp_path, monkeypatch) -> None:
+    """``--host $'two\\nlines'`` rejected — newline is < 0x20, so the
+    same control-char check catches it."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    result = runner.invoke(app, ["dev", "--host", "two\nlines"])
+    assert result.exit_code != 0, result.output
+    assert "control characters" in result.output
+
+
+# ---------- sanity tests (happy paths must still work) ----------
+#
+# Each of these mocks ``subprocess.run`` so uvicorn never actually
+# launches — we're only smoke-testing that the validator lets valid
+# host values through and that the resulting argv lands what the
+# operator asked for.
+
+
+def test_dev_accepts_default_host(runner, tmp_path, monkeypatch) -> None:
+    """No ``--host`` flag → default ``127.0.0.1`` still works. The
+    validator must not reject the unchanged pre-#735 happy path."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev"])
+    assert result.exit_code == 0, result.output
+    cmd = captured["cmd"]
+    # ``--host 127.0.0.1`` lands as adjacent argv entries.
+    assert "--host" in cmd
+    assert cmd[cmd.index("--host") + 1] == "127.0.0.1"
+
+
+def test_dev_accepts_localhost(runner, tmp_path, monkeypatch) -> None:
+    """``--host localhost`` still accepted — DNS name, no control
+    chars, non-empty."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev", "--host", "localhost"])
+    assert result.exit_code == 0, result.output
+    cmd = captured["cmd"]
+    assert "--host" in cmd
+    assert cmd[cmd.index("--host") + 1] == "localhost"
+
+
+def test_dev_accepts_0_0_0_0(runner, tmp_path, monkeypatch) -> None:
+    """``--host 0.0.0.0`` (explicit LAN-bind, the documented opt-in)
+    still accepted. The fix specifically calls out 0.0.0.0 as the
+    intended value for LAN access in its rejection message, so this
+    sanity check guards against an over-eager "block all wide binds"
+    follow-up."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev", "--host", "0.0.0.0"])
+    assert result.exit_code == 0, result.output
+    cmd = captured["cmd"]
+    assert "--host" in cmd
+    assert cmd[cmd.index("--host") + 1] == "0.0.0.0"

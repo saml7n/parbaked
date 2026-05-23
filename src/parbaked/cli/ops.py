@@ -509,6 +509,27 @@ def dev(
             port = 8000
     if host is None:
         host = os.environ.get("PARBAKED_DEV_HOST", "127.0.0.1")
+    # #735: input-validation parity with the existing ``--port`` gate.
+    # Pre-fix, ``parbaked dev --host '' --port N`` (and ``env
+    # PARBAKED_DEV_HOST='' parbaked dev``) silently bypassed the safe
+    # ``127.0.0.1`` default — uvicorn's CLI treats an empty ``--host``
+    # arg as "bind all interfaces" (equivalent to ``0.0.0.0``) and the
+    # banner printed the malformed ``http://:PORT/``. Same family as
+    # the #391 ``--port`` hardening: reject empty / whitespace-only /
+    # control-char hosts at the CLI layer with the friendly ``✗ ...``
+    # line + exit 2 (Typer's usage-error exit code), so the dev server
+    # never reaches uvicorn with a value that would expand to
+    # LAN-exposed binding behind the operator's back.
+    host = host.strip()
+    if not host:
+        error(
+            "--host must not be empty. Use '0.0.0.0' for LAN access "
+            "or '127.0.0.1' (default) for loopback."
+        )
+        raise typer.Exit(2)
+    if any(ord(c) < 0x20 or c == "\x7f" for c in host):
+        error(f"--host {host!r} contains control characters.")
+        raise typer.Exit(2)
     # Validate port range BEFORE any socket probe (#391). connect_ex raises
     # OverflowError (not OSError) for ports outside 0-65535, and the
     # port-in-use pre-flight below only catches OSError — without this
@@ -696,7 +717,15 @@ def dev(
         env["PARBAKED_APP_URL"] = tunnel_url
         env["PARBAKED_TRUST_PROXY_HEADERS"] = "true"
     elif not _user_set_app_url():
-        display_host = "localhost" if host in ("127.0.0.1", "0.0.0.0") else host
+        # Banner-URL display rule (#735): wide / loopback / empty all
+        # render as ``localhost`` so the operator gets a clickable URL.
+        # The empty-string branch is unreachable post-#735 (the host
+        # validator above exits before we get here), but the OR-guard
+        # keeps the banner sane if a future refactor ever bypasses the
+        # validator — the malformed ``http://:PORT/`` regression that
+        # was the most-visible #735 symptom is impossible to bring back
+        # without also breaking this line.
+        display_host = "localhost" if host in ("127.0.0.1", "0.0.0.0", "") else host
         env["PARBAKED_APP_URL"] = f"http://{display_host}:{port}"
 
     # Record the bound port so sibling CLI shells (``parbaked admin
