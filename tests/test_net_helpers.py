@@ -56,3 +56,70 @@ def test_ipv6_host_returns_false_via_oserror_swallow() -> None:
     lets uvicorn handle its own binding errors as a fallback rather
     than the probe blocking a valid IPv6 config (#315 Devin)."""
     assert port_in_use("::1", _free_port()) is False
+
+
+# ---------- #743 belt-and-braces: widened except clause ----------
+#
+# The primary #743 fix is at the CLI layer in ``cli/ops.py`` — reject
+# non-ASCII / interior-whitespace hosts before they reach this helper.
+# The except clause here was widened from ``OSError`` to
+# ``(OSError, UnicodeError, TypeError, socket.gaierror)`` as a defence-
+# in-depth: if a future caller (a new CLI flag, an MCP path, an
+# integration test) bypasses the validator and feeds the helper a
+# non-ASCII host, CPython's IDNA path raises ``TypeError`` (NOT
+# ``OSError``) and we should still return ``False`` (= "couldn't
+# probe") rather than dumping a Rich traceback.
+
+
+def test_port_in_use_handles_unicode_error_gracefully(monkeypatch) -> None:
+    """If ``connect_ex`` raises ``UnicodeError`` (the documented IDNA
+    failure shape for some non-ASCII labels), the helper must swallow
+    it and return False. Pre-#743 the except only caught ``OSError`` —
+    a future validator gap would have dumped a Rich traceback."""
+
+    class _FakeSocket:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc) -> None:
+            pass
+
+        def settimeout(self, _t) -> None:
+            pass
+
+        def connect_ex(self, _addr) -> int:
+            raise UnicodeError("simulated IDNA failure")
+
+    monkeypatch.setattr(socket, "socket", _FakeSocket)
+    assert port_in_use("any-host", 12345) is False
+
+
+def test_port_in_use_handles_typeerror_gracefully(monkeypatch) -> None:
+    """CPython's actual non-ASCII shape is
+    ``TypeError: encoding of hostname failed`` (not ``OSError``,
+    not ``UnicodeError``). Make sure the widened except clause catches
+    the precise shape that motivated the belt-and-braces — a future
+    validator gap should degrade to "couldn't probe → let uvicorn
+    decide" rather than crashing the CLI."""
+
+    class _FakeSocket:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc) -> None:
+            pass
+
+        def settimeout(self, _t) -> None:
+            pass
+
+        def connect_ex(self, _addr) -> int:
+            raise TypeError("encoding of hostname failed")
+
+    monkeypatch.setattr(socket, "socket", _FakeSocket)
+    assert port_in_use("fôô", 12345) is False

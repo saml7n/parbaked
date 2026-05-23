@@ -24,6 +24,17 @@ promises a CHANGELOG migration recipe for every breaking change.
   with reversed-display name) was security-adjacent — an arbitrary-
   write primitive in a context the operator scans manually before
   off-boarding. Sibling-family completion of #736.
+- **#743 STABLE-BLOCKER HIGH — `parbaked dev --host` rejects non-ASCII +
+  invalid-syntax hosts.** The #735 fix only handled empty / control-
+  char hosts; non-ASCII (e.g. `fôô`, `U+202E RLO`) leaked a
+  `TypeError: encoding of hostname failed` from CPython's `sock.connect_ex`
+  IDNA encoding, and invalid syntax (e.g. `"not a valid host"`) leaked
+  uvicorn's `[Errno 8]` gaierror. Now the validator rejects any
+  non-ASCII char + whitespace inside the host with the friendly
+  `✗ --host ...` line. Belt-and-braces: `_port_in_use` widens its
+  except clause from `OSError` to `(OSError, UnicodeError, TypeError,
+  socket.gaierror)` so a future validator gap degrades gracefully.
+  Direct sibling-family completion of #735.
 
 ### Fixed
 

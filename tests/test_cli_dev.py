@@ -204,6 +204,92 @@ def test_dev_rejects_newline_in_host(runner, tmp_path, monkeypatch) -> None:
     assert "control characters" in result.output
 
 
+# ---------- #743 rejection tests (sibling-family completion of #735) ----------
+#
+# Pre-#743 the #735 validator only caught empty + control-char hosts.
+# Two traceback-leak shapes remained:
+# - non-ASCII chars (e.g. ``fôô``, ``U+202E RLO``) leaked a
+#   ``TypeError: encoding of hostname failed`` from CPython's
+#   ``sock.connect_ex`` IDNA path — past the ``OSError``-only except
+#   in ``_port_in_use``.
+# - invalid-syntax hosts (e.g. ``"not a valid host"`` with interior
+#   spaces) reached uvicorn and surfaced an opaque ``[Errno 8]``
+#   gaierror, with no friendly ``✗ --host …`` line.
+# Now both shapes are rejected at the CLI layer with exit 2.
+
+
+def test_dev_rejects_non_ascii_host_flag(runner, tmp_path, monkeypatch) -> None:
+    """``--host fôô`` (Latin-1 accented chars) rejected with the friendly
+    ASCII-only message. Pre-743, this leaked
+    ``TypeError: encoding of hostname failed`` from the IDNA path
+    inside CPython's ``sock.connect_ex`` because the ``_port_in_use``
+    pre-flight only caught ``OSError``."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    result = runner.invoke(app, ["dev", "--host", "fôô"])
+    assert result.exit_code != 0, result.output
+    assert "ASCII" in result.output
+
+
+def test_dev_rejects_rlo_host(runner, tmp_path, monkeypatch) -> None:
+    """``--host $'host\\u202ebad'`` (Right-to-Left Override, the
+    Trojan-Source character) rejected. Same shape as the non-ASCII
+    case but with a homoglyph/visual-spoof angle on top of the
+    traceback-leak: U+202E reverses display order, which is exactly
+    the supply-chain-attack pattern operators ought to be protected
+    from at the CLI surface."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    result = runner.invoke(app, ["dev", "--host", "host‮bad"])
+    assert result.exit_code != 0, result.output
+    assert "ASCII" in result.output
+
+
+def test_dev_rejects_whitespace_inside_host(runner, tmp_path, monkeypatch) -> None:
+    """``--host "not a valid host"`` rejected with the friendly
+    "contains whitespace" message. ``.strip()`` only handles
+    leading/trailing whitespace — interior spaces would otherwise
+    reach uvicorn and leak an opaque ``[Errno 8]`` gaierror."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    result = runner.invoke(app, ["dev", "--host", "not a valid host"])
+    assert result.exit_code != 0, result.output
+    assert "whitespace" in result.output
+
+
+def test_dev_accepts_ascii_hostname(runner, tmp_path, monkeypatch) -> None:
+    """``--host my-server.local`` (a normal DNS name with hyphens +
+    dots) still accepted. Guards against the validator becoming
+    over-eager and rejecting valid ASCII hostnames."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev", "--host", "my-server.local"])
+    assert result.exit_code == 0, result.output
+    cmd = captured["cmd"]
+    assert "--host" in cmd
+    assert cmd[cmd.index("--host") + 1] == "my-server.local"
+
+
+def test_dev_accepts_ip_with_dots(runner, tmp_path, monkeypatch) -> None:
+    """``--host 192.168.1.1`` (a normal IPv4 address) still accepted.
+    Dots are ASCII-printable so the non-ASCII check leaves them alone,
+    digits are obviously ASCII, no whitespace anywhere — the happy
+    path for the most common LAN-bind shape."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev", "--host", "192.168.1.1"])
+    assert result.exit_code == 0, result.output
+    cmd = captured["cmd"]
+    assert "--host" in cmd
+    assert cmd[cmd.index("--host") + 1] == "192.168.1.1"
+
+
 # ---------- sanity tests (happy paths must still work) ----------
 #
 # Each of these mocks ``subprocess.run`` so uvicorn never actually

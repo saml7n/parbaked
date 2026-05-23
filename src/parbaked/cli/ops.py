@@ -530,6 +530,22 @@ def dev(
     if any(ord(c) < 0x20 or c == "\x7f" for c in host):
         error(f"--host {host!r} contains control characters.")
         raise typer.Exit(2)
+    # #743: extend #735's validator. The pre-743 gate caught empty +
+    # control-char hosts but not the two remaining traceback-leak
+    # shapes: non-ASCII (e.g. ``fôô`` or ``U+202E RLO``) made CPython's
+    # IDNA-encoding path inside ``sock.connect_ex`` raise
+    # ``TypeError: encoding of hostname failed`` — past the ``OSError``-
+    # only except in ``_port_in_use`` — and invalid-syntax hosts (e.g.
+    # ``"not a valid host"``) reached uvicorn and surfaced an opaque
+    # ``[Errno 8]`` gaierror. RFC 952 / 1123 hostnames are ASCII-only,
+    # so reject anything outside printable ASCII at the CLI layer + any
+    # interior whitespace (.strip() above only handles leading/trailing).
+    if any(ord(c) > 0x7e for c in host):
+        error(f"--host {host!r}: must be ASCII letters/digits/hyphens/dots only.")
+        raise typer.Exit(2)
+    if any(c.isspace() for c in host):
+        error(f"--host {host!r}: contains whitespace.")
+        raise typer.Exit(2)
     # Validate port range BEFORE any socket probe (#391). connect_ex raises
     # OverflowError (not OSError) for ports outside 0-65535, and the
     # port-in-use pre-flight below only catches OSError — without this
