@@ -442,3 +442,82 @@ def test_dev_spawns_uvicorn_with_valid_env(runner, tmp_path, monkeypatch) -> Non
     cmd = captured["cmd"]
     assert "uvicorn" in cmd
     assert "parbaked.runtime:create_app" in cmd
+
+
+# ---------- LAN-exposure banner warning (#750) ----------
+#
+# Pre-fix, ``parbaked dev --host 0.0.0.0`` printed the auto-generated
+# admin password on the ``Admin pass:`` banner line WITHOUT flagging
+# that the admin UI was reachable from every host on the LAN. The
+# operator's mental model — "I'm running localhost; nobody else can
+# see this" — quietly stopped being true.
+#
+# Post-fix, a one-line warning lands ABOVE the uvicorn child's banner
+# (i.e. printed by the parent ``parbaked dev`` process before
+# ``subprocess.run`` for uvicorn) whenever ``host`` resolves to a
+# bind-all interface: ``0.0.0.0`` for IPv4, ``::`` for IPv6.
+
+
+def test_dev_banner_warns_on_0_0_0_0_host(runner, tmp_path, monkeypatch) -> None:
+    """``parbaked dev --host 0.0.0.0`` prints the LAN-exposure
+    warning before the uvicorn child starts (#750).
+
+    Mocks ``subprocess.run`` so uvicorn never actually exec's. The
+    warning is emitted by the parent CLI process, so we capture it
+    via ``result.output`` and check for the LAN-warning sigil + the
+    word ``LAN`` (since the operator scans the line for "LAN" / "⚠"
+    when triaging the banner).
+    """
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev", "--host", "0.0.0.0"])
+    assert result.exit_code == 0, result.output
+    # Warning sigil + LAN keyword + sensitivity hint must all appear
+    # — together they flag the LAN-exposure root cause AND the
+    # admin-password cleartext risk that motivated #750.
+    assert "⚠" in result.output, result.output
+    assert "LAN" in result.output, result.output
+    assert "sensitive" in result.output, result.output
+    assert "0.0.0.0" in result.output, result.output
+
+
+def test_dev_banner_warns_on_ipv6_any_host(runner, tmp_path, monkeypatch) -> None:
+    """``parbaked dev --host ::`` (IPv6 bind-all) triggers the same
+    LAN warning (#750). ``::`` is the IPv6 analogue of ``0.0.0.0``
+    — same LAN-exposure shape, same warning."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev", "--host", "::"])
+    assert result.exit_code == 0, result.output
+    assert "⚠" in result.output, result.output
+    assert "LAN" in result.output, result.output
+    assert "sensitive" in result.output, result.output
+    # Banner echoes the literal host value so the operator knows
+    # which flag value triggered the warning.
+    assert "::" in result.output, result.output
+
+
+def test_dev_banner_no_warning_on_127_0_0_1(runner, tmp_path, monkeypatch) -> None:
+    """Sanity: the loopback default does NOT print the LAN warning
+    (#750). The warning is gated on bind-all interfaces only — false
+    positives on the normal-case loopback would train operators to
+    ignore the sigil."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev", "--host", "127.0.0.1"])
+    assert result.exit_code == 0, result.output
+    # No LAN-exposure warning on loopback. Check the unambiguous
+    # tokens — ``LAN`` is the dead giveaway, ``sensitive`` is the
+    # secondary one. ``⚠`` is too generic (it shows up on the
+    # auto-generated-secrets notes in normal dev runs).
+    assert "LAN" not in result.output, result.output
+    assert "sensitive" not in result.output, result.output

@@ -813,3 +813,127 @@ def test_argv_check_new_path_args_skips_when_no_new_subcommand(monkeypatch) -> N
 
     monkeypatch.setattr(_sys, "argv", ["parbaked", "version"])
     cli_main._argv_check_new_path_args()  # no exception expected
+
+
+# ============================================================
+# #753 — ``parbaked new --parent <bad>`` distinguishes
+# ENOENT / EACCES / EROFS in the friendly error.
+# ============================================================
+#
+# Pre-fix, ``parbaked new myapp --parent /does/not/exist`` ran
+# ``mkdir(parents=True, exist_ok=True)`` against the resolved target,
+# which on macOS walks up to the read-only ``/`` and surfaces EROFS
+# via the #736 ``except OSError`` wrap. The operator sees "Read-only
+# file system" — a misleading hint when the real fix is "the parent
+# directory you named doesn't exist."
+#
+# Post-fix, a pre-flight stat on ``--parent`` classifies the three
+# common cases BEFORE mkdir runs, surfacing the right hint:
+#
+# - ENOENT  → ``✗ --parent '<path>' does not exist``
+# - EACCES  → ``✗ --parent '<path>' is not writable (permission denied)``
+# - EROFS   → ``✗ --parent '<path>' is on a read-only filesystem``
+#
+# Anything else (mid-path failure during mkdir, target ``name``
+# colliding with a regular file along the way) falls through to the
+# existing #736 OSError wrap.
+
+
+def test_new_distinguishes_enoent_parent(tmp_path: Path) -> None:
+    """``--parent`` pointing at a non-existent path surfaces the
+    ENOENT-specific hint (#753).
+
+    Triggering case from the brief: a path with a missing parent
+    chain. Pre-fix the operator saw "Read-only file system" because
+    mkdir(parents=True) walked up to ``/`` on macOS; post-fix the
+    pre-flight stat catches ``FileNotFoundError`` and surfaces
+    ``does not exist`` instead.
+    """
+    bogus = tmp_path / "does" / "not" / "exist"
+    result = runner.invoke(
+        cli_app,
+        ["new", "myapp", "--parent", str(bogus), "--no-install"],
+    )
+    assert result.exit_code == 1, result.output
+    # The ENOENT-specific phrasing — "does not exist" — must appear,
+    # and the misleading pre-fix "Read-only file system" hint must
+    # NOT show up.
+    assert "does not exist" in result.output, result.output
+    assert "Read-only" not in result.output, result.output
+    # Friendly envelope only — no Rich traceback.
+    assert "Traceback" not in result.output
+
+
+def test_new_distinguishes_eacces_parent(tmp_path: Path, monkeypatch) -> None:
+    """``--parent`` pointing at a path that exists but refuses to
+    stat with EACCES surfaces the permission-denied hint (#753).
+
+    We mock ``Path.stat`` (not ``Path.mkdir``) because the new
+    pre-flight runs ``parent_path.stat()`` BEFORE mkdir, and the
+    EACCES classification happens at the stat() catch site. Using
+    a real chmod-based fixture would be flaky on CI runners that
+    run as root (root bypasses mode bits) — the mock pins the
+    classification path."""
+    real_stat = Path.stat
+
+    def fake_stat(self, *args, **kwargs):
+        # Only intercept the caller's literal ``--parent`` path so
+        # tmp_path scaffolding mkdirs still work.
+        if str(self) == str(tmp_path / "denied"):
+            raise PermissionError(13, "Permission denied")
+        return real_stat(self, *args, **kwargs)
+
+    # The path must exist as a string the validator runs against —
+    # we never touch its real bytes since the mock intercepts. No
+    # need to create it.
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    result = runner.invoke(
+        cli_app,
+        ["new", "myapp", "--parent", str(tmp_path / "denied"), "--no-install"],
+    )
+    assert result.exit_code == 1, result.output
+    assert "not writable" in result.output, result.output
+    assert "permission denied" in result.output.lower(), result.output
+    assert "Traceback" not in result.output
+
+
+def test_new_distinguishes_erofs_parent(tmp_path: Path, monkeypatch) -> None:
+    """``--parent`` pointing at a read-only filesystem surfaces the
+    EROFS-specific hint (#753). Mocks ``Path.stat`` to raise the
+    OSError with the EROFS errno (30 on Linux/macOS)."""
+    import errno
+
+    real_stat = Path.stat
+
+    def fake_stat(self, *args, **kwargs):
+        if str(self) == str(tmp_path / "rofs"):
+            raise OSError(errno.EROFS, "Read-only file system")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    result = runner.invoke(
+        cli_app,
+        ["new", "myapp", "--parent", str(tmp_path / "rofs"), "--no-install"],
+    )
+    assert result.exit_code == 1, result.output
+    assert "read-only filesystem" in result.output.lower(), result.output
+    # ``--parent`` prefix must be present so the operator knows
+    # which arg the OS is complaining about (the misleading
+    # "cannot create '<target>': Read-only file system" the pre-
+    # fix message produced pointed at the target, not the parent).
+    assert "--parent" in result.output, result.output
+    assert "Traceback" not in result.output
+
+
+def test_new_valid_parent_still_works(tmp_path: Path) -> None:
+    """Sanity: a valid, existing parent still scaffolds (#753).
+
+    The pre-flight distinguisher must not over-reject the common
+    happy path. Mirrors ``test_new_with_valid_parent_works`` (#736)
+    but pinned against the #753 stat-call addition specifically."""
+    result = runner.invoke(
+        cli_app,
+        ["new", "myapp2", "--parent", str(tmp_path), "--no-install"],
+    )
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "myapp2" / "parbaked.toml").exists()

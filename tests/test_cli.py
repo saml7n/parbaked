@@ -3021,12 +3021,16 @@ def test_completions_powershell_prints_powershell_script() -> None:
     assert "_PARBAKED_COMPLETE" in result.output
 
 
-def test_completions_invalid_shell_exits_one_with_friendly_error() -> None:
-    """An unknown shell exits 1 with an error message that lists the
-    valid choices — so users grepping ``--help`` or hitting a typo
-    discover what they meant."""
+def test_completions_invalid_shell_exits_two_with_friendly_error() -> None:
+    """An unknown shell exits 2 (Typer's argv-error convention) with
+    an error message that lists the valid choices — so users grepping
+    ``--help`` or hitting a typo discover what they meant.
+
+    #752: was exit 1 prior to a24; bumped to 2 to match the rest of
+    the CLI's argv-rejection convention (port range #391, host shape
+    #735, path arg #736)."""
     result = runner.invoke(cli_app, ["completions", "tcsh"])
-    assert result.exit_code == 1, result.output
+    assert result.exit_code == 2, result.output
     # The error names the bad input AND lists every valid shell, so the
     # user can fix the typo without re-reading the manpage.
     combined = result.output + (result.stderr if result.stderr_bytes else "")

@@ -774,6 +774,25 @@ def dev(
         display_host = "localhost" if host in ("127.0.0.1", "0.0.0.0", "") else host
         env["PARBAKED_APP_URL"] = f"http://{display_host}:{port}"
 
+    # #750: LAN-exposure warning. When ``--host`` resolves to a
+    # bind-all interface (``0.0.0.0`` for IPv4, ``::`` for IPv6), the
+    # admin UI at ``/auth/admin`` is reachable from every host on the
+    # LAN — and the boot banner the uvicorn child prints a few lines
+    # below carries the auto-generated admin password in cleartext on
+    # the ``Admin pass:`` line. Operators glance at the banner, see a
+    # localhost-looking URL, and miss that the cleartext password is
+    # one curl away for anyone sharing their wifi. Print a one-line
+    # warning before the uvicorn child starts so it lands ABOVE the
+    # password line, treating the whole banner output as sensitive.
+    if host in {"0.0.0.0", "::"}:
+        stderr_console.print(
+            f"⚠ binding to {host} — admin UI is reachable from the LAN. "
+            "Admin password is shown below; treat the banner output as "
+            "sensitive.",
+            markup=False,
+            highlight=False,
+        )
+
     # Record the bound port so sibling CLI shells (``parbaked admin
     # signin``, ``parbaked users issue-reset``) can mint URLs that
     # actually resolve to this server instead of the

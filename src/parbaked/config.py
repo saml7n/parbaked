@@ -816,6 +816,63 @@ class ParbakedConfig(BaseSettings):
         ),
     )
 
+    @field_validator("app_url")
+    @classmethod
+    def _validate_app_url(cls, value: str) -> str:
+        """Reject ``app_url`` values that aren't a parseable HTTP(S) URL (#751).
+
+        Pre-fix, ``PARBAKED_APP_URL='not a url'`` (or any junk string —
+        whitespace, missing scheme, control chars) flowed through to
+        the field verbatim. ``parbaked status --json`` then echoed
+        ``"app_url": "not a url"`` and, worse, magic-link emails
+        rendered with the junk substituted into the ``href`` —
+        silently broken sign-in / approval flows that look like a
+        parbaked bug from the operator's side.
+
+        Use :class:`pydantic.AnyHttpUrl` to gate on the structural
+        shape (scheme + host) without forcing https-only — local dev
+        commonly uses ``http://localhost:8000`` and the production
+        upgrade is the operator's call, not ours. We parse via
+        ``AnyHttpUrl`` and then return the original string (rather
+        than ``HttpUrl``'s normalised form) so downstream
+        ``app_url.rstrip("/")`` / ``app_url.startswith("http://")``
+        checks across the codebase keep working with the value the
+        operator typed. Empty string is rejected too — ``app_url`` has
+        a non-empty default, so an explicit empty value is a typo,
+        not a "use the default" signal.
+        """
+        # ``str.strip() == ""`` catches both empty and whitespace-only.
+        # The default is ``http://localhost:8000`` — an empty value
+        # arriving here means the operator set ``PARBAKED_APP_URL=``
+        # or ``app_url = ""`` in parbaked.toml, which is a typo we
+        # want to surface (#751).
+        if not value or not value.strip():
+            raise ValueError(
+                "app_url must not be empty — it gates the magic-link "
+                "href in every outbound email. Set a value like "
+                "'http://localhost:8000' (dev) or 'https://yourdomain.com' "
+                "(prod), or unset the variable to fall back to the "
+                "default."
+            )
+        # Use ``AnyHttpUrl`` for the structural-shape check. ``HttpUrl``
+        # would force a TLD on the host and reject ``http://localhost``
+        # — the dev-default — so ``AnyHttpUrl`` is the right primitive
+        # here.
+        from pydantic import AnyHttpUrl, TypeAdapter
+        from pydantic import ValidationError as _ValidationError
+
+        try:
+            TypeAdapter(AnyHttpUrl).validate_python(value)
+        except _ValidationError as exc:
+            raise ValueError(
+                f"app_url={value!r} is not a valid URL — every "
+                f"outbound email's magic-link href is built from "
+                f"this value, so a bad URL silently corrupts the "
+                f"sign-in / approval flow. Set a scheme + host like "
+                f"'http://localhost:8000' or 'https://yourdomain.com'."
+            ) from exc
+        return value
+
     @field_validator("app_name")
     @classmethod
     def _validate_app_name(cls, value: str) -> str:
