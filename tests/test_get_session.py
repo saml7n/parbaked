@@ -345,3 +345,104 @@ def test_cli_users_approve_fires_hook_that_uses_session_scope(
     # which under our fix transiently installs the proxy and restores
     # on exit; double-check the restore actually happened).
     assert runtime._active is None
+
+
+def _write_models_with_unique_table(tmp_path: Path, table_name: str) -> None:
+    """Write a ``models.py`` declaring a single table whose ``__tablename__``
+    is ``table_name``. Each #681 regression test gets its own table
+    name so cross-test SQLModel metadata pollution (the suite shares
+    the global ``SQLModel.metadata`` registry across tmp_paths) doesn't
+    fire ``InvalidRequestError: Table 'X' is already defined``.
+    """
+    (tmp_path / "models.py").write_text(textwrap.dedent(f"""
+        from sqlmodel import Field, SQLModel
+        from uuid import UUID
+
+        class Note(SQLModel, table=True, extend_existing=True):
+            __tablename__ = {table_name!r}
+            id: int | None = Field(default=None, primary_key=True)
+            user_id: UUID | None = Field(default=None, foreign_key="users.id")
+            body: str
+    """).lstrip())
+
+
+def test_session_scope_auto_commits_on_clean_exit(tmp_path: Path) -> None:
+    """#681: ``with session_scope() as s: s.add(...)`` (no explicit
+    commit) must persist the row when the body exits cleanly. Pre-fix
+    the underlying ``Session(engine)`` context manager closed without
+    committing, so the write was silently dropped — a footgun for
+    agents writing the natural-looking shape."""
+    _write_models_with_unique_table(tmp_path, "note_681_auto")
+    runtime.create_app(
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="x",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    from models import Note  # noqa: PLC0415 — models.py is the consumer's table
+
+    # No explicit commit inside the block.
+    with parbaked.session_scope() as session:
+        session.add(Note(body="auto-commit"))
+
+    # Fresh session must observe the row that the previous block wrote.
+    with parbaked.session_scope() as session:
+        from sqlmodel import select  # noqa: PLC0415
+        rows = session.exec(select(Note)).all()
+        assert len(rows) == 1
+        assert rows[0].body == "auto-commit"
+
+
+def test_session_scope_explicit_commit_then_auto_commit_is_noop(
+    tmp_path: Path,
+) -> None:
+    """#681: explicit ``session.commit()`` inside the body remains valid
+    — the trailing auto-commit becomes a no-op so existing hook bodies
+    that committed explicitly keep working without double-write or
+    error."""
+    _write_models_with_unique_table(tmp_path, "note_681_explicit")
+    runtime.create_app(
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="x",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    from models import Note  # noqa: PLC0415
+    from sqlmodel import select  # noqa: PLC0415
+
+    with parbaked.session_scope() as session:
+        session.add(Note(body="explicit-commit"))
+        session.commit()
+        # Body continues — the auto-commit at scope exit must not raise
+        # and must not duplicate the row.
+
+    with parbaked.session_scope() as session:
+        rows = session.exec(select(Note)).all()
+        assert len(rows) == 1
+        assert rows[0].body == "explicit-commit"
+
+
+def test_session_scope_rollback_on_exception(tmp_path: Path) -> None:
+    """#681: if the body raises, pending writes are rolled back and the
+    exception propagates. Without the rollback an in-progress transaction
+    could leak into a sibling session via the connection pool."""
+    _write_models_with_unique_table(tmp_path, "note_681_rollback")
+    runtime.create_app(
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'pb.db'}",
+        admin_password="x",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    from models import Note  # noqa: PLC0415
+    from sqlmodel import select  # noqa: PLC0415
+
+    with pytest.raises(ValueError, match="boom"), parbaked.session_scope() as session:
+        session.add(Note(body="rolled-back"))
+        raise ValueError("boom")
+
+    with parbaked.session_scope() as session:
+        rows = session.exec(select(Note)).all()
+        assert rows == []
