@@ -59,6 +59,15 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **#718 MED** — `parbaked jobs retry|cancel <huge-int> --json` and
+  `parbaked jobs purge --older-than <huge>m --json` no longer leak the
+  raw `OverflowError` traceback from SQLite's INTEGER binding /
+  `timedelta(seconds=...)`. The CLI now wraps the int / older-than
+  boundary in `try/except (OverflowError, ValueError)` and emits the
+  standard `{"ok": false, "error": ...}` envelope (stderr under
+  `--json`, plain error line otherwise; exit 1 in both cases). Same
+  envelope-discipline family as #662 / #643.
+
 ## [1.4.0a20] — 2026-05-23
 
 Twentieth alpha. Bundles all 5 a19 FULL-SUITE findings via the pipelining batch-merge:

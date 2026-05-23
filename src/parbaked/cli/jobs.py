@@ -222,7 +222,11 @@ def _emit_envelope(envelope: dict, *, as_json: bool, success_template: str | Non
     """
     if as_json:
         ok = envelope.get("ok", False)
-        rendered = _json.dumps(envelope, indent=2)
+        # #720: compact single-line JSON to match the rest of the CLI's
+        # --json envelopes (status, users *, eject, admin signin). The
+        # previous indent=2 broke `parbaked jobs ... --json | jq` pipeline
+        # consistency (other verbs emitted single-line).
+        rendered = _json.dumps(envelope)
         if ok:
             print(rendered)
         else:
@@ -269,6 +273,13 @@ def retry_job(
             _emit_envelope(envelope, as_json=as_json)
             return
         raise
+    except (OverflowError, ValueError):
+        # #718: an out-of-range id (huge int) overflows SQLite's INTEGER
+        # binding. Surface the standard envelope instead of leaking the
+        # raw traceback. Same family as #662 / #643.
+        envelope = {"ok": False, "error": f"job id {id} is out of range"}
+        _emit_envelope(envelope, as_json=as_json)
+        return
     if not envelope.get("ok", False):
         _emit_envelope(envelope, as_json=as_json)
         return
@@ -312,6 +323,12 @@ def cancel_job(
             _emit_envelope(envelope, as_json=as_json)
             return
         raise
+    except (OverflowError, ValueError):
+        # #718: huge-int id overflows SQLite INTEGER binding. Same
+        # envelope-discipline family as #662 / #643.
+        envelope = {"ok": False, "error": f"job id {id} is out of range"}
+        _emit_envelope(envelope, as_json=as_json)
+        return
     _emit_envelope(
         envelope,
         as_json=as_json,
@@ -355,8 +372,12 @@ def purge_jobs(
     require_in_project("jobs purge", as_json=as_json)
     try:
         older_than_seconds = _parse_older_than(older_than)
-    except ValueError as exc:
-        envelope = {"ok": False, "error": str(exc)}
+    except (OverflowError, ValueError) as exc:
+        # #718: a huge ``--older-than`` value parses fine in Python
+        # (arbitrary-precision ints) but overflows ``timedelta`` /
+        # SQLite later. Catch at the boundary so the envelope shape
+        # stays consistent with the #643 stream-discipline contract.
+        envelope = {"ok": False, "error": str(exc) or "--older-than is out of range"}
         _emit_envelope(envelope, as_json=as_json)
         return
 
@@ -395,6 +416,13 @@ def purge_jobs(
             _emit_envelope(envelope, as_json=as_json)
             return
         raise
+    except (OverflowError, ValueError):
+        # #718: huge ``--older-than`` overflows ``timedelta(seconds=...)``
+        # inside ``purge_jobs``. Surface the envelope instead of the
+        # raw traceback. Same family as #662 / #643.
+        envelope = {"ok": False, "error": "--older-than is out of range"}
+        _emit_envelope(envelope, as_json=as_json)
+        return
     _emit_envelope(
         envelope,
         as_json=as_json,
