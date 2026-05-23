@@ -15,6 +15,27 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+### Fixed
+
+## [1.4.0a24] — 2026-05-23
+
+Twenty-fourth alpha. Bundles all 11 a23 FULL-SUITE findings via the pipelining batch-merge:
+
+- **#747 STABLE-BLOCKER SECURITY/HIGH** — 6 sibling token types bind `iss=app_name` (closes cross-app admin takeover via shared `.parbaked.json`); completes #537 issuer-binding.
+- **#743 STABLE-BLOCKER HIGH** — `dev --host` rejects non-ASCII + invalid-syntax (#735 sibling).
+- **#744 STABLE-BLOCKER HIGH** — `eject --output` path guards + friendly mkdir errors (#736 sibling).
+- **#745 STABLE-BLOCKER HIGH** — `dev` uvicorn child envelope on bad `PARBAKED_*` (#734 sibling).
+- **#746 MED** — 14 MCP tools catch `ParbakedConfigError` and surface the envelope (#734 MCP-side).
+- **#748 MED** — argv-level CLI helpers honor `--json`.
+- **#749 MED** — `admin reset-password --json` added.
+- **#750/#751/#752/#753 LOW** polish bundle — LAN-exposure banner warning, `PARBAKED_APP_URL` HttpUrl validation, completions exit code, `new --parent` ENOENT/EACCES/EROFS distinguishing.
+
+Trajectory: a23 (4 HIGH + 3 MED + 4 LOW, all NEW-family) → a24. Convergence note: the tester's a23 verdict ("0-day or whack-a-mole?") identified all 4 HIGH/SEC findings as latent siblings of prior fixes — a25 will ship the 4 architectural lifts (#755) + the mcp/server.py split (#760) to drain the family structurally.
+
+### Added
+
+### Security
+
 - **#744 STABLE-BLOCKER HIGH — `parbaked eject --output` rejects
   NUL / Cf / Cc (RLO, ZWSP, BEL, BOM) chars and wraps mkdir errors
   in the friendly `✗ ...` envelope.** Pre-fix, the #736 path-guard
