@@ -439,10 +439,9 @@ def test_session_scope_rollback_on_exception(tmp_path: Path) -> None:
     from models import Note  # noqa: PLC0415
     from sqlmodel import select  # noqa: PLC0415
 
-    with pytest.raises(ValueError, match="boom"):
-        with parbaked.session_scope() as session:
-            session.add(Note(body="rolled-back"))
-            raise ValueError("boom")
+    with pytest.raises(ValueError, match="boom"), parbaked.session_scope() as session:
+        session.add(Note(body="rolled-back"))
+        raise ValueError("boom")
 
     with parbaked.session_scope() as session:
         rows = session.exec(select(Note)).all()
