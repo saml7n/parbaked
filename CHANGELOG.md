@@ -66,6 +66,21 @@ promises a CHANGELOG migration recipe for every breaking change.
   transport. Now rejected with `"name must be a str, got <type>"`.
   `bool` is rejected explicitly (string-resembling JSON-RPC shape) by
   the `isinstance(str)` check, which excludes `True` / `False`.
+- **#695 MED — MCP bool-param typeguards on 4 tools.** Carry-over from
+  the #601 / #661 discipline. ``_coerce_port`` rejects ``bool`` BEFORE
+  ``int`` because ``isinstance(True, int)`` is True in Python — ``True``
+  would otherwise silently coerce to port 1. The same drift hit the
+  other direction on any tool taking a ``bool`` parameter:
+  ``tool_add_route(requires_auth=...)``,
+  ``tool_add_model(per_user=...)``,
+  ``tool_users_reject(no_email=...)``, and ``tool_eject(force=...)``
+  silently truthy-coerced ``None`` / ``42`` / ``"true"`` / ``[]`` and
+  materialised a file (route body / model class / eject export) or
+  sent an email with the wrong semantics. Each bool parameter now
+  gets its own ``isinstance(arg, bool)`` typeguard BEFORE the
+  filesystem write / DB write / email send. Same #601 family,
+  inverted: reject non-bool inputs explicitly rather than ride
+  Python's truthiness.
   ([CHANGELOG.md](CHANGELOG.md), [src/parbaked/mcp/server.py](src/parbaked/mcp/server.py)).
 
 ## [1.4.0a19] — 2026-05-23
