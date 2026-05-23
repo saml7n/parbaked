@@ -56,6 +56,31 @@ promises a CHANGELOG migration recipe for every breaking change.
   consumers can still pick an ASCII transliteration. Same
   homoglyph-protection family as #604, applied to the model name
   axis.
+- **#722 SECURITY/HIGH — XFF rate-limit bypass closed at the uvicorn
+  layer.** uvicorn's ``ProxyHeadersMiddleware`` defaults to
+  ``proxy_headers=True`` with ``forwarded_allow_ips="127.0.0.1"``. When
+  the immediate peer is loopback — every ``parbaked dev`` session, plus
+  any ``nginx → 127.0.0.1:8000 → uvicorn`` deploy — uvicorn rewrote
+  ``request.client.host`` from a request-supplied ``X-Forwarded-For``
+  BEFORE ``_clientip.client_ip`` ran. Even with the safe-default
+  ``trust_proxy_headers=False`` (the #134 fix), parbaked then fell back
+  to the already-spoofed ``client.host`` value and an attacker rotated
+  XFF to mint a fresh rate-limit bucket per request — bypassing
+  brute-force protection on ``/auth/login``, ``/auth/signup``,
+  ``/auth/forgot-password``, ``/auth/admin/login`` and the JSON admin
+  reset surface (reproducer in #722: 30 sequential login attempts in
+  ~2s, zero 429s). ``parbaked dev`` and the deploy-gen Dockerfile CMD
+  now pass ``--no-proxy-headers`` to uvicorn, so parbaked alone owns
+  the XFF-trust decision via ``trust_proxy_headers``. ``_clientip.client_ip``
+  reads XFF directly when that's True (fly.io / Cloudflare deploys keep
+  working without behavioural change — operators who already set
+  ``PARBAKED_TRUST_PROXY_HEADERS=true`` see no difference). Default-config
+  dev users gain the safe behaviour at no cost.
+  ([CHANGELOG.md](CHANGELOG.md),
+  [src/parbaked/cli/ops.py](src/parbaked/cli/ops.py),
+  [src/parbaked/cli/deploy_gen.py](src/parbaked/cli/deploy_gen.py),
+  [src/parbaked/cli/deploy_templates/Dockerfile](src/parbaked/cli/deploy_templates/Dockerfile),
+  [src/parbaked/ratelimit.py](src/parbaked/ratelimit.py)).
 
 ### Fixed
 

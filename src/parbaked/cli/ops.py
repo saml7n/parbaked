@@ -587,7 +587,21 @@ def dev(
         raise typer.Exit(1)
     app = "parbaked.runtime:create_app"
 
-    cmd = ["uvicorn", app, "--port", str(port), "--host", host, "--factory"]
+    # ``--no-proxy-headers`` (#722). uvicorn's ProxyHeadersMiddleware
+    # defaults ``proxy_headers=True`` with ``forwarded_allow_ips="127.0.0.1"``
+    # — when the immediate peer is loopback (every ``parbaked dev``
+    # session, plus any ``nginx → 127.0.0.1:8000 → uvicorn`` deploy),
+    # uvicorn rewrites ``request.client.host`` from ``X-Forwarded-For``
+    # BEFORE parbaked's ``_clientip.client_ip`` ever runs. The
+    # rate-limiter's ``trust_proxy_headers=False`` decision then keys off
+    # a request-supplied value and an attacker rotates XFF to get a fresh
+    # rate-limit bucket per request — a brute-force-protection bypass on
+    # /auth/login, /auth/signup, /auth/forgot-password, and friends.
+    # parbaked already reads XFF itself in ``_clientip.client_ip`` when
+    # ``trust_proxy_headers=True``, so uvicorn's rewrite is redundant in
+    # the trusted-proxy case and unsafe in the default case. Disable it
+    # unconditionally and let parbaked own the trust decision end-to-end.
+    cmd = ["uvicorn", app, "--port", str(port), "--host", host, "--factory", "--no-proxy-headers"]
     # Mirror the verbosity flag onto uvicorn's own log level so the
     # child's INFO stream (``INFO: Uvicorn running on …``, the access
     # log, the reloader chatter) follows the operator's intent (#387,

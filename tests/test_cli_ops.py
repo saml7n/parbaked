@@ -221,6 +221,40 @@ def test_dev_builds_uvicorn_argv(runner, tmp_path, monkeypatch) -> None:
     assert "--reload" in captured["cmd"]
 
 
+def test_dev_passes_no_proxy_headers_to_uvicorn(runner, tmp_path, monkeypatch) -> None:
+    """#722: ``parbaked dev`` MUST pass ``--no-proxy-headers`` to uvicorn.
+
+    Without the flag, uvicorn's ProxyHeadersMiddleware (default
+    ``proxy_headers=True``, ``forwarded_allow_ips="127.0.0.1"``) rewrites
+    ``request.client.host`` from ``X-Forwarded-For`` whenever the
+    immediate peer is loopback — every ``parbaked dev`` session. parbaked
+    then keys the rate-limit bucket on the spoofed value (``client_ip``'s
+    ``trust_proxy_headers=False`` fallback uses ``request.client.host``,
+    which has already been rewritten) and an attacker rotates XFF to get
+    a fresh bucket per request — bypassing brute-force protection on
+    /auth/login, /auth/signup, /auth/forgot-password, /auth/admin/login.
+
+    parbaked owns the XFF-trust decision via ``trust_proxy_headers`` and
+    ``_clientip.client_ip`` reads XFF itself when that's True, so uvicorn
+    must never pre-mutate the request.
+    """
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev"])
+    assert result.exit_code == 0
+    assert "--no-proxy-headers" in captured["cmd"], (
+        f"--no-proxy-headers missing from uvicorn argv: {captured['cmd']!r}"
+    )
+    # And the dangerous flag pair MUST NOT be present — passing both is
+    # ambiguous (click takes the last; we want the safe one to win).
+    assert "--proxy-headers" not in captured["cmd"], (
+        f"both --proxy-headers and --no-proxy-headers present: {captured['cmd']!r}"
+    )
+
+
 def test_dev_disables_reload_when_no_reload_passed(runner, tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)

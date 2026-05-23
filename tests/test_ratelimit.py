@@ -149,6 +149,68 @@ def test_xff_ignored_when_proxy_trust_disabled() -> None:
     assert r3.status_code == 429
 
 
+# --- #722: rotating XFF must not buy fresh buckets in default-config dev ---
+
+
+def test_xff_rotation_cannot_bypass_bucket_when_proxy_trust_disabled() -> None:
+    """#722: a real-world bypass against ``parbaked dev`` rotates the
+    ``X-Forwarded-For`` value on each request to mint a fresh rate-limit
+    bucket. Under the safe default ``trust_proxy_headers=False`` (and the
+    matching ``uvicorn --no-proxy-headers`` flag set by ``parbaked dev``),
+    rotation MUST be ineffective — all spoofed values share the one
+    socket-peer bucket. This test exercises the same shape as the issue's
+    reproducer (10 attempts at /auth/login with rotating XFF) and asserts
+    the limit trips on schedule. Without the #722 fix the route was
+    effectively unlimited."""
+    client = _tight_client(
+        trust_proxy_headers=False, ratelimit_login="3/minute"
+    )
+    creds = {"email": "nobody@example.com", "password": "longenoughpassword"}
+    statuses: list[int] = []
+    for i in range(10):
+        r = client.post(
+            "/auth/login",
+            json=creds,
+            headers={"X-Forwarded-For": f"10.0.0.{i + 1}"},
+        )
+        statuses.append(r.status_code)
+    # First 3 should pass slowapi (status 401 for bad creds, NOT 429).
+    # 4th onwards must be 429 — the spoofed XFF doesn't get a fresh
+    # bucket.
+    assert all(s != 429 for s in statuses[:3]), statuses
+    assert all(s == 429 for s in statuses[3:]), statuses
+
+
+def test_xff_rotation_buys_new_buckets_when_proxy_trust_enabled() -> None:
+    """#722 control: with ``trust_proxy_headers=True`` (operator opted in,
+    behind a proxy that strips inbound XFF), each unique XFF value MUST
+    still get its own bucket — that's the legitimate fly.io / Cloudflare
+    behaviour from #131 and the reason ``trust_proxy_headers`` exists at
+    all. Pin it so a future safe-default tightening doesn't accidentally
+    break the trusted-proxy path."""
+    client = _tight_client(
+        trust_proxy_headers=True, ratelimit_login="2/minute"
+    )
+    creds = {"email": "nobody@example.com", "password": "longenoughpassword"}
+    # Burn IP1's 2/minute budget — 3rd request from IP1 must 429.
+    for _ in range(2):
+        assert client.post(
+            "/auth/login", json=creds,
+            headers={"X-Forwarded-For": "203.0.113.1"},
+        ).status_code != 429
+    r3_ip1 = client.post(
+        "/auth/login", json=creds,
+        headers={"X-Forwarded-For": "203.0.113.1"},
+    )
+    assert r3_ip1.status_code == 429
+    # IP2's first request MUST succeed — independent bucket.
+    r1_ip2 = client.post(
+        "/auth/login", json=creds,
+        headers={"X-Forwarded-For": "203.0.113.2"},
+    )
+    assert r1_ip2.status_code != 429
+
+
 # --- #360: x-ratelimit-policy companion header --------------------------
 
 
