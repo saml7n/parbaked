@@ -13,6 +13,18 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Changed
 
+- **#755 Lift 3 — shared `_token_mint()` / `_token_verify()` helpers
+  extracted into `parbaked/auth/_tokens_core.py`.** All 7 token types
+  (session JWT, approval, verify-signup, admin-session, admin-signin,
+  password-reset, email-change) now go through the same helpers, which
+  unconditionally embed `iss=app_name` at mint and pass `issuer=` at
+  decode. Pre-fix, the issuer-binding was duplicated across 12 sites
+  (6 mint + 6 verify pairs) — a future 8th sibling token would have
+  forgotten the iss again. Now it's structurally impossible to mint
+  a token without the issuer. Same public API for each token-type's
+  `mint_*`/`verify_*` functions — byte-identical behaviour, just
+  consolidated through the helpers.
+
 ### Security
 
 ### Fixed

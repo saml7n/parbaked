@@ -38,7 +38,7 @@ short TTLs (<24h) and re-mints are expected on deploy.
 from __future__ import annotations
 
 import secrets as _secrets
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -47,7 +47,7 @@ from pydantic import EmailStr, TypeAdapter, ValidationError
 from sqlalchemy import text
 from sqlmodel import Session
 
-from parbaked.auth.jwt import _issuer
+from parbaked.auth._tokens_core import mint, verify
 from parbaked.config import ParbakedConfig
 
 # Same email validator the request models (SignupRequest, ChangeEmailRequest,
@@ -169,22 +169,20 @@ def create_approval_token(
             "Cannot sign approval token: set PARBAKED_APPROVAL_TOKEN_SECRET "
             "(or PARBAKED_JWT_SECRET as a fallback)."
         )
-    payload = {
-        "sub": str(user_id),
-        "action": action,
-        "aud": _AUDIENCE,
-        "nonce": nonce,
-        "iss": _issuer(config),
-        "iat": datetime.now(UTC),
-        "exp": datetime.now(UTC)
-        + timedelta(hours=config.approval_token_expiry_hours),
-    }
-    return jwt.encode(payload, secret, algorithm="HS256")
+    return mint(
+        {
+            "sub": str(user_id),
+            "action": action,
+            "nonce": nonce,
+        },
+        secret=secret,
+        audience=_AUDIENCE,
+        expiry=timedelta(hours=config.approval_token_expiry_hours),
+        config=config,
+    )
 
 
-def verify_approval_token(
-    token: str, config: ParbakedConfig
-) -> tuple[UUID, ApprovalAction, str]:
+def verify_approval_token(token: str, config: ParbakedConfig) -> tuple[UUID, ApprovalAction, str]:
     """Validate an approval magic link. Returns ``(user_id, action, nonce)``.
 
     Raises :class:`InvalidApprovalToken` for forged / expired / wrong-
@@ -195,13 +193,7 @@ def verify_approval_token(
     """
     secret = config.effective_approval_secret()
     try:
-        payload = jwt.decode(
-            token,
-            secret,
-            algorithms=["HS256"],
-            audience=_AUDIENCE,
-            issuer=_issuer(config),
-        )
+        payload = verify(token, secret=secret, audience=_AUDIENCE, config=config)
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
         raise InvalidApprovalToken(str(exc)) from exc
 
@@ -234,28 +226,20 @@ def create_verify_token(user_id: UUID, config: ParbakedConfig) -> str:
             "Cannot sign verify token: set PARBAKED_APPROVAL_TOKEN_SECRET "
             "(or PARBAKED_JWT_SECRET as a fallback)."
         )
-    payload = {
-        "sub": str(user_id),
-        "aud": _VERIFY_AUDIENCE,
-        "iss": _issuer(config),
-        "iat": datetime.now(UTC),
-        "exp": datetime.now(UTC)
-        + timedelta(hours=config.approval_token_expiry_hours),
-    }
-    return jwt.encode(payload, secret, algorithm="HS256")
+    return mint(
+        {"sub": str(user_id)},
+        secret=secret,
+        audience=_VERIFY_AUDIENCE,
+        expiry=timedelta(hours=config.approval_token_expiry_hours),
+        config=config,
+    )
 
 
 def verify_verify_token(token: str, config: ParbakedConfig) -> UUID:
     """Validate a verification link, returning the user_id it's for."""
     secret = config.effective_approval_secret()
     try:
-        payload = jwt.decode(
-            token,
-            secret,
-            algorithms=["HS256"],
-            audience=_VERIFY_AUDIENCE,
-            issuer=_issuer(config),
-        )
+        payload = verify(token, secret=secret, audience=_VERIFY_AUDIENCE, config=config)
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
         raise InvalidVerifyToken(str(exc)) from exc
     try:
@@ -284,15 +268,16 @@ def create_admin_session_token(config: ParbakedConfig, *, ttl_hours: int) -> str
             "Cannot sign admin session: set PARBAKED_APPROVAL_TOKEN_SECRET "
             "(or PARBAKED_JWT_SECRET as a fallback)."
         )
-    payload = {
-        "sub": "admin",
-        "aud": _ADMIN_SESSION_AUDIENCE,
-        "jti": str(uuid4()),
-        "iss": _issuer(config),
-        "iat": datetime.now(UTC),
-        "exp": datetime.now(UTC) + timedelta(hours=ttl_hours),
-    }
-    return jwt.encode(payload, secret, algorithm="HS256")
+    return mint(
+        {
+            "sub": "admin",
+            "jti": str(uuid4()),
+        },
+        secret=secret,
+        audience=_ADMIN_SESSION_AUDIENCE,
+        expiry=timedelta(hours=ttl_hours),
+        config=config,
+    )
 
 
 def verify_admin_session_token(token: str, config: ParbakedConfig) -> dict:
@@ -304,13 +289,7 @@ def verify_admin_session_token(token: str, config: ParbakedConfig) -> dict:
     """
     secret = config.effective_approval_secret()
     try:
-        return jwt.decode(
-            token,
-            secret,
-            algorithms=["HS256"],
-            audience=_ADMIN_SESSION_AUDIENCE,
-            issuer=_issuer(config),
-        )
+        return verify(token, secret=secret, audience=_ADMIN_SESSION_AUDIENCE, config=config)
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
         raise InvalidAdminSession(str(exc)) from exc
 
@@ -338,31 +317,25 @@ def _load_or_seed_admin_signin_nonce(session: Session) -> str:
     callers can't both insert; the loser reads the winner's value on the
     follow-up SELECT.
     """
-    row = session.exec(
-        text("SELECT nonce FROM _parbaked_admin_signin_nonce WHERE id = 1")
-    ).first()
+    row = session.exec(text("SELECT nonce FROM _parbaked_admin_signin_nonce WHERE id = 1")).first()
     if row is not None:
         return row[0]
 
     seeded = _fresh_admin_signin_nonce()
     session.exec(
         text(
-            "INSERT OR IGNORE INTO _parbaked_admin_signin_nonce (id, nonce) "
-            "VALUES (1, :nonce)"
+            "INSERT OR IGNORE INTO _parbaked_admin_signin_nonce (id, nonce) VALUES (1, :nonce)"
         ).bindparams(nonce=seeded)
     )
     session.commit()
-    row = session.exec(
-        text("SELECT nonce FROM _parbaked_admin_signin_nonce WHERE id = 1")
-    ).first()
+    row = session.exec(text("SELECT nonce FROM _parbaked_admin_signin_nonce WHERE id = 1")).first()
     # The row must exist now — either we won the insert, or a concurrent
     # caller did. If it's still missing the DB is in a state we can't
     # reason about; surface a clear error rather than silently minting a
     # token that won't verify.
     if row is None:
         raise RuntimeError(
-            "Failed to seed _parbaked_admin_signin_nonce — "
-            "run `parbaked admin migrate` and retry."
+            "Failed to seed _parbaked_admin_signin_nonce — run `parbaked admin migrate` and retry."
         )
     return row[0]
 
@@ -402,20 +375,19 @@ def create_admin_signin_token(
             "(or PARBAKED_JWT_SECRET as a fallback)."
         )
     nonce = _load_or_seed_admin_signin_nonce(session)
-    payload = {
-        "sub": "admin",
-        "aud": _ADMIN_SIGNIN_AUDIENCE,
-        "nonce": nonce,
-        "iss": _issuer(config),
-        "iat": datetime.now(UTC),
-        "exp": datetime.now(UTC) + timedelta(minutes=ttl_minutes),
-    }
-    return jwt.encode(payload, secret, algorithm="HS256")
+    return mint(
+        {
+            "sub": "admin",
+            "nonce": nonce,
+        },
+        secret=secret,
+        audience=_ADMIN_SIGNIN_AUDIENCE,
+        expiry=timedelta(minutes=ttl_minutes),
+        config=config,
+    )
 
 
-def verify_admin_signin_token(
-    token: str, config: ParbakedConfig, session: Session
-) -> None:
+def verify_admin_signin_token(token: str, config: ParbakedConfig, session: Session) -> None:
     """Validate an admin sign-in magic link, burning the one-shot nonce (#205).
 
     Raises :class:`InvalidAdminSigninToken` if the signature is bad, the
@@ -433,13 +405,7 @@ def verify_admin_signin_token(
     """
     secret = config.effective_approval_secret()
     try:
-        payload = jwt.decode(
-            token,
-            secret,
-            algorithms=["HS256"],
-            audience=_ADMIN_SIGNIN_AUDIENCE,
-            issuer=_issuer(config),
-        )
+        payload = verify(token, secret=secret, audience=_ADMIN_SIGNIN_AUDIENCE, config=config)
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
         raise InvalidAdminSigninToken(str(exc)) from exc
 
@@ -485,9 +451,7 @@ def _hash_fingerprint(password_hash: str) -> str:
     return password_hash[:16]
 
 
-def create_password_reset_token(
-    user_id: UUID, password_hash: str, config: ParbakedConfig
-) -> str:
+def create_password_reset_token(user_id: UUID, password_hash: str, config: ParbakedConfig) -> str:
     """Mint a one-shot reset link for the user.
 
     Binding the token to ``_hash_fingerprint(password_hash)`` means the link
@@ -500,21 +464,19 @@ def create_password_reset_token(
             "Cannot sign password-reset token: set PARBAKED_APPROVAL_TOKEN_SECRET "
             "(or PARBAKED_JWT_SECRET as a fallback)."
         )
-    payload = {
-        "sub": str(user_id),
-        "aud": _PASSWORD_RESET_AUDIENCE,
-        "fp": _hash_fingerprint(password_hash),
-        "iss": _issuer(config),
-        "iat": datetime.now(UTC),
-        "exp": datetime.now(UTC)
-        + timedelta(hours=config.password_reset_expiry_hours),
-    }
-    return jwt.encode(payload, secret, algorithm="HS256")
+    return mint(
+        {
+            "sub": str(user_id),
+            "fp": _hash_fingerprint(password_hash),
+        },
+        secret=secret,
+        audience=_PASSWORD_RESET_AUDIENCE,
+        expiry=timedelta(hours=config.password_reset_expiry_hours),
+        config=config,
+    )
 
 
-def verify_password_reset_token(
-    token: str, password_hash: str, config: ParbakedConfig
-) -> UUID:
+def verify_password_reset_token(token: str, password_hash: str, config: ParbakedConfig) -> UUID:
     """Validate a reset link against the user's *current* password_hash.
 
     Raises :class:`InvalidPasswordResetToken` if the signature is bad, the
@@ -522,13 +484,7 @@ def verify_password_reset_token(
     """
     secret = config.effective_approval_secret()
     try:
-        payload = jwt.decode(
-            token,
-            secret,
-            algorithms=["HS256"],
-            audience=_PASSWORD_RESET_AUDIENCE,
-            issuer=_issuer(config),
-        )
+        payload = verify(token, secret=secret, audience=_PASSWORD_RESET_AUDIENCE, config=config)
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
         raise InvalidPasswordResetToken(str(exc)) from exc
     if payload.get("fp") != _hash_fingerprint(password_hash):
@@ -605,18 +561,18 @@ def create_email_change_token(
             "Cannot sign email-change token: set PARBAKED_APPROVAL_TOKEN_SECRET "
             "(or PARBAKED_JWT_SECRET as a fallback)."
         )
-    payload = {
-        "sub": str(user_id),
-        "aud": _EMAIL_CHANGE_AUDIENCE,
-        "new_email": new_email,
-        "fp": _hash_fingerprint(password_hash),
-        "nonce": nonce,
-        "iss": _issuer(config),
-        "iat": datetime.now(UTC),
-        "exp": datetime.now(UTC)
-        + timedelta(hours=config.password_reset_expiry_hours),
-    }
-    return jwt.encode(payload, secret, algorithm="HS256")
+    return mint(
+        {
+            "sub": str(user_id),
+            "new_email": new_email,
+            "fp": _hash_fingerprint(password_hash),
+            "nonce": nonce,
+        },
+        secret=secret,
+        audience=_EMAIL_CHANGE_AUDIENCE,
+        expiry=timedelta(hours=config.password_reset_expiry_hours),
+        config=config,
+    )
 
 
 def verify_email_change_token(
@@ -649,13 +605,7 @@ def verify_email_change_token(
     """
     secret = config.effective_approval_secret()
     try:
-        payload = jwt.decode(
-            token,
-            secret,
-            algorithms=["HS256"],
-            audience=_EMAIL_CHANGE_AUDIENCE,
-            issuer=_issuer(config),
-        )
+        payload = verify(token, secret=secret, audience=_EMAIL_CHANGE_AUDIENCE, config=config)
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
         raise InvalidEmailChangeToken(str(exc)) from exc
     if payload.get("fp") != _hash_fingerprint(password_hash):
