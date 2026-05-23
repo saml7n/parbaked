@@ -2221,6 +2221,20 @@ def tool_users_issue_reset(email: str) -> dict[str, Any]:
             "ok": False,
             "error": f"email must be a str, got {type(email).__name__}",
         }
+    # #727: surrogate-codepoint guard. Same-family sweep-gap close to
+    # #714/PR #717, which added this to the 5 sibling email-accepting
+    # MCP tools (``tool_users_show`` / ``tool_users_approve`` /
+    # ``tool_users_reject`` / ``tool_scaffold`` / ``tool_eject``) but
+    # narrowly missed this 6th one. A surrogate (U+D800–U+DFFF) is a
+    # valid Python str but invalid UTF-8 — the downstream SQLAlchemy /
+    # JSON encode path raises raw ``UnicodeEncodeError`` past the MCP
+    # envelope contract. Same family as #683 (NUL byte) / #693 (control
+    # chars).
+    if any(0xD800 <= ord(c) <= 0xDFFF for c in email):
+        return {
+            "ok": False,
+            "error": "email contains surrogate codepoints (not valid UTF-8)",
+        }
     from sqlalchemy.exc import OperationalError
     from sqlmodel import select
 
