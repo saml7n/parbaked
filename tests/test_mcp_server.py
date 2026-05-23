@@ -4774,6 +4774,48 @@ def test_users_tools_accept_normal_unicode_email_sanity(
         assert "surrogate" not in result["error"]
 
 
+# -------- #727: surrogate guard on tool_users_issue_reset (sweep-gap) -------
+#
+# Same-family sweep-gap close to #714/PR #717, which added the
+# surrogate-codepoint guard to the 5 sibling email-accepting MCP tools
+# (``tool_users_show`` / ``tool_users_approve`` / ``tool_users_reject``
+# / ``tool_scaffold`` / ``tool_eject``) but narrowly missed this 6th
+# one. Pre-fix, ``tool_users_issue_reset(email='alice\ud800@x')``
+# leaked raw ``UnicodeEncodeError`` from the SQLAlchemy / JSON encode
+# path past the MCP envelope contract.
+
+
+@pytest.mark.parametrize("bad", _SURROGATE_INPUTS)
+def test_tool_users_issue_reset_rejects_surrogate_email_with_envelope(
+    tmp_path: Path, monkeypatch, bad,
+) -> None:
+    """#727: pre-fix, ``tool_users_issue_reset('\\ud800@x')`` leaked raw
+    ``UnicodeEncodeError`` past the MCP envelope. Reject up front with
+    the standard envelope (same shape as the #714 sibling guards)."""
+    _seed_user_and_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
+    result = mcp.tool_users_issue_reset(f"alice{bad}@example.com")
+    assert result["ok"] is False
+    assert "surrogate" in result["error"]
+
+
+def test_tool_users_issue_reset_accepts_normal_unicode_email_sanity(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Sanity: the #727 surrogate guard MUST NOT reject normal Unicode
+    (only U+D800–U+DFFF). The downstream lookup may still miss (no such
+    user) — fine, we're only pinning that the guard itself doesn't
+    false-positive on café-style addresses."""
+    _seed_user_and_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
+    result = mcp.tool_users_issue_reset("café@example.com")
+    # The seed user is ``alice@example.com``, so this lookup will miss
+    # — that's expected. What we're pinning is the surrogate guard did
+    # NOT fire on normal Unicode.
+    if result["ok"] is False:
+        assert "surrogate" not in result["error"]
+
+
 # -------------- #715: Unicode bidi / format-char rejection on path args ----
 #
 # Same family as #604 (app_name Cf/Cc rejection): bidi overrides (U+202E),

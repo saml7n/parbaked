@@ -23,6 +23,9 @@ promises a CHANGELOG migration recipe for every breaking change.
   envelope-discipline parity). Pre-fix, an agent passing a huge int /
   huge `older_than` value got a raw `OverflowError` traceback instead
   of `{"ok": false, "error": "..."}`.
+- **#727 MED** — `tool_users_issue_reset` rejects surrogate codepoints in
+  `email`, mirroring the #714 fix that already covered the 5 sibling
+  email-accepting MCP tools. Same-family sweep-gap close.
 
 ## [1.4.0a21] — 2026-05-23
 
