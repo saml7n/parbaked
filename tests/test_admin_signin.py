@@ -232,28 +232,28 @@ def test_signin_expired_token_is_rejected(email_mode_app) -> None:
     assert r.status_code == 400
 
 
-def test_signin_invalid_token_bounce_gates_on_admin_email_not_email_enabled(
+def test_signin_invalid_token_bounce_is_opaque_regardless_of_mode(
     tmp_path: Path,
 ) -> None:
-    """#540: the ``/signin/{token}`` invalid-link bounce renders the
-    same form the ``/login`` page does — gated on ``admin_email``, NOT
-    on ``email_enabled``. With ``resend_key`` set but ``admin_email``
-    unset, ``email_enabled`` is True but the login page intentionally
-    renders the password form. The invalid-token bounce must match,
-    or the operator sees an email field on the bounce page that the
-    /login one click away doesn't show.
+    """#692 (supersedes #540): the ``/signin/{token}`` bad-token bounce
+    no longer renders the login form — it returns the byte-identical
+    opaque page used by ``/auth/verify``, ``/auth/approve``, and
+    ``/auth/reject``. Same family as #653 / #665. Branch information
+    lives in the audit log only.
+
+    The pre-#692 #540 contract (bounce mirrors the /login form's mode
+    gate) is intentionally dropped: the operator now reads the opaque
+    bounce and clicks back to /login themselves, which is a one-form-
+    render trade for closing the admin-tier enumeration surface that
+    let an attacker probe the configured mode by hitting
+    /auth/admin/signin/<anything> directly.
     """
     config = ParbakedConfig(
-        # admin_email deliberately unset; resend_key is enough to flip
-        # ``email_enabled`` to True without changing the admin mode.
         resend_key="re_test_xxx",
         app_url="http://testserver",
         jwt_secret="x" * 32,
         approval_token_secret="x" * 32,
     )
-    assert config.email_enabled is True
-    assert not config.admin_email
-
     app = FastAPI()
     Parbaked(
         app,
@@ -266,17 +266,86 @@ def test_signin_invalid_token_bounce_gates_on_admin_email_not_email_enabled(
     )
     client = TestClient(app)
 
-    # The /login page is the convention: in this config it renders the
-    # password form (admin_email is unset).
-    login_page = client.get("/auth/admin/login").text
-    assert 'name="password"' in login_page
-    assert 'name="email"' not in login_page
-
-    # The invalid-token bounce must agree.
     r = client.get("/auth/admin/signin/not-a-real-token", follow_redirects=False)
     assert r.status_code == 400
-    assert 'name="password"' in r.text
+    # No form, no CSRF cookie, no mode-distinguishing field.
+    assert 'name="password"' not in r.text
     assert 'name="email"' not in r.text
+    assert "_csrf" not in r.text
+    # The token itself must not be echoed back into the body — that
+    # was one shape of the pre-#692 leak (the login-form re-render
+    # didn't, but a future drift could).
+    assert "not-a-real-token" not in r.text
+    # Title matches the canonical opaque template, not "parbaked admin
+    # · sign in" (the old form title).
+    assert "<title>Link invalid or expired</title>" in r.text
+    assert "parbaked admin" not in r.text
+
+
+def test_signin_invalid_token_and_used_token_responses_are_byte_identical(
+    email_mode_app,
+) -> None:
+    """#692: every InvalidAdminSigninToken branch must produce a
+    byte-identical response body — the attacker can't tell apart
+    "garbled token" from "valid token already burned" from any other
+    sub-reason. Mirrors the byte-identity property #653 / #665
+    asserted for /auth/verify and /auth/approve / /auth/reject.
+    """
+    from parbaked.auth.tokens import create_admin_signin_token
+
+    client, pb, _ = email_mode_app
+
+    # Branch A: structurally garbled token.
+    r_garbled = client.get(
+        "/auth/admin/signin/not-a-real-token", follow_redirects=False
+    )
+
+    # Branch B: valid token, used once successfully, then replayed.
+    with Session(pb.engine) as s:
+        token = create_admin_signin_token(pb.config, s)
+    fresh = TestClient(client.app)
+    first = fresh.get(f"/auth/admin/signin/{token}", follow_redirects=False)
+    assert first.status_code == 303  # one-shot success
+    replay = TestClient(client.app).get(
+        f"/auth/admin/signin/{token}", follow_redirects=False
+    )
+
+    assert r_garbled.status_code == 400
+    assert replay.status_code == 400
+    # Byte-identical body — no branch-dependent copy, no echoed token
+    # value, no per-request CSRF.
+    assert r_garbled.content == replay.content
+
+
+def test_signin_invalid_token_audit_log_still_differentiates(
+    email_mode_app, caplog
+) -> None:
+    """#692: the public response is opaque, but the audit trail must
+    still carry the underlying ``detail`` so an operator can tell
+    apart "garbled" vs "replayed" vs "expired" branches. The fix
+    flattens HTTP, not telemetry.
+    """
+    import logging
+
+    client, _, _ = email_mode_app
+
+    with caplog.at_level(logging.INFO, logger="parbaked.audit"):
+        r = client.get(
+            "/auth/admin/signin/not-a-real-token", follow_redirects=False
+        )
+    assert r.status_code == 400
+
+    fails = [
+        rec.__dict__ for rec in caplog.records
+        if rec.name == "parbaked.audit"
+        and getattr(rec, "event", None) == "admin.signin.fail"
+    ]
+    assert len(fails) == 1, fails
+    assert fails[0]["success"] is False
+    # ``extra`` payload still names the branch — opaque on the wire,
+    # not in the logs.
+    assert fails[0].get("reason") == "invalid_token"
+    assert fails[0].get("detail")  # non-empty: pyjwt's failure string
 
 
 # -------------------- mode switch mid-project --------------------

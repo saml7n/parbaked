@@ -61,6 +61,63 @@ _COOKIE_NAME = "parbaked_admin_session"
 _CSRF_COOKIE = "parbaked_admin_csrf"
 _COOKIE_TTL_HOURS = 12
 
+
+# Defense-in-depth (#692, same family as #653 / #665): the
+# ``/auth/admin/signin/{token}`` bad-token bounce used to render a
+# distinct title ("parbaked admin · sign in") and a full login form
+# with a fresh CSRF cookie — visibly different from the opaque
+# ``_err_page`` body that /auth/verify, /auth/approve, /auth/reject
+# now return on the equivalent failure. An attacker probing the
+# admin-signin surface could tell apart "token shape parsed but
+# rejected" vs "wrong endpoint entirely" by the response title alone.
+# Collapse every InvalidAdminSigninToken branch to one byte-identical
+# opaque 400 page; audit logs still differentiate via the
+# ``admin.signin.fail`` ``detail`` field.
+_ADMIN_SIGNIN_OPAQUE_BODY = (
+    """\
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Link invalid or expired</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif;
+          background: #f6f7f9; color: #111; margin: 0; padding: 0;
+          min-height: 100vh; display: flex; align-items: center;
+          justify-content: center; line-height: 1.5; }
+  .card { background: white; padding: 32px; border-radius: 8px;
+           border: 1px solid #e5e7eb; max-width: 24rem; width: 100%;
+           box-sizing: border-box; }
+  h1 { font-size: 1.5rem; margin: 0 0 0.5rem 0; }
+  p  { margin: 0; color: #555; }
+  .ok    { color: #166534; }
+  .nope  { color: #b00; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1 class="nope">Link invalid or expired</h1>
+    <p>Sign-in link has already been used or is invalid.</p>
+  </div>
+</body>
+</html>
+"""
+)
+
+
+def _admin_signin_opaque_page() -> HTMLResponse:
+    """Byte-identical opaque 400 for every admin-signin bad-token branch.
+
+    Mirrors :func:`parbaked.auth.router._decision_opaque_page` from #665
+    and the verify-page collapse from #653 — same shell, same ``.nope``
+    visual, distinct copy from the decision/verify pages so a sweep of
+    the admin tree can't accidentally re-fork bodies across surfaces.
+    """
+    return HTMLResponse(
+        _ADMIN_SIGNIN_OPAQUE_BODY,
+        status_code=status.HTTP_400_BAD_REQUEST,
+    )
+
 # Persistent revocation set for admin session JWTs (#200, persisted in
 # #424). Backed by the ``_parbaked_admin_revocations`` SQLite table
 # (see :class:`parbaked.auth.models.AdminRevocation`); each row maps a
@@ -822,12 +879,16 @@ def build_admin_router(
         cookie, and redirects to the dashboard. Reachable in both modes
         but only minted by the email-mode login submit (and by the
         ``parbaked admin signin`` break-glass CLI). A stale or forged
-        link bounces back to the login form with an explanation.
+        link returns the byte-identical opaque 400 page from
+        :func:`_admin_signin_opaque_page` (#692, same family as #653 /
+        #665) — the admin still gets the truth in audit logs.
 
         The verify rotates the per-admin signin nonce on success (#205),
         burning the just-used token and any peers. A second click of
         the same URL lands here again, fails the nonce check, and gets
-        the same "invalid or expired" page.
+        the same opaque page — indistinguishable from "garbled token"
+        or "expired token" to the public response, distinct in the
+        audit trail.
         """
         ip = client_ip(request, config)
         try:
@@ -839,28 +900,7 @@ def build_admin_router(
                 success=False,
                 extra={"reason": "invalid_token", "detail": str(exc)},
             )
-            csrf = _mint_csrf()
-            # #540: gate on admin_email (not email_enabled) to match the
-            # /login form's convention. email_enabled is True whenever
-            # any transport is configured (e.g. resend_key for user-
-            # verification mail); using it here would render the email-
-            # mode bounce when the operator hasn't configured an admin
-            # address, contradicting the /login form one click away.
-            if bool(config.admin_email):
-                html = _render_email_login_form(
-                    login_url,
-                    csrf,
-                    error="Sign-in link is invalid or expired — request a new one.",
-                )
-            else:
-                html = _render_password_login_form(
-                    login_url,
-                    csrf,
-                    error="Sign-in link is invalid or expired.",
-                )
-            response = HTMLResponse(html, status_code=status.HTTP_400_BAD_REQUEST)
-            _set_csrf_cookie(response, csrf)
-            return response
+            return _admin_signin_opaque_page()
 
         response = RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
         _set_session_cookie(response)
