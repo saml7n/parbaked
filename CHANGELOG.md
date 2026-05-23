@@ -17,6 +17,17 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **#734 STABLE-BLOCKER — invalid `PARBAKED_*` env vars now return the
+  standard envelope instead of raw pydantic / sqlalchemy tracebacks.**
+  Pre-fix, any CLI verb that called `load_config()` dumped a 50-line
+  Rich + pydantic `ValidationError` panel on typoed env vars. Now:
+  `--json` mode emits `{"ok": false, "error": "..."}` and exits 1;
+  non-json prints the friendly `✗ PARBAKED_<FIELD>='<value>':
+  <reason>` line. Cross-cutting envelope-discipline fix at the
+  config-load layer rather than per-verb. Same family as #635/#640/
+  #641/#642/#661/#662/#693/#714/#718/#725/#727 but at the boundary
+  one layer up.
+
 ## [1.4.0a22] — 2026-05-23
 
 Twenty-second alpha. Bundles all 4 a21 FULL-SUITE findings via the pipelining batch-merge:

@@ -133,6 +133,15 @@ def signin(
         # keys, same value types, byte-for-byte interchangeable. Same
         # delegation pattern ``status --json`` / ``deploy status
         # --json`` / ``email status --json`` already follow.
+        #
+        # Pre-validate via ``load_config(as_json=True)`` so an invalid
+        # ``PARBAKED_*`` env var surfaces as the standard ``{"ok": false,
+        # "error": "..."}`` envelope on stdout rather than a raw
+        # pydantic / sqlalchemy traceback leaking through the MCP tool's
+        # own ``load_config()`` call (#734).
+        from parbaked.cli._db import load_config as _load_config_for_json
+
+        _load_config_for_json(as_json=True)
         from parbaked.mcp.server import tool_admin_signin as _tool_admin_signin
 
         payload = _tool_admin_signin()
@@ -162,7 +171,7 @@ def signin(
     from parbaked.cli._db import load_config, open_engine
     from parbaked.cli.ops import resolved_localhost_base_url
 
-    config = load_config()
+    config = load_config(as_json=False)
     if not config.effective_approval_secret():
         error(
             "No JWT / approval-token secret configured. Set "
@@ -171,7 +180,7 @@ def signin(
         )
         raise typer.Exit(1)
 
-    engine = open_engine()
+    engine = open_engine(as_json=False)
     with Session(engine) as session:
         token = create_admin_signin_token(config, session)
     # ``resolved_localhost_base_url`` honours an explicit user-set
@@ -244,9 +253,15 @@ def migrate(
         from parbaked.migrations import LATEST_VERSION, apply_migrations
 
         try:
-            config = load_config()
-            engine = open_engine()
+            config = load_config(as_json=True)
+            engine = open_engine(as_json=True)
             apply_migrations(engine)
+        except typer.Exit:
+            # ``load_config``/``open_engine`` with ``as_json=True`` already
+            # printed the standard ``{"ok": false, "error": "..."}``
+            # envelope to stdout and is exiting non-zero — let it through
+            # rather than double-printing a generic envelope (#734).
+            raise
         except Exception as exc:  # noqa: BLE001 — surface anything as an envelope
             print(
                 _json.dumps({"ok": False, "error": str(exc)}),
@@ -274,8 +289,8 @@ def migrate(
     # ``load_config().database_url`` under the hood). Going through
     # ``open_engine`` keeps the sqlite ``check_same_thread`` dance in one
     # place (#188 item 2).
-    config = load_config()
-    engine = open_engine()
+    config = load_config(as_json=False)
+    engine = open_engine(as_json=False)
     info(f"Running migrations against {config.database_url}…")
     apply_migrations(engine)
     success("schema is up to date")
