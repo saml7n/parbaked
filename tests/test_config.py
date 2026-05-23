@@ -33,7 +33,6 @@ from pydantic import ValidationError
 
 from parbaked.config import ParbakedConfig
 
-
 # ---------- isolation fixture ----------
 
 
