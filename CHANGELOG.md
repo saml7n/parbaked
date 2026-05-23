@@ -15,6 +15,29 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+- **`/auth/admin/signin/{token}` bad-token bounce is now byte-identical
+  and opaque** (#692, defense-in-depth on the same family as #653 and
+  #665). Pre-fix the admin-tier sign-in surface rendered a full login
+  form on every `InvalidAdminSigninToken` branch (garbled token,
+  expired token, missing-nonce token, replayed-one-shot token) with a
+  distinct ``<title>parbaked admin · sign in</title>`` and a fresh
+  CSRF cookie — visibly different from the opaque "Link invalid or
+  expired" body that ``/auth/verify`` (#653), ``/auth/approve`` and
+  ``/auth/reject`` (#665) return on the equivalent failure. An
+  attacker probing the admin tree could tell the admin-signin route
+  apart from the rest of the magic-link surface by the response shape
+  alone, and could enumerate the configured admin mode (email vs
+  password) by hitting ``/auth/admin/signin/<garbage>`` directly. The
+  bounce now collapses to one byte-identical 400 page with the same
+  ``_PAGE_SHELL`` chrome the verify/approve/reject pages use; the
+  ``admin.signin.fail`` audit event still carries the underlying
+  ``detail`` field so an operator can tell apart "garbled" vs
+  "replayed" vs "expired" branches in the log trail. The pre-#692
+  #540 contract (bounce mirrors the /login form's mode gate) is
+  intentionally dropped: the operator clicks back to /login
+  themselves, which is a one-extra-click trade for closing the
+  admin-tier enumeration surface.
+
 ### Fixed
 
 - **#690 LOW — `tool_add_model` typeguards `name` against non-str input.**
