@@ -17,12 +17,23 @@ primary_region = "{{FLY_REGION}}"
 [env]
   PARBAKED_ENV = "production"
   PARBAKED_DATABASE_URL = "sqlite:////data/parbaked.db"
-{{APP_URL_LINE}}  # fly.io's edge is a trusted proxy: it strips inbound X-Forwarded-For
-  # before forwarding, so the leftmost value is the real client IP. This
-  # lets the rate limiter bucket per-client (not per-edge-IP) and lets the
-  # audit log record the actual originating IP. The default is False
-  # (safe for raw-uvicorn/VPS deploys); parbaked deploy flips it on here.
-  PARBAKED_TRUST_PROXY_HEADERS = "true"
+{{APP_URL_LINE}}  # PARBAKED_TRUST_PROXY_HEADERS is intentionally NOT set here (#726).
+  # The previous default flipped it on with the justification "fly.io's
+  # edge strips inbound X-Forwarded-For" — empirical testing on prod
+  # (fairshare2-a7rk2.fly.dev, a21 wheel) falsified that premise: Fly's
+  # edge APPENDS to XFF rather than stripping it, so trusting the
+  # leftmost value let an attacker spoof a fresh rate-limit bucket per
+  # request just by rotating ``X-Forwarded-For`` and brute-force the
+  # /auth/login endpoint past the limiter (30/30 attempts succeeded in
+  # the reproducer). Same brute-force-bypass family as #722, but at the
+  # application layer (``_clientip.client_ip`` reads XFF directly when
+  # the trust flag is on, bypassing the ``--no-proxy-headers`` fix the
+  # uvicorn layer got in #722). Leaving the env var unset means the
+  # safe-default ``trust_proxy_headers=False`` applies and the rate
+  # limiter buckets on the Fly edge IP, closing the bypass. Trade-off:
+  # legit users behind the same edge share a bucket; per-real-client
+  # granularity returns in v1.5 via a rightmost-XFF + trusted-hop-count
+  # model (option B in #726).
 
 [[mounts]]
   source = "parbaked_data"

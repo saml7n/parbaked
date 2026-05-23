@@ -324,16 +324,54 @@ def test_generated_fly_toml_omits_app_url_when_user_set_it_in_toml(
     assert 'PARBAKED_ENV = "production"' in body
 
 
-def test_generated_fly_toml_trusts_proxy_headers() -> None:
-    """#134: ``trust_proxy_headers`` defaults to False (safe-by-default
-    for raw-VPS deploys), but fly.io's edge IS a trusted proxy — it strips
-    inbound XFF before forwarding. The generated fly.toml must flip the
-    config on so the audit log records real client IPs and (post-#131) the
-    rate limiter buckets per-client rather than per-edge-IP."""
+def test_generated_fly_toml_does_not_set_trust_proxy_headers() -> None:
+    """#726 SECURITY/HIGH: the generated ``fly.toml`` MUST NOT set
+    ``PARBAKED_TRUST_PROXY_HEADERS = "true"``. Previously (under #134)
+    the template flipped it on with the justification "fly.io's edge
+    strips inbound X-Forwarded-For" — empirical testing on prod
+    (fairshare2-a7rk2.fly.dev, a21 wheel) falsified that premise:
+    Fly's edge APPENDS to XFF, doesn't strip it. With the flag on,
+    ``_clientip.client_ip`` read the attacker-supplied leftmost XFF
+    directly at the application layer (bypassing the
+    ``--no-proxy-headers`` uvicorn-layer fix from #722), letting a
+    rotating ``X-Forwarded-For`` header buy a fresh rate-limit bucket
+    per request. Leaving the env var unset means the safe-default
+    ``trust_proxy_headers=False`` applies and the rate limiter buckets
+    on the Fly edge IP — closing the brute-force bypass."""
     cfg = ParbakedConfig(app_name="myapp")
     _, fly_toml = generate(Path("build"), cfg)
     body = fly_toml.read_text()
-    assert 'PARBAKED_TRUST_PROXY_HEADERS = "true"' in body
+    assert 'PARBAKED_TRUST_PROXY_HEADERS = "true"' not in body, (
+        "Generated fly.toml must NOT enable trust_proxy_headers (#726): "
+        "Fly's edge APPENDS to XFF rather than stripping it, so trusting "
+        "the header lets attackers spoof per-request rate-limit buckets."
+    )
+    # Tighten the negative — no assignment form of the env var should
+    # render (catches a stray reintroduction with e.g. lower-case "true"
+    # or single-quoted value). The variable name itself appears in the
+    # explanatory comment, so we look specifically for an ``=`` form.
+    assert "PARBAKED_TRUST_PROXY_HEADERS =" not in body, (
+        "Generated fly.toml must not assign PARBAKED_TRUST_PROXY_HEADERS "
+        "in the [env] block (#726). Found an assignment line:\n"
+        + "\n".join(
+            ln for ln in body.splitlines()
+            if "PARBAKED_TRUST_PROXY_HEADERS" in ln and "=" in ln.split("#", 1)[0]
+        )
+    )
+
+
+def test_generated_fly_toml_has_726_comment() -> None:
+    """#726: the generated ``fly.toml`` carries an explanatory comment at
+    the spot where ``PARBAKED_TRUST_PROXY_HEADERS`` used to be set, so
+    an operator opening the file understands why parbaked deliberately
+    no longer trusts XFF on Fly (and what the v1.5 follow-up is)."""
+    cfg = ParbakedConfig(app_name="myapp")
+    _, fly_toml = generate(Path("build"), cfg)
+    body = fly_toml.read_text()
+    assert "#726" in body, (
+        "Generated fly.toml must reference #726 so operators can find "
+        "the design rationale for not trusting proxy headers on Fly."
+    )
 
 
 def test_generated_fly_toml_uses_config_region_and_caps() -> None:
