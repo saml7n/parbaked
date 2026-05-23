@@ -33,7 +33,6 @@ import sys as _sys
 
 import pytest
 
-
 # -------------------- #748 part 1: verbosity mutex --------------------
 
 
