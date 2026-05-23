@@ -15,6 +15,17 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+- **#735 STABLE-BLOCKER — `parbaked dev --host ''` (and
+  `PARBAKED_DEV_HOST=''`) no longer silently binds to ALL interfaces.**
+  Pre-fix, the empty-string host bypassed the safe `127.0.0.1`
+  default — the dev server bound to `0.0.0.0` (LAN-exposed) while
+  the banner printed the malformed URL `http://:PORT/` that the
+  operator couldn't click. Now: empty / whitespace-only / control-
+  char hosts are rejected at the CLI layer with the friendly
+  `✗ --host ...` line + exit 2, matching the existing `--port`
+  hardening. NEW family — input-validation parity on a security-
+  relevant flag.
+
 ### Fixed
 
 - **#734 STABLE-BLOCKER — invalid `PARBAKED_*` env vars now return the
