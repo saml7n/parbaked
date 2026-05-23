@@ -17,6 +17,19 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **#690 LOW — `tool_add_model` typeguards `name` against non-str input.**
+  Carry-over the #661 / #682 sweep missed. Pre-fix,
+  `tool_add_model(42, {"x": "str"})` (or `None` / `True` / `1.5`) leaked
+  raw `AttributeError` from the downstream `name.isidentifier()` /
+  `name.lower()` calls instead of the standard `{"ok": False, "error":
+  ...}` envelope every other validation failure produces. Same #661
+  family as `tool_users_show` / `tool_users_approve` / `tool_jobs_*` —
+  agent passes a bad-shape value, raw exception leaks past the MCP
+  transport. Now rejected with `"name must be a str, got <type>"`.
+  `bool` is rejected explicitly (string-resembling JSON-RPC shape) by
+  the `isinstance(str)` check, which excludes `True` / `False`.
+  ([CHANGELOG.md](CHANGELOG.md), [src/parbaked/mcp/server.py](src/parbaked/mcp/server.py)).
+
 ## [1.4.0a19] — 2026-05-23
 
 Nineteenth alpha on the 1.4.0 line. Bundles all 7 a18 FULL-SUITE

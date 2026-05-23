@@ -1047,6 +1047,15 @@ def tool_add_model(
     """
     if not _in_parbaked_project():
         return _outside_project('add_model')
+    # #690: type-guard ``name`` up front. Pre-fix, a non-str argument
+    # (int/bool/float/None) leaked raw ``AttributeError`` from
+    # ``name.isidentifier()`` / ``name.lower()`` instead of the standard
+    # envelope (same #661 family).
+    if not isinstance(name, str):
+        return {
+            "ok": False,
+            "error": f"name must be a str, got {type(name).__name__}",
+        }
     # #642 (DoS-priority): None-guard + type-guard on ``fields``. Pre-fix,
     # ``tool_add_model("X", fields=None)`` crashed with raw ``TypeError``
     # at the first ``fields.items()`` / ``fields.values()`` call, and the
