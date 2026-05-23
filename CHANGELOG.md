@@ -81,6 +81,15 @@ promises a CHANGELOG migration recipe for every breaking change.
   filesystem write / DB write / email send. Same #601 family,
   inverted: reject non-bool inputs explicitly rather than ride
   Python's truthiness.
+- **#693 MED — `tool_scaffold` + `tool_eject` control-char + long-path
+  guards.** Carry-over from the #683 (NUL byte) + #641/#648 (path-length)
+  families. Pre-fix, `tool_scaffold(parent="dir\x00bad")` SUCCEEDED and
+  materialised a literal NUL-byte directory on disk — worse than #683's
+  leak, it actually wrote. `tool_eject(target_dir="a"*300)` leaked raw
+  `OSError` from the OS-level filename limit. Both tools now reject
+  ASCII control chars (`ord(c) < 0x20` or `\x7f`) and paths over 240
+  chars up front with the standard `{"ok": False, "error": ...}`
+  envelope, BEFORE any filesystem write.
   ([CHANGELOG.md](CHANGELOG.md), [src/parbaked/mcp/server.py](src/parbaked/mcp/server.py)).
 
 ## [1.4.0a19] — 2026-05-23

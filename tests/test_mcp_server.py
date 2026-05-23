@@ -4450,3 +4450,85 @@ def test_bool_typeguards_reject_true_false_sanity(tmp_path: Path) -> None:
     result = mcp.tool_eject(target_dir="export", force=False)
     if result["ok"] is False:
         assert "force must be a bool" not in result["error"]
+# -------------- #693: tool_scaffold + tool_eject path guards ----------------
+#
+# Two carry-overs the #683 sweep missed:
+#   * ``tool_scaffold`` had NO control-char or long-path guard on ``parent``
+#     — passing ``parent="dir\\x00bad"`` SUCCEEDED and materialised a literal
+#     NUL-byte directory on disk (worse than #683's leak: it actually wrote).
+#   * ``tool_eject`` typeguarded control chars (#683) but not path length —
+#     a 300-char ``target_dir`` leaked raw ``OSError`` from the OS-level
+#     filename limit (#641 / #648 family).
+
+
+@pytest.mark.parametrize("bad_char", ["\x00", "\x01", "\x1f", "\x7f"])
+def test_scaffold_rejects_control_char_parent_with_envelope(
+    tmp_path: Path, bad_char,
+) -> None:
+    """#693: pre-fix, ``tool_scaffold(parent='dir\\x00bad')`` SUCCEEDED
+    and created a literal NUL-byte directory on disk. Reject with the
+    standard envelope BEFORE any filesystem write (same #683 family)."""
+    poisoned = f"dir{bad_char}bad"
+    # Snapshot tmp_path contents pre-call so we can assert filesystem
+    # cleanliness after rejection.
+    pre_entries = set(tmp_path.iterdir())
+    result = mcp.tool_scaffold("agentapp", parent=poisoned)
+    assert result["ok"] is False
+    assert "control" in result["error"] or "NUL" in result["error"]
+    # CRITICAL: no orphan dirs landed on disk. The pre-fix bug was that
+    # the rejection branch DID write before bailing out.
+    assert set(tmp_path.iterdir()) == pre_entries
+    # And nothing with the poisoned name shows up anywhere obvious.
+    assert not (tmp_path / poisoned).exists()
+
+
+def test_scaffold_rejects_long_parent_with_envelope(tmp_path: Path) -> None:
+    """#693: pre-fix, ``tool_scaffold(parent='a'*300)`` leaked raw
+    ``OSError`` from the OS-level filename limit. Reject up front with
+    the standard envelope (same #641 / #648 family)."""
+    long_parent = "a" * 300
+    pre_entries = set(tmp_path.iterdir())
+    result = mcp.tool_scaffold("agentapp", parent=long_parent)
+    assert result["ok"] is False
+    assert "240" in result["error"]
+    assert "300" in result["error"]
+    # No orphan dirs on disk.
+    assert set(tmp_path.iterdir()) == pre_entries
+
+
+def test_scaffold_accepts_clean_parent_sanity(tmp_path: Path) -> None:
+    """Sanity: the #693 guards don't reject ordinary parent paths."""
+    result = mcp.tool_scaffold("agentapp", parent=str(tmp_path))
+    assert result["ok"] is True, result
+    assert (tmp_path / "agentapp" / "parbaked.toml").exists()
+
+
+@pytest.mark.parametrize("bad_char", ["\x01", "\x1f", "\x7f"])
+def test_eject_rejects_other_control_char_target_dir_with_envelope(
+    tmp_path: Path, bad_char,
+) -> None:
+    """#693: extend the #683 NUL-byte rejection to other ASCII control
+    chars. Same envelope, same filesystem-cleanliness contract."""
+    (tmp_path / "parbaked.toml").write_text("")
+    pre_entries = set(tmp_path.iterdir())
+    poisoned = f"dir{bad_char}bad"
+    result = mcp.tool_eject(target_dir=poisoned)
+    assert result["ok"] is False
+    assert "control" in result["error"] or "NUL" in result["error"]
+    # No orphan dirs on disk.
+    assert set(tmp_path.iterdir()) == pre_entries
+
+
+def test_eject_rejects_long_target_dir_with_envelope(tmp_path: Path) -> None:
+    """#693: pre-fix, ``tool_eject(target_dir='a'*300)`` leaked raw
+    ``OSError`` from the OS-level filename limit. Reject up front with
+    the standard envelope (same #641 / #648 family)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    pre_entries = set(tmp_path.iterdir())
+    long_target = "a" * 300
+    result = mcp.tool_eject(target_dir=long_target)
+    assert result["ok"] is False
+    assert "240" in result["error"]
+    assert "300" in result["error"]
+    # No orphan dirs on disk.
+    assert set(tmp_path.iterdir()) == pre_entries

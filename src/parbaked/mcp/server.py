@@ -181,6 +181,27 @@ def tool_scaffold(name: str, parent: str = ".") -> dict[str, Any]:
             "ok": False,
             "error": f"parent must be a str, got {type(parent).__name__}",
         }
+    # #693: control-char + long-path guards on ``parent`` BEFORE any
+    # filesystem write. Same family as #683 (NUL byte / control chars)
+    # and #641 / #648 (path-length). Pre-fix, ``tool_scaffold(parent=
+    # "dir\\x00bad")`` succeeded and materialised a literal NUL-byte
+    # directory on disk; ``parent="a"*300`` leaked raw ``OSError`` from
+    # the OS-level filename limit. Mirror the ``tool_eject`` (#683)
+    # control-char guard and the ``tool_add_route`` (#641 / #648)
+    # length cap.
+    if any(ord(c) < 0x20 or c == "\x7f" for c in parent):
+        return {
+            "ok": False,
+            "error": (
+                "parent must not contain NUL bytes or other ASCII "
+                "control characters"
+            ),
+        }
+    if len(parent) > 240:
+        return {
+            "ok": False,
+            "error": f"parent too long: {len(parent)} chars (max 240)",
+        }
     # Cap project name length up front (#580). Pre-fix, a 200-char name
     # passed every regex check and produced a directory tree no one
     # would want to maintain; matches the conservative PyPI/uv
@@ -2357,6 +2378,17 @@ def tool_eject(
             "error": (
                 "target_dir must not contain NUL bytes or other ASCII "
                 "control characters"
+            ),
+        }
+    # #693: long-path guard. Pre-fix, a ≥255-char ``target_dir`` tripped
+    # the OS-level filename limit and leaked raw ``OSError`` instead of
+    # the standard envelope. Same family as #641 / #648 (route path
+    # length).
+    if target_dir is not None and len(target_dir) > 240:
+        return {
+            "ok": False,
+            "error": (
+                f"target_dir too long: {len(target_dir)} chars (max 240)"
             ),
         }
     # #695: type-guard ``force`` BEFORE the eject export below. Pre-fix,
