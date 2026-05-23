@@ -30,6 +30,7 @@ from parbaked.cli.completions import completions as _completions
 from parbaked.cli.email import email_app
 from parbaked.cli.jobs import jobs_app
 from parbaked.cli.users import users_app
+from parbaked.exceptions import ParbakedConfigError
 from parbaked.operations.scaffold import (
     _starter_templates_dir,
     scaffold_project,
@@ -1406,6 +1407,26 @@ def _argv_hint_leading_hyphen_name() -> None:
     sys.exit(2)
 
 
+def _argv_has_json_flag() -> bool:
+    """Return True if ``--json`` appears as a bare token in argv (#678).
+
+    Used by :func:`cli_entry`'s ``ParbakedConfigError`` catch to decide
+    whether to emit a ``{"ok": false, "error": "..."}`` envelope on
+    stderr or a human-readable ``error()`` line. We can't ask typer
+    which command is running — by the time the exception is raised
+    typer's already torn down its context — so we scan argv directly.
+    POSIX ``--`` terminator is honoured so a positional value of
+    ``--json`` (rare, but possible after the separator) doesn't trigger
+    the JSON branch by mistake.
+    """
+    argv = sys.argv[1:]
+    try:
+        end = argv.index("--")
+    except ValueError:
+        end = len(argv)
+    return "--json" in argv[:end]
+
+
 def cli_entry() -> None:
     """Console-script entry point — wraps ``app()`` with pre-flight guards.
 
@@ -1423,12 +1444,30 @@ def cli_entry() -> None:
       before typer's parser misreads the leading-hyphen token as a
       short flag and crashes with ``No such option '-l'``.
 
-    Everything else is identical to invoking ``app()`` directly — the
-    typer ``Typer`` object stays the test-and-MCP-discoverable surface.
+    Also wraps ``app()`` in a top-level ``ParbakedConfigError`` catch
+    (#678) so a malformed ``parbaked.toml`` (e.g. empty ``jwt_secret``
+    in production) surfaces as a clean error line + exit 1 — or the
+    ``{"ok": false, "error": "..."}`` envelope on stderr when
+    ``--json`` is present — instead of a Rich-formatted traceback.
+    Same envelope-discipline family as #538 / #662. Most CLI verbs
+    construct ``ParbakedConfig()`` lazily (``parbaked status``,
+    ``parbaked users list``, etc.), so without the catch every verb
+    that touches config would need its own try/except — the dispatch-
+    level wrap covers them uniformly.
     """
     _argv_check_verbosity_mutex()
     _argv_hint_leading_hyphen_name()
-    app()
+    try:
+        app()
+    except ParbakedConfigError as exc:
+        msg = str(exc)
+        if _argv_has_json_flag():
+            import json as _json
+
+            print(_json.dumps({"ok": False, "error": msg}), file=sys.stderr)
+        else:
+            error(msg)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

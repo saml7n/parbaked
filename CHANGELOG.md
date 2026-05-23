@@ -36,6 +36,18 @@ promises a CHANGELOG migration recipe for every breaking change.
   guards. Regression coverage in
   [`tests/test_mcp_server.py`](tests/test_mcp_server.py) parametrises
   each tool over `None` / `int` / `str` / `list` / `dict` shapes.
+- **CLI verbs catch `ParbakedConfigError` with the standard envelope**
+  (#678). Pre-fix, running e.g. `parbaked status` with a misconfigured
+  `parbaked.toml` (empty `jwt_secret` in production, per the #538
+  gate) dumped a Rich-formatted traceback to stderr instead of a
+  clean human-readable error line — and `--json` callers got the same
+  traceback rather than the `{"ok": false, "error": "..."}` envelope
+  the rest of the surface promises. `cli_entry` now wraps `app()` in
+  a top-level `ParbakedConfigError` catch that emits `error()` + exit 1
+  by default, or the standard JSON envelope on stderr when `--json`
+  is present in argv. Covers every CLI verb that lazily constructs
+  `ParbakedConfig()` (`status`, `users *`, `email *`, `jobs *`, …).
+  Same envelope-discipline family as #538 / #662.
 
 ## [1.4.0a18] — 2026-05-23
 
