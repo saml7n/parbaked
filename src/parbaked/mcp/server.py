@@ -197,10 +197,27 @@ def tool_scaffold(name: str, parent: str = ".") -> dict[str, Any]:
                 "control characters"
             ),
         }
+    # #714: surrogate-codepoint guard. A surrogate (U+D800–U+DFFF) is a
+    # valid Python str but invalid UTF-8 — encoding to bytes for the
+    # filesystem write raises raw ``UnicodeEncodeError`` past the MCP
+    # envelope contract. Same family as #683 (NUL byte) / #693 (control
+    # chars).
+    if any(0xD800 <= ord(c) <= 0xDFFF for c in parent):
+        return {
+            "ok": False,
+            "error": "parent contains surrogate codepoints (not valid UTF-8)",
+        }
     if len(parent) > 240:
         return {
             "ok": False,
             "error": f"parent too long: {len(parent)} chars (max 240)",
+        }
+    # #714: same surrogate guard on ``name`` — the project name is also
+    # used in filesystem writes (the target directory + template renders).
+    if any(0xD800 <= ord(c) <= 0xDFFF for c in name):
+        return {
+            "ok": False,
+            "error": "name contains surrogate codepoints (not valid UTF-8)",
         }
     # Cap project name length up front (#580). Pre-fix, a 200-char name
     # passed every regex check and produced a directory tree no one
@@ -1520,6 +1537,16 @@ def tool_users_show(email: str) -> dict[str, Any]:
             "ok": False,
             "error": f"email must be a str, got {type(email).__name__}",
         }
+    # #714: surrogate-codepoint guard. A surrogate (U+D800–U+DFFF) is a
+    # valid Python str but invalid UTF-8 — the downstream SQLAlchemy /
+    # JSON encode path raises raw ``UnicodeEncodeError`` past the MCP
+    # envelope contract. Same family as #683 (NUL byte) / #693 (control
+    # chars).
+    if any(0xD800 <= ord(c) <= 0xDFFF for c in email):
+        return {
+            "ok": False,
+            "error": "email contains surrogate codepoints (not valid UTF-8)",
+        }
     from sqlalchemy.exc import OperationalError
     from sqlmodel import select
 
@@ -1911,6 +1938,16 @@ def tool_users_approve(email: str) -> dict[str, Any]:
             "ok": False,
             "error": f"email must be a str, got {type(email).__name__}",
         }
+    # #714: surrogate-codepoint guard. A surrogate (U+D800–U+DFFF) is a
+    # valid Python str but invalid UTF-8 — the downstream DB lookup /
+    # rendered approval email raises raw ``UnicodeEncodeError`` past the
+    # MCP envelope contract. Same family as #683 (NUL byte) / #693
+    # (control chars).
+    if any(0xD800 <= ord(c) <= 0xDFFF for c in email):
+        return {
+            "ok": False,
+            "error": "email contains surrogate codepoints (not valid UTF-8)",
+        }
     from sqlalchemy.exc import OperationalError
     from sqlmodel import select
 
@@ -1998,6 +2035,16 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
         return {
             "ok": False,
             "error": f"email must be a str, got {type(email).__name__}",
+        }
+    # #714: surrogate-codepoint guard. A surrogate (U+D800–U+DFFF) is a
+    # valid Python str but invalid UTF-8 — the downstream DB lookup /
+    # rendered rejection email raises raw ``UnicodeEncodeError`` past the
+    # MCP envelope contract. Same family as #683 (NUL byte) / #693
+    # (control chars).
+    if any(0xD800 <= ord(c) <= 0xDFFF for c in email):
+        return {
+            "ok": False,
+            "error": "email contains surrogate codepoints (not valid UTF-8)",
         }
     # #695: type-guard ``no_email`` BEFORE any DB write / email-send below.
     # Pre-fix, ``tool_users_reject("x@y", no_email=None)`` (and 42 / "true"
@@ -2378,6 +2425,20 @@ def tool_eject(
             "error": (
                 "target_dir must not contain NUL bytes or other ASCII "
                 "control characters"
+            ),
+        }
+    # #714: surrogate-codepoint guard. A surrogate (U+D800–U+DFFF) is a
+    # valid Python str but invalid UTF-8 — encoding to bytes for the
+    # filesystem write raises raw ``UnicodeEncodeError`` past the MCP
+    # envelope contract. Same family as #683 (NUL byte) / #693 (control
+    # chars).
+    if target_dir is not None and any(
+        0xD800 <= ord(c) <= 0xDFFF for c in target_dir
+    ):
+        return {
+            "ok": False,
+            "error": (
+                "target_dir contains surrogate codepoints (not valid UTF-8)"
             ),
         }
     # #693: long-path guard. Pre-fix, a ≥255-char ``target_dir`` tripped

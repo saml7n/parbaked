@@ -15,6 +15,21 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+- **#714 HIGH — MCP tools reject surrogate codepoints in str arguments.**
+  Carry-over the #683 (NUL byte) / #693 (control chars) sweeps missed:
+  a surrogate codepoint (U+D800–U+DFFF) is a valid Python ``str`` but
+  invalid UTF-8 — encoding to bytes raises ``UnicodeEncodeError``. Five
+  MCP tools subsequently wrote the string to disk / passed it to a
+  subprocess / JSON-encoded it, leaking the raw exception past the MCP
+  envelope contract: ``tool_scaffold`` (``name`` + ``parent``),
+  ``tool_eject`` (``target_dir``), ``tool_users_show`` /
+  ``tool_users_approve`` / ``tool_users_reject`` (``email``). All five
+  now reject surrogate-containing strings up front with the standard
+  ``{"ok": False, "error": "... contains surrogate codepoints (not
+  valid UTF-8)"}`` envelope. Normal Unicode (CJK, accented Latin,
+  emoji) stays accepted — only the surrogate range U+D800–U+DFFF is
+  rejected.
+
 ### Fixed
 
 ## [1.4.0a20] — 2026-05-23

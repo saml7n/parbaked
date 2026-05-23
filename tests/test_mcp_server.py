@@ -4532,3 +4532,177 @@ def test_eject_rejects_long_target_dir_with_envelope(tmp_path: Path) -> None:
     assert "300" in result["error"]
     # No orphan dirs on disk.
     assert set(tmp_path.iterdir()) == pre_entries
+
+
+# -------------- #714: surrogate-codepoint guards on MCP str args ------------
+#
+# Carry-over the #683 / #693 sweeps missed: a surrogate codepoint
+# (U+D800–U+DFFF) is a valid Python ``str`` but invalid UTF-8. The
+# downstream filesystem write / subprocess / JSON encode raises raw
+# ``UnicodeEncodeError`` past the MCP envelope contract. Five tools
+# affected: ``tool_scaffold`` (``name`` + ``parent``), ``tool_eject``
+# (``target_dir``), ``tool_users_show`` / ``tool_users_approve`` /
+# ``tool_users_reject`` (``email``).
+
+
+_SURROGATE_INPUTS = ["\ud800", "\udfff", "prefix\udcff", "\udc00trailing"]
+
+
+@pytest.mark.parametrize("bad", _SURROGATE_INPUTS)
+def test_scaffold_rejects_surrogate_parent_with_envelope(
+    tmp_path: Path, bad,
+) -> None:
+    """#714: pre-fix, ``tool_scaffold(parent='\\ud800bad')`` leaked raw
+    ``UnicodeEncodeError`` from the filesystem write. Reject up front
+    with the standard envelope (same #683 / #693 family)."""
+    pre_entries = set(tmp_path.iterdir())
+    result = mcp.tool_scaffold("agentapp", parent=f"{tmp_path}/{bad}sub")
+    assert result["ok"] is False
+    assert "surrogate" in result["error"]
+    # Filesystem cleanliness: no orphan dirs landed on disk.
+    assert set(tmp_path.iterdir()) == pre_entries
+
+
+@pytest.mark.parametrize("bad", _SURROGATE_INPUTS)
+def test_scaffold_rejects_surrogate_name_with_envelope(
+    tmp_path: Path, bad,
+) -> None:
+    """#714: same surrogate guard on ``name`` — the project name is
+    used in the filesystem write of the target directory."""
+    pre_entries = set(tmp_path.iterdir())
+    result = mcp.tool_scaffold(f"app{bad}x", parent=str(tmp_path))
+    assert result["ok"] is False
+    assert "surrogate" in result["error"]
+    # Filesystem cleanliness: no orphan dirs landed on disk.
+    assert set(tmp_path.iterdir()) == pre_entries
+
+
+@pytest.mark.parametrize("good", ["café", "日本", "ünïcödé"])
+def test_scaffold_accepts_normal_unicode_sanity(tmp_path: Path, good) -> None:
+    """Sanity: the #714 surrogate guard MUST NOT reject normal Unicode
+    (CJK, accented Latin). Only the U+D800–U+DFFF range is invalid
+    UTF-8 — everything else round-trips fine."""
+    # The scaffold tool downstream-validates ``name`` against a strict
+    # identifier regex, so use a clean ASCII name and put the Unicode
+    # in ``parent`` (where it's not constrained beyond the surrogate
+    # guard). Project name must stay ASCII for the identifier check.
+    sub = tmp_path / good
+    sub.mkdir()
+    result = mcp.tool_scaffold("agentapp", parent=str(sub))
+    # If the guard fires here it's a false-positive on normal Unicode —
+    # which is the regression we're guarding against. Other failure
+    # modes (containment etc.) are fine.
+    if result["ok"] is False:
+        assert "surrogate" not in result["error"]
+
+
+@pytest.mark.parametrize("bad", _SURROGATE_INPUTS)
+def test_eject_rejects_surrogate_target_dir_with_envelope(
+    tmp_path: Path, bad,
+) -> None:
+    """#714: pre-fix, ``tool_eject(target_dir='\\ud800bad')`` leaked raw
+    ``UnicodeEncodeError`` from the filesystem write. Reject up front
+    with the standard envelope (same #683 / #693 family)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    pre_entries = set(tmp_path.iterdir())
+    result = mcp.tool_eject(target_dir=f"export{bad}")
+    assert result["ok"] is False
+    assert "surrogate" in result["error"]
+    # Filesystem cleanliness: no orphan dirs on disk.
+    assert set(tmp_path.iterdir()) == pre_entries
+
+
+def test_eject_accepts_normal_unicode_sanity(tmp_path: Path) -> None:
+    """Sanity: the #714 surrogate guard MUST NOT reject normal Unicode.
+    The downstream containment / project checks may still reject — fine,
+    we're only pinning that the surrogate guard itself doesn't fire."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_eject(target_dir="café/日本")
+    if result["ok"] is False:
+        assert "surrogate" not in result["error"]
+
+
+@pytest.mark.parametrize("bad", _SURROGATE_INPUTS)
+def test_users_show_rejects_surrogate_email_with_envelope(
+    tmp_path: Path, monkeypatch, bad,
+) -> None:
+    """#714: pre-fix, ``tool_users_show('\\ud800@x')`` leaked raw
+    ``UnicodeEncodeError`` from the SQLAlchemy / encode path. Reject
+    up front with the standard envelope."""
+    _seed_user_and_env(tmp_path, monkeypatch)
+    result = mcp.tool_users_show(f"alice{bad}@example.com")
+    assert result["ok"] is False
+    assert "surrogate" in result["error"]
+
+
+@pytest.mark.parametrize("bad", _SURROGATE_INPUTS)
+def test_users_approve_rejects_surrogate_email_with_envelope(
+    tmp_path: Path, monkeypatch, bad,
+) -> None:
+    """#714: pre-fix, ``tool_users_approve('\\ud800@x')`` leaked raw
+    ``UnicodeEncodeError`` past the MCP envelope. Reject up front +
+    verify the user row was NOT touched."""
+    _seed_user_and_env(tmp_path, monkeypatch)
+    result = mcp.tool_users_approve(f"alice{bad}@example.com")
+    assert result["ok"] is False
+    assert "surrogate" in result["error"]
+
+    # DB cleanliness: the seed row stays pending — the surrogate guard
+    # ran BEFORE the approve_user() call.
+    from sqlmodel import Session, create_engine, select
+
+    from parbaked.auth.models import User
+    eng = create_engine(f"sqlite:///{tmp_path / 'pb.db'}")
+    with Session(eng) as session:
+        user = session.exec(
+            select(User).where(User.email == "alice@example.com")
+        ).first()
+        assert user is not None
+        assert user.status == "pending"
+        assert user.approved_at is None
+
+
+@pytest.mark.parametrize("bad", _SURROGATE_INPUTS)
+def test_users_reject_rejects_surrogate_email_with_envelope(
+    tmp_path: Path, monkeypatch, bad,
+) -> None:
+    """#714: pre-fix, ``tool_users_reject('\\ud800@x')`` leaked raw
+    ``UnicodeEncodeError`` past the MCP envelope. Reject up front +
+    verify the user row was NOT touched."""
+    _seed_user_and_env(tmp_path, monkeypatch)
+    result = mcp.tool_users_reject(f"alice{bad}@example.com", no_email=True)
+    assert result["ok"] is False
+    assert "surrogate" in result["error"]
+
+    # DB cleanliness: the seed row stays pending — the surrogate guard
+    # ran BEFORE the reject_user() call, so revoked_at stays None.
+    from sqlmodel import Session, create_engine, select
+
+    from parbaked.auth.models import User
+    eng = create_engine(f"sqlite:///{tmp_path / 'pb.db'}")
+    with Session(eng) as session:
+        user = session.exec(
+            select(User).where(User.email == "alice@example.com")
+        ).first()
+        assert user is not None
+        assert user.status == "pending"
+        assert user.revoked_at is None
+
+
+def test_users_tools_accept_normal_unicode_email_sanity(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Sanity: the #714 surrogate guard MUST NOT reject normal Unicode
+    in email lookups. The downstream lookup may still miss (no such
+    user) — fine, we're only pinning that the surrogate guard itself
+    doesn't fire for café-style addresses."""
+    _seed_user_and_env(tmp_path, monkeypatch)
+    for tool in (mcp.tool_users_show, mcp.tool_users_approve):
+        result = tool("café@日本.example")
+        # No user row exists — that's expected. What we're pinning is
+        # the guard didn't false-positive.
+        if result["ok"] is False:
+            assert "surrogate" not in result["error"]
+    result = mcp.tool_users_reject("café@日本.example", no_email=True)
+    if result["ok"] is False:
+        assert "surrogate" not in result["error"]
