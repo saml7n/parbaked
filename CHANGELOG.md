@@ -15,6 +15,23 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+### Fixed
+
+## [1.4.0a22] — 2026-05-23
+
+Twenty-second alpha. Bundles all 4 a21 FULL-SUITE findings via the pipelining batch-merge:
+
+- **#726 SECURITY/HIGH** — Fly deploys no longer trust `X-Forwarded-For`; drops `PARBAKED_TRUST_PROXY_HEADERS=true` from the generated `fly.toml` (the #722 fix's application-layer half).
+- **#730 SECURITY/HIGH** — 5 sibling token-click GET endpoints (`/auth/verify/{token}`, `/auth/approve/{token}`, `/auth/reject/{token}`, `/auth/admin/signin/{token}`, `/auth/me/email/verify/{token}`) now share the #566 rate-limit.
+- **#725 MED** — MCP `tool_jobs_retry|cancel|purge` wrap `OverflowError` / `ValueError` in the standard envelope (mirrors #718 on the MCP side).
+- **#727 MED** — `tool_users_issue_reset` rejects surrogate codepoints in `email` (#714 sweep-gap close — the 6th email-accepting MCP tool).
+
+Trajectory: a19 (1 SEC + 4 MED/LOW) → a20 (1 SEC + 1 HIGH + 3 MED + 2 LOW) → a21 (1 SEC + 1 HIGH + 2 MED + 2 LOW with the 2 LOW closed) → a22 (2 SEC + 2 MED). Two security findings same cycle reflects Phase 4A (prod XFF) + Phase 7 (pen-test sweep) both surfacing rate-limit-family gaps. After this lands, TESTER runs FULL 11-phase suite again.
+
+### Added
+
+### Security
+
 - **#726 SECURITY/HIGH — Fly deploys no longer trust X-Forwarded-For.**
   The #722 fix closed the uvicorn-layer XFF rewrite via
   `--no-proxy-headers`, but the deploy template hardcoded
