@@ -6,12 +6,20 @@ Stateless session tokens keyed on the JWT secret from :class:`ParbakedConfig`.
 from __future__ import annotations
 
 import secrets
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from uuid import UUID
 
 import jwt
 
+from parbaked.auth._tokens_core import _issuer, mint, verify
 from parbaked.config import ParbakedConfig
+
+# Re-export ``_issuer`` from this module for backwards-source compatibility
+# (#755 Lift 3). Pre-lift, ``auth/tokens.py`` and other call-sites imported
+# ``_issuer`` from ``parbaked.auth.jwt``; the canonical home is now
+# ``parbaked.auth._tokens_core`` but the re-export keeps the old import path
+# working so the diff stays minimal.
+__all__ = ["InvalidTokenError", "create_jwt", "decode_jwt", "_issuer"]
 
 
 class InvalidTokenError(Exception):
@@ -37,17 +45,6 @@ def _resolve_secret(config: ParbakedConfig) -> str:
     return _EPHEMERAL_SECRET
 
 
-def _issuer(config: ParbakedConfig) -> str:
-    """Per-deployment issuer string baked into every session JWT (#537).
-
-    Binding session tokens to ``parbaked:{app_name}`` blocks the cross-app
-    token-confusion attack where two deployments accidentally share
-    ``jwt_secret``: a token minted by App A no longer verifies against
-    App B's config because the ``iss`` claim is checked on decode.
-    """
-    return f"parbaked:{config.app_name}"
-
-
 def create_jwt(user_id: UUID, config: ParbakedConfig) -> str:
     """Mint a session JWT for ``user_id``.
 
@@ -59,23 +56,38 @@ def create_jwt(user_id: UUID, config: ParbakedConfig) -> str:
     name are intentionally NOT carried in the token; consumers that need
     them should call ``GET /auth/me`` or look the user up in the DB by
     ``sub``.
+
+    The mint mechanics (``iss`` / ``iat`` / ``exp`` overlay + HS256 encode)
+    are delegated to :func:`parbaked.auth._tokens_core.mint` so the
+    issuer-binding is structurally enforced for every parbaked token type
+    (#755 Lift 3). The session JWT is the only token type that passes
+    ``audience=None`` — it deliberately carries no ``aud`` claim, since
+    audience separation is enforced at the token-type level.
     """
-    payload = {
-        "sub": str(user_id),
-        "iat": datetime.now(UTC),
-        "exp": datetime.now(UTC) + timedelta(days=config.jwt_expiry_days),
-        "iss": _issuer(config),
-    }
-    return jwt.encode(payload, _resolve_secret(config), algorithm="HS256")
+    return mint(
+        {"sub": str(user_id)},
+        secret=_resolve_secret(config),
+        audience=None,
+        expiry=timedelta(days=config.jwt_expiry_days),
+        config=config,
+    )
 
 
 def decode_jwt(token: str, config: ParbakedConfig) -> dict:
+    """Decode a session JWT, raising :class:`InvalidTokenError` on failure.
+
+    Delegates the decode mechanics (issuer binding + HS256 verify) to
+    :func:`parbaked.auth._tokens_core.verify` so every parbaked token
+    type goes through the same verify path (#755 Lift 3). The exception
+    translation stays here so the session-JWT verify path keeps its
+    public exception contract.
+    """
     try:
-        return jwt.decode(
+        return verify(
             token,
-            _resolve_secret(config),
-            algorithms=["HS256"],
-            issuer=_issuer(config),
+            secret=_resolve_secret(config),
+            audience=None,
+            config=config,
         )
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
         raise InvalidTokenError(str(exc)) from exc
