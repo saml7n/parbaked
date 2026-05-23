@@ -4245,6 +4245,72 @@ def test_tool_jobs_bool_id_rejected_not_silently_coerced(
         assert result["ok"] is False
         assert "int" in result["error"]
         assert "bool" in result["error"]
+
+
+# -------------- #725: MCP-side jobs overflow envelope (mirrors #718) ----
+#
+# Pre-fix, ``tool_jobs_retry(id=99999999999999999999)`` and
+# ``tool_jobs_cancel(id=99999999999999999999)`` leaked a raw
+# ``OverflowError: Python int too large to convert to SQLite INTEGER`` from
+# SQLAlchemy's PK lookup. ``tool_jobs_purge(older_than="999999999d")`` leaked
+# ``OverflowError: date value out of range`` from ``timedelta(seconds=...)``.
+# These tests pin the standard ``{"ok": False, "error": "..."}`` envelope
+# on the MCP side — same shape and same envelope-discipline contract as the
+# #718 CLI fix in ``src/parbaked/cli/jobs.py``.
+
+
+def test_tool_jobs_retry_overflow_returns_envelope(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """#725: a huge int id overflows SQLite's INTEGER binding. Surface
+    the standard envelope instead of leaking ``OverflowError``."""
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    result = mcp.tool_jobs_retry(99999999999999999999)
+    assert result["ok"] is False
+    assert "out of range" in result["error"]
+
+
+def test_tool_jobs_cancel_overflow_returns_envelope(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """#725: same overflow leak as ``tool_jobs_retry`` — same envelope fix."""
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    result = mcp.tool_jobs_cancel(99999999999999999999)
+    assert result["ok"] is False
+    assert "out of range" in result["error"]
+
+
+def test_tool_jobs_purge_overflow_returns_envelope(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """#725: a huge ``older_than`` value overflows ``timedelta(seconds=...)``
+    inside the purge path. Surface the envelope instead of the raw
+    ``OverflowError``."""
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    result = mcp.tool_jobs_purge(older_than="999999999d")
+    assert result["ok"] is False
+    assert "out of range" in result["error"]
+
+
+def test_tool_jobs_retry_normal_id_still_works(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """#725 sanity: a normal in-range id (here, non-existent but valid)
+    is NOT false-positive on the new ``OverflowError`` guard — it still
+    falls through to the "no job with id N" path."""
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    result = mcp.tool_jobs_retry(99999)
+    assert result["ok"] is False
+    # Falls through to the "no such row" branch from ``retry_job`` —
+    # NOT the new overflow guard.
+    assert "no job with id 99999" in result["error"]
+    assert "out of range" not in result["error"]
+
+
 # -------------- #682 / #683: envelope-discipline follow-ups (#661 family) ----
 #
 # Two carry-overs the #661 sweep missed: ``tool_add_model`` only typeguarded

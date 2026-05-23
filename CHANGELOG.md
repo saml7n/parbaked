@@ -17,6 +17,13 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **#725 MED** — `tool_jobs_retry`, `tool_jobs_cancel`, `tool_jobs_purge`
+  MCP tools wrap `OverflowError` / `ValueError` in the standard envelope.
+  Mirrors the #718 CLI fix to the MCP side (same family,
+  envelope-discipline parity). Pre-fix, an agent passing a huge int /
+  huge `older_than` value got a raw `OverflowError` traceback instead
+  of `{"ok": false, "error": "..."}`.
+
 ## [1.4.0a21] — 2026-05-23
 
 Twenty-first alpha. Bundles all 6 a20 FULL-SUITE findings via the pipelining batch-merge:
