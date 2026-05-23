@@ -29,6 +29,7 @@ from parbaked.cli._console import (
     stderr_console,
     success,
 )
+from parbaked.cli._hosts import validate_host as _validate_host
 
 # Match the ``https://*.trycloudflare.com`` quick-tunnel URLs cloudflared
 # prints on stdout/stderr a few seconds after launch. The URL goes into a
@@ -509,42 +510,36 @@ def dev(
             port = 8000
     if host is None:
         host = os.environ.get("PARBAKED_DEV_HOST", "127.0.0.1")
-    # #735: input-validation parity with the existing ``--port`` gate.
-    # Pre-fix, ``parbaked dev --host '' --port N`` (and ``env
-    # PARBAKED_DEV_HOST='' parbaked dev``) silently bypassed the safe
-    # ``127.0.0.1`` default — uvicorn's CLI treats an empty ``--host``
-    # arg as "bind all interfaces" (equivalent to ``0.0.0.0``) and the
-    # banner printed the malformed ``http://:PORT/``. Same family as
-    # the #391 ``--port`` hardening: reject empty / whitespace-only /
-    # control-char hosts at the CLI layer with the friendly ``✗ ...``
-    # line + exit 2 (Typer's usage-error exit code), so the dev server
-    # never reaches uvicorn with a value that would expand to
-    # LAN-exposed binding behind the operator's back.
+    # #735 → #743 → #773 → #774 host-validation family, now consolidated
+    # behind the structural ``_validate_host`` helper (#755 Lift 4).
+    # Pre-lift, this site grew an ad-hoc ladder of ``if any(...)`` gates,
+    # one per regression cycle. The ladder still missed syntactically-
+    # invalid IPs (``1.2.3.4.5``, ``256.256.256.256``, ``...``) because
+    # every char in those values is ASCII LDH — char-level gates couldn't
+    # see the shape. The structural validator tries
+    # ``ipaddress.ip_address`` first, then falls back to RFC 952/1123
+    # hostname rules (LDH chars + ≤253 total + ≤63 per label + no
+    # leading/trailing hyphens per label), catching the full family in
+    # one place.
+    #
+    # We preserve the historical behaviour of running ``.strip()`` first
+    # — the env-var precedence chain may surface "  " from a misconfigured
+    # ``PARBAKED_DEV_HOST`` and we want the friendly "must not be empty"
+    # error rather than "leading/trailing whitespace" (operators triaging
+    # a blank/missing config value scan for "empty" first).
     host = host.strip()
-    if not host:
-        error(
-            "--host must not be empty. Use '0.0.0.0' for LAN access "
-            "or '127.0.0.1' (default) for loopback."
-        )
-        raise typer.Exit(2)
-    if any(ord(c) < 0x20 or c == "\x7f" for c in host):
-        error(f"--host {host!r} contains control characters.")
-        raise typer.Exit(2)
-    # #743: extend #735's validator. The pre-743 gate caught empty +
-    # control-char hosts but not the two remaining traceback-leak
-    # shapes: non-ASCII (e.g. ``fôô`` or ``U+202E RLO``) made CPython's
-    # IDNA-encoding path inside ``sock.connect_ex`` raise
-    # ``TypeError: encoding of hostname failed`` — past the ``OSError``-
-    # only except in ``_port_in_use`` — and invalid-syntax hosts (e.g.
-    # ``"not a valid host"``) reached uvicorn and surfaced an opaque
-    # ``[Errno 8]`` gaierror. RFC 952 / 1123 hostnames are ASCII-only,
-    # so reject anything outside printable ASCII at the CLI layer + any
-    # interior whitespace (.strip() above only handles leading/trailing).
-    if any(ord(c) > 0x7e for c in host):
-        error(f"--host {host!r}: must be ASCII letters/digits/hyphens/dots only.")
-        raise typer.Exit(2)
-    if any(c.isspace() for c in host):
-        error(f"--host {host!r}: contains whitespace.")
+    if (rejection := _validate_host(host)) is not None:
+        # Match the historical messages where the test suite assertions
+        # already pin specific tokens (``must not be empty``,
+        # ``control characters``, ``ASCII``, ``whitespace``) — the
+        # structural validator emits compatible wording.
+        if not host:
+            error(
+                "--host must not be empty. Use '0.0.0.0' for LAN access "
+                "or '127.0.0.1' (default) for loopback."
+            )
+        else:
+            error(f"--host {host!r}: {rejection}.")
         raise typer.Exit(2)
     # Validate port range BEFORE any socket probe (#391). connect_ex raises
     # OverflowError (not OSError) for ports outside 0-65535, and the

@@ -42,6 +42,17 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request as StarletteRequest
 from starlette.responses import Response
 
+# NOTE (#774): ``client_ip`` is imported here for INTERNAL use inside the
+# ``key_func`` closure below. It is NOT a slowapi-compatible ``key_func``
+# — slowapi calls ``key_func(request)`` (one positional arg) but
+# ``client_ip(request, config)`` requires TWO. The proximity in this
+# module makes the swap look natural ("oh, ratelimit imports client_ip
+# — I'll just pass that as ``key_func``") but at runtime slowapi will
+# crash with ``TypeError: missing 1 required positional argument:
+# 'config'`` on every request. Always wrap ``client_ip`` in a closure
+# that captures the ParbakedConfig (see ``install_rate_limiting`` below)
+# rather than handing it to slowapi raw. ``parbaked.ratelimit.client_ip``
+# is therefore NOT a public re-export — treat it as private to this module.
 from parbaked._clientip import client_ip
 from parbaked.config import ParbakedConfig
 

@@ -273,6 +273,131 @@ def test_dev_accepts_ascii_hostname(runner, tmp_path, monkeypatch) -> None:
     assert cmd[cmd.index("--host") + 1] == "my-server.local"
 
 
+# ---------- #773 rejection tests (sibling-family completion of #735/#743) ----------
+#
+# Pre-#755 Lift 4, the char-level gates above caught empty/control-char/
+# non-ASCII/whitespace but couldn't reject syntactically-invalid IPs:
+# ``1.2.3.4.5``, ``...``, ``256.256.256.256`` are all pure ASCII LDH,
+# no whitespace, no control chars — every char-level gate passed and
+# the value reached uvicorn, which surfaced an opaque
+# ``[Errno 8] nodename nor servname provided`` gaierror.
+#
+# Post-lift, the structural validator parses the IP shape first and
+# falls back to RFC 952/1123 hostname rules — invalid IPs that look
+# like IPs (digits + dots) trip the dot-count / out-of-range checks.
+
+
+@pytest.mark.parametrize(
+    "bad_ip",
+    [
+        "1.2.3.4.5",  # 5 octets — too many for IPv4.
+        "256.256.256.256",  # octet out of 0-255 range.
+        "999.999.999.999",  # same shape, more extreme.
+    ],
+)
+def test_dev_rejects_syntactically_invalid_ip(
+    runner, tmp_path, monkeypatch, bad_ip: str
+) -> None:
+    """#773: ``parbaked dev --host 1.2.3.4.5`` (and siblings) rejected
+    at the CLI layer instead of leaking uvicorn's opaque ``[Errno 8]``
+    gaierror. The structural validator parses IPs via
+    ``ipaddress.ip_address`` and falls back to RFC 1123 hostname
+    rules — invalid-IP shapes (extra octets, out-of-range values)
+    fail both branches."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    result = runner.invoke(app, ["dev", "--host", bad_ip])
+    assert result.exit_code != 0, result.output
+    # Friendly envelope shape: ✗ glyph + --host name + the bad value.
+    assert "--host" in result.output
+    assert bad_ip in result.output
+
+
+@pytest.mark.parametrize(
+    "bad_hostname",
+    [
+        "...",  # pure dots — empty labels.
+        "-leading-hyphen",  # RFC 952 — labels can't start with hyphen.
+        "trailing-hyphen-",  # RFC 952 — labels can't end with hyphen.
+        "host..with..dotdot",  # consecutive dots — empty labels.
+    ],
+)
+def test_dev_rejects_invalid_hostname_shapes(
+    runner, tmp_path, monkeypatch, bad_hostname: str
+) -> None:
+    """#773 family: invalid hostname shapes that pass the char-level
+    LDH gate but violate RFC 952/1123 structural rules. The structural
+    validator splits on dots and inspects each label for
+    leading-hyphen / trailing-hyphen / empty labels — these all reject
+    where the pre-lift char-level ladder accepted them."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    result = runner.invoke(app, ["dev", "--host", bad_hostname])
+    assert result.exit_code != 0, result.output
+    assert "--host" in result.output
+
+
+def test_dev_rejects_overlong_hostname(runner, tmp_path, monkeypatch) -> None:
+    """#773: ``--host <254-char-name>`` rejected — exceeds RFC 1035
+    253-char cap. Pre-lift the char-level ladder had no length cap;
+    uvicorn would have surfaced an opaque gaierror or a corrupted
+    banner URL."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    overlong = "x" * 254
+    result = runner.invoke(app, ["dev", "--host", overlong])
+    assert result.exit_code != 0, result.output
+    assert "--host" in result.output
+
+
+def test_dev_rejects_overlong_label(runner, tmp_path, monkeypatch) -> None:
+    """#773: single label > 63 chars violates RFC 1035 §2.3.1.
+    Same root cause as the overlong-total case but a different
+    pin in the structural validator."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    overlong_label = "x" * 64 + ".example.com"
+    result = runner.invoke(app, ["dev", "--host", overlong_label])
+    assert result.exit_code != 0, result.output
+    assert "--host" in result.output
+
+
+def test_dev_accepts_ipv6_localhost(runner, tmp_path, monkeypatch) -> None:
+    """#755 Lift 4: ``--host ::1`` (IPv6 loopback) accepted. Pre-lift
+    the char-level LDH gate would have rejected ``::1`` on the ``:``
+    character (not in ``letters+digits+hyphen+dot``); the structural
+    validator parses it as a valid IPv6 address via
+    ``ipaddress.ip_address`` and lets it through."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev", "--host", "::1"])
+    assert result.exit_code == 0, result.output
+    cmd = captured["cmd"]
+    assert "--host" in cmd
+    assert cmd[cmd.index("--host") + 1] == "::1"
+
+
+def test_dev_accepts_ipv6_documentation_prefix(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """#755 Lift 4: ``--host 2001:db8::1`` accepted. Full IPv6 address
+    with documentation prefix — same path through the structural
+    validator as ``::1`` but with more bytes to encode."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev", "--host", "2001:db8::1"])
+    assert result.exit_code == 0, result.output
+    cmd = captured["cmd"]
+    assert "--host" in cmd
+    assert cmd[cmd.index("--host") + 1] == "2001:db8::1"
+
+
 def test_dev_accepts_ip_with_dots(runner, tmp_path, monkeypatch) -> None:
     """``--host 192.168.1.1`` (a normal IPv4 address) still accepted.
     Dots are ASCII-printable so the non-ASCII check leaves them alone,

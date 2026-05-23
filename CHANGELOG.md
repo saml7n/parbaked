@@ -24,6 +24,16 @@ promises a CHANGELOG migration recipe for every breaking change.
   a token without the issuer. Same public API for each token-type's
   `mint_*`/`verify_*` functions — byte-identical behaviour, just
   consolidated through the helpers.
+- **#755 Lift 4 — structural `_validate_host()` helper extracted into
+  `parbaked/cli/_hosts.py`.** Pre-fix, host validation grew
+  incrementally through #735 (empty/control-char) and #743 (non-ASCII /
+  whitespace), still leaving #773 syntactically-invalid IPs
+  (`1.2.3.4.5`, `256.256.256.256`) accepted at the CLI layer (uvicorn
+  rejected them raw). Now the validator tries `ipaddress.ip_address()`
+  first, then falls back to RFC 952/1123 hostname rules (LDH + length
+  caps + no leading-hyphen). `_port_in_use`'s except clause stays
+  widened (from #743). Closes #771/#773/#774 family + makes future
+  host-shape siblings impossible.
 
 ### Security
 
