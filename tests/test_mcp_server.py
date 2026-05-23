@@ -4245,3 +4245,56 @@ def test_tool_jobs_bool_id_rejected_not_silently_coerced(
         assert result["ok"] is False
         assert "int" in result["error"]
         assert "bool" in result["error"]
+# -------------- #682 / #683: envelope-discipline follow-ups (#661 family) ----
+#
+# Two carry-overs the #661 sweep missed: ``tool_add_model`` only typeguarded
+# ``fields`` itself, not its keys — non-string keys leaked ``AttributeError``
+# from the downstream ``.isidentifier()`` / ``.startswith()`` walks (#682).
+# ``tool_eject`` typeguarded ``target_dir`` as a str but didn't reject NUL
+# bytes — ``Path("dir\x00bad")`` raises raw ``ValueError`` on POSIX (#683).
+
+
+@pytest.mark.parametrize("bad_key", [42, None, (), 1.5])
+def test_add_model_rejects_non_str_field_key_with_envelope(
+    tmp_path: Path, bad_key,
+) -> None:
+    """#682: pre-fix, ``tool_add_model('X', {42: 'str'})`` leaked raw
+    ``AttributeError`` from ``.isidentifier()`` on the int key. Reject
+    with the standard envelope (same #661 family)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("X", {bad_key: "str"})
+    assert result["ok"] is False
+    assert "str" in result["error"]
+    assert type(bad_key).__name__ in result["error"]
+    # No partial-write side-effect.
+    assert not (tmp_path / "models.py").exists()
+
+
+def test_add_model_accepts_str_field_key_sanity(tmp_path: Path) -> None:
+    """Sanity: the #682 key typeguard doesn't reject ordinary str keys."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("X", {"valid": "str"})
+    assert result["ok"] is True, f"str key was over-rejected: {result.get('error')}"
+
+
+def test_eject_rejects_nul_byte_target_dir_with_envelope(tmp_path: Path) -> None:
+    """#683: pre-fix, ``tool_eject(target_dir='dir\\x00bad')`` leaked raw
+    ``ValueError`` from ``Path(...)`` construction on POSIX. Reject with
+    the standard envelope (same #661 family)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_eject(target_dir="dir\x00bad")
+    assert result["ok"] is False
+    assert "control" in result["error"] or "NUL" in result["error"]
+
+
+def test_eject_accepts_clean_target_dir_sanity(tmp_path: Path) -> None:
+    """Sanity: the #683 control-char guard doesn't reject ordinary paths.
+    May still fail downstream (outside-project containment, etc.) — fine,
+    we're just pinning that the typeguard itself doesn't fire."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_eject(target_dir="/tmp/clean")
+    # The control-char guard isn't tripped — any failure must come from
+    # downstream validation (containment, etc.), not the typeguard.
+    if result["ok"] is False:
+        assert "control" not in result["error"]
+        assert "NUL" not in result["error"]
