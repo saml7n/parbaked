@@ -887,6 +887,7 @@ def _mint_forged_email_change_token(
         "new_email": new_email,
         "fp": fp,
         "nonce": live_nonce,
+        "iss": f"parbaked:{config.app_name}",
         "iat": datetime.now(UTC),
         "exp": datetime.now(UTC) + timedelta(hours=1),
     }

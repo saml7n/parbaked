@@ -288,3 +288,256 @@ def test_resolve_secret_caches_ephemeral_value() -> None:
     second = jwt_module._resolve_secret(cfg)
     assert first == second
     assert len(first) > 0
+
+
+# -------------------- #747: iss-claim sweep across 6 sibling token types --
+#
+# #537 added the ``iss`` claim + ``issuer=`` binding to the session JWT path
+# only (``auth/jwt.py``). The six sibling token types in ``auth/tokens.py``
+# minted and verified without an ``iss`` claim, so a token minted under
+# ``app_name=replayapp`` verified cleanly under ``app_name=ejectapp`` as
+# long as the shared HMAC secret was equal. Realistic exploit: an operator
+# copies ``.parbaked.json`` between forked PoCs and admin-session cookies
+# (or any of the 6 sibling magic links) become cross-app valid.
+#
+# These tests pin the contract for every token type: ``iss=parbaked:{app_name}``
+# is embedded at mint, and verify rejects cross-app issuers as InvalidTokenError
+# subclasses.
+
+import jwt as pyjwt  # noqa: E402  (intentionally below the test helpers)
+
+
+def _decoded_iss(token: str, *, audience: str | None = None) -> str:
+    """Decode a token without signature/issuer checks; return its ``iss`` claim."""
+    return pyjwt.decode(
+        token,
+        options={"verify_signature": False, "verify_aud": False, "verify_iss": False},
+        audience=audience,
+    )["iss"]
+
+
+# ---- 1. Approval token -----------------------------------------------------
+
+
+def test_approval_includes_iss_claim_on_mint() -> None:
+    cfg = _cfg(app_name="replayapp")
+    token = create_approval_token(uuid4(), "approve", "n-1", cfg)
+    assert _decoded_iss(token, audience="parbaked-approval") == "parbaked:replayapp"
+
+
+def test_approval_rejects_cross_app_issuer() -> None:
+    shared = "shared-secret-padded-to-32-bytes-cross-app"
+    cfg_a = _cfg(app_name="replayapp", approval_token_secret=shared)
+    cfg_b = _cfg(app_name="ejectapp", approval_token_secret=shared)
+    token = create_approval_token(uuid4(), "approve", "n-1", cfg_a)
+    with pytest.raises(InvalidApprovalToken):
+        verify_approval_token(token, cfg_b)
+
+
+# ---- 2. Verify-signup token ------------------------------------------------
+
+
+def test_verify_signup_includes_iss_claim_on_mint() -> None:
+    from parbaked.auth.tokens import create_verify_token
+
+    cfg = _cfg(app_name="replayapp")
+    token = create_verify_token(uuid4(), cfg)
+    assert _decoded_iss(token, audience="parbaked-verify") == "parbaked:replayapp"
+
+
+def test_verify_signup_rejects_cross_app_issuer() -> None:
+    from parbaked.auth.tokens import (
+        InvalidVerifyToken,
+        create_verify_token,
+        verify_verify_token,
+    )
+
+    shared = "shared-secret-padded-to-32-bytes-cross-app"
+    cfg_a = _cfg(app_name="replayapp", approval_token_secret=shared)
+    cfg_b = _cfg(app_name="ejectapp", approval_token_secret=shared)
+    token = create_verify_token(uuid4(), cfg_a)
+    with pytest.raises(InvalidVerifyToken):
+        verify_verify_token(token, cfg_b)
+
+
+# ---- 3. Admin-session token (the exploit's headline path) ------------------
+
+
+def test_admin_session_includes_iss_claim_on_mint() -> None:
+    from parbaked.auth.tokens import create_admin_session_token
+
+    cfg = _cfg(app_name="replayapp")
+    token = create_admin_session_token(cfg, ttl_hours=12)
+    assert (
+        _decoded_iss(token, audience="parbaked-admin-session")
+        == "parbaked:replayapp"
+    )
+
+
+def test_admin_session_rejects_cross_app_issuer() -> None:
+    """The headline #747 exploit: clone-and-copy-`.parbaked.json` between
+    two parbaked apps, then a captured admin-session cookie from App A
+    becomes admin on App B. Issuer-binding makes the cross-app verify fail.
+    """
+    from parbaked.auth.tokens import (
+        InvalidAdminSession,
+        create_admin_session_token,
+        verify_admin_session_token,
+    )
+
+    shared = "shared-secret-padded-to-32-bytes-cross-app"
+    cfg_a = _cfg(app_name="replayapp", approval_token_secret=shared)
+    cfg_b = _cfg(app_name="ejectapp", approval_token_secret=shared)
+    token = create_admin_session_token(cfg_a, ttl_hours=12)
+    with pytest.raises(InvalidAdminSession):
+        verify_admin_session_token(token, cfg_b)
+
+
+# ---- 4. Admin-signin token -------------------------------------------------
+
+
+def test_admin_signin_includes_iss_claim_on_mint(db_session) -> None:
+    from parbaked.auth.tokens import create_admin_signin_token
+
+    cfg = _cfg(app_name="replayapp")
+    token = create_admin_signin_token(cfg, db_session)
+    assert (
+        _decoded_iss(token, audience="parbaked-admin-signin")
+        == "parbaked:replayapp"
+    )
+
+
+def test_admin_signin_rejects_cross_app_issuer(db_session) -> None:
+    from parbaked.auth.tokens import (
+        InvalidAdminSigninToken,
+        create_admin_signin_token,
+        verify_admin_signin_token,
+    )
+
+    shared = "shared-secret-padded-to-32-bytes-cross-app"
+    cfg_a = _cfg(app_name="replayapp", approval_token_secret=shared)
+    cfg_b = _cfg(app_name="ejectapp", approval_token_secret=shared)
+    token = create_admin_signin_token(cfg_a, db_session)
+    with pytest.raises(InvalidAdminSigninToken):
+        verify_admin_signin_token(token, cfg_b, db_session)
+
+
+# ---- 5. Password-reset token -----------------------------------------------
+
+
+def test_password_reset_includes_iss_claim_on_mint() -> None:
+    from parbaked.auth.tokens import create_password_reset_token
+
+    cfg = _cfg(app_name="replayapp")
+    token = create_password_reset_token(uuid4(), "bcrypt-hash-prefix-aaaa", cfg)
+    assert (
+        _decoded_iss(token, audience="parbaked-password-reset")
+        == "parbaked:replayapp"
+    )
+
+
+def test_password_reset_rejects_cross_app_issuer() -> None:
+    from parbaked.auth.tokens import (
+        InvalidPasswordResetToken,
+        create_password_reset_token,
+        verify_password_reset_token,
+    )
+
+    shared = "shared-secret-padded-to-32-bytes-cross-app"
+    cfg_a = _cfg(app_name="replayapp", approval_token_secret=shared)
+    cfg_b = _cfg(app_name="ejectapp", approval_token_secret=shared)
+    pw_hash = "bcrypt-hash-prefix-aaaa"
+    token = create_password_reset_token(uuid4(), pw_hash, cfg_a)
+    with pytest.raises(InvalidPasswordResetToken):
+        verify_password_reset_token(token, pw_hash, cfg_b)
+
+
+# ---- 6. Email-change token -------------------------------------------------
+
+
+def test_email_change_includes_iss_claim_on_mint() -> None:
+    from parbaked.auth.tokens import create_email_change_token
+
+    cfg = _cfg(app_name="replayapp")
+    token = create_email_change_token(
+        uuid4(), "new@example.com", "bcrypt-hash-prefix-aaaa", "nonce-x", cfg
+    )
+    assert (
+        _decoded_iss(token, audience="parbaked-email-change")
+        == "parbaked:replayapp"
+    )
+
+
+def test_email_change_rejects_cross_app_issuer() -> None:
+    from parbaked.auth.tokens import (
+        InvalidEmailChangeToken,
+        create_email_change_token,
+        verify_email_change_token,
+    )
+
+    shared = "shared-secret-padded-to-32-bytes-cross-app"
+    cfg_a = _cfg(app_name="replayapp", approval_token_secret=shared)
+    cfg_b = _cfg(app_name="ejectapp", approval_token_secret=shared)
+    pw_hash = "bcrypt-hash-prefix-aaaa"
+    token = create_email_change_token(
+        uuid4(), "new@example.com", pw_hash, "nonce-x", cfg_a
+    )
+    with pytest.raises(InvalidEmailChangeToken):
+        verify_email_change_token(token, pw_hash, cfg_b)
+
+
+# ---- Same-app round-trip sanity check across all six -----------------------
+
+
+def test_all_six_token_types_round_trip_within_same_app(db_session) -> None:
+    """Sanity: with ``app_name`` consistent between mint and verify, every
+    token type verifies cleanly. The iss-claim sweep MUST NOT break the
+    happy path — only cross-app verification.
+    """
+    from parbaked.auth.tokens import (
+        create_admin_session_token,
+        create_admin_signin_token,
+        create_email_change_token,
+        create_password_reset_token,
+        create_verify_token,
+        verify_admin_session_token,
+        verify_admin_signin_token,
+        verify_email_change_token,
+        verify_password_reset_token,
+        verify_verify_token,
+    )
+
+    cfg = _cfg(app_name="sameapp")
+    uid = uuid4()
+    pw_hash = "bcrypt-hash-prefix-aaaa"
+
+    # 1. approval
+    approval = create_approval_token(uid, "approve", "n-1", cfg)
+    decoded_uid, action, nonce = verify_approval_token(approval, cfg)
+    assert decoded_uid == uid and action == "approve" and nonce == "n-1"
+
+    # 2. verify-signup
+    verify = create_verify_token(uid, cfg)
+    assert verify_verify_token(verify, cfg) == uid
+
+    # 3. admin-session
+    session = create_admin_session_token(cfg, ttl_hours=12)
+    payload = verify_admin_session_token(session, cfg)
+    assert payload["sub"] == "admin"
+
+    # 4. admin-signin
+    signin = create_admin_signin_token(cfg, db_session)
+    verify_admin_signin_token(signin, cfg, db_session)  # no raise
+
+    # 5. password-reset
+    reset = create_password_reset_token(uid, pw_hash, cfg)
+    assert verify_password_reset_token(reset, pw_hash, cfg) == uid
+
+    # 6. email-change
+    change = create_email_change_token(uid, "new@example.com", pw_hash, "nx", cfg)
+    decoded_uid2, new_email, decoded_nonce = verify_email_change_token(
+        change, pw_hash, cfg
+    )
+    assert decoded_uid2 == uid
+    assert new_email == "new@example.com"
+    assert decoded_nonce == "nx"

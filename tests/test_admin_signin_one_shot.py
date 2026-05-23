@@ -155,6 +155,7 @@ def test_token_without_nonce_claim_is_rejected(db_session) -> None:
     payload = {
         "sub": "admin",
         "aud": "parbaked-admin-signin",
+        "iss": f"parbaked:{cfg.app_name}",
         "iat": datetime.now(UTC),
         "exp": datetime.now(UTC) + timedelta(minutes=15),
     }
