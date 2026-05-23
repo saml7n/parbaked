@@ -1060,6 +1060,17 @@ def tool_add_model(
                 f"fields must be a dict, got {type(fields).__name__}"
             ),
         }
+    # #682: non-string keys leaked ``AttributeError`` from the downstream
+    # ``.isidentifier()`` / ``.startswith()`` validators (same #642 family).
+    for k in fields:
+        if not isinstance(k, str):
+            return {
+                "ok": False,
+                "error": (
+                    f"every field name must be a str, got "
+                    f"{type(k).__name__}"
+                ),
+            }
     if not name:
         return {
             "ok": False,
@@ -2285,6 +2296,19 @@ def tool_eject(
             "error": (
                 f"target_dir must be a str or None, got "
                 f"{type(target_dir).__name__}"
+            ),
+        }
+    # #683: NUL byte (and other ASCII control chars) leak raw ``ValueError``
+    # from ``Path(...)`` construction on POSIX. Reject up front with the
+    # standard envelope (same #661 family).
+    if target_dir is not None and any(
+        ord(c) < 0x20 or c == "\x7f" for c in target_dir
+    ):
+        return {
+            "ok": False,
+            "error": (
+                "target_dir must not contain NUL bytes or other ASCII "
+                "control characters"
             ),
         }
 

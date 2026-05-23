@@ -63,6 +63,20 @@ promises a CHANGELOG migration recipe for every breaking change.
   is present in argv. Covers every CLI verb that lazily constructs
   `ParbakedConfig()` (`status`, `users *`, `email *`, `jobs *`, …).
   Same envelope-discipline family as #538 / #662.
+- **`tool_add_model` rejects non-str field-dict keys with the standard
+  envelope** (#682, #661 family). Pre-fix,
+  `tool_add_model('X', {42: 'str'})` leaked raw `AttributeError` from
+  the downstream `.isidentifier()` / `.startswith()` walks — the #642
+  guards only typeguarded `fields` itself, not its keys. The new
+  pre-check iterates keys and rejects non-str entries with
+  `{ok: False, error: "every field name must be a str, got <type>"}`
+  before any validator runs.
+- **`tool_eject` rejects NUL bytes and other ASCII control characters
+  in `target_dir`** (#683, #661 family). Pre-fix,
+  `tool_eject(target_dir='dir\x00bad')` leaked raw `ValueError` from
+  the `Path(...)` constructor on POSIX. The new pre-check rejects any
+  control char (`\x00`-`\x1f` or `\x7f`) with the standard envelope
+  before the `Path()` call.
 
 ## [1.4.0a18] — 2026-05-23
 
