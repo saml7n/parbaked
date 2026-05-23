@@ -4706,3 +4706,122 @@ def test_users_tools_accept_normal_unicode_email_sanity(
     result = mcp.tool_users_reject("café@日本.example", no_email=True)
     if result["ok"] is False:
         assert "surrogate" not in result["error"]
+
+
+# -------------- #715: Unicode bidi / format-char rejection on path args ----
+#
+# Same family as #604 (app_name Cf/Cc rejection): bidi overrides (U+202E),
+# zero-width spaces (U+200B), BOM (U+FEFF) are invisible-but-present
+# codepoints in the Cf / Cc categories that produce spoofable directory
+# names on disk. The #693 ASCII-control-char guards on ``tool_scaffold``
+# and ``tool_eject`` only cover codepoints < 0x80; this extends to the
+# full Unicode range.
+
+
+@pytest.mark.parametrize(
+    "bad_char",
+    [
+        "‮",  # RIGHT-TO-LEFT OVERRIDE (bidi)
+        "​",  # ZERO WIDTH SPACE
+        "﻿",  # BYTE ORDER MARK
+        "‍",  # ZERO WIDTH JOINER
+    ],
+)
+def test_scaffold_rejects_bidi_format_char_parent_with_envelope(
+    tmp_path: Path, bad_char,
+) -> None:
+    """#715: bidi / format-char rejection on ``tool_scaffold(parent=...)``."""
+    poisoned = f"dir{bad_char}txt"
+    pre_entries = set(tmp_path.iterdir())
+    result = mcp.tool_scaffold("agentapp", parent=poisoned)
+    assert result["ok"] is False
+    assert "Unicode" in result["error"] or "format" in result["error"]
+    # No orphan dirs on disk.
+    assert set(tmp_path.iterdir()) == pre_entries
+    assert not (tmp_path / poisoned).exists()
+
+
+@pytest.mark.parametrize(
+    "bad_char",
+    [
+        "‮",
+        "​",
+        "﻿",
+        "‍",
+    ],
+)
+def test_eject_rejects_bidi_format_char_target_dir_with_envelope(
+    tmp_path: Path, bad_char,
+) -> None:
+    """#715: bidi / format-char rejection on ``tool_eject(target_dir=...)``."""
+    (tmp_path / "parbaked.toml").write_text("")
+    pre_entries = set(tmp_path.iterdir())
+    poisoned = f"out{bad_char}dir"
+    result = mcp.tool_eject(target_dir=poisoned)
+    assert result["ok"] is False
+    assert "Unicode" in result["error"] or "format" in result["error"]
+    assert set(tmp_path.iterdir()) == pre_entries
+
+
+def test_scaffold_still_accepts_unicode_filesystem_name_sanity(
+    tmp_path: Path,
+) -> None:
+    """#715 sanity: only Cf / Cc categories are rejected — normal Unicode
+    (letters with diacritics like ``café``) on filesystem args MUST stay
+    accepted."""
+    sub = tmp_path / "café"
+    sub.mkdir()
+    result = mcp.tool_scaffold("agentapp", parent=str(sub))
+    assert result["ok"] is True, result
+    assert (sub / "agentapp" / "parbaked.toml").exists()
+
+
+def test_scaffold_accepts_normal_dir_sanity(tmp_path: Path) -> None:
+    """#715 sanity: plain ASCII paths pass the new Cf/Cc guard."""
+    sub = tmp_path / "normal" / "dir"
+    sub.mkdir(parents=True)
+    result = mcp.tool_scaffold("agentapp", parent=str(sub))
+    assert result["ok"] is True, result
+
+
+# -------------- #716: ASCII-only tool_add_model name -----------------------
+#
+# Python's ``str.isidentifier()`` accepts a wide range of Unicode
+# identifier characters (UAX #31). Two adjacent calls can create
+# visually-identical-but-distinct SQLModel classes:
+# ``tool_add_model("Userˌ", ...)`` (with U+02CC MODIFIER LETTER LOW
+# VERTICAL LINE) vs ``tool_add_model("User", ...)``. Reject non-ASCII
+# names up front; international consumers can still use ASCII
+# transliterations.
+
+
+def test_add_model_rejects_non_ascii_name_with_envelope(tmp_path: Path) -> None:
+    """#716: ``tool_add_model("Café", ...)`` must reject — non-ASCII
+    identifier characters open NFC/NFD-collision and homoglyph vectors."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Café", {"x": "str"})
+    assert result["ok"] is False
+    assert "ASCII" in result["error"]
+    # No models.py written.
+    assert not (tmp_path / "models.py").exists()
+
+
+def test_add_model_rejects_combining_mark_name_with_envelope(
+    tmp_path: Path,
+) -> None:
+    """#716: ``tool_add_model("Userˌ", ...)`` (with U+02CC modifier letter
+    low vertical line) must reject — looks visually similar to ``User``
+    in source review but produces a distinct Python class."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Userˌ", {"x": "str"})
+    assert result["ok"] is False
+    assert "ASCII" in result["error"]
+    assert not (tmp_path / "models.py").exists()
+
+
+def test_add_model_accepts_ascii_name_sanity(tmp_path: Path) -> None:
+    """#716 sanity: ASCII-only check doesn't reject ordinary
+    ASCII-transliterated names."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("ValidName", {"x": "str"})
+    assert result["ok"] is True, result

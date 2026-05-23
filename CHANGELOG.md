@@ -29,6 +29,33 @@ promises a CHANGELOG migration recipe for every breaking change.
   valid UTF-8)"}`` envelope. Normal Unicode (CJK, accented Latin,
   emoji) stays accepted — only the surrogate range U+D800–U+DFFF is
   rejected.
+- **`tool_scaffold(parent=...)` + `tool_eject(target_dir=...)` reject
+  Unicode bidi / format / control characters** (#715, MED). Same
+  family as #604 (which closed Cf/Cc rejection on `app_name`), now
+  applied to MCP path arguments. Pre-fix, an agent could pass a
+  `parent` or `target_dir` containing U+202E RIGHT-TO-LEFT OVERRIDE,
+  U+200B ZERO WIDTH SPACE, U+FEFF BYTE ORDER MARK, or any other
+  Unicode `Cf` / `Cc` codepoint and materialise a directory whose
+  on-disk name renders identically to (or hides characters of) a
+  benign name in editors / terminals / file listings — a classic
+  spoofing vector. The #693 ASCII-control-char guards only covered
+  codepoints < 0x80; this extends the rejection across the full
+  Unicode range with the same `unicodedata.category(c) in {"Cf",
+  "Cc"}` check `app_name` uses. Normal Unicode (e.g. `café`
+  directory names) stays accepted — only the format / control
+  categories are rejected.
+- **`tool_add_model(name=...)` is now ASCII-only** (#716, MED).
+  Python's `str.isidentifier()` accepts a wide range of Unicode
+  identifier characters (UAX #31), which lets NFC/NFD-collision and
+  homoglyph-paired class names slip through:
+  `tool_add_model("Userˌ", ...)` (with U+02CC MODIFIER LETTER LOW
+  VERTICAL LINE) vs `tool_add_model("User", ...)` produces two
+  distinct Python classes that look identical in source review and
+  editor windows. ASCII-only is stricter than `str.isidentifier()`
+  but is the safer floor for SQLModel class names; international
+  consumers can still pick an ASCII transliteration. Same
+  homoglyph-protection family as #604, applied to the model name
+  axis.
 
 ### Fixed
 

@@ -30,6 +30,7 @@ import shutil
 import socket
 import subprocess
 import textwrap
+import unicodedata
 from collections.abc import Callable
 from io import StringIO
 from pathlib import Path
@@ -207,6 +208,26 @@ def tool_scaffold(name: str, parent: str = ".") -> dict[str, Any]:
             "ok": False,
             "error": "parent contains surrogate codepoints (not valid UTF-8)",
         }
+    # #715: reject Unicode format / control chars (categories Cf / Cc).
+    # Same family as #604 (app_name): bidi overrides (U+202E), zero-
+    # width spaces (U+200B), BOM (U+FEFF) are invisible-but-present
+    # codepoints that produce spoofable directory names on disk. ``Cc``
+    # overlaps the ASCII control-char check above for codepoints < 0x80;
+    # the explicit category check catches the non-ASCII range (U+0080+)
+    # plus every ``Cf`` codepoint. Normal Unicode (e.g. ``café``) stays
+    # accepted on filesystem args — only format / control categories are
+    # rejected.
+    for ch in parent:
+        if unicodedata.category(ch) in {"Cf", "Cc"}:
+            return {
+                "ok": False,
+                "error": (
+                    "parent must not contain Unicode format or control "
+                    "characters (e.g. U+202E right-to-left override, "
+                    "U+200B zero-width space) — they produce spoofable "
+                    f"directory names. Got codepoint U+{ord(ch):04X}."
+                ),
+            }
     if len(parent) > 240:
         return {
             "ok": False,
@@ -1108,6 +1129,27 @@ def tool_add_model(
         return {
             "ok": False,
             "error": f"name must be a str, got {type(name).__name__}",
+        }
+    # #716: reject non-ASCII identifiers. Python's ``str.isidentifier()``
+    # accepts a wide range of Unicode identifier characters (UAX #31),
+    # which lets NFC/NFD-collision and homoglyph-paired class names slip
+    # through — ``tool_add_model("Userˌ")`` (extra dotted-modifier mark)
+    # vs ``tool_add_model("User")`` produces two distinct Python classes
+    # that look identical in source review and editor windows. ASCII-only
+    # is more restrictive than the standard identifier rule but is the
+    # safer floor for SQLModel class names: international consumers can
+    # still pick an ASCII transliteration. Same homoglyph-protection
+    # family as #604's app_name Cf/Cc rejection, applied to the model
+    # name axis.
+    if not name.isascii():
+        return {
+            "ok": False,
+            "error": (
+                "name must contain only ASCII characters (homoglyph "
+                "protection). Non-ASCII identifiers permit NFC/NFD-"
+                "collision and visually-identical-but-distinct class "
+                "names; pick an ASCII transliteration."
+            ),
         }
     # #642 (DoS-priority): None-guard + type-guard on ``fields``. Pre-fix,
     # ``tool_add_model("X", fields=None)`` crashed with raw ``TypeError``
@@ -2441,6 +2483,27 @@ def tool_eject(
                 "target_dir contains surrogate codepoints (not valid UTF-8)"
             ),
         }
+    # #715: reject Unicode format / control chars (categories Cf / Cc).
+    # Same family as #604 (app_name): bidi overrides (U+202E), zero-
+    # width spaces (U+200B), BOM (U+FEFF) are invisible-but-present
+    # codepoints that produce spoofable directory names. The ASCII
+    # control-char check above only covers codepoints < 0x80; this
+    # extends the rejection across the full Unicode range. Normal
+    # Unicode (e.g. ``café``) stays accepted on filesystem args — only
+    # format / control categories are rejected.
+    if target_dir is not None:
+        for ch in target_dir:
+            if unicodedata.category(ch) in {"Cf", "Cc"}:
+                return {
+                    "ok": False,
+                    "error": (
+                        "target_dir must not contain Unicode format or "
+                        "control characters (e.g. U+202E right-to-left "
+                        "override, U+200B zero-width space) — they "
+                        "produce spoofable directory names. Got "
+                        f"codepoint U+{ord(ch):04X}."
+                    ),
+                }
     # #693: long-path guard. Pre-fix, a ≥255-char ``target_dir`` tripped
     # the OS-level filename limit and leaked raw ``OSError`` instead of
     # the standard envelope. Same family as #641 / #648 (route path
