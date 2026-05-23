@@ -308,3 +308,58 @@ def test_create_app_called_twice_returns_independent_apps(tmp_path: Path) -> Non
     # Both apps serve parbaked routes correctly
     assert TestClient(app1).get("/health").status_code == 200
     assert TestClient(app2).get("/health").status_code == 200
+
+
+# -------------------- #745: child-side belt-and-braces ----------------
+#
+# When somebody runs ``uvicorn parbaked.runtime:create_app --factory``
+# directly (bypassing the parbaked CLI), the parent's #745 pre-flight
+# in ``parbaked.cli.ops.dev`` never runs. ``_create_app_inner`` itself
+# must surface a bad ``PARBAKED_*`` env var as friendly stderr text +
+# ``sys.exit(1)`` — not a 60-line ``Process SpawnProcess-1`` + pydantic
+# traceback on every uvicorn reload cycle. Sibling-family completion
+# of #734.
+
+
+def test_create_app_child_handles_bad_config_with_friendly_stderr(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """``create_app()`` with ``PARBAKED_ENV=prod`` (typo for
+    ``production``) exits 1 with the friendly
+    ``✗ PARBAKED_ENV='prod': ...`` line on stderr — no Rich traceback,
+    no ``ValidationError`` panel.
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PARBAKED_ENV", "prod")
+    with pytest.raises(SystemExit) as excinfo:
+        runtime.create_app()
+    assert excinfo.value.code == 1
+    captured = capsys.readouterr()
+    # Friendly text on stderr — env var named + ✗ glyph.
+    assert "PARBAKED_ENV" in captured.err
+    assert "✗" in captured.err
+    # No raw pydantic traceback in either stream.
+    assert "Traceback" not in captured.err
+    assert "Traceback" not in captured.out
+    assert "ValidationError" not in captured.err
+    assert "ValidationError" not in captured.out
+
+
+def test_create_app_child_handles_bad_database_url(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """``PARBAKED_DATABASE_URL`` with an unknown scheme surfaces a clean
+    friendly stderr line, NOT a raw ``NoSuchModuleError`` traceback.
+    Exercises the sqlalchemy-side translation path inside
+    ``_create_app_inner``.
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", "not://valid")
+    with pytest.raises(SystemExit) as excinfo:
+        runtime.create_app()
+    assert excinfo.value.code == 1
+    captured = capsys.readouterr()
+    assert "PARBAKED_DATABASE_URL" in captured.err
+    assert "✗" in captured.err
+    assert "Traceback" not in captured.err
+    assert "NoSuchModuleError" not in captured.err

@@ -345,3 +345,100 @@ def test_dev_accepts_0_0_0_0(runner, tmp_path, monkeypatch) -> None:
     cmd = captured["cmd"]
     assert "--host" in cmd
     assert cmd[cmd.index("--host") + 1] == "0.0.0.0"
+
+
+# ---------- #745 pre-flight tests (sibling-family completion of #734) ----------
+#
+# #734 wrapped ``load_config()`` so every CLI verb that called it
+# surfaced bad ``PARBAKED_*`` env vars as the friendly envelope. But
+# ``parbaked dev`` shells out to ``uvicorn parbaked.runtime:create_app
+# --factory`` — the uvicorn CHILD re-constructed ``ParbakedConfig()``
+# inside ``create_app`` with no equivalent wrap, so a typo like
+# ``PARBAKED_ENV=prod`` in ``.env`` leaked a raw 60-line pydantic
+# traceback (``Process SpawnProcess-1`` banner + Rich panel) on every
+# reload cycle. Closes #745.
+#
+# Fix shape:
+# - Parent ``dev`` calls ``load_config(as_json=False)`` BEFORE spawning
+#   uvicorn — typo surfaces as the standard ``✗ PARBAKED_<UPPER>=…``
+#   line + exit 1, child never starts.
+# - Belt-and-braces: ``create_app`` also catches the same shapes for
+#   direct ``uvicorn parbaked.runtime:create_app --factory`` invocations
+#   that bypass the parbaked CLI (tested in ``test_create_app_stable``).
+
+
+def test_dev_preflights_bad_env_var_before_spawning_uvicorn(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """``PARBAKED_ENV=prod`` (typo for ``production``) surfaces as the
+    friendly ``✗ PARBAKED_ENV=...`` envelope + exit 1. Critically:
+    ``subprocess.run`` is NEVER called — pre-fix the parent happily
+    spawned uvicorn, the child crashed inside ``create_app`` with the
+    raw pydantic ``ValidationError`` traceback on every reload."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_ENV", "prod")
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev"])
+    assert result.exit_code == 1, result.output
+    # Friendly envelope shape: ✗ glyph + PARBAKED_ENV named.
+    assert "PARBAKED_ENV" in result.output
+    # No raw pydantic traceback leaked.
+    assert "Traceback" not in result.output
+    assert "ValidationError" not in result.output
+    # uvicorn never spawned.
+    assert "cmd" not in captured, (
+        f"uvicorn was spawned despite bad PARBAKED_ENV: cmd={captured.get('cmd')!r}"
+    )
+
+
+def test_dev_preflights_bad_database_url(runner, tmp_path, monkeypatch) -> None:
+    """``PARBAKED_DATABASE_URL=not://valid`` surfaces the friendly
+    envelope, NOT a raw sqlalchemy ``NoSuchModuleError`` traceback.
+    Same shape as the ``PARBAKED_ENV`` case but exercises the
+    sqlalchemy-side translation path (``_format_no_such_module``).
+    """
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", "not://valid")
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev"])
+    assert result.exit_code == 1, result.output
+    assert "PARBAKED_DATABASE_URL" in result.output
+    assert "Traceback" not in result.output
+    assert "NoSuchModuleError" not in result.output
+    assert "cmd" not in captured, (
+        f"uvicorn was spawned despite bad PARBAKED_DATABASE_URL: "
+        f"cmd={captured.get('cmd')!r}"
+    )
+
+
+def test_dev_spawns_uvicorn_with_valid_env(runner, tmp_path, monkeypatch) -> None:
+    """Sanity: a valid ``PARBAKED_*`` env doesn't trip the pre-flight.
+    Without this, a regression in the try/wrap would false-positive
+    on every well-formed env and break ``parbaked dev`` outright.
+    """
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    # Clear any PARBAKED_* the test runner inherited so the baseline
+    # matches a fresh project.
+    import os as _os
+    for key in list(_os.environ):
+        if key.startswith("PARBAKED_"):
+            monkeypatch.delenv(key, raising=False)
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev"])
+    assert result.exit_code == 0, result.output
+    # uvicorn IS spawned with the expected argv. The argv may be
+    # prefixed with ``uv run`` when uv is on PATH (see the ``uv run``
+    # branch in ``ops.dev``) — match anywhere in the argv list.
+    assert "cmd" in captured
+    cmd = captured["cmd"]
+    assert "uvicorn" in cmd
+    assert "parbaked.runtime:create_app" in cmd
