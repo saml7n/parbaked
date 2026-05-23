@@ -15,6 +15,25 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+### Fixed
+
+## [1.4.0a21] — 2026-05-23
+
+Twenty-first alpha. Bundles all 6 a20 FULL-SUITE findings via the pipelining batch-merge:
+
+- **#722 SECURITY/HIGH** — XFF rate-limit bypass closed at the uvicorn layer (`--no-proxy-headers` in `parbaked dev` + deploy-gen Dockerfiles).
+- **#714 HIGH** — MCP tools reject surrogate codepoints in str arguments (5 tools).
+- **#715 MED** — `tool_scaffold(parent=...)` + `tool_eject(target_dir=...)` reject Unicode `Cf`/`Cc` chars (bidi / format / control).
+- **#716 MED** — `tool_add_model(name=...)` is now ASCII-only (closes NFC/NFD-collision + homoglyph SQLModel class vectors).
+- **#718 MED** — `parbaked jobs retry|cancel|purge --json` wrap `OverflowError` in the standard envelope.
+- **#720 LOW** — `parbaked jobs --json` now emits compact single-line JSON, matching the rest of the CLI's `--json` envelopes.
+
+Trajectory: a18 (7 LOW) → a19 (1 SEC/HIGH + 4 MED/LOW) → a20 (1 SEC/HIGH + 1 HIGH + 3 MED + 2 LOW) → a21. After this lands, TESTER runs FULL 11-phase suite again.
+
+### Added
+
+### Security
+
 - **#714 HIGH — MCP tools reject surrogate codepoints in str arguments.**
   Carry-over the #683 (NUL byte) / #693 (control chars) sweeps missed:
   a surrogate codepoint (U+D800–U+DFFF) is a valid Python ``str`` but
@@ -92,6 +111,11 @@ promises a CHANGELOG migration recipe for every breaking change.
   standard `{"ok": false, "error": ...}` envelope (stderr under
   `--json`, plain error line otherwise; exit 1 in both cases). Same
   envelope-discipline family as #662 / #643.
+- **#720 LOW** — `parbaked jobs ... --json` envelopes now emit compact
+  single-line JSON, matching the rest of the CLI's `--json` verbs
+  (`status`, `users *`, `eject`, `admin signin`). Pre-fix, the `jobs`
+  verbs were the lone outlier with `indent=2` pretty-printed output,
+  breaking `parbaked jobs ... --json | jq` pipeline consistency.
 
 ## [1.4.0a20] — 2026-05-23
 
