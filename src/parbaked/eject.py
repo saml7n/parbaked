@@ -762,8 +762,25 @@ def eject(
         _prior_table_names(output_dir) if _looks_like_prior_eject(output_dir) else []
     )
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "data").mkdir(exist_ok=True)
+    # #744: wrap the mkdir in ``except OSError`` so a read-only ``/``,
+    # a permission-denied ``/usr/...``, or a vanishing parent surfaces
+    # as the friendly ``✗ cannot create ...`` line + exit 1 (via the
+    # ``EjectError`` catch in ``eject_cmd`` / ``tool_eject``) instead
+    # of a Rich-formatted ``PermissionError`` / ``OSError`` traceback.
+    # ``PermissionError`` / ``IsADirectoryError`` / ``FileNotFoundError``
+    # are all ``OSError`` subclasses — one catch covers them. Mirrors
+    # the #736 mkdir wrap in ``parbaked new``.
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "data").mkdir(exist_ok=True)
+    except OSError as exc:
+        # ``exc.strerror`` is the human-readable reason ("Read-only
+        # file system", "Permission denied"); fall back to ``str(exc)``
+        # if the platform omits it.
+        reason = exc.strerror or str(exc)
+        raise EjectError(
+            f"cannot create {str(output_dir)!r}: {reason}"
+        ) from exc
 
     # Build engine first so we can inspect the live DB to discover which
     # consumer tables actually exist (models.py may declare tables that

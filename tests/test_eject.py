@@ -1218,3 +1218,214 @@ def test_eject_csv_formula_prefix_roundtrips_through_csv_reader(tmp_path: Path) 
     # The csv reader receives the apostrophe-prefixed string — that's
     # the contract a future restore-pipeline relies on.
     assert rows[0]["name"] == "'=HYPERLINK(\"http://evil.example.com\")"
+
+
+# ---------------------------------------------------------------------------
+# #744 — sibling-family completion of #736: ``parbaked eject --output``
+# path-arg guards + friendly mkdir errors.
+#
+# Pre-fix:
+#   • ``parbaked eject --output /usr/parbaked-export-test`` → exit 1 with
+#     a raw Rich ``PermissionError`` traceback (non-JSON path skipped the
+#     pre-flight the ``--json`` path delegated to via ``tool_eject``).
+#   • ``parbaked eject --output $'bad\xe2\x80\xaepath'`` → exit 0 created
+#     a ``bad‮path`` directory with a reversed-display name (U+202E RLO
+#     spoof — arbitrary-write primitive in a context the operator scans
+#     manually before off-boarding).
+#   • ``parbaked eject --output $'bad\x07path'`` → exit 0 created
+#     ``badpath`` (filesystem silently strips BEL).
+#
+# Same family as #693 / #714 / #715 (MCP ``tool_eject``) and #736 (CLI
+# ``parbaked new --parent``). The CLI ``eject --output`` was the missed
+# sibling.
+# ---------------------------------------------------------------------------
+
+
+def _seed_eject_project(tmp_path: Path) -> None:
+    """Fixture helper: stand up a minimal parbaked project (DB + toml)
+    so ``require_in_project('eject')`` lets the command body run.
+    """
+    _seed_db(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "x"\n')
+
+
+def test_eject_rejects_nul_in_output(tmp_path: Path) -> None:
+    """NUL byte in ``--output`` is rejected with the friendly ``✗``
+    line + exit 2; no export directory materialises (#744).
+
+    Note: real-argv invocation can't repro the NUL case (POSIX execve
+    truncates argv strings at NUL before Python sees them), but the
+    in-body ``_validate_path_arg`` check catches it via the CliRunner
+    / programmatic path that DOES preserve the NUL byte in the str.
+    """
+    _seed_eject_project(tmp_path)
+    result = runner.invoke(
+        cli_app,
+        ["eject", "--output", "bad\x00inj"],
+    )
+    assert result.exit_code != 0, result.output
+    assert "NUL" in result.output or "control" in result.output
+    assert not (tmp_path / "bad").exists()
+    assert not (tmp_path / "bad\x00inj").exists()
+
+
+def test_eject_rejects_rlo_in_output(tmp_path: Path) -> None:
+    """U+202E RIGHT-TO-LEFT OVERRIDE in ``--output`` is rejected
+    up front — pre-fix, ``parbaked eject --output $'bad\\u202epath'``
+    silently created a ``bad‮path`` directory with a reversed-display
+    name (arbitrary-write primitive in a context the operator scans
+    manually before off-boarding) (#744).
+    """
+    _seed_eject_project(tmp_path)
+    result = runner.invoke(
+        cli_app,
+        ["eject", "--output", "bad‮path"],
+    )
+    assert result.exit_code != 0, result.output
+    # The friendly Cf/Cc rejection message names the U+202E codepoint
+    # specifically (per ``_validate_path_arg``).
+    assert "format" in result.output or "U+202E" in result.output
+    # No directory landed under the spoofed name.
+    assert not any(
+        p.name != "parbaked.toml" and "‮" in p.name
+        for p in tmp_path.iterdir()
+    )
+
+
+def test_eject_rejects_bel_in_output(tmp_path: Path) -> None:
+    """BEL ``\\x07`` in ``--output`` rejected — pre-fix the filesystem
+    silently stripped the BEL and exit was 0 with a ``badpath``
+    directory (#744)."""
+    _seed_eject_project(tmp_path)
+    result = runner.invoke(
+        cli_app,
+        ["eject", "--output", "bad\x07path"],
+    )
+    assert result.exit_code != 0, result.output
+    assert "control" in result.output or "NUL" in result.output
+    # The post-strip ``badpath`` directory must not exist either.
+    assert not (tmp_path / "badpath").exists()
+
+
+def test_eject_rejects_other_cfcc_chars(tmp_path: Path) -> None:
+    """Other Cf/Cc category chars in ``--output`` (ZWSP U+200B, BOM
+    U+FEFF) are also rejected — these produce invisible-but-present
+    codepoints in directory names (#744)."""
+    _seed_eject_project(tmp_path)
+    for bad in ("bad​path", "bad﻿path"):
+        result = runner.invoke(
+            cli_app,
+            ["eject", "--output", bad],
+        )
+        assert result.exit_code != 0, f"{bad!r}: {result.output}"
+        assert "format" in result.output or "control" in result.output, (
+            f"{bad!r}: {result.output}"
+        )
+
+
+def test_eject_friendly_error_on_readonly_parent(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``--output`` pointing at a path the OS refuses to write to
+    (read-only fs, permission-denied) surfaces as the friendly
+    ``✗ cannot create '<target>': <reason>`` line + exit 1, not a
+    raw Rich/``OSError`` traceback (#744 — the headline finding).
+    """
+    _seed_eject_project(tmp_path)
+    real_mkdir = Path.mkdir
+
+    def fake_mkdir(self, *args, **kwargs):
+        # Intercept the export-target mkdir; let the seed-DB setup
+        # mkdirs proceed normally so the fixture isn't broken.
+        if self.name == "parbaked-export-test":
+            raise PermissionError(13, "Permission denied")
+        return real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", fake_mkdir)
+    result = runner.invoke(
+        cli_app,
+        ["eject", "--output", "parbaked-export-test"],
+    )
+    assert result.exit_code == 1, result.output
+    assert "cannot create" in result.output
+    assert "Permission denied" in result.output
+    # Friendly envelope only — no Rich traceback panel.
+    assert "Traceback" not in result.output
+    assert "PermissionError" not in result.output
+
+
+def test_eject_friendly_error_on_nonexistent_parent(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``--output`` pointing at a path the OS can't create (parent
+    chain unwritable, vanishing parent) surfaces as the friendly
+    ``✗ cannot create ...`` line + exit 1 (#744)."""
+    _seed_eject_project(tmp_path)
+    real_mkdir = Path.mkdir
+
+    def fake_mkdir(self, *args, **kwargs):
+        if self.name == "parbaked-export-test":
+            raise OSError(30, "Read-only file system")
+        return real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", fake_mkdir)
+    result = runner.invoke(
+        cli_app,
+        ["eject", "--output", "parbaked-export-test"],
+    )
+    assert result.exit_code == 1, result.output
+    assert "cannot create" in result.output
+    assert "Read-only file system" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_eject_friendly_error_json_mode(tmp_path: Path) -> None:
+    """In ``--json`` mode, a path-arg violation produces the standard
+    ``{"ok": false, "error": "..."}`` envelope (no Rich traceback,
+    no human banner), so ``parbaked eject --output ... --json | jq``
+    can parse it. Same envelope shape ``tool_eject`` returns for the
+    MCP surface (#744 — CLI/MCP parity)."""
+    import json as _json
+
+    _seed_eject_project(tmp_path)
+    result = runner.invoke(
+        cli_app,
+        ["eject", "--output", "bad‮path", "--json"],
+    )
+    assert result.exit_code == 1, result.output
+    # The envelope lands on stderr (precedent: ``users show --json``
+    # / ``status --json``: error payload to stderr, stdout empty,
+    # exit 1). Locate it on either stream so a future refactor that
+    # moves stdout doesn't silently regress the contract.
+    combined = (result.stdout or "") + (result.stderr or "") + result.output
+    # Find the JSON envelope in the combined output.
+    payload = None
+    for line in combined.splitlines():
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                payload = _json.loads(line)
+                break
+            except _json.JSONDecodeError:
+                continue
+    assert payload is not None, f"no JSON envelope in output: {combined!r}"
+    assert payload.get("ok") is False
+    assert "error" in payload
+    assert (
+        "format" in payload["error"]
+        or "U+202E" in payload["error"]
+        or "control" in payload["error"]
+    )
+
+
+def test_eject_with_valid_output_works(tmp_path: Path) -> None:
+    """Sanity: the path-arg guards + mkdir-wrap don't break the
+    common-case — a normal ``--output`` value still materialises the
+    full export (#744)."""
+    _seed_eject_project(tmp_path)
+    result = runner.invoke(
+        cli_app,
+        ["eject", "--output", "normal-export"],
+    )
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / "normal-export" / "MANIFEST.md").exists()
