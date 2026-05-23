@@ -170,12 +170,36 @@ def session_scope():
     (lifecycle hooks in ``hooks.py``, background jobs, ad-hoc scripts,
     standalone REPL sessions). It opens a session against the same
     engine ``get_session`` uses and closes it on context exit, including
-    on exceptions::
+    on exceptions.
+
+    **Auto-commits on clean exit (#681).** When the ``with`` body
+    exits without raising, ``session_scope`` calls ``session.commit()``
+    automatically so writes accumulated via ``session.add(...)`` /
+    ``session.delete(...)`` land in the database. When the body raises,
+    the pending writes are rolled back and the exception propagates.
+    This matches SQLAlchemy's :meth:`Session.begin` contract and means
+    the natural agent-written shape ``with session_scope() as s:
+    s.add(x)`` (no explicit commit) does what it looks like it does.
+    Pre-#681 the same code silently dropped writes because the
+    underlying ``Session(engine)`` context manager just closed the
+    session without committing — a footgun that produced "the row
+    isn't there but the code ran successfully" failures with no
+    diagnostic.
+
+    Explicit ``session.commit()`` calls inside the body remain valid
+    — the trailing auto-commit becomes a no-op (commit on a clean
+    session does nothing) so existing code that calls ``commit()``
+    explicitly continues to work without change::
 
         from parbaked import session_scope
         from models import Note
 
         def on_signup(user):
+            # No explicit commit — auto-committed on exit.
+            with session_scope() as session:
+                session.add(Note(user_id=user.id, text="welcome"))
+
+            # Explicit commit also fine — auto-commit is a no-op.
             with session_scope() as session:
                 session.add(Note(user_id=user.id, text="welcome"))
                 session.commit()
@@ -186,8 +210,15 @@ def session_scope():
     diagnostic ``current_user`` / ``get_session`` produce.
     """
     pb = _get_active()
-    with Session(pb.engine) as session:
+    session = Session(pb.engine)
+    try:
         yield session
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
 
 
 def _path_to_prefix(rel: Path) -> str:

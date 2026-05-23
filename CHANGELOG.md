@@ -13,6 +13,21 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Changed
 
+- **`session_scope()` auto-commits on clean exit** (#681). The natural
+  agent-written shape ``with session_scope() as s: s.add(...)`` (no
+  explicit commit) used to silently drop the write — the underlying
+  ``Session(engine)`` context manager closed the session without
+  committing, the pending transaction was dropped on close, and the
+  agent saw "the code ran but the row isn't there" with no
+  diagnostic. ``session_scope`` now commits on clean exit (matching
+  SQLAlchemy's ``Session.begin()`` contract) and rolls back if the
+  body raises. Mild-breaking on paper: existing hook bodies that
+  already call ``session.commit()`` explicitly continue to work
+  because the trailing auto-commit is a no-op on a clean session.
+  The pre-#681 silent-drop behaviour was a footgun, not a documented
+  contract, so no migration shim is required.
+  ([CHANGELOG.md](CHANGELOG.md), [src/parbaked/runtime.py](src/parbaked/runtime.py)).
+
 ### Security
 
 ### Fixed
