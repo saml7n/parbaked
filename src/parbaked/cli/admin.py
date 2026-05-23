@@ -31,6 +31,17 @@ def reset_password(
         "--secrets-file",
         help="Path to the secrets JSON file (default: ./.parbaked.json)",
     ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help=(
+            "Emit a structured JSON envelope on stdout instead of the "
+            "human banner — ``{\"ok\": true, \"secrets_file\": \"...\"}`` "
+            "on success, ``{\"ok\": false, \"error\": \"...\"}`` on "
+            "failure. The new password is NEVER included in either "
+            "surface."
+        ),
+    ),
 ) -> None:
     """Generate a new admin password and write it to .parbaked.json.
 
@@ -46,6 +57,15 @@ def reset_password(
     the path. ``parbaked status`` lists secret *names* but never
     *values* for the same reason — admin tooling exists to prevent
     secrets-in-terminal-output, not to commit it.
+
+    ``--json`` emits ``{"ok": true, "secrets_file": "<path>"}`` on
+    stdout so scripts and agents can branch on the result without
+    parsing the human banner — same envelope every other config-
+    touching ``admin``/``users``/``jobs``/``email`` verb already
+    honours. The password value is intentionally never included in
+    either text or JSON output: agents read it back from the secrets
+    file via ``jq -r .admin_password .parbaked.json`` when they need
+    it, same as a human operator would.
     """
     # Project-context guard (#390, #501): without this, running the
     # command outside a parbaked project silently writes
@@ -56,25 +76,52 @@ def reset_password(
     # ``init``, ``deploy``, ``status``, ``admin migrate``, …) with the
     # shared ``require_in_project`` helper so the remediation hint
     # self-references the command the user actually typed.
-    require_in_project("admin reset-password")
+    #
+    # In ``--json`` mode the guard's text-banner exit would still
+    # surface a raw ``✗`` line — pass ``as_json=True`` so the shared
+    # ``require_in_project`` helper emits the canonical
+    # ``{"ok": false, "error": "..."}`` envelope to stderr instead
+    # (same shape ``admin signin --json``, ``admin migrate --json``,
+    # ``users show --json``, etc. already produce — #538 / #550).
+    require_in_project("admin reset-password", as_json=as_json)
 
     data: dict = {}
     if secrets_file.exists():
         try:
             data = json.loads(secrets_file.read_text())
         except json.JSONDecodeError:
-            error(
+            msg = (
                 f"{secrets_file} is corrupt — refusing to overwrite. "
                 "Delete it manually or pass --secrets-file pointing elsewhere."
             )
+            if as_json:
+                import sys as _sys
+
+                print(
+                    json.dumps({"ok": False, "error": msg}),
+                    file=_sys.stderr,
+                )
+                raise typer.Exit(1) from None
+            error(msg)
             raise typer.Exit(1) from None
 
     new_password = _secrets.token_urlsafe(18)
     data["admin_password"] = new_password
     secrets_file.write_text(json.dumps(data, indent=2) + "\n")
 
-    # Do NOT print ``new_password`` here, ever. The whole point of #337
-    # was that we used to. The user reads it back from the secrets file.
+    # Do NOT print ``new_password`` here, ever — neither in the human
+    # banner nor in the JSON envelope. The whole point of #337 was that
+    # we used to. The user (and the agent) reads it back from the
+    # secrets file. Mirror that contract in the ``--json`` surface
+    # exactly — the envelope returns the *path*, never the value.
+    if as_json:
+        payload = {
+            "ok": True,
+            "secrets_file": str(secrets_file.resolve()),
+        }
+        print(json.dumps(payload, indent=2))
+        return
+
     success(f"New admin password written to {secrets_file.resolve()}")
     info(f"Read it with:  jq -r .admin_password {secrets_file}")
     info("Restart your app (or set PARBAKED_ADMIN_PASSWORD) for the change to take effect.")

@@ -1,0 +1,223 @@
+"""Tests for #749 — ``parbaked admin reset-password --json``.
+
+Pre-#749, the verb rejected ``--json`` with the cryptic
+``Error: No such option '--json'`` (typer's default behaviour for an
+unknown option) — every other config-touching ``admin``/``users``/
+``jobs``/``email`` subcommand had ``--json``, so agents trying to
+script around ``admin reset-password`` got a JSONDecodeError instead
+of the envelope.
+
+The fix mirrors ``admin signin --json`` (#555) / ``admin migrate
+--json`` (#734): emit ``{"ok": true, "secrets_file": "<path>"}`` on
+success, ``{"ok": false, "error": "..."}`` on outside-project or
+corrupt-secrets-file failure. The password value is **intentionally
+never** included in either text or JSON output — the same #337
+contract the human path already honours: agents read it back from
+``.parbaked.json`` via ``jq -r .admin_password`` exactly the way a
+human operator would.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from io import StringIO
+from pathlib import Path
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from typer.testing import CliRunner
+
+from parbaked.app import Parbaked
+from parbaked.cli.main import app as cli_app
+from parbaked.email import ConsoleEmail
+
+runner = CliRunner()
+
+
+@pytest.fixture
+def project_dir(tmp_path: Path, monkeypatch):
+    """Spin up a tmp project with a parbaked DB + secrets file.
+
+    Mirrors the ``project_dir`` fixture in ``test_cli.py`` so the
+    admin-reset-password assertions are run against the same shape of
+    project state — the JSON-mode tests need the same outside-project
+    guard, secrets-file handling, and post-write state contract as the
+    text-mode tests do.
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'parbaked.db'}")
+    monkeypatch.setenv("PARBAKED_ADMIN_EMAIL", "admin@example.com")
+    monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
+    (tmp_path / "parbaked.toml").write_text('app_name = "testapp"\n')
+
+    # Boot a Parbaked instance so the secrets file + DB exist in their
+    # post-init shape — ``reset-password`` reads + rewrites the
+    # secrets file, so we need it to exist with a seeded password.
+    app = FastAPI()
+    Parbaked(
+        app,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'parbaked.db'}",
+        admin_password="testadmin",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    # Touch the TestClient so the DB schema is materialised even
+    # though we don't issue real requests here.
+    TestClient(app)
+    yield tmp_path
+
+
+# ANSI escape stripper — rich/typer injects SGR codes for colour even
+# when stdout isn't a TTY (#221 CI gotcha). Define once at module
+# scope so the password-leak assertion can scan the cleaned output.
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _strip_ansi(s: str) -> str:
+    return _ANSI_RE.sub("", s)
+
+
+# -------------------- #749 part 1: success envelope --------------------
+
+
+def test_admin_reset_password_json_envelope(project_dir: Path) -> None:
+    """``parbaked admin reset-password --json`` exits 0 and emits a
+    ``{"ok": true, "secrets_file": "..."}`` envelope on stdout (#749).
+
+    Mirrors the ``admin signin --json`` / ``admin migrate --json``
+    envelope shape — same keys, same value types — so consumers can
+    branch on ``payload["ok"]`` against any admin verb without
+    surface-specific casing.
+    """
+    secrets_file = project_dir / ".parbaked.json"
+    old = json.loads(secrets_file.read_text()).get("admin_password")
+
+    result = runner.invoke(cli_app, ["admin", "reset-password", "--json"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["ok"] is True
+    # The path key must point at the actual file we wrote, resolved to
+    # an absolute path (same shape ``success(f"... {secrets_file.resolve()}")``
+    # produces in text mode).
+    assert payload["secrets_file"] == str(secrets_file.resolve())
+
+    # And the side effect actually happened: the password rotated.
+    new = json.loads(secrets_file.read_text())["admin_password"]
+    assert new and new != old
+
+
+def test_admin_reset_password_json_envelope_password_not_leaked(
+    project_dir: Path,
+) -> None:
+    """The new password must NOT appear anywhere in the JSON envelope —
+    same #337 contract the human banner already honours (#749).
+
+    Printing it would leak the credential to terminal scrollback,
+    tmux/screen capture buffers, asciinema/script recordings, and
+    pair-programming screenshots. The JSON envelope is no different —
+    if anything, it's a stronger leak vector because agents auto-log
+    JSON output for replay. The envelope returns the *path*; the
+    consumer reads the value back from the secrets file.
+    """
+    secrets_file = project_dir / ".parbaked.json"
+
+    result = runner.invoke(cli_app, ["admin", "reset-password", "--json"])
+    assert result.exit_code == 0, result.output
+
+    new_password = json.loads(secrets_file.read_text())["admin_password"]
+    assert new_password, "fixture sanity: a password was actually written"
+
+    # Strip ANSI just in case rich snuck a code through (it shouldn't,
+    # JSON mode suppresses styling, but belt-and-braces here because a
+    # password leaking under SGR escape codes is still a leak).
+    clean_output = _strip_ansi(result.output)
+    clean_stderr = _strip_ansi(
+        result.stderr if hasattr(result, "stderr") else ""
+    )
+    assert new_password not in clean_output, (
+        "admin reset-password --json leaked the new password into the "
+        "JSON envelope — this is the #337 regression in JSON form. The "
+        "password must only land in .parbaked.json, never in command "
+        f"output. Got: {result.output!r}"
+    )
+    assert new_password not in clean_stderr, (
+        "admin reset-password --json leaked the new password to stderr "
+        f"(#337). Got stderr: {clean_stderr!r}"
+    )
+
+    # The envelope must still tell the consumer WHERE to read the
+    # password from — otherwise the contract isn't usable.
+    payload = json.loads(result.output)
+    assert ".parbaked.json" in payload["secrets_file"]
+
+
+def test_admin_reset_password_non_json_still_works(project_dir: Path) -> None:
+    """Sanity: the pre-#749 text-mode path is unchanged. ``admin
+    reset-password`` without ``--json`` still emits the human banner
+    + still rotates the password.
+    """
+    secrets_file = project_dir / ".parbaked.json"
+    old = json.loads(secrets_file.read_text()).get("admin_password")
+
+    result = runner.invoke(cli_app, ["admin", "reset-password"])
+
+    assert result.exit_code == 0, result.output
+    # Human banner — NOT a JSON envelope.
+    assert ".parbaked.json" in result.output
+    assert "jq" in result.output
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(result.output.strip())
+
+    new = json.loads(secrets_file.read_text())["admin_password"]
+    assert new and new != old
+
+
+# -------------------- #749 part 2: error envelope --------------------
+
+
+def test_admin_reset_password_json_error_envelope(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``admin reset-password --json`` outside a parbaked project emits
+    the standard ``{"ok": false, "error": "..."}`` envelope to stderr
+    with exit 1 — same shape every other ``--json``-bearing verb
+    produces on the outside-project condition (#550 / #749).
+
+    Pre-#749 the verb didn't accept ``--json`` at all (exit 2,
+    ``No such option``); post-fix it must round-trip the
+    outside-project condition through the canonical envelope so
+    agents don't have to special-case ``admin reset-password``.
+    """
+    monkeypatch.chdir(tmp_path)
+    assert not (tmp_path / "parbaked.toml").exists(), (
+        "fixture sanity: this test runs in a dir with NO parbaked.toml"
+    )
+
+    result = runner.invoke(
+        cli_app, ["admin", "reset-password", "--json"], catch_exceptions=False
+    )
+
+    assert result.exit_code == 1, result.output
+
+    # The envelope goes to stderr per the documented contract (so a
+    # downstream ``| jq`` on stdout doesn't accidentally parse an
+    # error envelope as if it were the success envelope). CliRunner
+    # mixes streams unless ``mix_stderr=False``, so accept either.
+    body = result.output
+    if hasattr(result, "stderr") and result.stderr:
+        body = result.stderr
+    # Find the JSON envelope in the output.
+    payload = json.loads(_strip_ansi(body).strip())
+    assert payload["ok"] is False
+    assert "parbaked.toml" in payload["error"]
+    # And the destructive side-effect the original #390 bug was about
+    # must STILL be guarded — no ``.parbaked.json`` should materialise
+    # in the non-project cwd.
+    assert not (tmp_path / ".parbaked.json").exists(), (
+        "admin reset-password --json leaked a .parbaked.json into a "
+        "non-project directory — the #390 guard regressed in JSON mode."
+    )

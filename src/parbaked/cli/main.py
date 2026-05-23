@@ -1503,9 +1503,21 @@ def _argv_check_verbosity_mutex() -> None:
         # ...\n`` on stderr, exit 2) so the behaviour is byte-identical
         # to the existing root-callback path — the only difference is
         # which code paths it now also covers.
-        sys.stderr.write(
-            "Error: --quiet/-q and --verbose/-v are mutually exclusive.\n"
-        )
+        #
+        # Honour ``--json`` (#748): if the operator opted into the JSON
+        # envelope contract, emit the standard ``{"ok": false, "error":
+        # "..."}`` shape on stderr instead of the human ``Error: ...``
+        # line. Same #538 contract every typer-dispatched verb already
+        # honours — extending it to the argv-level pre-typer guards
+        # closes the last surface where ``parbaked … --json`` could
+        # still leak raw text past the JSON channel.
+        msg = "--quiet/-q and --verbose/-v are mutually exclusive."
+        if _argv_has_json_flag():
+            import json as _json
+
+            sys.stderr.write(_json.dumps({"ok": False, "error": msg}) + "\n")
+        else:
+            sys.stderr.write(f"Error: {msg}\n")
         sys.exit(2)
 
 
@@ -1563,13 +1575,23 @@ def _argv_hint_leading_hyphen_name() -> None:
     # Looks like a project-name with a leading hyphen — emit the same
     # rules-cite ``_validate_app_name`` would, plus a ``--`` separator
     # hint so the operator knows the escape hatch.
-    error(
+    msg = (
         "Project name must be lowercase, start with a letter, "
         "use only letters/digits/hyphens, no trailing hyphen. "
         f"(Got {first!r}.) If you really meant a leading-hyphen "
         f"name, use the POSIX ``--`` separator: "
         f"``parbaked new -- {first!r}``."
     )
+    # Honour ``--json`` (#748): emit the standard envelope on stderr
+    # instead of the human ``✗`` line so ``parbaked new -bad --json |
+    # jq`` parses cleanly. Same #538 contract the typer-dispatched
+    # verbs already honour.
+    if _argv_has_json_flag():
+        import json as _json
+
+        print(_json.dumps({"ok": False, "error": msg}), file=sys.stderr)
+    else:
+        error(msg)
     sys.exit(2)
 
 
@@ -1646,7 +1668,16 @@ def _argv_check_new_path_args() -> None:
             continue
         reason = _validate_path_arg(value, field)
         if reason is not None:
-            error(reason)
+            # Honour ``--json`` (#748): emit the standard envelope on
+            # stderr instead of the human ``✗`` line so ``parbaked new
+            # $'bad\\x00inj' --json | jq`` parses cleanly. Same #538
+            # contract the typer-dispatched verbs already honour.
+            if _argv_has_json_flag():
+                import json as _json
+
+                print(_json.dumps({"ok": False, "error": reason}), file=sys.stderr)
+            else:
+                error(reason)
             sys.exit(2)
 
 
