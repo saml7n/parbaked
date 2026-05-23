@@ -15,6 +15,24 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+### Fixed
+
+## [1.4.0a20] — 2026-05-23
+
+Twentieth alpha. Bundles all 5 a19 FULL-SUITE findings via the pipelining batch-merge:
+
+- **#691 SECURITY/HIGH** — slowapi `key_style="endpoint"` so trailing-slash aliases share rate-limit bucket. Brute-force doubling closed across all limited POST routes.
+- **#692 MED** — `/auth/admin/signin/{token}` opaque error response (mirrors #653/#665).
+- **#693 MED** — `tool_scaffold` + `tool_eject` control-char + 240-char path-length guards.
+- **#695 MED** — Bool-parameter typeguards on 4 MCP tools (`requires_auth`, `per_user`, `force`, `no_email`).
+- **#690 LOW** — `tool_add_model` name typeguard.
+
+After this lands, TESTER runs FULL 11-phase suite again. Trajectory: a18 (7 LOW) → a19 (1 SEC/HIGH + 4 MED/LOW) → a20 (??).
+
+### Added
+
+### Security
+
 - **`/auth/admin/signin/{token}` bad-token bounce is now byte-identical
   and opaque** (#692, defense-in-depth on the same family as #653 and
   #665). Pre-fix the admin-tier sign-in surface rendered a full login
