@@ -13,6 +13,26 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Changed
 
+### Security
+
+### Fixed
+
+## [1.4.0a19] — 2026-05-23
+
+Nineteenth alpha on the 1.4.0 line. Bundles all 7 a18 FULL-SUITE
+findings via Sam's pipelining batch-merge:
+
+- **#676** MED: 4 jobs MCP tools typeguards (#661 family)
+- **#677** LOW: `parbaked destroy` canonical outside-project text (#628 family)
+- **#678** MED: CLI catches `ParbakedConfigError` with envelope (#662/#538 family)
+- **#681** MED: `session_scope()` auto-commits on clean exit (#636 footgun)
+- **#682+#683** LOW: MCP envelope-discipline follow-ups (non-str dict keys + NUL byte paths)
+- **#685** LOW: HEAD trailing-slash alias (#666 verb gap)
+
+Severity profile: **all 7 LOW or MED, zero HIGH** (continues a18's severity-ceiling break — a18 = 7 LOW only, a19 same shape). After this lands, TESTER runs FULL 11-phase suite. **a19 may be the cycle that converges to ZERO new findings.**
+
+### Added
+
 - **`session_scope()` auto-commits on clean exit** (#681). The natural
   agent-written shape ``with session_scope() as s: s.add(...)`` (no
   explicit commit) used to silently drop the write — the underlying
