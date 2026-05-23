@@ -1083,6 +1083,17 @@ def destroy(
     """
     import json as _json
 
+    # #677: when called outside a parbaked project (no ``--app`` override),
+    # surface the canonical "No parbaked.toml found" text — not the
+    # downstream "not onboarded to fly" pointer — so the remediation hint
+    # matches every other project-scoped command. Same family as #628
+    # (logs / push-secrets). ``--app NAME`` remains the explicit
+    # orphan-cleanup escape hatch and bypasses the guard.
+    if app is None:
+        from parbaked.cli._project import require_in_project
+
+        require_in_project("destroy")
+
     _require(
         "fly",
         "Install flyctl: https://fly.io/docs/flyctl/install/ "

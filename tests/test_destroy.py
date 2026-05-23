@@ -185,18 +185,22 @@ def test_destroy_errors_without_fly_cli(tmp_path: Path) -> None:
 def test_destroy_errors_when_no_app_name_resolvable(tmp_path: Path) -> None:
     """No parbaked.toml, no deploy.json, no --app → clean error.
 
-    Without an onboarded project, the #193 precondition fires first and
-    points at ``parbaked init`` — also a clean error (still exit 1)."""
+    Post-#677, the outside-project guard fires first and surfaces the
+    canonical ``No parbaked.toml found`` envelope — also a clean error
+    (still exit 1)."""
     runner = CliRunner()
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"):
         result = runner.invoke(cli_app, ["destroy"])
     assert result.exit_code == 1
-    # Either "couldn't determine the app" (old behaviour) or
-    # "parbaked init" (#193 precondition) — both are friendly errors.
+    # Any of the friendly-error shapes ``destroy`` has surfaced for this
+    # condition over its lifetime: pre-#193 the resolver said "pass --app",
+    # #193 added the onboarding pointer, #677 canonicalised the
+    # outside-project text to "No parbaked.toml found".
     assert (
         "--app" in result.output
         or "parbaked project" in result.output
         or "parbaked init" in result.output
+        or "No parbaked.toml found" in result.output
     )
 
 
