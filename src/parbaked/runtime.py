@@ -1133,6 +1133,37 @@ def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
         fall back to ``index.html``.
         """
 
+        async def __call__(self, scope, receive, send):
+            # Starlette's ``StaticFiles.__call__`` asserts
+            # ``scope["type"] == "http"`` (starlette/staticfiles.py:91).
+            # parbaked declares no ``@router.websocket(...)`` endpoints
+            # in v1.4, but uvicorn still routes WS upgrades through the
+            # catch-all ``/`` mount — without this short-circuit every
+            # WS upgrade tripped the assertion, returned a 500 with
+            # ~30 lines of Rich traceback, and crashed BEFORE reaching
+            # slowapi's ``@_limit`` decorators. Net result pre-fix
+            # (#737): (1) ~150x log-volume amplification per malicious
+            # WS probe, (2) brute-force buckets on ``/auth/login`` etc.
+            # stayed fresh because the limiter never saw the upgrades,
+            # (3) the raw ``AssertionError`` leaked the starlette
+            # internal path to the client.
+            #
+            # NEW family — sibling of #722 (uvicorn-layer XFF rewrite):
+            # both are scope/transport-layer confusions where the wrong
+            # ASGI surface handles a request shape it was never built
+            # for.
+            if scope["type"] != "http":
+                if scope["type"] == "websocket":
+                    # Policy-violation close code (1008): the SPA mount
+                    # is HTTP-only and the upgrade is refused.
+                    await send({"type": "websocket.close", "code": 1008})
+                    return
+                # ``lifespan`` and any other ASGI scope: silent
+                # passthrough. Raising would break startup/shutdown
+                # of any parent ASGI app that delegates lifespan here.
+                return
+            return await super().__call__(scope, receive, send)
+
         @staticmethod
         def _path_looks_like_static_asset(path: str) -> bool:
             """True if ``path`` ends in a non-HTML file extension —

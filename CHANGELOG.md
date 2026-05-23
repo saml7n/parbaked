@@ -27,6 +27,19 @@ promises a CHANGELOG migration recipe for every breaking change.
   config-load layer rather than per-verb. Same family as #635/#640/
   #641/#642/#661/#662/#693/#714/#718/#725/#727 but at the boundary
   one layer up.
+- **#737 MED — WebSocket upgrades to any path now close cleanly with
+  code 1008 instead of crashing the static-files mount with a 500 +
+  raw `AssertionError` and bypassing the rate-limit.** Pre-fix,
+  `SPAStaticFiles` (extends starlette `StaticFiles`) inherited the
+  HTTP-only assertion at `starlette/staticfiles.py:91` — every WS
+  upgrade tripped `scope["type"] == "http"`, returned a 500 with
+  ~30 lines of Rich traceback, and crashed before reaching slowapi's
+  `@_limit` decorators. An attacker could amplify log volume ~150x
+  per request AND fresh-bucket the brute-force protection on
+  `/auth/login` etc. The `SPAStaticFiles.__call__` override now
+  short-circuits non-`http` scopes (`websocket` → 1008 close;
+  lifespan/other → silent passthrough). NEW family — scope/transport-
+  layer confusion, sibling of #722 (uvicorn-layer XFF rewrite).
 
 ## [1.4.0a22] — 2026-05-23
 
