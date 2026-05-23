@@ -51,6 +51,13 @@ promises a CHANGELOG migration recipe for every breaking change.
   short-circuits non-`http` scopes (`websocket` → 1008 close;
   lifespan/other → silent passthrough). NEW family — scope/transport-
   layer confusion, sibling of #722 (uvicorn-layer XFF rewrite).
+- **#736 MED — `parbaked new` rejects NUL bytes / control chars in
+  `name` + `--parent`, and wraps `--parent` filesystem errors in
+  the friendly `✗ ...` envelope.** Pre-fix, `parbaked new $'bad\x00inj'
+  --parent /tmp` silently truncated the project name to `bad` (Typer
+  argv strip-at-NUL), and `--parent /` (read-only fs) dumped a raw
+  Rich + `OSError` traceback. Same family as #693 (MCP `tool_scaffold`)
+  — CLI/MCP parity restored.
 
 ## [1.4.0a22] — 2026-05-23
 
