@@ -574,6 +574,36 @@ def dev(
     # below) see the values. ``env > .env`` precedence — operator
     # shell exports beat .env, matching pydantic-settings.
     _load_dotenv_into_environ()
+    # #745: pre-flight ``ParbakedConfig()`` BEFORE we spawn uvicorn.
+    # Sibling-family completion of #734 — the parent CLI's
+    # ``cli_entry`` catches :class:`ParbakedConfigError` and translates
+    # it to the friendly ``✗ PARBAKED_<UPPER>='val': reason`` envelope
+    # (see ``parbaked.cli.main.cli_entry``), but the uvicorn subprocess
+    # we're about to spawn re-runs ``ParbakedConfig()`` inside
+    # ``parbaked.runtime.create_app`` with NO equivalent wrap. Result
+    # pre-fix: a typo like ``PARBAKED_ENV=prod`` (vs ``production``)
+    # in ``.env`` dumped a 60-line ``Process SpawnProcess-1`` + pydantic
+    # traceback in the CHILD on every reload cycle, completely
+    # bypassing #734's envelope discipline.
+    #
+    # Loading + validating the config here, in the parent, surfaces
+    # the typo as the friendly envelope BEFORE the child ever starts.
+    # ``open_engine(as_json=False)`` is the non-json CLI mode: pydantic
+    # ``ValidationError`` (typos like ``PARBAKED_ENV=prod``) AND
+    # sqlalchemy ``NoSuchModuleError`` (typos like
+    # ``PARBAKED_DATABASE_URL=not://valid`` — pydantic-settings doesn't
+    # eagerly validate URL syntax, so the engine-construction step is
+    # what surfaces it) are both translated into a friendly
+    # ``✗ PARBAKED_<UPPER>='val': reason`` line on stderr +
+    # ``typer.Exit(1)``. We use ``open_engine`` rather than
+    # ``load_config`` so the URL gets the same coverage the actual
+    # uvicorn child would have hit at startup — without this, a bad
+    # ``PARBAKED_DATABASE_URL`` would still leak the raw
+    # ``NoSuchModuleError`` traceback inside the spawned uvicorn child.
+    # The returned engine is discarded; ``create_engine`` doesn't open
+    # connections, so there's no resource to clean up.
+    from parbaked.cli._db import open_engine as _open_engine
+    _open_engine(as_json=False)
     # Verbosity propagation (#387, fix for the #384 regression):
     # ``parbaked --quiet dev`` muted the parbaked CLI's own ``info()``
     # helpers in v1.3.1a2 but didn't reach the long-running uvicorn

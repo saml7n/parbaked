@@ -60,6 +60,20 @@ promises a CHANGELOG migration recipe for every breaking change.
   with a typoed env var got a generic MCP `ToolError` wrap instead
   of the contract-shape `{"ok": false, "error": "..."}` envelope.
   MCP-side completion of the #734 family.
+- **#745 STABLE-BLOCKER HIGH — `parbaked dev` no longer leaks raw
+  pydantic / sqlalchemy tracebacks from the uvicorn child on bad
+  `PARBAKED_*` env vars.** Pre-fix, the #734 envelope-discipline fix
+  only wrapped the parent CLI; the uvicorn subprocess called
+  `create_app()` → `ParbakedConfig()` directly with no equivalent
+  catch, so a typo like `PARBAKED_ENV=prod` (vs `production`) in
+  `.env` dumped a 60-line `Process SpawnProcess-1` + pydantic
+  traceback on every reload cycle. Now the parent `dev` pre-flights
+  `ParbakedConfig()` before spawning uvicorn (so typos surface as
+  the friendly envelope BEFORE the child starts), and the child
+  itself has a belt-and-braces stderr-friendly-message + exit-1
+  translation so direct `uvicorn parbaked.runtime:create_app
+  --factory` invocations also surface cleanly. Sibling-family
+  completion of #734.
 
 ## [1.4.0a23] — 2026-05-23
 

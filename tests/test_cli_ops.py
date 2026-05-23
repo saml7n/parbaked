@@ -1102,10 +1102,15 @@ def test_dev_module_level_os_environ_read_in_route_does_not_crash(
     )
 
 
-def test_dev_malformed_toml_does_not_crash(runner, tmp_path, monkeypatch) -> None:
-    # A malformed parbaked.toml shouldn't blow up the dev command — treat
-    # it as "no override set" and inject. Pydantic-settings will surface
-    # the real TOML error when it tries to parse it in the subprocess.
+def test_dev_malformed_toml_surfaces_in_parent(runner, tmp_path, monkeypatch) -> None:
+    # #745: a malformed ``parbaked.toml`` now surfaces in the PARENT
+    # via the pre-flight ``open_engine`` call (which constructs
+    # ``ParbakedConfig()`` and triggers the TOML parser). Pre-#745
+    # this case was deferred to the uvicorn subprocess and the child
+    # dumped a raw traceback on every reload cycle — same family as
+    # the bad ``PARBAKED_*`` env var leak the rest of #745 closes.
+    # Surface in the parent with a friendly ``Failed to parse
+    # parbaked.toml: …`` line and ``uvicorn never spawned``.
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
@@ -1114,8 +1119,9 @@ def test_dev_malformed_toml_does_not_crash(runner, tmp_path, monkeypatch) -> Non
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
          patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["dev"])
-    assert result.exit_code == 0
-    assert captured["env"]["PARBAKED_APP_URL"] == "http://localhost:8000"
+    assert result.exit_code != 0, result.output
+    # uvicorn never spawned — the bad TOML stopped the parent.
+    assert "cmd" not in captured
 
 
 # -------------------- tunnel --------------------

@@ -619,7 +619,34 @@ def _create_app_inner(
     global _active
 
     if config is None:
-        config = ParbakedConfig()
+        # #745 belt-and-braces. The parent ``parbaked dev`` CLI now
+        # pre-flights ``ParbakedConfig()`` before spawning uvicorn
+        # (see ``parbaked.cli.ops.dev``) so a typo in ``.env`` like
+        # ``PARBAKED_ENV=prod`` surfaces as #734's friendly envelope
+        # BEFORE the child ever starts. But this code path also fires
+        # when somebody runs ``uvicorn parbaked.runtime:create_app
+        # --factory`` directly (bypassing the parbaked CLI) — in that
+        # case the parent's pre-flight never ran, and pre-fix the
+        # uvicorn child dumped the raw 60-line ``Process SpawnProcess-1``
+        # + pydantic ``ValidationError`` traceback on every reload
+        # cycle. Catch the same two error shapes
+        # ``parbaked.cli._db.load_config`` catches, format the same
+        # ``PARBAKED_<UPPER>='val': reason`` message, and print it to
+        # stderr + exit 1. Plain text — Rich would re-render as a
+        # traceback panel through uvicorn's logger and defeat the
+        # point. Sibling-family completion of #734.
+        from pydantic import ValidationError as _ValidationError
+        from sqlalchemy.exc import NoSuchModuleError as _NoSuchModuleError
+        try:
+            config = ParbakedConfig()
+        except _ValidationError as exc:
+            from parbaked.cli._db import _format_validation_error
+            print(f"✗ {_format_validation_error(exc)}", file=sys.stderr)
+            sys.exit(1)
+        except _NoSuchModuleError as exc:
+            from parbaked.cli._db import _format_no_such_module
+            print(f"✗ {_format_no_such_module(exc)}", file=sys.stderr)
+            sys.exit(1)
 
     # Best-effort import of the project's ``models.py`` BEFORE Parbaked
     # runs ``SQLModel.metadata.create_all``. Without this, any
@@ -706,7 +733,21 @@ def _create_app_inner(
     _verbosity = _os.environ.get("PARBAKED_VERBOSITY", "").strip().lower()
     if _verbosity == "quiet":
         show_banner = False
-    pb = Parbaked(app, config=config, banner=False, **merged_kwargs)
+    # #745 belt-and-braces (database_url leg). ``ParbakedConfig()``
+    # above succeeds for ``PARBAKED_DATABASE_URL=not://valid`` because
+    # pydantic-settings doesn't eagerly validate URL syntax — the
+    # ``NoSuchModuleError`` surfaces lazily inside ``Parbaked.__init__``
+    # at ``create_engine(url, ...)`` time. Wrap that here too so the
+    # ``uvicorn parbaked.runtime:create_app --factory`` path (bypassing
+    # the parbaked CLI parent pre-flight) gets the same friendly stderr
+    # text + exit 1 envelope instead of a raw sqlalchemy traceback.
+    from sqlalchemy.exc import NoSuchModuleError as _NoSuchModuleError_pb
+    try:
+        pb = Parbaked(app, config=config, banner=False, **merged_kwargs)
+    except _NoSuchModuleError_pb as exc:
+        from parbaked.cli._db import _format_no_such_module
+        print(f"✗ {_format_no_such_module(exc)}", file=sys.stderr)
+        sys.exit(1)
     # Set the parbaked logger level AFTER ``Parbaked.__init__`` runs —
     # its ``configure_logging()`` call resets the logger to INFO on the
     # first invocation in this process (the uvicorn child is fresh).
