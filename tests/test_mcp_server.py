@@ -4332,3 +4332,121 @@ def test_add_model_accepts_str_name_sanity(tmp_path: Path) -> None:
     (tmp_path / "parbaked.toml").write_text("")
     result = mcp.tool_add_model("ValidName", {"x": "str"})
     assert result["ok"] is True, f"str name was over-rejected: {result.get('error')}"
+# -------------- #695: bool-param typeguards (#601 family, inverted) ----------
+#
+# ``_coerce_port`` (a17 #601) rejects ``bool`` BEFORE ``int`` because
+# ``isinstance(True, int)`` is True in Python — ``True`` would otherwise
+# silently coerce to port 1. The same drift hits the other direction on
+# any tool taking a ``bool`` parameter: ``None`` / ``42`` / ``"true"`` /
+# ``[]`` are silently truthy-coerced, and the tool materialises a file
+# (route body / model class / eject export) or sends an email with the
+# wrong semantics. Reject non-bool inputs explicitly, before any
+# filesystem write / DB write / email send.
+
+
+@pytest.mark.parametrize("bad", [None, 42, "true", []])
+def test_add_route_rejects_non_bool_requires_auth_with_envelope(
+    tmp_path: Path, bad,
+) -> None:
+    """#695: pre-fix, ``tool_add_route("/x", requires_auth=None)`` (and 42 /
+    "true" / []) was silently truthy-coerced — the generated handler
+    body picked the wrong auth shape (anonymous vs ``Depends(current_user)``)
+    and the file landed on disk before the bug surfaced at request time.
+    Reject up front + verify no route file materialised."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route("/things", requires_auth=bad)
+    assert result["ok"] is False
+    assert "bool" in result["error"]
+    assert type(bad).__name__ in result["error"]
+    # Filesystem cleanliness: no orphan route file written.
+    assert not (tmp_path / "routes" / "things.py").exists()
+    assert not (tmp_path / "routes").exists()
+
+
+@pytest.mark.parametrize("bad", [None, 42, "true", []])
+def test_add_model_rejects_non_bool_per_user_with_envelope(
+    tmp_path: Path, bad,
+) -> None:
+    """#695: pre-fix, ``tool_add_model("X", {}, per_user=None)`` (and 42 /
+    "true" / []) was silently truthy-coerced — the model class
+    materialised with the wrong table shape (with or without a ``user_id``
+    FK column, opposite to what the agent intended). Reject up front +
+    verify no models.py write happened."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Thing", {"body": "str"}, per_user=bad)
+    assert result["ok"] is False
+    assert "bool" in result["error"]
+    assert type(bad).__name__ in result["error"]
+    # Filesystem cleanliness: no orphan models.py created.
+    assert not (tmp_path / "models.py").exists()
+
+
+@pytest.mark.parametrize("bad", [None, 42, "true", []])
+def test_users_reject_rejects_non_bool_no_email_with_envelope(
+    tmp_path: Path, monkeypatch, bad,
+) -> None:
+    """#695: pre-fix, ``tool_users_reject("x", no_email=None)`` (and 42 /
+    "true" / []) was silently truthy-coerced — the rejection notification
+    was sent (or suppressed) opposite to what the agent intended. Reject
+    up front + verify the user row was NOT touched (no DB side-effect)."""
+    _seed_user_and_env(tmp_path, monkeypatch)
+
+    result = mcp.tool_users_reject("alice@example.com", no_email=bad)
+    assert result["ok"] is False
+    assert "bool" in result["error"]
+    assert type(bad).__name__ in result["error"]
+
+    # DB cleanliness: the user row is still pending — the typeguard ran
+    # BEFORE the reject_user() call, so revoked_at stays None.
+    from sqlmodel import Session, create_engine, select
+
+    from parbaked.auth.models import User
+    eng = create_engine(f"sqlite:///{tmp_path / 'pb.db'}")
+    with Session(eng) as session:
+        user = session.exec(
+            select(User).where(User.email == "alice@example.com")
+        ).first()
+        assert user is not None
+        assert user.status == "pending"
+        assert user.revoked_at is None
+
+
+@pytest.mark.parametrize("bad", [None, 42, "true", []])
+def test_eject_rejects_non_bool_force_with_envelope(
+    tmp_path: Path, bad,
+) -> None:
+    """#695: pre-fix, ``tool_eject(force=None)`` (and 42 / "true" / [])
+    was silently truthy-coerced — eject would overwrite a non-empty
+    target_dir (force-truthy) when the agent didn't actually pass
+    ``True``, or refuse a directory the agent meant to clobber. Reject
+    up front + verify no export artifacts materialised."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_eject(target_dir="export", force=bad)
+    assert result["ok"] is False
+    assert "bool" in result["error"]
+    assert type(bad).__name__ in result["error"]
+    # Filesystem cleanliness: no export directory or artifacts.
+    assert not (tmp_path / "export").exists()
+    assert not (tmp_path / "parbaked-export").exists()
+
+
+def test_bool_typeguards_reject_true_false_sanity(tmp_path: Path) -> None:
+    """Sanity: the #695 typeguards don't false-positive on actual ``True`` /
+    ``False`` (the whole point is to PRESERVE the bool path).
+
+    Defence-in-depth: pin that ``isinstance(True, int)`` doesn't accidentally
+    flip the guard the other way."""
+    (tmp_path / "parbaked.toml").write_text("")
+    # tool_add_route with requires_auth=True should pass the typeguard
+    # (may still fail downstream but NOT on the bool guard).
+    result = mcp.tool_add_route("/x", requires_auth=True)
+    if result["ok"] is False:
+        assert "requires_auth must be a bool" not in result["error"]
+    # tool_add_model per_user=False should pass the typeguard.
+    result = mcp.tool_add_model("Y", {}, per_user=False)
+    if result["ok"] is False:
+        assert "per_user must be a bool" not in result["error"]
+    # tool_eject force=False should pass the typeguard.
+    result = mcp.tool_eject(target_dir="export", force=False)
+    if result["ok"] is False:
+        assert "force must be a bool" not in result["error"]

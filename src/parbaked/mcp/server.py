@@ -315,6 +315,21 @@ def tool_add_route(
                 f"http_method must be a str, got {type(http_method).__name__}"
             ),
         }
+    # #695: type-guard ``requires_auth`` BEFORE the filesystem write below.
+    # Pre-fix, ``tool_add_route("/x", requires_auth=None)`` (and 42 / "true"
+    # / []) was silently truthy-coerced — the route file materialised with
+    # the wrong auth body (anonymous handler when the agent meant
+    # ``Depends(current_user)``, or vice versa) and the bug only surfaced
+    # at request time. Same #601 family as ``_coerce_port`` — reject
+    # non-bool inputs explicitly rather than ride Python's truthiness.
+    if not isinstance(requires_auth, bool):
+        return {
+            "ok": False,
+            "error": (
+                f"requires_auth must be a bool, got "
+                f"{type(requires_auth).__name__}"
+            ),
+        }
     if not path.startswith("/"):
         return {"ok": False, "error": "path must start with /"}
     # Reject consecutive-slash runs (#581). Pre-fix, ``/foo//bar`` was
@@ -1080,6 +1095,18 @@ def tool_add_model(
                     f"{type(k).__name__}"
                 ),
             }
+    # #695: type-guard ``per_user`` BEFORE the models.py write below.
+    # Pre-fix, ``tool_add_model("X", {}, per_user=None)`` (and 42 / "true"
+    # / []) was silently truthy-coerced — the model class materialised
+    # with the wrong shape (a ``user_id`` FK column when the agent meant
+    # a global table, or vice versa). Same #601 family as ``_coerce_port``.
+    if not isinstance(per_user, bool):
+        return {
+            "ok": False,
+            "error": (
+                f"per_user must be a bool, got {type(per_user).__name__}"
+            ),
+        }
     if not name:
         return {
             "ok": False,
@@ -1951,6 +1978,18 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
             "ok": False,
             "error": f"email must be a str, got {type(email).__name__}",
         }
+    # #695: type-guard ``no_email`` BEFORE any DB write / email-send below.
+    # Pre-fix, ``tool_users_reject("x@y", no_email=None)`` (and 42 / "true"
+    # / []) was silently truthy-coerced — the rejection notification was
+    # sent (or suppressed) opposite to what the agent intended. Same #601
+    # family as ``_coerce_port``.
+    if not isinstance(no_email, bool):
+        return {
+            "ok": False,
+            "error": (
+                f"no_email must be a bool, got {type(no_email).__name__}"
+            ),
+        }
     from sqlalchemy.exc import OperationalError
     from sqlmodel import select
 
@@ -2319,6 +2358,17 @@ def tool_eject(
                 "target_dir must not contain NUL bytes or other ASCII "
                 "control characters"
             ),
+        }
+    # #695: type-guard ``force`` BEFORE the eject export below. Pre-fix,
+    # ``tool_eject(force=None)`` (and 42 / "true" / []) was silently
+    # truthy-coerced — eject would overwrite a non-empty target_dir
+    # (force-truthy) when the agent didn't actually pass ``True``, or
+    # refuse a directory the agent meant to clobber. Same #601 family
+    # as ``_coerce_port``.
+    if not isinstance(force, bool):
+        return {
+            "ok": False,
+            "error": f"force must be a bool, got {type(force).__name__}",
         }
 
     from parbaked.cli._db import load_config
