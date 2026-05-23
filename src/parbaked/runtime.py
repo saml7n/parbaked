@@ -390,14 +390,16 @@ _ALIAS_PRESERVED_ATTRS: tuple[str, ...] = (
 )
 
 
-#: Verbs that get a trailing-slash alias. GET joined POST under #666:
-#: ``GET /health/`` / ``/openapi.json/`` / ``/admin/api/users/`` were
-#: returning 404 because the SPA-leak fix (#650/#656) normalised the
-#: path for the reserved-prefix check but the route handlers themselves
-#: still rejected the trailing form. HEAD/OPTIONS/PUT/PATCH/DELETE
-#: stay out: rarely used on bare GET-style paths, and adding them
-#: would balloon the route table for no observed regression.
-_ALIAS_METHODS: frozenset[str] = frozenset({"GET", "POST"})
+#: Verbs that get a trailing-slash alias. GET joined POST under #666;
+#: HEAD joined under #685 to close the verb-asymmetry carry-over —
+#: ``HEAD /health/`` was 404'ing while ``GET /health/`` was 200, even
+#: though the canonical ``/health`` route declares both verbs (#564).
+#: The walker intersects with each route's own method list, so HEAD
+#: only fires when the canonical route declares it (POST-only routes
+#: don't get a stray HEAD alias). OPTIONS/PUT/PATCH/DELETE stay out:
+#: rarely used on bare GET-style paths, and adding them would balloon
+#: the route table for no observed regression.
+_ALIAS_METHODS: frozenset[str] = frozenset({"GET", "POST", "HEAD"})
 
 
 def _add_trailing_slash_aliases(app: FastAPI) -> None:
