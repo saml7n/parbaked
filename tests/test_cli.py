@@ -3654,3 +3654,140 @@ def test_typo_subgroup_subcommand_emits_one_suggestion_line(
     assert "Did you mean" in text
     assert "Did you mean one of" not in text
     assert text.count("Did you mean") == 1, text
+
+
+# -------------------- #678 ParbakedConfigError envelope-discipline --------------------
+#
+# Pre-fix: a misconfigured ``parbaked.toml`` (e.g. empty ``jwt_secret``
+# in production) caused every CLI verb that constructs
+# ``ParbakedConfig()`` lazily to dump a Rich-formatted traceback to
+# stderr. ``cli_entry`` now wraps ``app()`` in a top-level
+# ``ParbakedConfigError`` catch: clean error + exit 1, or the
+# ``{"ok": false, "error": "..."}`` envelope on stderr under ``--json``.
+# Same envelope-discipline family as #538 / #662.
+
+
+@pytest.fixture
+def bad_config_project(tmp_path: Path, monkeypatch) -> Path:
+    """A tmp project root whose ``parbaked.toml`` forces a
+    ``ParbakedConfigError`` at config load (empty ``jwt_secret`` in
+    production, per #538's gate).
+    """
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    for k in list(os.environ):
+        if k.startswith("PARBAKED_") or "JWT_SECRET" in k:
+            monkeypatch.delenv(k, raising=False)
+    (tmp_path / "parbaked.toml").write_text(
+        'app_name = "demo"\n'
+        'env = "production"\n'
+        'jwt_secret = ""\n'
+    )
+    return tmp_path
+
+
+def _rich_artefacts_absent(text: str) -> None:
+    """Assert ``text`` doesn't contain a Rich traceback / table fragment.
+
+    Rich renders tracebacks with ``╭`` / ``╰`` box-drawing chars and
+    ``❱`` arrows; the bare ``Traceback`` token and ``raise`` keyword
+    leak through too if the catch is missing. Assert all four are
+    absent so a future regression to *any* of them trips this test.
+    """
+    forbidden = ["Traceback", "╭", "╰", "❱"]
+    for marker in forbidden:
+        assert marker not in text, (
+            f"unexpected Rich-traceback artefact {marker!r} in: {text!r}"
+        )
+
+
+def _run_cli_entry(argv_tail: list[str], capsys) -> tuple[int, str, str]:
+    """Drive ``cli_entry`` end-to-end the way ``parbaked …`` does.
+
+    The bug fixed in #678 lives between argv and ``app()``: the
+    top-level ``ParbakedConfigError`` catch is in ``cli_entry`` itself,
+    not on the typer ``app`` object. ``CliRunner.invoke(cli_app, …)``
+    bypasses ``cli_entry`` and so wouldn't exercise the catch — see the
+    matching pattern in the #401 verbosity-mutex tests above which uses
+    ``monkeypatch.setattr(sys, "argv", …)`` + ``cli_entry()``.
+    """
+    import sys as _sys
+
+    from parbaked.cli import main as cli_main
+
+    saved_argv = _sys.argv
+    try:
+        _sys.argv = ["parbaked", *argv_tail]
+        with pytest.raises(SystemExit) as excinfo:
+            cli_main.cli_entry()
+    finally:
+        _sys.argv = saved_argv
+    captured = capsys.readouterr()
+    code = excinfo.value.code
+    if code is None:
+        code = 0
+    return code, captured.out, captured.err
+
+
+def test_status_bad_config_clean_error_no_traceback(
+    bad_config_project: Path, capsys, monkeypatch
+) -> None:
+    """#678: ``parbaked status`` against a parbaked.toml with empty
+    ``jwt_secret`` in production must surface a clean error line on
+    stderr + exit 1 — NOT a Rich-formatted traceback.
+    """
+    code, out, err = _run_cli_entry(["status"], capsys)
+    assert code == 1, (out, err)
+    _rich_artefacts_absent(err)
+    _rich_artefacts_absent(out)
+    # The error message must mention what's wrong so the operator can act.
+    assert "jwt_secret" in err
+    assert "production" in err.lower()
+
+
+def test_status_json_bad_config_envelope_on_stderr(
+    bad_config_project: Path, capsys
+) -> None:
+    """#678: ``parbaked status --json`` against a bad config must emit
+    the standard ``{"ok": false, "error": "..."}`` envelope on stderr,
+    leaving stdout empty / JSON-parseable; exit 1. No Rich traceback.
+    """
+    code, out, err = _run_cli_entry(["status", "--json"], capsys)
+    assert code == 1, (out, err)
+    _rich_artefacts_absent(err)
+    _rich_artefacts_absent(out)
+    assert out == "", f"stdout must stay empty under --json on failure; got {out!r}"
+    payload = json.loads(err.strip().splitlines()[-1])
+    assert payload["ok"] is False
+    assert "jwt_secret" in payload["error"]
+
+
+def test_users_list_bad_config_clean_error_no_traceback(
+    bad_config_project: Path, capsys
+) -> None:
+    """#678: ``parbaked users list`` against a bad config must surface
+    the same clean envelope — every CLI verb that lazily constructs
+    ``ParbakedConfig()`` is covered by the dispatch-level catch.
+    """
+    code, out, err = _run_cli_entry(["users", "list"], capsys)
+    assert code == 1, (out, err)
+    _rich_artefacts_absent(err)
+    _rich_artefacts_absent(out)
+    assert "jwt_secret" in err
+
+
+def test_users_list_json_bad_config_envelope_on_stderr(
+    bad_config_project: Path, capsys
+) -> None:
+    """#678: ``--json`` envelope discipline holds for ``users list``
+    too — same shape as ``status --json`` on bad config.
+    """
+    code, out, err = _run_cli_entry(["users", "list", "--json"], capsys)
+    assert code == 1, (out, err)
+    _rich_artefacts_absent(err)
+    _rich_artefacts_absent(out)
+    assert out == "", f"stdout must stay empty under --json on failure; got {out!r}"
+    payload = json.loads(err.strip().splitlines()[-1])
+    assert payload["ok"] is False
+    assert "jwt_secret" in payload["error"]
