@@ -4298,3 +4298,37 @@ def test_eject_accepts_clean_target_dir_sanity(tmp_path: Path) -> None:
     if result["ok"] is False:
         assert "control" not in result["error"]
         assert "NUL" not in result["error"]
+
+
+# -------------- #690: envelope-discipline on ``tool_add_model`` name --------
+#
+# Carry-over the #661 / #682 sweep missed: ``tool_add_model`` typeguarded
+# ``fields`` and its keys but not ``name`` itself. A non-str ``name``
+# (int/bool/float/None) leaked raw ``AttributeError`` from
+# ``name.isidentifier()`` / ``name.lower()`` past the MCP transport.
+# ``bool`` matters because ``True`` / ``False`` are string-resembling
+# shapes at the JSON-RPC boundary — explicit ``isinstance(str)`` rejects
+# them rather than letting them slip into the identifier validator.
+
+
+@pytest.mark.parametrize("bad", [42, None, True, 1.5])
+def test_add_model_rejects_non_str_name_with_envelope(
+    tmp_path: Path, bad,
+) -> None:
+    """#690: pre-fix, ``tool_add_model(42, {'x': 'str'})`` leaked raw
+    ``AttributeError`` from ``.isidentifier()`` / ``.lower()`` on the
+    non-str name. Reject with the standard envelope (same #661 family)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model(bad, {"x": "str"})
+    assert result["ok"] is False
+    assert "str" in result["error"]
+    assert type(bad).__name__ in result["error"]
+    # No partial-write side-effect.
+    assert not (tmp_path / "models.py").exists()
+
+
+def test_add_model_accepts_str_name_sanity(tmp_path: Path) -> None:
+    """Sanity: the #690 name typeguard doesn't reject ordinary str names."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("ValidName", {"x": "str"})
+    assert result["ok"] is True, f"str name was over-rejected: {result.get('error')}"
