@@ -31,7 +31,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 from parbaked import runtime
-from parbaked.auth.tokens import create_admin_session_token
 from parbaked.email import ConsoleEmail
 
 
@@ -141,8 +140,8 @@ def test_685_post_only_route_does_not_get_head_alias(
         f"{canonical.status_code}"
     )
     assert aliased.status_code != 200, (
-        f"POST-only route's HEAD alias was fabricated (#685 intersection "
-        f"broken): /api/actions/ HEAD returned 200"
+        "POST-only route's HEAD alias was fabricated (#685 intersection "
+        "broken): /api/actions/ HEAD returned 200"
     )
 
 
