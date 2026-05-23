@@ -35,6 +35,20 @@ promises a CHANGELOG migration recipe for every breaking change.
   except clause from `OSError` to `(OSError, UnicodeError, TypeError,
   socket.gaierror)` so a future validator gap degrades gracefully.
   Direct sibling-family completion of #735.
+- **#747 STABLE-BLOCKER SECURITY/HIGH — 6 sibling token types now bind
+  to the issuer (`app_name`), mirroring the #537 session-JWT fix.**
+  Pre-fix, #537 only added the `iss` claim to the session JWT path
+  in `auth/jwt.py`; the six sibling tokens in `auth/tokens.py`
+  (approval, verify-signup, admin-session, admin-signin, password-
+  reset, email-change) all minted + verified without an `iss` claim
+  and accepted cross-app verification. An operator who cloned a PoC
+  and copied `.parbaked.json` between apps (common "quick fork"
+  pattern) had admin-session cookies become cross-app valid → admin
+  takeover on the clone using the original's session. Now every
+  token type embeds `iss=app_name` at mint and validates `issuer=`
+  at decode. **Migration note:** in-flight tokens minted pre-fix
+  (unconfirmed signup, pending approval links) will fail to verify
+  post-deploy — they have short TTLs and a re-mint is expected.
 
 ### Fixed
 

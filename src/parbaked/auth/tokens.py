@@ -24,6 +24,15 @@ Six audiences:
 
 Audience-scoping means a session JWT can never be replayed as a magic link, an
 approval link can never verify an email, and so on.
+
+Every token type also carries an ``iss`` claim of ``parbaked:{app_name}`` and
+the verify path passes ``issuer=`` to ``jwt.decode`` (#747, completing #537's
+session-JWT issuer-binding sweep). This blocks the cross-app token-confusion
+attack where two deployments accidentally share their HMAC secret (e.g. an
+operator clones a PoC and copies ``.parbaked.json`` into the new project):
+admin-session cookies, approval links, password resets, and so on minted by
+App A no longer verify under App B's config. In-flight pre-#747 tokens have
+short TTLs (<24h) and re-mints are expected on deploy.
 """
 
 from __future__ import annotations
@@ -38,6 +47,7 @@ from pydantic import EmailStr, TypeAdapter, ValidationError
 from sqlalchemy import text
 from sqlmodel import Session
 
+from parbaked.auth.jwt import _issuer
 from parbaked.config import ParbakedConfig
 
 # Same email validator the request models (SignupRequest, ChangeEmailRequest,
@@ -164,6 +174,7 @@ def create_approval_token(
         "action": action,
         "aud": _AUDIENCE,
         "nonce": nonce,
+        "iss": _issuer(config),
         "iat": datetime.now(UTC),
         "exp": datetime.now(UTC)
         + timedelta(hours=config.approval_token_expiry_hours),
@@ -185,7 +196,11 @@ def verify_approval_token(
     secret = config.effective_approval_secret()
     try:
         payload = jwt.decode(
-            token, secret, algorithms=["HS256"], audience=_AUDIENCE
+            token,
+            secret,
+            algorithms=["HS256"],
+            audience=_AUDIENCE,
+            issuer=_issuer(config),
         )
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
         raise InvalidApprovalToken(str(exc)) from exc
@@ -222,6 +237,7 @@ def create_verify_token(user_id: UUID, config: ParbakedConfig) -> str:
     payload = {
         "sub": str(user_id),
         "aud": _VERIFY_AUDIENCE,
+        "iss": _issuer(config),
         "iat": datetime.now(UTC),
         "exp": datetime.now(UTC)
         + timedelta(hours=config.approval_token_expiry_hours),
@@ -234,7 +250,11 @@ def verify_verify_token(token: str, config: ParbakedConfig) -> UUID:
     secret = config.effective_approval_secret()
     try:
         payload = jwt.decode(
-            token, secret, algorithms=["HS256"], audience=_VERIFY_AUDIENCE
+            token,
+            secret,
+            algorithms=["HS256"],
+            audience=_VERIFY_AUDIENCE,
+            issuer=_issuer(config),
         )
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
         raise InvalidVerifyToken(str(exc)) from exc
@@ -268,6 +288,7 @@ def create_admin_session_token(config: ParbakedConfig, *, ttl_hours: int) -> str
         "sub": "admin",
         "aud": _ADMIN_SESSION_AUDIENCE,
         "jti": str(uuid4()),
+        "iss": _issuer(config),
         "iat": datetime.now(UTC),
         "exp": datetime.now(UTC) + timedelta(hours=ttl_hours),
     }
@@ -284,7 +305,11 @@ def verify_admin_session_token(token: str, config: ParbakedConfig) -> dict:
     secret = config.effective_approval_secret()
     try:
         return jwt.decode(
-            token, secret, algorithms=["HS256"], audience=_ADMIN_SESSION_AUDIENCE
+            token,
+            secret,
+            algorithms=["HS256"],
+            audience=_ADMIN_SESSION_AUDIENCE,
+            issuer=_issuer(config),
         )
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
         raise InvalidAdminSession(str(exc)) from exc
@@ -381,6 +406,7 @@ def create_admin_signin_token(
         "sub": "admin",
         "aud": _ADMIN_SIGNIN_AUDIENCE,
         "nonce": nonce,
+        "iss": _issuer(config),
         "iat": datetime.now(UTC),
         "exp": datetime.now(UTC) + timedelta(minutes=ttl_minutes),
     }
@@ -408,7 +434,11 @@ def verify_admin_signin_token(
     secret = config.effective_approval_secret()
     try:
         payload = jwt.decode(
-            token, secret, algorithms=["HS256"], audience=_ADMIN_SIGNIN_AUDIENCE
+            token,
+            secret,
+            algorithms=["HS256"],
+            audience=_ADMIN_SIGNIN_AUDIENCE,
+            issuer=_issuer(config),
         )
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
         raise InvalidAdminSigninToken(str(exc)) from exc
@@ -474,6 +504,7 @@ def create_password_reset_token(
         "sub": str(user_id),
         "aud": _PASSWORD_RESET_AUDIENCE,
         "fp": _hash_fingerprint(password_hash),
+        "iss": _issuer(config),
         "iat": datetime.now(UTC),
         "exp": datetime.now(UTC)
         + timedelta(hours=config.password_reset_expiry_hours),
@@ -492,7 +523,11 @@ def verify_password_reset_token(
     secret = config.effective_approval_secret()
     try:
         payload = jwt.decode(
-            token, secret, algorithms=["HS256"], audience=_PASSWORD_RESET_AUDIENCE
+            token,
+            secret,
+            algorithms=["HS256"],
+            audience=_PASSWORD_RESET_AUDIENCE,
+            issuer=_issuer(config),
         )
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
         raise InvalidPasswordResetToken(str(exc)) from exc
@@ -576,6 +611,7 @@ def create_email_change_token(
         "new_email": new_email,
         "fp": _hash_fingerprint(password_hash),
         "nonce": nonce,
+        "iss": _issuer(config),
         "iat": datetime.now(UTC),
         "exp": datetime.now(UTC)
         + timedelta(hours=config.password_reset_expiry_hours),
@@ -614,7 +650,11 @@ def verify_email_change_token(
     secret = config.effective_approval_secret()
     try:
         payload = jwt.decode(
-            token, secret, algorithms=["HS256"], audience=_EMAIL_CHANGE_AUDIENCE
+            token,
+            secret,
+            algorithms=["HS256"],
+            audience=_EMAIL_CHANGE_AUDIENCE,
+            issuer=_issuer(config),
         )
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
         raise InvalidEmailChangeToken(str(exc)) from exc
