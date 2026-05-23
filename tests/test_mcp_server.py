@@ -4933,3 +4933,101 @@ def test_add_model_accepts_ascii_name_sanity(tmp_path: Path) -> None:
     (tmp_path / "parbaked.toml").write_text("")
     result = mcp.tool_add_model("ValidName", {"x": "str"})
     assert result["ok"] is True, result
+
+
+# -------------------- #746: ParbakedConfigError envelope --------------------
+#
+# #734 wrapped the CLI verbs' ``load_config()`` calls in a
+# ``ParbakedConfigError``-to-envelope translator. The 14 MCP tool sites
+# that call ``load_config()`` (directly or via ``open_engine()`` /
+# ``open_session()``) didn't get the same coverage. Pre-fix, a bad
+# ``PARBAKED_*`` env var raised ``ParbakedConfigError`` straight through
+# the tool boundary; the MCP framework wrapped that as a generic
+# ``ToolError``, breaking the standard envelope contract
+# ``{"ok": false, "error": "..."}``.
+#
+# These tests pin the MCP-side fix: each of the 14 tools translates the
+# config error into the standard envelope.
+
+
+_CONFIG_ERROR_TOOLS = [
+    # (tool_name, callable, args, kwargs)
+    ("users_list", lambda: mcp.tool_users_list(), (), {}),
+    ("users_show", lambda: mcp.tool_users_show("x@example.com"), (), {}),
+    ("users_approve", lambda: mcp.tool_users_approve("x@example.com"), (), {}),
+    ("users_reject", lambda: mcp.tool_users_reject("x@example.com"), (), {}),
+    ("users_issue_reset", lambda: mcp.tool_users_issue_reset("x@example.com"), (), {}),
+    ("jobs_list", lambda: mcp.tool_jobs_list(), (), {}),
+    ("jobs_retry", lambda: mcp.tool_jobs_retry(1), (), {}),
+    ("jobs_cancel", lambda: mcp.tool_jobs_cancel(1), (), {}),
+    ("jobs_purge", lambda: mcp.tool_jobs_purge(), (), {}),
+    ("admin_signin", lambda: mcp.tool_admin_signin(), (), {}),
+    ("admin_bearer", lambda: mcp.tool_admin_bearer(), (), {}),
+    ("eject", lambda: mcp.tool_eject(target_dir="export"), (), {}),
+    ("email_setup_status", lambda: mcp.tool_email_setup_status(), (), {}),
+    ("status", lambda: mcp.tool_status(), (), {}),
+]
+
+
+@pytest.mark.parametrize(
+    "tool_name,tool_call",
+    [(name, call) for (name, call, _a, _k) in _CONFIG_ERROR_TOOLS],
+    ids=[name for (name, _c, _a, _k) in _CONFIG_ERROR_TOOLS],
+)
+def test_mcp_tool_returns_envelope_on_bad_env_var(
+    tmp_path: Path, monkeypatch, tool_name, tool_call
+) -> None:
+    """#746: every MCP tool that calls ``load_config()`` (directly, or
+    via ``open_engine()`` / ``open_session()``) translates a
+    ``ParbakedConfigError`` from a bad ``PARBAKED_*`` env var into the
+    standard ``{"ok": False, "error": "..."}`` envelope.
+
+    Pre-fix, ``PARBAKED_ENV=prod`` (typo — only ``"development"`` /
+    ``"production"`` are valid) leaked ``ParbakedConfigError`` past the
+    tool boundary, where the MCP framework wrapped it as a generic
+    ``ToolError``. The expected friendly message comes from
+    ``ParbakedConfig``'s field validator:
+    ``PARBAKED_ENV='prod': Input should be 'development' or 'production'``.
+
+    MCP-side completion of the #734 family.
+    """
+    (tmp_path / "parbaked.toml").write_text("")
+    monkeypatch.setenv("PARBAKED_ENV", "prod")
+    # The tool must return the standard envelope — never raise.
+    result = tool_call()
+    assert isinstance(result, dict), (
+        f"{tool_name} returned {type(result).__name__}, not a dict envelope"
+    )
+    assert result.get("ok") is False, (
+        f"{tool_name} returned {result!r}; expected ok=False"
+    )
+    assert "error" in result and isinstance(result["error"], str), (
+        f"{tool_name} returned {result!r}; expected an ``error`` string"
+    )
+    # The friendly message format is owned by ``ParbakedConfigError``;
+    # assert the env-var name + offending value made it through. We
+    # deliberately don't pin the exact tail ("Input should be …")
+    # because pydantic owns that wording and we'd churn the test on every
+    # pydantic bump.
+    assert "PARBAKED_ENV" in result["error"]
+    assert "prod" in result["error"]
+
+
+def test_mcp_tool_normal_env_still_works(tmp_path: Path) -> None:
+    """#746 sanity: with a valid env (no ``PARBAKED_ENV`` typo), the
+    decorator stays transparent — the tool returns its normal envelope.
+
+    Picks ``tool_email_setup_status`` because it touches ``load_config``
+    and produces a deterministic, side-effect-free response — making
+    the sanity check focused on "config loaded cleanly" without dragging
+    in DB / migration state.
+    """
+    _make_project(tmp_path)
+    result = mcp.tool_email_setup_status()
+    assert isinstance(result, dict)
+    # Either ok=True (normal happy path) or ok=False with an error other
+    # than the bad-env-var one. The point is the decorator didn't crash
+    # or swallow output.
+    assert "ok" in result
+    # And specifically not the #746 error shape — the env is clean.
+    assert "PARBAKED_ENV" not in result.get("error", "")

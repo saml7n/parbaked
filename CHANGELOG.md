@@ -52,6 +52,15 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **#746 MED — 14 MCP tools now catch `ParbakedConfigError` and surface
+  the standard envelope on bad `PARBAKED_*` env vars.** Pre-fix, the
+  #734 envelope-discipline fix wrapped the CLI verbs but not the MCP
+  tool sites that call `load_config()` / `open_engine()` /
+  `open_session()`. An agent invoking any of the 14 affected tools
+  with a typoed env var got a generic MCP `ToolError` wrap instead
+  of the contract-shape `{"ok": false, "error": "..."}` envelope.
+  MCP-side completion of the #734 family.
+
 ## [1.4.0a23] — 2026-05-23
 
 Twenty-third alpha. Bundles all 4 a22 FULL-SUITE findings via the pipelining batch-merge:

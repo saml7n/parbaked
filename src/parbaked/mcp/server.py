@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import functools
 import importlib.util
 import json
 import keyword
@@ -39,6 +40,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from parbaked._net import port_in_use as _shared_port_in_use
+from parbaked.exceptions import ParbakedConfigError
 
 
 def _have_mcp() -> bool:
@@ -149,6 +151,47 @@ def _port_bindable(port: int) -> bool:
     finally:
         sock.close()
     return True
+
+
+def _with_config_error_envelope(
+    fn: Callable[..., dict[str, Any]],
+) -> Callable[..., dict[str, Any]]:
+    """Decorator: translate ``ParbakedConfigError`` into the MCP envelope (#746).
+
+    The 14 MCP tools that call ``load_config()`` (directly, or via
+    ``open_engine()`` / ``open_session()``) used to let
+    ``ParbakedConfigError`` propagate when a ``PARBAKED_*`` env var was
+    malformed (e.g. ``PARBAKED_ENV=prod`` — only ``"dev"`` / ``"prod"``
+    are valid, ``"prod"`` is the typo). The MCP framework then wrapped
+    that as a generic ``ToolError``, breaking the standard envelope
+    contract ``{"ok": false, "error": "..."}`` every other failure path
+    surfaces.
+
+    #734 closed the same gap for the CLI verbs by wrapping ``app()`` in
+    a top-level ``ParbakedConfigError`` catch in ``cli_entry()``. This
+    decorator is the MCP-side equivalent — applied to each of the 14
+    affected tools so a bad env var surfaces as a structured envelope
+    instead of a ``ToolError`` leak.
+
+    ``ParbakedConfigError`` already formats the friendly
+    ``PARBAKED_<UPPER>='value': reason`` message (see #678 /
+    ``ParbakedConfig`` field validators) — we just unwrap and return.
+
+    Uses :func:`functools.wraps` so the wrapper preserves the original
+    function's name, docstring, and (via ``__wrapped__``) signature.
+    FastMCP introspects the signature when registering the tool, so the
+    decorated function must look indistinguishable from the raw one to
+    the schema generator.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return fn(*args, **kwargs)
+        except ParbakedConfigError as exc:
+            return {"ok": False, "error": str(exc)}
+
+    return wrapper
 
 
 # --------------------------------------------------------------------- tools
@@ -1509,6 +1552,7 @@ def tool_add_model(
     }
 
 
+@_with_config_error_envelope
 def tool_users_list() -> dict[str, Any]:
     """Return every user as structured JSON. Wraps ``parbaked users list``
     but skips the formatted text — returns the same data raw.
@@ -1557,6 +1601,7 @@ def tool_users_list() -> dict[str, Any]:
     }
 
 
+@_with_config_error_envelope
 def tool_users_show(email: str) -> dict[str, Any]:
     """Look up one user by email. Mirrors ``parbaked users show``.
 
@@ -1644,6 +1689,7 @@ _VALID_JOBS_LIST_STATUSES = frozenset({
 })
 
 
+@_with_config_error_envelope
 def tool_jobs_list(status: str | None = None) -> dict[str, Any]:
     """Return every row of ``_parbaked_jobs`` as structured JSON (#445).
 
@@ -1712,6 +1758,7 @@ def tool_jobs_list(status: str | None = None) -> dict[str, Any]:
     }
 
 
+@_with_config_error_envelope
 def tool_jobs_retry(id: int) -> dict[str, Any]:
     """Reset a terminal-status job back to ``pending`` (#446).
 
@@ -1768,6 +1815,7 @@ def tool_jobs_retry(id: int) -> dict[str, Any]:
         return {"ok": False, "error": f"jobs retry failed: {exc}"}
 
 
+@_with_config_error_envelope
 def tool_jobs_cancel(id: int) -> dict[str, Any]:
     """Mark a pending job as cancelled (#446).
 
@@ -1814,6 +1862,7 @@ def tool_jobs_cancel(id: int) -> dict[str, Any]:
         return {"ok": False, "error": f"jobs cancel failed: {exc}"}
 
 
+@_with_config_error_envelope
 def tool_jobs_purge(
     status: str | None = None,
     older_than: str = "7d",
@@ -1985,6 +2034,7 @@ def _no_such_table_response(exc) -> dict[str, Any] | None:
     }
 
 
+@_with_config_error_envelope
 def tool_users_approve(email: str) -> dict[str, Any]:
     """Wraps ``parbaked users approve``. Returns whether the row
     transitioned (False = was already active).
@@ -2071,6 +2121,7 @@ def tool_users_approve(email: str) -> dict[str, Any]:
     return response
 
 
+@_with_config_error_envelope
 def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
     """Reject a user by email. Symmetric to ``tool_users_approve``.
 
@@ -2189,6 +2240,7 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
     return response
 
 
+@_with_config_error_envelope
 def tool_users_issue_reset(email: str) -> dict[str, Any]:
     """Mint a one-shot password-reset URL for a user. Mirrors
     ``parbaked users issue-reset`` (#280).
@@ -2303,6 +2355,7 @@ def tool_users_issue_reset(email: str) -> dict[str, Any]:
     return response
 
 
+@_with_config_error_envelope
 def tool_admin_signin() -> dict[str, Any]:
     """Mint a one-shot admin sign-in URL — break-glass recovery (#280).
 
@@ -2371,6 +2424,7 @@ def tool_admin_signin() -> dict[str, Any]:
     }
 
 
+@_with_config_error_envelope
 def tool_admin_bearer(ttl_hours: int = 12) -> dict[str, Any]:
     """Mint an admin Bearer token for ``/admin/api/*`` (#562).
 
@@ -2453,6 +2507,7 @@ def tool_admin_bearer(ttl_hours: int = 12) -> dict[str, Any]:
     }
 
 
+@_with_config_error_envelope
 def tool_eject(
     target_dir: str | None = None,
     *,
@@ -2626,6 +2681,7 @@ def tool_eject(
     }
 
 
+@_with_config_error_envelope
 def tool_email_setup_status() -> dict[str, Any]:
     """Report whether Resend is configured and which email mode is active.
 
@@ -2662,6 +2718,7 @@ def tool_deploy_status() -> dict[str, Any]:
     }
 
 
+@_with_config_error_envelope
 def tool_status() -> dict[str, Any]:
     """Single-screen project state. Mirrors ``parbaked status`` output (#279).
 
