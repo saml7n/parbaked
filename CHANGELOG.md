@@ -91,6 +91,20 @@ promises a CHANGELOG migration recipe for every breaking change.
   wrap surfaced misleading "Read-only file system" for non-existent
   parents. Now ENOENT → "does not exist", EACCES → "not writable",
   EROFS → "read-only filesystem".
+- **#748 MED — argv-level CLI pre-typer helpers honor `--json`.** Three
+  helpers in `cli/main.py` (`_argv_check_verbosity_mutex`,
+  `_argv_hint_leading_hyphen_name`, `_argv_check_new_path_args`) ran
+  before typer dispatch and emitted raw text on stderr regardless
+  of `--json`. Now they detect `--json` in argv and emit
+  `{"ok": false, "error": "..."}` instead. Same #538 contract that
+  the typer-dispatched verbs already honor.
+- **#749 MED — `parbaked admin reset-password` now accepts `--json`.**
+  Pre-fix, the verb rejected the flag with `Error: No such option
+  '--json'` — every other config-touching `admin`/`users`/`jobs`/
+  `email` subcommand had `--json`. Now `--json` returns
+  `{"ok": true, "secrets_file": "..."}` on success (the password is
+  intentionally never included in either text or JSON output per
+  the verb's existing contract). #538 contract sweep close.
 
 ## [1.4.0a23] — 2026-05-23
 
