@@ -291,3 +291,64 @@ def test_reset_token_default_is_ten_per_minute() -> None:
         approval_token_secret="test-approval-secret-at-least-32-bytes-long",
     )
     assert config.ratelimit_reset_token == "10/minute"
+
+
+# --- #691: trailing-slash alias shares the rate-limit bucket ------------
+
+
+def test_login_trailing_slash_shares_bucket_with_canonical() -> None:
+    """#691: pre-fix ``/auth/login`` and ``/auth/login/`` had INDEPENDENT
+    slowapi buckets because the default ``key_style="url"`` keyed off
+    ``request["path"]``. Effective brute-force budget was doubled —
+    an attacker could rotate between the two forms and burn 2x the
+    configured login allowance. Post-fix slowapi keys on the wrapped
+    endpoint function's qualified name, so canonical + alias share ONE
+    bucket and the documented limit is the actual ceiling."""
+    client = _tight_client(ratelimit_login="3/minute")
+    creds = {"email": "nobody@example.com", "password": "longenoughpassword"}
+    # 3 hits to /auth/login burn the bucket — the 4th must 429.
+    for i in range(3):
+        r = client.post("/auth/login", json=creds)
+        assert r.status_code != 429, (i, r.status_code, r.text)
+    # The very first /auth/login/ request must already be over budget —
+    # the buckets are now shared, not stacked.
+    over_alias = client.post("/auth/login/", json=creds)
+    assert over_alias.status_code == 429, over_alias.text
+
+
+def test_signup_trailing_slash_shares_bucket_with_canonical() -> None:
+    """#691 companion: signup alias pair shares one bucket too."""
+    client = _tight_client(ratelimit_signup="2/minute")
+    assert client.post("/auth/signup", json=_signup_payload("a")).status_code == 201
+    assert client.post("/auth/signup", json=_signup_payload("b")).status_code == 201
+    over_alias = client.post("/auth/signup/", json=_signup_payload("c"))
+    assert over_alias.status_code == 429, over_alias.text
+
+
+def test_forgot_password_trailing_slash_shares_bucket_with_canonical() -> None:
+    """#691 companion: forgot-password alias pair shares one bucket too."""
+    client = _tight_client(ratelimit_password_reset="3/minute")
+    for i in range(3):
+        r = client.post("/auth/forgot-password", json={"email": f"u{i}@example.com"})
+        assert r.status_code != 429, (i, r.status_code, r.text)
+    over_alias = client.post(
+        "/auth/forgot-password/", json={"email": "u4@example.com"}
+    )
+    assert over_alias.status_code == 429, over_alias.text
+
+
+def test_trailing_slash_alias_combined_budget_matches_documented_limit() -> None:
+    """#691: total successful POSTs across BOTH alias forms equals the
+    documented limit (5), not 2x the documented limit. Interleaves
+    requests to ensure neither form has its own private bucket."""
+    client = _tight_client(ratelimit_login="5/minute")
+    creds = {"email": "nobody@example.com", "password": "longenoughpassword"}
+    statuses: list[tuple[str, int]] = []
+    for i in range(12):
+        path = "/auth/login" if i % 2 == 0 else "/auth/login/"
+        r = client.post(path, json=creds)
+        statuses.append((path, r.status_code))
+    non_429 = [s for s in statuses if s[1] != 429]
+    # Exactly 5 requests should have passed slowapi — anything more means
+    # the buckets weren't deduped.
+    assert len(non_429) == 5, statuses

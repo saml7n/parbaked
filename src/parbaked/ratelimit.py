@@ -128,6 +128,17 @@ def install_rate_limiting(app: FastAPI, config: ParbakedConfig) -> Limiter:
             key_func=key_func,
             default_limits=[config.ratelimit_global],
             headers_enabled=True,
+            # ``key_style="endpoint"`` derives the per-route bucket key
+            # from the wrapped endpoint function's qualified name rather
+            # than from ``request["path"]``. The trailing-slash alias
+            # pair (canonical ``/x`` plus #618/#666's ``/x/`` form, OR
+            # the per-route stacked decorators in ``auth/router.py``)
+            # share the same endpoint function, so this collapses both
+            # forms into ONE bucket. Without it slowapi keys on the raw
+            # URL path and treats ``/auth/login`` and ``/auth/login/``
+            # as separate routes — doubling the effective brute-force
+            # budget (#691).
+            key_style="endpoint",
         )
         app.state.limiter = limiter
         app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
