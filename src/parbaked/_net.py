@@ -35,11 +35,22 @@ def port_in_use(host: str, port: int) -> bool:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.settimeout(0.5)
             return sock.connect_ex((probe_host, port)) == 0
-    except OSError:
+    except (OSError, UnicodeError, TypeError, socket.gaierror):
         # IPv6 hosts (``::``, ``::1``) raise ``socket.gaierror`` against
         # an ``AF_INET`` socket — also any other "we can't probe this
         # safely" error. Returning False means "we couldn't determine
         # the port was in use" which lets uvicorn handle its own
         # binding errors as a fallback rather than blocking a valid
         # config (#315 Devin).
+        #
+        # #743 belt-and-braces: widened from ``OSError`` to also catch
+        # ``UnicodeError`` + ``TypeError`` + ``socket.gaierror``. The
+        # primary fix is the CLI-layer ASCII/whitespace gate in
+        # ``cli/ops.py`` (sibling-family completion of #735), but if
+        # any future caller bypasses that gate and feeds the helper a
+        # non-ASCII host, CPython's IDNA-encoding path inside
+        # ``sock.connect_ex`` raises ``TypeError: encoding of hostname
+        # failed`` (not ``OSError``). Catching it here means a future
+        # validator gap degrades to "couldn't probe → let uvicorn
+        # decide" rather than dumping a Rich traceback.
         return False
