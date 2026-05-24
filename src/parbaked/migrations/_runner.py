@@ -19,6 +19,11 @@ partially-migrated DB.
 
 from __future__ import annotations
 
+import logging
+import os
+import stat
+from pathlib import Path
+
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
 from sqlmodel import Session, SQLModel, select
@@ -81,6 +86,45 @@ def _users_table_exists(engine: Engine) -> bool:
     return row is not None
 
 
+def _harden_sqlite_db_perms(engine: Engine) -> None:
+    """chmod the SQLite DB file to 0600 (#805 MED).
+
+    SQLite's default file creation honours the process umask, which on
+    most distros leaves the file at 0644 (world-readable). For
+    parbaked's DB that means bcrypt password hashes, user emails, and
+    session-revocation rows are readable by any local user on a shared
+    host (CI runners, dev boxes with multiple operators, fly.io VMs
+    with multiple processes, etc.). Re-chmod to 0600 — owner-only — so
+    the secrets at rest match the secrets-file contract that already
+    locks ``.parbaked.json`` at 0600.
+
+    Best-effort: only fires for the SQLite dialect (Postgres / MySQL
+    own their own at-rest permissions), only when the URL resolves to
+    a path we can stat, and silently swallows OS errors (e.g.
+    read-only filesystems on container images, or in-memory
+    ``sqlite:///:memory:`` URLs that have no on-disk file).
+    """
+    if engine.dialect.name != "sqlite":
+        return
+    db_path_str = engine.url.database
+    if not db_path_str or db_path_str == ":memory:":
+        return
+    db_path = Path(db_path_str)
+    try:
+        if not db_path.exists():
+            return
+        current_mode = stat.S_IMODE(db_path.stat().st_mode)
+        if current_mode != 0o600:
+            os.chmod(db_path, 0o600)
+    except OSError as exc:
+        # Don't block startup or migrations on a chmod failure — the
+        # operator can fix permissions out-of-band. Log a warning so the
+        # condition is visible.
+        logging.getLogger("parbaked.migrations").warning(
+            "could not chmod 0600 on %s: %s", db_path, exc
+        )
+
+
 def apply_migrations(engine: Engine) -> None:
     """Bring the parbaked DB up to the latest schema. Forward-only."""
     from parbaked.migrations import MIGRATIONS
@@ -91,6 +135,12 @@ def apply_migrations(engine: Engine) -> None:
     # then the migrations bring the users table up to date.
     was_fresh = not _users_table_exists(engine)
     SQLModel.metadata.create_all(engine)
+
+    # #805 MED — chmod the SQLite file to 0600 immediately after
+    # ``create_all`` so a fresh DB never sits at the default 0644
+    # umask. Re-applied on every migration pass so an out-of-band
+    # ``chmod 644 parbaked.db`` gets corrected at the next boot too.
+    _harden_sqlite_db_perms(engine)
 
     with Session(engine) as session:
         current = _current_version(session)
