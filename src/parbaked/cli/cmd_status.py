@@ -146,10 +146,9 @@ def status(
         latest = None
     try:
         from sqlalchemy import inspect as _sa_inspect
-        from sqlmodel import select
 
-        from parbaked.auth.models import SchemaVersion
         from parbaked.cli._db import open_engine
+        from parbaked.migrations import MigrationStateCorrupt, current_version
 
         engine = open_engine()
         inspector = _sa_inspect(engine)
@@ -157,16 +156,20 @@ def status(
             from sqlmodel import Session
 
             with Session(engine) as session:
-                row = session.exec(select(SchemaVersion)).first()
-                current = row.version if row else 0
-            if latest is None:
-                _row("migrations", f"applied version {current}")
-            else:
-                _row(
-                    "migrations",
-                    f"applied {current} / latest {latest}"
-                    + ("  (up to date)" if current == latest else "  (pending)"),
-                )
+                try:
+                    current: int | None = current_version(session)
+                except MigrationStateCorrupt as exc:
+                    current = None
+                    _row("migrations", f"CORRUPT — {exc}")
+            if current is not None:
+                if latest is None:
+                    _row("migrations", f"applied version {current}")
+                else:
+                    _row(
+                        "migrations",
+                        f"applied {current} / latest {latest}"
+                        + ("  (up to date)" if current == latest else "  (pending)"),
+                    )
         else:
             _row("migrations", "no DB yet (run `parbaked dev` once)")
     except Exception as exc:  # noqa: BLE001 — status must never crash

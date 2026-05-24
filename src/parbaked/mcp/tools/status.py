@@ -114,23 +114,30 @@ def tool_status() -> dict[str, Any]:
         latest = None
     try:
         from sqlalchemy import inspect as _sa_inspect
-        from sqlmodel import Session, select
+        from sqlmodel import Session
 
-        from parbaked.auth.models import SchemaVersion
         from parbaked.cli._db import open_engine
+        from parbaked.migrations import MigrationStateCorrupt, current_version
 
         engine = open_engine()
         inspector = _sa_inspect(engine)
         if inspector.has_table("_parbaked_schema_version"):
             with Session(engine) as session:
-                row = session.exec(select(SchemaVersion)).first()
-                current = row.version if row else 0
-            migrations_block = {
-                "state": "applied",
-                "applied": current,
-                "latest": latest,
-                "up_to_date": (latest is not None and current == latest),
-            }
+                try:
+                    current = current_version(session)
+                except MigrationStateCorrupt as exc:
+                    migrations_block = {
+                        "state": "corrupt",
+                        "error": f"schema_version corruption: {exc}",
+                        "latest": latest,
+                    }
+                else:
+                    migrations_block = {
+                        "state": "applied",
+                        "applied": current,
+                        "latest": latest,
+                        "up_to_date": (latest is not None and current == latest),
+                    }
         else:
             migrations_block = {"state": "no_db"}
     except Exception as exc:  # noqa: BLE001 — status must never crash

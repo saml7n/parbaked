@@ -3371,6 +3371,71 @@ def test_status_reports_migration_version_when_db_exists(
     assert result["migrations"]["up_to_date"] is True
 
 
+def test_status_surfaces_schema_version_corruption_multi_row(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#848 — pre-fix ``tool_status`` used raw ``.first()`` to read the
+    schema-version row, so multi-row corruption (the #807 invariant
+    violation) was silently accepted as ``state: applied,
+    up_to_date: true``. Now we route through
+    :func:`parbaked.migrations.current_version`, which raises
+    :class:`MigrationStateCorrupt`; status reports ``state: corrupt``
+    with the recovery-instructions error string so agents see the
+    same envelope ``admin migrate`` already produces."""
+    import sqlite3
+
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    conn = sqlite3.connect(tmp_path / "pb.db")
+    conn.execute(
+        "INSERT INTO _parbaked_schema_version (id, version) VALUES (2, 5)"
+    )
+    conn.commit()
+    conn.close()
+
+    result = mcp.tool_status()
+    assert result["ok"] is True
+    assert result["migrations"]["state"] == "corrupt", result["migrations"]
+    assert "schema_version" in result["migrations"]["error"]
+    assert "2 rows" in result["migrations"]["error"]
+    # Must NOT leak ``up_to_date: true`` on corruption.
+    assert "up_to_date" not in result["migrations"]
+
+
+def test_status_surfaces_schema_version_corruption_future_version(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#849 — future-version corruption (DB at version > LATEST_VERSION,
+    typically from a downgrade-install). Pre-fix, status reported
+    ``state: applied, applied: 999, up_to_date: false`` — telling the
+    agent to run ``admin migrate``, which would then refuse with the
+    corruption envelope. Two commands disagreeing on the same DB. Now
+    status surfaces ``state: corrupt`` directly, so agents have a
+    single source of truth."""
+    import sqlite3
+
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    conn = sqlite3.connect(tmp_path / "pb.db")
+    conn.execute("UPDATE _parbaked_schema_version SET version = 999")
+    conn.commit()
+    conn.close()
+
+    result = mcp.tool_status()
+    assert result["ok"] is True
+    assert result["migrations"]["state"] == "corrupt", result["migrations"]
+    err = result["migrations"]["error"]
+    assert "999" in err
+    assert "Don't downgrade" in err or "newer parbaked" in err
+    assert "up_to_date" not in result["migrations"]
+
+
 # -------------------- dev --------------------
 
 

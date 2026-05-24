@@ -174,6 +174,15 @@ def _current_version(session: Session) -> int:
     return version
 
 
+# Public alias for use by status surfaces (`parbaked status`, MCP
+# `tool_status`) so they probe the schema-version table through the
+# same corruption-detecting helper the migrate path uses. #848/#849:
+# pre-fix, status used a raw ``.first()`` lookup that silently accepted
+# multi-row and future-version corruption while ``admin migrate``
+# (correctly) raised — two commands disagreeing on the same DB state.
+current_version = _current_version
+
+
 def _set_version(session: Session, version: int) -> None:
     from parbaked.auth.models import SchemaVersion
 

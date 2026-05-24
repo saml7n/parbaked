@@ -542,6 +542,78 @@ def test_dev_preflights_bad_database_url(runner, tmp_path, monkeypatch) -> None:
     )
 
 
+def test_dev_preflights_schema_version_corruption(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """#850 — pre-flight ``MigrationStateCorrupt`` BEFORE spawning
+    uvicorn. Pre-fix, ``parbaked dev`` against a DB with corrupt
+    ``_parbaked_schema_version`` (multi-row, future-version, etc.)
+    boot uvicorn, which called ``create_app()`` → ``apply_migrations()``
+    → raised, and the exception propagated up through uvicorn +
+    asyncio as a 50-line Python traceback. Regression of the
+    no-raw-tracebacks contract (#538 family) on the most-used verb.
+    Sibling-family completion of #807 (which fixed ``admin migrate``
+    but not ``dev``). Same pre-flight shape as #745 above."""
+    import sqlite3
+    from io import StringIO
+
+    from fastapi import FastAPI
+
+    from parbaked import ParbakedConfig
+    from parbaked.app import Parbaked
+    from parbaked.email import ConsoleEmail
+
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    db = tmp_path / "pb.db"
+
+    # Boot once to materialise the schema_version table at LATEST_VERSION.
+    Parbaked(
+        FastAPI(),
+        config=ParbakedConfig(
+            app_url="http://t",
+            jwt_secret="x" * 32,
+            approval_token_secret="x" * 32,
+            admin_email="admin@example.com",
+            database_url=f"sqlite:///{db}",
+        ),
+        secrets_file=tmp_path / ".parbaked.json",
+        admin_password="testadmin",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+
+    # Inject multi-row corruption — the #807 invariant violation.
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "INSERT INTO _parbaked_schema_version (id, version) VALUES (2, 5)"
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{db}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_ADMIN_EMAIL", "admin@example.com")
+
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev"])
+    assert result.exit_code == 1, result.output
+    # Friendly envelope: schema_version corruption mentioned, recovery
+    # hint present, NO raw traceback / MigrationStateCorrupt class name.
+    assert "schema_version corruption" in result.output, result.output
+    assert "2 rows" in result.output
+    assert "Traceback" not in result.output
+    assert "MigrationStateCorrupt" not in result.output
+    # uvicorn must NOT spawn — the whole point of the pre-flight.
+    assert "cmd" not in captured, (
+        f"uvicorn was spawned despite schema_version corruption: "
+        f"cmd={captured.get('cmd')!r}"
+    )
+
+
 def test_dev_spawns_uvicorn_with_valid_env(runner, tmp_path, monkeypatch) -> None:
     """Sanity: a valid ``PARBAKED_*`` env doesn't trip the pre-flight.
     Without this, a regression in the try/wrap would false-positive

@@ -598,7 +598,38 @@ def dev(
     # The returned engine is discarded; ``create_engine`` doesn't open
     # connections, so there's no resource to clean up.
     from parbaked.cli._db import open_engine as _open_engine
-    _open_engine(as_json=False)
+    _preflight_engine = _open_engine(as_json=False)
+    # #850 — pre-flight schema_version corruption check. The #807 fix
+    # added :class:`MigrationStateCorrupt` to surface multi-row /
+    # future-version / unknown-version corruption from
+    # :func:`apply_migrations`, and ``parbaked admin migrate`` wraps it
+    # into the friendly ``{"ok": false, "error": ...}`` envelope. But
+    # ``parbaked dev`` boots through uvicorn calling ``create_app()``
+    # directly — the runtime ``apply_migrations`` raise propagated up
+    # through uvicorn + asyncio as a 50-line Python traceback, breaking
+    # parbaked's no-raw-traceback contract on its most-used verb. Same
+    # pre-flight pattern as the #745 ``_open_engine`` check above:
+    # probe the corruption-detecting helper here, in the parent, so it
+    # surfaces as a friendly ``✗`` line before the uvicorn subprocess
+    # ever starts. Only probe if the table exists — fresh-DB case
+    # (table doesn't exist yet) is handled normally by
+    # ``apply_migrations`` inside ``create_app()``.
+    from sqlalchemy import inspect as _sa_inspect
+
+    if _sa_inspect(_preflight_engine).has_table("_parbaked_schema_version"):
+        from sqlmodel import Session as _Session
+
+        from parbaked.migrations import (
+            MigrationStateCorrupt as _MigrationStateCorrupt,
+            current_version as _current_version,
+        )
+
+        with _Session(_preflight_engine) as _session:
+            try:
+                _current_version(_session)
+            except _MigrationStateCorrupt as _exc:
+                error(f"schema_version corruption: {_exc}")
+                raise typer.Exit(1) from _exc
     # Verbosity propagation (#387, fix for the #384 regression):
     # ``parbaked --quiet dev`` muted the parbaked CLI's own ``info()``
     # helpers in v1.3.1a2 but didn't reach the long-running uvicorn

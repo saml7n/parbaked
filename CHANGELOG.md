@@ -11,11 +11,47 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Added
 
+- **#848 / #849 / #850 — `current_version` is now a public helper from
+  `parbaked.migrations`.** The #807 corruption-detecting probe
+  (multi-row / future-version / unknown-version) used to live as a
+  private `_current_version` in the migrations runner; consumers had
+  no way to share the same loud-failure semantics
+  `apply_migrations` enforces. Now re-exported as
+  `parbaked.migrations.current_version` (raises
+  `MigrationStateCorrupt` on the same three shapes) so every surface
+  that reads `_parbaked_schema_version` can use the same helper.
+
 ### Changed
+
+- **`parbaked status` (CLI + MCP) routes the schema-version read
+  through `current_version`** (#848 + #849). Pre-fix, both surfaces
+  used a raw `session.exec(select(SchemaVersion)).first()` lookup
+  that silently accepted multi-row corruption (returning
+  `state: applied, up_to_date: true`) AND reported future-version
+  corruption as a routine `state: applied, up_to_date: false`
+  (suggesting the agent should `parbaked admin migrate`, which
+  would then refuse with the corruption envelope — two commands
+  disagreeing on the same DB state). Status now surfaces
+  `state: corrupt` + the `MigrationStateCorrupt` error message
+  directly, giving agents a single source of truth.
 
 ### Security
 
 ### Fixed
+
+- **#850 STABLE-BLOCKER — `parbaked dev` pre-flights schema-version
+  corruption before spawning uvicorn.** Pre-fix, a corrupt
+  `_parbaked_schema_version` (multi-row, future-version,
+  unknown-version) made `create_app()` raise
+  `MigrationStateCorrupt` inside the uvicorn child, where no
+  envelope wrap existed — the exception propagated up through
+  uvicorn + asyncio as a ~50-line Python traceback to stderr on
+  every boot. Regression of parbaked's no-raw-tracebacks contract
+  (#538 family) on the most-used verb. Sibling-family completion
+  of #807. The fix mirrors #745's `_open_engine` pre-flight
+  pattern: probe `current_version` in the parent CLI process, and
+  exit with the friendly `✗ schema_version corruption: …` line +
+  exit 1 before uvicorn ever starts.
 
 ## [1.4.0a28] — 2026-05-24
 
