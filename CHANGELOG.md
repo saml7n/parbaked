@@ -14,6 +14,25 @@ promises a CHANGELOG migration recipe for every breaking change.
 ### Changed
 
 ### Security
+
+### Fixed
+
+## [1.4.0a28] — 2026-05-24
+
+Twenty-eighth alpha — Sam's "fix all before stable" directive (11:00 BST) cleared all 4 PM-defer queue items:
+
+- **#807 STABLE-BLOCKER** — `_current_version` fails loudly on corrupt `_parbaked_schema_version` state (was missed from a27's #805+#808 bundle).
+- **#840 STABLE-BLOCKER** — `parbaked eject` schema.sql includes UNIQUE indexes; round-trip uniqueness contract restored.
+- **#841 SECURITY** — MCP `tool_users_issue_reset` mirrors #790 default-omit URL pattern.
+- **#842 STABLE-BLOCKER** — `_redact_password_inputs` walks dict/list inputs recursively (bypass of #815 via Pydantic `missing`-type 422 closed).
+
+After this lands, TESTER fires FULL 11-phase suite again. If clean → Sam's call to cut v1.4.0 stable.
+
+### Added
+
+### Changed
+
+### Security
 - **#842 STABLE-BLOCKER — `_redact_password_inputs` walks nested
   dict/list `input` values recursively.** Pre-fix, the #815 fix only
   redacted when `loc[-1]` matched a password field name. Pydantic's
