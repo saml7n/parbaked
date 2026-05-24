@@ -223,6 +223,115 @@ def test_multistage_dockerfile_uses_uv_image_and_lockfile(tmp_path: Path) -> Non
     assert "uv pip install --system --no-cache --frozen" not in body
 
 
+# -------------------- #803: generated Dockerfile runs as non-root ----------
+
+
+def test_generated_dockerfile_has_user_step(tmp_path: Path) -> None:
+    """#803 SECURITY/MED: the generated single-stage Dockerfile MUST end
+    with a ``USER parbaked`` step so the runtime container does not run
+    as root. The uv base image defaults to uid 0 — without an explicit
+    USER switch, every parbaked deploy ran with elevated privileges and
+    a container-level RCE would land in a root shell."""
+    cfg = ParbakedConfig(app_name="testapp")
+    dockerfile, _ = generate(tmp_path / "build", cfg)
+    body = dockerfile.read_text()
+    assert "USER parbaked" in body, (
+        f"USER parbaked missing from generated Dockerfile:\n{body}"
+    )
+    # USER must come BEFORE the CMD line — otherwise the switch never
+    # applies to the running process.
+    user_idx = body.index("USER parbaked")
+    cmd_idx = body.index("CMD ")
+    assert user_idx < cmd_idx, (
+        "USER parbaked must precede CMD so the runtime drops privileges"
+    )
+
+
+def test_generated_dockerfile_creates_non_root_user(tmp_path: Path) -> None:
+    """#803 SECURITY/MED: the generated Dockerfile MUST create the
+    ``parbaked`` user (uid 1000) before the ``USER parbaked`` switch.
+    Without a ``useradd``/``adduser`` step the USER directive would fail
+    at build time on the Debian-based uv base image (no such user)."""
+    cfg = ParbakedConfig(app_name="testapp")
+    dockerfile, _ = generate(tmp_path / "build", cfg)
+    body = dockerfile.read_text()
+    assert "useradd" in body, (
+        f"useradd missing — USER parbaked would fail without an "
+        f"existing user:\n{body}"
+    )
+    # Pin the uid so the volume-mounted /data path has stable ownership
+    # across container restarts (fly volumes survive recreates).
+    assert "-u 1000" in body, (
+        "uid 1000 must be pinned so fly volume ownership is stable"
+    )
+    # useradd MUST come before the USER switch — order matters in Docker.
+    useradd_idx = body.index("useradd")
+    user_idx = body.index("USER parbaked")
+    assert useradd_idx < user_idx, (
+        "useradd must precede USER parbaked"
+    )
+
+
+def test_generated_dockerfile_chowns_workdir(tmp_path: Path) -> None:
+    """#803 SECURITY/MED: the WORKDIR (``/app``) and the SQLite mount
+    point (``/data``) MUST be chown'd to ``parbaked:parbaked`` so the
+    non-root runtime user can write its database and any logs there.
+    Without the chown, the process boot crashes on the first SQLite
+    write attempt with EACCES."""
+    cfg = ParbakedConfig(app_name="testapp")
+    dockerfile, _ = generate(tmp_path / "build", cfg)
+    body = dockerfile.read_text()
+    assert "chown" in body, (
+        f"chown missing — workdir would remain root-owned:\n{body}"
+    )
+    assert "parbaked:parbaked" in body, (
+        "chown must target parbaked:parbaked so uid 1000 can write"
+    )
+    # Both /app (workdir) and /data (sqlite volume) must end up writable
+    # by the runtime user.
+    assert "/app" in body
+    assert "/data" in body
+
+
+def test_multistage_dockerfile_has_user_step() -> None:
+    """#803 SECURITY/MED companion to the single-stage test: the
+    multistage (frontend) Dockerfile runtime stage MUST drop to
+    ``USER parbaked`` before CMD, and create the user + chown the
+    workdir first. Same uv base image, same root-by-default footgun."""
+    from parbaked.cli.deploy_gen import _render_multistage_dockerfile
+    from parbaked.config import FrontendConfig
+
+    cfg = ParbakedConfig(
+        app_name="testapp",
+        frontend=FrontendConfig(
+            source_dir="web",
+            build_command="npm ci && npm run build",
+            dist_subpath="dist",
+        ),
+    )
+    body = _render_multistage_dockerfile(cfg)
+    assert "USER parbaked" in body, (
+        f"USER parbaked missing from multistage Dockerfile:\n{body}"
+    )
+    assert "useradd" in body, (
+        "useradd missing from multistage runtime stage"
+    )
+    assert "-u 1000" in body, (
+        "uid 1000 must be pinned in multistage runtime stage"
+    )
+    assert "chown" in body and "parbaked:parbaked" in body, (
+        "multistage runtime stage must chown workdir to parbaked"
+    )
+    # Order: useradd → chown → USER → CMD. The frontend COPY --from
+    # must also land under parbaked ownership.
+    useradd_idx = body.index("useradd")
+    user_idx = body.index("USER parbaked")
+    cmd_idx = body.index("CMD ")
+    assert useradd_idx < user_idx < cmd_idx, (
+        f"useradd → USER → CMD ordering broken:\n{body}"
+    )
+
+
 def test_multistage_dockerfile_passes_no_proxy_headers() -> None:
     """#722 companion to the single-stage test: the multistage (frontend)
     Dockerfile CMD also passes ``--no-proxy-headers`` so the deploy is

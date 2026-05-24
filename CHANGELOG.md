@@ -77,6 +77,12 @@ promises a CHANGELOG migration recipe for every breaking change.
   source of truth, no module mutation. Same architectural-lift
   shape as #755 Lifts 1-4 + #789 Lift 5. Found via Sam's pre-
   stable ChatGPT review pass.
+- **#803 MED — generated Dockerfile runs as non-root.** Pre-fix, the
+  uv base image default uid was 0 (root), so containerized parbaked
+  apps ran with elevated privileges. Now: every generated Dockerfile
+  (single-stage + multistage) adds `useradd -u 1000 parbaked` +
+  `USER parbaked` + `chown parbaked:parbaked` on the workdir. Found
+  via Phase 2I subagent on a26.
 
 ### Fixed
 - **#808 MED — concurrent `parbaked admin migrate --json` returns the
