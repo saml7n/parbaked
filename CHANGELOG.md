@@ -13,6 +13,15 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Changed
 
+- **#760 — `mcp/server.py` split into per-tool files under
+  `mcp/tools/`.** Pre-split, the file was 3,089 LOC with ~218 issue
+  references, holding all 20 MCP tools in one module. Post-split,
+  `server.py` is a ~200-LOC registration shell, `_shared.py` (from
+  Lift 2) holds the cross-tool helpers, and each tool family lives
+  in its own file under `mcp/tools/`. Pure layout refactor — no
+  behaviour change. `from parbaked.mcp.server import tool_*` still
+  works for source-compat. Enables per-tool test splits + makes the
+  per-fix × cross-tool review-velocity collapse the tester flagged.
 - **#755 Lift 3 — shared `_token_mint()` / `_token_verify()` helpers
   extracted into `parbaked/auth/_tokens_core.py`.** All 7 token types
   (session JWT, approval, verify-signup, admin-session, admin-signin,

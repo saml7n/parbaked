@@ -37,6 +37,41 @@ from parbaked.config import ParbakedConfig
 from parbaked.exceptions import ParbakedConfigError
 
 
+def no_such_table_response(exc: Exception) -> dict[str, Any] | None:
+    """If ``exc`` is the SQLAlchemy "no such table" we'd see in a
+    fresh-project-before-migrate state, return a friendly MCP error
+    envelope; otherwise return ``None`` so the caller re-raises.
+
+    Mirrors the CLI's ``cli/users.py::_translate_no_such_table`` so an
+    agent that just ran ``tool_scaffold`` and immediately tries to
+    ``users_approve`` / ``users_reject`` / ``users_issue_reset`` /
+    ``admin_signin`` gets the same one-line "run `parbaked dev` once"
+    hint instead of a raw 60-line SQLAlchemy traceback (#526).
+
+    Lifted into this neutral module by the #760 per-tool split so the
+    users + admin tool files don't have to either duplicate the helper
+    or pull it via ``parbaked.mcp.server`` (which would re-introduce
+    the cross-tool import coupling the split is breaking). Same family
+    as :func:`load_config` and :func:`with_config_error_envelope`
+    above — single source of truth for an MCP-side translation that
+    multiple tool files need.
+
+    Keeping the helper MCP-local rather than reusing the CLI's
+    ``_translate_no_such_table`` because the CLI helper raises
+    ``typer.Exit`` and prints — neither is appropriate over the MCP
+    JSON-RPC channel.
+    """
+    if "no such table" not in str(exc).lower():
+        return None
+    return {
+        "ok": False,
+        "error": (
+            "required parbaked table not initialized — run `parbaked dev` "
+            "once to apply migrations."
+        ),
+    }
+
+
 def load_config() -> ParbakedConfig:
     """Load ``ParbakedConfig`` for an MCP tool call.
 
