@@ -208,10 +208,48 @@ _PASSWORD_FIELD_NAMES: frozenset[str] = frozenset({
 _REDACTED_PLACEHOLDER: str = "<redacted>"
 
 
+def _redact_password_in_value(value: Any) -> Any:
+    """Recursively walk a JSON-able value and redact any password-field
+    key (#842).
+
+    Used by :func:`_redact_password_inputs` to scrub ``input`` payloads
+    that aren't a bare scalar — for example pydantic's ``missing``-type
+    422 errors emit the *whole parent dict* as ``input`` (the missing
+    field's name lives in ``loc[-1]`` instead), so the #815 leaf-name
+    check sees ``loc[-1] = "name"`` and never redacts, while the parent
+    dict still contains the cleartext ``"password": "..."``. This walker
+    catches password keys at any depth in dicts or nested lists/dicts.
+
+    Single source of truth for "scrub passwords from anywhere in this
+    value": dict keys matching :data:`_PASSWORD_FIELD_NAMES` get their
+    value replaced with the redacted placeholder; everything else
+    (other dict entries, list elements, scalars) recurses or passes
+    through verbatim.
+
+    Cheap no-op for scalars (the common case) — the cost is paid only
+    when ``input`` is a dict/list, which is itself only the
+    ``missing``-type / bulk-endpoint shape.
+    """
+    if isinstance(value, dict):
+        return {
+            k: (
+                _REDACTED_PLACEHOLDER
+                if isinstance(k, str) and k in _PASSWORD_FIELD_NAMES
+                else _redact_password_in_value(v)
+            )
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_password_in_value(item) for item in value]
+    return value
+
+
 def _redact_password_inputs(errors: list[Any]) -> list[Any]:
     """Walk a ``RequestValidationError.errors()`` payload and replace
     the ``input`` value with ``"<redacted>"`` for any entry whose
-    trailing ``loc`` segment names a password field (#815).
+    trailing ``loc`` segment names a password field (#815), AND
+    recursively scrub any password-named key inside the ``input``
+    payload itself (#842).
 
     Operates on the jsonable-encoded shape (list of dicts with ``loc``
     / ``msg`` / ``type`` / ``input`` / ``ctx`` keys). Non-dict entries
@@ -220,6 +258,29 @@ def _redact_password_inputs(errors: list[Any]) -> list[Any]:
     shape change, we'd rather echo the bad value than crash the
     handler mid-response. The 500 that would replace the 422 would be
     a strictly worse failure mode.
+
+    Two passes, both keyed on the SAME field-name allowlist
+    (:data:`_PASSWORD_FIELD_NAMES`) so consumers only have one place
+    to extend:
+
+    1. **Leaf-name pass** (#815, original): if ``loc[-1]`` names a
+       password field, the entire ``input`` is replaced with the
+       redacted placeholder. Covers ``string_too_short`` /
+       ``string_too_long`` / ``string_pattern_mismatch`` on the
+       password field — pydantic sets ``loc[-1] = "password"`` and
+       echoes the cleartext value as ``input``.
+
+    2. **Recursive walk pass** (#842): every error's ``input`` value
+       is walked via :func:`_redact_password_in_value`, replacing any
+       nested ``password`` (or sibling-named) key's value with the
+       redacted placeholder. Closes the ``missing``-type bypass:
+       when the request body is missing a required field (e.g.
+       ``name`` on signup), pydantic sets ``loc[-1]`` to the missing
+       field's NAME and emits the entire parent dict — which still
+       contains the cleartext ``password`` key — as ``input``. The
+       leaf-name check never fires (loc[-1] is ``"name"``, not
+       ``"password"``); the recursive walk catches it. Also covers
+       bulk endpoints where ``input`` is a list of dicts.
 
     Only the ``input`` key is rewritten. ``msg`` / ``type`` / ``loc`` /
     ``ctx`` are preserved verbatim so the user still sees *what* failed
@@ -248,6 +309,14 @@ def _redact_password_inputs(errors: list[Any]) -> list[Any]:
             # and a future pydantic version that started shipping
             # ``input=None`` would otherwise silently bypass the gate.
             entry["input"] = _REDACTED_PLACEHOLDER
+            continue
+        # #842 recursive pass: the leaf-name check didn't fire, but
+        # the input itself may be a dict/list containing a password
+        # key (pydantic ``missing``-type errors echo the whole parent
+        # dict; bulk endpoints echo a list of dicts). Walk and scrub.
+        # Cheap no-op for scalar inputs.
+        if "input" in entry:
+            entry["input"] = _redact_password_in_value(entry["input"])
     return errors
 
 

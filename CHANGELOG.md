@@ -14,6 +14,17 @@ promises a CHANGELOG migration recipe for every breaking change.
 ### Changed
 
 ### Security
+- **#842 STABLE-BLOCKER — `_redact_password_inputs` walks nested
+  dict/list `input` values recursively.** Pre-fix, the #815 fix only
+  redacted when `loc[-1]` matched a password field name. Pydantic's
+  `missing`-type 422 errors set `loc[-1]` to the missing field's name
+  (NOT a password) but emit the entire parent dict as `input` — which
+  contained the cleartext password and got leaked verbatim to the
+  client. Now the redactor ALWAYS applies `_redact_password_in_value`
+  to every error's `input`, recursively scrubbing any key named
+  `password` / `password_confirmation` / `new_password` /
+  `current_password` from dicts and lists at any depth. Sibling-family
+  completion of #815. Found via Phase 4B subagent on a27.
 
 ### Fixed
 

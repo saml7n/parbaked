@@ -351,3 +351,206 @@ def test_redact_password_inputs_passes_through_malformed_payloads() -> None:
     assert redacted[2]["loc"] == "string-loc"
     assert redacted[3]["loc"] == []
     assert redacted[4]["input"] == _REDACTED_PLACEHOLDER
+
+
+# ---------------------------------------------------------------------------
+# #842 — bypass of #815: pydantic ``missing``-type 422s emit the WHOLE
+# parent dict as ``input``, so ``loc[-1]`` names the missing field (NOT
+# a password), and the #815 leaf-name check never fires. The parent
+# dict still contains the cleartext password. Fix: recursive walk over
+# every error's ``input`` value, scrubbing any password-named key at
+# any depth.
+# ---------------------------------------------------------------------------
+
+
+def test_missing_field_422_does_not_leak_password_in_parent_dict(client) -> None:
+    """Headline #842 repro: POST signup with ``name`` MISSING and a
+    password present → 422 → response body must NOT contain the
+    cleartext password anywhere.
+
+    Pre-fix: pydantic emits one entry per missing field, each with
+    ``loc = ["body", "name"]`` and ``input`` = the whole parent dict
+    ``{"email": "...", "password": "<cleartext>"}``. #815's leaf-name
+    check sees ``loc[-1] = "name"`` and skips redaction; the cleartext
+    password leaks verbatim into ``detail[0].input.password``.
+
+    Post-fix: the recursive walk in :func:`_redact_password_inputs`
+    sees the nested ``password`` key inside ``input`` and replaces
+    its value with the redacted placeholder. The cleartext never
+    leaves the server.
+    """
+    secret = "literal-cleartext-XYZ-842"  # distinctive — easy to grep
+    r = client.post(
+        "/auth/signup",
+        json={"email": "a@example.com", "password": secret},  # name missing
+    )
+    assert r.status_code == 422, r.text
+    # The cleartext password MUST NOT appear anywhere in the response.
+    # This is the only assertion that matters for the security gate —
+    # browser DevTools / Sentry / LogRocket capture the response body
+    # as a single blob, so any stray echo anywhere is a leak.
+    assert secret not in r.text, r.text
+
+
+def test_missing_field_422_other_fields_in_parent_dict_preserved(client) -> None:
+    """The recursive scrub is field-name-keyed: ``email`` (and any
+    other non-secret field) in the same parent dict stays visible so
+    the user can still see the input shape that triggered the missing-
+    field error. Only password-typed keys are redacted.
+    """
+    r = client.post(
+        "/auth/signup",
+        json={
+            "email": "visible@example.com",
+            "password": "some-cleartext-842",
+        },  # name missing
+    )
+    assert r.status_code == 422, r.text
+    detail = r.json()["detail"]
+    # Find the ``missing``-type entry for ``name`` — its input is the
+    # parent dict.
+    missing_entries = [e for e in detail if e.get("type") == "missing"]
+    assert missing_entries, detail
+    for entry in missing_entries:
+        inp = entry.get("input")
+        if not isinstance(inp, dict):
+            continue  # belt-and-braces; pydantic shape may differ
+        # email stays visible
+        assert inp.get("email") == "visible@example.com", inp
+        # password is redacted, not the cleartext
+        if "password" in inp:
+            assert inp["password"] == _REDACTED_PLACEHOLDER, inp
+
+
+def test_nested_password_in_input_dict_redacted() -> None:
+    """Direct unit test: an error entry whose ``input`` is a nested
+    dict containing a password key (e.g. ``{"creds": {"password":
+    "x"}}``) gets the nested ``password`` value redacted by the
+    recursive walk. Pin the depth-N case so a future flattening
+    refactor of :func:`_redact_password_in_value` can't silently
+    regress it.
+    """
+    from parbaked.auth.validators import _redact_password_inputs
+
+    secret = "deep-cleartext-pw"
+    errors = [
+        {
+            "loc": ["body", "creds"],  # loc[-1] is NOT a password name
+            "msg": "Field required",
+            "type": "missing",
+            "input": {
+                "user": "alice",
+                "creds": {
+                    "username": "alice",
+                    "password": secret,  # buried two levels deep
+                },
+            },
+        }
+    ]
+    redacted = _redact_password_inputs(errors)
+    inp = redacted[0]["input"]
+    # Cleartext gone everywhere.
+    assert secret not in str(inp), inp
+    # Non-secret siblings preserved.
+    assert inp["user"] == "alice"
+    assert inp["creds"]["username"] == "alice"
+    # Nested password redacted.
+    assert inp["creds"]["password"] == _REDACTED_PLACEHOLDER
+
+
+def test_list_of_inputs_with_password_dicts_redacted() -> None:
+    """Bulk-endpoint shape: ``input`` is a list of dicts (each a
+    record being created/updated). Every dict's ``password`` key gets
+    redacted, list ordering preserved, non-password fields untouched.
+    """
+    from parbaked.auth.validators import _redact_password_inputs
+
+    secret_a = "list-secret-A"
+    secret_b = "list-secret-B"
+    errors = [
+        {
+            "loc": ["body", 1, "name"],  # loc[-1] is "name", not a pw field
+            "msg": "Field required",
+            "type": "missing",
+            "input": [
+                {"email": "a@example.com", "password": secret_a},
+                {"email": "b@example.com", "password": secret_b},
+            ],
+        }
+    ]
+    redacted = _redact_password_inputs(errors)
+    inp = redacted[0]["input"]
+    assert isinstance(inp, list)
+    assert len(inp) == 2
+    # No cleartext anywhere.
+    assert secret_a not in str(inp), inp
+    assert secret_b not in str(inp), inp
+    # Email visible, password redacted, ordering preserved.
+    assert inp[0]["email"] == "a@example.com"
+    assert inp[0]["password"] == _REDACTED_PLACEHOLDER
+    assert inp[1]["email"] == "b@example.com"
+    assert inp[1]["password"] == _REDACTED_PLACEHOLDER
+
+
+def test_recursive_redact_covers_full_field_name_allowlist() -> None:
+    """The recursive walker shares :data:`_PASSWORD_FIELD_NAMES` with
+    the leaf-name pass, so every name in the allowlist
+    (``password`` / ``password_confirmation`` / ``new_password`` /
+    ``current_password`` / ``confirm``) gets scrubbed at any depth.
+    Pin this so a future split into two allowlists can't drift.
+    """
+    from parbaked.auth.validators import (
+        _PASSWORD_FIELD_NAMES,
+        _redact_password_in_value,
+    )
+
+    secret = "field-name-coverage-secret"
+    payload = {name: secret for name in _PASSWORD_FIELD_NAMES}
+    payload["email"] = "preserved@example.com"
+    scrubbed = _redact_password_in_value(payload)
+    assert scrubbed["email"] == "preserved@example.com"
+    for name in _PASSWORD_FIELD_NAMES:
+        assert scrubbed[name] == _REDACTED_PLACEHOLDER, (name, scrubbed)
+    # No secret anywhere in the scrubbed payload.
+    assert secret not in str(scrubbed), scrubbed
+
+
+def test_recursive_redact_scalar_input_is_noop() -> None:
+    """Cheap path: scalar ``input`` values (the common case — every
+    error from a non-``missing`` validation) pass through verbatim.
+    The recursive walk allocates a new dict/list only when it has to,
+    so the hot path stays allocation-free.
+    """
+    from parbaked.auth.validators import _redact_password_in_value
+
+    assert _redact_password_in_value("hello") == "hello"
+    assert _redact_password_in_value(42) == 42
+    assert _redact_password_in_value(None) is None
+    assert _redact_password_in_value(True) is True
+    assert _redact_password_in_value(3.14) == 3.14
+
+
+def test_815_simple_case_still_redacted_alongside_842() -> None:
+    """Sanity: the original #815 leaf-name path is preserved
+    end-to-end. A too-short password (which sets ``loc[-1] = "password"``
+    and ``input`` = the cleartext string) still gets the entire input
+    replaced — NOT the recursive walk, the leaf-name pass. Pins the
+    ``continue`` after the leaf-name branch so a future refactor that
+    drops the early-out and tries to walk the string would no-op
+    instead of crashing.
+    """
+    from parbaked.auth.validators import _redact_password_inputs
+
+    secret = "8char-pw-too-short-but-not-this-test"
+    errors = [
+        {
+            "loc": ["body", "password"],
+            "msg": "String should have at least 8 characters",
+            "type": "string_too_short",
+            "input": secret,
+            "ctx": {"min_length": 8},
+        }
+    ]
+    redacted = _redact_password_inputs(errors)
+    assert redacted[0]["input"] == _REDACTED_PLACEHOLDER
+    assert secret not in str(redacted), redacted
