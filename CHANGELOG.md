@@ -53,6 +53,19 @@ promises a CHANGELOG migration recipe for every breaking change.
   warning. v1.5 will narrow the semantic to require explicit
   trusted-proxy IP allowlist. Found via Sam's pre-stable ChatGPT
   review pass.
+- **#793 STABLE-BLOCKER SECURITY-ADJACENT (Lift 6 shape) —
+  `runtime._active` module global eliminated; per-app state binds
+  on `app.state.parbaked` instead.** Pre-fix, multiple `create_app()`
+  calls in the same Python process (pytest fixtures, mounted
+  multi-tenant ASGI, hot-reload harnesses) overwrote the module
+  global. Every request handler that called `current_user` /
+  `get_session` / `session_scope` late-bound to the LAST app
+  created, not the app owning the request — cross-tenant data
+  routing primitive in any multi-app process. Now: helpers take
+  `request: Request` and read `request.app.state.parbaked`. Single
+  source of truth, no module mutation. Same architectural-lift
+  shape as #755 Lifts 1-4 + #789 Lift 5. Found via Sam's pre-
+  stable ChatGPT review pass.
 
 ### Fixed
 - **#808 MED — concurrent `parbaked admin migrate --json` returns the
