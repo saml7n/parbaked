@@ -90,8 +90,10 @@ def test_multistage_dockerfile_when_build_command_set(tmp_path: Path) -> None:
     assert "FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim" in body
     # The build command is substituted in
     assert "npm ci && npm run build" in body
-    # Dist subpath copy lands at source_dir/dist_subpath
-    assert "COPY --from=frontend /build/dist ./web/dist" in body
+    # Dist subpath copy lands at source_dir/dist_subpath. ``--chown`` is
+    # required so the non-root runtime user (#803) can read the built
+    # assets without a separate chown step.
+    assert "COPY --from=frontend --chown=parbaked:parbaked /build/dist ./web/dist" in body
     # Runtime CMD invokes the kernel runtime through the venv uvicorn
     # (uv sync installs into .venv, not the system interpreter)
     assert "parbaked.runtime:create_app" in body
@@ -114,7 +116,7 @@ def test_multistage_honours_custom_build_image_and_dist(tmp_path: Path) -> None:
     body = dockerfile.read_text()
     assert "FROM oven/bun:1 AS frontend" in body
     assert "bun install && bun run build" in body
-    assert "COPY --from=frontend /build/out ./webapp/out" in body
+    assert "COPY --from=frontend --chown=parbaked:parbaked /build/out ./webapp/out" in body
 
 
 # -------------------- runtime mount --------------------

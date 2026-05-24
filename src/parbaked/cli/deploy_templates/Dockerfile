@@ -13,7 +13,20 @@ WORKDIR /app
 COPY pyproject.toml uv.lock* ./
 RUN uv sync --frozen --no-cache
 
-COPY . .
+# #803 SECURITY/MED: create a non-root user (uid 1000) and switch to it
+# before CMD. The uv base image defaults to uid 0 (root), so without
+# this every parbaked container ran with elevated privileges — defence
+# in depth against a runtime RCE (a container break-out would land as
+# root). ``useradd -u 1000`` pins the uid so the fly volume mounted at
+# ``/data`` (see fly.toml ``[[mounts]]``) is writable by the runtime
+# user once parbaked chowns it at startup.
+RUN useradd -u 1000 -ms /bin/bash parbaked \
+    && mkdir -p /data \
+    && chown -R parbaked:parbaked /app /data
+
+COPY --chown=parbaked:parbaked . .
+
+USER parbaked
 
 ENV PORT=8000
 EXPOSE 8000
