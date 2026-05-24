@@ -1434,3 +1434,220 @@ def test_eject_with_valid_output_works(tmp_path: Path) -> None:
     )
     assert result.exit_code == 0, result.output
     assert (tmp_path / "normal-export" / "MANIFEST.md").exists()
+
+
+# -------------------- schema.sql index round-trip (#840) --------------------
+
+
+def test_eject_schema_sql_includes_users_email_unique_index(
+    tmp_path: Path,
+) -> None:
+    """#840: ``schema.sql`` (and both per-dialect siblings) must contain
+    the ``ix_users_email`` UNIQUE index DDL.
+
+    Pre-fix the eject schema described table columns but omitted every
+    ``CREATE INDEX``. A consumer restoring from the ejected
+    ``schema.sql`` + CSVs got a database WITHOUT email uniqueness —
+    duplicate-email user inserts silently succeeded, breaking the auth
+    model invariant (``Field(email, unique=True, index=True)``).
+    """
+    config = _seed_db(tmp_path)
+    out = eject(tmp_path / "export", config=config)
+
+    for schema_file in ("schema.sql", "schema.sqlite.sql", "schema.postgres.sql"):
+        body = (out / schema_file).read_text()
+        # Looking for the index by name + UNIQUE so a future rename
+        # (or accidental downgrade to a non-unique index) fails this
+        # test loudly.
+        assert "ix_users_email" in body, (
+            f"{schema_file} must contain ix_users_email DDL (#840). "
+            f"Got:\n{body}"
+        )
+        # Case-insensitive check for "UNIQUE" — Postgres / SQLite emit
+        # ``CREATE UNIQUE INDEX`` (uppercase) but pin the contract not
+        # the capitalisation.
+        index_line = next(
+            (line for line in body.splitlines() if "ix_users_email" in line),
+            None,
+        )
+        assert index_line is not None and "UNIQUE" in index_line.upper(), (
+            f"{schema_file}'s ix_users_email index must be UNIQUE (#840). "
+            f"Got line: {index_line!r}"
+        )
+
+
+def test_eject_schema_round_trip_preserves_uniqueness_constraint(
+    tmp_path: Path,
+) -> None:
+    """#840 headline acceptance: restore the ejected ``schema.sqlite.sql``
+    into a fresh SQLite DB and verify the auth-model email-uniqueness
+    invariant survives the round-trip.
+
+    Pre-fix the second insert succeeded — the schema rebuilt the table
+    columns but not the ``ix_users_email`` UNIQUE index, so duplicate
+    emails landed silently. Post-fix the second insert raises
+    ``sqlite3.IntegrityError``, which is exactly the same shape the
+    live parbaked DB would have produced.
+    """
+    import sqlite3
+
+    config = _seed_db(tmp_path)
+    out = eject(tmp_path / "export", config=config)
+    ddl = (out / "schema.sqlite.sql").read_text()
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.executescript(ddl)
+        # First insert — baseline.
+        conn.execute(
+            "INSERT INTO users (id, email, name, password_hash, status, "
+            "created_at, email_change_nonce, approval_decision_nonce) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "a" * 32,
+                "alice@example.com",
+                "Alice",
+                "hash",
+                "active",
+                "2026-01-01T00:00:00",
+                "",
+                "",
+            ),
+        )
+        # Second insert with the same email — the UNIQUE index must
+        # reject it.
+        with pytest.raises(sqlite3.IntegrityError) as excinfo:
+            conn.execute(
+                "INSERT INTO users (id, email, name, password_hash, status, "
+                "created_at, email_change_nonce, approval_decision_nonce) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "b" * 32,
+                    "alice@example.com",
+                    "Alice 2",
+                    "hash",
+                    "active",
+                    "2026-01-01T00:00:00",
+                    "",
+                    "",
+                ),
+            )
+        assert "UNIQUE" in str(excinfo.value).upper(), (
+            f"expected a UNIQUE constraint failure on the duplicate "
+            f"email insert; got: {excinfo.value!r}"
+        )
+    finally:
+        conn.close()
+
+
+def test_eject_schema_includes_all_table_indexes(tmp_path: Path) -> None:
+    """#840 invariant: every ``CREATE INDEX`` in the live SQLite DB
+    whose columns survive in the eject CREATE TABLE must appear in
+    ``schema.sqlite.sql``. Bound to the live DB itself so a future
+    migration that adds another index (e.g. another partial index on
+    ``_parbaked_jobs``) can't silently slip past the round-trip.
+
+    Orphan-column indexes (the legacy ``ix_users_google_sub`` on a
+    column removed in v1.2) are deliberately excluded — see
+    ``_live_sqlite_indexes`` docstring for why. The test mirrors the
+    same filter so the assertion targets indexes that should make it
+    through.
+    """
+    import sqlite3
+
+    config = _seed_db(tmp_path)
+    out = eject(tmp_path / "export", config=config)
+    schema = (out / "schema.sqlite.sql").read_text()
+
+    # The live DB the seed produced.
+    db_url = config.database_url
+    assert db_url.startswith("sqlite:///"), db_url
+    db_path = db_url[len("sqlite:///"):]
+
+    con = sqlite3.connect(db_path)
+    try:
+        # Build {table_name: {column names emitted in the schema}} —
+        # the schema body is the source of truth for what columns
+        # the restore will have.
+        import re as _re
+
+        emitted_tables: dict[str, set[str]] = {}
+        for table_match in _re.finditer(
+            r"CREATE TABLE (\w+) \(([^;]+)\);",
+            schema,
+            flags=_re.DOTALL,
+        ):
+            tname = table_match.group(1)
+            body = table_match.group(2)
+            cols = set()
+            for line in body.splitlines():
+                line = line.strip().rstrip(",")
+                if not line or line.upper().startswith(
+                    ("PRIMARY KEY", "CONSTRAINT", "CHECK", "UNIQUE", "FOREIGN")
+                ):
+                    continue
+                first_token = line.split()[0] if line.split() else ""
+                if first_token and first_token.isidentifier():
+                    cols.add(first_token)
+            emitted_tables[tname] = cols
+
+        live_indexes_to_check: list[tuple[str, str, str]] = []
+        for tbl_name, idx_name, sql in con.execute(
+            "SELECT tbl_name, name, sql FROM sqlite_master "
+            "WHERE type = 'index' AND sql IS NOT NULL"
+        ):
+            if tbl_name not in emitted_tables:
+                continue
+            # Mirror the orphan-column filter in ``_live_sqlite_indexes``:
+            # only check indexes whose columns are all present in the
+            # emitted CREATE TABLE.
+            ix_cols = {
+                row[2] for row in con.execute(f"PRAGMA index_info({idx_name!r})")
+            }
+            if not ix_cols.issubset(emitted_tables[tbl_name]):
+                continue
+            live_indexes_to_check.append((tbl_name, idx_name, sql))
+
+        # The seed DB at minimum has ``ix_users_email`` — guard
+        # against a silent regression where the filter eats everything.
+        assert any(
+            idx == "ix_users_email" for _t, idx, _s in live_indexes_to_check
+        ), "test fixture must include ix_users_email in the live DB"
+
+        for tbl_name, idx_name, _sql in live_indexes_to_check:
+            assert idx_name in schema, (
+                f"schema.sqlite.sql is missing index {idx_name!r} on "
+                f"table {tbl_name!r} that exists in the live DB (#840). "
+                f"Schema:\n{schema}"
+            )
+    finally:
+        con.close()
+
+
+def test_eject_schema_postgres_includes_metadata_indexes(tmp_path: Path) -> None:
+    """#840: the Postgres-dialect schema emits a ``CREATE [UNIQUE]
+    INDEX`` for every SQLModel-metadata declared index. The headline
+    case is ``ix_users_email`` — declared via ``Field(unique=True,
+    index=True)`` on the ``User`` model. SQLite-specific clauses
+    (``COLLATE NOCASE``, partial-index ``WHERE``) deliberately do not
+    leak into the Postgres file; the SQLite renderer captures those
+    verbatim from ``sqlite_master``.
+    """
+    config = _seed_db(tmp_path)
+    out = eject(tmp_path / "export", config=config)
+    pg = (out / "schema.postgres.sql").read_text()
+
+    assert "CREATE UNIQUE INDEX ix_users_email" in pg, (
+        f"schema.postgres.sql must declare ix_users_email as UNIQUE "
+        f"(#840). Got:\n{pg}"
+    )
+    # The Postgres rendering of a metadata-only index doesn't carry
+    # the SQLite ``COLLATE NOCASE`` clause — that's a per-dialect
+    # decision baked into _live_sqlite_indexes vs _metadata_indexes_for.
+    pg_email_line = next(
+        line for line in pg.splitlines() if "ix_users_email" in line
+    )
+    assert "COLLATE NOCASE" not in pg_email_line, (
+        f"Postgres dialect must not carry SQLite-specific COLLATE NOCASE: "
+        f"{pg_email_line!r}"
+    )

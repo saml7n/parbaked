@@ -18,11 +18,11 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
-from sqlalchemy import Column, MetaData, Table, inspect
+from sqlalchemy import Column, MetaData, Table, inspect, text
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.dialects.postgresql import CreateEnumType
-from sqlalchemy.schema import CreateTable
+from sqlalchemy.schema import CreateIndex, CreateTable
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from parbaked import __version__
@@ -178,6 +178,111 @@ def _consumer_tables_in_live_db(engine) -> list:
     return consumer
 
 
+def _live_sqlite_indexes(
+    engine,
+    exported_table_columns: dict[str, set[str]],
+) -> dict[str, list[tuple[str, str]]]:
+    """Return ``{table_name: [(index_name, raw_ddl), ...]}`` for every
+    user-defined index in the live SQLite DB whose columns are all
+    present in the corresponding eject CREATE TABLE.
+
+    Reads ``sqlite_master`` directly so we capture indexes the
+    SQLModel metadata can't express portably (#840) — the headline
+    cases are:
+
+    - ``ix_users_email`` with ``COLLATE NOCASE`` (the case-insensitive
+      email uniqueness that migration ``_003`` adds; not in the model
+      because expressing it as a column collation would break the
+      Postgres-dialect eject — see ``_runner._run_fresh_db_post_create_steps``).
+    - ``idx_jobs_idem_unique``, the *partial* UNIQUE index on
+      ``_parbaked_jobs(function_ref, idempotency_key) WHERE …`` from
+      migration ``_009`` — partial-index ``WHERE`` clauses aren't a
+      thing SQLAlchemy's ``create_all`` knows how to round-trip.
+
+    The raw DDL strings are what ``sqlite3 <db> < schema.sqlite.sql``
+    will execute verbatim — exact byte-for-byte round-trip of the
+    live database's index set, including UNIQUE constraints.
+
+    ``sqlite_autoindex_*`` rows have ``sql IS NULL`` (they're implicit
+    indexes SQLite synthesises for ``PRIMARY KEY`` / ``UNIQUE``
+    columns at table-create time), so they're skipped automatically —
+    re-creating the table will re-create them.
+
+    Restricted to ``exported_table_columns.keys()`` so a partial export
+    (parbaked-owned + chosen consumer tables only) doesn't dump indexes
+    on tables we aren't writing DDL for.
+
+    Indexes that reference columns missing from the emitted CREATE
+    TABLE are skipped with a warning. The canonical example is
+    ``ix_users_google_sub`` on a v1.2+ DB: migration ``_001`` added
+    ``google_sub VARCHAR`` (since reverted in v1.2 — see
+    ``migrations/_001_v08_columns.py``) and the index never got
+    dropped, so a live DB still carries it on a table whose model no
+    longer declares the column. Emitting the index verbatim would
+    raise ``no such column: google_sub`` at restore time. The skip
+    keeps the restore loadable; the orphan index is migration-side
+    cleanup, not an eject concern.
+
+    Only runs on SQLite engines; returns ``{}`` for Postgres / others.
+    Postgres-dialect schema files emit indexes from SQLModel metadata
+    via :func:`_metadata_indexes_for`.
+    """
+    if engine.dialect.name != "sqlite":
+        return {}
+    rows: dict[str, list[tuple[str, str]]] = {}
+    with engine.connect() as conn:
+        # ``tbl_name`` is the table the index is attached to; ``name`` is
+        # the index name; ``sql`` is the verbatim DDL SQLite parsed at
+        # CREATE INDEX time. Ordered by name for deterministic output —
+        # an eject re-run on the same DB must produce the same file.
+        result = conn.execute(text(
+            "SELECT tbl_name, name, sql FROM sqlite_master "
+            "WHERE type = 'index' AND sql IS NOT NULL "
+            "ORDER BY tbl_name, name"
+        )).all()
+        for tbl_name, index_name, sql in result:
+            if tbl_name not in exported_table_columns:
+                continue
+            # Read the index's column list via PRAGMA so we can filter
+            # out orphan-column indexes (see docstring).
+            index_cols = {
+                col_name for _seqno, _cid, col_name, *_ in conn.execute(
+                    text(f"PRAGMA index_info({index_name!r})")
+                )
+            }
+            exported_cols = exported_table_columns[tbl_name]
+            missing = index_cols - exported_cols
+            if missing:
+                logger.warning(
+                    "Skipping index %r on %r in eject schema: references "
+                    "column(s) %r not present in the exported table DDL "
+                    "(likely a migration orphan). The live DB still has "
+                    "this index; the export deliberately omits it so the "
+                    "restore loads.",
+                    index_name, tbl_name, sorted(missing),
+                )
+                continue
+            rows.setdefault(tbl_name, []).append((index_name, sql))
+    return rows
+
+
+def _metadata_indexes_for(table: Table) -> list:
+    """Return SQLAlchemy ``Index`` objects declared on ``table``'s
+    metadata, in deterministic name order.
+
+    Used by the Postgres-dialect renderer: SQLAlchemy's
+    ``CreateIndex.compile(dialect=postgresql.dialect())`` produces a
+    portable ``CREATE [UNIQUE] INDEX … ON …`` statement. Migration-
+    only indexes (the partial ``idx_jobs_idem_unique``, the SQLite-
+    specific ``COLLATE NOCASE`` on ``ix_users_email``) aren't in
+    metadata so they don't land in the Postgres file — that's the
+    right call: a partial-index ``WHERE`` clause referencing SQLite
+    syntax wouldn't load into Postgres anyway. The SQLite file
+    captures them verbatim via :func:`_live_sqlite_indexes`.
+    """
+    return sorted(table.indexes, key=lambda ix: ix.name or "")
+
+
 def _sqlite_friendly_table(table: Table) -> Table:
     """Return a copy of ``table`` with any ``Enum`` column rewritten as a
     ``VARCHAR + CHECK`` column so the SQLite-dialect DDL is watertight.
@@ -222,6 +327,16 @@ def _render_postgres_schema_sql(consumer_tables: list | None = None) -> str:
     ahead of the referencing CREATE TABLE — without this, the dump fails
     to load with ``ERROR: type "..." does not exist`` (#165).
 
+    Indexes declared in SQLModel metadata (e.g. ``ix_users_email`` from
+    ``Field(unique=True, index=True)``) are emitted as ``CREATE [UNIQUE]
+    INDEX`` statements after the relevant CREATE TABLE so a restore
+    rebuilds the same uniqueness / lookup-acceleration constraints the
+    live DB has (#840). Migration-only indexes (the partial
+    ``idx_jobs_idem_unique`` with SQLite-specific ``WHERE`` syntax, the
+    ``COLLATE NOCASE`` on ``ix_users_email``) deliberately don't land
+    in the Postgres file — those clauses wouldn't load there as-is;
+    the SQLite renderer captures them via raw ``sqlite_master`` DDL.
+
     The schema loads cleanly into Postgres with ``psql < schema.postgres.sql``.
     """
     if consumer_tables is None:
@@ -247,10 +362,16 @@ def _render_postgres_schema_sql(consumer_tables: list | None = None) -> str:
         chunks.append("")
 
     for model in _EXPORTED_TABLES:
+        table = model.__table__
         ddl = str(
-            CreateTable(model.__table__).compile(dialect=postgresql.dialect())
+            CreateTable(table).compile(dialect=postgresql.dialect())
         ).strip()
         chunks.append(_tidy_ddl(ddl) + ";")
+        for ix in _metadata_indexes_for(table):
+            ix_ddl = str(
+                CreateIndex(ix).compile(dialect=postgresql.dialect())
+            ).strip()
+            chunks.append(ix_ddl + ";")
         chunks.append("")
 
     if consumer_tables:
@@ -265,12 +386,20 @@ def _render_postgres_schema_sql(consumer_tables: list | None = None) -> str:
                 CreateTable(table).compile(dialect=postgresql.dialect())
             ).strip()
             chunks.append(_tidy_ddl(ddl) + ";")
+            for ix in _metadata_indexes_for(table):
+                ix_ddl = str(
+                    CreateIndex(ix).compile(dialect=postgresql.dialect())
+                ).strip()
+                chunks.append(ix_ddl + ";")
             chunks.append("")
 
     return "\n".join(chunks)
 
 
-def _render_sqlite_schema_sql(consumer_tables: list | None = None) -> str:
+def _render_sqlite_schema_sql(
+    consumer_tables: list | None = None,
+    live_indexes: dict[str, list[tuple[str, str]]] | None = None,
+) -> str:
     """Return SQLite-dialect DDL for parbaked-owned + consumer tables.
 
     Loads cleanly with ``sqlite3 <db> < schema.sqlite.sql``. The
@@ -278,9 +407,30 @@ def _render_sqlite_schema_sql(consumer_tables: list | None = None) -> str:
     ``VARCHAR + CHECK (status IN (...))`` — preserves the value-set
     enforcement Postgres's native ENUM gave us without requiring a
     SQLite extension.
+
+    Indexes (#840). Pre-fix the schema described table columns but
+    omitted every ``CREATE INDEX`` — including the ``ix_users_email``
+    UNIQUE index that enforces the auth-model email-uniqueness
+    invariant. A consumer restoring from ``schema.sqlite.sql`` + the
+    CSVs got a DB where duplicate-email user inserts silently
+    succeeded. Fix: when ``live_indexes`` is supplied, emit the
+    verbatim ``sqlite_master`` DDL for every user-defined index on
+    each exported table. The raw DDL preserves SQLite-specific
+    constructs the SQLModel metadata can't express portably —
+    ``COLLATE NOCASE`` on ``ix_users_email``, the partial
+    ``WHERE`` clause on ``idx_jobs_idem_unique``, and orphan
+    migration indexes — so the round-trip is byte-for-byte the
+    real DB's index set, UNIQUE constraints included.
+
+    When ``live_indexes`` is ``None`` (the back-compat shim
+    :func:`_render_schema_sql`), no CREATE INDEX block is emitted —
+    callers asking for the dialect-only DDL without engine context
+    keep the historical shape.
     """
     if consumer_tables is None:
         consumer_tables = []
+    if live_indexes is None:
+        live_indexes = {}
 
     chunks = []
     chunks.append("-- parbaked schema (SQLite dialect).")
@@ -291,6 +441,14 @@ def _render_sqlite_schema_sql(consumer_tables: list | None = None) -> str:
     )
     chunks.append("")
 
+    def _emit_indexes_for(table_name: str) -> None:
+        # Live-DB CREATE INDEX statements (#840). Verbatim from
+        # ``sqlite_master.sql`` so partial-index WHERE clauses,
+        # ``COLLATE NOCASE``, and any other SQLite-only construct
+        # round-trips exactly.
+        for _index_name, ddl in live_indexes.get(table_name, []):
+            chunks.append(ddl.rstrip(";") + ";")
+
     for model in _EXPORTED_TABLES:
         ddl = str(
             CreateTable(_sqlite_friendly_table(model.__table__)).compile(
@@ -298,6 +456,7 @@ def _render_sqlite_schema_sql(consumer_tables: list | None = None) -> str:
             )
         ).strip()
         chunks.append(_tidy_ddl(ddl) + ";")
+        _emit_indexes_for(model.__tablename__)
         chunks.append("")
 
     if consumer_tables:
@@ -314,6 +473,7 @@ def _render_sqlite_schema_sql(consumer_tables: list | None = None) -> str:
                 )
             ).strip()
             chunks.append(_tidy_ddl(ddl) + ";")
+            _emit_indexes_for(table.name)
             chunks.append("")
 
     return "\n".join(chunks)
@@ -866,8 +1026,26 @@ def eject(
     # pure-SQLite could parse it. We now write one file per dialect and
     # keep a back-compat ``schema.sql`` copy of whichever matches the
     # live engine.
+    #
+    # Walk the live DB's ``sqlite_master`` for actual index DDL (#840)
+    # — captures the COLLATE NOCASE on ``ix_users_email`` and the
+    # partial ``idx_jobs_idem_unique`` that the SQLModel metadata
+    # doesn't carry. Restricted to tables we're actually exporting,
+    # AND to indexes whose columns all appear in the emitted CREATE
+    # TABLE (so an orphan migration index like ``ix_users_google_sub``
+    # on a since-reverted column doesn't poison the restore — see
+    # ``_live_sqlite_indexes`` docstring). Ignored for non-SQLite
+    # engines (the Postgres path emits metadata indexes via
+    # ``CreateIndex``).
+    exported_table_columns: dict[str, set[str]] = {
+        m.__tablename__: {c.name for c in m.__table__.columns}
+        for m in _EXPORTED_TABLES
+    }
+    for t in consumer_tables:
+        exported_table_columns[t.name] = {c.name for c in t.columns}
+    live_indexes = _live_sqlite_indexes(engine, exported_table_columns)
     postgres_ddl = _render_postgres_schema_sql(consumer_tables)
-    sqlite_ddl = _render_sqlite_schema_sql(consumer_tables)
+    sqlite_ddl = _render_sqlite_schema_sql(consumer_tables, live_indexes=live_indexes)
     (output_dir / "schema.postgres.sql").write_text(postgres_ddl)
     (output_dir / "schema.sqlite.sql").write_text(sqlite_ddl)
     live_dialect = engine.dialect.name
