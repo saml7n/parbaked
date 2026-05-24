@@ -13,6 +13,15 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Changed
 
+- **#426 — `cli/main.py` split into per-command files.** Pre-split,
+  `main.py` was 1322 LOC holding the typer root + every command body
+  + 3 argv guards + shell-completion handlers. Post-split, `main.py`
+  is a ~80-LOC registration shell, each command lives in its own
+  `cmd_*.py`, argv guards live in `_argv_guards.py`. Pure layout
+  refactor — no behaviour change. `from parbaked.cli.main import *`
+  still resolves every prior name (re-exports). Mirrors #760's
+  successful split of `mcp/server.py`.
+
 ### Security
 
 ### Fixed
