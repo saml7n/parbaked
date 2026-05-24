@@ -14,6 +14,35 @@ promises a CHANGELOG migration recipe for every breaking change.
 ### Changed
 
 ### Security
+
+### Fixed
+
+## [1.4.0a27] — 2026-05-24
+
+Twenty-seventh alpha — bundles all stable-blockers from Sam's pre-stable ChatGPT external-review pass + the TESTER framework-expansion phases (2F–2I).
+
+**Stable-blockers + key fixes (11 issues):**
+
+- **#789 STABLE-BLOCKER HIGH (Lift 5)** — route-reservation single source of truth (`_reserved_paths.py`); closes `routes/admin/api/users.py` shadow exfil + over-block on `/admin/foo`.
+- **#793 STABLE-BLOCKER SEC-ADJACENT (Lift 6)** — `runtime._active` global eliminated; per-app state on `request.app.state.parbaked`. Closes cross-tenant routing primitive in multi-app processes.
+- **#811 STABLE-BLOCKER** — `parbaked eject` CSV canonical NULL marker; round-trip contract restored.
+- **#814 STABLE-BLOCKER** — uvicorn access log redacts JWT tokens + Bearer headers.
+- **#815 STABLE-BLOCKER** — 422 validation responses redact `password` fields.
+- **#790 MED** — admin reset-password default-omits `reset_url`; opt-in via `?include_url=true`.
+- **#794 MED-HIGH** — startup warning for `PARBAKED_TRUST_PROXY_HEADERS=true` footgun.
+- **#800 MED** — async consumer hooks warn + skip (no silent drop).
+- **#803 MED** — generated Dockerfile runs as non-root.
+- **#805 MED** — `parbaked.db` chmod 0600.
+- **#808 MED** — concurrent `admin migrate --json` envelope on lock contention.
+- **#782 STABLE-BLOCKER** — `email test` Lift 2 envelope sweep gap (last mole).
+
+The 4 architectural lifts of a25 + Lifts 5/6 in a27 mean every category of fix-site sibling family is structurally drained. After this lands, TESTER fires FULL 11-phase suite again — if clean → final stable gate.
+
+### Added
+
+### Changed
+
+### Security
 - **#805 MED — `parbaked.db` SQLite file chmod 0600.** Pre-fix, default
   umask left it world-readable (644); bcrypt hashes + emails + session
   tokens visible to any local user on shared hosts. Now: owner-only.
