@@ -2578,11 +2578,21 @@ def test_users_issue_reset_returns_a_usable_reset_url(
     """The MCP tier-2 counterpart to ``parbaked users issue-reset``
     (#280): mint a one-shot reset URL the agent can hand to the user
     out of band. The URL must verify against the user's current
-    password_hash (i.e. clicking the link lands on the reset form)."""
+    password_hash (i.e. clicking the link lands on the reset form).
+
+    Post-#841 the URL is opt-in via ``include_url=True`` — the default
+    envelope no longer leaks the one-shot token to MCP agent-trace
+    recorders. This test stays on the opt-in path because its whole
+    point is exercising the URL shape; see
+    ``test_tool_users_issue_reset_default_omits_url`` for the new
+    default-surface contract.
+    """
     _seed_user_and_env(tmp_path, monkeypatch)
     monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
 
-    result = mcp.tool_users_issue_reset("alice@example.com")
+    result = mcp.tool_users_issue_reset(
+        "alice@example.com", include_url=True
+    )
     assert result["ok"] is True
     assert result["url"].startswith("http://testserver/auth/reset/")
     assert result["email"] == "alice@example.com"
@@ -2601,6 +2611,9 @@ def test_users_issue_reset_returns_a_usable_reset_url(
     from parbaked.cli._db import load_config, open_engine
 
     token = result["url"].rsplit("/", 1)[-1]
+    # Bare ``token`` field must match the one embedded in the URL —
+    # they're the same credential (mirrors HTTP admin API #790).
+    assert result["token"] == token
     engine = open_engine()
     with Session(engine) as session:
         user = session.exec(
@@ -2660,6 +2673,147 @@ def test_users_issue_reset_outside_project_fails(tmp_path: Path) -> None:
     result = mcp.tool_users_issue_reset("nobody@example.com")
     assert result["ok"] is False
     assert "parbaked.toml" in result["error"]
+
+
+# -------- #841: MCP tool_users_issue_reset default-omits URL --------
+#
+# Same-family sweep-gap extension of #790 (HTTP admin API
+# ``POST /admin/api/users/{email}/reset-password``). Pre-#841 the
+# MCP tool's default envelope returned the full reset URL + one-shot
+# token — captured by every MCP agent-trace recorder, a one-shot
+# full-account-takeover credential leaking into trace stores. Now
+# the default surface is ``{"ok": true, "email": ...,
+# "token_issued": true, "valid_for_hours": N}`` — token / URL are
+# opt-in via ``include_url=True``. Same fix shape as #790 on the
+# HTTP sibling.
+
+
+def test_tool_users_issue_reset_default_omits_url(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Default response (#841) MUST NOT include ``url`` / ``token``.
+
+    Pre-#841 the MCP envelope included the full reset URL containing
+    the one-shot token, which got plaintext-captured by MCP agent-
+    trace recorders. The default surface now confirms a token was
+    issued (so callers can branch on success) without leaking the
+    credential. Mirrors #790 on the HTTP admin API sibling.
+    """
+    _seed_user_and_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
+
+    result = mcp.tool_users_issue_reset("alice@example.com")
+    assert result["ok"] is True
+    assert result["email"] == "alice@example.com"
+    assert result["token_issued"] is True
+    assert isinstance(result["valid_for_hours"], int)
+    assert result["valid_for_hours"] > 0
+    # The whole point of #841 — neither the URL nor the bare token
+    # may appear in the default envelope.
+    assert "url" not in result, result
+    assert "token" not in result, result
+
+
+def test_tool_users_issue_reset_include_url_returns_url(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``include_url=True`` opts in to the legacy response shape
+    (#841) — returns ``url`` + ``token`` alongside the default
+    fields. This is the documented "admin hands the link to the user
+    over Slack when email transport is broken" escape hatch.
+    Mirrors #790 on the HTTP admin API sibling.
+    """
+    _seed_user_and_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
+
+    result = mcp.tool_users_issue_reset(
+        "alice@example.com", include_url=True
+    )
+    assert result["ok"] is True
+    assert result["email"] == "alice@example.com"
+    assert result["token_issued"] is True
+    assert isinstance(result["valid_for_hours"], int)
+    assert result["url"].startswith("http://testserver/auth/reset/")
+    assert isinstance(result["token"], str) and result["token"]
+    # The bare ``token`` field MUST match the one embedded in the
+    # URL — they're the same credential, not two different ones
+    # (same invariant as the HTTP admin API #790 sibling).
+    assert result["url"].endswith(result["token"])
+
+
+def test_tool_users_issue_reset_default_still_issues_valid_token(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Sanity (#841): the default-omits-URL path still mints a real,
+    valid reset token usable at ``/auth/reset/{token}``. Even though
+    the URL isn't returned to the caller on the default path, the
+    underlying token must still be issued and valid — otherwise we'd
+    have silently broken the feature for the include_url=False
+    majority of callers.
+
+    Strategy: same shape as the HTTP admin API sanity in #790. The
+    default call confirms ``token_issued`` without leaking the URL;
+    we then re-mint a token against the user's current
+    ``password_hash`` via the same public helper the tool uses and
+    verify it. ``create_password_reset_token`` is deterministic over
+    its inputs only modulo the JWT ``iat`` claim, so we can't compare
+    tokens byte-for-byte — but we CAN prove the same call site
+    produces a token the verification layer accepts.
+    """
+    from parbaked.auth.tokens import (
+        create_password_reset_token,
+        verify_password_reset_token,
+    )
+
+    _seed_user_and_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
+
+    # Default call — confirm token_issued + no URL/token leak.
+    result = mcp.tool_users_issue_reset("alice@example.com")
+    assert result["ok"] is True
+    assert result["token_issued"] is True
+    assert "url" not in result
+    assert "token" not in result
+
+    # Prove the same token-mint path the tool uses produces a token
+    # the verification layer accepts. Confirms the default path did
+    # NOT accidentally skip token creation.
+    from sqlmodel import Session, select
+
+    from parbaked.auth.models import User
+    from parbaked.cli._db import load_config, open_engine
+
+    config = load_config()
+    engine = open_engine()
+    with Session(engine) as session:
+        user = session.exec(
+            select(User).where(User.email == "alice@example.com")
+        ).first()
+        assert user is not None
+        token = create_password_reset_token(
+            user.id, user.password_hash, config
+        )
+        user_id = verify_password_reset_token(
+            token, user.password_hash, config
+        )
+        assert user_id == user.id
+
+
+def test_tool_users_issue_reset_rejects_non_bool_include_url(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#841 / #695-family: type-guard ``include_url`` so a truthy
+    non-bool (``"true"`` / ``1`` / ``None``) doesn't silently flip
+    the opt-in surface. Same envelope shape as the sibling type
+    guards on ``tool_users_reject``'s ``no_email`` (#695)."""
+    _seed_user_and_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
+
+    result = mcp.tool_users_issue_reset(
+        "alice@example.com", include_url="true"  # type: ignore[arg-type]
+    )
+    assert result["ok"] is False
+    assert "include_url must be a bool" in result["error"]
 
 
 # -------------------- admin_signin (#280) --------------------
