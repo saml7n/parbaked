@@ -39,7 +39,6 @@ from pydantic import BaseModel
 
 from parbaked._net import port_in_use as _shared_port_in_use
 from parbaked.cli._paths import validate_path_arg
-from parbaked.exceptions import ParbakedConfigError
 
 
 def _have_mcp() -> bool:
