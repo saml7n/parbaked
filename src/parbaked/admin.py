@@ -39,11 +39,6 @@ from sqlmodel import Session, select
 from parbaked._clientip import client_ip
 from parbaked._form_css import _FORM_CSS
 from parbaked.auth.models import User, UserStatus
-from parbaked.auth.service import (
-    admin_signin_request,
-    approve_user,
-    reject_user,
-)
 from parbaked.auth.tokens import (
     InvalidAdminSession,
     InvalidAdminSigninToken,
@@ -56,6 +51,8 @@ from parbaked.email.base import EmailTransport
 from parbaked.email.templates import Templates
 from parbaked.hooks import Hooks
 from parbaked.logging import log_event
+from parbaked.operations.admin import admin_signin_request
+from parbaked.operations.users import approve_user, reject_user
 
 _COOKIE_NAME = "parbaked_admin_session"
 _CSRF_COOKIE = "parbaked_admin_csrf"

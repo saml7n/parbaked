@@ -103,7 +103,8 @@ def tool_jobs_retry(id: int) -> dict[str, Any]:
 
     Calls into :func:`parbaked.queue.retry_job` so the CLI and MCP
     surfaces can't drift — same precedent as ``tool_users_approve``
-    sharing :func:`parbaked.auth.service.approve_user` (#228 / #356).
+    sharing :func:`parbaked.operations.users.approve_user` (#228 / #356 /
+    #427).
     """
     from parbaked.mcp import server as _srv
 

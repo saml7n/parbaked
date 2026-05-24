@@ -64,12 +64,6 @@ from parbaked._clientip import client_ip
 from parbaked.admin import _is_revoked
 from parbaked.auth.jwt import InvalidTokenError, decode_jwt
 from parbaked.auth.models import User
-from parbaked.auth.service import (
-    ApproveOutcome,
-    RejectOutcome,
-    approve_user,
-    reject_user,
-)
 from parbaked.auth.tokens import (
     InvalidAdminSession,
     create_password_reset_token,
@@ -79,6 +73,12 @@ from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailTransport
 from parbaked.email.templates import Templates
 from parbaked.hooks import Hooks
+from parbaked.operations.users import (
+    ApproveOutcome,
+    RejectOutcome,
+    approve_user,
+    reject_user,
+)
 
 # Bearer credential extractor. ``auto_error=False`` so we can produce
 # the parbaked-standard 401 detail string instead of FastAPI's default

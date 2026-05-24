@@ -31,6 +31,17 @@ promises a CHANGELOG migration recipe for every breaking change.
   translate outcomes to HTTP status codes at the boundary; CLI and
   MCP surfaces consume outcomes directly. Tests of the service layer
   no longer require FastAPI installed.
+- **#427 — `operations/` layer applied consistently across CLI / MCP /
+  HTTP business logic.** Pre-fix, read-ops (list_users, email_status,
+  scaffold, deploy) lived in `operations/`; write-ops (approve, reject,
+  request_password_reset, admin_signin_request) still sat in
+  `auth/service.py`. Now every cross-surface function lives in
+  `operations/`. HTTP-only flows (signup, authenticate, delete,
+  request_email_change, complete_email_change) stay in
+  `auth/service.py`. `auth/service.py` re-exports the moved functions
+  for backwards-source-compat (`from parbaked.auth.service import
+  approve_user` still works). Enables #359 admin API surface to use
+  a single consistent layer.
 
 ### Security
 

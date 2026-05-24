@@ -21,7 +21,6 @@ from __future__ import annotations
 import enum
 import functools
 import logging
-import secrets as _secrets
 from collections.abc import Callable
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
@@ -41,10 +40,8 @@ from parbaked.auth.tokens import (
     _fresh_approval_decision_nonce,
     _fresh_email_change_nonce,
     _is_valid_email_shape,
-    create_admin_signin_token,
     create_approval_token,
     create_email_change_token,
-    create_password_reset_token,
     create_verify_token,
     verify_email_change_token,
     verify_password_reset_token,
@@ -162,164 +159,6 @@ def safe_send(email: EmailTransport, message: EmailMessage) -> bool:
         logger.exception("Email send failed; continuing with auth flow.")
         return False
     return True
-
-
-class ApproveOutcome(enum.StrEnum):
-    """Result of :func:`approve_user` — was this a real transition?
-
-    The boolean equivalent (``True`` if newly approved, ``False`` if
-    already-active no-op) lives in :attr:`changed` on the helper return
-    below — pre-#425 the function returned that bool directly; the enum
-    formalises the outcome shape for consistency with the rest of the
-    service. Mapping to the prior bool: ``approved`` → True,
-    ``already_active`` → False.
-    """
-
-    approved = "approved"
-    """User was pending/rejected and is now active. Side-effects fired."""
-
-    already_active = "already_active"
-    """No-op — user was already active. No side-effects fired (#336)."""
-
-
-def approve_user(
-    user: User,
-    session: Session,
-    *,
-    config: ParbakedConfig,
-    email: EmailTransport,
-    templates: Templates,
-    hooks: Hooks,
-    via: str,
-    ip: str | None = None,
-) -> ApproveOutcome:
-    """Approve a user. Idempotent — re-approving an active user is a no-op.
-
-    Returns :attr:`ApproveOutcome.approved` if the user was newly approved
-    (DB write + side-effects fired), :attr:`ApproveOutcome.already_active`
-    if they were already active.
-
-    ``via`` is recorded as ``extra={"via": via}`` on the audit event so the
-    operator can see which entry point triggered the action (magic_link,
-    dashboard, cli).
-
-    Side-effects (welcome email, audit event, ``on_approve`` hook) ONLY fire
-    on a real transition. The early-return False below is the load-bearing
-    line: it sits BEFORE the email send / log_event / hooks.fire so a
-    duplicate call (admin clicks Approve twice, or the CLI is re-run after
-    the row already flipped) does not re-mail the user, double-log, or
-    re-fire downstream hooks. Without this gating a "you're in!" welcome
-    email would re-send on every duplicate call — confusing for the user
-    and bad for sender reputation at Resend / SendGrid (#336).
-    """
-    if user.status == UserStatus.active:
-        # No-op. Side-effects intentionally skipped — see docstring.
-        return ApproveOutcome.already_active
-
-    now = datetime.now(UTC)
-    user.status = UserStatus.active
-    user.approved_at = now
-    # Safety net: a human clicking approve implicitly attests to the email.
-    # The magic-link path also enforces this — having it here means CLI and
-    # dashboard get the same forgiveness.
-    if user.email_verified_at is None:
-        user.email_verified_at = now
-    # Rotate the per-user approval-decision nonce (#629) so the peer
-    # reject token from the SAME admin-notification email burns the
-    # moment this approve commits. Empty string here matches the
-    # "no decision in flight" state — any subsequent click of an
-    # outstanding token sees ``user.approval_decision_nonce == ""``
-    # while its own claim is non-empty, and the service-layer compare
-    # rejects the mismatch. CLI / dashboard callers don't pass a nonce
-    # so the rotation is harmless for them (no in-flight email links
-    # to burn).
-    user.approval_decision_nonce = ""
-    session.add(user)
-    session.commit()
-    session.refresh(user)
-
-    login_url = f"{config.app_url.rstrip('/')}{config.login_path}"
-    safe_send(email, templates.user_approved(user, login_url, config))
-
-    log_event(
-        "approve",
-        user_id=str(user.id),
-        email=user.email,
-        ip=ip,
-        extra={"via": via},
-    )
-    hooks.fire("approve", user)
-    return ApproveOutcome.approved
-
-
-class RejectOutcome(enum.StrEnum):
-    """Result of :func:`reject_user` — was this a real transition?
-
-    Symmetric to :class:`ApproveOutcome`. Pre-#425 the function returned
-    a bool; the enum formalises the shape so non-HTTP callers don't have
-    to reverse-engineer truthy/falsy semantics. Mapping: ``rejected`` →
-    True, ``already_rejected`` → False.
-    """
-
-    rejected = "rejected"
-    """User was pending/active and is now rejected. Side-effects fired."""
-
-    already_rejected = "already_rejected"
-    """No-op — user was already rejected. No side-effects fired (#336)."""
-
-
-def reject_user(
-    user: User,
-    session: Session,
-    *,
-    config: ParbakedConfig,
-    email: EmailTransport,
-    templates: Templates,
-    hooks: Hooks,
-    via: str,
-    ip: str | None = None,
-) -> RejectOutcome:
-    """Reject a user. Idempotent — re-rejecting is a no-op.
-
-    Returns :attr:`RejectOutcome.rejected` if the user was newly rejected,
-    :attr:`RejectOutcome.already_rejected` if they were already rejected.
-
-    Sets ``revoked_at = now()`` so any outstanding JWT for the user is
-    immediately invalidated (#37).
-
-    Side-effects (rejection email, audit event, ``on_reject`` hook) ONLY
-    fire on a real transition. The early-return False below is the
-    load-bearing line: it sits BEFORE the email send / log_event /
-    hooks.fire so re-running ``parbaked users reject bob@example.com``
-    against an already-rejected user does not re-mail Bob a second
-    "About your signup" notice (#336).
-    """
-    if user.status == UserStatus.rejected:
-        # No-op. Side-effects intentionally skipped — see docstring.
-        return RejectOutcome.already_rejected
-
-    user.status = UserStatus.rejected
-    user.revoked_at = datetime.now(UTC)
-    # Rotate the per-user approval-decision nonce (#629). See the same
-    # comment block in :func:`approve_user` for the rationale — the
-    # peer approve token from the SAME admin-notification email is
-    # burned the moment this reject commits.
-    user.approval_decision_nonce = ""
-    session.add(user)
-    session.commit()
-    session.refresh(user)
-
-    safe_send(email, templates.user_rejected(user, config))
-
-    log_event(
-        "reject",
-        user_id=str(user.id),
-        email=user.email,
-        ip=ip,
-        extra={"via": via},
-    )
-    hooks.fire("reject", user)
-    return RejectOutcome.rejected
 
 
 def _resend_verify_for_pending(
@@ -934,68 +773,6 @@ def authenticate_user(
     return AuthenticateOutcome.success, user, token
 
 
-def request_password_reset(
-    email: str,
-    *,
-    session: Session,
-    config: ParbakedConfig,
-    email_transport: EmailTransport,
-    templates: Templates,
-    reset_url_prefix: str,
-    ip: str | None = None,
-) -> bool:
-    """Send a password-reset email if the address is registered. Returns
-    ``email_enabled`` — True in normal mode, False in dashboard-only mode.
-
-    Always returns successfully (no exception) regardless of whether the
-    address exists, so the endpoint can't be used to discover which
-    addresses are registered. The audit log records the precise reason
-    (no_email_configured / unknown_email / sent) — that's where the
-    admin sees what actually happened.
-
-    In dashboard-only mode (#74) the function is a no-op for sending
-    purposes; the boolean lets the caller (HTTP route / CLI) surface
-    "ask your admin for a reset link" instead of lying about an inbox.
-    """
-    if not config.email_enabled:
-        # Dashboard-only mode (#74). No transport configured — the
-        # endpoint still pretends success to preserve the no-enumeration
-        # invariant, but the boolean lets the front-end surface the
-        # "ask your admin for a reset link" message instead of
-        # "check your inbox" gaslighting.
-        log_event(
-            "password_reset.request",
-            email=email,
-            ip=ip,
-            success=False,
-            extra={"reason": "no_email_configured"},
-        )
-        return False
-
-    # Case-insensitive lookup — signup stores lower-cased (#164).
-    user = session.exec(select(User).where(User.email == email.lower())).first()
-    if user is None:
-        log_event(
-            "password_reset.request",
-            email=email,
-            ip=ip,
-            success=False,
-            extra={"reason": "unknown_email"},
-        )
-        return True
-
-    reset_token = create_password_reset_token(user.id, user.password_hash, config)
-    reset_url = f"{config.app_url.rstrip('/')}{reset_url_prefix}/reset/{reset_token}"
-    safe_send(email_transport, templates.password_reset(user, reset_url, config))
-    log_event(
-        "password_reset.request",
-        user_id=str(user.id),
-        email=user.email,
-        ip=ip,
-    )
-    return True
-
-
 class ResetOutcome(enum.StrEnum):
     """Result of :func:`complete_password_reset` — what the caller should render.
 
@@ -1083,67 +860,6 @@ def complete_password_reset(
         ip=ip,
     )
     return ResetOutcome.success, user
-
-
-def admin_signin_request(
-    submitted_email: str | None,
-    session: Session,
-    *,
-    config: ParbakedConfig,
-    email_transport: EmailTransport,
-    templates: Templates,
-    signin_url_prefix: str,
-    ip: str | None = None,
-) -> bool:
-    """Process an email-mode admin sign-in request. Returns whether the
-    submitted address matched the configured ``admin_email``.
-
-    The boolean is for the audit/observability path only — callers MUST
-    NOT echo it in the response, because doing so would let an attacker
-    enumerate the admin address (same no-enumeration discipline the
-    forgot-password endpoint has used since v0.8, see #130). The route
-    handler renders the same "If that's the admin address, a sign-in
-    link is on its way" page regardless.
-
-    Only a matching address ever triggers a token mint + email send.
-    The configured admin email is the *only* destination; we never mail
-    whatever the operator typed in.
-
-    ``session`` is threaded through to :func:`create_admin_signin_token`
-    so the minted token embeds the current per-admin signin nonce — see
-    #205 and the model docstring for the one-shot mechanics.
-    """
-    submitted = (submitted_email or "").strip().lower()
-    expected = (
-        str(config.admin_email).strip().lower() if config.admin_email else ""
-    )
-    matched = bool(expected) and _secrets.compare_digest(submitted, expected)
-    if matched:
-        token = create_admin_signin_token(config, session)
-        signin_url = f"{config.app_url.rstrip('/')}{signin_url_prefix}/signin/{token}"
-        # ``safe_send`` returns False when the transport raises (Resend
-        # 403, bad key, network blip). Thread that result into the audit
-        # event so operators reading logs later can see when no email
-        # left the building — mirrors signup's email_sent shape (#206
-        # item 4, ported into the service function during #227 rebase).
-        sent = safe_send(email_transport, templates.admin_signin(signin_url, config))
-        log_event(
-            "admin.signin.request",
-            ip=ip,
-            success=sent,
-            extra={"matched": True, "email_sent": sent},
-        )
-    else:
-        # Don't leak which email is configured. Don't send a magic link
-        # to whoever the operator typed in either — only the address
-        # baked into config gets messages.
-        log_event(
-            "admin.signin.request",
-            ip=ip,
-            success=False,
-            extra={"reason": "no_match"},
-        )
-    return matched
 
 
 # ---------------------------------------------------------------------------
@@ -1620,3 +1336,67 @@ def complete_email_change(
         extra={"old_email": old_email, "new_email": user.email},
     )
     return EmailChangeCompleteOutcome.changed, user
+
+
+# ---------------------------------------------------------------------------
+# Re-export shim (#427) — cross-surface ops moved to ``operations/``.
+# ---------------------------------------------------------------------------
+#
+# Pre-#427 ``approve_user`` / ``reject_user`` / ``request_password_reset`` /
+# ``admin_signin_request`` were defined HERE, but they're consumed from CLI,
+# MCP, AND HTTP — i.e. canonically cross-surface. #427 moved them into
+# :mod:`parbaked.operations.users` and :mod:`parbaked.operations.admin` so
+# the ``operations/`` layer is applied consistently with the rest of the
+# cross-surface API (``list_users``, ``email_status``, ``scaffold``,
+# ``deploy``). HTTP-only flows (``signup_user`` / ``authenticate_user`` /
+# ``delete_user`` / ``request_email_change`` / ``complete_email_change``)
+# stay defined above.
+#
+# The imports below sit at module bottom on purpose: ``operations.users``
+# and ``operations.admin`` depend on ``safe_send`` (defined above) at
+# function-call time via lazy ``from parbaked.auth.service import
+# safe_send`` inside each function. That ordering is what breaks the
+# otherwise-circular load — by the time these shim imports run, every
+# top-level name above is already bound on this module, so the operations
+# modules can complete their own load.
+#
+# Source-compat guarantee: ``from parbaked.auth.service import approve_user``
+# (and the other three) MUST keep resolving so consumer code written
+# against the pre-#427 service-layer API doesn't break. New code should
+# import from :mod:`parbaked.operations.users` / :mod:`parbaked.operations.admin`
+# directly.
+from parbaked.operations.admin import (  # noqa: E402 — late import is load-bearing
+    admin_signin_request,
+)
+from parbaked.operations.users import (  # noqa: E402 — late import is load-bearing
+    ApproveOutcome,
+    RejectOutcome,
+    approve_user,
+    reject_user,
+    request_password_reset,
+)
+
+__all__ = [
+    "ApproveOutcome",
+    "AuthenticateOutcome",
+    "DeleteOutcome",
+    "EmailChangeCompleteOutcome",
+    "EmailChangeOutcome",
+    "RejectOutcome",
+    "ResetOutcome",
+    "SignupOutcome",
+    "VerifyOutcome",
+    "admin_signin_request",
+    "approve_user",
+    "authenticate_user",
+    "complete_email_change",
+    "complete_password_reset",
+    "delete_user",
+    "reject_user",
+    "request_email_change",
+    "request_password_reset",
+    "safe_send",
+    "signup_user",
+    "user_from_unverified_token",
+    "verify_email",
+]
