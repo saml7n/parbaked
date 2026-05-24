@@ -109,7 +109,17 @@ class BodySizeLimitMiddleware(BaseHTTPMiddleware):
     ``request.url.path`` rather than a route-table lookup. Acceptable
     because the parbaked-owned prefixes are stable: ``/auth/*`` /
     ``/admin/*`` are the documented kernel-route surface and consumer
-    apps are barred from claiming them (see ``runtime._collides_with_parbaked``).
+    apps are barred from claiming the subset reserved by the
+    route-reservation contract (``/auth/*`` and ``/admin/api/*`` —
+    authoritative source: :func:`parbaked._reserved_paths.is_reserved_path`
+    / #789). The body-cap prefix set here is intentionally broader
+    than the reservation contract: ``/admin/*`` (not just
+    ``/admin/api/*``) is body-capped because parbaked-owned admin HTML
+    POSTs also live under ``/auth/admin/*`` and the cap is a
+    defence-in-depth wrapper around the whole kernel-route surface.
+    The narrower reservation surface — what a consumer's
+    ``routes/*.py`` file may not claim — is the
+    ``_reserved_paths`` set.
 
     The 413 cap still fires on any explicit Content-Length that
     exceeds ``max_bytes`` — see ``test_body_limit_rejects_oversize_post``

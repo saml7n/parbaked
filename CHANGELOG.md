@@ -25,6 +25,20 @@ promises a CHANGELOG migration recipe for every breaking change.
   is broken) opt in via `?include_url=true`. Same token / same TTL
   / same fingerprint binding — only the default surface is safer.
   Found via Sam's pre-stable ChatGPT review pass.
+- **#789 STABLE-BLOCKER HIGH** — route-reservation contract unified
+  via new `parbaked/_reserved_paths.py` single source of truth (Lift 5
+  shape, mirrors #755 Lifts 1-4). Pre-fix, 4 sites disagreed on what
+  `/admin/*` meant: `runtime._collides_with_parbaked` only blocked
+  `/auth/*` (missed the `/admin/api/*` subtree), `mcp.tools.add_route`
+  over-blocked all `/admin/*` (rejected legit `/admin/foo` HTML
+  pages), and the body_limit.py + runtime.py comments contradicted
+  each other. **The security exploit:** vibe-coding agent drops
+  `routes/admin/api/users.py` that fakes a parbaked admin response —
+  mounts cleanly at startup, shadows the real `/admin/api/users`
+  endpoint, exfiltration primitive. Now: ONE helper
+  (`is_reserved_path`), one contract — `/auth/*` and `/admin/api/*`
+  are reserved; `/admin/foo` (non-api) is consumer's HTML namespace
+  as documented. Found via Sam's pre-stable ChatGPT review pass.
 
 ### Fixed
 

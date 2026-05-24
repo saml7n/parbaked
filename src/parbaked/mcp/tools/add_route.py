@@ -4,9 +4,13 @@ Pre-#760 this lived inside ``parbaked.mcp.server``; the split moves the
 definition here. ``server.py`` re-exports the function so
 ``from parbaked.mcp.server import tool_add_route`` still resolves.
 
-The path-reservation constants (``_RESERVED_EXACT`` /
-``_RESERVED_PREFIXES``) and the ``_reserved_path_collision`` helper are
-used only by this tool, so they live alongside the definition.
+The subtree-reservation check delegates to
+:mod:`parbaked._reserved_paths` (#789 Lift 5 — single source of truth,
+mirrors #755 Lifts 1-4). The local ``_RESERVED_EXACT`` set covers
+FastAPI- and runtime-owned exact paths (``/health``, ``/docs``,
+``/redoc``, ``/openapi.json``) that the kernel mounts dynamically at
+boot — same set, pinned here so the MCP tool doesn't need a live
+FastAPI instance to know what's reserved.
 """
 
 from __future__ import annotations
@@ -18,37 +22,35 @@ import textwrap
 from pathlib import Path
 from typing import Any
 
+from parbaked._reserved_paths import is_reserved_path
 from parbaked.cli._paths import validate_path_arg
 
-#: Path prefixes parbaked (or FastAPI under parbaked's control) owns —
-#: ``tool_add_route`` refuses any consumer path that overlaps. Mirrors
-#: ``runtime._collides_with_parbaked`` PLUS the FastAPI-owned ``/docs``,
-#: ``/redoc``, ``/openapi.json`` triple (which the runtime's collision
-#: check picks up dynamically from ``app.routes`` — same set, but
-#: hand-pinned here so the MCP tool doesn't need a live FastAPI
-#: instance to know what's reserved). Same source-of-truth shape as
+#: FastAPI- and parbaked-owned EXACT paths the consumer can't claim.
+#: The subtree reservation (``/auth/*``, ``/admin/api/*``) is enforced
+#: by :func:`parbaked._reserved_paths.is_reserved_path`; this set
+#: covers exact-match paths that aren't under those subtrees (or, in
+#: the case of ``/auth`` / ``/admin/api``, the bare prefix string —
+#: which ``is_reserved_path`` already covers, but listing them here
+#: keeps the error message specific). Reserved-name pattern mirrors
 #: ``_RESERVED_MODEL_NAMES`` (#484/#507).
 #:
-#: Two reservation shapes:
-#:   * ``_RESERVED_EXACT`` — exact-match paths. ``/health``, ``/docs``,
-#:     etc. — the consumer can't claim these exact strings.
-#:   * ``_RESERVED_PREFIXES`` — subtree-reserved paths. Anything under
-#:     ``/auth/`` (including the bare ``/auth``) belongs to parbaked;
-#:     same for ``/admin/`` (HTML admin) and ``/admin/api/``.
+#: NOTE: ``/admin`` is NOT in this set — a consumer SPA route at
+#: ``/admin/foo`` (an in-app admin dashboard distinct from parbaked's
+#: ``/auth/admin/*`` HTML tree) is legitimate consumer territory.
+#: Pre-#789, the tool over-blocked ALL of ``/admin/*`` (false-positive
+#: that bounced legit consumer HTML pages). Post-#789 only
+#: ``/admin/api/`` is reserved, consistent with the SPA-fallback scope
+#: split documented in ``runtime.py`` ``_BACKEND_PREFIXES``.
 #:
-#: Closes #521 (``/auth/*`` + ``/health``) and #530 (``/docs`` /
-#: ``/redoc``) — both bugs were the MCP tool's reserved-set drifting
-#: narrower than the runtime's.
+#: Closes #521 (``/auth/*`` + ``/health``), #530 (``/docs`` /
+#: ``/redoc``), and #789 (``/admin/*`` over-block + ``/admin/api/*``
+#: under-block drift between this tool and ``runtime``).
 _RESERVED_EXACT = frozenset({
-    "/auth",
-    "/admin",
-    "/admin/api",
     "/health",
     "/docs",
     "/redoc",
     "/openapi.json",
 })
-_RESERVED_PREFIXES = ("/auth/", "/admin/", "/admin/api/")
 
 
 def _reserved_path_collision(path: str) -> str | None:
@@ -56,8 +58,15 @@ def _reserved_path_collision(path: str) -> str | None:
     (or FastAPI under parbaked) owns, else ``None``.
 
     Exact-match paths return themselves (``"/health"``). Subtree
-    matches return the prefix glob (``"/auth/*"``) so the error message
-    can name the rule, not just one offending leaf.
+    matches return the prefix glob (``"/auth/*"`` / ``"/admin/api/*"``)
+    so the error message can name the rule, not just one offending
+    leaf.
+
+    Subtree reservation goes through
+    :func:`parbaked._reserved_paths.is_reserved_path` (#789 Lift 5
+    single source of truth). The exact-match table here covers the
+    FastAPI- and runtime-owned bare paths (``/health``, ``/docs``,
+    ``/redoc``, ``/openapi.json``) that aren't subtree-shaped.
 
     Case-fold the candidate before comparing (#602): URL routing is
     case-sensitive at the HTTP layer, but the consumer-route case
@@ -71,9 +80,11 @@ def _reserved_path_collision(path: str) -> str | None:
     candidate = path.casefold()
     if candidate in _RESERVED_EXACT:
         return candidate
-    for prefix in _RESERVED_PREFIXES:
-        if candidate.startswith(prefix):
-            return prefix.rstrip("/") + "/*"
+    if is_reserved_path(candidate):
+        # Name the reserved subtree, not the offending leaf.
+        if candidate == "/auth" or candidate.startswith("/auth/"):
+            return "/auth/*"
+        return "/admin/api/*"
     return None
 
 
