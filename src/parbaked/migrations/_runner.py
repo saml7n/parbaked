@@ -24,9 +24,49 @@ import os
 import stat
 from pathlib import Path
 
-from sqlalchemy import text
+from sqlalchemy import func, text
 from sqlalchemy.engine import Connection, Engine
 from sqlmodel import Session, SQLModel, select
+
+
+class MigrationStateCorrupt(RuntimeError):
+    """Raised when ``_parbaked_schema_version`` holds an unrecognisable shape (#807).
+
+    The schema-version table is contractually one row whose ``version``
+    is a known migration index (``0 <= version <= LATEST_VERSION``).
+    Three corruption shapes break that contract and used to be silently
+    accepted by SQLAlchemy's ``.first()`` lookup:
+
+    1. **Multi-row state** — a concurrent insert race (or a hand-edit
+       gone wrong) leaves two-plus rows. ``.first()`` picked one and
+       hid the others; subsequent migrate calls behaved as if the
+       hidden rows didn't exist.
+    2. **Future-version state** — a downgrade install (newer-parbaked
+       wheel uninstalled, older wheel reinstalled against the same
+       DB) finds ``version > LATEST_VERSION``. ``apply_migrations``
+       short-circuited as "already up to date" while the on-disk
+       schema actually had columns the running install didn't know
+       how to read.
+    3. **Unknown-version state** — a hand-issued
+       ``UPDATE ... SET version=999`` (or a partially-aborted
+       migration that ran ahead of its stamp) leaves the row at a
+       version that isn't a real index. The runner would refuse to
+       advance past it and report ``ok: true`` against a DB whose
+       actual schema is whatever the last successful migration left.
+
+    The fix surfaces all three loudly. ``parbaked admin migrate``
+    catches this exception and emits the standard friendly envelope
+    (``{"ok": false, "error": "schema_version corruption: ..."}``)
+    with recovery steps embedded in the message — never a raw
+    Python traceback.
+
+    Subclasses ``RuntimeError`` (not :class:`ParbakedError`) because
+    this is a data-integrity invariant violation, not a
+    business-logic input rejection — the operator needs to manually
+    repair the table before parbaked can boot. The exception is
+    re-exported from :mod:`parbaked.migrations` for tests + CLI
+    callers.
+    """
 
 
 def existing_columns(conn: Connection) -> set[str]:
@@ -52,13 +92,86 @@ def _latest_version_const() -> int:
 
 
 def _current_version(session: Session) -> int:
-    """Read the recorded version, or 0 if no row exists yet."""
+    """Read the recorded version, or 0 if no row exists yet.
+
+    #807 — fails loudly via :class:`MigrationStateCorrupt` if the
+    ``_parbaked_schema_version`` table is in any of three corrupt
+    shapes that ``.first()`` used to silently accept:
+
+    - **More than one row** — a concurrent-insert race or a hand-edit
+      that didn't UPSERT correctly. ``.first()`` would pick ONE row
+      and the others stayed invisible.
+    - **Version higher than the latest known migration index** — the
+      caller installed an older parbaked wheel against a DB that a
+      newer wheel had already migrated forward. Continuing would
+      report ``ok: true`` against a schema the running install can't
+      actually read end-to-end.
+    - **Version not a valid migration index** (negative, or larger
+      than ``LATEST_VERSION``, or any other unrecognised value) —
+      a hand-issued ``UPDATE _parbaked_schema_version SET
+      version=999`` or a partially-aborted migration that stamped
+      ahead of its DDL. The runner would short-circuit as
+      "up to date" without re-applying the missing steps.
+
+    Empirically verified on a27 wheel: each of these shapes used to
+    silently pass; ``parbaked admin migrate`` would print ``ok: true,
+    schema_version: <LATEST>`` while the DB held something else
+    entirely. See ticket #807 for the corruption transcripts.
+    """
     from parbaked.auth.models import SchemaVersion
 
-    row = session.exec(select(SchemaVersion)).first()
-    if row is None:
+    # COUNT(*) first — cheaper than fetching all rows, and we MUST
+    # raise on multi-row state before any ``.first()`` lookup can hide
+    # the corruption.
+    row_count = session.exec(
+        select(func.count()).select_from(SchemaVersion)  # type: ignore[arg-type]
+    ).one()
+    # SQLAlchemy returns ``int`` for ``func.count()``, but be defensive
+    # in case the underlying driver wraps it (some adapters return a
+    # single-element tuple).
+    if isinstance(row_count, tuple):
+        row_count = row_count[0]
+
+    if row_count == 0:
         return 0
-    return row.version
+    if row_count > 1:
+        raise MigrationStateCorrupt(
+            f"schema_version table has {row_count} rows; expected 1. "
+            "Manual recovery needed: "
+            "SELECT * FROM _parbaked_schema_version, then DELETE all "
+            "but the correct row."
+        )
+
+    row = session.exec(select(SchemaVersion)).first()
+    # Belt-and-braces — COUNT said 1, so ``first()`` MUST return a row.
+    # If it doesn't, the DB raced under us in a way that no recovery
+    # advice can fix; raise rather than silently returning 0.
+    if row is None:  # pragma: no cover — race between COUNT and SELECT
+        raise MigrationStateCorrupt(
+            "schema_version table had 1 row at COUNT but no row at "
+            "SELECT — concurrent DDL is rewriting the table. Stop "
+            "other parbaked instances and retry."
+        )
+
+    version = row.version
+    latest = _latest_version_const()
+    if version < 0 or version > latest:
+        if version > latest:
+            raise MigrationStateCorrupt(
+                f"Database is at schema version {version} but this "
+                f"parbaked install only knows up to version {latest}. "
+                "Don't downgrade — install a newer parbaked or "
+                "restore from backup."
+            )
+        # Negative or otherwise non-sensical version — hand-edit gone
+        # wrong, no recovery path from here.
+        raise MigrationStateCorrupt(
+            f"schema_version row holds version={version}, which is "
+            f"not a known migration index (expected 0..{latest}). "
+            "Manual recovery: inspect _parbaked_schema_version, then "
+            "SET version=<the actual applied index>."
+        )
+    return version
 
 
 def _set_version(session: Session, version: int) -> None:

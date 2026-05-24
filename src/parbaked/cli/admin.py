@@ -317,7 +317,11 @@ def migrate(
         from sqlalchemy.exc import IntegrityError, OperationalError
 
         from parbaked.cli._db import load_config, open_engine
-        from parbaked.migrations import LATEST_VERSION, apply_migrations
+        from parbaked.migrations import (
+            LATEST_VERSION,
+            MigrationStateCorrupt,
+            apply_migrations,
+        )
 
         try:
             config = load_config(as_json=True)
@@ -329,6 +333,19 @@ def migrate(
             # envelope to stdout and is exiting non-zero — let it through
             # rather than double-printing a generic envelope (#734).
             raise
+        except MigrationStateCorrupt as exc:
+            # #807 STABLE-BLOCKER — ``_parbaked_schema_version`` corruption
+            # (multi-row, future-version, unknown-version). The exception
+            # message carries the recovery steps; surface it as the
+            # standard ``--json`` envelope rather than a raw traceback so
+            # agents and scripts can parse + act on the failure. Same
+            # envelope shape every other ``--json`` verb produces; exit
+            # 1 to match the contract.
+            print(
+                _json.dumps({"ok": False, "error": f"schema_version corruption: {exc}"}),
+                file=_sys.stderr,
+            )
+            raise typer.Exit(1) from exc
         except (OperationalError, IntegrityError) as exc:
             # #808 MED — concurrent ``parbaked admin migrate --json``
             # races. The second invocation hits SQLite's writer lock
@@ -371,7 +388,7 @@ def migrate(
     require_in_project("admin migrate")
 
     from parbaked.cli._db import load_config, open_engine
-    from parbaked.migrations import apply_migrations
+    from parbaked.migrations import MigrationStateCorrupt, apply_migrations
 
     # ``load_config()`` so the log line shows the same URL ``open_engine`` is
     # about to use (the helper resolves identically — they both call
@@ -381,5 +398,12 @@ def migrate(
     config = load_config(as_json=False)
     engine = open_engine(as_json=False)
     info(f"Running migrations against {config.database_url}…")
-    apply_migrations(engine)
+    try:
+        apply_migrations(engine)
+    except MigrationStateCorrupt as exc:
+        # #807 STABLE-BLOCKER — surface the friendly error + recovery
+        # steps that the exception message already carries, NOT a raw
+        # Python traceback. Mirrors the ``--json`` branch above.
+        error(f"schema_version corruption: {exc}")
+        raise typer.Exit(1) from exc
     success("schema is up to date")
