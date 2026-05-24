@@ -13,6 +13,25 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Changed
 
+### Security
+
+### Fixed
+
+## [1.4.0a26] — 2026-05-24
+
+Twenty-sixth alpha — the final stable-prep cycle. Bundles 3 architecture cleanups + 1 sweep-gap fix. Per PM's plan post-a25 STABLE-READY verdict: this lands the remaining decoupling work so v1.4.0 stable ships on a clean architectural baseline.
+
+- **#425** — `auth/service.py` decoupled from FastAPI via outcome enums (pattern from #228 applied consistently to approve/reject/authenticate/signup/delete).
+- **#426** — `cli/main.py` split (1790 → 373 LOC + per-cmd files). Mirrors #760's mcp/server.py split.
+- **#427** — `operations/` layer applied consistently — cross-surface write-ops (approve, reject, request_password_reset, admin_signin_request) moved to `operations/`; `auth/service.py` keeps re-export shim for source-compat.
+- **#782 STABLE-BLOCKER HIGH** — `parbaked email test` envelope pre-flight (last Lift 2 sweep-gap mole; one-line fix).
+
+Cumulative LOC: `mcp/server.py` (-86% from a25's #760), `cli/main.py` (-79% this cycle). Two largest files in the codebase pre-a25 are now thin registration shells. Zero behaviour change at the API boundary across all 4 PRs.
+
+### Added
+
+### Changed
+
 - **#426 — `cli/main.py` split into per-command files.** Pre-split,
   `main.py` was 1322 LOC holding the typer root + every command body
   + 3 argv guards + shell-completion handlers. Post-split, `main.py`
