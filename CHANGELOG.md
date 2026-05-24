@@ -25,6 +25,14 @@ promises a CHANGELOG migration recipe for every breaking change.
   `password` / `password_confirmation` / `new_password` /
   `current_password` from dicts and lists at any depth. Sibling-family
   completion of #815. Found via Phase 4B subagent on a27.
+- **#841 — MCP `tool_users_issue_reset` mirrors #790 default-omit
+  reset URL.** Pre-fix, the MCP tool returned the full reset URL +
+  one-shot token in its envelope by default — captured by every MCP
+  agent-trace recorder. Now the default envelope is `{"ok": true,
+  "email": "...", "token_issued": true, ...}`; callers opt in via
+  `include_url=True` if they need the URL. Same shape, same TTL, same
+  fingerprint binding — only the default surface is safer. PM scope-
+  check answered: yes, #790 extends to MCP.
 
 ### Fixed
 

@@ -416,9 +416,12 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
 
 
 @with_config_error_envelope
-def tool_users_issue_reset(email: str) -> dict[str, Any]:
-    """Mint a one-shot password-reset URL for a user. Mirrors
-    ``parbaked users issue-reset`` (#280).
+def tool_users_issue_reset(
+    email: str, *, include_url: bool = False
+) -> dict[str, Any]:
+    """Mint a one-shot password-reset token for a user. Mirrors
+    ``parbaked users issue-reset`` (#280) and the HTTP admin API's
+    ``POST /admin/api/users/{email}/reset-password`` (#790).
 
     Useful when the app is running in dashboard-only mode (no email
     transport), or when the real reset email bounced and the admin
@@ -428,9 +431,18 @@ def tool_users_issue_reset(email: str) -> dict[str, Any]:
     the password changes, every outstanding reset URL for that
     account fails verification.
 
-    Returns ``{"ok": True, "url": "...", "valid_for_hours": N}``. The
-    URL carries the reset token by design — that's how a magic link
-    works. The agent hands the URL to the user out-of-band.
+    **Response shape (#841).** By default the response is just
+    ``{"ok": True, "email": ..., "token_issued": True, "valid_for_hours": N}``
+    — the token / URL are NOT included. Pre-#841 the default surfaced
+    the full reset URL (containing the one-shot token) in the
+    envelope, which got captured plaintext by MCP agent-trace
+    recorders — a one-shot full-account-takeover credential leaking
+    into trace stores. Same fix-family as #790 on the HTTP admin API.
+    Callers who genuinely need the URL (the documented "hand-the-
+    link-to-the-user-over-Slack-when-email-bounced" flow) opt in via
+    ``include_url=True``, which returns ``url`` + ``token`` alongside
+    the default fields. Same token / same TTL / same fingerprint
+    binding — only the default surface is safer.
 
     Mirrors the CLI's ``PARBAKED_APP_URL`` warning: if the base URL
     isn't configured anywhere parbaked respects (env, ``.env``, or
@@ -449,6 +461,17 @@ def tool_users_issue_reset(email: str) -> dict[str, Any]:
         return {
             "ok": False,
             "error": f"email must be a str, got {type(email).__name__}",
+        }
+    # #841: type-guard ``include_url`` BEFORE any DB write so a non-bool
+    # (``include_url="true"`` / ``None`` / ``1``) doesn't get truthy-
+    # coerced and silently flip the opt-in surface. Same #601 / #695
+    # family as ``tool_users_reject``'s ``no_email`` guard.
+    if not isinstance(include_url, bool):
+        return {
+            "ok": False,
+            "error": (
+                f"include_url must be a bool, got {type(include_url).__name__}"
+            ),
         }
     # #727: surrogate-codepoint guard. Same-family sweep-gap close to
     # #714/PR #717, which added this to the 5 sibling email-accepting
@@ -511,18 +534,28 @@ def tool_users_issue_reset(email: str) -> dict[str, Any]:
     # ``parbaked dev --port N`` via ``.parbaked/dev_port`` (#333) — same
     # behaviour as the CLI's ``users issue-reset``.
     base_url = resolved_localhost_base_url(config)
-    reset_url = f"{base_url}/auth/reset/{reset_token}"
 
     response: dict[str, Any] = {
         "ok": True,
         "email": user.email,
-        "url": reset_url,
+        "token_issued": True,
         "valid_for_hours": config.password_reset_expiry_hours,
     }
+    if include_url:
+        # Opt-in legacy shape (#841): caller explicitly wants the URL +
+        # bare token to hand off out-of-band. Same fields as pre-#841,
+        # alongside the new ``token_issued`` / ``email`` defaults so
+        # the envelope is a strict superset of the default surface.
+        reset_url = f"{base_url}/auth/reset/{reset_token}"
+        response["url"] = reset_url
+        response["token"] = reset_token
     # Warn only when BOTH the explicit-config path AND the running-dev
     # path failed to anchor the URL — the link target is genuinely
     # ambiguous then. With ``.parbaked/dev_port`` (#333) we no longer
-    # warn just because env/.env/parbaked.toml is unset.
+    # warn just because env/.env/parbaked.toml is unset. We surface the
+    # warning regardless of ``include_url``: even on the default path,
+    # the caller may follow up with ``include_url=True`` and the URL
+    # they get back will be wrong for the same reason.
     if not _user_set_app_url() and _read_dev_port() is None:
         response["warning"] = (
             f"Generated reset URL for {base_url}. If your dev server is "
