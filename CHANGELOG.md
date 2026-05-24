@@ -35,6 +35,15 @@ promises a CHANGELOG migration recipe for every breaking change.
   check answered: yes, #790 extends to MCP.
 
 ### Fixed
+- **#840 STABLE-BLOCKER — `parbaked eject` `schema.sql` includes
+  unique indexes.** Pre-fix, the emitted schema.sql described table
+  columns but omitted the `ix_users_email` UNIQUE index (and other
+  indexes). A consumer restoring from the ejected schema+CSVs got a
+  database WITHOUT email uniqueness — duplicate-email user inserts
+  succeeded, breaking auth model invariants. Now: schema.sql round-
+  trips every CREATE INDEX (including UNIQUE) the live DB has. Same
+  docs-vs-reality family as #811 (CSV NULL marker). Round-trip
+  contract restored.
 
 - **#807 STABLE-BLOCKER — `_current_version` fails loudly on corrupt
   `_parbaked_schema_version` state.** Pre-fix, multi-row /
