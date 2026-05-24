@@ -13,6 +13,26 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Changed
 
+### Security
+
+### Fixed
+
+## [1.4.0a25] — 2026-05-24
+
+Twenty-fifth alpha — the **structural refactor cycle**. Per the a24 verdict empirical mandate (#755): per-fix-and-sweep had become net-negative; only architectural lifts drained whole families with zero new sibling findings. This cycle ships the 4 lifts + the mcp/server.py split, closing 6 stable-blockers + many sibling LOWs as side-effects with zero behaviour change at the API boundary.
+
+- **#755 Lift 1** — `validate_path_arg()` extracted into `parbaked/cli/_paths.py`. Closes **#765 STABLE-BLOCKER HIGH** (eject text/JSON drift) + drains #693/#736/#744 family.
+- **#755 Lift 2** — `_load_config_or_envelope()` + `_mcp_load_config()` extracted. Closes **#767 STABLE-BLOCKER SECURITY** (argv-pre-typer bypass introduced in PR #763) + **#766 STABLE-BLOCKER HIGH** (eject non-JSON traceback) + **#768 STABLE-BLOCKER HIGH** (init traceback) + #770 (tunnel/deploy-status).
+- **#755 Lift 3** — `_token_mint()` / `_token_verify()` extracted into `parbaked/auth/_tokens_core.py`. Makes future 8th-token-type siblings impossible.
+- **#755 Lift 4** — structural `_validate_host()` extracted into `parbaked/cli/_hosts.py` (RFC 952/1123 validator). Closes #771/#773/#774.
+- **#760** — `mcp/server.py` split (3,089 LOC → ~200-LOC registration shell + 9 per-tool files under `mcp/tools/`). Pure layout refactor; zero behaviour change.
+
+**Empirical signal from a24:** the one a24 PR that used an architectural decorator (#759's `@_with_config_error_envelope`) returned **ZERO new sibling findings** in the post-cycle suite. Every other a24 PR generated new sibling moles. The a25 cycle bets that lifts replicate that result across the 5 families. **TESTER will fire FULL 11-phase suite on a25 wheel** — that's the empirical test of the structural-convergence hypothesis.
+
+### Added
+
+### Changed
+
 - **#760 — `mcp/server.py` split into per-tool files under
   `mcp/tools/`.** Pre-split, the file was 3,089 LOC with ~218 issue
   references, holding all 20 MCP tools in one module. Post-split,
