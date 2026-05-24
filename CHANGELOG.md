@@ -28,6 +28,16 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **#807 STABLE-BLOCKER — `_current_version` fails loudly on corrupt
+  `_parbaked_schema_version` state.** Pre-fix, multi-row /
+  future-version / silently-downgraded state passed `.first()`
+  unchecked; `parbaked admin migrate` reported `ok:True` while the
+  DB held a version the install didn't recognize. Now: `COUNT(*) > 1`
+  or `version > LATEST_KNOWN` raises `MigrationStateCorrupt`, surfaced
+  as the friendly envelope with manual-recovery steps. Phase 2F
+  subagent verified empirically on a27 wheel: all 3 corruption
+  shapes now surface clearly instead of silently passing.
+
 ## [1.4.0a27] — 2026-05-24
 
 Twenty-seventh alpha — bundles all stable-blockers from Sam's pre-stable ChatGPT external-review pass + the TESTER framework-expansion phases (2F–2I).

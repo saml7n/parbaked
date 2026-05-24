@@ -533,3 +533,219 @@ def test_admin_migrate_json_outside_project_emits_error_envelope(
     assert "error" in payload
     # Bonus: no parbaked.db materialised in cwd.
     assert not (tmp_path / "parbaked.db").exists()
+
+
+# -------------------- #807: schema_version corruption tolerance --------------------
+#
+# Pre-fix: ``_current_version`` used SQLAlchemy ``.first()``, which
+# silently accepted three corruption shapes:
+#   1. Multi-row state (race / hand-edit).
+#   2. Future-version state (``UPDATE ... SET version=999`` or
+#      downgrade-install scenario).
+#   3. Unknown-version state (any value outside ``0..LATEST_VERSION``).
+# All three caused ``parbaked admin migrate`` to report ``ok: true,
+# schema_version: <LATEST>`` while the DB held something else. Now we
+# fail loudly with ``MigrationStateCorrupt`` and the CLI surfaces it as
+# the standard friendly envelope.
+
+
+def test_current_version_clean_single_row_unchanged(tmp_path: Path) -> None:
+    """Sanity: a normal clean single-row state still returns the version
+    integer (no false-positive raise). This is the regression guard
+    against an over-eager validator that breaks the happy path."""
+    from parbaked.migrations._runner import _current_version
+
+    pb = _build(tmp_path)
+    with Session(pb.engine) as session:
+        assert _current_version(session) == LATEST_VERSION()
+
+
+def test_current_version_rejects_multi_row_state(tmp_path: Path) -> None:
+    """#807 corruption shape 1: two rows in ``_parbaked_schema_version``.
+    Pre-fix, ``.first()`` silently picked one and hid the other.
+    Now raises ``MigrationStateCorrupt`` with manual-recovery steps."""
+    from parbaked.migrations import MigrationStateCorrupt
+    from parbaked.migrations._runner import _current_version
+
+    pb = _build(tmp_path)
+    # Insert a second row directly — bypass the model so we land in the
+    # exact corruption shape the bug describes.
+    with pb.engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO _parbaked_schema_version (id, version) VALUES (2, 5)"
+        ))
+
+    with Session(pb.engine) as session, pytest.raises(MigrationStateCorrupt) as exc_info:
+        _current_version(session)
+    # Recovery steps must be in the message — operators read this
+    # straight off the terminal.
+    assert "2 rows" in str(exc_info.value)
+    assert "DELETE" in str(exc_info.value)
+
+
+def test_current_version_rejects_three_row_state(tmp_path: Path) -> None:
+    """#807 corruption shape 1 variant: three rows. Same exception
+    class, count reflected in the message."""
+    from parbaked.migrations import MigrationStateCorrupt
+    from parbaked.migrations._runner import _current_version
+
+    pb = _build(tmp_path)
+    with pb.engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO _parbaked_schema_version (id, version) VALUES (2, 5)"
+        ))
+        conn.execute(text(
+            "INSERT INTO _parbaked_schema_version (id, version) VALUES (3, 7)"
+        ))
+
+    with Session(pb.engine) as session, pytest.raises(MigrationStateCorrupt) as exc_info:
+        _current_version(session)
+    assert "3 rows" in str(exc_info.value)
+
+
+def test_current_version_rejects_future_version(tmp_path: Path) -> None:
+    """#807 corruption shape 2: ``UPDATE ... SET version=999``. Pre-fix,
+    ``apply_migrations`` short-circuited as "up to date" because
+    ``current >= latest``. Now raises with a downgrade-warning message."""
+    from parbaked.migrations import MigrationStateCorrupt
+    from parbaked.migrations._runner import _current_version
+
+    pb = _build(tmp_path)
+    with pb.engine.begin() as conn:
+        conn.execute(text(
+            "UPDATE _parbaked_schema_version SET version = 999"
+        ))
+
+    with Session(pb.engine) as session, pytest.raises(MigrationStateCorrupt) as exc_info:
+        _current_version(session)
+    msg = str(exc_info.value)
+    assert "999" in msg
+    assert str(LATEST_VERSION()) in msg
+    # The message must point at the recovery — install newer or restore.
+    assert "newer" in msg.lower() or "restore" in msg.lower()
+
+
+def test_current_version_rejects_negative_version(tmp_path: Path) -> None:
+    """#807 corruption shape 3: any non-sensical version (hand-edit
+    gone wrong). Pre-fix, silently accepted. Now raises."""
+    from parbaked.migrations import MigrationStateCorrupt
+    from parbaked.migrations._runner import _current_version
+
+    pb = _build(tmp_path)
+    with pb.engine.begin() as conn:
+        conn.execute(text(
+            "UPDATE _parbaked_schema_version SET version = -1"
+        ))
+
+    with Session(pb.engine) as session, pytest.raises(MigrationStateCorrupt):
+        _current_version(session)
+
+
+def test_apply_migrations_propagates_corruption(tmp_path: Path) -> None:
+    """``apply_migrations`` doesn't swallow ``MigrationStateCorrupt``
+    — the runner deliberately re-raises so :class:`Parbaked` boot
+    aborts rather than serving against a corrupt schema-version row."""
+    from parbaked.migrations import MigrationStateCorrupt
+
+    pb = _build(tmp_path)
+    with pb.engine.begin() as conn:
+        conn.execute(text(
+            "UPDATE _parbaked_schema_version SET version = 999"
+        ))
+
+    with pytest.raises(MigrationStateCorrupt):
+        apply_migrations(pb.engine)
+
+
+def test_admin_migrate_envelope_on_corrupt_state(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """``parbaked admin migrate --json`` against a corrupt
+    ``_parbaked_schema_version`` row emits the standard friendly
+    envelope (no Python traceback) and exits 1. Same envelope shape
+    every other ``--json`` verb produces."""
+    import json as _json
+
+    from typer.testing import CliRunner
+
+    from parbaked.cli.main import app as cli_app
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "testapp"\n')
+
+    db_path = tmp_path / "parbaked.db"
+    # Boot a clean DB so the schema-version table exists at LATEST,
+    # then corrupt it the way #807 reproduces in the wild.
+    pb = _build(tmp_path)
+    pb.engine.dispose()
+    engine = create_engine(f"sqlite:///{db_path}")
+    with engine.begin() as conn:
+        conn.execute(text(
+            "UPDATE _parbaked_schema_version SET version = 999"
+        ))
+    engine.dispose()
+
+    try:
+        runner = CliRunner(mix_stderr=False)
+    except TypeError:
+        runner = CliRunner()
+    result = runner.invoke(
+        cli_app,
+        ["admin", "migrate", "--json"],
+        env={"PARBAKED_DATABASE_URL": f"sqlite:///{db_path}"},
+    )
+    assert result.exit_code == 1, result.stdout + (result.stderr or "")
+
+    # Stdout must be empty in the error case — agents piping through
+    # ``jq`` shouldn't get a human banner.
+    assert result.stdout == ""
+
+    payload = _json.loads(result.stderr)
+    assert payload["ok"] is False
+    assert "error" in payload
+    assert "schema_version corruption" in payload["error"]
+    # No raw Python traceback leaked into the envelope.
+    assert "Traceback" not in payload["error"]
+    assert "MigrationStateCorrupt" not in payload["error"]
+
+
+def test_admin_migrate_envelope_on_multi_row_state(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Companion to the future-version envelope test, exercising the
+    multi-row corruption shape against the CLI surface."""
+    import json as _json
+
+    from typer.testing import CliRunner
+
+    from parbaked.cli.main import app as cli_app
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "testapp"\n')
+
+    db_path = tmp_path / "parbaked.db"
+    pb = _build(tmp_path)
+    pb.engine.dispose()
+    engine = create_engine(f"sqlite:///{db_path}")
+    with engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO _parbaked_schema_version (id, version) VALUES (2, 5)"
+        ))
+    engine.dispose()
+
+    try:
+        runner = CliRunner(mix_stderr=False)
+    except TypeError:
+        runner = CliRunner()
+    result = runner.invoke(
+        cli_app,
+        ["admin", "migrate", "--json"],
+        env={"PARBAKED_DATABASE_URL": f"sqlite:///{db_path}"},
+    )
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    payload = _json.loads(result.stderr)
+    assert payload["ok"] is False
+    assert "schema_version corruption" in payload["error"]
+    assert "2 rows" in payload["error"]
+    assert "DELETE" in payload["error"]
