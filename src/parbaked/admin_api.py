@@ -64,7 +64,12 @@ from parbaked._clientip import client_ip
 from parbaked.admin import _is_revoked
 from parbaked.auth.jwt import InvalidTokenError, decode_jwt
 from parbaked.auth.models import User
-from parbaked.auth.service import approve_user, reject_user
+from parbaked.auth.service import (
+    ApproveOutcome,
+    RejectOutcome,
+    approve_user,
+    reject_user,
+)
 from parbaked.auth.tokens import (
     InvalidAdminSession,
     create_password_reset_token,
@@ -427,12 +432,13 @@ def build_admin_api_router(
         # common shape for a CI script).
         body = body or _ApproveRejectBody()
         user = _find_user_by_email(session, email)
-        changed = approve_user(
+        outcome = approve_user(
             user, session,
             config=config, email=_pick_transport(not body.email_user),
             templates=templates, hooks=hooks, via="api",
             ip=client_ip(request, config),
         )
+        changed = outcome is ApproveOutcome.approved
         return {
             "ok": True,
             "user": _user_view_dict(user),
@@ -457,12 +463,13 @@ def build_admin_api_router(
         """
         body = body or _ApproveRejectBody()
         user = _find_user_by_email(session, email)
-        changed = reject_user(
+        outcome = reject_user(
             user, session,
             config=config, email=_pick_transport(not body.email_user),
             templates=templates, hooks=hooks, via="api",
             ip=client_ip(request, config),
         )
+        changed = outcome is RejectOutcome.rejected
         return {
             "ok": True,
             "user": _user_view_dict(user),

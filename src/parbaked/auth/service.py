@@ -1,4 +1,4 @@
-"""Auth orchestration service (#35, #227).
+"""Auth orchestration service (#35, #227, #425).
 
 The HTTP routes in :mod:`parbaked.auth.router` are thin translators: they
 parse the request body, call into here, then format the response. The
@@ -6,10 +6,14 @@ business logic — duplicate-email checks, password hashing, token mint,
 audit event shape, hook firing — lives in this module so that CLI / MCP /
 direct tests can reuse it without spinning up an HTTP client.
 
-Functions in here raise :class:`fastapi.HTTPException` where the route
-they replaced did. The caller decides whether to translate that into an
-HTTP body, a CLI exit code, or a structured JSON response — the
-exceptions just carry the status / detail consistently across surfaces.
+Functions in here return ``*Outcome`` enums (see :class:`VerifyOutcome`,
+:class:`ResetOutcome`, :class:`AuthenticateOutcome`, …) rather than
+raising :class:`fastapi.HTTPException` (#425). The HTTP layer translates
+outcomes to status codes at the boundary; CLI and MCP surfaces consume
+the outcomes directly without a ``try/except HTTPException`` dance. This
+keeps the service framework-agnostic — non-HTTP callers (future
+admin-API per #359, MCP tools, ``parbaked`` CLI commands) don't have to
+import FastAPI to consume orchestration results.
 """
 
 from __future__ import annotations
@@ -24,8 +28,6 @@ from uuid import UUID, uuid4
 
 import bcrypt
 import jwt
-from fastapi import status
-from fastapi.exceptions import HTTPException
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
@@ -81,19 +83,19 @@ def _dummy_password_hash() -> str:
     return bcrypt.hashpw(b"x", bcrypt.gensalt()).decode()
 
 
-def _reject_if_too_long_for_bcrypt(password: str) -> None:
-    """Raise 422 if ``password`` would be truncated by bcrypt.
+def _password_too_long_for_bcrypt(password: str) -> bool:
+    """Return True if ``password`` would be truncated by bcrypt.
 
     The limit is on the UTF-8 byte length, not the character count — a
     72-character passphrase made of 4-byte emoji would still bust the
     cap. Mirror bcrypt's own check so the user gets a real error instead
-    of a silently-shortened hash.
+    of a silently-shortened hash (#167).
+
+    Pre-#425 this helper raised :class:`fastapi.HTTPException` directly;
+    callers now check the boolean and return their own outcome enum so
+    the service stays framework-agnostic.
     """
-    if len(password.encode("utf-8")) > _BCRYPT_MAX_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Password is too long (max {_BCRYPT_MAX_BYTES} bytes).",
-        )
+    return len(password.encode("utf-8")) > _BCRYPT_MAX_BYTES
 
 
 def user_from_unverified_token(token: str, session: Session) -> User | None:
@@ -162,6 +164,24 @@ def safe_send(email: EmailTransport, message: EmailMessage) -> bool:
     return True
 
 
+class ApproveOutcome(enum.StrEnum):
+    """Result of :func:`approve_user` — was this a real transition?
+
+    The boolean equivalent (``True`` if newly approved, ``False`` if
+    already-active no-op) lives in :attr:`changed` on the helper return
+    below — pre-#425 the function returned that bool directly; the enum
+    formalises the outcome shape for consistency with the rest of the
+    service. Mapping to the prior bool: ``approved`` → True,
+    ``already_active`` → False.
+    """
+
+    approved = "approved"
+    """User was pending/rejected and is now active. Side-effects fired."""
+
+    already_active = "already_active"
+    """No-op — user was already active. No side-effects fired (#336)."""
+
+
 def approve_user(
     user: User,
     session: Session,
@@ -172,11 +192,12 @@ def approve_user(
     hooks: Hooks,
     via: str,
     ip: str | None = None,
-) -> bool:
+) -> ApproveOutcome:
     """Approve a user. Idempotent — re-approving an active user is a no-op.
 
-    Returns True if the user was newly approved (DB write + side-effects
-    fired), False if they were already active.
+    Returns :attr:`ApproveOutcome.approved` if the user was newly approved
+    (DB write + side-effects fired), :attr:`ApproveOutcome.already_active`
+    if they were already active.
 
     ``via`` is recorded as ``extra={"via": via}`` on the audit event so the
     operator can see which entry point triggered the action (magic_link,
@@ -193,7 +214,7 @@ def approve_user(
     """
     if user.status == UserStatus.active:
         # No-op. Side-effects intentionally skipped — see docstring.
-        return False
+        return ApproveOutcome.already_active
 
     now = datetime.now(UTC)
     user.status = UserStatus.active
@@ -228,7 +249,23 @@ def approve_user(
         extra={"via": via},
     )
     hooks.fire("approve", user)
-    return True
+    return ApproveOutcome.approved
+
+
+class RejectOutcome(enum.StrEnum):
+    """Result of :func:`reject_user` — was this a real transition?
+
+    Symmetric to :class:`ApproveOutcome`. Pre-#425 the function returned
+    a bool; the enum formalises the shape so non-HTTP callers don't have
+    to reverse-engineer truthy/falsy semantics. Mapping: ``rejected`` →
+    True, ``already_rejected`` → False.
+    """
+
+    rejected = "rejected"
+    """User was pending/active and is now rejected. Side-effects fired."""
+
+    already_rejected = "already_rejected"
+    """No-op — user was already rejected. No side-effects fired (#336)."""
 
 
 def reject_user(
@@ -241,10 +278,11 @@ def reject_user(
     hooks: Hooks,
     via: str,
     ip: str | None = None,
-) -> bool:
+) -> RejectOutcome:
     """Reject a user. Idempotent — re-rejecting is a no-op.
 
-    Returns True if the user was newly rejected, False if already rejected.
+    Returns :attr:`RejectOutcome.rejected` if the user was newly rejected,
+    :attr:`RejectOutcome.already_rejected` if they were already rejected.
 
     Sets ``revoked_at = now()`` so any outstanding JWT for the user is
     immediately invalidated (#37).
@@ -258,7 +296,7 @@ def reject_user(
     """
     if user.status == UserStatus.rejected:
         # No-op. Side-effects intentionally skipped — see docstring.
-        return False
+        return RejectOutcome.already_rejected
 
     user.status = UserStatus.rejected
     user.revoked_at = datetime.now(UTC)
@@ -281,7 +319,7 @@ def reject_user(
         extra={"via": via},
     )
     hooks.fire("reject", user)
-    return True
+    return RejectOutcome.rejected
 
 
 def _resend_verify_for_pending(
@@ -337,6 +375,29 @@ def _resend_verify_for_pending(
     return send_verify_email
 
 
+class SignupOutcome(enum.StrEnum):
+    """Result of :func:`signup_user` — did the signup succeed or get refused?
+
+    pydantic catches malformed emails and short passwords at the HTTP
+    boundary, so this enum only carries the post-validation branches.
+    The only refusal branch is ``password_too_long`` — bcrypt silently
+    truncates input past 72 bytes (#167) so we reject before hashing.
+    Duplicate-email signups still report ``success`` because the
+    anti-enumeration contract (#179) demands an identical response shape
+    for fresh and duplicate signups; the duplicate-detection logic is
+    inside the function and reflected in the returned payload
+    (``reported_user_id`` / ``send_verify_email``).
+    """
+
+    success = "success"
+    """Signup recorded (fresh OR duplicate — see #179). Caller should
+    return the populated payload tuple."""
+
+    password_too_long = "password_too_long"
+    """Submitted password exceeds the 72-byte bcrypt cap (#167). Caller
+    should return 422 at the HTTP layer."""
+
+
 def signup_user(
     email: str,
     name: str,
@@ -349,11 +410,23 @@ def signup_user(
     hooks: Hooks,
     verify_url_prefix: str,
     ip: str | None = None,
-) -> tuple[User, UserStatus, bool, Callable[[], None] | None, str]:
+) -> tuple[
+    SignupOutcome,
+    User | None,
+    UserStatus | None,
+    bool,
+    Callable[[], None] | None,
+    str | None,
+]:
     """Create a pending user.
 
-    Returns ``(user, reported_status, email_sent, send_verify_email,
-    reported_user_id)``.
+    Returns ``(outcome, user, reported_status, email_sent,
+    send_verify_email, reported_user_id)``.
+
+    On :attr:`SignupOutcome.success` (both fresh and duplicate-signup
+    branches), every payload slot after ``outcome`` is populated. On
+    :attr:`SignupOutcome.password_too_long`, every slot after ``outcome``
+    is ``None``/``False`` (no user was created).
 
     ``reported_status`` is what the API/CLI should claim back to the
     caller. For a fresh signup it equals ``user.status`` (always
@@ -399,8 +472,9 @@ def signup_user(
     FastAPI type) out of the service layer so non-HTTP surfaces don't
     have to fabricate one (#261 item 2).
 
-    Raises :class:`HTTPException` 422 if the password would be truncated
-    by bcrypt. Duplicate-email signups return the existing user with the
+    Returns :attr:`SignupOutcome.password_too_long` if the password would
+    be truncated by bcrypt (#167); the caller maps that to 422 at the
+    HTTP layer. Duplicate-email signups return the existing user with the
     same response shape as a fresh signup so the API doesn't enumerate
     accounts (#179, #189).
 
@@ -411,7 +485,15 @@ def signup_user(
     """
     # bcrypt truncates past 72 bytes — reject before hashing so a
     # long passphrase doesn't silently drop entropy (#167).
-    _reject_if_too_long_for_bcrypt(password)
+    if _password_too_long_for_bcrypt(password):
+        return (
+            SignupOutcome.password_too_long,
+            None,
+            None,
+            False,
+            None,
+            None,
+        )
 
     # Normalise email at signup so case variants of the same address
     # ("Foo@x.com" and "foo@x.com") can't both create accounts (#164).
@@ -484,7 +566,14 @@ def signup_user(
         # ``status`` + ``email_sent`` values above — even a future
         # change that loosens those constants can't accidentally
         # re-expose the row id through this path.
-        return existing, UserStatus.pending, config.email_enabled, send_verify_email, str(uuid4())
+        return (
+            SignupOutcome.success,
+            existing,
+            UserStatus.pending,
+            config.email_enabled,
+            send_verify_email,
+            str(uuid4()),
+        )
 
     user = User(
         email=email_normalised,
@@ -549,7 +638,14 @@ def signup_user(
             # concurrent-write shape of the same "duplicate signup"
             # case, so it has to apply the same defense-in-depth
             # against leaking the persistent row id.
-            return winner, UserStatus.pending, config.email_enabled, send_verify_email, str(uuid4())
+            return (
+                SignupOutcome.success,
+                winner,
+                UserStatus.pending,
+                config.email_enabled,
+                send_verify_email,
+                str(uuid4()),
+            )
         raise
     session.refresh(user)
 
@@ -604,7 +700,14 @@ def signup_user(
     # randomisation in #636 applies only to the duplicate branches
     # above — a legitimate first-signup needs the actual id back so
     # the consumer can persist it / show it in a confirmation UI.
-    return user, user.status, config.email_enabled, send_verify_email, str(user.id)
+    return (
+        SignupOutcome.success,
+        user,
+        user.status,
+        config.email_enabled,
+        send_verify_email,
+        str(user.id),
+    )
 
 
 class VerifyOutcome(enum.StrEnum):
@@ -696,6 +799,38 @@ def verify_email(
     return VerifyOutcome.verified, user
 
 
+class AuthenticateOutcome(enum.StrEnum):
+    """Result of :func:`authenticate_user` — which login branch ran.
+
+    The HTTP layer translates each outcome to a 401/403 with the right
+    detail string; CLI / MCP / future admin-API surfaces consume the
+    enum directly without a ``try/except HTTPException`` (#425).
+    """
+
+    success = "success"
+    """Credentials verified, account is active + verified. Caller gets
+    a freshly-minted JWT in the third tuple slot."""
+
+    invalid_credentials = "invalid_credentials"
+    """Unknown email OR wrong password. Both branches burn a bcrypt
+    hash so the response times match — exposing the precise reason
+    would leak which addresses are registered (#133). HTTP layer
+    returns 401."""
+
+    not_verified = "not_verified"
+    """Correct credentials, but ``email_verified_at`` is still ``None``.
+    The user hasn't clicked their verify magic link yet — the recovery
+    path is user-actionable so the HTTP layer surfaces an explicit
+    message. 403 at the HTTP boundary."""
+
+    not_active = "not_active"
+    """Correct credentials + email verified, but the user's ``status``
+    is pending or rejected. The two states deliberately collapse
+    into one outcome (#136 option 3) — exposing the precise admin
+    decision offers no recovery and leaks moderation state. 403 at
+    the HTTP boundary with the generic ``Account not active`` copy."""
+
+
 def authenticate_user(
     email: str,
     password: str,
@@ -703,26 +838,27 @@ def authenticate_user(
     session: Session,
     config: ParbakedConfig,
     ip: str | None = None,
-) -> tuple[str, User]:
-    """Authenticate an email + password. Returns ``(jwt_token, user)``.
+) -> tuple[AuthenticateOutcome, User | None, str | None]:
+    """Authenticate an email + password.
 
-    Raises :class:`HTTPException`:
-    - 401 ``Invalid credentials`` for unknown email or wrong password.
-      Both branches burn a bcrypt hash so the response times match —
-      otherwise the unknown-email branch returns in <1ms while the
-      wrong-password branch takes ~100ms, leaking which addresses are
-      registered (#133).
-    - 403 ``Email not yet verified — ...`` if the user signed up but
-      hasn't clicked the verify magic link yet (the recovery path is
-      user-actionable, so the message stays explicit).
-    - 403 ``Account not active`` if the user is pending or rejected.
-      Both states share the message (#136 option 3): exposing the
-      precise admin decision offers no recovery to the user and leaks
-      internal moderation state.
+    Returns ``(outcome, user, jwt_token)``.
+
+    On :attr:`AuthenticateOutcome.success` both ``user`` and ``jwt_token``
+    are populated. On every refusal outcome ``jwt_token`` is ``None``;
+    ``user`` is ``None`` for :attr:`AuthenticateOutcome.invalid_credentials`
+    (since the row may not exist) and populated for the post-credential
+    branches (``not_verified``, ``not_active``).
 
     The hooks/email/templates dependencies aren't taken because login
     has no side-effects beyond the audit log and the JWT mint — a
     successful login doesn't email anyone or fire a hook.
+
+    Pre-#425 this function raised :class:`fastapi.HTTPException` (401
+    for invalid_credentials, 403 for not_verified / not_active). The
+    outcome enum carries the same information without forcing CLI /
+    MCP callers to catch FastAPI exceptions; the HTTP layer in
+    :func:`parbaked.auth.router.login` translates outcomes back to the
+    same status codes + detail strings.
     """
     # Lookup is case-insensitive — emails are stored lower-cased at
     # signup (#164) so "Foo@X.com" and "foo@x.com" resolve to the same
@@ -742,9 +878,7 @@ def authenticate_user(
             success=False,
             extra={"reason": "invalid_credentials"},
         )
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials"
-        )
+        return AuthenticateOutcome.invalid_credentials, None, None
     if not verify_password(password, user.password_hash):
         log_event(
             "login.fail",
@@ -753,9 +887,7 @@ def authenticate_user(
             success=False,
             extra={"reason": "invalid_credentials"},
         )
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials"
-        )
+        return AuthenticateOutcome.invalid_credentials, None, None
     # Account-state branches below run only on a correct-password request,
     # which means the caller already proved they own the account — so
     # surfacing "unverified" vs "not active" doesn't help an enumerator.
@@ -775,10 +907,7 @@ def authenticate_user(
             success=False,
             extra={"reason": "unverified"},
         )
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Email not yet verified — check your inbox for the verification link.",
-        )
+        return AuthenticateOutcome.not_verified, user, None
     if user.status == UserStatus.pending:
         log_event(
             "login.fail",
@@ -788,9 +917,7 @@ def authenticate_user(
             success=False,
             extra={"reason": "pending_approval"},
         )
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, detail="Account not active"
-        )
+        return AuthenticateOutcome.not_active, user, None
     if user.status == UserStatus.rejected:
         log_event(
             "login.fail",
@@ -800,13 +927,11 @@ def authenticate_user(
             success=False,
             extra={"reason": "rejected"},
         )
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, detail="Account not active"
-        )
+        return AuthenticateOutcome.not_active, user, None
 
     token = create_jwt(user.id, config)
     log_event("login.success", user_id=str(user.id), email=user.email, ip=ip)
-    return token, user
+    return AuthenticateOutcome.success, user, token
 
 
 def request_password_reset(
@@ -1054,6 +1179,22 @@ def _scrubbed_email_for(user_id: UUID) -> str:
     return f"deleted-{user_id}@{_DELETED_EMAIL_DOMAIN}"
 
 
+class DeleteOutcome(enum.StrEnum):
+    """Result of :func:`delete_user`.
+
+    Single-outcome enum today — the soft-delete flow doesn't have
+    refusal branches (the caller has already proven they own the
+    row via :func:`current_user` before this service is called). The
+    enum exists for shape consistency with the rest of the service
+    (#425) and to leave room for future branches (e.g. "row already
+    deleted" once we add a guard against double-delete races).
+    """
+
+    deleted = "deleted"
+    """Scrub committed; ``revoked_at`` set, row marked rejected,
+    audit event emitted, ``on_delete`` hook fired."""
+
+
 def delete_user(
     user: User,
     *,
@@ -1061,7 +1202,7 @@ def delete_user(
     config: ParbakedConfig,  # noqa: ARG001 — kept for symmetry + future config hooks
     hooks: Hooks,
     ip: str | None = None,
-) -> User:
+) -> tuple[DeleteOutcome, User]:
     """Soft-delete the authenticated user (#275, GDPR Article 17).
 
     Cascade scrub on the parbaked-owned row:
@@ -1090,9 +1231,10 @@ def delete_user(
     AGENTS.md "GDPR account self-service") tells consumers to register
     an ``on_delete`` hook to cascade-clean their own tables.
 
-    Returns the scrubbed :class:`User` so callers can pass it into
-    additional logging / response bodies. The hook receives the same
-    scrubbed instance.
+    Returns ``(DeleteOutcome.deleted, user)`` — the second slot is the
+    scrubbed :class:`User` so callers can pass it into additional
+    logging / response bodies. The hook receives the same scrubbed
+    instance.
     """
     user.revoked_at = datetime.now(UTC)
     user.status = UserStatus.rejected
@@ -1109,7 +1251,7 @@ def delete_user(
         ip=ip,
     )
     hooks.fire("delete", user)
-    return user
+    return DeleteOutcome.deleted, user
 
 
 class EmailChangeOutcome(enum.StrEnum):

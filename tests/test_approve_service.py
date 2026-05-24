@@ -20,7 +20,13 @@ from sqlmodel import Session, SQLModel
 from parbaked import ParbakedConfig
 from parbaked.app import Parbaked
 from parbaked.auth.models import User, UserStatus
-from parbaked.auth.service import approve_user, reject_user, safe_send
+from parbaked.auth.service import (
+    ApproveOutcome,
+    RejectOutcome,
+    approve_user,
+    reject_user,
+    safe_send,
+)
 from parbaked.email import ConsoleEmail
 from parbaked.email.base import EmailMessage
 from parbaked.email.templates import Templates
@@ -77,12 +83,12 @@ def test_approve_user_flips_to_active_and_fires_hook(pb) -> None:
 
     with Session(instance.engine) as s:
         u = s.get(User, user.id)
-        changed = approve_user(
+        outcome = approve_user(
             u, s, config=config, email=instance.email,
             templates=Templates(), hooks=hooks, via="test",
         )
 
-    assert changed is True
+    assert outcome is ApproveOutcome.approved
     assert fired == ["u@example.com"]
 
     with Session(instance.engine) as s:
@@ -103,14 +109,14 @@ def test_approve_user_is_idempotent_for_already_active(pb) -> None:
     fired = []
     with Session(instance.engine) as s:
         u = s.get(User, user.id)
-        changed = approve_user(
+        outcome = approve_user(
             u, s, config=config, email=instance.email,
             templates=Templates(),
             hooks=Hooks(on_approve=lambda u: fired.append(u.email)),
             via="test",
         )
 
-    assert changed is False
+    assert outcome is ApproveOutcome.already_active
     assert fired == []  # hook not fired on no-op
 
 
@@ -140,12 +146,12 @@ def test_reject_user_flips_to_rejected_and_sets_revoked_at(pb) -> None:
 
     with Session(instance.engine) as s:
         u = s.get(User, user.id)
-        changed = reject_user(
+        outcome = reject_user(
             u, s, config=config, email=instance.email,
             templates=Templates(), hooks=Hooks(), via="test",
         )
 
-    assert changed is True
+    assert outcome is RejectOutcome.rejected
     with Session(instance.engine) as s:
         u = s.get(User, user.id)
         assert u.status == UserStatus.rejected
@@ -163,12 +169,12 @@ def test_reject_user_is_idempotent(pb) -> None:
 
     with Session(instance.engine) as s:
         u = s.get(User, user.id)
-        changed = reject_user(
+        outcome = reject_user(
             u, s, config=config, email=instance.email,
             templates=Templates(), hooks=Hooks(), via="test",
         )
 
-    assert changed is False
+    assert outcome is RejectOutcome.already_rejected
 
 
 # -------------------- safe_send unifies #36 --------------------
@@ -276,14 +282,14 @@ def test_approve_user_no_op_sends_no_email_and_no_audit_and_no_hook(
         instance.engine
     ) as s:
         u = s.get(User, user.id)
-        changed = approve_user(
+        outcome = approve_user(
             u, s, config=config, email=instance.email,
             templates=Templates(),
             hooks=Hooks(on_approve=lambda u: fired.append(u.email)),
             via="test",
         )
 
-    assert changed is False
+    assert outcome is ApproveOutcome.already_active
     # No second welcome email — the load-bearing assertion for #336.
     assert instance.email.sent == [], (  # type: ignore[union-attr]
         "no-op approve should not re-send the welcome email"
@@ -329,14 +335,14 @@ def test_reject_user_no_op_sends_no_email_and_no_audit_and_no_hook(
         instance.engine
     ) as s:
         u = s.get(User, user.id)
-        changed = reject_user(
+        outcome = reject_user(
             u, s, config=config, email=instance.email,
             templates=Templates(),
             hooks=Hooks(on_reject=lambda u: fired.append(u.email)),
             via="test",
         )
 
-    assert changed is False
+    assert outcome is RejectOutcome.already_rejected
     assert instance.email.sent == [], (  # type: ignore[union-attr]
         "no-op reject should not re-send the rejection email"
     )
