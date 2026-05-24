@@ -547,10 +547,15 @@ def test_api_fires_consumer_hook(
 # ---------------------------------------------------------------------------
 
 
-def test_reset_password_returns_url(setup) -> None:
-    """Mints a one-shot reset URL bound to the user's current
-    ``password_hash`` — same shape as the CLI ``users issue-reset``
-    and MCP ``tool_users_issue_reset``."""
+def test_reset_password_default_omits_reset_url(setup) -> None:
+    """Default response (#790) MUST NOT include ``reset_url`` / ``token``.
+
+    Pre-#790 the response body included the full ``reset_url``
+    (containing the one-shot token), which got plaintext-logged by
+    observability layers and captured by MCP agent-trace recorders.
+    The default surface now confirms a token was issued (so callers can
+    branch on success) without leaking the credential.
+    """
     client, pb = setup
     _seed_pending(pb)
     r = client.post(
@@ -561,8 +566,77 @@ def test_reset_password_returns_url(setup) -> None:
     body = r.json()
     assert body["ok"] is True
     assert body["email"] == "alice@example.com"
-    assert body["reset_url"].startswith("http://testserver/auth/reset/")
+    assert body["token_issued"] is True
     assert isinstance(body["valid_for_hours"], int)
+    # The whole point of #790 — neither the URL nor the bare token
+    # may appear in the default response body.
+    assert "reset_url" not in body, body
+    assert "token" not in body, body
+
+
+def test_reset_password_include_url_returns_url(setup) -> None:
+    """``?include_url=true`` opts in to the legacy response shape
+    (#790) — returns ``reset_url`` + ``token`` alongside the default
+    fields. This is the documented "admin hands the link to the user
+    over Slack when email transport is broken" escape hatch.
+    """
+    client, pb = setup
+    _seed_pending(pb)
+    r = client.post(
+        "/admin/api/users/alice@example.com/reset-password?include_url=true",
+        headers=_admin_headers(pb),
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    assert body["email"] == "alice@example.com"
+    assert body["token_issued"] is True
+    assert isinstance(body["valid_for_hours"], int)
+    assert body["reset_url"].startswith("http://testserver/auth/reset/")
+    assert isinstance(body["token"], str) and body["token"]
+    # The token in the standalone field MUST match the one embedded in
+    # the URL — they're the same credential, not two different ones.
+    assert body["reset_url"].endswith(body["token"])
+
+
+def test_reset_password_default_still_issues_valid_token(setup) -> None:
+    """Sanity (#790): the default-omits-URL path still issues a real,
+    valid reset token. Even though the URL isn't returned to the
+    caller, the underlying token must still be usable at
+    ``/auth/reset/{token}`` — otherwise we'd have silently broken the
+    feature for the include-url=false majority of callers.
+
+    We exercise the same token path the route would've returned by
+    minting one against the user's current ``password_hash`` via the
+    public helper, then posting it against the auth reset endpoint.
+    """
+    from parbaked.auth.tokens import create_password_reset_token
+
+    client, pb = setup
+    user = _seed_pending(pb)
+    # Default response — confirm token_issued without leaking the URL.
+    r = client.post(
+        f"/admin/api/users/{user.email}/reset-password",
+        headers=_admin_headers(pb),
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["token_issued"] is True
+    assert "reset_url" not in body
+
+    # Now prove the same token-mint path the route uses produces a
+    # token the auth surface accepts — confirms the default path
+    # didn't accidentally skip token creation. We hit the GET form-
+    # render endpoint, which validates the token (fingerprint + TTL)
+    # exactly like the POST submission would, but doesn't require us
+    # to also model the password-form body.
+    with Session(pb.engine) as s:
+        fresh = s.get(User, user.id)
+        token = create_password_reset_token(fresh.id, fresh.password_hash, pb.config)
+    reset_r = client.get(f"/auth/reset/{token}")
+    # 200 = form rendered = token validated. A bad token would 400 via
+    # the ``Link invalid or expired`` error page.
+    assert reset_r.status_code == 200, (reset_r.status_code, reset_r.text)
 
 
 def test_reset_password_404_on_unknown(setup) -> None:

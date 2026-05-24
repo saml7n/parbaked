@@ -15,6 +15,17 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+- **#790 MED — `POST /admin/api/users/{email}/reset-password` no
+  longer returns the full reset URL+token by default.** Pre-fix, the
+  response body included `reset_url` (with the one-shot token) which
+  got plaintext-logged by observability layers and captured by MCP
+  agent-trace recorders. Now the default response is just
+  `{"ok": true, "token_issued": true}`; callers who genuinely need
+  the URL (admin handing it to user via Slack when email transport
+  is broken) opt in via `?include_url=true`. Same token / same TTL
+  / same fingerprint binding — only the default surface is safer.
+  Found via Sam's pre-stable ChatGPT review pass.
+
 ### Fixed
 
 ## [1.4.0a26] — 2026-05-24
