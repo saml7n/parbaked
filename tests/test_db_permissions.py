@@ -78,8 +78,9 @@ def test_db_file_chmod_repaired_on_remigrate(project_dir: Path) -> None:
     the file's perms (e.g. ``chmod -R 644 /data``) gets the 0600
     correction back on the next boot or ``parbaked admin migrate``.
     """
-    from parbaked.migrations import apply_migrations
     from sqlmodel import create_engine
+
+    from parbaked.migrations import apply_migrations
 
     db_path = project_dir / "parbaked.db"
     app = FastAPI()
@@ -114,8 +115,9 @@ def test_db_chmod_skips_memory_url() -> None:
     """``sqlite:///:memory:`` has no on-disk file — the chmod helper
     must be a no-op rather than throwing (#805).
     """
-    from parbaked.migrations._runner import _harden_sqlite_db_perms
     from sqlmodel import create_engine
+
+    from parbaked.migrations._runner import _harden_sqlite_db_perms
 
     engine = create_engine(
         "sqlite:///:memory:", connect_args={"check_same_thread": False}
