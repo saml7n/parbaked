@@ -160,6 +160,16 @@ See [#60](https://github.com/saml7n/parbaked/issues/60) for the eject command. T
 
 The sentinel shape (`# parbaked-export (v1)`) is part of the format contract. A future breaking change to the export layout bumps the version (`(v2)`, `(v3)`); the leading `# parbaked-export` prefix stays so older consumers parsing the manifest still recognise it as an eject archive.
 
+### CSV NULL marker (#811)
+
+The eject CSVs use **`\N` (backslash + capital N) as the canonical NULL marker** — the PostgreSQL `COPY` convention. Every SQL NULL serialises to `\N`; every other value (including the genuine empty string `""`) serialises to itself. This applies uniformly to all nullable column types — datetime, integer, string, decimal, UUID — so the read side has one rule.
+
+- **Loading into Postgres** with no parbaked tooling: `\copy users FROM 'users.csv' WITH (FORMAT csv, HEADER, NULL '\N')`. The marker is the COPY default; the syntax is verbatim from the [Postgres docs](https://www.postgresql.org/docs/current/sql-copy.html).
+- **Loading into SQLite**: import normally, then `UPDATE users SET email_verified_at = NULL WHERE email_verified_at = '\N'` for each nullable column. SQLite's `.import` doesn't have native NULL-marker recognition.
+- **Loading via `csv.DictReader`** in Python: cells equal to `'\N'` are SQL NULL; convert to `None` before constructing your model. The shared decoder lives at `parbaked.eject._deserialize_cell` (paired with the writer's `_serialize_cell`).
+
+This contract distinguishes "the value is SQL NULL" from "the value is the empty string" — both are valid states in nullable columns, and pre-#811 they collided in the CSV (both wrote as `""`). The marker is symmetric: the writer emits it, the documented decoder consumes it, every nullable type rides on the same one rule.
+
 ---
 
 If you find a mismatch between this page and parbaked's actual behaviour, that's a bug. Open an issue.

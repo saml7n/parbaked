@@ -111,6 +111,13 @@ promises a CHANGELOG migration recipe for every breaking change.
   ("async hooks are not supported in v1.4; wrap async work in
   `parbaked.jobs` from a sync hook"). Native async-hook support is
   a v1.5 roadmap item.
+- **#811 STABLE-BLOCKER — `parbaked eject` CSVs now round-trip via
+  SQLModel re-hydration on empty datetime columns.** Pre-fix, empty
+  datetime cells wrote as `""` and failed to re-hydrate (schema
+  `datetime | None`, got `""`). This broke the
+  `docs/data-format-guarantees.md` round-trip contract. Now: canonical
+  NULL marker at write + read via shared helper; every nullable
+  column type round-trips cleanly. Found via Phase 2I + PM call.
 
 ## [1.4.0a26] — 2026-05-24
 

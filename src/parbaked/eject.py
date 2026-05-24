@@ -408,19 +408,40 @@ def _dump_consumer_table_csv(engine, table, csv_path: Path) -> int:
     return len(rows)
 
 
+# Canonical NULL marker for the eject CSV format (#811).
+#
+# Pre-fix, ``None`` was serialised as ``""`` — indistinguishable from
+# a genuine empty string in the destination column. On re-hydration
+# through SQLModel an ``""`` cell handed to a ``datetime | None`` field
+# raised a validation error (``""`` isn't a parseable timestamp), so the
+# off-boarding archive round-tripped cleanly only for tables with no
+# nullable non-string columns.
+#
+# The marker is the PostgreSQL ``COPY`` convention (``\N``). Picked
+# because (a) it's the de-facto standard for "this CSV cell is SQL
+# NULL," (b) Postgres ``COPY ... WITH (NULL '\N')`` recognises it
+# natively, and (c) it's visually obvious to a human eyeballing the
+# CSV that an empty cell is empty-string and ``\N`` is NULL. Applied
+# uniformly to ALL nullable columns (datetime, int, str, …) so the
+# eject reader has one rule.
+_NULL_MARKER = "\\N"
+
+
 def _serialize_cell(value):
     """Turn a Python value into something the csv module accepts.
 
-    datetimes go to ISO 8601 UTC strings (Postgres / SQLite both parse
-    them on import). UUIDs go to canonical string form. Booleans stay
-    as 0/1 so the column-type stays integer-importable. String-shaped
-    cells (everything else) go through :func:`_safe_csv_cell` so any
-    formula-trigger leading character (``=``, ``+``, ``-``, ``@``,
-    ``\\t``, ``\\r``) is neutralised before the spreadsheet app sees
-    it (#403, OWASP CSV Injection).
+    ``None`` becomes the canonical NULL marker (:data:`_NULL_MARKER`,
+    ``\\N``) so a re-hydrating reader can distinguish "SQL NULL" from
+    "empty string" (#811). datetimes go to ISO 8601 UTC strings (Postgres
+    / SQLite both parse them on import). UUIDs go to canonical string
+    form. Booleans stay as 0/1 so the column-type stays integer-importable.
+    String-shaped cells (everything else) go through :func:`_safe_csv_cell`
+    so any formula-trigger leading character (``=``, ``+``, ``-``, ``@``,
+    ``\\t``, ``\\r``) is neutralised before the spreadsheet app sees it
+    (#403, OWASP CSV Injection).
     """
     if value is None:
-        return ""
+        return _NULL_MARKER
     if isinstance(value, bool):
         return 1 if value else 0
     if isinstance(value, datetime):
@@ -437,6 +458,26 @@ def _serialize_cell(value):
     if isinstance(value, (int, float, Decimal)):
         return value
     return _safe_csv_cell(str(value))
+
+
+def _deserialize_cell(value: str):
+    """Inverse of :func:`_serialize_cell` for the NULL marker (#811).
+
+    The bare minimum the re-hydration round-trip needs: map the
+    canonical NULL marker (:data:`_NULL_MARKER`) back to Python
+    ``None`` before handing the cell to SQLModel. Every other value
+    is returned verbatim — SQLModel's Pydantic validators handle the
+    type coercion (ISO 8601 → datetime, "1" / "0" → bool, etc.).
+
+    Symmetric with :func:`_serialize_cell` so the contract is one
+    line: write ``\\N`` for NULL on the way out, read ``\\N`` as
+    None on the way back in. Operators using ``psql``'s ``COPY ...
+    WITH (NULL '\\N')`` get the same semantics natively — see
+    ``docs/data-format-guarantees.md``.
+    """
+    if value == _NULL_MARKER:
+        return None
+    return value
 
 
 def _render_env_example(config: ParbakedConfig) -> str:
@@ -526,7 +567,13 @@ from parbaked **v{__version__}**.
   of the parbaked engine you ejected from). Kept for back-compat; prefer
   the dialect-suffixed files for new tooling.
 - ``data/`` — one CSV per table, parbaked-owned and consumer-defined,
-  UTF-8, quoted strings.
+  UTF-8, quoted strings. **NULL marker:** SQL NULL cells are written
+  as ``\\N`` (the PostgreSQL ``COPY`` default) so the empty-string
+  value and the NULL value can be told apart on re-import. Load with
+  ``\\copy <table> FROM '<table>.csv' WITH (FORMAT csv, HEADER, NULL
+  '\\N')`` for native Postgres semantics; for SQLite, import normally
+  then ``UPDATE <table> SET <col> = NULL WHERE <col> = '\\N'`` for each
+  nullable column (#811).
 
 ### Parbaked-owned tables
 

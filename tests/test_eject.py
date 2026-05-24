@@ -1176,7 +1176,12 @@ def test_eject_csv_mitigation_applies_to_all_cells_defence_in_depth() -> None:
     # Non-string cell types are unaffected (no formula-injection risk
     # in booleans, ints, datetimes, UUIDs — their serialisation never
     # produces a formula-trigger prefix).
-    assert _serialize_cell(None) == ""
+    #
+    # ``None`` post-#811 emits the canonical NULL marker (``\N``, the
+    # PostgreSQL COPY convention) — not ``""`` — so the round-trip can
+    # distinguish "SQL NULL" from "empty string." The marker is
+    # apostrophe-free, so the #403 contract is preserved.
+    assert _serialize_cell(None) == "\\N"
     assert _serialize_cell(True) == 1
     assert _serialize_cell(False) == 0
 
