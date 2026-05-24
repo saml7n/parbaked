@@ -518,7 +518,7 @@ Use `parbaked.toml` for non-secret config (app_name, app_url, rate-limit tuning,
 | `PARBAKED_RATELIMIT_RESET_TOKEN` | `10/minute` | Per-IP limit on `/auth/reset/{token}` (GET + POST, #566). |
 | `PARBAKED_RATELIMIT_GLOBAL` | `100/minute` | Per-IP default for everything. |
 | `PARBAKED_JWT_EXPIRY_DAYS` | `7` | Session token lifetime. |
-| `PARBAKED_TRUST_PROXY_HEADERS` | `false` | When `true`, use leftmost `X-Forwarded-For` as client IP and rate-limiter key. `parbaked deploy` sets this in the generated fly.toml; flip on manually when running behind your own proxy (Cloudflare / nginx). Leaving it `false` is safe-by-default for raw-VPS / direct-port exposure. |
+| `PARBAKED_TRUST_PROXY_HEADERS` | `false` | When `true`, use leftmost `X-Forwarded-For` as client IP and rate-limiter key. **WARNING (#794):** only safe when the upstream proxy OVERWRITES inbound XFF. Fly's edge APPENDS (see #726) — leaving this `false` is mandatory on Fly. The runtime emits a one-shot stderr WARN at boot whenever this is `true`. Leaving it `false` is safe-by-default for raw-VPS / direct-port exposure AND for Fly deploys. |
 | `PARBAKED_LOG_FORMAT` | auto | `json` in prod, `text` in dev. Override to pin a format. |
 | `PARBAKED_DATABASE_URL` | `sqlite:///./parbaked.db` | SQLite-only. Standard SQLAlchemy URL. |
 | `PARBAKED_FLY_REGION` | `lhr` | Region for generated fly.toml. |

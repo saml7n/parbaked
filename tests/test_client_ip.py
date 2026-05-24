@@ -236,3 +236,77 @@ def test_admin_login_failure_records_client_ip(setup, caplog) -> None:
     events = _audit_events(caplog)
     fail = next(e for e in events if e["event"] == "admin.login.fail")
     assert fail.get("ip") == "testclient"
+
+
+# -------------------- #794: startup warning for trust_proxy_headers --------------------
+
+
+def _build_for_warning_test(
+    tmp_path: Path, trust_proxy_headers: bool
+) -> Parbaked:
+    """Minimal Parbaked build for exercising the startup-warning path.
+
+    No-email mode, banner off, explicit secrets — the only knob under
+    test is ``trust_proxy_headers``.
+    """
+    config = ParbakedConfig(
+        app_url="http://testserver",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+        trust_proxy_headers=trust_proxy_headers,
+    )
+    return Parbaked(
+        FastAPI(),
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        admin_password="testadmin",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+
+
+def test_trust_proxy_headers_true_emits_startup_warning(
+    tmp_path: Path, capsys
+) -> None:
+    """#794: flipping ``trust_proxy_headers=True`` must trigger a one-shot
+    stderr WARN at boot. Pre-fix, the knob could be flipped on with no
+    warning, and any deploy whose upstream proxy APPENDS XFF (Fly's
+    edge, plenty of off-the-shelf reverse-proxy configs) would silently
+    allow IP-spoofing via ``X-Forwarded-For`` and bypass per-IP rate
+    limits + audit trails.
+    """
+    _build_for_warning_test(tmp_path, trust_proxy_headers=True)
+    err = capsys.readouterr().err
+    assert "PARBAKED_TRUST_PROXY_HEADERS" in err
+    assert "dangerous" in err.lower()
+
+
+def test_trust_proxy_headers_false_no_warning(tmp_path: Path, capsys) -> None:
+    """Safe default — no boot noise when ``trust_proxy_headers=False``."""
+    _build_for_warning_test(tmp_path, trust_proxy_headers=False)
+    err = capsys.readouterr().err
+    assert "PARBAKED_TRUST_PROXY_HEADERS" not in err
+    assert "X-Forwarded-For" not in err
+
+
+def test_trust_proxy_headers_warning_includes_xff_explanation(
+    tmp_path: Path, capsys
+) -> None:
+    """The warning text must name the append-vs-overwrite trap and call
+    out Fly so operators can connect the knob to the actual failure
+    mode (#726 reproducer: 30/30 brute-force attempts succeeded by
+    rotating XFF). Pure prose / banner without the explanation would
+    leave the operator no better off than the silent-default state.
+    """
+    _build_for_warning_test(tmp_path, trust_proxy_headers=True)
+    err = capsys.readouterr().err
+    # Names the header so a grep for XFF turns this up.
+    assert "X-Forwarded-For" in err
+    # Names the failure mode — append vs overwrite — so the operator
+    # can check their own proxy's behaviour.
+    assert "APPEND" in err.upper()
+    assert "OVERWRITE" in err.upper()
+    # References Fly / #726 so the reader can find the empirical
+    # reproducer and history.
+    assert "Fly" in err or "#726" in err

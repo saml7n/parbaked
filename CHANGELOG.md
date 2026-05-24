@@ -39,6 +39,17 @@ promises a CHANGELOG migration recipe for every breaking change.
   (`is_reserved_path`), one contract — `/auth/*` and `/admin/api/*`
   are reserved; `/admin/foo` (non-api) is consumer's HTML namespace
   as documented. Found via Sam's pre-stable ChatGPT review pass.
+- **#794 MED-HIGH — startup warning for `PARBAKED_TRUST_PROXY_HEADERS=
+  true`.** Pre-fix, the config knob could be flipped on with no
+  warning. If the consumer's proxy APPENDS XFF rather than
+  overwriting (Fly's edge default per #726), attackers could spoof
+  IP via `X-Forwarded-For` and bypass per-IP rate limits + audit
+  trails. Now: every app boot with `trust_proxy_headers=True` emits
+  a clear WARN to stderr explaining the XFF append-vs-overwrite
+  trap. Config docstring + every reference in docs carry the same
+  warning. v1.5 will narrow the semantic to require explicit
+  trusted-proxy IP allowlist. Found via Sam's pre-stable ChatGPT
+  review pass.
 
 ### Fixed
 

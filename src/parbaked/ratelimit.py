@@ -122,6 +122,13 @@ def install_rate_limiting(app: FastAPI, config: ParbakedConfig) -> Limiter:
     (the proxy's IP) and ``ratelimit_signup`` becomes a global cap rather
     than per-client (#131).
 
+    WARNING (#794): flipping ``trust_proxy_headers`` on is only safe when
+    the upstream proxy OVERWRITES inbound XFF. Fly's edge APPENDS (#726)
+    — leaving the safe default means real clients behind Fly share a
+    bucket (the edge IP), but attackers cannot spoof a fresh bucket per
+    request via crafted XFF. The runtime emits a stderr WARN at boot
+    when the knob is on so the trade-off is visible.
+
     Safety contract — uvicorn must NOT pre-mutate ``request.client.host``
     (#722). uvicorn's ``ProxyHeadersMiddleware`` defaults to
     ``proxy_headers=True`` with ``forwarded_allow_ips="127.0.0.1"``; on any

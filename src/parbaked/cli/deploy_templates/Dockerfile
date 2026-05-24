@@ -27,6 +27,12 @@ EXPOSE 8000
 # trust decision via ``ParbakedConfig.trust_proxy_headers`` — letting
 # uvicorn pre-mutate ``request.client.host`` opens a rate-limit-bucket
 # bypass on any deploy whose immediate peer is loopback (``nginx →
-# 127.0.0.1:8000``). ``parbaked deploy`` sets PARBAKED_TRUST_PROXY_HEADERS
-# in fly.toml; parbaked reads XFF itself when that's true.
+# 127.0.0.1:8000``).
+#
+# WARNING (#794): ``trust_proxy_headers=True`` is only safe when the
+# upstream proxy OVERWRITES inbound XFF. Fly's edge APPENDS rather
+# than overwriting (see #726), so the generated fly.toml leaves
+# PARBAKED_TRUST_PROXY_HEADERS unset and the safe-default
+# ``trust_proxy_headers=False`` applies. The runtime emits a stderr
+# WARN at boot whenever the knob is on.
 CMD [".venv/bin/uvicorn", "parbaked.runtime:create_app", "--factory", "--no-proxy-headers", "--host", "0.0.0.0", "--port", "8000"]
