@@ -460,6 +460,21 @@ class Parbaked:
         if self._installed:
             return
 
+        # Bind this Parbaked instance on the FastAPI app's ``state`` so
+        # the public request-scoped helpers (``current_user`` /
+        # ``get_session`` / ``session_scope``) can look it up via
+        # ``request.app.state.parbaked`` — single source of truth, no
+        # module-level mutation (#793 Lift 6). Pre-fix the helpers
+        # consulted a module global (``runtime._active``) that
+        # ``create_app()`` overwrote on every call, so a process running
+        # two parbaked apps (pytest fixtures, mounted multi-tenant ASGI,
+        # hot-reload harnesses) silently late-bound every request handler
+        # to whichever app was created LAST. ``app.state`` is per-app by
+        # construction — when a parent ASGI routes a request to subapp
+        # via ``parent.mount("/sub", subapp)``, ``request.app`` is
+        # ``subapp`` and the lookup returns the correct ``Parbaked``.
+        app.state.parbaked = self
+
         if self.config.auto_migrate:
             # Brings parbaked's own DB up to the latest schema before any
             # request lands. Raises if a migration fails — the boot is

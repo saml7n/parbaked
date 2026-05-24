@@ -22,8 +22,9 @@ User routes that want the authenticated active user::
     def view(user = Depends(current_user)):
         return {"email": user.email}
 
-The dependency resolves to the active Parbaked instance set up by
-``create_app()``.
+The dependency resolves to the per-app :class:`Parbaked` instance set
+up by ``create_app()`` — bound on ``request.app.state.parbaked`` so
+multiple parbaked apps in the same process stay isolated (#793 Lift 6).
 """
 
 from __future__ import annotations
@@ -37,7 +38,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from fastapi import APIRouter, Depends, FastAPI
+from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlmodel import Session
 
@@ -55,13 +56,75 @@ _active: Parbaked | None = None
 _bearer = HTTPBearer(auto_error=False)
 
 
+#: Deprecation message emitted from :func:`_get_active` (#793 Lift 6).
+#: ``runtime._active`` was a module-level mutable that ``create_app()``
+#: overwrote on every call — fine for the production "one process, one
+#: app" shape, but in any multi-app process (pytest fixtures, mounted
+#: multi-tenant ASGI, hot-reload harnesses) the helpers
+#: (``current_user`` / ``get_session`` / ``session_scope``) silently
+#: late-bound to the LAST app created, not the app owning the request.
+#: That's a cross-tenant data-routing primitive. The fix lifts the
+#: lookup off the module global onto :attr:`fastapi.FastAPI.state` —
+#: ``request.app.state.parbaked`` — which is per-app by construction.
+#: Internal callers MUST use ``request.app.state.parbaked``; this shim
+#: stays for one minor (target removal: v1.5) so out-of-request callers
+#: (queue ``enqueue``, ``_cli_active_scope`` hook bodies) don't break
+#: in lockstep.
+_GET_ACTIVE_DEPRECATION_MSG = (
+    "parbaked.runtime._get_active() is deprecated and will be removed in "
+    "v1.5 — read the per-app instance off the request instead: "
+    "``request.app.state.parbaked``. Module-level state breaks cross-app "
+    "isolation when multiple parbaked apps share a process (#793 Lift 6)."
+)
+
+
 def _get_active() -> Parbaked:
+    """**Deprecated.** Return the most-recently-created ``Parbaked`` instance.
+
+    Use ``request.app.state.parbaked`` from inside a FastAPI request
+    handler instead. This shim is retained for back-compat with
+    out-of-request call sites (``parbaked.queue.enqueue``,
+    ``_cli_active_scope`` hook bodies) and is scheduled for removal in
+    v1.5. See :data:`_GET_ACTIVE_DEPRECATION_MSG` for the rationale.
+    """
+    import warnings
+
+    warnings.warn(
+        _GET_ACTIVE_DEPRECATION_MSG,
+        DeprecationWarning,
+        stacklevel=2,
+    )
     if _active is None:
         raise RuntimeError(
             "parbaked.runtime has no active instance — call create_app() "
             "before issuing requests."
         )
     return _active
+
+
+def _pb_from_request(request: Request) -> Parbaked:
+    """Return the per-app :class:`Parbaked` bound on ``request.app.state``
+    (#793 Lift 6).
+
+    This is the single source of truth for request handlers — each
+    parbaked app stamps itself onto ``app.state.parbaked`` during
+    :meth:`Parbaked.install`, and FastAPI's request routing guarantees
+    ``request.app`` is the app that owns the request (including when
+    apps are mounted under a parent ASGI via ``parent.mount("/sub",
+    subapp)``).
+
+    Raises ``RuntimeError`` with the same diagnostic shape the old
+    ``_get_active()`` produced — covering the "FastAPI app constructed
+    directly, never installed against parbaked" case.
+    """
+    pb = getattr(request.app.state, "parbaked", None)
+    if pb is None:
+        raise RuntimeError(
+            "request.app.state.parbaked is not set — this FastAPI app "
+            "wasn't built via parbaked.create_app() or Parbaked(app). "
+            "Wire the helpers against a parbaked-installed app."
+        )
+    return pb
 
 
 class _CliActiveProxy:
@@ -112,23 +175,31 @@ def _cli_active_scope(engine: Any):
 
 
 def current_user(
+    request: Request,
     creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
 ) -> User:
     """FastAPI dependency for the authenticated active user.
 
-    Late-binds to the active Parbaked instance so route files can import
-    this at module load — before ``create_app()`` has run.
+    Reads the per-app :class:`Parbaked` instance off
+    ``request.app.state.parbaked`` (#793 Lift 6) — every parbaked-built
+    app stamps itself onto its own ``app.state``, so this lookup is
+    correct even when multiple parbaked apps share a Python process.
+    Pre-fix the helper consulted a module-level global that
+    ``create_app()`` overwrote on every call, so a process running two
+    apps (pytest fixtures, mounted multi-tenant ASGI, hot-reload
+    harnesses) silently late-bound every request handler to whichever
+    app was created LAST — a cross-tenant data-routing primitive.
 
     Plain ``def`` (not ``async def``) — none of the underlying work
     awaits. FastAPI routes sync dependencies through the threadpool so
     the bcrypt / DB calls don't stall the event loop (#206).
     """
-    pb = _get_active()
+    pb = _pb_from_request(request)
     with Session(pb.engine) as session:
         return pb.current_user(creds=creds, session=session)
 
 
-def get_session():
+def get_session(request: Request = None):  # type: ignore[assignment]
     """FastAPI dependency that yields a SQLModel ``Session`` against
     parbaked's database — the same engine ``current_user`` and the auth
     routes use, so foreign keys to ``users.id`` resolve correctly.
@@ -148,8 +219,17 @@ def get_session():
                 select(Note).where(Note.user_id == user.id)
             ).all()
 
-    Late-binds the engine to the active Parbaked instance so route files
-    can import this at module load — before ``create_app()`` has run.
+    Reads the per-app :class:`Parbaked` off ``request.app.state.parbaked``
+    (#793 Lift 6) — FastAPI injects ``request`` automatically when this
+    is wired via ``Depends(get_session)`` from a route handler. That's
+    the request-scoped per-app isolation contract :func:`current_user`
+    documents.
+
+    ``request`` defaults to ``None`` so the bare-generator form keeps
+    working from non-request callers (test code that drives the
+    generator directly to assert the engine binding). Without a
+    request, falls back to the deprecated module-level
+    ``_get_active()`` shim — same v1.5 removal timeline.
 
     This is a **bare generator** so FastAPI's ``Depends(...)`` injection
     machinery can drive the request-scoped open/close lifecycle. Calling
@@ -158,21 +238,30 @@ def get_session():
     hooks, background jobs, scripts, and anywhere else that doesn't
     have a FastAPI ``Depends`` container (#636).
     """
-    pb = _get_active()
+    pb = _pb_from_request(request) if request is not None else _get_active()
     with Session(pb.engine) as session:
         yield session
 
 
 @contextlib.contextmanager
-def session_scope():
+def session_scope(request: Request | None = None):
     """Context-manager form of :func:`get_session` for hooks + standalone use (#636).
 
     FastAPI route handlers should still use ``Depends(get_session)`` —
     this helper is for code paths that don't have a Depends container
     (lifecycle hooks in ``hooks.py``, background jobs, ad-hoc scripts,
-    standalone REPL sessions). It opens a session against the same
-    engine ``get_session`` uses and closes it on context exit, including
-    on exceptions.
+    standalone REPL sessions).
+
+    **Per-app isolation (#793 Lift 6).** Pass the live :class:`Request`
+    when one is available so the engine resolves off
+    ``request.app.state.parbaked`` — the same single-source-of-truth
+    lookup :func:`current_user` and :func:`get_session` use. Without a
+    request (the CLI / MCP / background-job surfaces that have no
+    request to thread through), :func:`session_scope` falls back to
+    the deprecated module-level ``_get_active()`` shim so existing
+    hook bodies keep working. The shim is scheduled for removal in v1.5;
+    consumer route handlers that already have a ``Request`` should
+    forward it.
 
     **Auto-commits on clean exit (#681).** When the ``with`` body
     exits without raising, ``session_scope`` calls ``session.commit()``
@@ -206,12 +295,11 @@ def session_scope():
                 session.add(Note(user_id=user.id, text="welcome"))
                 session.commit()
 
-    Late-binds to the active Parbaked instance, just like
-    :func:`get_session`. Calling :func:`session_scope` before
-    ``create_app()`` has run raises ``RuntimeError`` with the same
-    diagnostic ``current_user`` / ``get_session`` produce.
+    Calling :func:`session_scope` outside a request, before
+    ``create_app()`` has run (and without an active CLI scope) raises
+    ``RuntimeError`` with the same diagnostic the other helpers produce.
     """
-    pb = _get_active()
+    pb = _pb_from_request(request) if request is not None else _get_active()
     session = Session(pb.engine)
     try:
         yield session
@@ -768,6 +856,14 @@ def _create_app_inner(
         logging.getLogger("parbaked").setLevel(logging.WARNING)
     elif _verbosity == "verbose":
         logging.getLogger("parbaked").setLevel(logging.DEBUG)
+    # ``Parbaked.install`` already bound ``self`` on ``app.state.parbaked``
+    # — that's the single source of truth the request-scoped helpers
+    # (``current_user`` / ``get_session`` / ``session_scope``) read off
+    # (#793 Lift 6). We still write the module global here for back-
+    # compat with ``parbaked.queue.enqueue`` and the ``_cli_active_scope``
+    # hook-body path, both of which call ``_get_active()`` outside any
+    # request. The shim emits a ``DeprecationWarning`` and is scheduled
+    # for removal in v1.5.
     _active = pb
 
     resolved_routes_dir = (
