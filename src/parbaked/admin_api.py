@@ -486,9 +486,10 @@ def build_admin_api_router(
         request: Request,  # noqa: ARG001 — slowapi key
         response: Response,  # noqa: ARG001 — slowapi injects rate-limit headers
         email: str,
+        include_url: bool = False,
         session: Session = Depends(get_session),
     ) -> dict:
-        """Mint a one-shot password-reset URL for the user.
+        """Mint a one-shot password-reset token for the user.
 
         Mirrors the CLI's ``parbaked users issue-reset`` and the MCP's
         ``tool_users_issue_reset`` — same token shape
@@ -499,15 +500,31 @@ def build_admin_api_router(
         Useful when the deployment is in dashboard-only mode (no email
         transport) or when the real reset email bounced and an admin
         wants to hand the link to the user over Slack / etc.
+
+        **Response shape (#790).** By default the response is just
+        ``{"ok": true, "email": ..., "token_issued": true, "valid_for_hours": N}``
+        — the token / URL are NOT included. The pre-#790 default surfaced
+        the full ``reset_url`` (containing the one-shot token) in the
+        JSON body, which got plaintext-logged by observability layers and
+        captured by MCP agent-trace recorders — a one-shot
+        full-account-takeover credential leaking into log aggregators.
+        Callers who genuinely need the URL (the documented "hand-the-
+        link-to-the-user-over-Slack-when-email-bounced" flow) opt in via
+        ``?include_url=true``, which returns ``reset_url`` + ``token``
+        alongside the default fields.
         """
         user = _find_user_by_email(session, email)
         token = create_password_reset_token(user.id, user.password_hash, config)
-        reset_url = f"{config.app_url.rstrip('/')}/auth/reset/{token}"
-        return {
+        payload: dict = {
             "ok": True,
             "email": user.email,
-            "reset_url": reset_url,
+            "token_issued": True,
             "valid_for_hours": config.password_reset_expiry_hours,
         }
+        if include_url:
+            reset_url = f"{config.app_url.rstrip('/')}/auth/reset/{token}"
+            payload["reset_url"] = reset_url
+            payload["token"] = token
+        return payload
 
     return router
