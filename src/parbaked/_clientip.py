@@ -19,6 +19,15 @@ def client_ip(request: Request, config: ParbakedConfig) -> str | None:
     ``X-Forwarded-For`` wins — that's the original client when the app is
     behind fly.io, Cloudflare, or any HTTP reverse proxy. Falls back to
     ``request.client.host`` if the header is absent or proxy trust is off.
+
+    WARNING (#794): the leftmost-XFF trust model is only safe when the
+    upstream proxy OVERWRITES inbound XFF. If the proxy APPENDS (Fly's
+    edge — see #726 — and many off-the-shelf reverse proxies), an
+    attacker can spoof the client IP by injecting their own
+    ``X-Forwarded-For`` and bypass per-IP rate limits + audit trails.
+    ``ParbakedConfig`` documents this and the runtime emits a stderr
+    WARN at boot when the knob is on. v1.5 will narrow the semantic to
+    require an explicit trusted-proxy IP allowlist.
     """
     if config.trust_proxy_headers:
         fwd = request.headers.get("x-forwarded-for")

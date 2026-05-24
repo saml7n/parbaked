@@ -317,6 +317,32 @@ class Parbaked:
         if self.config.env == "production":
             self._enforce_production_safety()
 
+        # ---- trust_proxy_headers footgun (#794) ------------------------
+        # ``trust_proxy_headers=True`` tells parbaked to honour the
+        # leftmost ``X-Forwarded-For`` entry as the originating client
+        # IP — for audit log records AND as the rate-limiter bucket
+        # key. That's only safe when the immediately upstream proxy
+        # OVERWRITES inbound XFF before forwarding. Fly's edge APPENDS
+        # rather than overwrites (the #726 reproducer: 30/30 brute-
+        # force attempts against /auth/login succeeded by rotating
+        # XFF), and so do plenty of off-the-shelf reverse-proxy
+        # configs. Pre-#794, an operator who flipped the knob on
+        # without realising the append-vs-overwrite trap got a silent
+        # rate-limit / audit-log bypass. Fire a one-shot stderr WARN
+        # at boot so the trade-off is visible — not per-request, so
+        # operator log streams aren't drowned. Safe default
+        # (``trust_proxy_headers=False``) is silent.
+        if self.config.trust_proxy_headers:
+            print(
+                "⚠ PARBAKED_TRUST_PROXY_HEADERS=true is dangerous if "
+                "your proxy doesn't OVERWRITE X-Forwarded-For. Fly's edge "
+                "APPENDS (see #726). Per-IP rate limits + audit trails can "
+                "be IP-spoofed. Only set this if your proxy strips/"
+                "overwrites inbound XFF.",
+                file=sys.stderr,
+                flush=True,
+            )
+
         # ---- DB ---------------------------------------------------------
         if engine is not None:
             self.engine = engine
