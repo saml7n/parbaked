@@ -18,6 +18,17 @@ promises a CHANGELOG migration recipe for every breaking change.
   umask left it world-readable (644); bcrypt hashes + emails + session
   tokens visible to any local user on shared hosts. Now: owner-only.
 
+- **#814 STABLE-BLOCKER — uvicorn access log redacts token segments
+  + Bearer tokens.** Pre-fix, the access log wrote full
+  `/auth/reset/<JWT>`, `/auth/verify/<token>`, `/auth/admin/signin/<token>`,
+  `/auth/me/email/verify/<token>` URLs to stdout. Any external log
+  aggregator (CloudWatch / Datadog / Fly logs / Sentry breadcrumbs)
+  captured live 1-hour account-takeover credentials. OWASP-class
+  attacker primitive against any deployment with external log
+  shipping. Now: `logging.Filter` installed on `uvicorn.access`
+  redacts token path segments to `<redacted>`; also redacts
+  `Authorization: Bearer ...` from any logged headers. Found via
+  Phase 2G + PM call.
 - **#790 MED — `POST /admin/api/users/{email}/reset-password` no
   longer returns the full reset URL+token by default.** Pre-fix, the
   response body included `reset_url` (with the one-shot token) which
