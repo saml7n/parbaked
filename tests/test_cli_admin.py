@@ -221,3 +221,100 @@ def test_admin_reset_password_json_error_envelope(
         "admin reset-password --json leaked a .parbaked.json into a "
         "non-project directory — the #390 guard regressed in JSON mode."
     )
+
+
+# -------------------- #808 part 1: concurrent migrate lock --------------------
+
+
+def test_admin_migrate_json_concurrent_lock_returns_envelope(
+    project_dir: Path, monkeypatch
+) -> None:
+    """``parbaked admin migrate --json`` returns the standard envelope
+    on SQLite lock contention (#808).
+
+    Pre-fix, a second concurrent invocation hit
+    ``OperationalError: database is locked`` and ``str(exc)`` leaked
+    the raw SQLAlchemy ``(sqlite3.OperationalError) ... [SQL: ...]``
+    text past the ``--json`` contract — agents parsing the envelope
+    blew up on the embedded SQL fragment.
+
+    Post-fix, both ``OperationalError`` and ``IntegrityError`` get
+    translated into a friendly ``{"ok": false, "error": "..."}``
+    envelope on stderr with exit 1.
+    """
+    from sqlalchemy.exc import OperationalError
+
+    def _raise_locked(_engine):
+        raise OperationalError(
+            "(sqlite3.OperationalError) database is locked",
+            params=None,
+            orig=Exception("database is locked"),
+        )
+
+    monkeypatch.setattr(
+        "parbaked.migrations.apply_migrations", _raise_locked
+    )
+
+    result = runner.invoke(
+        cli_app, ["admin", "migrate", "--json"], catch_exceptions=False
+    )
+
+    assert result.exit_code == 1, result.output
+
+    # The envelope goes to stderr per the documented contract.
+    body = result.output
+    if hasattr(result, "stderr") and result.stderr:
+        body = result.stderr
+    payload = json.loads(_strip_ansi(body).strip())
+    assert payload["ok"] is False
+    # Friendly text, not raw SQLAlchemy goo. Must NOT contain the
+    # raw ``[SQL: ...]`` / ``(sqlite3.OperationalError)`` framing.
+    assert "[SQL:" not in payload["error"], (
+        "admin migrate --json leaked the raw SQLAlchemy ``[SQL: ...]`` "
+        f"fragment past the --json envelope (#808): {payload['error']!r}"
+    )
+    assert "sqlite3.OperationalError" not in payload["error"], (
+        "admin migrate --json leaked the raw sqlite3 exception class "
+        f"name past the --json envelope (#808): {payload['error']!r}"
+    )
+    # Should hint at concurrency / lock contention so the operator
+    # knows what to do.
+    assert "lock" in payload["error"].lower() or "running" in payload["error"].lower()
+
+
+def test_admin_migrate_json_integrity_error_returns_envelope(
+    project_dir: Path, monkeypatch
+) -> None:
+    """``IntegrityError`` from a schema-version UPSERT race also
+    translates to the friendly envelope (#808).
+
+    If the second concurrent migrate beats the first to the
+    ``_set_version`` UPSERT after the writer lock releases, sqlalchemy
+    raises ``IntegrityError`` instead of ``OperationalError`` — both
+    are forms of the same race and both need the same envelope shape.
+    """
+    from sqlalchemy.exc import IntegrityError
+
+    def _raise_integrity(_engine):
+        raise IntegrityError(
+            "(sqlite3.IntegrityError) UNIQUE constraint failed",
+            params=None,
+            orig=Exception("UNIQUE constraint failed"),
+        )
+
+    monkeypatch.setattr(
+        "parbaked.migrations.apply_migrations", _raise_integrity
+    )
+
+    result = runner.invoke(
+        cli_app, ["admin", "migrate", "--json"], catch_exceptions=False
+    )
+
+    assert result.exit_code == 1, result.output
+    body = result.output
+    if hasattr(result, "stderr") and result.stderr:
+        body = result.stderr
+    payload = json.loads(_strip_ansi(body).strip())
+    assert payload["ok"] is False
+    assert "[SQL:" not in payload["error"]
+    assert "sqlite3.IntegrityError" not in payload["error"]

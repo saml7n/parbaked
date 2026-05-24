@@ -314,6 +314,8 @@ def migrate(
             )
             raise typer.Exit(1)
 
+        from sqlalchemy.exc import IntegrityError, OperationalError
+
         from parbaked.cli._db import load_config, open_engine
         from parbaked.migrations import LATEST_VERSION, apply_migrations
 
@@ -327,6 +329,28 @@ def migrate(
             # envelope to stdout and is exiting non-zero — let it through
             # rather than double-printing a generic envelope (#734).
             raise
+        except (OperationalError, IntegrityError) as exc:
+            # #808 MED — concurrent ``parbaked admin migrate --json``
+            # races. The second invocation hits SQLite's writer lock
+            # (``OperationalError: database is locked``) or, if the
+            # first finished mid-stamp, an ``IntegrityError`` on the
+            # schema-version UPSERT. Pre-fix, ``str(exc)`` leaked the
+            # raw SQLAlchemy ``(sqlite3.OperationalError) ...
+            # [SQL: ...]`` text past the ``--json`` contract — agents
+            # parsing the envelope blew up on the embedded SQL fragment.
+            # Translate to a friendly envelope: same ``{"ok": false,
+            # "error": "..."}`` shape every other ``--json`` verb
+            # produces, exit 1, stderr per the documented contract.
+            friendly = (
+                "another `parbaked admin migrate` appears to be running "
+                "against the same database (lock contention). Wait for "
+                "it to finish, then re-run."
+            )
+            print(
+                _json.dumps({"ok": False, "error": friendly}),
+                file=_sys.stderr,
+            )
+            raise typer.Exit(1) from exc
         except Exception as exc:  # noqa: BLE001 — surface anything as an envelope
             print(
                 _json.dumps({"ok": False, "error": str(exc)}),

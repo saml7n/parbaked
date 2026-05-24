@@ -14,6 +14,9 @@ promises a CHANGELOG migration recipe for every breaking change.
 ### Changed
 
 ### Security
+- **#805 MED — `parbaked.db` SQLite file chmod 0600.** Pre-fix, default
+  umask left it world-readable (644); bcrypt hashes + emails + session
+  tokens visible to any local user on shared hosts. Now: owner-only.
 
 - **#790 MED — `POST /admin/api/users/{email}/reset-password` no
   longer returns the full reset URL+token by default.** Pre-fix, the
@@ -52,6 +55,10 @@ promises a CHANGELOG migration recipe for every breaking change.
   review pass.
 
 ### Fixed
+- **#808 MED — concurrent `parbaked admin migrate --json` returns the
+  standard envelope on lock contention.** Pre-fix, the second
+  invocation surfaced raw `OperationalError`/`IntegrityError` past
+  the `--json` contract. Now: friendly envelope + exit 1.
 
 - **#800 MED — async hook functions emit a startup warning and skip
   registration instead of silently dropping.** Pre-fix, a consumer
