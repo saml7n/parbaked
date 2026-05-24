@@ -361,3 +361,25 @@ def test_email_test_reports_resend_failures(_project_dir: Path) -> None:
         )
     assert result.exit_code == 1
     assert "Resend rejected" in result.output or "invalid api key" in result.output
+
+
+def test_email_test_aborts_on_bad_env(_project_dir: Path, monkeypatch) -> None:
+    """#782: ``parbaked email test`` pre-flights ``_load_config_or_envelope``
+    so a bad ``PARBAKED_*`` env var (here ``PARBAKED_ENV=prod`` — only
+    ``"development"`` / ``"production"`` are valid) surfaces the friendly
+    ``✗ PARBAKED_ENV='prod': ...`` envelope + exit 1 BEFORE we make any
+    outbound Resend HTTP call. Last mole in the #755 Lift 2 sweep gap."""
+    monkeypatch.setenv("PARBAKED_ENV", "prod")
+    monkeypatch.setenv("PARBAKED_RESEND_KEY", "re_fake")
+    with patch("parbaked.cli.email.post_json") as mock_post:
+        result = runner.invoke(cli_app, ["email", "test", "foo@bar.com"])
+    assert result.exit_code == 1, result.output
+    # Friendly envelope shape: PARBAKED_ENV named.
+    assert "PARBAKED_ENV" in result.output
+    # No raw pydantic traceback leaked.
+    assert "Traceback" not in result.output
+    assert "ValidationError" not in result.output
+    # Critically: no outbound Resend HTTP call was made.
+    assert mock_post.call_count == 0, (
+        f"Resend was called despite bad PARBAKED_ENV: {mock_post.call_args!r}"
+    )
