@@ -29,6 +29,7 @@ from sqlalchemy import event, text
 from sqlalchemy.engine import Engine
 from sqlmodel import Session, SQLModel, create_engine
 
+from parbaked._log_filters import install_access_log_redaction
 from parbaked.admin import build_admin_router
 from parbaked.admin_api import build_admin_api_router
 from parbaked.auth.deps import make_current_user
@@ -291,6 +292,20 @@ class Parbaked:
         # ---- logging ---------------------------------------------------
         # Idempotent — calling Parbaked twice doesn't double-install.
         configure_logging(self.config.effective_log_format())
+        # #814 STABLE-BLOCKER — install the access-log redaction filter
+        # on the ``uvicorn.access`` logger so token-bearing URL
+        # segments (/auth/reset/<JWT>, /auth/verify/<token>,
+        # /auth/admin/signin/<token>, /auth/me/email/verify/<token>,
+        # /auth/approve/<token>, /auth/reject/<token>) and any
+        # ``Authorization: Bearer <jwt>`` headers logged through this
+        # logger are replaced with ``<redacted>`` before they reach
+        # stdout. Pre-fix, external log aggregators (CloudWatch,
+        # Datadog, Fly logs, Sentry breadcrumbs) captured live 1-hour
+        # account-takeover credentials verbatim — OWASP-class attacker
+        # primitive against any deployment with external log shipping.
+        # Idempotent: re-running Parbaked() in the same process (test
+        # suite, reload cycle) doesn't double-attach.
+        install_access_log_redaction()
         stored = self._load_secrets()
 
         if not self.config.jwt_secret:
