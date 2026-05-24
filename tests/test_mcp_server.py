@@ -427,8 +427,6 @@ def test_add_route_rejects_dotdot_anywhere_in_path(tmp_path: Path) -> None:
         "/auth",
         "/auth/login",
         "/auth/admin/users",
-        "/admin",
-        "/admin/users",
         "/admin/api",
         "/admin/api/users",
         "/health",
@@ -445,7 +443,15 @@ def test_add_route_rejects_reserved_paths(
     tool validated syntax only — the runtime's collision check then
     raised at next ``parbaked dev`` boot, leaving the consumer to
     chase a write-then-fail trail. Reject up front with the envelope
-    shape, and never touch routes/."""
+    shape, and never touch routes/.
+
+    Post-#789: ``/admin`` and ``/admin/foo`` (non-api) are NOT in this
+    list — they were dropped when the route-reservation contract was
+    unified via :mod:`parbaked._reserved_paths`. Pre-#789 the MCP
+    tool over-blocked all of ``/admin/*``; that was a false positive
+    against legitimate consumer HTML pages. The narrower
+    ``/admin/api/*`` reservation (still present here) is the
+    documented surface."""
     (tmp_path / "parbaked.toml").write_text("")
     result = mcp.tool_add_route(reserved_path)
     assert result["ok"] is False, reserved_path
@@ -476,7 +482,6 @@ def test_add_route_valid_path_still_accepted(tmp_path: Path) -> None:
         "/redoc/",
         "/health/",
         "/auth/",
-        "/admin/",
         "/admin/api/",
         "/openapi.json/",
     ],
@@ -509,10 +514,9 @@ def test_add_route_rejects_reserved_paths_with_trailing_slash(
         "/Auth/login",
         "/Health",
         "/HEALTH",
-        "/Admin",
         "/Admin/api",
         "/Admin/api/users",
-        "/ADMIN/users",
+        "/ADMIN/api/users",
         "/Docs",
         "/DOCS",
         "/Redoc",
@@ -551,9 +555,24 @@ def test_add_route_allows_lookalike_consumer_paths(tmp_path: Path) -> None:
     reach and lock out legitimate route names that happen to start
     with the letters of a reserved word. Each candidate must pass the
     Python-identifier segment check (#416) too, so they're all
-    valid leaves the autoloader will mount."""
+    valid leaves the autoloader will mount.
+
+    Post-#789 this list also covers ``/admin`` / ``/admin/foo`` /
+    ``/admin/dashboard`` — the route-reservation contract narrowed
+    from all of ``/admin/*`` to just ``/admin/api/*``, so a consumer
+    in-app admin HTML page is now legitimate territory. Pre-#789
+    those were false-positive rejections."""
     (tmp_path / "parbaked.toml").write_text("")
-    for legitimate in ("/authentic", "/healthy", "/administrators", "/docsite"):
+    for legitimate in (
+        "/authentic",
+        "/healthy",
+        "/administrators",
+        "/docsite",
+        # #789: consumer /admin/* HTML namespace (non-api) is now allowed.
+        "/admin",
+        "/admin/foo",
+        "/admin/dashboard",
+    ):
         result = mcp.tool_add_route(legitimate)
         assert result["ok"] is True, f"{legitimate}: {result}"
 

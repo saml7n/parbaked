@@ -41,6 +41,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlmodel import Session
 
 from parbaked._path_utils import ensure_project_root_importable
+from parbaked._reserved_paths import is_reserved_path
 from parbaked.app import Parbaked
 from parbaked.config import ParbakedConfig
 
@@ -246,22 +247,29 @@ def _collides_with_parbaked(path: str, parbaked_paths: set[str]) -> str | None:
     """Return the offending parbaked path if ``path`` shadows it, else None.
 
     Two collision shapes (#190):
-      1. Exact match — user route ``/auth/login`` vs parbaked ``/auth/login``.
-      2. Namespace overlap — user route ``/health`` vs parbaked ``/health``,
-         or any user path under ``/auth/`` (parbaked owns the whole subtree).
+      1. Exact match — user route ``/health`` vs parbaked ``/health``,
+         or any FastAPI-owned exact path already on ``app.routes``
+         (``/docs``, ``/redoc``, ``/openapi.json``).
+      2. Namespace overlap — any user path under one of the
+         parbaked-reserved subtrees (``/auth/*``, ``/admin/api/*``).
 
-    The ``/auth/`` namespace is treated as a reserved subtree because
-    parbaked also mounts ``/auth/admin/*`` and may add more routes there
-    in future versions. Dropping a ``routes/auth/anything.py`` is almost
-    certainly a mistake.
+    The reserved-subtree set lives in :mod:`parbaked._reserved_paths`
+    (#789 Lift 5 — single source of truth, mirrors #755 Lifts 1-4).
+    Pre-#789 this helper only blocked ``/auth/*`` and missed the
+    ``/admin/api/*`` subtree, so a manually-dropped
+    ``routes/admin/api/users.py`` mounted cleanly at boot and shadowed
+    the real admin JSON API — an exfiltration primitive a vibe-coding
+    agent could trip into accidentally. Routing through
+    ``is_reserved_path()`` closes that gap.
     """
     if path in parbaked_paths:
         return path
-    # Subtree check: any parbaked path that starts with /auth/ means the
-    # /auth namespace is reserved. A user path of /auth or /auth/<x>
-    # collides.
-    if path == "/auth" or path.startswith("/auth/"):
-        return "/auth/*"
+    if is_reserved_path(path):
+        # Return the reservation glob (not the leaf) so the error
+        # message names the rule, not just one offending path.
+        if path == "/auth" or path.startswith("/auth/"):
+            return "/auth/*"
+        return "/admin/api/*"
     return None
 
 
@@ -280,10 +288,11 @@ def _discover_routes(app: FastAPI, routes_dir: Path) -> tuple[int, dict[str, int
     failure — partial discovery is worse than a clear stop.
 
     Also raises ``RuntimeError`` if a user route shadows (or is shadowed by)
-    a parbaked-owned path (``/health``, anything under ``/auth/*``). Same
+    a parbaked-owned path (``/health``, anything under ``/auth/*`` or
+    ``/admin/api/*`` — see :mod:`parbaked._reserved_paths`). Same
     loud-error pattern as the import-failure branch: silently overwriting
     parbaked's ``/auth/login`` (or having yours overwritten) is worse than
-    a clear startup stop (#190).
+    a clear startup stop (#190, #789).
     """
     by_subdir: dict[str, int] = {}
     if not routes_dir.exists():
@@ -343,8 +352,9 @@ def _discover_routes(app: FastAPI, routes_dir: Path) -> tuple[int, dict[str, int
                 raise RuntimeError(
                     f"Route file {file_path} mounts {full_path!r}, which "
                     f"collides with parbaked-owned path {offender!r}. "
-                    f"Rename or move the file — parbaked reserves /health "
-                    f"and the /auth/* namespace."
+                    f"Rename or move the file — parbaked reserves /health, "
+                    f"/auth/*, and /admin/api/* (see "
+                    f"parbaked/_reserved_paths.py)."
                 )
 
         app.include_router(router, prefix=prefix)
@@ -849,6 +859,10 @@ _PARBAKED_OWNED_TABLES = frozenset({
 #: (an in-app admin dashboard distinct from parbaked's) is a
 #: legitimate client-side path and must still fall back to
 #: ``index.html`` — narrowing to ``/admin/api/`` keeps that working.
+#: Same split as the route-reservation contract in
+#: :mod:`parbaked._reserved_paths` (#789): reserved subtrees are
+#: ``/auth/*`` and ``/admin/api/*``; ``/admin/foo`` (non-api) is
+#: consumer HTML territory.
 _BACKEND_PREFIXES = (
     "/auth/",
     "/api/",
