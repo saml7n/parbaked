@@ -17,6 +17,12 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **#782 STABLE-BLOCKER HIGH** — `parbaked email test` now pre-flights
+  `_load_config_or_envelope` so bad `PARBAKED_*` env aborts with the
+  friendly envelope before making the outbound Resend call. Last mole
+  in the #755 Lift 2 sweep gap — every other config-touching verb was
+  already covered; `email test` was missed in the audit.
+
 ## [1.4.0a25] — 2026-05-24
 
 Twenty-fifth alpha — the **structural refactor cycle**. Per the a24 verdict empirical mandate (#755): per-fix-and-sweep had become net-negative; only architectural lifts drained whole families with zero new sibling findings. This cycle ships the 4 lifts + the mcp/server.py split, closing 6 stable-blockers + many sibling LOWs as side-effects with zero behaviour change at the API boundary.

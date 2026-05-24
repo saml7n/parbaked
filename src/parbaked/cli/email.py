@@ -122,6 +122,15 @@ def test(
 ) -> None:
     """Send a one-off test email. Useful to verify Resend is wired up."""
     require_in_project("email test")
+    # #782: pre-flight ``_load_config_or_envelope`` so a bad ``PARBAKED_*``
+    # env var (e.g. ``PARBAKED_ENV=prod`` typo) surfaces the standard
+    # ``✗ PARBAKED_<UPPER>='val': reason`` envelope + ``typer.Exit(1)``
+    # BEFORE we make any outbound Resend HTTP call. Last mole in the #755
+    # Lift 2 sweep gap — every other config-touching verb was already
+    # covered; ``email test`` was missed in the audit.
+    from parbaked.cli._db import _load_config_or_envelope
+
+    _load_config_or_envelope(as_json=False)
     if not key:
         error(
             "no API key. Set PARBAKED_RESEND_KEY or pass --key. "
