@@ -17,7 +17,6 @@ import os
 import re
 import shutil
 import sys
-import unicodedata
 from pathlib import Path
 
 import typer
@@ -25,6 +24,7 @@ import typer
 from parbaked import __version__
 from parbaked.cli import ops
 from parbaked.cli._console import console, error, info, set_verbosity, success, warn
+from parbaked.cli._paths import validate_path_arg
 from parbaked.cli.admin import admin_app
 from parbaked.cli.completions import _VALID_SHELLS
 from parbaked.cli.completions import completions as _completions
@@ -402,47 +402,28 @@ _APP_NAME_RE = re.compile(r"[a-z][a-z0-9-]*[a-z0-9]")
 
 
 def _validate_path_arg(value: str, field: str) -> str | None:
-    """CLI-side mirror of ``tool_scaffold``'s #693 path-arg guards.
+    """CLI-side path-arg guards (#755 Lift 1: delegates to the shared helper).
 
     Returns ``None`` if ``value`` is clean; otherwise returns the
     human-readable rejection reason for the caller to surface via
-    ``error(...)`` + ``typer.Exit(2)``. Pre-fix, the CLI ``new`` verb
-    didn't enforce these rules — a NUL byte in ``name`` got silently
-    truncated by Typer's argv handling and an OS-rejected ``--parent``
-    leaked a raw ``OSError`` traceback. Same family as #693 (MCP /
-    ``tool_scaffold``), #683 (NUL byte / control chars), #714
-    (surrogate codepoints), and #715 (Unicode Cf/Cc).
+    ``error(...)`` + ``typer.Exit(2)``. Thin wrapper around
+    :func:`parbaked.cli._paths.validate_path_arg` — kept as a module-
+    local name so internal callers (including the argv pre-flight in
+    :func:`_argv_check_new_path_args`) stay unchanged. The CLI sites
+    skip the optional length caps; route-shaped sites (MCP
+    ``tool_add_route``) pass them via the shared helper directly.
 
-    Returns a string ``"<field> must not contain ..."`` so the caller
-    can pass it straight to ``error()``.
+    Family: #683 (NUL / control chars), #693 (``tool_scaffold``), #714
+    (surrogate codepoints), #715 (Unicode Cf/Cc), #736 (``new
+    --parent``), #744 (``eject --output``), #765 (text/JSON parity).
     """
-    # ASCII NUL / control / DEL — these silently truncate at NUL on
-    # POSIX argv (the #736 trigger) and produce unreadable directory
-    # names on disk for non-NUL control bytes (BEL, ESC, etc.).
-    if any(ord(c) < 0x20 or c == "\x7f" for c in value):
-        return (
-            f"{field} must not contain NUL bytes or other ASCII "
-            "control characters"
-        )
-    # Surrogate codepoints (U+D800–U+DFFF) — valid Python str but
-    # invalid UTF-8, so the filesystem write raises raw
-    # ``UnicodeEncodeError`` past the friendly-error envelope.
-    if any(0xD800 <= ord(c) <= 0xDFFF for c in value):
-        return f"{field} contains surrogate codepoints (not valid UTF-8)"
-    # Unicode format / control category (Cf / Cc) — bidi overrides,
-    # zero-width spaces, BOM — invisible-but-present codepoints that
-    # produce spoofable directory names. Cc overlaps the ASCII check
-    # above for codepoints < 0x80; the explicit category check covers
-    # the non-ASCII range (U+0080+) plus every Cf codepoint.
-    for ch in value:
-        if unicodedata.category(ch) in {"Cf", "Cc"}:
-            return (
-                f"{field} must not contain Unicode format or control "
-                "characters (e.g. U+202E right-to-left override, "
-                "U+200B zero-width space) — they produce spoofable "
-                f"directory names. Got codepoint U+{ord(ch):04X}."
-            )
-    return None
+    # Pre-existing CLI behaviour treated empty string as "not set"
+    # (Typer never produced an empty for these args) — preserve that
+    # by skipping the empty-rejection branch the shared helper would
+    # otherwise apply.
+    if value == "":
+        return None
+    return validate_path_arg(value, field)
 
 
 def _validate_app_name(name: str) -> None:
