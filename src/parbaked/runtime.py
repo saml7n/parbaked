@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import inspect
 import logging
 import re
 import sys
@@ -1033,6 +1034,16 @@ def _autoload_consumer_hooks(project_root: Path) -> dict[str, Any]:
     fine, the typo is recoverable, and crashing boot for a stale symbol
     a dev forgot to delete would feel punishing.
 
+    Async hook functions (``async def on_signup(...)``) → log a clear
+    WARNING and skip registration (#800). Pre-fix, the autoload accepted
+    them and the hook-firing code called them synchronously — the
+    coroutine was created and dropped, Python emitted a buried
+    ``RuntimeWarning: coroutine was never awaited``, and the hook
+    silently never ran. Same shape as the #767 silent-correctness-failure
+    family. Native async-hook support is a v1.5 roadmap item; for v1.4
+    the consumer should wrap async work in a ``parbaked.jobs`` enqueue
+    from a sync hook.
+
     Adds ``project_root`` to ``sys.path`` so hook bodies can resolve
     sibling-module imports (``from models import Link``,
     ``from utils import slack_ping``) regardless of caller surface
@@ -1092,6 +1103,25 @@ def _autoload_consumer_hooks(project_root: Path) -> dict[str, Any]:
                 "skipping. Lifecycle hooks must be module-level functions.",
                 name,
                 type(candidate).__name__,
+            )
+            continue
+        if inspect.iscoroutinefunction(candidate):
+            # #800: ``async def`` hook functions are silently dropped by
+            # the v1.4 sync-only hook runner — the coroutine is created
+            # and never awaited, Python emits a stray RuntimeWarning
+            # that's easy to miss in JSON logs, and the hook never
+            # actually runs. Warn loudly and skip registration so the
+            # consumer sees the problem at boot, not via a missing
+            # side-effect days later. Native async-hook support is a
+            # v1.5 roadmap item.
+            logger.warning(
+                "hooks.py exposes %r as an async function (`async def`) — "
+                "async hooks are not supported in v1.4 and would be "
+                "silently dropped (the coroutine is created but never "
+                "awaited). Skipping registration. Wrap async work in a "
+                "`parbaked.jobs` enqueue from a sync hook instead; native "
+                "async-hook support is on the v1.5 roadmap.",
+                name,
             )
             continue
         discovered[name] = candidate
