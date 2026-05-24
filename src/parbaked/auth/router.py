@@ -11,6 +11,7 @@ from fastapi import (
     BackgroundTasks,
     Depends,
     Form,
+    HTTPException,
     Request,
     Response,
     status,
@@ -25,9 +26,11 @@ from parbaked._form_css import _FORM_CSS
 from parbaked.auth.deps import make_current_user
 from parbaked.auth.models import User, UserStatus
 from parbaked.auth.service import (
+    AuthenticateOutcome,
     EmailChangeCompleteOutcome,
     EmailChangeOutcome,
     ResetOutcome,
+    SignupOutcome,
     VerifyOutcome,
     approve_user,
     authenticate_user,
@@ -479,13 +482,33 @@ def build_auth_router(
         background_tasks: BackgroundTasks,
         session: Session = Depends(get_session),
     ) -> SignupResponse:
-        user, reported_status, email_sent, send_verify_email, reported_user_id = signup_user(
+        (
+            outcome,
+            user,
+            reported_status,
+            email_sent,
+            send_verify_email,
+            reported_user_id,
+        ) = signup_user(
             body.email, body.name, body.password,
             session=session, config=config, email_transport=email,
             templates=templates, hooks=hooks,
             verify_url_prefix=prefix,
             ip=client_ip(request, config),
         )
+        # #425: service returns ``password_too_long`` outcome rather than
+        # raising HTTPException. Translate to the same 422 the pre-refactor
+        # service raised directly so the HTTP contract stays byte-identical.
+        if outcome is SignupOutcome.password_too_long:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Password is too long (max {_BCRYPT_MAX_BYTES} bytes).",
+            )
+        # Service contract: success outcome carries a populated payload.
+        if user is None or reported_user_id is None or reported_status is None:
+            raise RuntimeError(
+                f"signup_user returned {outcome!r} without a payload — service contract violated"
+            )
         # HTTP path backgrounds the verify-email dispatch so the response
         # returns before the ~200-500ms Resend HTTP call completes. The
         # duplicate-email branch returns ``send_verify_email=None`` (we
@@ -596,11 +619,36 @@ def build_auth_router(
         body: LoginRequest,
         session: Session = Depends(get_session),
     ) -> LoginResponse:
-        token, user = authenticate_user(
+        outcome, user, token = authenticate_user(
             body.email, body.password,
             session=session, config=config,
             ip=client_ip(request, config),
         )
+        # #425: service returns outcome enums rather than raising
+        # HTTPException. Translate each refusal outcome back to the same
+        # 401 / 403 the pre-refactor service raised directly so the HTTP
+        # contract stays byte-identical (status + detail).
+        if outcome is AuthenticateOutcome.invalid_credentials:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid credentials",
+            )
+        if outcome is AuthenticateOutcome.not_verified:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Email not yet verified — check your inbox for the verification link.",
+            )
+        if outcome is AuthenticateOutcome.not_active:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Account not active",
+            )
+        # Service contract: success carries a populated user + token.
+        if user is None or token is None:
+            raise RuntimeError(
+                f"authenticate_user returned {outcome!r} without a token — "
+                "service contract violated"
+            )
         # ``expires_in`` is reported in seconds per RFC 6749 §5.1; mirrors
         # the ``exp`` claim minted in ``parbaked.auth.jwt`` from the same
         # ``config.jwt_expiry_days`` (#358).
@@ -666,6 +714,9 @@ def build_auth_router(
             logger.info("approve no-op: user %s already active", user_id)
             return _decision_opaque_page()
 
+        # Approve outcome is irrelevant on the magic-link path (we
+        # already gated already-active above and routed it to the
+        # opaque page); discard the returned enum.
         approve_user(
             user, session,
             config=config, email=email, templates=templates, hooks=hooks,
@@ -705,6 +756,9 @@ def build_auth_router(
             logger.info("reject no-op: user %s already rejected", user_id)
             return _decision_opaque_page()
 
+        # Reject outcome is irrelevant on the magic-link path (we
+        # already gated already-rejected above and routed it to the
+        # opaque page); discard the returned enum.
         reject_user(
             user, session,
             config=config, email=email, templates=templates, hooks=hooks,
@@ -859,6 +913,8 @@ def build_auth_router(
         user: User = Depends(current_user),
         session: Session = Depends(get_session),
     ) -> Response:
+        # delete_user returns ``(DeleteOutcome.deleted, user)`` (#425);
+        # the route only needs to fire the side-effects and return 204.
         delete_user(
             user,
             session=session,
@@ -932,10 +988,8 @@ def build_auth_router(
         user: User = Depends(current_user),
         session: Session = Depends(get_session),
     ) -> ChangeEmailResponse:
-        # FastAPI raises HTTPException directly so the OpenAPI 409 / 400
-        # branches are reachable from the schema.
-        from fastapi import HTTPException
-
+        # HTTPException is imported at module top (#425). The 409 / 400
+        # branches below are mapped from the service-layer outcome enum.
         outcome, send_verify = request_email_change(
             user, body.new_email,
             session=session, config=config,

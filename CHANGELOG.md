@@ -21,6 +21,16 @@ promises a CHANGELOG migration recipe for every breaking change.
   refactor — no behaviour change. `from parbaked.cli.main import *`
   still resolves every prior name (re-exports). Mirrors #760's
   successful split of `mcp/server.py`.
+- **#425 — `auth/service.py` decoupled from FastAPI; HTTPException
+  raises replaced with outcome enums.** Pre-fix, the service layer
+  raised `fastapi.HTTPException` at 8+ sites, forcing CLI / MCP / any
+  future non-HTTP caller to wrap with `try/except HTTPException`. Now
+  every function returns an `*Outcome` enum (mirroring the existing
+  `VerifyOutcome` / `ResetOutcome` / `EmailChangeOutcome` /
+  `EmailChangeCompleteOutcome` pattern from #228). Route handlers
+  translate outcomes to HTTP status codes at the boundary; CLI and
+  MCP surfaces consume outcomes directly. Tests of the service layer
+  no longer require FastAPI installed.
 
 ### Security
 

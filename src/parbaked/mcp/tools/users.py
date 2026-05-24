@@ -240,7 +240,7 @@ def tool_users_approve(email: str) -> dict[str, Any]:
     from sqlmodel import select
 
     from parbaked.auth.models import User
-    from parbaked.auth.service import approve_user
+    from parbaked.auth.service import ApproveOutcome, approve_user
     from parbaked.cli._db import load_config, open_session
     from parbaked.email.templates import Templates
     from parbaked.hooks import load_consumer_hooks
@@ -272,11 +272,12 @@ def tool_users_approve(email: str) -> dict[str, Any]:
     # don't hit "no active instance" on the MCP path. #663.
     from parbaked.runtime import _cli_active_scope
     with _cli_active_scope(session.bind):
-        changed = approve_user(
+        outcome = approve_user(
             user, session,
             config=config, email=transport,
             templates=Templates(), hooks=load_consumer_hooks(), via="mcp",
         )
+        changed = outcome is ApproveOutcome.approved
     response: dict[str, Any] = {
         "ok": True,
         # Return the canonical (stored, lower-cased) form, not the caller's
@@ -353,7 +354,7 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
     from sqlmodel import select
 
     from parbaked.auth.models import User
-    from parbaked.auth.service import reject_user
+    from parbaked.auth.service import RejectOutcome, reject_user
     from parbaked.cli._db import load_config, open_session
     from parbaked.email.base import EmailTransport
     from parbaked.email.templates import Templates
@@ -393,11 +394,12 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
     # ``_cli_active_scope``: same #663 rationale as ``tool_users_approve``.
     from parbaked.runtime import _cli_active_scope
     with _cli_active_scope(session.bind):
-        changed = reject_user(
+        outcome = reject_user(
             user, session,
             config=config, email=transport,
             templates=Templates(), hooks=load_consumer_hooks(), via="mcp",
         )
+        changed = outcome is RejectOutcome.rejected
     response: dict[str, Any] = {
         "ok": True,
         # Return the canonical (lower-cased, stored) email — mirrors

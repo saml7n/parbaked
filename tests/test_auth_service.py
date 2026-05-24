@@ -19,7 +19,9 @@ from parbaked import ParbakedConfig
 from parbaked.app import Parbaked
 from parbaked.auth.models import User, UserStatus
 from parbaked.auth.service import (
+    AuthenticateOutcome,
     ResetOutcome,
+    SignupOutcome,
     VerifyOutcome,
     admin_signin_request,
     authenticate_user,
@@ -63,13 +65,21 @@ def test_signup_user_creates_pending_user_and_fires_hook(pb) -> None:
     hooks = Hooks(on_signup=lambda u: fired.append(u.email))
 
     with Session(instance.engine) as s:
-        user, reported_status, email_sent, send_verify_email, reported_user_id = signup_user(
+        (
+            outcome,
+            user,
+            reported_status,
+            email_sent,
+            send_verify_email,
+            reported_user_id,
+        ) = signup_user(
             "newbie@example.com", "Newbie", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=hooks,
             verify_url_prefix="/auth",
         )
 
+    assert outcome is SignupOutcome.success
     assert user.email == "newbie@example.com"
     assert user.status == UserStatus.pending
     assert reported_status == UserStatus.pending
@@ -84,7 +94,7 @@ def test_signup_user_creates_pending_user_and_fires_hook(pb) -> None:
 def test_signup_user_lowercases_email(pb) -> None:
     instance, config = pb
     with Session(instance.engine) as s:
-        user, _, _, _, _ = signup_user(
+        _, user, _, _, _, _ = signup_user(
             "MixedCase@Example.COM", "X", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
@@ -99,7 +109,7 @@ def test_signup_user_duplicate_returns_existing_user_with_pending_status(pb) -> 
     """
     instance, config = pb
     with Session(instance.engine) as s:
-        first, _, _, _, first_reported_id = signup_user(
+        _, first, _, _, _, first_reported_id = signup_user(
             "twice@example.com", "X", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
@@ -113,7 +123,14 @@ def test_signup_user_duplicate_returns_existing_user_with_pending_status(pb) -> 
         s.commit()
 
     with Session(instance.engine) as s:
-        user, reported_status, email_sent, send_verify_email, reported_user_id = signup_user(
+        (
+            outcome,
+            user,
+            reported_status,
+            email_sent,
+            send_verify_email,
+            reported_user_id,
+        ) = signup_user(
             "twice@example.com", "Y", "differentpassword",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
@@ -121,6 +138,7 @@ def test_signup_user_duplicate_returns_existing_user_with_pending_status(pb) -> 
         )
         user_id = user.id
 
+    assert outcome is SignupOutcome.success
     assert user_id == first_id
     assert reported_status == UserStatus.pending  # NOT active
     assert email_sent is True
@@ -147,7 +165,7 @@ def test_signup_user_duplicate_user_id_randomized_each_call(pb) -> None:
 
     instance, config = pb
     with Session(instance.engine) as s:
-        existing, _, _, _, _ = signup_user(
+        _, existing, _, _, _, _ = signup_user(
             "thrice@example.com", "X", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
@@ -156,14 +174,14 @@ def test_signup_user_duplicate_user_id_randomized_each_call(pb) -> None:
         existing_id = str(existing.id)
 
     with Session(instance.engine) as s:
-        _, status_a, sent_a, _, reported_a = signup_user(
+        _, _, status_a, sent_a, _, reported_a = signup_user(
             "thrice@example.com", "Y", "anothercorrectpassword",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
             verify_url_prefix="/auth",
         )
     with Session(instance.engine) as s:
-        _, status_b, sent_b, _, reported_b = signup_user(
+        _, _, status_b, sent_b, _, reported_b = signup_user(
             "thrice@example.com", "Z", "yetanothercorrectpassword",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
@@ -181,19 +199,35 @@ def test_signup_user_duplicate_user_id_randomized_each_call(pb) -> None:
     assert sent_a == sent_b == config.email_enabled
 
 
-def test_signup_user_oversize_password_raises_422(pb) -> None:
-    """bcrypt truncates past 72 bytes — service must reject before hashing (#167)."""
-    from fastapi.exceptions import HTTPException
+def test_signup_user_oversize_password_returns_outcome(pb) -> None:
+    """bcrypt truncates past 72 bytes — service must reject before hashing (#167).
 
+    Pre-#425 the service raised :class:`fastapi.HTTPException` 422; now
+    it returns :attr:`SignupOutcome.password_too_long` and the HTTP layer
+    in :mod:`parbaked.auth.router` translates that to the same 422.
+    """
     instance, config = pb
-    with Session(instance.engine) as s, pytest.raises(HTTPException) as exc_info:
-        signup_user(
+    with Session(instance.engine) as s:
+        (
+            outcome,
+            user,
+            reported_status,
+            email_sent,
+            send_verify_email,
+            reported_user_id,
+        ) = signup_user(
             "too-long@example.com", "X", "a" * 73,
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
             verify_url_prefix="/auth",
         )
-    assert exc_info.value.status_code == 422
+    assert outcome is SignupOutcome.password_too_long
+    # Refusal branch: no payload was produced.
+    assert user is None
+    assert reported_status is None
+    assert email_sent is False
+    assert send_verify_email is None
+    assert reported_user_id is None
 
 
 def test_signup_user_does_not_dispatch_email_inline(pb, monkeypatch) -> None:
@@ -214,7 +248,7 @@ def test_signup_user_does_not_dispatch_email_inline(pb, monkeypatch) -> None:
 
     instance, config = pb
     with Session(instance.engine) as s:
-        _user, _status, _email_sent, send_verify_email, _reported_id = signup_user(
+        _, _user, _status, _email_sent, send_verify_email, _reported_id = signup_user(
             "deferred@example.com", "D", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
@@ -255,7 +289,7 @@ def test_signup_user_in_no_email_mode_marks_verified_and_reports_email_sent_fals
     assert config.email_enabled is False
 
     with Session(instance.engine) as s:
-        user, _, email_sent, send_verify_email, _ = signup_user(
+        _, user, _, email_sent, send_verify_email, _ = signup_user(
             "no-email@example.com", "X", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
@@ -277,7 +311,7 @@ def test_verify_email_marks_user_verified_and_fires_hook(pb) -> None:
     hooks = Hooks(on_verify=lambda u: fired.append(u.email))
 
     with Session(instance.engine) as s:
-        user, _, _, _, _ = signup_user(
+        _, user, _, _, _, _ = signup_user(
             "v@example.com", "V", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
@@ -306,7 +340,7 @@ def test_verify_email_marks_user_verified_and_fires_hook(pb) -> None:
 def test_verify_email_already_verified_is_idempotent(pb) -> None:
     instance, config = pb
     with Session(instance.engine) as s:
-        user, _, _, _, _ = signup_user(
+        _, user, _, _, _, _ = signup_user(
             "v2@example.com", "V", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
@@ -348,7 +382,7 @@ def _signup_and_approve(pb, email: str) -> None:
     """Helper: create a user via service and mark them active."""
     instance, config = pb
     with Session(instance.engine) as s:
-        user, _, _, _, _ = signup_user(
+        _, user, _, _, _, _ = signup_user(
             email, "X", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
@@ -366,44 +400,57 @@ def test_authenticate_user_returns_jwt_and_user_on_success(pb) -> None:
     instance, config = pb
     _signup_and_approve(pb, "good@example.com")
     with Session(instance.engine) as s:
-        token, user = authenticate_user(
+        outcome, user, token = authenticate_user(
             "good@example.com", "correcthorsebatterystaple",
             session=s, config=config,
         )
+    assert outcome is AuthenticateOutcome.success
     assert token  # non-empty JWT
     assert user.email == "good@example.com"
 
 
-def test_authenticate_user_unknown_email_raises_401(pb) -> None:
-    from fastapi.exceptions import HTTPException
-
+def test_authenticate_user_unknown_email_returns_invalid_credentials(pb) -> None:
+    """#425: service returns :attr:`AuthenticateOutcome.invalid_credentials`
+    rather than raising HTTPException. The HTTP layer translates this to
+    the same 401 ``Invalid credentials`` body the pre-refactor route used.
+    """
     instance, config = pb
-    with Session(instance.engine) as s, pytest.raises(HTTPException) as exc_info:
-        authenticate_user(
+    with Session(instance.engine) as s:
+        outcome, user, token = authenticate_user(
             "nobody@example.com", "anylongpassword",
             session=s, config=config,
         )
-    assert exc_info.value.status_code == 401
-    assert exc_info.value.detail == "Invalid credentials"
+    assert outcome is AuthenticateOutcome.invalid_credentials
+    assert user is None
+    assert token is None
 
 
-def test_authenticate_user_wrong_password_raises_401(pb) -> None:
-    from fastapi.exceptions import HTTPException
-
+def test_authenticate_user_wrong_password_returns_invalid_credentials(pb) -> None:
+    """#425: wrong-password refusal returns
+    :attr:`AuthenticateOutcome.invalid_credentials` — same outcome as
+    unknown-email so the response shape can't be used to distinguish
+    "this address is registered" from "this address isn't" (#133).
+    """
     instance, config = pb
     _signup_and_approve(pb, "wrong@example.com")
-    with Session(instance.engine) as s, pytest.raises(HTTPException) as exc_info:
-        authenticate_user(
+    with Session(instance.engine) as s:
+        outcome, user, token = authenticate_user(
             "wrong@example.com", "incorrectpassword",
             session=s, config=config,
         )
-    assert exc_info.value.status_code == 401
-    assert exc_info.value.detail == "Invalid credentials"
+    assert outcome is AuthenticateOutcome.invalid_credentials
+    # The refused-credentials branch must not leak whether the address
+    # exists — ``user`` stays None for both the unknown-email and
+    # wrong-password sub-branches.
+    assert user is None
+    assert token is None
 
 
-def test_authenticate_user_unverified_raises_403_with_actionable_detail(pb) -> None:
-    from fastapi.exceptions import HTTPException
-
+def test_authenticate_user_unverified_returns_not_verified_outcome(pb) -> None:
+    """#425: an unverified user gets
+    :attr:`AuthenticateOutcome.not_verified`. The HTTP layer turns this
+    into a 403 with the actionable ``Email not yet verified — …`` copy.
+    """
     instance, config = pb
     # Signup but don't verify: in email-mode signup leaves email_verified_at=None.
     with Session(instance.engine) as s:
@@ -414,45 +461,67 @@ def test_authenticate_user_unverified_raises_403_with_actionable_detail(pb) -> N
             verify_url_prefix="/auth",
         )
 
-    with Session(instance.engine) as s, pytest.raises(HTTPException) as exc_info:
-        authenticate_user(
+    with Session(instance.engine) as s:
+        outcome, user, token = authenticate_user(
             "pending@example.com", "correcthorsebatterystaple",
             session=s, config=config,
         )
-    assert exc_info.value.status_code == 403
-    assert "Email not yet verified" in exc_info.value.detail
+    assert outcome is AuthenticateOutcome.not_verified
+    # Post-credential branches carry the user row so callers can name
+    # them in any follow-up surface.
+    assert user is not None
+    assert user.email == "pending@example.com"
+    assert token is None
 
 
-def test_authenticate_user_pending_and_rejected_share_generic_message(pb) -> None:
-    """#136 option 3: pending vs rejected collapse into one message so
-    the response shape doesn't leak the admin's decision.
+def test_authenticate_user_pending_and_rejected_share_not_active_outcome(pb) -> None:
+    """#136 option 3 + #425: pending vs rejected collapse into one
+    :attr:`AuthenticateOutcome.not_active` so the response shape doesn't
+    leak the admin's decision. The HTTP layer surfaces ``Account not
+    active`` for both branches.
     """
     from datetime import UTC, datetime
-
-    from fastapi.exceptions import HTTPException
 
     instance, config = pb
 
     # Create a pending+verified user
     with Session(instance.engine) as s:
-        user, _, _, _, _ = signup_user(
+        _, user, _, _, _, _ = signup_user(
             "still-pending@example.com", "X", "correcthorsebatterystaple",
             session=s, config=config, email_transport=instance.email,
             templates=Templates(), hooks=Hooks(),
             verify_url_prefix="/auth",
         )
-        u = s.get(User, user.id)
+        user_id = user.id
+        u = s.get(User, user_id)
         u.email_verified_at = datetime.now(UTC)
         s.add(u)
         s.commit()
 
-    with Session(instance.engine) as s, pytest.raises(HTTPException) as exc_info:
-        authenticate_user(
+    with Session(instance.engine) as s:
+        outcome, returned_user, token = authenticate_user(
             "still-pending@example.com", "correcthorsebatterystaple",
             session=s, config=config,
         )
-    assert exc_info.value.status_code == 403
-    assert exc_info.value.detail == "Account not active"
+    assert outcome is AuthenticateOutcome.not_active
+    assert returned_user is not None
+    assert token is None
+
+    # Now mark the user rejected and re-check: same outcome, same shape.
+    with Session(instance.engine) as s:
+        u = s.get(User, user_id)
+        u.status = UserStatus.rejected
+        s.add(u)
+        s.commit()
+
+    with Session(instance.engine) as s:
+        outcome2, returned_user2, token2 = authenticate_user(
+            "still-pending@example.com", "correcthorsebatterystaple",
+            session=s, config=config,
+        )
+    assert outcome2 is AuthenticateOutcome.not_active
+    assert returned_user2 is not None
+    assert token2 is None
 
 
 # -------------------- request_password_reset --------------------

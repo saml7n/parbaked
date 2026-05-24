@@ -20,7 +20,12 @@ from sqlalchemy.exc import OperationalError
 from sqlmodel import select
 
 from parbaked.auth.models import User
-from parbaked.auth.service import approve_user, reject_user
+from parbaked.auth.service import (
+    ApproveOutcome,
+    RejectOutcome,
+    approve_user,
+    reject_user,
+)
 from parbaked.cli._console import console, error, info, stderr_console
 from parbaked.cli._db import load_config, make_email_transport, open_session
 from parbaked.cli._project import NoDoubleSuggestionGroup, require_in_project
@@ -398,11 +403,12 @@ def approve(
     from parbaked.runtime import _cli_active_scope
     try:
         with _stdout_guard, _cli_active_scope(session.bind):
-            changed = approve_user(
+            outcome = approve_user(
                 user, session,
                 config=config, email=recorder,
                 templates=Templates(), hooks=_load_consumer_hooks(), via="cli",
             )
+            changed = outcome is ApproveOutcome.approved
     except OperationalError as exc:
         _translate_no_such_table(exc, as_json=as_json)
     if as_json:
@@ -605,11 +611,12 @@ def reject(
     from parbaked.runtime import _cli_active_scope
     try:
         with _stdout_guard, _cli_active_scope(session.bind):
-            changed = reject_user(
+            outcome = reject_user(
                 user, session,
                 config=config, email=recorder,
                 templates=Templates(), hooks=_load_consumer_hooks(), via="cli",
             )
+            changed = outcome is RejectOutcome.rejected
     except OperationalError as exc:
         _translate_no_such_table(exc, as_json=as_json)
     if as_json:
