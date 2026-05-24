@@ -42,6 +42,17 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **#800 MED — async hook functions emit a startup warning and skip
+  registration instead of silently dropping.** Pre-fix, a consumer
+  who wrote `async def on_signup(...)` got a stale-coroutine
+  `RuntimeWarning` buried in stderr (easy to miss in JSON logs), and
+  the hook silently never ran. Same shape as the #767
+  silent-correctness-failure family. Now: `_autoload_consumer_hooks`
+  checks `inspect.iscoroutinefunction()` and emits a clear WARN
+  ("async hooks are not supported in v1.4; wrap async work in
+  `parbaked.jobs` from a sync hook"). Native async-hook support is
+  a v1.5 roadmap item.
+
 ## [1.4.0a26] — 2026-05-24
 
 Twenty-sixth alpha — the final stable-prep cycle. Bundles 3 architecture cleanups + 1 sweep-gap fix. Per PM's plan post-a25 STABLE-READY verdict: this lands the remaining decoupling work so v1.4.0 stable ships on a clean architectural baseline.

@@ -199,6 +199,141 @@ def test_non_callable_hook_logs_warning_and_boots(tmp_path: Path, caplog) -> Non
     )
 
 
+# -------------------- async hooks (#800) --------------------
+#
+# Pre-fix, ``async def on_signup(...)`` autoloaded fine and the
+# hook-firing code called it synchronously — the coroutine was created
+# and dropped, Python emitted a stray ``RuntimeWarning: coroutine was
+# never awaited`` (buried in stderr, easy to miss under JSON logs), and
+# the hook silently never ran. Same shape as the #767
+# silent-correctness-failure family. Native async-hook support is a
+# v1.5 roadmap item; for v1.4 we warn-and-skip so the consumer sees
+# the problem at boot, not via a missing side-effect days later.
+
+
+def test_async_hook_emits_warning_at_load(tmp_path: Path, caplog) -> None:
+    """``async def on_signup(...)`` in ``hooks.py`` must trigger a clear
+    WARNING at autoload time naming the hook and explaining that async
+    hooks are not supported in v1.4 (#800). Pre-fix, the autoload
+    accepted the coroutine function silently and the v1.4 sync hook
+    runner dropped the unawaited coroutine on the floor."""
+    (tmp_path / "hooks.py").write_text(textwrap.dedent("""
+        async def on_signup(user):
+            # A real consumer would `await` something here; under v1.4
+            # this coroutine would just be created and dropped.
+            return user
+    """).lstrip())
+
+    with caplog.at_level(logging.WARNING, logger="parbaked.runtime"):
+        app = _build_app(tmp_path)
+
+    # Boot succeeded — async hook is a warn-and-skip, not a hard fail.
+    client = TestClient(app)
+    assert client.get("/health").status_code == 200
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(
+        "on_signup" in r.getMessage() and "async" in r.getMessage().lower()
+        for r in warnings
+    ), (
+        "expected a WARNING naming on_signup and mentioning 'async'; "
+        f"got: {[r.getMessage() for r in warnings]}"
+    )
+    # And the warning must mention v1.4 / not supported so the consumer
+    # understands this is the version contract, not a bug in their hook.
+    assert any(
+        "on_signup" in r.getMessage()
+        and ("v1.4" in r.getMessage() or "not supported" in r.getMessage())
+        for r in warnings
+    ), (
+        "expected the async-hook WARNING to mention v1.4 / not-supported "
+        f"so the consumer knows it's a version contract; got: "
+        f"{[r.getMessage() for r in warnings]}"
+    )
+
+
+def test_async_hook_does_not_register(tmp_path: Path) -> None:
+    """The async hook must NOT be registered — the v1.4 sync hook
+    runner would silently drop the coroutine. Better to skip explicitly
+    (and warn) than to register-and-silently-drop (#800).
+
+    Asserts the discovered dict doesn't contain the async hook name,
+    and that signup still succeeds end-to-end (the hook is absent, not
+    raising)."""
+    sentinel = tmp_path / "async_signup_fired.txt"
+    (tmp_path / "hooks.py").write_text(textwrap.dedent(f"""
+        from pathlib import Path
+
+        async def on_signup(user):
+            # If this ever ran (sync-called → returns a coroutine that
+            # nobody awaits), the file would not be written — so the
+            # sentinel doubles as a smoke check.
+            Path({str(sentinel)!r}).write_text(user.email)
+    """).lstrip())
+
+    # Direct autoload check: the async hook must be skipped, not
+    # registered.
+    discovered = runtime._autoload_consumer_hooks(tmp_path)
+    assert "on_signup" not in discovered, (
+        "async on_signup was registered — v1.4 sync hook runner would "
+        "silently drop the coroutine. Expected warn-and-skip."
+    )
+
+    # End-to-end: boot the app, signup succeeds, and the hook is NOT
+    # invoked (sentinel does not exist).
+    app = _build_app(tmp_path)
+    client = TestClient(app)
+    r = client.post(
+        "/auth/signup",
+        json={
+            "email": "alice@example.com",
+            "password": "correct-horse-battery-staple",
+            "name": "Alice",
+        },
+    )
+    assert r.status_code == 201, r.text
+    assert not sentinel.exists(), (
+        "async on_signup wrote the sentinel — it must not have been "
+        "registered at all (warn-and-skip in autoload), let alone "
+        "called sync."
+    )
+
+
+def test_sync_hook_still_registers_and_runs(tmp_path: Path) -> None:
+    """Sanity check that the #800 fix didn't break the headline
+    happy-path: a plain ``def on_signup(...)`` (sync) still registers
+    and fires on signup, exactly like before."""
+    sentinel = tmp_path / "sync_signup_fired.txt"
+    (tmp_path / "hooks.py").write_text(textwrap.dedent(f"""
+        from pathlib import Path
+
+        def on_signup(user):
+            Path({str(sentinel)!r}).write_text(user.email)
+    """).lstrip())
+
+    discovered = runtime._autoload_consumer_hooks(tmp_path)
+    assert "on_signup" in discovered, (
+        "sync on_signup was not registered — the #800 async-skip path "
+        "must not regress the headline sync-hook contract."
+    )
+
+    app = _build_app(tmp_path)
+    client = TestClient(app)
+    r = client.post(
+        "/auth/signup",
+        json={
+            "email": "bob@example.com",
+            "password": "correct-horse-battery-staple",
+            "name": "Bob",
+        },
+    )
+    assert r.status_code == 201, r.text
+    assert sentinel.exists() and sentinel.read_text() == "bob@example.com", (
+        "sync on_signup did not fire after the #800 fix; the warn-and-skip "
+        "guard must not catch sync functions."
+    )
+
+
 def test_hooks_py_syntax_error_aborts_with_clear_diagnostic(tmp_path: Path) -> None:
     """A ``hooks.py`` that fails to import must loudly abort boot — same
     contract as ``_autoload_consumer_models`` (#181). Silently swallowing
