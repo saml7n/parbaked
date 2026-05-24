@@ -1,4 +1,4 @@
-"""Shared input validators + sanitizing validation-error handler (#414, #430).
+"""Shared input validators + sanitizing validation-error handler (#414, #430, #815).
 
 A JSON body containing a lone Unicode surrogate (e.g. ``"\\ud800"``)
 or a non-finite float (``NaN``, ``Infinity``, ``-Infinity``) used to
@@ -48,6 +48,21 @@ Two-layer fix:
    echoing back, or future numeric / non-str-typed bodies a contributor
    forgets to gate). Same 422-with-clean-detail response shape every
    other malformed body gets.
+
+Third layer (#815, STABLE-BLOCKER): the same handler now also redacts
+the echoed ``input`` value for any error whose ``loc[-1]`` names a
+password-typed field (``password`` / ``password_confirmation`` /
+``new_password`` / ``current_password``). Pre-fix, a too-short password
+on ``/auth/signup``, ``/auth/reset/{token}`` or ``/auth/admin/login``
+surfaced the user's cleartext password verbatim in
+``detail[*].input`` — captured by browser DevTools history, Sentry,
+LogRocket, reverse proxies, and any other middleware on the response
+path. OWASP-flagged "never echo passwords" pattern. The redaction is
+field-name based (not value-shape based) so the user's actual password
+characters never enter the redact-decision branch; the ``msg`` /
+``type`` / ``loc`` fields stay untouched so the user can still see
+*what* failed (too short / missing / mismatched) without the cleartext
+leaking.
 """
 
 from __future__ import annotations
@@ -152,20 +167,115 @@ def _scrub_for_json(obj: Any) -> Any:
     return obj
 
 
+#: Field names whose ``input`` value MUST NOT be echoed back in a 422
+#: validation error response (#815). Any error entry whose ``loc[-1]``
+#: matches one of these has its ``input`` replaced with the literal
+#: ``"<redacted>"`` before the response goes out — same ``msg`` /
+#: ``type`` / ``loc`` shape, just the cleartext value scrubbed.
+#:
+#: Match is on the leaf field name regardless of where it sits in the
+#: ``loc`` path (``("body", "password")`` for JSON bodies,
+#: ``("body", "password")`` for ``Form(...)`` parameters, ``("query",
+#: "password")`` for the unlikely query-string case — all match on the
+#: trailing ``"password"``). FastAPI nests form fields under ``"body"``
+#: the same way it does JSON, so the leaf check covers both transports.
+#:
+#: Names chosen to cover every parbaked auth surface AND the common
+#: shapes consumer apps add on top:
+#:   * ``password`` — the canonical name used by
+#:     :class:`parbaked.auth.router.SignupRequest`,
+#:     :class:`LoginRequest`, the ``/auth/reset/{token}`` form, and the
+#:     ``/auth/admin/login`` form.
+#:   * ``password_confirmation`` / ``confirm`` — common signup /
+#:     reset-form sibling that asks for the password twice.
+#:   * ``new_password`` / ``current_password`` — the conventional names
+#:     a change-password endpoint takes (parbaked doesn't ship one in
+#:     v1.4 but consumer apps frequently bolt one on, and the redaction
+#:     should cover them for free).
+_PASSWORD_FIELD_NAMES: frozenset[str] = frozenset({
+    "password",
+    "password_confirmation",
+    "new_password",
+    "current_password",
+    "confirm",
+})
+
+#: Literal string substituted for redacted ``input`` values. Stable
+#: identifier so tests, log scrapers, and future security audits have a
+#: single token to grep for. Wrapped in angle brackets so it can't be
+#: mistaken for a legitimate user-typed password value of the form
+#: ``"redacted"``.
+_REDACTED_PLACEHOLDER: str = "<redacted>"
+
+
+def _redact_password_inputs(errors: list[Any]) -> list[Any]:
+    """Walk a ``RequestValidationError.errors()`` payload and replace
+    the ``input`` value with ``"<redacted>"`` for any entry whose
+    trailing ``loc`` segment names a password field (#815).
+
+    Operates on the jsonable-encoded shape (list of dicts with ``loc``
+    / ``msg`` / ``type`` / ``input`` / ``ctx`` keys). Non-dict entries
+    and entries with missing ``loc`` / non-iterable ``loc`` pass
+    through unchanged — defensive: if pydantic ever ships a payload
+    shape change, we'd rather echo the bad value than crash the
+    handler mid-response. The 500 that would replace the 422 would be
+    a strictly worse failure mode.
+
+    Only the ``input`` key is rewritten. ``msg`` / ``type`` / ``loc`` /
+    ``ctx`` are preserved verbatim so the user still sees *what* failed
+    validation (too short, missing, mismatch, etc.) — just not their
+    cleartext password. ``ctx`` is left alone because pydantic uses it
+    for structured constraint metadata (``{"min_length": 8}``) — the
+    cleartext password would never end up there for the bug class this
+    fix targets.
+
+    Returns the same list (mutated in place) for ergonomics — the
+    caller already wraps it in the JSONResponse payload anyway.
+    """
+    if not isinstance(errors, list):
+        return errors
+    for entry in errors:
+        if not isinstance(entry, dict):
+            continue
+        loc = entry.get("loc")
+        if not isinstance(loc, (list, tuple)) or not loc:
+            continue
+        leaf = loc[-1]
+        if isinstance(leaf, str) and leaf in _PASSWORD_FIELD_NAMES:
+            # Always replace, even if ``input`` is missing — the
+            # presence of the redacted marker in a response is the
+            # observable signal that the password-redaction layer ran,
+            # and a future pydantic version that started shipping
+            # ``input=None`` would otherwise silently bypass the gate.
+            entry["input"] = _REDACTED_PLACEHOLDER
+    return errors
+
+
 async def _validation_error_handler(
     request: Request,  # noqa: ARG001 — FastAPI handler signature
     exc: Exception,
 ) -> JSONResponse:
     """Sanitizing replacement for FastAPI's default
-    ``request_validation_exception_handler`` (#414, #430).
+    ``request_validation_exception_handler`` (#414, #430, #815).
 
     Same 422 + ``{"detail": [...]}`` response shape FastAPI's stock
-    handler produces — we only walk the ``errors()`` payload through
-    :func:`_scrub_for_json` first so any echoed-back lone surrogate or
-    non-finite float can't trip :class:`JSONResponse.render`'s
-    ``json.dumps(..., allow_nan=False)`` /
-    ``.encode("utf-8")`` pipeline. Fast-path: clean payloads are
-    returned byte-identically to the default handler.
+    handler produces — three sanitization passes run over the
+    ``errors()`` payload before it goes out:
+
+    1. :func:`_scrub_for_json` — substitutes lone surrogates and
+       non-finite floats so :class:`JSONResponse.render`'s
+       ``json.dumps(..., allow_nan=False)`` / ``.encode("utf-8")``
+       pipeline can serialise the result.
+    2. :func:`_redact_password_inputs` — replaces the echoed ``input``
+       value with ``"<redacted>"`` for any error whose ``loc[-1]``
+       names a password field (#815). Order matters: the scrub runs
+       first so a password field carrying a lone surrogate still gets
+       the surrogate replaced (the redaction wipes the whole value
+       anyway, so a second pass over a redacted entry is a no-op).
+
+    Fast-path: clean payloads (no surrogates, no non-finite floats, no
+    password-typed fields in the error list) are returned
+    byte-identically to the default handler.
     """
     # ``exc`` is typed Exception so the registered handler signature
     # matches FastAPI's contract; in practice this is always a
@@ -173,6 +283,7 @@ async def _validation_error_handler(
     assert isinstance(exc, RequestValidationError)
     errors = jsonable_encoder(exc.errors())
     sanitized = _scrub_for_json(errors)
+    sanitized = _redact_password_inputs(sanitized)
     return JSONResponse(
         status_code=422,
         content={"detail": sanitized},

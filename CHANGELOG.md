@@ -29,6 +29,17 @@ promises a CHANGELOG migration recipe for every breaking change.
   redacts token path segments to `<redacted>`; also redacts
   `Authorization: Bearer ...` from any logged headers. Found via
   Phase 2G + PM call.
+- **#815 STABLE-BLOCKER — 422 validation responses now redact the
+  `password` field's `input` value.** Pre-fix, FastAPI's default 422
+  shape echoed the offending password verbatim in `detail[*].input`
+  on `/auth/signup`, `/auth/reset/{token}`, `/auth/admin/login`.
+  Browser DevTools history, Sentry, LogRocket, reverse proxies all
+  captured cleartext passwords. OWASP-flagged pattern. Now: custom
+  `RequestValidationError` handler walks the detail list and
+  replaces `input` with `<redacted>` for any field named `password`,
+  `password_confirmation`, `new_password`, or `current_password`.
+  Other fields (email, name) keep their input value — the user still
+  sees what failed validation. Found via Phase 2G + PM call.
 - **#790 MED — `POST /admin/api/users/{email}/reset-password` no
   longer returns the full reset URL+token by default.** Pre-fix, the
   response body included `reset_url` (with the one-shot token) which
