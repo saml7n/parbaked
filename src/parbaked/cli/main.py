@@ -20,6 +20,8 @@ import sys
 from pathlib import Path
 
 import typer
+from pydantic import ValidationError
+from sqlalchemy.exc import NoSuchModuleError
 
 from parbaked import __version__
 from parbaked.cli import ops
@@ -806,10 +808,18 @@ def init(
         error("No parbaked.toml found. Run `parbaked init` at your project root.")
         raise typer.Exit(1)
 
+    # #768 / #755 Lift 2: pre-flight config through the shared envelope
+    # helper. Pre-fix, ``init`` constructed ``ParbakedConfig()`` directly —
+    # a typo like ``PARBAKED_ENV=prod`` leaked a raw pydantic
+    # ``ValidationError`` traceback (the ``cli_entry`` top-level catch
+    # only handles ``ParbakedConfigError``, not ``ValidationError``).
+    # Route through ``_load_config_or_envelope`` so the same friendly
+    # ``PARBAKED_<UPPER>='val': reason`` envelope every other CLI verb
+    # produces also covers ``init``. Same family as #734 / #745 / #746.
+    from parbaked.cli._db import _load_config_or_envelope
     from parbaked.cli.deploy_wizard import pick_fly_app_name, run_wizard
-    from parbaked.config import ParbakedConfig
 
-    config = ParbakedConfig()
+    config = _load_config_or_envelope(as_json=False)
     # First init: build a globally-unique fly app name from app_name +
     # 5-char random suffix. Subsequent inits (state file present) re-use
     # the cached name so the redeploy targets the same app.
@@ -933,9 +943,19 @@ def deploy_status(
         print(_json.dumps(payload, indent=2))
         return
 
+    from parbaked.cli._db import _load_config_or_envelope
     from parbaked.cli._project import require_in_project
 
     require_in_project("deploy status")
+    # #770 / #755 Lift 2: pre-flight config so a bad ``PARBAKED_*`` env
+    # var surfaces as the friendly envelope BEFORE the cached deploy
+    # state read — without this, an operator with a typo in their
+    # ``PARBAKED_ENV`` would see "not yet deployed" even though the
+    # config itself is what's broken. Returned config is discarded;
+    # we just need the validation gate. JSON path delegates to
+    # ``tool_deploy_status`` which catches ``ParbakedConfigError`` via
+    # the MCP-side ``@_with_config_error_envelope`` decorator already.
+    _load_config_or_envelope(as_json=False)
 
     state_path = Path(".parbaked/deploy.json")
     if not state_path.exists():
@@ -1115,14 +1135,22 @@ def eject_cmd(
         print(_json.dumps(payload, indent=2))
         return
 
+    from parbaked.cli._db import _load_config_or_envelope
     from parbaked.cli._project import require_in_project
-    from parbaked.config import ParbakedConfig
     from parbaked.eject import eject as _eject
     from parbaked.exceptions import EjectError
 
     require_in_project("eject")
 
-    config = ParbakedConfig()
+    # #766 / #755 Lift 2: route ``ParbakedConfig`` through the shared
+    # envelope helper. Pre-fix the non-JSON ``eject`` path constructed
+    # ``ParbakedConfig()`` directly — a typo like ``PARBAKED_ENV=prod``
+    # leaked a raw pydantic ``ValidationError`` traceback (only
+    # ``ParbakedConfigError`` flowed through ``cli_entry``'s top-level
+    # catch, not ``ValidationError``). The JSON path already went via
+    # ``tool_eject`` which uses ``load_config(as_json=True)`` internally;
+    # this brings the human path to the same shape.
+    config = _load_config_or_envelope(as_json=False)
     try:
         out = _eject(Path(output), config=config, force=force)
     except EjectError as exc:
@@ -1722,6 +1750,33 @@ def cli_entry() -> None:
         app()
     except ParbakedConfigError as exc:
         msg = str(exc)
+        if _argv_has_json_flag():
+            import json as _json
+
+            print(_json.dumps({"ok": False, "error": msg}), file=sys.stderr)
+        else:
+            error(msg)
+        sys.exit(1)
+    except (ValidationError, NoSuchModuleError) as exc:
+        # #755 Lift 2 / #767 belt-and-braces: every CLI verb that touches
+        # ``ParbakedConfig`` now goes through ``_load_config_or_envelope``
+        # which translates ``ValidationError`` /
+        # ``NoSuchModuleError`` into the friendly envelope at the
+        # construction site — but a future verb that constructs the
+        # config directly (or an MCP-imported codepath we missed during
+        # the audit) would still leak a raw 50-line pydantic /
+        # sqlalchemy traceback past the envelope contract. Run the same
+        # translator one more time at the top-level catch so the surface
+        # stays envelope-shaped end-to-end.
+        from parbaked.cli._db import (
+            _format_no_such_module,
+            _format_validation_error,
+        )
+
+        if isinstance(exc, ValidationError):
+            msg = _format_validation_error(exc)
+        else:
+            msg = _format_no_such_module(exc)
         if _argv_has_json_flag():
             import json as _json
 

@@ -85,6 +85,24 @@ def reset_password(
     # ``users show --json``, etc. already produce — #538 / #550).
     require_in_project("admin reset-password", as_json=as_json)
 
+    # #767 SECURITY (a24 regression fix): pre-flight ``ParbakedConfig`` BEFORE
+    # we read/write the secrets file. Pre-fix, ``reset_password`` never
+    # validated config at all — a typo like ``PARBAKED_ENV=prod`` (only
+    # ``"dev"`` / ``"production"`` are valid) silently rotated the admin
+    # password against the wrong env config and the operator never saw an
+    # error. The argv-pre-typer mechanism added in PR #763 honoured ``--json``
+    # early but bypassed ``load_config()`` entirely — so this verb shipped
+    # without the standard envelope discipline every other config-touching
+    # verb has. ``_load_config_or_envelope`` surfaces the friendly
+    # ``PARBAKED_<UPPER>='val': reason`` envelope + ``typer.Exit(1)`` with
+    # the secrets file untouched. Same #755 Lift 2 family — every CLI verb
+    # that touches ``.parbaked.json`` / DB / config now goes through the
+    # same helper. We don't actually USE the returned config — just take
+    # the validation gate.
+    from parbaked.cli._db import _load_config_or_envelope
+
+    _load_config_or_envelope(as_json=as_json)
+
     data: dict = {}
     if secrets_file.exists():
         try:

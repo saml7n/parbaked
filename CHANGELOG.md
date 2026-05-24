@@ -47,8 +47,30 @@ promises a CHANGELOG migration recipe for every breaking change.
 - **#765 STABLE-BLOCKER HIGH** — eject --output text vs JSON guard
   drift closed as side-effect of the Lift 1 extract (both paths now
   call the shared validator).
+- **#755 Lift 2 — shared `_load_config_or_envelope()` (CLI) +
+  `_mcp_load_config()` (MCP) helpers extracted.** Every CLI entry
+  point and MCP tool site that needs `ParbakedConfig` now goes through
+  the same envelope translator — pydantic / sqlalchemy errors surface
+  as `PARBAKED_<UPPER>='val': reason` on stderr (or JSON envelope on
+  stdout under `--json`). Pre-fix, the catch was spotted in via
+  `cli_entry` + manual mirrors in `dev`'s parent pre-flight (#745)
+  and the MCP `@_with_config_error_envelope` decorator (#746) — but
+  argv-pre-typer (#763), `init` (#768), `eject` non-JSON (#766),
+  `tunnel/deploy-status` (#770) all bypassed it. Now one helper, one
+  source of truth. The MCP-side helper lives in `mcp/_shared.py` so
+  the upcoming #760 split (per-tool files) imports it cleanly.
 
 ### Security
+
+- **#767 STABLE-BLOCKER SECURITY (a24 regression fix) — `parbaked
+  admin reset-password` no longer silently rotates against a bad
+  `PARBAKED_*` env.** The argv-pre-typer mechanism added in PR #763
+  bypassed `load_config()` on its early-dispatch path; a typo like
+  `PARBAKED_ENV=prod` caused the secrets to be rewritten against the
+  wrong env config with no error. Now the argv-pre-typer block calls
+  `_load_config_or_envelope` before early dispatch — bad env surfaces
+  the friendly envelope + `typer.Exit(1)` with the secrets file
+  untouched.
 
 ### Fixed
 

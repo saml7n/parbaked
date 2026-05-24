@@ -861,9 +861,17 @@ def tunnel(
     So ``parbaked dev --port 8765`` + ``parbaked tunnel`` in another shell
     Just Works without manually re-passing the port.
     """
+    from parbaked.cli._db import _load_config_or_envelope
     from parbaked.cli._project import require_in_project
 
     require_in_project("tunnel")
+    # #770 / #755 Lift 2: pre-flight config so a bad ``PARBAKED_*`` env
+    # var surfaces as the friendly envelope BEFORE we spawn cloudflared.
+    # Pre-fix, ``tunnel`` skipped any config validation — a typo in
+    # ``PARBAKED_ENV`` would let the tunnel come up against the wrong
+    # env (or just leak the bad value into the operator's environment
+    # without ever surfacing the typo).
+    _load_config_or_envelope(as_json=False)
     _require("cloudflared", _CLOUDFLARED_INSTALL_HINT)
     if port is None:
         detected = _read_dev_port()
@@ -992,7 +1000,6 @@ def deploy(skip_frontend_preflight: bool = False) -> None:
     )
 
     from parbaked.cli.deploy_gen import user_owns_deploy_files
-    from parbaked.config import ParbakedConfig
     from parbaked.operations.deploy import frontend_preflight, generate_deploy_files
 
     if user_owns_deploy_files():
@@ -1014,21 +1021,33 @@ def deploy(skip_frontend_preflight: bool = False) -> None:
     # is a fly error and their conclusion is "parbaked deploy is broken."
     _require_onboarded("deploy")
 
-    # ``ParbakedConfig()`` (unknown toml keys) raises
-    # ``ParbakedConfigError``; ``generate_deploy_files()``
-    # (``frontend.source_dir`` outside project root, #121) raises
-    # ``ParbakedDeployError``. Both subclass ``ValueError`` so callers
-    # from before #221 still work, but the specific catch documents the
-    # contract — without a catch, typer/Python prints the raw traceback
-    # and the friendly text gets buried under stack frames (#193).
+    # #755 Lift 2: route ``ParbakedConfig`` through the shared envelope
+    # helper for the ``ValidationError`` / ``NoSuchModuleError`` (bad
+    # ``PARBAKED_*`` env var) path — same friendly
+    # ``PARBAKED_<UPPER>='val': reason`` line every other CLI verb
+    # produces. Pre-#755 ``deploy`` constructed ``ParbakedConfig()``
+    # directly with no env-var envelope translation; the only protection
+    # was the local ``except (ParbakedError, ValueError)`` below, which
+    # caught ``ParbakedConfigError`` (#221's contract — the deploy CLI
+    # surfaces a friendly ``✗`` line on a malformed parbaked.toml so the
+    # operator sees one line, not a 50-frame traceback).
+    #
+    # Keep the local catch too: when ``runner.invoke(app, ["deploy"])``
+    # is used in tests (bypassing ``cli_entry``), a ``ParbakedConfigError``
+    # raised from inside ``ParbakedConfig`` propagates past the runner
+    # without ``cli_entry``'s top-level catch firing — the local catch is
+    # what surfaces the friendly ``✗`` line per #221.
+    from parbaked.cli._db import _load_config_or_envelope
     from parbaked.exceptions import ParbakedError
 
     try:
-        config = ParbakedConfig()
+        config = _load_config_or_envelope(as_json=False)
     except (ParbakedError, ValueError) as exc:
-        # Malformed parbaked.toml / unknown keys — surface friendly
-        # error before we touch the frontend preflight or generator
-        # (#193, #221).
+        # Malformed parbaked.toml / unknown keys (#221) — surface friendly
+        # error before we touch the frontend preflight or generator. Same
+        # local-catch pattern as #221's original fix; the lift just moves
+        # the construction site to the shared helper without removing the
+        # per-verb safety net.
         error(str(exc))
         raise typer.Exit(1) from None
 

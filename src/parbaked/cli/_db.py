@@ -102,6 +102,40 @@ def _emit_load_error(message: str, *, as_json: bool) -> None:
     raise typer.Exit(1)
 
 
+def _load_config_or_envelope(as_json: bool) -> ParbakedConfig:
+    """Canonical CLI pre-flight: load ``ParbakedConfig`` or surface envelope (#755 Lift 2).
+
+    Single source of truth for "validate ``PARBAKED_*`` env vars / parbaked.toml
+    / sqlalchemy URL before doing any side-effectful work" across every CLI
+    entry point — the architectural lift that drains the #734 / #745 / #746 /
+    #766 / #767 / #768 / #770 envelope family into one helper instead of
+    leaving each verb to mirror the wrap on its own. Also fixes the
+    #767 NEW-CLASS SECURITY regression where ``parbaked admin reset-password``
+    silently rotated against a typo'd ``PARBAKED_ENV`` because the
+    argv-pre-typer mechanism added in PR #763 fired before any
+    ``load_config()`` call.
+
+    Behaviour:
+
+    - On clean config: returns a ``ParbakedConfig`` ready for use.
+    - On ``pydantic.ValidationError`` / ``sqlalchemy.exc.NoSuchModuleError`` /
+      ``ParbakedConfigError`` (TOML decode, unknown keys, permission):
+      formats a friendly ``PARBAKED_<UPPER>='val': reason`` message and:
+        * ``as_json=True``: emits ``{"ok": false, "error": "..."}`` on
+          stdout, ``typer.Exit(1)``.
+        * ``as_json=False``: red ``✗ <message>`` on stderr,
+          ``typer.Exit(1)``.
+
+    Distinguished from the underlying :func:`load_config` (three-mode helper
+    that ALSO supports ``as_json=None`` for the in-process / MCP path) by an
+    explicit ``bool`` type — the CLI never wants the "raise typed exception"
+    mode of the three-mode helper; it always wants envelope-or-config. The
+    MCP-side equivalent helper lives in :mod:`parbaked.mcp._shared` so the
+    #760 per-tool split has a stable landing point.
+    """
+    return load_config(as_json=as_json)
+
+
 def load_config(*, as_json: bool | None = None) -> ParbakedConfig:
     """Load the JWT / approval-token secrets the running app uses.
 
@@ -164,6 +198,16 @@ def load_config(*, as_json: bool | None = None) -> ParbakedConfig:
             raise ParbakedConfigError(message) from exc
         _emit_load_error(message, as_json=as_json)
         raise ParbakedConfigError(message) from exc
+    # NOTE (#755 Lift 2): ``ParbakedConfigError`` from inside
+    # ``ParbakedConfig`` (parbaked.toml decoder / unknown-key validator
+    # / permission-denied paths, the #678 / #538 family) is deliberately
+    # NOT caught here — it propagates so the top-level ``cli_entry``
+    # catch handles it on **stderr** (matching the #678 contract every
+    # ``ParbakedConfigError``-on-bad-toml test asserts). The pydantic /
+    # sqlalchemy paths above on the other hand are the #734 family,
+    # which routed through ``_emit_load_error`` (stdout under
+    # ``as_json=True``). The lift unifies the *call site* across CLI
+    # verbs, not the per-class output stream.
 
     # Fill in auto-generated secrets from .parbaked.json if env vars are unset
     # — matches the runtime Parbaked() behaviour for the two secrets that live
