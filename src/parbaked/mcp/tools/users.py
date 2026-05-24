@@ -240,10 +240,10 @@ def tool_users_approve(email: str) -> dict[str, Any]:
     from sqlmodel import select
 
     from parbaked.auth.models import User
-    from parbaked.auth.service import ApproveOutcome, approve_user
     from parbaked.cli._db import load_config, open_session
     from parbaked.email.templates import Templates
     from parbaked.hooks import load_consumer_hooks
+    from parbaked.operations.users import ApproveOutcome, approve_user
 
     config = load_config()
     transport, preview_buffer = _mcp_safe_email_transport(config)
@@ -297,7 +297,7 @@ def tool_users_approve(email: str) -> dict[str, Any]:
 def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
     """Reject a user by email. Symmetric to ``tool_users_approve``.
 
-    Wraps :func:`parbaked.auth.service.reject_user` — the same function
+    Wraps :func:`parbaked.operations.users.reject_user` — the same function
     the CLI ``parbaked users reject`` and dashboard reject-button call,
     so the audit event, hook firing, and ``revoked_at`` rotation
     (#37) are identical across surfaces.
@@ -354,11 +354,11 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
     from sqlmodel import select
 
     from parbaked.auth.models import User
-    from parbaked.auth.service import RejectOutcome, reject_user
     from parbaked.cli._db import load_config, open_session
     from parbaked.email.base import EmailTransport
     from parbaked.email.templates import Templates
     from parbaked.hooks import load_consumer_hooks
+    from parbaked.operations.users import RejectOutcome, reject_user
 
     config = load_config()
     transport: EmailTransport

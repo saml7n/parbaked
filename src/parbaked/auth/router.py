@@ -32,14 +32,11 @@ from parbaked.auth.service import (
     ResetOutcome,
     SignupOutcome,
     VerifyOutcome,
-    approve_user,
     authenticate_user,
     complete_email_change,
     complete_password_reset,
     delete_user,
-    reject_user,
     request_email_change,
-    request_password_reset,
     signup_user,
     user_from_unverified_token,
     verify_email,
@@ -55,6 +52,11 @@ from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailTransport
 from parbaked.email.templates import Templates
 from parbaked.hooks import Hooks
+from parbaked.operations.users import (
+    approve_user,
+    reject_user,
+    request_password_reset,
+)
 
 logger = logging.getLogger("parbaked.auth")
 

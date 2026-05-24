@@ -20,17 +20,17 @@ from sqlalchemy.exc import OperationalError
 from sqlmodel import select
 
 from parbaked.auth.models import User
-from parbaked.auth.service import (
-    ApproveOutcome,
-    RejectOutcome,
-    approve_user,
-    reject_user,
-)
 from parbaked.cli._console import console, error, info, stderr_console
 from parbaked.cli._db import load_config, make_email_transport, open_session
 from parbaked.cli._project import NoDoubleSuggestionGroup, require_in_project
 from parbaked.email.templates import Templates
 from parbaked.hooks import load_consumer_hooks as _load_consumer_hooks
+from parbaked.operations.users import (
+    ApproveOutcome,
+    RejectOutcome,
+    approve_user,
+    reject_user,
+)
 
 users_app = typer.Typer(
     help="Inspect and manage users.",
