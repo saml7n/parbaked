@@ -3870,3 +3870,302 @@ def test_users_list_json_bad_config_envelope_on_stderr(
     payload = json.loads(err.strip().splitlines()[-1])
     assert payload["ok"] is False
     assert "jwt_secret" in payload["error"]
+
+
+# -------------------- #11: --json CLI RC parity sweep (Sam 2026-05-25) --------------------
+#
+# Invariant: every CLI command invoked with ``--json`` MUST exit 0 on
+# ``{"ok": true, ...}`` and exit 1 on ``{"ok": false, "error": "..."}``.
+# TESTER's a29 Phase 2F filed #11 against ``jobs cancel/retry --json``
+# claiming RC=0 on the error envelope; Sam's directive (per
+# [[feedback-sibling-sites-checklist]]) is to sweep every ``--json``-
+# emitting CLI command and pin the contract with tests for both arms
+# (success → RC=0, error → RC=1). The fixed list mirrors the grep of
+# ``"--json"`` in ``src/parbaked/cli/`` — kept in sync as new ``--json``
+# verbs land.
+
+
+def test_jobs_cancel_json_missing_id_returns_rc1(project_dir: Path) -> None:
+    """#11: ``parbaked jobs cancel --json <nonexistent-id>`` MUST exit 1
+    with the ``{"ok": false, "error": "..."}`` envelope on stderr.
+    Without this an agent branching on ``$?`` after the command silently
+    treats the failure as success — the failure mode #11 names.
+    """
+    split_runner = _split_runner()
+    result = split_runner.invoke(
+        cli_app, ["jobs", "cancel", "999999", "--json"]
+    )
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    assert result.stdout.strip() == "", (
+        f"stdout must stay empty under --json on failure; got {result.stdout!r}"
+    )
+    payload = json.loads(result.stderr)
+    assert payload["ok"] is False
+    assert "no job with id" in payload["error"]
+
+
+def test_jobs_retry_json_missing_id_returns_rc1(project_dir: Path) -> None:
+    """#11: ``parbaked jobs retry --json <nonexistent-id>`` MUST exit 1
+    with the ``{"ok": false, "error": "..."}`` envelope on stderr.
+    """
+    split_runner = _split_runner()
+    result = split_runner.invoke(
+        cli_app, ["jobs", "retry", "999999", "--json"]
+    )
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    assert result.stdout.strip() == "", (
+        f"stdout must stay empty under --json on failure; got {result.stdout!r}"
+    )
+    payload = json.loads(result.stderr)
+    assert payload["ok"] is False
+    assert "no job with id" in payload["error"]
+
+
+def test_jobs_cancel_json_done_row_returns_rc1(project_dir: Path) -> None:
+    """#11 sibling: a wrong-state cancel (``done`` row) is also an
+    ``{"ok": false}`` envelope and MUST exit 1.
+    """
+    job_id = _seed_job(project_dir, status="done")
+    split_runner = _split_runner()
+    result = split_runner.invoke(
+        cli_app, ["jobs", "cancel", str(job_id), "--json"]
+    )
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    payload = json.loads(result.stderr)
+    assert payload["ok"] is False
+    assert "pending" in payload["error"]
+
+
+def test_jobs_retry_json_running_row_returns_rc1(project_dir: Path) -> None:
+    """#11 sibling: a wrong-state retry (``running`` row) is also an
+    ``{"ok": false}`` envelope and MUST exit 1.
+    """
+    job_id = _seed_job(project_dir, status="running")
+    split_runner = _split_runner()
+    result = split_runner.invoke(
+        cli_app, ["jobs", "retry", str(job_id), "--json"]
+    )
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    payload = json.loads(result.stderr)
+    assert payload["ok"] is False
+    assert "running" in payload["error"]
+
+
+def test_jobs_purge_json_invalid_status_returns_rc1(project_dir: Path) -> None:
+    """#11 sibling: ``jobs purge --json --status <non-terminal>`` MUST
+    exit 1 — the queue layer returns ``{"ok": false}`` and we must
+    surface that as the documented RC=1.
+    """
+    split_runner = _split_runner()
+    result = split_runner.invoke(
+        cli_app, ["jobs", "purge", "--status", "pending", "--json"]
+    )
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    payload = json.loads(result.stderr)
+    assert payload["ok"] is False
+
+
+def test_jobs_cancel_json_success_returns_rc0(project_dir: Path) -> None:
+    """#11 regression: success path under ``--json`` must still exit 0.
+    Without this assertion a future fix that turns every envelope into
+    RC=1 by mistake would pass the error-path tests but break agents
+    that rely on RC=0 meaning "did the thing.".
+    """
+    job_id = _seed_job(project_dir, status="pending")
+    result = runner.invoke(
+        cli_app, ["jobs", "cancel", str(job_id), "--json"]
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["ok"] is True
+
+
+def test_jobs_retry_json_success_returns_rc0(project_dir: Path) -> None:
+    """#11 regression: retry success path must still exit 0."""
+    job_id = _seed_job(project_dir, status="failed")
+    result = runner.invoke(
+        cli_app, ["jobs", "retry", str(job_id), "--json"]
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["ok"] is True
+
+
+def test_jobs_list_json_invalid_status_returns_rc1(project_dir: Path) -> None:
+    """#11 sibling: ``jobs list --json --status garbage`` is the other
+    error path on this verb — MUST exit 1 with the envelope on stderr.
+    """
+    split_runner = _split_runner()
+    result = split_runner.invoke(
+        cli_app, ["jobs", "list", "--status", "garbage", "--json"]
+    )
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    payload = json.loads(result.stderr)
+    assert payload["ok"] is False
+
+
+def test_jobs_list_json_success_returns_rc0(project_dir: Path) -> None:
+    """#11 regression: jobs list --json success path stays RC=0."""
+    result = runner.invoke(cli_app, ["jobs", "list", "--json"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["ok"] is True
+
+
+def test_users_show_json_missing_returns_rc1(project_dir: Path) -> None:
+    """#11 sibling sweep: ``users show --json <unknown>`` already
+    enforces RC=1 (#380). Pin it explicitly under the #11 contract.
+    """
+    split_runner = _split_runner()
+    result = split_runner.invoke(
+        cli_app, ["users", "show", "nobody@example.com", "--json"]
+    )
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    payload = json.loads(result.stderr)
+    assert payload["ok"] is False
+
+
+def test_users_list_json_success_returns_rc0(project_dir: Path) -> None:
+    """#11 regression: users list --json success stays RC=0."""
+    result = runner.invoke(cli_app, ["users", "list", "--json"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["ok"] is True
+
+
+def test_users_approve_json_missing_returns_rc1(project_dir: Path) -> None:
+    """#11 sibling: users approve --json on a missing user → RC=1."""
+    split_runner = _split_runner()
+    result = split_runner.invoke(
+        cli_app,
+        ["users", "approve", "nobody@example.com", "--json", "--no-email"],
+    )
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    payload = json.loads(result.stderr)
+    assert payload["ok"] is False
+
+
+def test_users_reject_json_missing_returns_rc1(project_dir: Path) -> None:
+    """#11 sibling: users reject --json on a missing user → RC=1."""
+    split_runner = _split_runner()
+    result = split_runner.invoke(
+        cli_app,
+        ["users", "reject", "nobody@example.com", "--json", "--no-email"],
+    )
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    payload = json.loads(result.stderr)
+    assert payload["ok"] is False
+
+
+def test_users_issue_reset_json_missing_returns_rc1(project_dir: Path) -> None:
+    """#11 sibling: users issue-reset --json on a missing user → RC=1."""
+    split_runner = _split_runner()
+    result = split_runner.invoke(
+        cli_app, ["users", "issue-reset", "nobody@example.com", "--json"]
+    )
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    payload = json.loads(result.stderr)
+    assert payload["ok"] is False
+
+
+def test_status_json_outside_project_returns_rc1(tmp_path: Path, monkeypatch) -> None:
+    """#11 sibling: parbaked status --json outside a project → RC=1.
+    Already enforced (#383); pinning under the #11 sweep so a future
+    refactor can't silently drop the contract on this verb.
+    """
+    monkeypatch.chdir(tmp_path)
+    split_runner = _split_runner()
+    result = split_runner.invoke(cli_app, ["status", "--json"])
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    payload = json.loads(result.stderr.strip().splitlines()[-1])
+    assert payload["ok"] is False
+
+
+def test_deploy_status_json_outside_project_returns_rc1(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#11 sibling: parbaked deploy status --json outside a project → RC=1."""
+    monkeypatch.chdir(tmp_path)
+    split_runner = _split_runner()
+    result = split_runner.invoke(cli_app, ["deploy", "status", "--json"])
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    payload = json.loads(result.stderr.strip().splitlines()[-1])
+    assert payload["ok"] is False
+
+
+def test_email_status_json_outside_project_returns_rc1(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#11 sibling: parbaked email status --json outside a project → RC=1."""
+    monkeypatch.chdir(tmp_path)
+    split_runner = _split_runner()
+    result = split_runner.invoke(cli_app, ["email", "status", "--json"])
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    payload = json.loads(result.stderr.strip().splitlines()[-1])
+    assert payload["ok"] is False
+
+
+def test_admin_signin_json_outside_project_returns_rc1(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#11 sibling: parbaked admin signin --json outside a project → RC=1."""
+    monkeypatch.chdir(tmp_path)
+    split_runner = _split_runner()
+    result = split_runner.invoke(cli_app, ["admin", "signin", "--json"])
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    payload = json.loads(result.stderr.strip().splitlines()[-1])
+    assert payload["ok"] is False
+
+
+def test_admin_migrate_json_outside_project_returns_rc1(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#11 sibling: parbaked admin migrate --json outside a project → RC=1.
+    Reference implementation per the bug report (admin migrate already
+    honoured the contract; #11 calls for parity across the sweep).
+    """
+    monkeypatch.chdir(tmp_path)
+    split_runner = _split_runner()
+    result = split_runner.invoke(cli_app, ["admin", "migrate", "--json"])
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    payload = json.loads(result.stderr.strip().splitlines()[-1])
+    assert payload["ok"] is False
+
+
+def test_admin_reset_password_json_outside_project_returns_rc1(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#11 sibling: parbaked admin reset-password --json outside a project → RC=1."""
+    monkeypatch.chdir(tmp_path)
+    split_runner = _split_runner()
+    result = split_runner.invoke(
+        cli_app, ["admin", "reset-password", "--json"]
+    )
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    payload = json.loads(result.stderr.strip().splitlines()[-1])
+    assert payload["ok"] is False
+
+
+def test_eject_json_outside_project_returns_rc1(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#11 sibling: parbaked eject --json outside a project → RC=1."""
+    monkeypatch.chdir(tmp_path)
+    split_runner = _split_runner()
+    result = split_runner.invoke(cli_app, ["eject", "--json"])
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    payload = json.loads(result.stderr.strip().splitlines()[-1])
+    assert payload["ok"] is False
+
+
+def test_version_json_returns_rc0(tmp_path: Path, monkeypatch) -> None:
+    """#11 regression: parbaked version --json has no error envelope by
+    design (returns ok:true unconditionally). Pin RC=0 so a future
+    refactor can't introduce a non-zero exit on the only emit path.
+    """
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(cli_app, ["version", "--json"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["ok"] is True
+    assert "parbaked_version" in payload

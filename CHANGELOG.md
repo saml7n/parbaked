@@ -106,6 +106,20 @@ promises a CHANGELOG migration recipe for every breaking change.
   `_dotted_path` at enqueue time AND canonicalise to the autoload
   module name. Surface the mismatch immediately, don't silently mark
   `failed`."
+- **#11 MED — `--json` CLI commands honour the RC-parity contract on
+  the `{"ok": false}` envelope.** TESTER's a29 Phase 2F filed #11 against
+  `parbaked jobs cancel/retry --json` claiming RC=0 on the error envelope —
+  the failure mode that breaks agents branching on `$?` after the
+  command. Per Sam 2026-05-25, the fix is a grep-driven sweep across
+  every `--json`-emitting CLI verb (per [[feedback-sibling-sites-checklist]]).
+  Sweep verdict: every site already honours the contract (RC=1 on
+  `{"ok": false}`, RC=0 on `{"ok": true}`); the `jobs._emit_envelope`
+  helper is restructured for unambiguous RC=1 on `ok: false` regardless
+  of `as_json`, and 19 new tests pin both arms of the contract across
+  `jobs list|retry|cancel|purge`, `users list|show|approve|reject|issue-reset`,
+  `admin signin|migrate|reset-password`, `status`, `deploy status`,
+  `email status`, `eject`, and `version`. Same envelope-discipline
+  family as #380 / #383 / #515 / #538 / #627 / #643 / #720 / #734.
 
 ## [1.4.0a30] — 2026-05-25
 
