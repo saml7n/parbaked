@@ -96,6 +96,45 @@ def test_agents_md_documents_starter_replacement_contract() -> None:
         )
 
 
+def test_agents_md_documents_interim_v141_workarounds() -> None:
+    """AGENTS.md must carry the v1.4.0 → v1.4.1 interim-guidance block
+    documenting the two agent-DX paper-cuts whose proper fixes are
+    deferred to v1.4.1 (TESTER findings #13 and #14 from the a29
+    Phase 4B sweep):
+
+    - **#13** — no public ``require_admin`` FastAPI dependency yet.
+      Workaround: import ``verify_admin_session_token`` from
+      ``parbaked.auth.tokens`` and use it inside ``Depends(...)``.
+    - **#14** — sibling-relative imports inside ``routes/`` fail at
+      boot (route files load under the internal ``parbaked_routes.*``
+      namespace, so ``from ..models import X`` raises
+      ``attempted relative import beyond top-level package``).
+      Workaround: use absolute imports (``from models import X``).
+
+    Both workarounds were empirically verified against the v1.4.0a30
+    wheel before this test was added. Pin the block against accidental
+    deletion — without these instructions in AGENTS.md, new users
+    between v1.4.0 and v1.4.1 hit footguns we already know about.
+    Retires when v1.4.1 ships the public surfaces and this guidance
+    becomes obsolete.
+    """
+    body = (REPO_ROOT / "AGENTS.md").read_text()
+    assert "Interim guidance — workarounds until v1.4.1" in body, (
+        "AGENTS.md is missing the interim-guidance subsection heading "
+        "(TESTER findings #13 + #14)"
+    )
+    # #13: name the symbol path that's the workaround.
+    assert "verify_admin_session_token" in body, (
+        "AGENTS.md interim-guidance block must name "
+        "`verify_admin_session_token` (#13 workaround — custom admin routes)"
+    )
+    # #14: name the absolute-vs-relative imports distinction.
+    assert "absolute imports" in body, (
+        "AGENTS.md interim-guidance block must mention "
+        "`absolute imports` (#14 workaround — routes/ sibling imports)"
+    )
+
+
 def test_password_hash_matches_documented_format() -> None:
     """The docs commit to bcrypt 2b at cost 12. If we ever silently
     switch implementations (argon2, scrypt, different cost), this
