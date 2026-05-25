@@ -53,6 +53,30 @@ promises a CHANGELOG migration recipe for every breaking change.
   exit with the friendly `✗ schema_version corruption: …` line +
   exit 1 before uvicorn ever starts.
 
+- **#851 STABLE-BLOCKER PROD-BREAKING — `parbaked deploy`-generated
+  Dockerfile drops privileges via runtime entrypoint shim, not
+  image-build-time `USER parbaked`.** Pre-fix, `USER parbaked`
+  switched the container to uid 1000 at image-build time and the
+  build-time `chown -R parbaked:parbaked /data` succeeded — but
+  Fly mounts the persistent volume at `/data` at RUNTIME,
+  shadowing the build-time chown. Pre-existing volumes (every
+  upgrade-path deploy) kept their prior root ownership; uid 1000
+  couldn't write to them; SQLite raised `attempt to write a
+  readonly database` on every state-changing request. Empirically
+  surfaced on fairshare2's a27→a28 upgrade — POST /auth/signup
+  500'd, login-counter writes failed, email-verify writes failed,
+  every state-changing handler broke. Post-fix: install `gosu`,
+  drop the image-level `USER parbaked`, write an entrypoint shim
+  that runs as root, `chown -R parbaked:parbaked /data` *after*
+  the mount lands, then `exec gosu parbaked "$@"` to drop
+  privileges before uvicorn's CMD. #803's security goal (no root
+  inside the request handler) is preserved — the chown is the
+  only thing that needs root. The fresh-volume deploy path is
+  unchanged (chown is a no-op on already-correctly-owned files).
+  Applied to both the single-stage `deploy_templates/Dockerfile`
+  and the multistage `_render_multistage_dockerfile` for the
+  `[frontend]` build path.
+
 ## [1.4.0a28] — 2026-05-24
 
 Twenty-eighth alpha — Sam's "fix all before stable" directive (11:00 BST) cleared all 4 PM-defer queue items:
