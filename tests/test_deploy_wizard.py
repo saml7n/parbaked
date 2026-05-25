@@ -213,6 +213,169 @@ def test_wizard_keeps_app_name_after_deploy_failure(
     assert "first_deploy_at" not in state
 
 
+# -------------------- #9: persist fly_app_name immediately after create --------------------
+
+
+def test_wizard_persists_app_name_when_killed_during_push_secrets(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#9 CRITICAL regression — paid-orphan footgun.
+
+    Pre-fix: ``_save_state({"fly_app_name": ...})`` ran only after
+    ``_step_push_secrets`` completed. If the operator Ctrl-C'd or
+    otherwise lost the process between ``fly apps create`` succeeding
+    and the state-write — e.g. mid-``fly secrets import`` — the state
+    file was empty. A re-run then called ``pick_fly_app_name`` →
+    no cached name → rolled a fresh suffix → claimed a SECOND fly
+    app. The first was orphaned: the operator pays for two fly apps,
+    and ``parbaked destroy`` only sees the second.
+
+    Post-fix: ``_save_state`` runs IMMEDIATELY after
+    ``_step_launch`` succeeds, BEFORE ``_step_push_secrets``. A kill
+    mid-secrets-push leaves the fly_app_name persisted on disk so the
+    retry picks it up.
+    """
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "notepad"\n')
+
+    # Sequence (consumed during _step_login + _step_launch):
+    #   fly auth whoami → 0 (logged in)
+    #   fly status --app notepad-7k2p9 → 1 (doesn't exist yet)
+    #   fly apps create → 0 (claim succeeds — this is the irreversible,
+    #   paid step we must persist before).
+    seq = [
+        (0, "user@example.com", ""),       # _logged_in
+        (1, "", "no such app"),             # _fly_app_exists: not yet
+        (0, "", ""),                        # fly apps create
+    ]
+    monkeypatch.setattr(
+        deploy_wizard.subprocess, "run", _fake_run_factory(seq)
+    )
+
+    # Simulate the operator hitting Ctrl-C mid-``fly secrets import``.
+    # ``_step_push_secrets`` itself is the kill point — its internal
+    # ``_push_secrets_via_stdin`` swallows KeyboardInterrupt and
+    # converts to rc=130, so to model a true process-kill we patch the
+    # step function as a whole and have it raise unconditionally.
+    def fake_push_secrets_killed(app_name):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(
+        deploy_wizard, "_step_push_secrets", fake_push_secrets_killed
+    )
+
+    with patch("parbaked.cli.ops.deploy"), pytest.raises(KeyboardInterrupt):
+        deploy_wizard.run_wizard("notepad-7k2p9", open_browser=False)
+
+    # The CRITICAL invariant: the fly_app_name MUST be persisted on
+    # disk so a retry doesn't roll a fresh suffix and orphan the app
+    # we just paid to create.
+    state = json.loads(deploy_wizard.STATE_FILE.read_text())
+    assert state["fly_app_name"] == "notepad-7k2p9", (
+        "fly_app_name was not persisted before the kill — a retry would "
+        "roll a fresh random suffix and claim a SECOND paid fly app, "
+        "orphaning the first one (see #9)."
+    )
+    # The deploy never completed — no first_deploy_at.
+    assert "first_deploy_at" not in state
+
+
+def test_wizard_reentry_reuses_persisted_app_name_after_mid_run_kill(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#9 re-entry behaviour.
+
+    Pin: after the wizard is killed mid-secrets-push (state file
+    contains only ``fly_app_name``), re-running ``parbaked init`` /
+    ``parbaked new --deploy`` re-uses the persisted name rather than
+    rolling a fresh suffix.
+
+    ``pick_fly_app_name`` is the canonical re-entry path — it's what
+    both ``cmd_init`` and ``cmd_new`` call to derive the wizard's
+    ``app_name`` argument. This test exercises that function directly
+    (the integration paths are pinned by
+    ``test_init_reuses_cached_app_name_from_state`` and friends).
+    """
+    monkeypatch.chdir(tmp_path)
+    # Simulate the "killed mid-secrets-push" state: only fly_app_name
+    # is cached, no first_deploy_at yet.
+    deploy_wizard._save_state({"fly_app_name": "notepad-7k2p9"})
+
+    # Calling ``pick_fly_app_name`` with the same base must return
+    # the cached name — NOT roll a fresh random suffix.
+    for _ in range(10):
+        # Repeat to catch any non-deterministic re-roll path.
+        assert deploy_wizard.pick_fly_app_name("notepad") == "notepad-7k2p9", (
+            "pick_fly_app_name rolled a fresh suffix despite cached "
+            "fly_app_name — retry would claim a second paid fly app"
+        )
+
+    # And ``already_onboarded()`` must report True so callers know
+    # not to invoke the wizard from scratch.
+    assert deploy_wizard.already_onboarded() is True
+
+
+def test_wizard_persists_app_name_before_push_secrets_runs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#9 ordering pin: ``_save_state({"fly_app_name": ...})`` must
+    fire BEFORE ``_step_push_secrets`` begins. A future refactor that
+    quietly reorders these (e.g. for "atomicity" reasons) would
+    re-open the kill-window. Pin the ordering by observing the
+    on-disk state file from inside the secrets-push subprocess
+    handler — if ``_step_push_secrets`` sees the cached name, the
+    save happened first.
+    """
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "notepad"\n')
+
+    seen_state_at_secrets_push: dict = {}
+
+    seq = [
+        (0, "user@example.com", ""),   # _logged_in
+        (0, "App: notepad-7k2p9", ""),  # _fly_app_exists: already
+    ]
+    iterator = iter(seq)
+
+    def fake_run(cmd, *args, **kwargs):
+        # Fly secrets import is the first call after _step_launch
+        # completes — by the time we see it, the wizard must already
+        # have persisted fly_app_name.
+        if cmd[:3] == ["fly", "secrets", "import"]:
+            try:
+                seen_state_at_secrets_push.update(deploy_wizard.load_state())
+            except Exception:  # noqa: BLE001 — test diagnostic only
+                seen_state_at_secrets_push["error"] = "load_state raised"
+
+        try:
+            rc, out, err = next(iterator)
+        except StopIteration:
+            rc, out, err = 0, "", ""
+
+        # Drain stdin so the tempfile cleanup runs cleanly.
+        stdin = kwargs.get("stdin")
+        if stdin is not None and hasattr(stdin, "read"):
+            stdin.read()
+
+        class _R:
+            returncode = rc
+            stdout = out
+            stderr = err
+
+        return _R()
+
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
+
+    with patch("parbaked.cli.ops.deploy"):
+        deploy_wizard.run_wizard("notepad-7k2p9", open_browser=False)
+
+    assert seen_state_at_secrets_push.get("fly_app_name") == "notepad-7k2p9", (
+        f"fly_app_name was NOT persisted before _step_push_secrets "
+        f"ran — kill-window re-opened (see #9). State at secrets-push: "
+        f"{seen_state_at_secrets_push!r}"
+    )
+
+
 # -------------------- #490: pre-deploy confirmation prompt --------------------
 
 

@@ -50,6 +50,21 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **#9 MED — `parbaked init` / `parbaked new --deploy` wizard now
+  persists `fly_app_name` immediately after `fly apps create`
+  succeeds, BEFORE pushing secrets.** Pre-fix, `_save_state` ran
+  only after `_step_push_secrets` completed. If the operator
+  Ctrl-C'd between `fly apps create` succeeding and the state-write
+  (e.g. mid-`fly secrets import`, terminal close, OS reboot),
+  `.parbaked/deploy.json` was empty. The retry's `pick_fly_app_name`
+  rolled a fresh random suffix and claimed a SECOND fly app — the
+  first orphaned, the operator paying for two fly apps, and
+  `parbaked destroy` only sees the second. Post-fix the
+  `fly_app_name` is on disk before any subsequent step can fail or
+  be killed; `_step_launch` is already idempotent via
+  `_fly_app_exists`, so the retry continues cleanly. TESTER a29
+  Phase 2H finding.
+
 ## [1.4.0a30] — 2026-05-25
 
 Thirtieth alpha — pipelined backlog clear.
