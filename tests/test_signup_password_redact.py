@@ -516,10 +516,11 @@ def test_recursive_redact_covers_full_field_name_allowlist() -> None:
 
 
 def test_recursive_redact_scalar_input_is_noop() -> None:
-    """Cheap path: scalar ``input`` values (the common case — every
-    error from a non-``missing`` validation) pass through verbatim.
-    The recursive walk allocates a new dict/list only when it has to,
-    so the hot path stays allocation-free.
+    """Cheap path: scalar ``input`` values that don't carry a
+    ``password=value`` shape (the common case — every error from a
+    non-``missing`` JSON validation) pass through verbatim. The
+    recursive walk allocates a new dict/list only when it has to, and
+    the regex sub on strings with no match returns the same object.
     """
     from parbaked.auth.validators import _redact_password_in_value
 
@@ -528,6 +529,168 @@ def test_recursive_redact_scalar_input_is_noop() -> None:
     assert _redact_password_in_value(None) is None
     assert _redact_password_in_value(True) is True
     assert _redact_password_in_value(3.14) == 3.14
+
+
+# ---------------------------------------------------------------------------
+# a31 / #842-scalar — scalar-string form-encoded password leak
+# ---------------------------------------------------------------------------
+#
+# Pre-fix the dict-walker handled the ``missing``-type ``input``-as-dict
+# case but passed scalar strings through verbatim. When a client POSTed
+# ``Content-Type: application/x-www-form-urlencoded`` or ``text/plain``
+# to a JSON-only endpoint, pydantic emitted ``input`` as the raw body
+# string — ``"email=a@b.com&password=CLEARTEXT-BARE"`` — which the
+# walker couldn't touch. The fix extends the walker to scrub
+# ``password=VALUE`` patterns inside scalar strings, with a
+# boundary-anchored regex that avoids over-matching keys that contain
+# password as a substring.
+
+
+def test_walker_scrubs_password_in_form_encoded_scalar_string() -> None:
+    """The empirical repro TESTER posted in the a29 Phase 2B finding.
+    A form-encoded body sent to a JSON endpoint comes back as a
+    scalar string inside ``input``; the walker must scrub the
+    ``password=`` value."""
+    from parbaked.auth.validators import _redact_password_in_value
+
+    body = "email=a%40b.com&password=CLEARTEXT-BARE"
+    result = _redact_password_in_value(body)
+    assert "CLEARTEXT-BARE" not in result, result
+    assert "password=<redacted>" in result, result
+    # Email survives — only password value redacted.
+    assert "email=a%40b.com" in result
+
+
+def test_walker_scrubs_bare_password_only_form_string() -> None:
+    """``Content-Type: text/plain`` with a raw ``password=VALUE`` body
+    (no preceding ``&``) — boundary regex must catch start-of-string."""
+    from parbaked.auth.validators import _redact_password_in_value
+
+    body = "password=BARE-SECRET"
+    result = _redact_password_in_value(body)
+    assert "BARE-SECRET" not in result, result
+    assert result == "password=<redacted>"
+
+
+def test_walker_scrubs_every_allowlisted_field_name_in_scalar() -> None:
+    """Sibling-sweep: every name in :data:`_PASSWORD_FIELD_NAMES` must
+    be scrubbed in scalar-string form-encoded bodies. Consumer apps
+    extending the allowlist get scalar-scrub for free."""
+    from parbaked.auth.validators import (
+        _PASSWORD_FIELD_NAMES,
+        _redact_password_in_value,
+    )
+
+    for name in _PASSWORD_FIELD_NAMES:
+        body = f"name=Alice&{name}=PER-FIELD-SECRET&country=US"
+        result = _redact_password_in_value(body)
+        assert "PER-FIELD-SECRET" not in result, (name, result)
+        assert f"{name}=<redacted>" in result, (name, result)
+        # Adjacent fields untouched.
+        assert "name=Alice" in result
+        assert "country=US" in result
+
+
+def test_walker_does_not_overmatch_forgot_password_key() -> None:
+    """Sam 2026-05-25 regex-direction case: ``forgot_password=X``
+    must NOT be scrubbed — the key is ``forgot_password``, not
+    ``password``. The ``_`` before ``password`` is not a boundary."""
+    from parbaked.auth.validators import _redact_password_in_value
+
+    body = "forgot_password=X&email=user@example.com"
+    result = _redact_password_in_value(body)
+    # Value of ``forgot_password`` must be unchanged.
+    assert "forgot_password=X" in result, result
+    assert "<redacted>" not in result
+
+
+def test_walker_does_not_overmatch_reset_password_link_key() -> None:
+    """Sam 2026-05-25 regex-direction case: ``reset_password_link=Y``
+    must NOT match. ``password`` is mid-key; there's no boundary char
+    on its left."""
+    from parbaked.auth.validators import _redact_password_in_value
+
+    body = "reset_password_link=Y"
+    result = _redact_password_in_value(body)
+    assert result == "reset_password_link=Y"
+
+
+def test_walker_does_not_overmatch_password_strength_meter_key() -> None:
+    """Sam 2026-05-25 regex-direction case:
+    ``password_strength_meter=on`` must NOT scrub. The key is
+    ``password_strength_meter``, not in the allowlist; the
+    ``_`` after ``password`` breaks the key match."""
+    from parbaked.auth.validators import _redact_password_in_value
+
+    body = "password_strength_meter=on&email=a@b.com"
+    result = _redact_password_in_value(body)
+    assert result == body  # untouched
+
+
+def test_walker_scrubs_multiple_password_occurrences_in_one_string() -> None:
+    """Mixed body shape: more than one ``password=`` in a single
+    scalar string — every match scrubbed. Empirical shape is the
+    ``&``-separated form-encoded body case."""
+    from parbaked.auth.validators import _redact_password_in_value
+
+    body = "email=a@b.com&password=FIRST-SECRET&note=x&password=SECOND-SECRET"
+    result = _redact_password_in_value(body)
+    assert "FIRST-SECRET" not in result
+    assert "SECOND-SECRET" not in result
+    assert result.count("password=<redacted>") == 2
+    assert "email=a@b.com" in result
+
+
+def test_walker_scalar_input_inside_pydantic_errors_payload() -> None:
+    """Integration: pydantic emits ``input`` as a scalar string when a
+    form-encoded body hits a JSON-only endpoint. ``_redact_password_inputs``
+    routes this through the walker (which now has the str branch);
+    the cleartext password disappears from the response payload."""
+    from parbaked.auth.validators import (
+        _REDACTED_PLACEHOLDER,
+        _redact_password_inputs,
+    )
+
+    # Pydantic-shaped error: ``loc`` doesn't end in a password field
+    # name (so the #815 leaf-name pass doesn't fire), ``input`` is a
+    # raw form-encoded scalar string (the a29 finding).
+    errors = [
+        {
+            "loc": ["body"],
+            "msg": "Input should be a valid dictionary",
+            "type": "dict_type",
+            "input": "email=user@example.com&password=DEFINITELY-SECRET",
+        }
+    ]
+    result = _redact_password_inputs(errors)
+    assert "DEFINITELY-SECRET" not in str(result), result
+    assert _REDACTED_PLACEHOLDER in str(result)
+    # Non-password key survives.
+    assert "email=user@example.com" in result[0]["input"]
+
+
+def test_walker_scrubs_password_in_semicolon_separated_string() -> None:
+    """Cookie-shaped bodies: ``;`` is a valid query-string separator
+    in some encodings. The boundary regex includes ``;`` so a
+    cookie-like string with ``password=`` somewhere gets scrubbed."""
+    from parbaked.auth.validators import _redact_password_in_value
+
+    body = "sid=abc123; password=COOKIE-PASS; csrf=xyz"
+    result = _redact_password_in_value(body)
+    assert "COOKIE-PASS" not in result
+    assert "password=<redacted>" in result
+
+
+def test_walker_does_not_overmatch_mypassword_substring() -> None:
+    """Defensive: ``mypassword=X`` (key starts with ``my``, not a
+    boundary on the left of ``password``) must NOT scrub. Pins the
+    boundary anchor — a future refactor that switches to a naive
+    ``in`` check would break this test."""
+    from parbaked.auth.validators import _redact_password_in_value
+
+    body = "mypassword=X"
+    result = _redact_password_in_value(body)
+    assert result == "mypassword=X"
 
 
 def test_815_simple_case_still_redacted_alongside_842() -> None:
