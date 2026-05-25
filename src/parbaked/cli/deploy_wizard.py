@@ -601,23 +601,31 @@ def run_wizard(
     _step_install_flyctl()
     _step_login()
     _step_launch(app_name)
-    _step_push_secrets(app_name)
 
-    # Persist ``fly_app_name`` BEFORE the deploy step — ``_step_deploy``
-    # invokes ``parbaked deploy`` → ``deploy_gen.generate()``, which
-    # reads ``load_state().get("fly_app_name")`` to write the right
-    # ``app =`` into the generated fly.toml. Without this, the first
-    # deploy regenerates fly.toml with the *unsuffixed* config app_name
-    # and ``fly deploy`` targets a non-existent app. See PR #127
-    # discussion. ``first_deploy_at`` is set only on success below so
-    # ``already_onboarded()`` doesn't lie about a failed first run.
+    # Persist ``fly_app_name`` IMMEDIATELY after ``fly apps create``
+    # succeeds — BEFORE any subsequent step (push_secrets, deploy)
+    # that can fail or be killed mid-flight. See #9.
     #
-    # We also persist BEFORE the confirmation prompt so an operator
-    # who declines the deploy can come back later with
-    # ``parbaked deploy`` and land on the already-claimed app —
-    # ``already_onboarded()`` returns True once ``fly_app_name`` is
-    # cached, regardless of whether the deploy itself ran.
+    # Pre-fix: ``_save_state`` ran only after ``_step_push_secrets``
+    # completed. If the operator Ctrl-C'd during ``fly secrets
+    # import`` (e.g. browser-tab-close, OS reboot, terminal kill),
+    # ``.parbaked/deploy.json`` was empty. A re-run then called
+    # ``pick_fly_app_name`` → no cached name → rolled a fresh random
+    # suffix → claimed a SECOND fly app. The first was orphaned: the
+    # operator pays for two fly apps, and ``parbaked destroy`` only
+    # sees the second.
+    #
+    # Post-fix: ``pick_fly_app_name`` on the retry reads the cached
+    # ``fly_app_name`` and re-uses it. ``_step_launch`` is idempotent
+    # via ``_fly_app_exists`` (skips ``fly apps create`` when the
+    # name's already claimed), so retries continue cleanly from the
+    # interrupted step.
+    #
+    # ``first_deploy_at`` is set only on success below so
+    # ``already_onboarded()`` doesn't lie about a failed first run.
     _save_state({"fly_app_name": app_name})
+
+    _step_push_secrets(app_name)
 
     if not _confirm_deploy(app_name, yes=yes):
         # Operator declined. Exit cleanly (status 0) with a pointer
