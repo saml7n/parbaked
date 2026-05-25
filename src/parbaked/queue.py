@@ -42,9 +42,13 @@ fire on the HTTP path. If you also put a ``@register``\\'d function in
 dotted path is ``hooks.send_followup`` — but the worker only knows it
 as ``parbaked_consumer_hooks.send_followup``. Pre-v1.4.0a31 the worker
 would mark the row ``failed`` silently. From a31 :func:`enqueue`
-canonicalises the dotted path when it can (proved by matching
-``__code__.co_filename`` against the autoloaded module) and refuses
-unregistered ``hooks.*`` paths up front. The
+canonicalises the dotted path when it can (proved by an
+:func:`os.path.samefile` device+inode match between
+``__code__.co_filename`` and the autoloaded module's source — string
+equality, used in the initial a31 fix, silently missed the alias on
+case-insensitive filesystems; the a32 ``samefile`` variant is immune
+to APFS / NTFS case-folding) and refuses unregistered ``hooks.*``
+paths up front. The
 cleanest pattern is still to put queue functions in the same module as
 the handler that enqueues them — or, if they belong in ``hooks.py``,
 to enqueue from inside another hook (the in-process registration path
@@ -143,6 +147,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import sys
 import threading
 import time
@@ -701,12 +706,29 @@ def _canonicalise_dotted_path(fn: Callable[..., Any]) -> str:
     file under two different module names (here, ``hooks`` and
     ``parbaked_consumer_hooks``), it compiles the source into TWO distinct
     function objects with distinct ``__code__`` identities. The robust
-    aliasing test is the underlying source file — both copies share
-    ``__code__.co_filename`` because they were compiled from the same
-    physical file. A name collision between an unrelated module and the
-    consumer's ``hooks.py`` is implausible enough (the qualname AND the
-    source file would have to match), and the alternative is leaving the
-    user with a silent ``failed`` row.
+    aliasing test is the underlying source file — both copies were
+    compiled from the same physical file, so a device+inode comparison
+    on ``__code__.co_filename`` will agree. A name collision between an
+    unrelated module and the consumer's ``hooks.py`` is implausible
+    enough (the qualname AND the source file would have to match), and
+    the alternative is leaving the user with a silent ``failed`` row.
+
+    Why ``os.path.samefile`` and not string equality on ``co_filename``:
+    on case-insensitive filesystems (macOS APFS, Windows NTFS) the
+    recorded ``co_filename`` reflects the path *as the import statement
+    saw it* — so an entry on ``sys.path`` whose casing differs from
+    ``os.getcwd()`` (commonly when shell completions or symlinks alter
+    one but not the other) yields two distinct path strings for the
+    same on-disk file. Pre-a32 string equality silently missed the
+    alias on those filesystems — which, since parbaked's primary
+    vibe-coding target is macOS (per ``project_parbaked_agent_native``),
+    re-opened the very silent-failure trap PR #859 was supposed to
+    close. ``os.path.samefile`` compares ``(st_dev, st_ino)`` and is
+    immune to case-folding. Empirical: ``Path.resolve()`` was NOT
+    sufficient on APFS (TESTER subagent verified during a31 Phase 2F).
+
+    See: PR #859 (original fix), TESTER a31 Phase 2F finding (silent
+    no-op on case-insensitive filesystems), Sam directive 2026-05-25.
 
     Per Sam's 2026-05-25 directive: "refuse unknown ``_dotted_path`` at
     enqueue time AND canonicalise to the autoload module name. Surface the
@@ -731,9 +753,36 @@ def _canonicalise_dotted_path(fn: Callable[..., Any]) -> str:
             return raw
     fn_filename = getattr(getattr(fn, "__code__", None), "co_filename", None)
     cand_filename = getattr(getattr(candidate, "__code__", None), "co_filename", None)
-    if fn_filename is not None and fn_filename == cand_filename:
+    if fn_filename is not None and cand_filename is not None and _same_source_file(
+        fn_filename, cand_filename
+    ):
         return f"{_AUTOLOADED_HOOKS_MODULE}.{qualname}"
     return raw
+
+
+def _same_source_file(a: str, b: str) -> bool:
+    """Return True iff ``a`` and ``b`` point at the same on-disk file.
+
+    Uses :func:`os.path.samefile` (device + inode equality) so the test
+    is immune to case-folding on macOS APFS and Windows NTFS — the
+    silent-failure trap TESTER's a31 Phase 2F surfaced against PR #859.
+    See :func:`_canonicalise_dotted_path` for the full rationale.
+
+    Falls back to string equality (the pre-a32 behaviour) when
+    ``samefile`` can't ``stat`` either path — rare but possible if the
+    source was deleted between import time and enqueue time. The
+    fallback preserves cross-platform correctness on case-sensitive
+    filesystems where string equality is already sufficient.
+    """
+    try:
+        return os.path.samefile(a, b)
+    except (OSError, FileNotFoundError):
+        # ``samefile`` raises if either side can't be ``stat``-ed (file
+        # deleted, permission denied, etc.). Fall back to the pre-a32
+        # string comparison rather than refusing the canonicalisation —
+        # better to occasionally miss a case-folded alias than to
+        # regress the cross-platform path PR #859 already shipped.
+        return a == b
 
 
 #: Attribute name the policy is stashed under on the decorated function.

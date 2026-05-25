@@ -18,6 +18,7 @@ queue logic is testable in isolation from the rest of the kernel.
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 import textwrap
 import threading
@@ -1559,3 +1560,224 @@ def test_worker_resolves_canonicalised_function_ref_end_to_end(
         row = session.get(JobRecord, job_id)
         assert row.status == "done"
     assert ran == ["alice@example.com"]
+
+
+# ----------------------- a32 #2F: case-insensitive FS canonicalisation
+
+
+def test_canonicalise_under_mixed_case_co_filename_apfs_ntfs(
+    patched_active, tmp_path, monkeypatch
+) -> None:
+    """a32 #2F: on case-insensitive filesystems (macOS APFS, Windows NTFS)
+    two import statements for the same on-disk file can record
+    ``co_filename`` with differing casing — the path ``sys.path`` saw
+    versus the path ``os.getcwd()`` produced. Pre-a32 the canonicalise
+    helper compared the strings byte-for-byte, MISSED the alias on
+    those filesystems, and silently flipped the row to ``failed`` —
+    re-opening the trap PR #859 was meant to close. After a32 the
+    helper uses :func:`os.path.samefile` (device+inode equality) so
+    case-folding doesn't break the alias detection.
+
+    Mocking strategy: rather than depend on whether the host
+    filesystem is case-insensitive (CI runs on Linux ext4, the user
+    runs on macOS APFS — we need ONE deterministic test), we:
+
+    1. Build two real function objects in two real modules
+       (``hooks`` and ``parbaked_consumer_hooks``) backed by the same
+       physical source file.
+    2. Force their ``__code__.co_filename`` to differ ONLY in case
+       (e.g. ``/Path/With/Caps/hooks.py`` vs the all-lowercase
+       variant).
+    3. Patch :func:`os.path.samefile` to return ``True`` for that
+       cased pair — simulating APFS / NTFS case-folding.
+
+    On the a31 code path (string equality on ``co_filename``) the
+    canonicalisation FAILS, ``function_ref`` stays as ``hooks.fn``,
+    and the assertion below fires. On the a32 code path
+    (:func:`os.path.samefile`) the alias is detected and the
+    canonical autoload name is recorded.
+    """
+    src = tmp_path / "hooks.py"
+    src.write_text(
+        textwrap.dedent(
+            """
+            from parbaked.queue import register
+
+            @register
+            def send_followup(email: str) -> None:
+                return None
+            """
+        )
+    )
+
+    def _load(module_name: str) -> Any:
+        spec = importlib.util.spec_from_file_location(module_name, src)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+        return module
+
+    sys.modules.pop("hooks", None)
+    sys.modules.pop("parbaked_consumer_hooks", None)
+    try:
+        hooks_mod = _load("hooks")
+        autoload_mod = _load("parbaked_consumer_hooks")
+
+        # Force the two co_filenames to differ ONLY in case. This is
+        # the situation an APFS / NTFS user lands in when one import
+        # statement reaches the file via a mixed-case sys.path entry
+        # and the other via a lowercased os.getcwd().
+        caps_path = str(src).replace("hooks.py", "Hooks.py")
+        lower_path = str(src)
+        assert caps_path.lower() == lower_path.lower()
+        assert caps_path != lower_path
+
+        # Replace __code__ on each side with a copy whose co_filename
+        # reflects the differing cases. ``code.replace`` is the
+        # documented way to mutate co_filename without rebuilding the
+        # code object byte-by-byte.
+        hooks_mod.send_followup.__code__ = (
+            hooks_mod.send_followup.__code__.replace(co_filename=caps_path)
+        )
+        autoload_mod.send_followup.__code__ = (
+            autoload_mod.send_followup.__code__.replace(co_filename=lower_path)
+        )
+        assert (
+            hooks_mod.send_followup.__code__.co_filename
+            != autoload_mod.send_followup.__code__.co_filename
+        )
+
+        # Simulate APFS / NTFS case-folding: samefile sees both paths
+        # as the same on-disk file. Without this patch the test would
+        # depend on host-FS sensitivity (non-deterministic across CI
+        # and dev).
+        real_samefile = os.path.samefile
+
+        def _case_folding_samefile(a: str, b: str) -> bool:
+            if {a, b} == {caps_path, lower_path}:
+                return True
+            return real_samefile(a, b)
+
+        monkeypatch.setattr(os.path, "samefile", _case_folding_samefile)
+
+        job = pq.enqueue(hooks_mod.send_followup, email="alice@example.com")
+        assert job.function_ref == "parbaked_consumer_hooks.send_followup"
+    finally:
+        sys.modules.pop("hooks", None)
+        sys.modules.pop("parbaked_consumer_hooks", None)
+
+
+def test_canonicalise_falls_back_to_string_equality_when_samefile_raises(
+    patched_active, tmp_path, monkeypatch
+) -> None:
+    """a32 #2F: when :func:`os.path.samefile` can't ``stat`` either side
+    (file deleted between import and enqueue, permission denied, etc.)
+    we fall back to the pre-a32 string equality. This preserves the
+    cross-platform correctness PR #859 already shipped — on
+    case-sensitive filesystems byte-for-byte string equality is
+    correct, so the fallback path is still a sound canonicalisation
+    test.
+    """
+    src = tmp_path / "hooks.py"
+    src.write_text(
+        textwrap.dedent(
+            """
+            from parbaked.queue import register
+
+            @register
+            def send_followup(email: str) -> None:
+                return None
+            """
+        )
+    )
+
+    def _load(module_name: str) -> Any:
+        spec = importlib.util.spec_from_file_location(module_name, src)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+        return module
+
+    sys.modules.pop("hooks", None)
+    sys.modules.pop("parbaked_consumer_hooks", None)
+    try:
+        hooks_mod = _load("hooks")
+        _load("parbaked_consumer_hooks")
+
+        # Force samefile to raise — simulates the source file being
+        # deleted from disk between import time and enqueue time.
+        def _raise_fnf(_a: str, _b: str) -> bool:
+            raise FileNotFoundError("simulated: source deleted")
+
+        monkeypatch.setattr(os.path, "samefile", _raise_fnf)
+
+        # Both functions share the same byte-for-byte co_filename
+        # (real load from a single source file), so the fallback
+        # string-equality path detects the alias.
+        job = pq.enqueue(hooks_mod.send_followup, email="alice@example.com")
+        assert job.function_ref == "parbaked_consumer_hooks.send_followup"
+    finally:
+        sys.modules.pop("hooks", None)
+        sys.modules.pop("parbaked_consumer_hooks", None)
+
+
+def test_canonicalise_negative_control_genuinely_different_files(
+    patched_active, tmp_path, monkeypatch
+) -> None:
+    """a32 #2F negative control: when ``hooks`` and ``parbaked_consumer_hooks``
+    are loaded from GENUINELY different source files (i.e. a user
+    happens to have an unrelated module named ``hooks`` on their
+    sys.path), the canonicalisation MUST NOT fire — even under the
+    new :func:`os.path.samefile` test. ``samefile`` returns False for
+    distinct inodes, so the device+inode check correctly preserves
+    the original ``hooks.fn`` dotted path.
+
+    This mirrors the pre-existing
+    :func:`test_enqueue_does_not_canonicalise_unrelated_hooks_module`
+    but is rewritten under the a32 helper to lock in the
+    inode-comparison branch's negative case.
+    """
+    # parbaked_consumer_hooks from one file...
+    autoload_src = tmp_path / "autoload_hooks.py"
+    autoload_src.write_text(
+        textwrap.dedent(
+            """
+            def send_followup(email):
+                return None
+            """
+        )
+    )
+    spec = importlib.util.spec_from_file_location(
+        "parbaked_consumer_hooks", autoload_src
+    )
+    assert spec is not None and spec.loader is not None
+    autoload_mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "parbaked_consumer_hooks", autoload_mod)
+    spec.loader.exec_module(autoload_mod)
+    pq._REGISTRY["parbaked_consumer_hooks.send_followup"] = autoload_mod.send_followup
+
+    # ...and an unrelated ``hooks`` module from a DIFFERENT file.
+    unrelated_src = tmp_path / "unrelated_hooks.py"
+    unrelated_src.write_text(
+        textwrap.dedent(
+            """
+            def send_followup(email):
+                return None
+            """
+        )
+    )
+    hooks_spec = importlib.util.spec_from_file_location("hooks", unrelated_src)
+    assert hooks_spec is not None and hooks_spec.loader is not None
+    hooks_mod = importlib.util.module_from_spec(hooks_spec)
+    monkeypatch.setitem(sys.modules, "hooks", hooks_mod)
+    hooks_spec.loader.exec_module(hooks_mod)
+    pq._REGISTRY["hooks.send_followup"] = hooks_mod.send_followup
+
+    # Distinct on-disk files → distinct inodes → samefile returns False.
+    assert os.path.samefile(str(autoload_src), str(autoload_src)) is True
+    assert os.path.samefile(str(autoload_src), str(unrelated_src)) is False
+
+    job = pq.enqueue(hooks_mod.send_followup, email="alice@example.com")
+    assert job.function_ref == "hooks.send_followup"
