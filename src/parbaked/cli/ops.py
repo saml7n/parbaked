@@ -621,6 +621,8 @@ def dev(
 
         from parbaked.migrations import (
             MigrationStateCorrupt as _MigrationStateCorrupt,
+        )
+        from parbaked.migrations import (
             current_version as _current_version,
         )
 
