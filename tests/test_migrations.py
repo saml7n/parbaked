@@ -641,6 +641,115 @@ def test_current_version_rejects_negative_version(tmp_path: Path) -> None:
         _current_version(session)
 
 
+def test_current_version_rejects_null_version(tmp_path: Path) -> None:
+    """#12 (a31 LOWs) — 8th corruption shape in the #807 / #850 family.
+    A hand-edit (``UPDATE _parbaked_schema_version SET version=NULL``)
+    or a half-applied driver-side migration can leave the column NULL.
+    Pre-fix, the ``version < 0 or version > latest`` check raised a raw
+    ``TypeError: '<' not supported between instances of 'NoneType' and
+    'int'`` — outside the :class:`MigrationStateCorrupt` envelope every
+    other shape produces, so the caller leaked a traceback instead of a
+    friendly recovery hint. Sibling-family of #807 (multi-row / future-
+    version / negative / unknown) and #850 (the parbaked dev pre-flight
+    surfacing). Closes the gap so all eight corruption shapes route
+    through one envelope class."""
+    import sqlite3
+
+    from parbaked.migrations import MigrationStateCorrupt
+    from parbaked.migrations._runner import _current_version
+
+    pb = _build(tmp_path)
+    db_path = str(pb.engine.url.database)
+    pb.engine.dispose()
+    # SQLAlchemy enforces the column's NOT NULL via the typed model, so
+    # an UPDATE through the ORM raises IntegrityError. The corruption
+    # this test covers is the wild-in-the-field scenario: an operator
+    # hand-edits the DB with raw sqlite3 (which doesn't honour SQLModel
+    # constraints retroactively), OR a half-applied driver-side migration
+    # leaves the row with NULL. Drop+recreate the column without the
+    # NOT NULL constraint so the NULL value lands the way it would in
+    # the wild.
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        "CREATE TABLE _new_sv (id INTEGER PRIMARY KEY, version INTEGER);\n"
+        "INSERT INTO _new_sv (id, version) "
+        "SELECT id, version FROM _parbaked_schema_version;\n"
+        "DROP TABLE _parbaked_schema_version;\n"
+        "ALTER TABLE _new_sv RENAME TO _parbaked_schema_version;\n"
+        "UPDATE _parbaked_schema_version SET version = NULL;\n"
+    )
+    conn.commit()
+    conn.close()
+
+    from sqlalchemy import create_engine
+    engine = create_engine(f"sqlite:///{db_path}")
+    with Session(engine) as session, pytest.raises(MigrationStateCorrupt) as exc_info:
+        _current_version(session)
+    msg = str(exc_info.value)
+    # Recovery hint must name the manual-recovery path operators follow
+    # — same shape as the negative / unknown messages above.
+    assert "NULL" in msg
+    assert "_parbaked_schema_version" in msg
+    # MUST NOT leak a raw TypeError class name — that's the bug we're
+    # closing.
+    assert "TypeError" not in msg
+    assert "NoneType" not in msg
+
+
+def test_current_version_rejects_string_version(tmp_path: Path) -> None:
+    """#12 structural expand (TESTER a30 Phase 8 sibling-probe).
+    SQLite type-affinity is loose enough that a string CAN end up in an
+    INTEGER-affinity column via hand-edits or a partially-applied
+    driver-side write. Pre-fix the ``version < 0`` comparison raised a
+    raw ``TypeError: '<' not supported between instances of 'str' and
+    'int'`` — outside the :class:`MigrationStateCorrupt` envelope every
+    other corruption shape produces.
+
+    The structural fix (``if not isinstance(version, int)``) collapses
+    NULL + str + bytes + float + every other non-int shape onto a
+    single guard, per [[feedback-structural-over-spot-fix]] —
+    one fix-site for the whole "unexpected version-column type"
+    family rather than one branch per shape.
+    """
+    import sqlite3
+
+    from parbaked.migrations import MigrationStateCorrupt
+    from parbaked.migrations._runner import _current_version
+
+    pb = _build(tmp_path)
+    db_path = str(pb.engine.url.database)
+    pb.engine.dispose()
+    # Same approach as the NULL test: SQLAlchemy's typed model would
+    # reject a string assignment, so we hand-edit via raw sqlite3
+    # against the column (SQLite type-affinity accepts the string).
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        "CREATE TABLE _new_sv (id INTEGER PRIMARY KEY, version);\n"
+        "INSERT INTO _new_sv (id, version) "
+        "SELECT id, version FROM _parbaked_schema_version;\n"
+        "DROP TABLE _parbaked_schema_version;\n"
+        "ALTER TABLE _new_sv RENAME TO _parbaked_schema_version;\n"
+        "UPDATE _parbaked_schema_version SET version = 'bogus';\n"
+    )
+    conn.commit()
+    conn.close()
+
+    from sqlalchemy import create_engine
+    engine = create_engine(f"sqlite:///{db_path}")
+    with Session(engine) as session, pytest.raises(MigrationStateCorrupt) as exc_info:
+        _current_version(session)
+    msg = str(exc_info.value)
+    # The friendly envelope must name the value + the type so the
+    # operator knows the recovery shape.
+    assert "bogus" in msg
+    assert "str" in msg
+    assert "_parbaked_schema_version" in msg
+    # MUST NOT leak the raw TypeError that the < comparison would
+    # have produced pre-fix.
+    assert "TypeError" not in msg
+    assert "'<' not supported" not in msg
+
+
 def test_apply_migrations_propagates_corruption(tmp_path: Path) -> None:
     """``apply_migrations`` doesn't swallow ``MigrationStateCorrupt``
     — the runner deliberately re-raises so :class:`Parbaked` boot
@@ -749,3 +858,123 @@ def test_admin_migrate_envelope_on_multi_row_state(
     assert "schema_version corruption" in payload["error"]
     assert "2 rows" in payload["error"]
     assert "DELETE" in payload["error"]
+
+
+def test_apply_migrations_concurrent_race_returns_friendly_envelope(
+    tmp_path: Path,
+) -> None:
+    """Sam's 2026-05-25 8th a31 item — concurrent ``apply_migrations``
+    must NOT leak a raw ``IntegrityError: table already exists`` from
+    the loser of the race. Re-raise as :class:`MigrationStateCorrupt`
+    so the CLI envelope produces the standard friendly recovery hint.
+
+    Same family as #850 / #807 / #12 — every raw SQLAlchemy exception
+    bubbling out of the migration path gets wrapped at the same
+    fix-site. Per [[feedback-structural-over-spot-fix]]: catch the race
+    in the runner, not in every CLI caller.
+
+    Test runs 8 concurrent ``apply_migrations`` against a fresh DB
+    (n=8 picked to exceed the realistic concurrency a parbaked deploy
+    sees while staying fast on macOS+Linux CI). Across all 8:
+    - Zero may raise the raw ``IntegrityError`` / ``OperationalError``
+      that pre-fix used to leak.
+    - At least 1 succeeds (the race winner brings the DB to LATEST).
+    - The others either succeed (idempotent re-entry: the schema is
+      already at LATEST by the time they read ``_current_version``)
+      OR raise ``MigrationStateCorrupt`` with the "migration race"
+      message — both are clean outcomes.
+    - Final state must be LATEST_VERSION with a single schema-version
+      row.
+    """
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sqlalchemy.exc import IntegrityError, OperationalError
+
+    from parbaked.migrations import MigrationStateCorrupt
+
+    db_path = tmp_path / "race.db"
+    # Each worker uses its OWN engine — that's the realistic scenario
+    # (each process has its own SQLAlchemy engine pool), and it's what
+    # creates the race window in the first place.
+    barrier = threading.Barrier(8)
+
+    def _runner() -> tuple[str, str]:
+        barrier.wait()
+        engine = create_engine(f"sqlite:///{db_path}")
+        try:
+            apply_migrations(engine)
+            return ("ok", "")
+        except MigrationStateCorrupt as exc:
+            return ("race", str(exc))
+        except (IntegrityError, OperationalError) as exc:
+            # The leak this test exists to close — promote it as a
+            # test failure rather than silently letting it slip.
+            return ("leak", f"{type(exc).__name__}: {exc}")
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(lambda _i: _runner(), range(8)))
+
+    # No raw leaks — every outcome must be either "ok" or "race".
+    leaks = [msg for kind, msg in results if kind == "leak"]
+    assert not leaks, (
+        "apply_migrations leaked a raw IntegrityError/OperationalError "
+        "on the concurrent path; expected MigrationStateCorrupt envelope:"
+        "\n  " + "\n  ".join(leaks)
+    )
+
+    # At least one process must have succeeded.
+    assert any(kind == "ok" for kind, _ in results), (
+        f"No process succeeded against the concurrent migration; results: "
+        f"{[k for k, _ in results]}"
+    )
+
+    # All "race" outcomes must carry the friendly recovery hint.
+    for kind, msg in results:
+        if kind == "race":
+            assert "migration race" in msg, msg
+
+    # Final state — single row, version == LATEST_VERSION.
+    engine = create_engine(f"sqlite:///{db_path}")
+    latest = LATEST_VERSION() if callable(LATEST_VERSION) else LATEST_VERSION
+    with Session(engine) as session:
+        rows = session.exec(select(SchemaVersion)).all()
+        assert len(rows) == 1, [(r.id, r.version) for r in rows]
+        assert rows[0].version == latest
+
+
+def test_apply_migrations_non_race_db_error_still_propagates(
+    tmp_path: Path,
+) -> None:
+    """Sibling-defence of the race wrap: a non-race
+    ``IntegrityError`` / ``OperationalError`` (eg a permissions
+    failure, a corruption in the actual data) must NOT be mis-classified
+    as a "migration race" — the wrap only fires when the error message
+    matches the known race-symptom shape (``already exists`` /
+    ``unique constraint``).
+    """
+    from unittest.mock import patch
+
+    import sqlalchemy
+    from sqlmodel import SQLModel
+
+    from parbaked.migrations import MigrationStateCorrupt
+
+    db_path = tmp_path / "non_race.db"
+    engine = create_engine(f"sqlite:///{db_path}")
+
+    def _raise_non_race(target_engine, **kwargs):
+        raise sqlalchemy.exc.OperationalError(
+            statement="CREATE TABLE users …",
+            params=None,
+            orig=Exception("disk I/O error"),
+        )
+
+    with patch.object(SQLModel.metadata, "create_all", _raise_non_race):
+        with pytest.raises(sqlalchemy.exc.OperationalError) as exc_info:
+            apply_migrations(engine)
+        # Must NOT have been wrapped as "migration race".
+        assert "migration race" not in str(exc_info.value)
+        # And the wrap class must NOT be MigrationStateCorrupt — it
+        # passes through unmodified.
+        assert not isinstance(exc_info.value, MigrationStateCorrupt)

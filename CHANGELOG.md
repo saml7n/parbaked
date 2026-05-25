@@ -25,8 +25,33 @@ promises a CHANGELOG migration recipe for every breaking change.
   published v1.4.0 wheel so new users between v1.4.0 and v1.4.1
   don't trip the footgun. Both workarounds empirically verified
   against the v1.4.0a30 wheel.
+- **4B-LOW1 — `/healthz` alias for the kernel `/health` route.** The
+  Kubernetes / cloud-native idiomatic spelling now routes through the
+  same handler with the same JSON body, status codes (200 / 503), and
+  HEAD support. Pre-fix `/healthz` fell through the SPA-mount fallback
+  and returned `index.html` (HTML, 200), so a JSON-consuming liveness
+  probe got a stable 200 from a dead-DB deployment. Added to
+  `_BACKEND_EXACT` too so the SPA fallback can never silently shadow
+  it on a future-refactor reorder.
 
 ### Changed
+
+- **WATCH-2C-1 — MCP `tool_admin_bearer` outside-project envelope is
+  now canonical.** Routes through `_outside_project("admin bearer")`
+  so the wording is byte-identical to every other MCP tool. Pre-fix
+  it inlined the legacy `"not in a parbaked project (no parbaked.toml)"`
+  string while every sibling produced the post-#550
+  `"No parbaked.toml found. Run \`parbaked <cmd>\` at your project root."`
+  shape — agents grepping for the canonical string silently missed
+  `tool_admin_bearer`.
+- **4B-LOW2 — boot banner routes breakdown now accounts for flat
+  files.** When the routes/ tree mixes subdir files (`routes/api/*.py`)
+  with flat files (`routes/pin.py`), the breakdown now shows
+  `"4 (/api × 3, / × 1)"` instead of the pre-fix
+  `"4 (/api × 3)"` (count said 4 but breakdown summed to 3 and the
+  flat file appeared unmounted). The all-flat case still suppresses
+  the breakdown — the original `"5 (/ × 5)"` noise pattern stays
+  suppressed.
 
 ### Security
 
@@ -120,6 +145,51 @@ promises a CHANGELOG migration recipe for every breaking change.
   `admin signin|migrate|reset-password`, `status`, `deploy status`,
   `email status`, `eject`, and `version`. Same envelope-discipline
   family as #380 / #383 / #515 / #538 / #627 / #643 / #720 / #734.
+
+- **#3a — HMAC algo-tag validation.** `verify_hmac` now rejects named-
+  algo headers where the algo-tag doesn't match the configured
+  algorithm. Pre-fix, `_parse_signature_header` did
+  `value.partition("=")` and only validated the RHS hex against the
+  configured digestmod — so a sender shipping `md5=<sha256_hex>`
+  against a sha256-configured `@webhook(...)` would silently validate
+  as sha256. The algo name was discarded. Bare-hex headers (Twilio
+  legacy path) stay tolerated — there's no tag to validate against.
+  Stripe-style `v1=` keeps its documented sha256 binding.
+
+- **WATCH-2A-1 — `parbaked dev` exit code is RC=1 under corrupt DB in
+  every verbosity mode.** Default `parbaked dev`, `parbaked --verbose
+  dev`, and `parbaked --quiet dev` all now return RC=1 (matching the
+  canonical default behaviour) when the `_parbaked_schema_version`
+  table is corrupt. Pin via test (`test_dev_corruption_exit_code_
+  matches_under_verbose`) so the verbose path can't silently swallow
+  the error code again.
+- **#4 — `parbaked dev` envelopes broken `hooks.py` autoload at the
+  CLI boundary.** Sibling-family of #850's `MigrationStateCorrupt`
+  pre-flight. Pre-fix, a broken `hooks.py` (syntax error, ImportError
+  on a sibling module) raised `RuntimeError` inside
+  `_autoload_consumer_hooks` → propagated up through uvicorn +
+  asyncio as a 30-line traceback to stderr, burying the actionable
+  `"Failed to import hooks file …"` message. Now the CLI catches the
+  same RuntimeError at the dev-command boundary, surfaces the
+  friendly `✗` line + exits 1 WITHOUT spawning uvicorn.
+- **#12 (structural) — `MigrationStateCorrupt` now covers NULL +
+  non-int `version` shapes.** 8th corruption shape in the #807 /
+  #850 family plus the `unknown_value` text-in-int-column sibling
+  TESTER found in a30 Phase 8 sibling-probe. Single `isinstance`
+  guard collapses NULL + str + bytes + float onto one fix-site per
+  [[feedback-structural-over-spot-fix]]. Pre-fix the `<` comparison
+  raised raw `TypeError` for these shapes; now surfaces the standard
+  manual-recovery envelope.
+- **Concurrent-migrate IntegrityError now surfaces as a friendly
+  envelope** (Sam's 2026-05-25 8th a31 item). 5x concurrent
+  `apply_migrations` against a fresh DB used to occasionally leak
+  a raw `IntegrityError: table users already exists` from the loser
+  of the `SQLModel.metadata.create_all` race.
+  `apply_migrations` now catches `(IntegrityError, OperationalError)`
+  around `create_all`; race symptoms (`already exists`, `unique
+  constraint`) re-raise as `MigrationStateCorrupt` with a "migration
+  race: another parbaked instance already initialised this database"
+  hint, non-race errors pass through unmodified.
 
 ## [1.4.0a30] — 2026-05-25
 

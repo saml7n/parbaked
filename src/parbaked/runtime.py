@@ -1007,6 +1007,7 @@ _BACKEND_PREFIXES = (
 _BACKEND_EXACT = frozenset(
     {
         "/health",
+        "/healthz",  # 4B-LOW1 (a31 LOWs) — k8s-idiomatic alias for /health
         "/auth",
         "/api",
         "/webhooks",

@@ -168,3 +168,56 @@ def test_head_health_returns_503_when_db_unreachable(
     # HEAD must still carry no body (the 503 body would be the
     # sanitised JSON GET returns, stripped on the way out).
     assert r.content == b""
+
+
+# -------------------- 4B-LOW1 (a31 LOWs): /healthz alias --------------------
+
+
+def test_healthz_returns_same_payload_as_health(
+    secrets_file: Path, db_url: str
+) -> None:
+    """4B-LOW1 (a31 LOWs) — ``/healthz`` is the Kubernetes / cloud-native
+    idiomatic spelling, hit by every k8s probe and most uptime configs.
+    Pre-fix, the route wasn't mounted and the SPA fallback caught the
+    path and returned ``index.html`` (HTML, 200), so a JSON-consuming
+    liveness probe got a stable 200 from a dead-DB deployment. Pin both
+    spellings to the same JSON body + status code so the alias stays a
+    real alias going forward."""
+    app, _ = _build(secrets_file, db_url)
+    client = TestClient(app)
+    health = client.get("/health")
+    healthz = client.get("/healthz")
+    assert health.status_code == 200
+    assert healthz.status_code == 200
+    assert healthz.json() == health.json()
+    assert healthz.json() == {"status": "ok", "db": "ok"}
+
+
+def test_healthz_503_when_db_unreachable(
+    secrets_file: Path, db_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The alias must walk the same handler so the DB-down 503 fires on
+    both paths. A k8s probe at ``/healthz`` against a dead-DB pod must
+    flip to 503, not silently return 200 HTML."""
+    app, pb = _build(secrets_file, db_url)
+
+    def _raise(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(pb.engine, "connect", _raise)
+
+    client = TestClient(app)
+    r = client.get("/healthz")
+    assert r.status_code == 503
+    body = r.json()
+    assert body["status"] == "fail"
+    assert body["db"] == "fail"
+
+
+def test_healthz_supports_head(secrets_file: Path, db_url: str) -> None:
+    """HEAD ``/healthz`` must work for the same reasons HEAD ``/health``
+    does — k8s + cloud LB probes use HEAD too."""
+    app, _ = _build(secrets_file, db_url)
+    client = TestClient(app)
+    r = client.head("/healthz")
+    assert r.status_code == 200

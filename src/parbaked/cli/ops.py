@@ -632,6 +632,26 @@ def dev(
             except _MigrationStateCorrupt as _exc:
                 error(f"schema_version corruption: {_exc}")
                 raise typer.Exit(1) from _exc
+    # #4 (a31 LOWs) — pre-flight ``hooks.py`` autoload at the CLI
+    # boundary. Sibling-family of #850's ``MigrationStateCorrupt``
+    # pre-flight above: ``parbaked dev`` spawns uvicorn which calls
+    # ``create_app()`` → ``_autoload_consumer_hooks()`` which raises
+    # ``RuntimeError`` on a broken ``hooks.py`` (syntax error,
+    # ImportError, etc.). Pre-fix, that exception propagated up through
+    # uvicorn + asyncio as a 30-line traceback to stderr, burying the
+    # actionable "Fix the import error above" hint under the stack
+    # frames. Same envelope-discipline contract as #850 — catch here,
+    # emit a friendly ``✗`` line, ``typer.Exit(1)``. The
+    # ``_autoload_consumer_hooks`` body has its own friendly message
+    # naming the file and the recovery hint; we just surface it without
+    # the traceback.
+    if Path("hooks.py").exists():
+        from parbaked.runtime import _autoload_consumer_hooks as _ach
+        try:
+            _ach(Path.cwd())
+        except RuntimeError as _exc:
+            error(str(_exc))
+            raise typer.Exit(1) from _exc
     # Verbosity propagation (#387, fix for the #384 regression):
     # ``parbaked --quiet dev`` muted the parbaked CLI's own ``info()``
     # helpers in v1.3.1a2 but didn't reach the long-running uvicorn

@@ -614,6 +614,128 @@ def test_dev_preflights_schema_version_corruption(
     )
 
 
+def test_dev_preflights_broken_hooks_import(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """#4 (a31 LOWs) — pre-flight ``hooks.py`` autoload at the
+    ``parbaked dev`` CLI boundary. Sibling-family of #850's
+    ``MigrationStateCorrupt`` pre-flight (the test above) and #538's
+    no-raw-traceback contract: pre-fix a broken ``hooks.py``
+    (syntax error / ImportError on a sibling module) raised
+    :class:`RuntimeError` inside ``_autoload_consumer_hooks`` →
+    propagated up through uvicorn + asyncio as a 30-line traceback to
+    stderr, burying the buried-but-actionable
+    ``"Failed to import hooks file …"`` message. Now the CLI catches
+    the same RuntimeError at the boundary and surfaces a friendly
+    ``✗`` line + exit 1 WITHOUT spawning uvicorn."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    # Clear PARBAKED_* env so the test sees a clean baseline.
+    import os as _os
+    for key in list(_os.environ):
+        if key.startswith("PARBAKED_"):
+            monkeypatch.delenv(key, raising=False)
+    # Drop a broken hooks.py — syntax error is the simplest repro and
+    # the one most consumers hit when they typo a decorator or forget
+    # to import a symbol.
+    (tmp_path / "hooks.py").write_text(
+        "def on_signup(user):\n"
+        "    return undefined_symbol  # NameError at import is enough\n"
+        "this is a syntax error\n"
+    )
+
+    captured: dict = {}
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+        result = runner.invoke(app, ["dev"])
+    assert result.exit_code == 1, result.output
+    # Friendly envelope: hooks.py mentioned, NO raw traceback. The
+    # autoload helper's own message names the file + the fix path; we
+    # just surface it without the stack.
+    assert "hooks" in result.output.lower(), result.output
+    assert "Traceback" not in result.output
+    # uvicorn MUST NOT spawn — the whole point of the pre-flight.
+    assert "cmd" not in captured, (
+        f"uvicorn was spawned despite broken hooks.py: "
+        f"cmd={captured.get('cmd')!r}"
+    )
+
+
+def test_dev_corruption_exit_code_matches_under_verbose(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """WATCH-2A-1 (a31 LOWs) — ``parbaked dev`` under corrupt DB must
+    exit RC=1 in EVERY verbosity mode. Pre-fix, the TESTER reported
+    that ``parbaked --verbose dev`` returned RC=0 while ``parbaked
+    dev`` returned RC=1 against the same corrupt DB — same envelope
+    text, different exit code. The default mode (RC=1) is canonical:
+    corrupt DB is an error, the operator must see exit-status
+    non-zero so CI / supervisord / containers restart-on-failure
+    semantics fire. Pin both modes to RC=1 so the verbose path can't
+    silently swallow the error again."""
+    import sqlite3
+    from io import StringIO
+
+    from fastapi import FastAPI
+
+    from parbaked import ParbakedConfig
+    from parbaked.app import Parbaked
+    from parbaked.email import ConsoleEmail
+
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    db = tmp_path / "pb.db"
+
+    Parbaked(
+        FastAPI(),
+        config=ParbakedConfig(
+            app_url="http://t",
+            jwt_secret="x" * 32,
+            approval_token_secret="x" * 32,
+            admin_email="admin@example.com",
+            database_url=f"sqlite:///{db}",
+        ),
+        secrets_file=tmp_path / ".parbaked.json",
+        admin_password="testadmin",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "INSERT INTO _parbaked_schema_version (id, version) VALUES (2, 5)"
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{db}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_ADMIN_EMAIL", "admin@example.com")
+
+    # Run all three verbosity modes against the same corruption. RC=1
+    # is the invariant — the envelope text is identical, only the RC
+    # was reported to drift, so RC is the load-bearing assertion.
+    for argv in (["dev"], ["--verbose", "dev"], ["--quiet", "dev"]):
+        captured: dict = {}
+        with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+             patch(
+                 "parbaked.cli.ops.subprocess.run",
+                 side_effect=_capture_run(captured),
+             ):
+            result = runner.invoke(app, argv)
+        assert result.exit_code == 1, (
+            f"argv={argv!r}: expected RC=1 under corrupt DB, "
+            f"got RC={result.exit_code}\noutput: {result.output!r}"
+        )
+        # uvicorn must NOT spawn in any verbosity mode — the pre-flight
+        # fires before subprocess.run regardless of --quiet/--verbose.
+        assert "cmd" not in captured, (
+            f"argv={argv!r}: uvicorn spawned despite corruption: "
+            f"cmd={captured.get('cmd')!r}"
+        )
+
+
 def test_dev_spawns_uvicorn_with_valid_env(runner, tmp_path, monkeypatch) -> None:
     """Sanity: a valid ``PARBAKED_*`` env doesn't trip the pre-flight.
     Without this, a regression in the try/wrap would false-positive
