@@ -11,6 +11,21 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Added
 
+- **AGENTS.md interim-guidance block for v1.4.0 → v1.4.1
+  workarounds.** New "Interim guidance — workarounds until v1.4.1"
+  subsection under "Wiring a route" documents the two agent-DX
+  paper-cuts surfaced in TESTER's a29 Phase 4B sweep whose proper
+  fixes are deferred to v1.4.1: (1) no public `require_admin`
+  FastAPI dependency yet — use
+  `from parbaked.auth.tokens import verify_admin_session_token`
+  in a `Depends(...)`, and (2) sibling-relative imports inside
+  `routes/` fail at boot because route files load under the
+  internal `parbaked_routes.*` namespace — use absolute imports
+  (`from models import X`). Pins the workarounds against the
+  published v1.4.0 wheel so new users between v1.4.0 and v1.4.1
+  don't trip the footgun. Both workarounds empirically verified
+  against the v1.4.0a30 wheel.
+
 ### Changed
 
 ### Security

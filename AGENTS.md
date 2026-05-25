@@ -51,6 +51,13 @@ That mounts at `/profile/`. The path-to-prefix rule: `routes/api/users.py` → `
 
 `current_user` returns `401` for missing/invalid/revoked tokens, `403` for non-active accounts. A token is revoked when the user's row has a `revoked_at` timestamp ≥ the token's `iat` — set on admin reject and successful password reset.
 
+### Interim guidance — workarounds until v1.4.1
+
+Two paper-cuts in v1.4.0 have decided fixes scheduled for v1.4.1; use the workaround until then.
+
+- **Custom admin routes (until v1.4.1, TESTER finding #13).** There is no public `require_admin` FastAPI dependency yet. To gate a route on admin auth, import `verify_admin_session_token` directly: `from parbaked.auth.tokens import verify_admin_session_token` — then read the `parbaked_admin_session` cookie and call it inside a `Depends(...)` (raise `HTTPException(401)` on `InvalidAdminSession`). Empirically verified against the v1.4.0a30 wheel.
+- **Imports inside `routes/` (until v1.4.1, TESTER finding #14).** Route files are loaded under the internal `parbaked_routes.*` namespace, so sibling-relative imports (`from ..models import Note`) raise `attempted relative import beyond top-level package` at boot. Use **absolute imports** — `from models import Note`, `from myapp.models import Note` — exactly as in the rest of this guide. The relative form is scheduled to start working in v1.4.1; the absolute form is the stable shape.
+
 ## Background work
 
 parbaked ships two background-work primitives. Pick by the question
