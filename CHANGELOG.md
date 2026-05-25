@@ -83,6 +83,29 @@ promises a CHANGELOG migration recipe for every breaking change.
   `/pin/foo{bar}`, `/pin/{id}/comments/{id}` (duplicate name),
   `/{id}` (no leading static segment), and reserved-subtree
   collisions like `/auth/{id}`. 13 new tests pin the surface.
+- **#10 HIGH — `parbaked.queue.enqueue` now refuses + canonicalises
+  unresolvable `function_ref`s up-front instead of letting the row
+  flip to `failed` silently at worker pickup.** Pre-fix, the natural
+  script-bootstrap pattern (`import hooks; enqueue(hooks.fn, ...)`)
+  walked AI-agent users into a trap: parbaked autoloads the
+  consumer's `hooks.py` as the module `parbaked_consumer_hooks`, so
+  the worker only knows the function by *that* dotted path. The
+  script's process saw `fn.__module__ == "hooks"`, wrote
+  `function_ref="hooks.fn"` to disk, and the worker silently lost
+  the work. Two complementary mechanisms close the gap: (1)
+  `_canonicalise_dotted_path` rewrites `hooks.fn` to
+  `parbaked_consumer_hooks.fn` whenever the autoloaded module exposes
+  the same source file (matched via `__code__.co_filename`, since
+  the two import paths produce distinct function objects); (2)
+  unregistered `hooks.*` paths raise `LookupError` at the enqueue
+  call site with a message naming the autoload convention so the
+  consumer can fix the import shape immediately. The queue.py
+  module docstring also picked up a "Where NOT to put `@register`"
+  note so an agent reading the recipe doesn't walk into the trap
+  again. Per Sam's 2026-05-25 directive: "refuse unknown
+  `_dotted_path` at enqueue time AND canonicalise to the autoload
+  module name. Surface the mismatch immediately, don't silently mark
+  `failed`."
 
 ## [1.4.0a30] — 2026-05-25
 
