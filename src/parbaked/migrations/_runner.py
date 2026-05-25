@@ -171,6 +171,26 @@ def _current_version(session: Session) -> int:
             f"Manual recovery: inspect _parbaked_schema_version, then "
             f"SET version=<the actual applied index>."
         )
+    # #12 structural expand (a31, TESTER's Phase 8 sibling-probe finding):
+    # SQLite type-affinity is loose enough that a string can end up in an
+    # INTEGER-affinity column via hand-edits (``UPDATE
+    # _parbaked_schema_version SET version='bogus'``) or a partial driver-
+    # side write. Pre-fix the ``<`` comparison below raises a raw
+    # ``TypeError: '<' not supported between instances of 'str' and
+    # 'int'`` — outside the :class:`MigrationStateCorrupt` envelope every
+    # other corruption shape produces. Catch any non-int value before the
+    # range check, so the (NULL, str, float, bytes, …) family all route
+    # through the same friendly envelope. Per [[feedback-structural-over-
+    # spot-fix]]: the NULL branch above + this isinstance guard collapse
+    # the whole "unexpected version-column type" family at the one
+    # fix-site, not one branch per shape.
+    if not isinstance(version, int):
+        raise MigrationStateCorrupt(
+            f"schema_version row holds version={version!r} of type "
+            f"{type(version).__name__}, expected int between 0 and "
+            f"{latest}. Manual recovery: inspect _parbaked_schema_version, "
+            f"then SET version=<the actual applied index>."
+        )
     if version < 0 or version > latest:
         if version > latest:
             raise MigrationStateCorrupt(
@@ -264,7 +284,23 @@ def _harden_sqlite_db_perms(engine: Engine) -> None:
 
 
 def apply_migrations(engine: Engine) -> None:
-    """Bring the parbaked DB up to the latest schema. Forward-only."""
+    """Bring the parbaked DB up to the latest schema. Forward-only.
+
+    Concurrent-safe: when two processes invoke ``apply_migrations`` at
+    once on a fresh-ish DB, both can race past ``_users_table_exists``
+    and into ``create_all``. SQLite serialises the actual writes, so the
+    loser of the race sees ``IntegrityError: table users already
+    exists`` (or one of its sibling messages — index already exists,
+    UNIQUE constraint on the schema-version PK, etc.). Pre-a31 those
+    raw SQLAlchemy exceptions bubbled out of ``apply_migrations`` past
+    the CLI envelope, breaking parbaked's no-raw-tracebacks contract
+    on the most-used boot path. Same family as #850's
+    :class:`MigrationStateCorrupt` envelope; re-raise as such so the
+    ``admin migrate`` / ``parbaked dev`` pre-flight / status paths
+    surface the standard friendly recovery hint.
+    """
+    from sqlalchemy.exc import IntegrityError, OperationalError
+
     from parbaked.migrations import MIGRATIONS
 
     # If this is a fresh DB, ``create_all`` does the right thing and the
@@ -272,7 +308,30 @@ def apply_migrations(engine: Engine) -> None:
     # (v0.7/v0.8 upgrade) ``create_all`` only adds the version table —
     # then the migrations bring the users table up to date.
     was_fresh = not _users_table_exists(engine)
-    SQLModel.metadata.create_all(engine)
+    try:
+        SQLModel.metadata.create_all(engine)
+    except (IntegrityError, OperationalError) as exc:
+        # "table already exists" / "index already exists" / UNIQUE
+        # constraint on the version-table PK — all benign symptoms of a
+        # concurrent peer winning the race to ``create_all``. Whichever
+        # process raises here can safely treat the schema as already-
+        # initialised: the peer's write is durable. Re-raise as the
+        # standard envelope class so the CLI surfaces a friendly
+        # ``migration race:`` line rather than a raw traceback.
+        message = str(exc).lower()
+        race_markers = ("already exists", "unique constraint")
+        if any(marker in message for marker in race_markers):
+            raise MigrationStateCorrupt(
+                "migration race: another parbaked instance already "
+                "initialised this database. Retry the operation; if "
+                "the race recurs, ensure only one process runs "
+                "``apply_migrations`` at startup. Underlying error: "
+                f"{exc.__class__.__name__}"
+            ) from exc
+        # Some OTHER IntegrityError / OperationalError that isn't a
+        # race symptom — let it through unmodified rather than mask a
+        # real DB problem behind a misleading race envelope.
+        raise
 
     # #805 MED — chmod the SQLite file to 0600 immediately after
     # ``create_all`` so a fresh DB never sits at the default 0644
