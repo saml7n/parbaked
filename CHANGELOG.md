@@ -15,6 +15,19 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+### Fixed
+
+## [1.4.0a32] — 2026-05-26
+
+Thirty-second alpha — both a31 stable-blockers closed structurally per Sam's 2026-05-25 Option A ruling.
+
+- **TESTER a31 #2B STABLE-BLOCKER (multipart-leak family)** — `ContentTypeGuardMiddleware` rejects non-JSON Content-Type with HTTP 415 at the boundary; closes form-encoded + text/plain + multipart + future content-type variants in one move.
+- **TESTER a31 #2F STABLE-BLOCKER (#859 macOS no-op)** — `_canonicalise_dotted_path` uses `os.path.samefile()` device+inode equality with string-equality fallback; immune to APFS/NTFS case-folding so #859's silent-failed-row trap stays closed on the agent-native target platform.
+
+TESTER LGTM on both PRs with full Devin-grade empirical benches (52 + 3 new tests, full local suites green). After this lands, TESTER fires FULL 11-phase suite + expanded sibling-probe matrix (multipart + HTTP/2 binary + chunked-encoded). If clean → Sam-approved stable cut → tag v1.4.0.
+
+### Security
+
 - **TESTER a31 #2B (multipart-leak family) — structural fix.**
   JSON-only parbaked endpoints (under `/auth/*` and `/admin/api/*`)
   now reject any non-`application/json` Content-Type with **HTTP 415
