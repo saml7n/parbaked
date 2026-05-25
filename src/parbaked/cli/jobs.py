@@ -219,9 +219,15 @@ def _emit_envelope(envelope: dict, *, as_json: bool, success_template: str | Non
     envelopes go to stdout, error envelopes go to stderr. Keeps
     ``parbaked jobs <verb> --json | jq`` from choking on error output
     that ``jq`` would otherwise try to parse.
+
+    RC discipline (#11, Sam 2026-05-25 RC-parity sweep): when the
+    envelope carries ``ok: false`` we ALWAYS ``raise typer.Exit(1)``
+    regardless of ``as_json`` so an agent branching on ``$?`` after
+    ``parbaked jobs retry/cancel/purge --json`` correctly detects the
+    failure — same contract ``admin migrate --json`` already honours.
     """
+    ok = bool(envelope.get("ok", False))
     if as_json:
-        ok = envelope.get("ok", False)
         # #720: compact single-line JSON to match the rest of the CLI's
         # --json envelopes (status, users *, eject, admin signin). The
         # previous indent=2 broke `parbaked jobs ... --json | jq` pipeline
@@ -229,11 +235,12 @@ def _emit_envelope(envelope: dict, *, as_json: bool, success_template: str | Non
         rendered = _json.dumps(envelope)
         if ok:
             print(rendered)
-        else:
-            print(rendered, file=_sys.stderr)
-            raise typer.Exit(1)
-        return
-    if not envelope.get("ok", False):
+            return
+        # #11 RC parity: ``{"ok": false}`` → stderr + RC=1. Same
+        # contract every other ``--json`` CLI verb honours.
+        print(rendered, file=_sys.stderr)
+        raise typer.Exit(1)
+    if not ok:
         error(envelope.get("error", "operation failed"))
         raise typer.Exit(1)
     if success_template:
