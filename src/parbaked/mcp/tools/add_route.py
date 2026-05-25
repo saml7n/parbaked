@@ -202,26 +202,6 @@ def tool_add_route(
             ),
         }
 
-    # Leading-underscore segments map to filenames the runtime's route
-    # discovery skips (``runtime.py:189`` — ``if
-    # file_path.name.startswith("_"): continue``). The runtime skips
-    # files based on the LEAF filename only — intermediate directory
-    # names with a leading underscore are perfectly fine. Pre-fix
-    # Devin caught: ``/_hidden/foo`` was being rejected by the tool
-    # even though ``routes/_hidden/foo.py`` (leaf ``foo.py``, no
-    # underscore prefix) would actually mount cleanly. Only the LAST
-    # segment (which becomes the filename) triggers the rejection
-    # (#525, #534).
-    if parts and parts[-1].startswith("_"):
-        return {
-            "ok": False,
-            "error": (
-                "leading-underscore route filenames are reserved "
-                f"(route file {parts[-1]!r}.py would be skipped by the "
-                "runtime's autoloader); pick a non-underscore final "
-                "path segment"
-            ),
-        }
     # Root path has no slot in the autoloader's filename convention
     # (#416): ``routes/index.py`` mounts at prefix ``""`` and the
     # generated ``@router.get("")`` then trips FastAPI's "Prefix and
@@ -240,60 +220,97 @@ def tool_add_route(
                 "like '/api/foo'."
             ),
         }
-    # ``/index`` (and ``/api/index``, etc.) would write a file the
-    # autoloader's ``_path_to_prefix`` strips ``index`` from to derive
-    # the URL prefix — so a path like ``/index`` ends up mounted at
-    # ``/`` (the same crash the root-path rejection above is preventing),
-    # and ``/api/index`` ends up mounted at ``/api`` (the response's
-    # ``mounted_at`` field would lie). Reject any trailing ``index``
-    # segment up front so the operator picks a leaf name that produces
-    # an accurate mount (Devin caught this — #416 review).
-    if parts[-1] == "index":
-        mounted_at = "/" if len(parts) == 1 else "/" + "/".join(parts[:-1])
-        return {
-            "ok": False,
-            "error": (
-                f"Cannot add a route ending in '/index' (got '{path}'). "
-                "The autoloader strips trailing 'index' from filenames, "
-                f"so the file would mount at '{mounted_at}', not the "
-                "path you typed. Pick a different leaf name (e.g. "
-                "'home', 'main') or write the route file by hand."
-            ),
-        }
     # #641 / #648: per-segment and total-length caps moved up into
     # the shared ``validate_path_arg`` call earlier in this function
     # (#755 Lift 1). The guards still fire before the filesystem
     # write; they just live in the shared helper now so every CLI
     # verb + MCP tool inherits the same cap surface.
 
-    # Each segment must be a valid Python module name — the autoloader
-    # imports route files via ``importlib`` and derives module names
-    # from path segments. Reject ``/?bad``, ``/foo bar``, ``/foo.bar``
-    # etc. up front so an agent typo doesn't leave a file on disk that
-    # ``parbaked dev`` then refuses to import (#416).
+    # Each segment must be either a valid Python module name (static
+    # segment — the autoloader imports route files via ``importlib`` and
+    # derives module names from path segments) OR a FastAPI-style
+    # path-param segment shaped ``{name}`` where ``name`` is a valid
+    # Python identifier (#15). Path-param segments stay in the route
+    # decorator and never become part of a filename, so the identifier
+    # rule applies to the bare param name inside the braces.
+    #
+    # The split: leading STATIC segments make up the filename (and the
+    # router prefix), and from the first path-param segment onward the
+    # remainder threads through to the ``@router.get(...)`` decorator
+    # string. So ``/pin/{id}`` → file ``routes/pin.py``, prefix
+    # ``/pin``, decorator ``"/{id}"``, handler ``(id: str)``.
+    # ``/pin/{pin_id}/comments/{comment_id}`` → file ``routes/pin.py``,
+    # prefix ``/pin``, decorator ``"/{pin_id}/comments/{comment_id}"``,
+    # handler ``(pin_id: str, comment_id: str)``. The "static segments
+    # before the first param" rule keeps the filename derivation
+    # unambiguous and mirrors how a hand-written ``routes/pin.py`` with
+    # ``@router.get("/{id}")`` already mounts under the autoloader.
+    #
+    # Pre-#15 every curly-brace segment was rejected outright with a
+    # hint pointing at manual file editing (#644). That was a regression
+    # on parbaked's agent-native positioning — every CRUD
+    # ``GET /resource/{id}`` and ``DELETE /resource/{id}`` flow required
+    # post-tool-call manual fixing. Sam 2026-05-25: "Allow path-params
+    # with explicit type defaulting to str."
+    static_parts: list[str] = []
+    param_parts: list[str] = []  # raw segments after the first param (incl. statics)
+    param_names: list[str] = []  # just the {name} bare names, in order
+    seen_param = False
     for segment in parts:
-        if not segment.isidentifier() or keyword.iskeyword(segment):
-            # #644: a path-param segment (``/board/{user_id}``) fails
-            # ``isidentifier`` on the curly braces. The bare "not a
-            # valid Python identifier" reply leaves an agent stuck —
-            # the typo-style remediation doesn't apply. Surface the
-            # actual remediation: edit the generated route file by
-            # hand. Stay narrow — only fire when the rejected segment
-            # actually carries curly braces; everything else keeps the
-            # original wording.
-            if "{" in segment or "}" in segment:
+        is_param = (
+            len(segment) >= 2 and segment.startswith("{") and segment.endswith("}")
+        )
+        if is_param:
+            inner = segment[1:-1]
+            if not inner:
                 return {
                     "ok": False,
                     "error": (
-                        f"route path segment {segment!r} is not a valid "
-                        "Python identifier. Path parameters are not "
-                        "supported by tool_add_route — add them manually "
-                        "to the generated route file (e.g. edit "
-                        "routes/board.py and change @router.get('/board') "
-                        "to @router.get('/board/{user_id}'), then add a "
-                        "user_id parameter to the handler)."
+                        f"route path segment {segment!r} is an empty "
+                        "path parameter — give it a name "
+                        "(e.g. '{id}', '{user_id}')."
                     ),
                 }
+            if not inner.isidentifier() or keyword.iskeyword(inner):
+                return {
+                    "ok": False,
+                    "error": (
+                        f"route path-param name {inner!r} (in segment "
+                        f"{segment!r}) is not a valid Python identifier. "
+                        "Use letters, digits, and underscores; no "
+                        "leading digit; not a reserved keyword."
+                    ),
+                }
+            if inner in param_names:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"route path-param name {inner!r} appears more "
+                        f"than once in {path!r}; each path parameter "
+                        "must be unique within a single route."
+                    ),
+                }
+            seen_param = True
+            param_parts.append(segment)
+            param_names.append(inner)
+            continue
+        # Stray ``{`` / ``}`` in a non-param segment is a malformed
+        # path-param — point at the right shape.
+        if "{" in segment or "}" in segment:
+            return {
+                "ok": False,
+                "error": (
+                    f"route path segment {segment!r} has unbalanced or "
+                    "embedded curly braces. Path parameters must be a "
+                    "WHOLE segment shaped '{name}' where 'name' is a "
+                    "valid Python identifier (e.g. '/pin/{id}', "
+                    "'/pin/{pin_id}/comments/{comment_id}')."
+                ),
+            }
+        # Static segment — must be a valid Python module name (it
+        # either becomes a directory or, for the last static segment
+        # before any param, the filename leaf).
+        if not segment.isidentifier() or keyword.iskeyword(segment):
             return {
                 "ok": False,
                 "error": (
@@ -304,8 +321,81 @@ def tool_add_route(
                     "a reserved keyword."
                 ),
             }
+        if seen_param:
+            # A static segment AFTER the first param stays in the
+            # route decorator (alongside the params), it doesn't
+            # affect the filename.
+            param_parts.append(segment)
+        else:
+            static_parts.append(segment)
+
+    # Need at least one leading static segment so the file has a name.
+    # ``/{id}`` has no static prefix — there's no obvious filename leaf
+    # and ``routes/index.py`` is the rejected root-shadow case (#416).
+    if not static_parts:
+        return {
+            "ok": False,
+            "error": (
+                f"path {path!r} starts with a path parameter — "
+                "tool_add_route needs at least one leading static "
+                "segment so the route file has a name (e.g. "
+                "'/items/{id}', not '/{id}'). Pick a resource name "
+                "for the leading segment."
+            ),
+        }
+
+    # Leading-underscore segments map to filenames the runtime's route
+    # discovery skips (``runtime.py:189`` — ``if
+    # file_path.name.startswith("_"): continue``). The runtime skips
+    # files based on the LEAF filename only — intermediate directory
+    # names with a leading underscore are perfectly fine. Pre-fix
+    # Devin caught: ``/_hidden/foo`` was being rejected by the tool
+    # even though ``routes/_hidden/foo.py`` (leaf ``foo.py``, no
+    # underscore prefix) would actually mount cleanly. Only the LAST
+    # STATIC segment (which becomes the filename) triggers the
+    # rejection (#525, #534). ``static_parts[-1]`` (not ``parts[-1]``)
+    # so a path like ``/foo/{id}`` — where ``parts[-1]`` is the param
+    # ``{id}`` but the filename leaf is the static ``foo`` — checks
+    # the right segment (#15).
+    if static_parts[-1].startswith("_"):
+        return {
+            "ok": False,
+            "error": (
+                "leading-underscore route filenames are reserved "
+                f"(route file {static_parts[-1]!r}.py would be skipped "
+                "by the runtime's autoloader); pick a non-underscore "
+                "final path segment"
+            ),
+        }
+    # ``/index`` (and ``/api/index``, etc.) would write a file the
+    # autoloader's ``_path_to_prefix`` strips ``index`` from to derive
+    # the URL prefix — so a path like ``/index`` ends up mounted at
+    # ``/`` (the same crash the root-path rejection above is preventing),
+    # and ``/api/index`` ends up mounted at ``/api`` (the response's
+    # ``mounted_at`` field would lie). Reject any trailing ``index``
+    # segment up front so the operator picks a leaf name that produces
+    # an accurate mount (Devin caught this — #416 review). Check the
+    # last STATIC segment, not the last URL segment, so a path like
+    # ``/index/{id}`` (param suffix on the index leaf) still trips
+    # the rejection — the filename ``index.py`` is what causes the
+    # mount-prefix drift, regardless of what params hang off it (#15).
+    if static_parts[-1] == "index":
+        mounted_at = (
+            "/" if len(static_parts) == 1
+            else "/" + "/".join(static_parts[:-1])
+        )
+        return {
+            "ok": False,
+            "error": (
+                f"Cannot add a route ending in '/index' (got '{path}'). "
+                "The autoloader strips trailing 'index' from filenames, "
+                f"so the file would mount at '{mounted_at}', not the "
+                "path you typed. Pick a different leaf name (e.g. "
+                "'home', 'main') or write the route file by hand."
+            ),
+        }
     routes_dir = Path("routes").resolve()
-    rel = Path("routes") / Path(*parts[:-1]) / f"{parts[-1]}.py"
+    rel = Path("routes") / Path(*static_parts[:-1]) / f"{static_parts[-1]}.py"
 
     # Defence-in-depth: resolve and confirm the target stays inside routes/.
     # Catches absolute paths, symlinks, and any traversal we missed above.
@@ -326,7 +416,7 @@ def tool_add_route(
     # ``rel.exists()`` check so the case-collision error fires even on
     # case-insensitive filesystems where ``exists()`` already returns
     # True for the differently-cased neighbour.
-    leaf_name = f"{parts[-1]}.py".casefold()
+    leaf_name = f"{static_parts[-1]}.py".casefold()
     leaf_dir = rel.parent
     if leaf_dir.exists():
         for existing in os.listdir(leaf_dir):
@@ -347,7 +437,29 @@ def tool_add_route(
 
     rel.parent.mkdir(parents=True, exist_ok=True)
 
+    # Decorator path = ``param_parts`` joined with ``/`` and a leading
+    # ``/`` if non-empty. Empty (no path-params) → ``""`` (the
+    # pre-#15 shape, mounted at the bare prefix). The router is
+    # included with ``prefix = "/" + "/".join(static_parts)`` so the
+    # effective URL is ``prefix + decorator`` — matching how
+    # ``runtime._path_to_prefix`` + FastAPI's ``include_router`` mount
+    # a hand-written route file.
+    decorator_path = "/" + "/".join(param_parts) if param_parts else ""
+    # Handler signature: ``str`` defaults for every path-param, in the
+    # order they appear in the URL. Sam's ruling: "default the type to
+    # str, pass through to FastAPI as the path-param." Agents can edit
+    # the generated file to widen to ``int`` / ``UUID`` / a Pydantic
+    # model if they want stricter coercion.
+    param_sig = ", ".join(f"{name}: str" for name in param_names)
     if requires_auth:
+        # Path-params come first; the auth dependency stays last so
+        # the generated signature reads left-to-right URL-order then
+        # injected deps (the FastAPI idiom).
+        sig = (
+            f"{param_sig}, user = Depends(current_user)"
+            if param_sig
+            else "user = Depends(current_user)"
+        )
         body = textwrap.dedent(f'''\
             """Generated by parbaked MCP server."""
 
@@ -357,8 +469,8 @@ def tool_add_route(
             router = APIRouter()
 
 
-            @router.{method}("")
-            def handler(user = Depends(current_user)):
+            @router.{method}("{decorator_path}")
+            def handler({sig}):
                 # TODO: fill in the handler body
                 return {{"email": user.email}}
             ''')
@@ -371,8 +483,8 @@ def tool_add_route(
             router = APIRouter()
 
 
-            @router.{method}("")
-            def handler():
+            @router.{method}("{decorator_path}")
+            def handler({param_sig}):
                 # TODO: fill in the handler body
                 return {{"ok": True}}
             ''')
@@ -387,11 +499,25 @@ def tool_add_route(
     # Likewise ``"/foo/"`` would echo with the trailing slash while the
     # runtime mounts at ``/foo``. See #525 sub-bug B — same drift the
     # ``/index`` rejection above closes for the leading-segment case.
+    #
+    # ``mounted_at`` includes ANY path-param segments so the response
+    # describes the full URL surface — ``/pin/{id}`` mounts at
+    # ``/pin/{id}`` (the decorator path threaded through), not just
+    # the ``/pin`` prefix. The agent gets back the same shape they
+    # passed in, post-normalisation.
     mounted_at = "/" + "/".join(parts)
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "file": str(rel),
         "mounted_at": mounted_at,
         "method": method.upper(),
         "requires_auth": requires_auth,
     }
+    if param_names:
+        # Surface the parsed param names so callers can confirm the
+        # ``str``-typed signature lines up with what they expect, and
+        # so a quick test pin against the response shape ("did the
+        # tool parse `pin_id` and `comment_id` correctly?") doesn't
+        # need to round-trip through reading the generated file.
+        result["path_params"] = list(param_names)
+    return result
