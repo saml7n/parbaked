@@ -15,6 +15,32 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+- **TESTER a31 #2B (multipart-leak family) — structural fix.**
+  JSON-only parbaked endpoints (under `/auth/*` and `/admin/api/*`)
+  now reject any non-`application/json` Content-Type with **HTTP 415
+  Unsupported Media Type** before pydantic touches the body. New
+  ASGI middleware `ContentTypeGuardMiddleware` mounted at
+  `Parbaked.install()` time. Closes form-encoded, multipart/form-data,
+  text/plain, application/octet-stream, application/xml, and every
+  future content-type variant in one move — pre-fix, POSTing
+  `multipart/form-data` (or `application/x-www-form-urlencoded`,
+  or `text/plain`) to `/auth/signup` produced a 422 whose `input`
+  field echoed the raw request body, including the bare password
+  value in plaintext (the a31 walker fix in #856 handled
+  `password=VALUE` shapes inside scalar strings but couldn't reach
+  into multipart envelopes that have no `=` boundary). Also corrects
+  the HTTP semantics — 422 means "valid request, failed validation"
+  which is wrong for a content-type mismatch; 415 is the standard.
+  Form-based parbaked routes (`POST /auth/admin/login`,
+  `POST /auth/admin/logout`, `POST /auth/admin/{user_id}/approve`,
+  `POST /auth/admin/{user_id}/reject`, `POST /auth/reset/{token}`)
+  are exempted by path-pattern match — they use FastAPI `Form(...)`
+  parameters by design and continue to accept
+  `application/x-www-form-urlencoded` bodies. Consumer-owned routes
+  outside `/auth/*` and `/admin/api/*` are unaffected; a consumer
+  who wires a multipart upload route on their own surface keeps
+  working as before.
+
 ### Fixed
 
 - **#10 a32 #2F — `enqueue` canonicalisation now uses `os.path.samefile`

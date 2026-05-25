@@ -37,6 +37,7 @@ from parbaked.auth.router import build_auth_router
 from parbaked.auth.validators import install_validation_error_handler
 from parbaked.body_limit import BodySizeLimitMiddleware
 from parbaked.config import ParbakedConfig
+from parbaked.content_type_guard import ContentTypeGuardMiddleware
 from parbaked.email.base import EmailTransport
 from parbaked.email.console import ConsoleEmail
 from parbaked.email.resend import ResendEmail
@@ -514,6 +515,33 @@ class Parbaked:
             BodySizeLimitMiddleware,
             max_bytes=self.config.max_body_kb * 1024,
         )
+
+        # JSON-only endpoint Content-Type guard (TESTER a31 Phase 2B —
+        # structural fix for the multipart-leak family). Rejects any
+        # POST/PUT/PATCH to ``/auth/*`` or ``/admin/api/*`` whose body
+        # declares a non-``application/json`` Content-Type with HTTP
+        # **415 Unsupported Media Type** — BEFORE pydantic touches the
+        # body. Pre-fix, a multipart / form-encoded / text/plain body
+        # against ``/auth/signup`` produced a 422 whose ``input`` field
+        # echoed the raw request body, including the bare password
+        # value in plaintext; the a31 walker (#856) handled the
+        # ``password=VALUE`` scalar shape but couldn't reach into
+        # multipart envelopes. The boundary check forecloses every
+        # current and future content-type variant in one move + fixes
+        # the HTTP semantics (422 is "valid request, failed validation"
+        # which is wrong for a content-type mismatch).
+        #
+        # Mounted AFTER the body-size limit so this guard wraps it on
+        # the way in — Starlette's add_middleware appends to the outer
+        # stack, so the LAST added runs FIRST. The 415-reject fires
+        # before BodySizeLimit reads the body, but BodySizeLimit's own
+        # check still runs for routes that pass the content-type gate.
+        #
+        # Form-based parbaked routes (admin login / logout / approve /
+        # reject, password-reset form) are exempted by path-pattern
+        # match inside the middleware — see
+        # :data:`parbaked.content_type_guard._FORM_BASED_PATH_PATTERNS`.
+        app.add_middleware(ContentTypeGuardMiddleware)
 
         # Sanitizing replacement for FastAPI's default
         # ``RequestValidationError`` handler (#414). A JSON body containing
