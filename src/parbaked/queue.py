@@ -18,20 +18,37 @@ Use it when the job HAS to complete:
 Use ``BackgroundTasks`` (not this) for sub-second housekeeping where
 loss-on-crash is acceptable — the analytics ping, the audit-log tail.
 
-Recipe::
+Recipe — define + enqueue in the same module (route file, ``app.py``,
+wherever your handler lives)::
 
-    # somewhere your consumer can register at import time
+    # routes/contact.py
     from parbaked.queue import register, enqueue
 
     @register
     def send_followup(email: str, subject: str) -> None:
         ...  # the actual work — may raise; the worker retries
 
-    # from a route / hook / wherever
     @router.post("/contact")
     def submit(body: ContactRequest):
         enqueue(send_followup, email=body.email, subject="Hi")
         return {"ok": True}
+
+**Where NOT to put ``@register`` — the ``hooks.py`` trap (#10).**
+parbaked autoloads your project's ``hooks.py`` as the module
+``parbaked_consumer_hooks`` so lifecycle hooks (``on_signup``, etc.)
+fire on the HTTP path. If you also put a ``@register``\\'d function in
+``hooks.py`` and try to enqueue it from an ad-hoc script via
+``import hooks; enqueue(hooks.send_followup, ...)``, the recorded
+dotted path is ``hooks.send_followup`` — but the worker only knows it
+as ``parbaked_consumer_hooks.send_followup``. Pre-v1.4.0a31 the worker
+would mark the row ``failed`` silently. From a31 :func:`enqueue`
+canonicalises the dotted path when it can (proved by matching
+``__code__.co_filename`` against the autoloaded module) and refuses
+unregistered ``hooks.*`` paths up front. The
+cleanest pattern is still to put queue functions in the same module as
+the handler that enqueues them — or, if they belong in ``hooks.py``,
+to enqueue from inside another hook (the in-process registration path
+works fine).
 
 The worker is a single daemon thread started by ``create_app()`` when
 any function has been registered. It polls ``_parbaked_jobs`` (the
@@ -126,6 +143,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -649,6 +667,75 @@ def _dotted_path(fn: Callable[..., Any]) -> str:
     return f"{module}.{qualname}"
 
 
+#: Module name parbaked imports the consumer's ``hooks.py`` under. Mirrors
+#: the ``module_name`` literal in :func:`parbaked.runtime._autoload_consumer_hooks`;
+#: kept here as a module-level constant so :func:`_canonicalise_dotted_path`
+#: doesn't have to reach into the runtime module to know the autoload name.
+_AUTOLOADED_HOOKS_MODULE = "parbaked_consumer_hooks"
+
+
+def _canonicalise_dotted_path(fn: Callable[..., Any]) -> str:
+    """Return the canonical dotted path, fixing up the script-bootstrap trap (#10).
+
+    The trap:
+
+    1. The HTTP path autoloads the consumer's ``hooks.py`` as the module
+       ``parbaked_consumer_hooks`` (see
+       :func:`parbaked.runtime._autoload_consumer_hooks`).
+    2. A user's ad-hoc script then does ``import hooks; enqueue(hooks.fn, ...)``.
+       In the script's process Python imports the same file as a fresh
+       ``hooks`` module, so ``fn.__module__`` is ``hooks`` rather than
+       ``parbaked_consumer_hooks``.
+    3. The naive :func:`_dotted_path` records ``hooks.fn``. The worker
+       autoloads ``parbaked_consumer_hooks`` and never finds ``hooks.fn``
+       in its registry, so the row flips to ``failed`` silently — direct
+       hit on parbaked's "agent-native" positioning.
+
+    The fix: when the raw module name is ``hooks`` AND the autoloaded
+    ``parbaked_consumer_hooks`` module exposes a callable with the same
+    qualname loaded from the same source file, canonicalise the dotted
+    path to ``parbaked_consumer_hooks.<qualname>`` so the worker resolves
+    it from the autoload registry.
+
+    Why not a plain ``is`` identity check: when Python imports the same
+    file under two different module names (here, ``hooks`` and
+    ``parbaked_consumer_hooks``), it compiles the source into TWO distinct
+    function objects with distinct ``__code__`` identities. The robust
+    aliasing test is the underlying source file — both copies share
+    ``__code__.co_filename`` because they were compiled from the same
+    physical file. A name collision between an unrelated module and the
+    consumer's ``hooks.py`` is implausible enough (the qualname AND the
+    source file would have to match), and the alternative is leaving the
+    user with a silent ``failed`` row.
+
+    Per Sam's 2026-05-25 directive: "refuse unknown ``_dotted_path`` at
+    enqueue time AND canonicalise to the autoload module name. Surface the
+    mismatch immediately, don't silently mark ``failed``."
+    """
+    raw = _dotted_path(fn)
+    module_name = getattr(fn, "__module__", None)
+    qualname = getattr(fn, "__qualname__", None)
+    if module_name != "hooks" or not qualname:
+        return raw
+    autoloaded = sys.modules.get(_AUTOLOADED_HOOKS_MODULE)
+    if autoloaded is None:
+        return raw
+    # Walk the qualname (handles nested cases like ``Outer.inner``); only
+    # rewrite when every step resolves AND the leaf shares the same source
+    # file as ``fn`` (proves the two import paths are aliasing the same
+    # ``hooks.py``).
+    candidate: Any = autoloaded
+    for part in qualname.split("."):
+        candidate = getattr(candidate, part, None)
+        if candidate is None:
+            return raw
+    fn_filename = getattr(getattr(fn, "__code__", None), "co_filename", None)
+    cand_filename = getattr(getattr(candidate, "__code__", None), "co_filename", None)
+    if fn_filename is not None and fn_filename == cand_filename:
+        return f"{_AUTOLOADED_HOOKS_MODULE}.{qualname}"
+    return raw
+
+
 #: Attribute name the policy is stashed under on the decorated function.
 #: Underscored prefix so it doesn't collide with caller-defined dunder /
 #: attribute names — the registry is internal and this isn't part of
@@ -915,9 +1002,73 @@ def enqueue(
     Outside ``create_app()`` (e.g. ad-hoc scripts), pass the engine
     explicitly via :func:`enqueue_with_engine` (not yet implemented;
     file an issue if you need it).
+
+    **Script-bootstrap canonicalisation + refusal (#10, v1.4.0a31).**
+    Two complementary guards stop the silent-failed-row family. The
+    trap: an ad-hoc script that does ``import hooks; enqueue(hooks.fn,
+    ...)`` records ``function_ref="hooks.fn"`` because that's what
+    ``fn.__module__`` says — but the worker autoloads the same file as
+    the module ``parbaked_consumer_hooks`` and only knows the function
+    by *that* name, so the row would flip to ``failed`` silently.
+
+    - **Canonicalise**: if ``fn.__module__`` is ``hooks`` and
+      :mod:`parbaked.runtime` has autoloaded the same source file as
+      ``parbaked_consumer_hooks`` (proved by matching
+      ``__code__.co_filename``), the recorded ``function_ref`` is
+      rewritten to ``parbaked_consumer_hooks.<qualname>`` so the worker
+      resolves it from the autoload registry.
+    - **Refuse unregistered ``hooks.*`` paths**: if canonicalisation
+      can't aliases-prove a match (e.g. the script imported ``hooks``
+      before ``create_app`` autoloaded ``parbaked_consumer_hooks``),
+      :func:`enqueue` raises :class:`LookupError` with a message that
+      names the autoload convention so the consumer can fix the import
+      shape immediately. Surfacing the mismatch at the enqueue call
+      site beats letting the row silently flip to ``failed`` later. Per
+      Sam's 2026-05-25 directive: "refuse unknown ``_dotted_path`` at
+      enqueue time AND canonicalise to the autoload module name.
+      Surface the mismatch immediately, don't silently mark ``failed``."
     """
-    path = _dotted_path(fn)
+    # #10: canonicalise before the registry lookup. An ad-hoc script that
+    # does ``import hooks; enqueue(hooks.fn, ...)`` records
+    # ``hooks.fn`` — but the HTTP/worker process autoloads the same file
+    # as ``parbaked_consumer_hooks``, so the worker never finds
+    # ``hooks.fn`` and the row flips to ``failed`` silently. Rewrite to
+    # the canonical autoload name when we can prove (by identity) that
+    # the two import paths are aliasing the same function object.
+    raw_path = _dotted_path(fn)
+    path = _canonicalise_dotted_path(fn)
+    if path != raw_path:
+        logger.debug(
+            "enqueue canonicalised %r -> %r (autoloaded hooks module alias)",
+            raw_path,
+            path,
+        )
     if path not in _REGISTRY:
+        # #10: refuse unknown ``_dotted_path`` at enqueue time. Pre-fix,
+        # the script-bootstrap pattern (``import hooks;
+        # enqueue(hooks.fn, ...)`` from an ad-hoc script that ALSO calls
+        # ``create_app``) silently wrote a row whose ``function_ref`` was
+        # ``hooks.fn``, but the worker only has ``parbaked_consumer_hooks.fn``
+        # in its registry; the row flipped to ``failed`` with no breadcrumb.
+        # Canonicalisation above handles the aliasing case; this guard
+        # catches the *other* shapes (an explicit ``import hooks`` where
+        # autoload hasn't run yet in the same process, a renamed function,
+        # a typo) and surfaces them at the consumer's enqueue call site.
+        # The error message names the autoload convention so an AI agent
+        # reading the trace can fix the import shape immediately.
+        if path.startswith("hooks."):
+            raise LookupError(
+                f"{path!r} is not registered. parbaked autoloads your "
+                f"project's ``hooks.py`` as the module "
+                f"``{_AUTOLOADED_HOOKS_MODULE}``; if you imported the file "
+                f"directly as ``import hooks`` from a script, the dotted "
+                f"path won't match what the worker resolves. Either call "
+                f"enqueue from inside a lifecycle hook (``on_signup``, "
+                f"etc.) where the autoload registers the function under "
+                f"its canonical name, or import the autoloaded module via "
+                f"``from {_AUTOLOADED_HOOKS_MODULE} import ...`` before "
+                f"enqueueing."
+            )
         raise LookupError(
             f"{path!r} is not registered. Decorate the function with "
             "``@parbaked.queue.register`` before calling ``enqueue()`` so "

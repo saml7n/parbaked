@@ -17,9 +17,13 @@ queue logic is testable in isolation from the rest of the kernel.
 
 from __future__ import annotations
 
+import importlib.util
+import sys
+import textwrap
 import threading
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 from sqlmodel import Session, SQLModel, create_engine, select
@@ -1348,3 +1352,210 @@ def test_jobrecord_repr_does_not_truncate_short_args_json() -> None:
     r = repr(record)
     assert '{"k": "v"}' in r
     assert "..." not in r
+
+# --------------------------------------------------------------- #10: script-bootstrap
+
+
+@pytest.fixture
+def _hooks_aliased_modules(tmp_path, monkeypatch) -> Iterator[tuple[Any, Any]]:
+    """Materialise a ``hooks.py`` on disk and import it under BOTH names —
+    ``hooks`` (the script's natural import) and ``parbaked_consumer_hooks``
+    (the runtime's autoload name) — so tests can exercise the
+    canonicalisation path without booting :func:`create_app`.
+
+    The two modules share a single source file so the loaded function
+    objects have matching ``__code__.co_filename`` — which is the
+    aliasing test :func:`_canonicalise_dotted_path` performs.
+    """
+    src = tmp_path / "hooks.py"
+    src.write_text(
+        textwrap.dedent(
+            """
+            from parbaked.queue import register
+
+            @register
+            def send_followup(email: str) -> None:
+                return None
+            """
+        )
+    )
+
+    def _load(module_name: str) -> Any:
+        spec = importlib.util.spec_from_file_location(module_name, src)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+        return module
+
+    # Drop any prior cached copies so the test starts clean.
+    sys.modules.pop("hooks", None)
+    sys.modules.pop("parbaked_consumer_hooks", None)
+    hooks_mod = _load("hooks")
+    autoload_mod = _load("parbaked_consumer_hooks")
+    try:
+        yield hooks_mod, autoload_mod
+    finally:
+        sys.modules.pop("hooks", None)
+        sys.modules.pop("parbaked_consumer_hooks", None)
+
+
+def test_enqueue_canonicalises_hooks_to_autoloaded_module_name(
+    patched_active, engine, _hooks_aliased_modules
+) -> None:
+    """#10: when the script does ``import hooks; enqueue(hooks.fn, ...)``
+    and parbaked has autoloaded the same file as
+    ``parbaked_consumer_hooks``, the recorded ``function_ref`` must be
+    canonicalised to the autoload name so the worker can resolve it.
+
+    Pre-fix, the row was written with ``function_ref="hooks.fn"`` and the
+    worker process (which only autoloads ``parbaked_consumer_hooks``)
+    flipped the row to ``failed`` silently.
+    """
+    hooks_mod, _autoload_mod = _hooks_aliased_modules
+
+    # Sanity check: ``__module__`` reflects the script-style import.
+    assert hooks_mod.send_followup.__module__ == "hooks"
+
+    job = pq.enqueue(hooks_mod.send_followup, email="alice@example.com")
+    assert job.function_ref == "parbaked_consumer_hooks.send_followup"
+
+
+def test_enqueue_refuses_hooks_path_when_no_autoload_alias(
+    patched_active, monkeypatch
+) -> None:
+    """#10: a script that imports ``hooks`` BEFORE ``create_app`` autoloads
+    ``parbaked_consumer_hooks`` will register ``hooks.fn`` only. The
+    naive enqueue would write that path and the worker would never find
+    it. The new refusal raises :class:`LookupError` at the enqueue call
+    site with a message naming the autoload convention.
+
+    No ``parbaked_consumer_hooks`` in ``sys.modules`` → canonicalisation
+    is impossible → the registry check fires and we refuse.
+    """
+    monkeypatch.delitem(sys.modules, "parbaked_consumer_hooks", raising=False)
+
+    # Build a function whose ``__module__`` is literally ``"hooks"`` —
+    # mirrors what ``import hooks`` produces in an ad-hoc script.
+    def send_followup(email: str) -> None:
+        return None
+
+    send_followup.__module__ = "hooks"
+    send_followup.__qualname__ = "send_followup"
+
+    with pytest.raises(LookupError, match=r"parbaked_consumer_hooks"):
+        pq.enqueue(send_followup, email="alice@example.com")
+
+
+def test_enqueue_does_not_canonicalise_unrelated_hooks_module(
+    patched_active, tmp_path, monkeypatch
+) -> None:
+    """A user-facing module that happens to be named ``hooks`` but is NOT
+    the autoloaded ``hooks.py`` (different source file, distinct
+    ``__code__.co_filename``) must NOT be silently rewritten. Aliasing
+    is gated on shared source filename — a name collision alone isn't
+    enough to trigger the rewrite.
+    """
+    # Build ``parbaked_consumer_hooks`` from one source file...
+    autoload_src = tmp_path / "autoload_hooks.py"
+    autoload_src.write_text(
+        textwrap.dedent(
+            """
+            def send_followup(email):
+                return None
+            """
+        )
+    )
+    spec = importlib.util.spec_from_file_location(
+        "parbaked_consumer_hooks", autoload_src
+    )
+    assert spec is not None and spec.loader is not None
+    autoload_mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "parbaked_consumer_hooks", autoload_mod)
+    spec.loader.exec_module(autoload_mod)
+    pq._REGISTRY["parbaked_consumer_hooks.send_followup"] = autoload_mod.send_followup
+
+    # ...and an unrelated ``hooks`` module from a DIFFERENT source file.
+    unrelated_src = tmp_path / "unrelated_hooks.py"
+    unrelated_src.write_text(
+        textwrap.dedent(
+            """
+            def send_followup(email):
+                return None
+            """
+        )
+    )
+    hooks_spec = importlib.util.spec_from_file_location("hooks", unrelated_src)
+    assert hooks_spec is not None and hooks_spec.loader is not None
+    hooks_mod = importlib.util.module_from_spec(hooks_spec)
+    monkeypatch.setitem(sys.modules, "hooks", hooks_mod)
+    hooks_spec.loader.exec_module(hooks_mod)
+    pq._REGISTRY["hooks.send_followup"] = hooks_mod.send_followup
+
+    # Sanity: the two functions are from genuinely-different files.
+    assert (
+        hooks_mod.send_followup.__code__.co_filename
+        != autoload_mod.send_followup.__code__.co_filename
+    )
+
+    job = pq.enqueue(hooks_mod.send_followup, email="alice@example.com")
+    # Filenames differ → no rewrite → the original ``hooks.`` path persists.
+    assert job.function_ref == "hooks.send_followup"
+
+
+def test_in_process_register_then_enqueue_still_works(patched_active, engine) -> None:
+    """Regression guard: the existing in-process pattern (define + register
+    + enqueue in the same module) must keep working unchanged after the
+    canonicalisation + refusal lands. The fix targets the script-
+    bootstrap surface only.
+    """
+
+    @pq.register
+    def send_welcome(user_id: int) -> None:
+        return None
+
+    job = pq.enqueue(send_welcome, user_id=42)
+    assert job.status == "pending"
+    assert job.function_ref.endswith(".send_welcome")
+
+
+def test_worker_resolves_canonicalised_function_ref_end_to_end(
+    engine, _hooks_aliased_modules
+) -> None:
+    """End-to-end: after canonicalisation writes
+    ``parbaked_consumer_hooks.fn`` into the row, the worker (whose
+    registry only carries the autoload-side function) must resolve it
+    and run the function. This is the load-bearing claim of the fix —
+    proving the two halves agree across the on-disk hand-off.
+    """
+    _hooks_mod, autoload_mod = _hooks_aliased_modules
+    ran: list[str] = []
+
+    # Wire the autoload-side function so we can observe it being called.
+    def autoload_target(email: str) -> None:
+        ran.append(email)
+
+    autoload_target.__module__ = "parbaked_consumer_hooks"
+    autoload_target.__qualname__ = "send_followup"
+    autoload_mod.send_followup = autoload_target
+    pq._REGISTRY["parbaked_consumer_hooks.send_followup"] = autoload_target
+
+    with Session(engine) as session:
+        # Simulate what canonicalised enqueue writes.
+        row = JobRecord(
+            function_ref="parbaked_consumer_hooks.send_followup",
+            args_json='{"email": "alice@example.com"}',
+        )
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        job_id = row.id
+
+    clock = FakeClock()
+    worker = JobWorker(engine, clock=clock)
+    assert worker._tick() is True
+
+    with Session(engine) as session:
+        row = session.get(JobRecord, job_id)
+        assert row.status == "done"
+    assert ran == ["alice@example.com"]
