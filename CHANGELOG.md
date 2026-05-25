@@ -43,6 +43,23 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+- **#10 a32 #2F — `enqueue` canonicalisation now uses `os.path.samefile`
+  instead of byte-for-byte string equality on `__code__.co_filename`,
+  so the alias-detection works on case-insensitive filesystems (macOS
+  APFS, Windows NTFS).** PR #859 closed the script-bootstrap silent-
+  failure trap on Linux / case-sensitive filesystems, but TESTER's a31
+  Phase 2F probe found the fix was a silent no-op on the platforms
+  parbaked's vibe-coding userbase actually runs on: when one import
+  statement reaches the file via a mixed-case `sys.path` entry and
+  another via a lowercased `os.getcwd()`, the two `co_filename`
+  strings disagreed by case alone and the alias was missed —
+  re-opening the very `failed`-row trap PR #859 was supposed to close.
+  `os.path.samefile` compares `(st_dev, st_ino)`, immune to APFS /
+  NTFS case-folding. Empirical: `Path.resolve()` was NOT sufficient on
+  APFS (TESTER subagent verified). Fallback to legacy string equality
+  on `OSError` / `FileNotFoundError` preserves cross-platform behaviour
+  if `samefile` can't `stat` either side (rare).
+
 ## [1.4.0a31] — 2026-05-25
 
 Thirty-first alpha — 7 PRs landing the consolidated a30-scope bundle that overran into a31 + TESTER's a30 FULL-SUITE sibling-probe findings + Sam's 8th-item concurrent-migrate envelope. Closes the v1.4.0 stable-cut path conditional on TESTER's a31 FULL-SUITE going clean.
