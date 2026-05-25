@@ -15,6 +15,17 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+### Fixed
+
+## [1.4.0a30] — 2026-05-25
+
+Thirtieth alpha — pipelined backlog clear.
+
+- **#819 MED** — reset-password + email-change JWT `fp` claim is now HMAC-SHA256 of the bcrypt salt prefix keyed by `approval_token_secret`, instead of the raw substring. Salt prefix no longer recoverable from the public token; cross-token tracking primitive closed. TESTER LGTM with full Devin-grade empirical bench (patched wheel, 1894 tests pass, opacity + replay-defence + cross-app + constant-time-compare all verified).
+- **#818** — verified empirically closed by a29's #842 (recursive password redaction). `POST /auth/signup` with a planted password in a non-password field returns the input dict with `password: <redacted>`.
+
+### Security
+
 - **#819 MED — `fp` JWT claim is now HMAC of the bcrypt salt prefix
   rather than the raw substring.** Pre-fix, `create_password_reset_token`
   and `create_email_change_token` embedded
