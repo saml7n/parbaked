@@ -36,6 +36,7 @@ from parbaked.migrations._runner import (
     LATEST_VERSION,
     MigrationStateCorrupt,
     apply_migrations,
+    current_version,
 )
 
 # Index in the list = migration version number.
@@ -126,4 +127,10 @@ from parbaked.migrations._runner import (
 # updated :class:`User` model.
 MIGRATIONS = [_001, _002, _003, _004, _005, _006, _007, _008, _009, _010, _011]
 
-__all__ = ["MIGRATIONS", "LATEST_VERSION", "MigrationStateCorrupt", "apply_migrations"]
+__all__ = [
+    "MIGRATIONS",
+    "LATEST_VERSION",
+    "MigrationStateCorrupt",
+    "apply_migrations",
+    "current_version",
+]

@@ -226,37 +226,58 @@ def test_multistage_dockerfile_uses_uv_image_and_lockfile(tmp_path: Path) -> Non
 # -------------------- #803: generated Dockerfile runs as non-root ----------
 
 
-def test_generated_dockerfile_has_user_step(tmp_path: Path) -> None:
-    """#803 SECURITY/MED: the generated single-stage Dockerfile MUST end
-    with a ``USER parbaked`` step so the runtime container does not run
-    as root. The uv base image defaults to uid 0 — without an explicit
-    USER switch, every parbaked deploy ran with elevated privileges and
-    a container-level RCE would land in a root shell."""
+def test_generated_dockerfile_drops_to_uid_1000_at_runtime(tmp_path: Path) -> None:
+    """#803 SECURITY/MED + #851 STABLE-BLOCKER: the generated
+    single-stage Dockerfile MUST drop privileges to uid 1000 before
+    CMD runs.
+
+    Pre-#851 this was done via an image-level ``USER parbaked``
+    directive — but that switch happened at build time, and Fly's
+    runtime volume mount at ``/data`` shadowed the build-time chown,
+    leaving the volume root-owned and uid 1000 unable to write.
+
+    Post-#851 the privilege drop happens at runtime via an entrypoint
+    shim that ``chown -R``s ``/data`` *after* the mount, then
+    ``exec gosu parbaked …``. #803's security goal (no root inside
+    request handling) is preserved either way; this test pins that
+    however the drop happens, it MUST happen before CMD."""
     cfg = ParbakedConfig(app_name="testapp")
     dockerfile, _ = generate(tmp_path / "build", cfg)
     body = dockerfile.read_text()
-    assert "USER parbaked" in body, (
-        f"USER parbaked missing from generated Dockerfile:\n{body}"
+    # Either a ``USER parbaked`` directive or a gosu-based runtime drop
+    # in the entrypoint. Both forms satisfy #803 — but pin that ONE
+    # form is present so a future refactor doesn't silently delete
+    # both.
+    drops_at_build = "USER parbaked" in body
+    drops_at_runtime = (
+        "gosu parbaked" in body and "/usr/local/bin/parbaked-entrypoint" in body
     )
-    # USER must come BEFORE the CMD line — otherwise the switch never
-    # applies to the running process.
-    user_idx = body.index("USER parbaked")
-    cmd_idx = body.index("CMD ")
-    assert user_idx < cmd_idx, (
-        "USER parbaked must precede CMD so the runtime drops privileges"
+    assert drops_at_build or drops_at_runtime, (
+        f"Dockerfile drops privileges via neither USER parbaked nor "
+        f"gosu — every parbaked container would run as root.\n\n{body}"
+    )
+    # Pin the post-#851 runtime-drop pattern specifically, since image
+    # build-time USER caused the prod regression on pre-existing fly
+    # volumes. If a future refactor wants to go back to USER parbaked,
+    # delete this assertion AND re-test against a pre-populated volume.
+    assert drops_at_runtime, (
+        f"Expected post-#851 entrypoint-shim privilege drop "
+        f"(gosu + /usr/local/bin/parbaked-entrypoint). Image-level "
+        f"``USER parbaked`` breaks pre-existing fly volumes (see "
+        f"#851). Found:\n\n{body}"
     )
 
 
 def test_generated_dockerfile_creates_non_root_user(tmp_path: Path) -> None:
     """#803 SECURITY/MED: the generated Dockerfile MUST create the
-    ``parbaked`` user (uid 1000) before the ``USER parbaked`` switch.
-    Without a ``useradd``/``adduser`` step the USER directive would fail
-    at build time on the Debian-based uv base image (no such user)."""
+    ``parbaked`` user (uid 1000) before any privilege drop. Post-#851
+    the drop happens at runtime via gosu, so ``useradd`` must precede
+    the entrypoint-shim RUN."""
     cfg = ParbakedConfig(app_name="testapp")
     dockerfile, _ = generate(tmp_path / "build", cfg)
     body = dockerfile.read_text()
     assert "useradd" in body, (
-        f"useradd missing — USER parbaked would fail without an "
+        f"useradd missing — gosu parbaked would fail without an "
         f"existing user:\n{body}"
     )
     # Pin the uid so the volume-mounted /data path has stable ownership
@@ -264,11 +285,12 @@ def test_generated_dockerfile_creates_non_root_user(tmp_path: Path) -> None:
     assert "-u 1000" in body, (
         "uid 1000 must be pinned so fly volume ownership is stable"
     )
-    # useradd MUST come before the USER switch — order matters in Docker.
+    # useradd MUST come before the entrypoint-shim RUN that references
+    # parbaked via gosu — order matters in Docker.
     useradd_idx = body.index("useradd")
-    user_idx = body.index("USER parbaked")
-    assert useradd_idx < user_idx, (
-        "useradd must precede USER parbaked"
+    entrypoint_idx = body.index("parbaked-entrypoint")
+    assert useradd_idx < entrypoint_idx, (
+        "useradd must precede the parbaked-entrypoint RUN"
     )
 
 
@@ -293,11 +315,12 @@ def test_generated_dockerfile_chowns_workdir(tmp_path: Path) -> None:
     assert "/data" in body
 
 
-def test_multistage_dockerfile_has_user_step() -> None:
-    """#803 SECURITY/MED companion to the single-stage test: the
-    multistage (frontend) Dockerfile runtime stage MUST drop to
-    ``USER parbaked`` before CMD, and create the user + chown the
-    workdir first. Same uv base image, same root-by-default footgun."""
+def test_multistage_dockerfile_drops_to_uid_1000_at_runtime() -> None:
+    """#803 SECURITY/MED + #851 STABLE-BLOCKER companion to the
+    single-stage test: the multistage (frontend) Dockerfile runtime
+    stage MUST drop to uid 1000 via the same entrypoint-shim pattern
+    so the frontend deploy path doesn't regress the #851 fix on
+    pre-existing fly volumes."""
     from parbaked.cli.deploy_gen import _render_multistage_dockerfile
     from parbaked.config import FrontendConfig
 
@@ -310,9 +333,6 @@ def test_multistage_dockerfile_has_user_step() -> None:
         ),
     )
     body = _render_multistage_dockerfile(cfg)
-    assert "USER parbaked" in body, (
-        f"USER parbaked missing from multistage Dockerfile:\n{body}"
-    )
     assert "useradd" in body, (
         "useradd missing from multistage runtime stage"
     )
@@ -322,14 +342,153 @@ def test_multistage_dockerfile_has_user_step() -> None:
     assert "chown" in body and "parbaked:parbaked" in body, (
         "multistage runtime stage must chown workdir to parbaked"
     )
-    # Order: useradd → chown → USER → CMD. The frontend COPY --from
-    # must also land under parbaked ownership.
-    useradd_idx = body.index("useradd")
-    user_idx = body.index("USER parbaked")
-    cmd_idx = body.index("CMD ")
-    assert useradd_idx < user_idx < cmd_idx, (
-        f"useradd → USER → CMD ordering broken:\n{body}"
+    # Post-#851: privilege drop via gosu at runtime, not USER at
+    # build time. Same reasoning as the single-stage test.
+    assert "gosu parbaked" in body and "parbaked-entrypoint" in body, (
+        f"multistage Dockerfile missing entrypoint-shim privilege "
+        f"drop (#851):\n{body}"
     )
+    # Order: useradd → chown → entrypoint script → CMD. Frontend
+    # COPY --from must also land under parbaked ownership.
+    useradd_idx = body.index("useradd")
+    entrypoint_idx = body.index("parbaked-entrypoint")
+    cmd_idx = body.index("CMD [")
+    assert useradd_idx < entrypoint_idx < cmd_idx, (
+        f"useradd → entrypoint → CMD ordering broken:\n{body}"
+    )
+
+
+# -------------------- #851: entrypoint chowns /data at RUNTIME ------------
+#
+# Pre-fix, the Dockerfile chowned /data at BUILD time and switched to
+# ``USER parbaked`` before CMD. Fly's runtime volume mount at /data
+# then shadowed the build-time chown, so any pre-existing volume kept
+# its prior root ownership and uid 1000 couldn't write to it. SQLite
+# raised ``attempt to write a readonly database`` on every state-
+# changing request, breaking fairshare2 on the a27→a28 upgrade path.
+#
+# These tests pin the post-fix shape: an entrypoint shim that chowns
+# /data AT RUNTIME and exec's gosu parbaked, so the privilege drop
+# happens after the mount lands.
+
+
+def test_generated_dockerfile_installs_gosu(tmp_path: Path) -> None:
+    """The runtime entrypoint exec's ``gosu parbaked …``. Without
+    ``apt-get install gosu`` the entrypoint fails with ``command not
+    found`` on the first boot. This is the immediate regression-guard
+    against a future revert that strips the apt-get install line."""
+    cfg = ParbakedConfig(app_name="testapp")
+    dockerfile, _ = generate(tmp_path / "build", cfg)
+    body = dockerfile.read_text()
+    assert "gosu" in body, (
+        f"gosu missing — entrypoint shim cannot drop privileges:\n{body}"
+    )
+    assert "apt-get install" in body and "gosu" in body, (
+        "gosu must be installed via apt-get so the entrypoint can exec it"
+    )
+
+
+def test_generated_dockerfile_entrypoint_chowns_data_at_runtime(
+    tmp_path: Path,
+) -> None:
+    """The entrypoint shim MUST chown /data at runtime, after the
+    Fly volume mounts. Build-time chown is shadowed by the runtime
+    mount — that's the #851 root cause."""
+    cfg = ParbakedConfig(app_name="testapp")
+    dockerfile, _ = generate(tmp_path / "build", cfg)
+    body = dockerfile.read_text()
+    # The entrypoint script body lives inline (printf) so we assert on
+    # the literal string the printf produces.
+    assert "chown -R parbaked:parbaked /data" in body, (
+        f"entrypoint missing runtime chown of /data:\n{body}"
+    )
+    # The chown must live inside the entrypoint script, not at the
+    # top-level Dockerfile (where it'd be shadowed by the mount).
+    # Pin the entrypoint-script path so the chown is hooked into
+    # docker-run's first action.
+    assert "/usr/local/bin/parbaked-entrypoint" in body, (
+        "entrypoint shim path missing — chown will not run after mount"
+    )
+    assert "ENTRYPOINT" in body and "parbaked-entrypoint" in body, (
+        "Dockerfile must wire the entrypoint shim via ENTRYPOINT"
+    )
+
+
+def test_generated_dockerfile_entrypoint_exec_gosu_parbaked(
+    tmp_path: Path,
+) -> None:
+    """The entrypoint MUST drop privileges via ``exec gosu parbaked``
+    so the request-handling uvicorn process runs as uid 1000, not
+    root. ``exec`` (not bare ``gosu``) is required so signals
+    (SIGTERM on fly scale-down) reach uvicorn cleanly."""
+    cfg = ParbakedConfig(app_name="testapp")
+    dockerfile, _ = generate(tmp_path / "build", cfg)
+    body = dockerfile.read_text()
+    assert "exec gosu parbaked" in body, (
+        f"entrypoint missing ``exec gosu parbaked`` — uvicorn would "
+        f"run as root or signals would not propagate:\n{body}"
+    )
+
+
+def test_generated_dockerfile_no_image_level_user_directive(
+    tmp_path: Path,
+) -> None:
+    """Image-level ``USER parbaked`` is what caused #851: it ran the
+    container's main process as uid 1000 from boot, before the
+    entrypoint could chown the mounted /data. The post-fix shape
+    keeps the container as root until the entrypoint drops via gosu.
+
+    This is a tight invariant — if a future change re-adds
+    ``USER parbaked``, fairshare2-shaped deployments break again.
+    Delete this test only after replacing the entrypoint-shim with
+    a different runtime-chown mechanism."""
+    import re
+
+    cfg = ParbakedConfig(app_name="testapp")
+    dockerfile, _ = generate(tmp_path / "build", cfg)
+    body = dockerfile.read_text()
+    # Match the directive form, not text mentions in comments — the
+    # comment block explains WHY USER parbaked was removed, so a naive
+    # ``"USER parbaked" not in body`` false-fires on that. The Docker
+    # directive begins at column 0.
+    directives = re.findall(r"^USER parbaked\b", body, flags=re.MULTILINE)
+    assert not directives, (
+        f"USER parbaked directive re-introduced — this is the #851 "
+        f"regression trigger. Use the entrypoint-shim drop instead:"
+        f"\n{body}"
+    )
+
+
+def test_multistage_dockerfile_runtime_chown_pattern() -> None:
+    """Mirror of the #851 single-stage tests for the multistage
+    (frontend) deploy path. Frontend deploys must use the same
+    entrypoint-shim pattern — fly volumes apply to both."""
+    from parbaked.cli.deploy_gen import _render_multistage_dockerfile
+    from parbaked.config import FrontendConfig
+
+    cfg = ParbakedConfig(
+        app_name="testapp",
+        frontend=FrontendConfig(
+            source_dir="web",
+            build_command="npm ci && npm run build",
+            dist_subpath="dist",
+        ),
+    )
+    body = _render_multistage_dockerfile(cfg)
+    assert "gosu" in body, "multistage missing gosu install"
+    assert "chown -R parbaked:parbaked /data" in body, (
+        "multistage entrypoint missing runtime /data chown"
+    )
+    assert "exec gosu parbaked" in body, (
+        "multistage entrypoint missing exec gosu parbaked"
+    )
+    import re
+
+    assert not re.findall(r"^USER parbaked\b", body, flags=re.MULTILINE), (
+        "multistage re-introduced USER parbaked directive — "
+        "#851 regression trigger"
+    )
+    assert "ENTRYPOINT" in body and "parbaked-entrypoint" in body
 
 
 def test_multistage_dockerfile_passes_no_proxy_headers() -> None:

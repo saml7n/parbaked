@@ -98,14 +98,24 @@ WORKDIR /app
 COPY pyproject.toml uv.lock* ./
 RUN uv sync --frozen --no-cache
 
-# #803 SECURITY/MED: create a non-root user (uid 1000) and switch to it
-# before CMD. The uv base image defaults to uid 0 (root), so without
-# this every parbaked container ran with elevated privileges — defence
-# in depth against a runtime RCE (a container break-out would land as
-# root). ``useradd -u 1000`` pins the uid so the fly volume mounted at
-# ``/data`` (see fly.toml ``[[mounts]]``) is writable by the runtime
-# user once parbaked chowns it at startup.
+# #803 SECURITY/MED + #851 STABLE-BLOCKER (a29): create a non-root
+# user (uid 1000) AND install gosu so a runtime entrypoint can drop
+# privileges *after* the persistent volume is mounted.
+#
+# Pre-#851: ``USER parbaked`` was set at image-build time and the
+# build-time chown succeeded against the image's empty /data — but
+# Fly mounts the persistent volume at RUNTIME, shadowing the
+# build-time chown. Pre-existing volumes kept their prior root
+# ownership and uid 1000 couldn't write to them.
+#
+# Post-fix: stay as root through ENTRYPOINT, chown /data at runtime
+# after the mount, then exec gosu parbaked. #803's security goal
+# (no root inside the request handler) is preserved because the
+# CMD still runs as uid 1000.
 RUN useradd -u 1000 -ms /bin/bash parbaked \\
+    && apt-get update \\
+    && apt-get install -y --no-install-recommends gosu \\
+    && rm -rf /var/lib/apt/lists/* \\
     && mkdir -p /data \\
     && chown -R parbaked:parbaked /app /data
 
@@ -116,7 +126,22 @@ COPY --chown=parbaked:parbaked . .
 # at ``/`` (see parbaked.runtime).
 COPY --from=frontend --chown=parbaked:parbaked /build/{f.dist_subpath} ./{f.source_dir}/{f.dist_subpath}
 
-USER parbaked
+# Re-assert /app ownership after COPY — see single-stage Dockerfile
+# comment. /data is intentionally left for the entrypoint to chown
+# at runtime so the fix is idempotent across re-deploys.
+RUN chown -R parbaked:parbaked /app
+
+# Entrypoint shim (#851): root → chown /data → exec gosu parbaked.
+RUN printf '%s\\n' \\
+        '#!/bin/sh' \\
+        'set -e' \\
+        'chown -R parbaked:parbaked /data 2>/dev/null || true' \\
+        'exec gosu parbaked "$@"' \\
+    > /usr/local/bin/parbaked-entrypoint \\
+    && chmod +x /usr/local/bin/parbaked-entrypoint
+
+# NOTE: no ``USER parbaked`` here — the entrypoint above drops to
+# parbaked via gosu at runtime instead. #851 root cause.
 
 ENV PORT=8000
 EXPOSE 8000
@@ -127,6 +152,7 @@ EXPOSE 8000
 # inside parbaked (``trust_proxy_headers``) rather than letting uvicorn
 # pre-mutate ``request.client.host`` — uvicorn's loopback-peer default
 # otherwise lets a request-supplied XFF buy a fresh rate-limit bucket.
+ENTRYPOINT ["/usr/local/bin/parbaked-entrypoint"]
 CMD [".venv/bin/uvicorn", "parbaked.runtime:create_app", "--factory", "--no-proxy-headers", "--host", "0.0.0.0", "--port", "8000"]
 """
 
