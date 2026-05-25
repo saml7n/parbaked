@@ -11,6 +11,31 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Added
 
+### Changed
+
+### Security
+
+### Fixed
+
+## [1.4.0a31] — 2026-05-25
+
+Thirty-first alpha — 7 PRs landing the consolidated a30-scope bundle that overran into a31 + TESTER's a30 FULL-SUITE sibling-probe findings + Sam's 8th-item concurrent-migrate envelope. Closes the v1.4.0 stable-cut path conditional on TESTER's a31 FULL-SUITE going clean.
+
+- **#10 HIGH** — `parbaked.queue.enqueue` refuses + canonicalises unresolvable `function_ref`s up-front (script-bootstrap `import hooks; enqueue(hooks.fn, ...)` no longer silently loses work at worker pickup).
+- **#9 MED** — `parbaked init` wizard persists `fly_app_name` immediately after `fly apps create` succeeds; orphaned-paid-fly-app footgun closed.
+- **#15 MED** — MCP `tool_add_route` accepts FastAPI-style path-param segments (`/pin/{id}`); CRUD agent flows no longer break out of the MCP path.
+- **#11 MED** — `--json` CLI commands return RC=1 on `{"ok": false}` envelope; sweep across 17 commands, 3 fixed (`jobs retry/cancel/purge`), 13 pinned via regression tests.
+- **#12 STRUCTURAL** — `MigrationStateCorrupt` now covers NULL + non-int `version` shapes via single `isinstance` guard (per [[feedback-structural-over-spot-fix]]).
+- **Concurrent-migrate IntegrityError** — `apply_migrations` catches race-symptom `(IntegrityError, OperationalError)` and surfaces the standard friendly envelope; non-race errors pass through unmodified.
+- **#842-scalar SECURITY** — walker scrubs `password=VALUE` patterns inside scalar string `input` echoes (content-type-mismatch leak closed, 4 negative regex cases pinned).
+- **#819 verified-bundled** — HMAC fingerprint already shipped in a30, no delta.
+- **LOWs bundle**: WATCH-2A-1 (verbose RC pin), WATCH-2C-1 (envelope canon), #4 (hooks-import envelope at CLI), #3a (HMAC algo-tag validation), 4B-LOW1 (`/healthz` alias), 4B-LOW2 (banner route count).
+- **AGENTS.md interim-guidance block** — #13/#14 v1.4.1 workarounds documented (verify_admin_session_token + absolute imports).
+
+After this lands, TESTER fires FULL 11-phase suite + sibling-probe matrix (incl. N×M concurrent-migrate stress probe). If clean → Sam-approved cut → tag v1.4.0.
+
+### Added
+
 - **AGENTS.md interim-guidance block for v1.4.0 → v1.4.1
   workarounds.** New "Interim guidance — workarounds until v1.4.1"
   subsection under "Wiring a route" documents the two agent-DX
