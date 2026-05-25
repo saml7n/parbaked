@@ -203,7 +203,11 @@ def tool_admin_bearer(ttl_hours: int = 12) -> dict[str, Any]:
     from parbaked.mcp import server as _srv
 
     if not _srv._in_parbaked_project():
-        return {"ok": False, "error": "not in a parbaked project (no parbaked.toml)"}
+        # WATCH-2C-1 (a31 LOWs) — route through the canonical post-#550
+        # outside-project envelope helper so every MCP tool emits the
+        # byte-identical "No parbaked.toml found. Run `parbaked <cmd>` at
+        # your project root." string instead of the legacy inline copy.
+        return _srv._outside_project("admin bearer")
 
     from parbaked.auth.tokens import create_admin_session_token
     from parbaked.cli._db import load_config

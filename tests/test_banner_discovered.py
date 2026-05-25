@@ -206,3 +206,99 @@ def test_banner_box_stays_rectangular_with_discovered_block(
         f"banner box is jagged with Discovered: block: {widths=}\n"
         + "\n".join(box)
     )
+
+
+def test_banner_routes_breakdown_accounts_for_flat_files(
+    tmp_path: Path, capsys
+) -> None:
+    """4B-LOW2 (a31 LOWs) — when both subdir files
+    (``routes/api/x.py``) and flat files (``routes/pin.py``) are
+    mounted, the displayed total and the per-bucket breakdown must
+    agree. Pre-fix, the banner filtered ``""`` (flat) out of the
+    breakdown so the count and the listed parts disagreed: banner
+    said ``"4 (/api × 3)"`` while ``/pin`` was actually mounted but
+    invisible to anyone scanning the boot output. Closes that gap by
+    surfacing the flat bucket as ``/ × N`` when it co-exists with
+    non-root buckets."""
+    api_dir = tmp_path / "routes" / "api"
+    api_dir.mkdir(parents=True)
+    for name in ("users", "links", "items"):
+        (api_dir / f"{name}.py").write_text(textwrap.dedent("""
+            from fastapi import APIRouter
+            router = APIRouter()
+
+            @router.get("")
+            def handler():
+                return []
+        """))
+    # Flat file directly under routes/ — the bucket pre-fix dropped.
+    (tmp_path / "routes" / "pin.py").write_text(textwrap.dedent("""
+        from fastapi import APIRouter
+        router = APIRouter()
+
+        @router.get("")
+        def pin():
+            return {"ok": True}
+    """))
+    _build(tmp_path)
+    out = capsys.readouterr().out
+    assert "Discovered:" in out
+    # Total reads as 4.
+    assert "4" in out
+    # Both bucket shapes must surface so the count + breakdown agree.
+    assert "/api" in out
+    # The fix renders the flat-bucket as ``/`` in the parts list. The
+    # presence of "/" alongside "/api × 3" is the load-bearing
+    # assertion — pre-fix, the breakdown was just "(/api × 3)" with
+    # ``/pin`` silently absent. Match strictly on the banner-box's
+    # routes row (the ``║`` border tokens are unique to the banner;
+    # log lines have no border).
+    routes_line = next(
+        line for line in out.splitlines()
+        if line.startswith("║") and "routes" in line and "(" in line
+    )
+    # ``/ × 1`` (with spaces) is the documented shape. Don't pin the
+    # exact unicode multiplication sign in case it ever switches —
+    # match on the "/ ×" sub-token only.
+    assert "/ ×" in routes_line, (
+        f"flat-bucket missing from breakdown: {routes_line!r}"
+    )
+
+
+def test_banner_routes_breakdown_all_flat_still_compact(
+    tmp_path: Path, capsys
+) -> None:
+    """Sanity — the 4B-LOW2 fix preserves the original suppression
+    when ALL routes are flat (``routes/index.py`` +
+    ``routes/dashboard.py``). The original comment in the banner
+    builder calls out that ``"5 (/ × 5)"`` is noise and should stay
+    suppressed; pin that intention so a future refactor doesn't
+    over-correct."""
+    routes_dir = tmp_path / "routes"
+    routes_dir.mkdir()
+    # Use non-``index`` filenames so the flat-bucket prefix isn't ``""``
+    # (FastAPI rejects prefix=""+path="" at mount time). Both files
+    # still bucket under ``""`` in the breakdown — that's what the
+    # all-flat case looks like in practice.
+    for name in ("dashboard", "settings"):
+        (routes_dir / f"{name}.py").write_text(textwrap.dedent("""
+            from fastapi import APIRouter
+            router = APIRouter()
+
+            @router.get("")
+            def handler():
+                return {}
+        """))
+    _build(tmp_path)
+    out = capsys.readouterr().out
+    # Count appears.
+    assert "Discovered:" in out
+    routes_line = next(
+        line for line in out.splitlines()
+        if line.startswith("║") and "routes" in line
+    )
+    # All-flat case suppresses the breakdown — no parentheses on the
+    # routes line.
+    assert "(" not in routes_line, (
+        f"all-flat case should stay compact (no breakdown), got: {routes_line!r}"
+    )

@@ -594,8 +594,20 @@ class Parbaked:
         # the deployment as unhealthy. ``include_in_schema=False`` because
         # the endpoint isn't part of the public API contract; uptime
         # probes hit a known path, not an OpenAPI doc.
+        # 4B-LOW1 (a31 LOWs) — ``/healthz`` is the Kubernetes /
+        # cloud-native idiomatic spelling, hit by every k8s probe and
+        # most "is it up?" uptime configs. Pre-fix it fell through the
+        # SPA-mount fallback and returned ``index.html`` (HTML, 200),
+        # so a JSON-consuming liveness probe got a stable 200 from a
+        # dead-DB deployment. Mount as an alias route on the same
+        # handler so both spellings return byte-identical JSON.
         @app.api_route(
             "/health",
+            methods=["GET", "HEAD"],
+            include_in_schema=False,
+        )
+        @app.api_route(
+            "/healthz",
             methods=["GET", "HEAD"],
             include_in_schema=False,
         )
@@ -967,8 +979,20 @@ class Parbaked:
             non_root = sorted(
                 (k, v) for k, v in route_breakdown.items() if k
             )
+            root_count = route_breakdown.get("", 0)
             if non_root:
                 parts = [f"/{name} × {count}" for name, count in non_root]
+                # 4B-LOW2 (a31 LOWs) — when both flat (``routes/pin.py``)
+                # and subdir (``routes/api/*.py``) files are mounted, the
+                # flat bucket was silently dropped from the breakdown so
+                # the displayed count and the listed parts disagreed
+                # (banner said "4 (/api × 3)" instead of "4 (/api × 3,
+                # / × 1)" and ``/pin`` looked unmounted). Include the
+                # flat bucket explicitly when it co-exists with non-root
+                # buckets — the all-flat case still suppresses (the
+                # original "/ × N" noise we wanted to avoid).
+                if root_count:
+                    parts.append(f"/ × {root_count}")
                 rows.append(
                     f"  {'routes':<{label_width}}{route_total} ({', '.join(parts)})"
                 )

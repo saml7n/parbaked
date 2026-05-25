@@ -89,6 +89,8 @@ class WebhookConfig:
 
 def _parse_signature_header(
     header_value: str,
+    *,
+    expected_algorithm: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Parse a webhook signature header into ``(signature_hex, timestamp)``.
 
@@ -104,6 +106,16 @@ def _parse_signature_header(
     Returns ``(None, None)`` on a malformed header so the caller's
     ``False`` path stays the same as a wrong-signature reject — we don't
     raise here because the decorator translates both to 401.
+
+    ``expected_algorithm`` enables algo-tag validation (#3a, a31 LOWs):
+    pre-fix this helper only validated the hex on the RHS of
+    ``algo=<hex>`` against the configured digestmod, so a sender shipping
+    ``md5=<sha256_hex>`` would silently validate as sha256. When
+    ``expected_algorithm`` is supplied, named-algo headers (GitHub style,
+    Stripe-style ``sha256=``) whose tag name doesn't match are rejected
+    here. The bare-hex path (case 3) intentionally stays permissive
+    because there's no tag to validate against. Stripe-style ``v1=`` is
+    treated as an alias for ``sha256`` (Stripe's documented binding).
     """
     if not header_value:
         return None, None
@@ -123,12 +135,31 @@ def _parse_signature_header(
             if key == "t" and ts is None:
                 ts = val
             elif key in ("v1", "sha256") and sig is None:
+                # Stripe ``v1=`` is sha256-bound by spec; treat as an
+                # alias so the algo-tag check below stays consistent.
+                if expected_algorithm is not None:
+                    tag_algo = "sha256" if key == "v1" else key
+                    if tag_algo.lower() != expected_algorithm.lower():
+                        # Tag-name mismatch — refuse to fall through to a
+                        # blind hex-only compare under the wrong digestmod.
+                        return None, ts
                 sig = val
         return sig, ts
     # GitHub-style ``algo=hex`` (also handles ``sha1=hex``).
     if "=" in value:
-        _, _, sig = value.partition("=")
-        return sig.strip() or None, None
+        algo_tag, _, sig = value.partition("=")
+        algo_tag = algo_tag.strip()
+        sig = sig.strip()
+        if (
+            expected_algorithm is not None
+            and algo_tag
+            and algo_tag.lower() != expected_algorithm.lower()
+        ):
+            # Named algo with the wrong name (e.g. ``md5=<sha256_hex>``
+            # against a sha256-configured decorator): reject rather
+            # than discard the tag and trust the hex blind.
+            return None, None
+        return sig or None, None
     # Bare hex.
     return value, None
 
@@ -183,7 +214,9 @@ def verify_hmac(
             f"unsupported HMAC algorithm: {algorithm!r}"
         ) from exc
 
-    sig_hex, inline_ts = _parse_signature_header(signature_header_value)
+    sig_hex, inline_ts = _parse_signature_header(
+        signature_header_value, expected_algorithm=algorithm
+    )
     if sig_hex is None:
         return False
 

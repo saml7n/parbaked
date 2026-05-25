@@ -394,3 +394,68 @@ def test_webhook_top_level_reexport() -> None:
     assert "verify_hmac" in parbaked.__all__
     assert parbaked.webhook is webhook
     assert parbaked.verify_hmac is verify_hmac
+
+
+# ---- #3a (a31 LOWs): algo-tag validation in named-algo headers ----
+
+
+def test_verify_hmac_rejects_wrong_algo_tag_with_right_hex() -> None:
+    """#3a (a31 LOWs) — a header like ``md5=<sha256_hex>`` must NOT
+    validate under a sha256-configured decorator. Pre-fix,
+    ``_parse_signature_header`` did ``value.partition("=")`` and only
+    validated the RHS hex against the configured digestmod; the algo
+    name was discarded, so a sender shipping a sha256 digest tagged
+    ``md5=`` would be accepted as if the decorator's expected sha256
+    matched. The fix validates the algo-tag name when present."""
+    body = b"hello"
+    digest = hmac.new(b"k", body, hashlib.sha256).hexdigest()
+    # Right hex (sha256), wrong tag name.
+    sig = f"md5={digest}"
+    assert verify_hmac(body, sig, "k", algorithm="sha256") is False
+
+
+def test_verify_hmac_accepts_bare_hex_with_no_algo_tag() -> None:
+    """The docstring tolerates bare-hex (some providers ship the
+    signature without a prefix). The #3a fix MUST NOT regress that
+    path — when there's no ``algo=`` prefix there's nothing to
+    validate against, so the hex-only compare stays the source of
+    truth."""
+    body = b"twilio-style"
+    digest = hmac.new(b"k", body, hashlib.sha256).hexdigest()
+    # Bare hex — no algo= prefix.
+    assert verify_hmac(body, digest, "k", algorithm="sha256") is True
+
+
+def test_verify_hmac_accepts_matching_algo_tag() -> None:
+    """Sanity: a correctly-tagged ``sha256=<sha256_hex>`` still
+    validates. Would catch a regression where the algo-tag check fired
+    on the happy path."""
+    body = b"happy"
+    digest = hmac.new(b"k", body, hashlib.sha256).hexdigest()
+    sig = f"sha256={digest}"
+    assert verify_hmac(body, sig, "k", algorithm="sha256") is True
+
+
+def test_verify_hmac_stripe_rejects_wrong_named_algo() -> None:
+    """Stripe-style headers can carry ``sha256=<hex>`` as a key (the
+    bare ``sha256`` alternate alongside ``v1``). If the sender mis-
+    labels the algo (``md5=<sha256_hex>``), the algo-tag validation
+    in the comma-list branch must also reject."""
+    body = b"stripe-ish"
+    ts = str(int(time.time()))
+    digest = hmac.new(b"k", f"{ts}.".encode() + body, hashlib.sha256).hexdigest()
+    # Use a wrong key name — must not be picked up as a valid sig.
+    sig = f"t={ts},md5={digest}"
+    assert verify_hmac(body, sig, "k", algorithm="sha256") is False
+
+
+def test_verify_hmac_stripe_v1_still_treated_as_sha256() -> None:
+    """Stripe documents ``v1=`` as their sha256-bound signature key.
+    The #3a fix preserves the alias — ``v1=<sha256_hex>`` against a
+    sha256-configured decorator must keep validating, otherwise we'd
+    break the Stripe wire format the existing tests already pin."""
+    body = b"stripe"
+    ts = str(int(time.time()))
+    digest = hmac.new(b"k", f"{ts}.".encode() + body, hashlib.sha256).hexdigest()
+    sig = f"t={ts},v1={digest}"
+    assert verify_hmac(body, sig, "k", algorithm="sha256") is True

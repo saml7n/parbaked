@@ -641,6 +641,61 @@ def test_current_version_rejects_negative_version(tmp_path: Path) -> None:
         _current_version(session)
 
 
+def test_current_version_rejects_null_version(tmp_path: Path) -> None:
+    """#12 (a31 LOWs) — 8th corruption shape in the #807 / #850 family.
+    A hand-edit (``UPDATE _parbaked_schema_version SET version=NULL``)
+    or a half-applied driver-side migration can leave the column NULL.
+    Pre-fix, the ``version < 0 or version > latest`` check raised a raw
+    ``TypeError: '<' not supported between instances of 'NoneType' and
+    'int'`` — outside the :class:`MigrationStateCorrupt` envelope every
+    other shape produces, so the caller leaked a traceback instead of a
+    friendly recovery hint. Sibling-family of #807 (multi-row / future-
+    version / negative / unknown) and #850 (the parbaked dev pre-flight
+    surfacing). Closes the gap so all eight corruption shapes route
+    through one envelope class."""
+    import sqlite3
+
+    from parbaked.migrations import MigrationStateCorrupt
+    from parbaked.migrations._runner import _current_version
+
+    pb = _build(tmp_path)
+    db_path = str(pb.engine.url.database)
+    pb.engine.dispose()
+    # SQLAlchemy enforces the column's NOT NULL via the typed model, so
+    # an UPDATE through the ORM raises IntegrityError. The corruption
+    # this test covers is the wild-in-the-field scenario: an operator
+    # hand-edits the DB with raw sqlite3 (which doesn't honour SQLModel
+    # constraints retroactively), OR a half-applied driver-side migration
+    # leaves the row with NULL. Drop+recreate the column without the
+    # NOT NULL constraint so the NULL value lands the way it would in
+    # the wild.
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        "CREATE TABLE _new_sv (id INTEGER PRIMARY KEY, version INTEGER);\n"
+        "INSERT INTO _new_sv (id, version) "
+        "SELECT id, version FROM _parbaked_schema_version;\n"
+        "DROP TABLE _parbaked_schema_version;\n"
+        "ALTER TABLE _new_sv RENAME TO _parbaked_schema_version;\n"
+        "UPDATE _parbaked_schema_version SET version = NULL;\n"
+    )
+    conn.commit()
+    conn.close()
+
+    from sqlalchemy import create_engine
+    engine = create_engine(f"sqlite:///{db_path}")
+    with Session(engine) as session, pytest.raises(MigrationStateCorrupt) as exc_info:
+        _current_version(session)
+    msg = str(exc_info.value)
+    # Recovery hint must name the manual-recovery path operators follow
+    # — same shape as the negative / unknown messages above.
+    assert "NULL" in msg
+    assert "_parbaked_schema_version" in msg
+    # MUST NOT leak a raw TypeError class name — that's the bug we're
+    # closing.
+    assert "TypeError" not in msg
+    assert "NoneType" not in msg
+
+
 def test_apply_migrations_propagates_corruption(tmp_path: Path) -> None:
     """``apply_migrations`` doesn't swallow ``MigrationStateCorrupt``
     — the runner deliberately re-raises so :class:`Parbaked` boot

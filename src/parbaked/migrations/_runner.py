@@ -155,6 +155,22 @@ def _current_version(session: Session) -> int:
 
     version = row.version
     latest = _latest_version_const()
+    # #12 (a31 LOWs) — NULL ``version`` is an 8th corruption shape in the
+    # #807 / #850 family. A hand-edit (``UPDATE _parbaked_schema_version
+    # SET version=NULL``) or a half-applied driver-side migration can
+    # leave the column NULL. Pre-fix, ``version < 0`` below raises a raw
+    # ``TypeError: '<' not supported between instances of 'NoneType' and
+    # 'int'`` — outside the :class:`MigrationStateCorrupt` envelope every
+    # other corruption shape produces, so the caller (``admin migrate``
+    # / ``parbaked dev`` pre-flight / ``status``) leaks a traceback
+    # instead of a friendly recovery hint.
+    if version is None:
+        raise MigrationStateCorrupt(
+            f"schema_version row holds version=NULL, which is not a known "
+            f"migration index (expected 0..{latest}). "
+            f"Manual recovery: inspect _parbaked_schema_version, then "
+            f"SET version=<the actual applied index>."
+        )
     if version < 0 or version > latest:
         if version > latest:
             raise MigrationStateCorrupt(
