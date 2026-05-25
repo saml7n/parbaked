@@ -436,6 +436,115 @@ def test_password_reset_includes_iss_claim_on_mint() -> None:
     )
 
 
+def test_password_reset_fp_claim_does_not_leak_bcrypt_salt() -> None:
+    """#819 — pre-fix, the ``fp`` JWT claim was ``password_hash[:16]``
+    which on a bcrypt hash is ``$2b$12$<8-salt-chars>``: the salt
+    prefix, per-user-stable until next password rotation. Anyone who
+    captured two reset-link JWTs (Sentry, proxy logs, browser
+    DevTools) could correlate them and recognise the same user across
+    resets.
+
+    Post-fix the ``fp`` claim is HMAC-SHA256 of ``password_hash[:16]``
+    keyed by the app's approval_token_secret. The salt prefix is no
+    longer recoverable from the public token.
+    """
+    import jwt as _jwt
+
+    from parbaked.auth.tokens import create_password_reset_token
+
+    cfg = _cfg(app_name="replayapp")
+    pw_hash = "$2b$12$abcdefgh.therestdoesntmatter"
+    token = create_password_reset_token(uuid4(), pw_hash, cfg)
+    # Decode WITHOUT verifying audience — we want the raw claims.
+    payload = _jwt.decode(
+        token,
+        cfg.effective_approval_secret(),
+        algorithms=["HS256"],
+        audience="parbaked-password-reset",
+        issuer=f"parbaked:{cfg.app_name}",
+    )
+    fp = payload["fp"]
+    # The bcrypt salt prefix MUST NOT appear in the claim.
+    assert "$2b$12$" not in fp, (
+        f"Salt prefix leaked into reset-token fp claim: {fp!r} "
+        f"(was the #819 raw substring)."
+    )
+    assert pw_hash[:16] not in fp
+    # Shape: hex-encoded HMAC-SHA256 truncated to 32 chars.
+    assert len(fp) == 32
+    assert all(c in "0123456789abcdef" for c in fp)
+
+
+def test_password_reset_fp_changes_after_password_rotation() -> None:
+    """#819 control: the HMAC fp shape MUST preserve the one-shot
+    replay defence — a different password_hash MUST produce a
+    different fp, otherwise verify would accept a reset link after
+    the password has rotated."""
+    import jwt as _jwt
+
+    from parbaked.auth.tokens import create_password_reset_token
+
+    cfg = _cfg(app_name="replayapp")
+    uid = uuid4()
+    token_before = create_password_reset_token(uid, "$2b$12$saltbefore", cfg)
+    token_after = create_password_reset_token(uid, "$2b$12$saltafterX", cfg)
+
+    def _fp(tok: str) -> str:
+        return _jwt.decode(
+            tok,
+            cfg.effective_approval_secret(),
+            algorithms=["HS256"],
+            audience="parbaked-password-reset",
+            issuer=f"parbaked:{cfg.app_name}",
+        )["fp"]
+
+    assert _fp(token_before) != _fp(token_after)
+
+
+def test_password_reset_verify_accepts_unchanged_password() -> None:
+    """#819 control: the HMAC fp MUST round-trip — mint with hash H,
+    verify with hash H, expect success. Without this, every reset
+    link would 400 immediately and the feature breaks outright."""
+    from parbaked.auth.tokens import (
+        create_password_reset_token,
+        verify_password_reset_token,
+    )
+
+    cfg = _cfg(app_name="replayapp")
+    uid = uuid4()
+    pw_hash = "$2b$12$saltprefix.rest"
+    token = create_password_reset_token(uid, pw_hash, cfg)
+    assert verify_password_reset_token(token, pw_hash, cfg) == uid
+
+
+def test_password_reset_fp_isolated_across_apps() -> None:
+    """#819: two apps with DIFFERENT approval_token_secret MUST
+    produce different fp claims for the same password_hash. Without
+    this, a captured reset-token fp from app A would still be
+    correlate-able by anyone with knowledge of app B's hashing of
+    the same hash — which weakens the opacity goal."""
+    import jwt as _jwt
+
+    from parbaked.auth.tokens import create_password_reset_token
+
+    cfg_a = _cfg(app_name="app_a", approval_token_secret="secret-AAAA" + "x" * 22)
+    cfg_b = _cfg(app_name="app_b", approval_token_secret="secret-BBBB" + "x" * 22)
+    uid = uuid4()
+    pw_hash = "$2b$12$identicalsalt.rest"
+
+    def _fp_with(cfg) -> str:
+        token = create_password_reset_token(uid, pw_hash, cfg)
+        return _jwt.decode(
+            token,
+            cfg.effective_approval_secret(),
+            algorithms=["HS256"],
+            audience="parbaked-password-reset",
+            issuer=f"parbaked:{cfg.app_name}",
+        )["fp"]
+
+    assert _fp_with(cfg_a) != _fp_with(cfg_b)
+
+
 def test_password_reset_rejects_cross_app_issuer() -> None:
     from parbaked.auth.tokens import (
         InvalidPasswordResetToken,

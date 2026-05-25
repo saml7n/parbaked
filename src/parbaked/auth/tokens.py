@@ -37,6 +37,8 @@ short TTLs (<24h) and re-mints are expected on deploy.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import secrets as _secrets
 from datetime import timedelta
 from typing import Literal
@@ -440,15 +442,33 @@ def verify_admin_signin_token(token: str, config: ParbakedConfig, session: Sessi
         )
 
 
-def _hash_fingerprint(password_hash: str) -> str:
+def _hash_fingerprint(password_hash: str, secret: str) -> str:
     """Stable, opaque marker for the user's current credential.
 
-    Embedded in reset tokens so any successful reset invalidates every other
-    outstanding reset link. The first 16 chars of a bcrypt hash include the
-    salt — different per user, regenerated on each change — so this is
-    enough entropy without leaking the full hash into the token claims.
+    Embedded in reset + email-change tokens so any successful reset
+    invalidates every other outstanding link. Computed as HMAC-SHA256
+    of ``password_hash[:16]`` keyed by ``config.approval_token_secret``
+    — the bcrypt salt is per-user-stable until password rotation, so a
+    raw substring (#819, pre-fix) was a persistent cross-token
+    tracking primitive: any attacker who captured two reset-link
+    payloads from a victim (Sentry, proxy logs, browser DevTools)
+    could correlate them and recognise the same user across resets
+    until the next password rotation.
+
+    The HMAC shape preserves the one-shot replay defence (server
+    re-HMACs the user's current ``password_hash[:16]`` and compares
+    — match means same credential, mismatch means the password
+    rotated since mint) while making the claim value opaque to
+    everyone outside the server. Output is hex-encoded SHA-256
+    truncated to 32 chars — same byte-budget as the legacy plaintext
+    fingerprint, plenty of collision resistance for a per-user
+    rotation marker.
     """
-    return password_hash[:16]
+    return hmac.new(
+        secret.encode("utf-8"),
+        password_hash[:16].encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:32]
 
 
 def create_password_reset_token(user_id: UUID, password_hash: str, config: ParbakedConfig) -> str:
@@ -467,7 +487,7 @@ def create_password_reset_token(user_id: UUID, password_hash: str, config: Parba
     return mint(
         {
             "sub": str(user_id),
-            "fp": _hash_fingerprint(password_hash),
+            "fp": _hash_fingerprint(password_hash, secret),
         },
         secret=secret,
         audience=_PASSWORD_RESET_AUDIENCE,
@@ -487,7 +507,9 @@ def verify_password_reset_token(token: str, password_hash: str, config: Parbaked
         payload = verify(token, secret=secret, audience=_PASSWORD_RESET_AUDIENCE, config=config)
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
         raise InvalidPasswordResetToken(str(exc)) from exc
-    if payload.get("fp") != _hash_fingerprint(password_hash):
+    if not hmac.compare_digest(
+        payload.get("fp", ""), _hash_fingerprint(password_hash, secret)
+    ):
         raise InvalidPasswordResetToken("Token already used or password changed.")
     try:
         return UUID(payload["sub"])
@@ -565,7 +587,7 @@ def create_email_change_token(
         {
             "sub": str(user_id),
             "new_email": new_email,
-            "fp": _hash_fingerprint(password_hash),
+            "fp": _hash_fingerprint(password_hash, secret),
             "nonce": nonce,
         },
         secret=secret,
@@ -608,7 +630,9 @@ def verify_email_change_token(
         payload = verify(token, secret=secret, audience=_EMAIL_CHANGE_AUDIENCE, config=config)
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
         raise InvalidEmailChangeToken(str(exc)) from exc
-    if payload.get("fp") != _hash_fingerprint(password_hash):
+    if not hmac.compare_digest(
+        payload.get("fp", ""), _hash_fingerprint(password_hash, secret)
+    ):
         raise InvalidEmailChangeToken("Token already used or password changed.")
     new_email = payload.get("new_email")
     if not isinstance(new_email, str) or not new_email:

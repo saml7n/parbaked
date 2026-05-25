@@ -15,6 +15,23 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+- **#819 MED — `fp` JWT claim is now HMAC of the bcrypt salt prefix
+  rather than the raw substring.** Pre-fix, `create_password_reset_token`
+  and `create_email_change_token` embedded
+  `fp = password_hash[:16]` — on a bcrypt hash, that's the salt
+  prefix (`$2b$12$<8-salt-chars>`), which is per-user-stable until
+  the next password rotation. Anyone capturing two reset-link JWTs
+  for the same user (Sentry, proxy logs, browser DevTools) could
+  correlate them and recognise the same user across reset events.
+  Post-fix the `fp` claim is HMAC-SHA256 of `password_hash[:16]`
+  keyed by `config.approval_token_secret`, hex-truncated to 32
+  chars. Verify side does the same HMAC and compares with
+  `hmac.compare_digest` (constant-time). One-shot replay defence
+  (a successful reset invalidates outstanding links) is preserved —
+  the HMAC inputs change exactly when the underlying credential
+  rotates. The salt prefix is no longer recoverable from the public
+  token. Applied to both password-reset and email-change tokens.
+
 ### Fixed
 
 ## [1.4.0a29] — 2026-05-25

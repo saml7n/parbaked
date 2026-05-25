@@ -868,6 +868,8 @@ def _mint_forged_email_change_token(
     ``new_email`` straight through so we can plant a malformed claim that
     the verify side must hard-reject.
     """
+    import hashlib
+    import hmac as _hmac
     from datetime import UTC, datetime, timedelta
     from uuid import UUID
 
@@ -879,8 +881,16 @@ def _mint_forged_email_change_token(
         password_hash = user.password_hash
         live_nonce = user.email_change_nonce
 
-    fp = password_hash[:16]
     config = pb.config
+    # #819: fp is now HMAC(secret, password_hash[:16]) rather than the
+    # raw substring — mirror production exactly so the forged token
+    # passes the fp check, leaving the new_email-shape check (#651) as
+    # the only thing under test.
+    fp = _hmac.new(
+        config.effective_approval_secret().encode("utf-8"),
+        password_hash[:16].encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:32]
     payload = {
         "sub": str(user_id),
         "aud": "parbaked-email-change",
