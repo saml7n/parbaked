@@ -11,6 +11,23 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Added
 
+### Changed
+
+### Security
+
+### Fixed
+
+## [1.4.0a29] — 2026-05-25
+
+Twenty-ninth alpha — all 4 a28 FULL-SUITE findings bundled in one structural lift.
+
+- **#848 / #849 / #850 STABLE-BLOCKERs** — `current_version` lifted to a public migrations helper; CLI `status`, MCP `status`, and `parbaked dev` pre-flight now route through it. Three siblings of the #807 fix close together.
+- **#851 STABLE-BLOCKER PROD-BREAKING** — Dockerfile drops privileges via runtime entrypoint shim (gosu) instead of image-level `USER parbaked`, fixing the upgrade-path regression that bricked fairshare2 on a28 (Fly volume mount shadowed the build-time chown).
+
+TESTER LGTM on patched wheel (45/45 deploy_gen tests + 8 new corruption-helper tests).
+
+### Added
+
 - **#848 / #849 / #850 — `current_version` is now a public helper from
   `parbaked.migrations`.** The #807 corruption-detecting probe
   (multi-row / future-version / unknown-version) used to live as a
