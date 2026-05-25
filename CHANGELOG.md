@@ -64,6 +64,25 @@ promises a CHANGELOG migration recipe for every breaking change.
   be killed; `_step_launch` is already idempotent via
   `_fly_app_exists`, so the retry continues cleanly. TESTER a29
   Phase 2H finding.
+- **#15 MED — `tool_add_route` now accepts FastAPI-style path-param
+  segments.** Pre-fix, paths like `/pin/{id}`,
+  `/pin/{pin_id}/comments/{comment_id}`, and every CRUD
+  `DELETE /resource/{id}` / `GET /resource/{id}` shape were rejected
+  outright with a hint pointing at manual file editing (#644). That
+  was a regression on parbaked's agent-native positioning — every
+  CRUD flow required post-tool-call manual fixing. Post-fix the
+  validator accepts `{name}` segments where `name` is a valid Python
+  identifier, generates a route file with the params threaded
+  through the `@router.<verb>(...)` decorator string and `str`-typed
+  annotations in the handler signature (e.g. `def handler(pin_id:
+  str, comment_id: str):`), and returns the parsed param names in
+  the response. Per Sam's ruling: default the type to `str`; agents
+  can widen to `int` / `UUID` / a Pydantic model in the generated
+  file. Negatives stay rejected: `/pin/{}`,
+  `/pin/{name with spaces}`, `/pin/{1bad}`, `/pin/{class}`,
+  `/pin/foo{bar}`, `/pin/{id}/comments/{id}` (duplicate name),
+  `/{id}` (no leading static segment), and reserved-subtree
+  collisions like `/auth/{id}`. 13 new tests pin the surface.
 
 ## [1.4.0a30] — 2026-05-25
 

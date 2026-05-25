@@ -274,41 +274,194 @@ def test_add_route_rejects_non_identifier_segments(
     assert "identifier" in result["error"], bad_path
 
 
+# -------------------- add_route (#15: path-param support) --------------------
+#
+# #15: pre-fix, every FastAPI-style ``{name}`` path-param segment was
+# rejected with a hint pointing at manual file editing (#644). Sam
+# 2026-05-25 ruling: "Allow path-params with explicit type defaulting
+# to str. ~20 LoC in the validator: allow ``{name}`` segments, default
+# the type to str, pass through to FastAPI as the path-param." The bug
+# was a regression on parbaked's agent-native positioning — every CRUD
+# ``GET /resource/{id}`` and ``DELETE /resource/{id}`` flow required
+# post-tool-call manual fixing.
+
+
+def test_add_route_single_path_param_emits_working_route(
+    tmp_path: Path,
+) -> None:
+    """#15 positive: ``/pin/{id}`` writes ``routes/pin.py`` with a
+    handler whose decorator carries the ``{id}`` segment and whose
+    signature declares ``id: str``. The autoloader mounts the file at
+    ``/pin``, the decorator extends to ``/pin/{id}``."""
+    from fastapi import FastAPI
+
+    from parbaked.runtime import _discover_routes
+
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route("/pin/{id}")
+    assert result["ok"] is True, result
+    assert result["mounted_at"] == "/pin/{id}"
+    assert result["path_params"] == ["id"]
+    file_path = Path(result["file"])
+    assert file_path.name == "pin.py"
+    body = file_path.read_text()
+    assert '@router.get("/{id}")' in body
+    assert "def handler(id: str):" in body
+    # End-to-end: the autoloader can mount the file without raising.
+    app = FastAPI()
+    count, _ = _discover_routes(app, tmp_path / "routes")
+    assert count == 1
+    assert any(
+        getattr(r, "path", None) == "/pin/{id}" for r in app.routes
+    ), [getattr(r, "path", None) for r in app.routes]
+
+
+def test_add_route_multi_path_params_thread_through(tmp_path: Path) -> None:
+    """#15 positive: ``/pin/{pin_id}/comments/{comment_id}`` writes
+    ``routes/pin.py`` with both params threaded through the decorator
+    and the handler signature, in URL order. Static segments AFTER
+    the first param (``comments``) stay in the decorator string —
+    they don't affect the filename."""
+    from fastapi import FastAPI
+
+    from parbaked.runtime import _discover_routes
+
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route("/pin/{pin_id}/comments/{comment_id}")
+    assert result["ok"] is True, result
+    assert result["mounted_at"] == "/pin/{pin_id}/comments/{comment_id}"
+    assert result["path_params"] == ["pin_id", "comment_id"]
+    file_path = Path(result["file"])
+    assert file_path.name == "pin.py"
+    body = file_path.read_text()
+    assert '@router.get("/{pin_id}/comments/{comment_id}")' in body
+    assert "def handler(pin_id: str, comment_id: str):" in body
+    # End-to-end: the autoloader can mount the file without raising.
+    app = FastAPI()
+    count, _ = _discover_routes(app, tmp_path / "routes")
+    assert count == 1
+    assert any(
+        getattr(r, "path", None) == "/pin/{pin_id}/comments/{comment_id}"
+        for r in app.routes
+    ), [getattr(r, "path", None) for r in app.routes]
+
+
+def test_add_route_path_param_with_auth(tmp_path: Path) -> None:
+    """#15: path-params + ``requires_auth=True`` puts the auth dep
+    last in the signature (FastAPI idiom). Pin so a future refactor
+    doesn't accidentally re-order Depends ahead of path-params."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route("/me/{id}", requires_auth=True)
+    assert result["ok"] is True, result
+    body = Path(result["file"]).read_text()
+    assert "def handler(id: str, user = Depends(current_user)):" in body
+
+
+def test_add_route_path_param_with_delete_method(tmp_path: Path) -> None:
+    """#15: DELETE /resource/{id} — the canonical CRUD shape the bug
+    blocked — must work."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route("/pin/{id}", http_method="delete")
+    assert result["ok"] is True, result
+    body = Path(result["file"]).read_text()
+    assert '@router.delete("/{id}")' in body
+    assert "def handler(id: str):" in body
+
+
+def test_add_route_rejects_empty_path_param(tmp_path: Path) -> None:
+    """#15 negative: ``/pin/{}`` — empty param name — rejected with
+    a friendly error pointing at the right shape."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route("/pin/{}")
+    assert result["ok"] is False
+    assert "empty path parameter" in result["error"]
+    # No file written.
+    routes = tmp_path / "routes"
+    assert not routes.exists() or not any(routes.rglob("*.py"))
+
+
+def test_add_route_rejects_path_param_with_spaces(tmp_path: Path) -> None:
+    """#15 negative: ``/pin/{name with spaces}`` — invalid identifier
+    inside the braces — rejected, not silently accepted."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route("/pin/{name with spaces}")
+    assert result["ok"] is False
+    assert "not a valid Python identifier" in result["error"]
+    routes = tmp_path / "routes"
+    assert not routes.exists() or not any(routes.rglob("*.py"))
+
+
 @pytest.mark.parametrize(
     "bad_path",
     [
-        "/board/{user_id}",
-        "/{id}",
-        "/api/users/{user_id}/posts",
+        "/pin/{1bad}",  # leading digit
+        "/pin/{class}",  # reserved keyword
+        "/pin/{foo-bar}",  # hyphen not allowed in identifier
+        "/pin/{foo.bar}",  # dot
     ],
 )
-def test_add_route_rejects_path_param_segments_with_hint(
+def test_add_route_rejects_invalid_path_param_names(
     tmp_path: Path, bad_path: str
 ) -> None:
-    """#644: a curly-brace path-param segment (FastAPI-style) fails the
-    isidentifier check. Pre-fix the rejection prose was the generic
-    "not a valid Python identifier" message — an agent stuck on this
-    didn't know the remediation was to hand-edit the route file. Now
-    the error mentions ``Path parameters`` and points at the manual fix.
-    The plain identifier hint stays for non-brace typos."""
+    """#15 negative: the param-name identifier rule mirrors the
+    static-segment rule (no leading digit, no reserved keyword, no
+    punctuation other than underscore)."""
     (tmp_path / "parbaked.toml").write_text("")
     result = mcp.tool_add_route(bad_path)
     assert result["ok"] is False, bad_path
-    assert "Path parameters are not supported" in result["error"], bad_path
+    assert "identifier" in result["error"], bad_path
+
+
+def test_add_route_rejects_unbalanced_braces(tmp_path: Path) -> None:
+    """#15 negative: ``/pin/foo{bar}`` mixes static text with a
+    path-param inside one segment — not a valid FastAPI path-param.
+    Rejected with the right-shape hint."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route("/pin/foo{bar}")
+    assert result["ok"] is False
+    assert "curly braces" in result["error"]
+
+
+def test_add_route_rejects_duplicate_path_param_names(tmp_path: Path) -> None:
+    """#15 negative: FastAPI requires unique path-param names within a
+    single route — duplicates raise at decoration time. Reject up
+    front with a friendly error."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route("/pin/{id}/comments/{id}")
+    assert result["ok"] is False
+    assert "more than once" in result["error"]
+
+
+def test_add_route_rejects_leading_path_param(tmp_path: Path) -> None:
+    """#15 negative: ``/{id}`` has no static prefix — no filename leaf
+    is derivable. Reject with a hint at the right shape
+    (``/items/{id}``)."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route("/{id}")
+    assert result["ok"] is False
+    assert "starts with a path parameter" in result["error"]
+
+
+def test_add_route_rejects_path_param_on_reserved_subtree(tmp_path: Path) -> None:
+    """#15 + #789: path-param support doesn't open a bypass on the
+    reserved subtree check. ``/auth/{id}`` is still rejected — the
+    reservation applies to the WHOLE subtree, params or not."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_route("/auth/{id}")
+    assert result["ok"] is False
+    assert "reserved by parbaked" in result["error"]
 
 
 def test_add_route_non_brace_identifier_error_unchanged(
     tmp_path: Path,
 ) -> None:
-    """#644 narrowness: the path-param hint only fires on curly-brace
-    segments. A plain non-identifier typo (e.g. ``/foo bar``) keeps the
-    original "not a valid Python identifier" wording — no path-param
-    confusion bolted onto an unrelated error."""
+    """#644 narrowness: a plain non-identifier typo (e.g. ``/foo bar``)
+    keeps the original "not a valid Python identifier" wording — no
+    path-param confusion bolted onto an unrelated error."""
     (tmp_path / "parbaked.toml").write_text("")
     result = mcp.tool_add_route("/foo bar")
     assert result["ok"] is False
     assert "not a valid Python identifier" in result["error"]
-    assert "Path parameters" not in result["error"]
 
 
 def test_add_route_plain_segment_still_accepted(tmp_path: Path) -> None:
