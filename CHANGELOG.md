@@ -15,6 +15,24 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+- **#842-scalar — `_redact_password_in_value` now scrubs
+  `password=VALUE` patterns inside scalar string `input` echoes.**
+  Pre-fix, when a client POSTed `Content-Type: application/x-www-form-
+  urlencoded` or `text/plain` to a JSON-only endpoint, pydantic's 422
+  response echoed the raw body as a scalar string in `error.input`.
+  The dict/list walker (a28 #842) passed scalars through verbatim, so
+  `"email=a@b.com&password=CLEARTEXT-BARE"` landed unredacted in the
+  response — same OWASP threat surface as the original #815 leak just
+  through a different content-type path. Empirically surfaced by
+  TESTER's a29 Phase 2B sweep. The walker now scrubs
+  `<allowlisted-name>=<value>` patterns inside scalar strings with a
+  boundary-anchored regex that avoids over-matching keys that
+  *contain* one of the allowlist names as a substring
+  (`forgot_password=X`, `reset_password_link=Y`,
+  `password_strength_meter=on` all stay untouched). Same allowlist
+  (`_PASSWORD_FIELD_NAMES`) as the dict-key branch, so consumers
+  extending the allowlist get scalar-scrub for free.
+
 ### Fixed
 
 ## [1.4.0a30] — 2026-05-25
