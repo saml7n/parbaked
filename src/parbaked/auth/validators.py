@@ -68,6 +68,7 @@ leaking.
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -207,28 +208,92 @@ _PASSWORD_FIELD_NAMES: frozenset[str] = frozenset({
 #: ``"redacted"``.
 _REDACTED_PLACEHOLDER: str = "<redacted>"
 
+#: Regex matching ``<password-field-name>=<value>`` patterns inside a
+#: form-encoded / query-string-shaped string body (a31 / #842-scalar).
+#: Used by the ``str`` branch of :func:`_redact_password_in_value`.
+#:
+#: Pre-fix, when a client POSTed ``Content-Type: application/x-www-
+#: form-urlencoded`` or ``text/plain`` to a JSON-only endpoint,
+#: pydantic's 422 echoed the raw body as a *scalar string* in
+#: ``error.input``. The dict/list walker passed scalars through
+#: verbatim, so ``"email=a@b.com&password=CLEARTEXT-BARE"`` landed
+#: unredacted in the response. This pattern catches the form-encoded
+#: shape; the dict-key branch still catches the structured-body shape.
+#:
+#: Anchored on **boundary chars** (start-of-string, ``&``, ``;``,
+#: whitespace) so it doesn't over-match keys that contain one of the
+#: allowlist names as a substring. Must NOT match:
+#:
+#: * ``forgot_password=X`` — key is ``forgot_password``; the ``_``
+#:   before ``password`` is not a boundary char.
+#: * ``reset_password_link=Y`` — ``password`` is mid-key; ``password=``
+#:   never appears with a boundary on its left.
+#: * ``password_strength_meter=on`` — key is ``password_strength_meter``,
+#:   not in allowlist; harmless value.
+_PASSWORD_QUERY_PATTERN = re.compile(
+    r"(?P<boundary>^|[&;\s])"
+    r"(?P<key>" + "|".join(re.escape(n) for n in sorted(_PASSWORD_FIELD_NAMES)) + r")"
+    r"=(?P<value>[^&;\s]*)"
+)
+
+
+def _scrub_password_in_string(text: str) -> str:
+    """Scrub ``<allowlisted-name>=<value>`` patterns from a form-encoded
+    / query-string scalar string (a31 / #842-scalar). Leaves the key
+    name + ``=`` delimiter visible so the redaction is unambiguous in
+    logs; only the value is replaced.
+
+    No-op on strings that don't match — the common JSON-body case
+    (``"input": "the_password"`` with no ``key=`` prefix) flows through
+    unchanged because the regex requires the ``key=value`` shape.
+    Pydantic emits raw form bodies inside ``input`` in three shapes:
+
+    * ``"email=a@b.com&password=BARE"`` (form-urlencoded)
+    * ``"password=BARE"`` (text/plain raw body)
+    * ``"...embedded password=BARE somewhere..."`` (mixed)
+
+    All three are caught by the boundary-anchored regex. Multiple
+    matches in one string are all scrubbed in a single pass.
+    """
+    return _PASSWORD_QUERY_PATTERN.sub(
+        lambda m: f"{m.group('boundary')}{m.group('key')}={_REDACTED_PLACEHOLDER}",
+        text,
+    )
+
 
 def _redact_password_in_value(value: Any) -> Any:
     """Recursively walk a JSON-able value and redact any password-field
-    key (#842).
+    key (#842 + a31 scalar extension).
 
     Used by :func:`_redact_password_inputs` to scrub ``input`` payloads
-    that aren't a bare scalar — for example pydantic's ``missing``-type
-    422 errors emit the *whole parent dict* as ``input`` (the missing
-    field's name lives in ``loc[-1]`` instead), so the #815 leaf-name
-    check sees ``loc[-1] = "name"`` and never redacts, while the parent
-    dict still contains the cleartext ``"password": "..."``. This walker
-    catches password keys at any depth in dicts or nested lists/dicts.
+    of every shape pydantic emits in a 422 error. Three branches cover
+    the empirical leak sites:
+
+    1. ``dict`` (#842 original) — pydantic ``missing``-type errors emit
+       the whole parent dict as ``input`` (the missing field name lives
+       in ``loc[-1]`` instead), so the #815 leaf-name check sees
+       ``loc[-1] = "name"`` and never redacts. This walker catches
+       password keys at any depth.
+    2. ``list`` — nested list-of-dicts shapes (bulk endpoints).
+    3. ``str`` (a31 / #842-scalar) — form-encoded / text/plain body
+       sent to a JSON endpoint comes back as a scalar string. The
+       boundary-anchored regex scrubs ``password=VALUE`` patterns
+       without over-matching ``forgot_password=`` etc.
+
+    Other scalar types (``int``, ``None``, ``UUID``, ``datetime``,
+    ``bytes``) pass through verbatim — none is a realistic carrier
+    for cleartext credential material in a 422 error path, and
+    converting them would change the response shape unnecessarily.
 
     Single source of truth for "scrub passwords from anywhere in this
     value": dict keys matching :data:`_PASSWORD_FIELD_NAMES` get their
-    value replaced with the redacted placeholder; everything else
-    (other dict entries, list elements, scalars) recurses or passes
-    through verbatim.
+    value replaced with the placeholder; matching ``key=value``
+    patterns inside scalar strings get their value replaced; everything
+    else recurses or passes through.
 
-    Cheap no-op for scalars (the common case) — the cost is paid only
-    when ``input`` is a dict/list, which is itself only the
-    ``missing``-type / bulk-endpoint shape.
+    Cheap no-op for the JSON-body common case — the regex is only
+    evaluated against strings, and a string with no ``=`` triggers no
+    substitutions.
     """
     if isinstance(value, dict):
         return {
@@ -241,6 +306,8 @@ def _redact_password_in_value(value: Any) -> Any:
         }
     if isinstance(value, list):
         return [_redact_password_in_value(item) for item in value]
+    if isinstance(value, str):
+        return _scrub_password_in_string(value)
     return value
 
 
