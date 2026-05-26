@@ -101,11 +101,17 @@ def test_agents_md_documents_interim_v141_workarounds() -> None:
     for the one remaining agent-DX paper-cut whose proper fix is still
     deferred (TESTER finding #14 from the a29 Phase 4B sweep):
 
+
     - **#14** — sibling-relative imports inside ``routes/`` fail at
       boot (route files load under the internal ``parbaked_routes.*``
-      namespace, so ``from ..models import X`` raises
-      ``attempted relative import beyond top-level package``).
-      Workaround: use absolute imports (``from models import X``).
+      namespace via ``importlib.util.spec_from_file_location``, so
+      ``from ..models import X`` raises ``attempted relative import
+      beyond top-level package``). v1.4.1 (#874) reclassifies the
+      absolute-imports rule as a **permanent convention** rather
+      than a workaround: the constraint is a CPython relative-import
+      rule, not a parbaked-removable paper-cut. The scaffold's
+      ``routes/_example.py`` now demonstrates the pattern; the rule
+      also appears as a permanent line under "Wiring a route".
 
     TESTER finding **#13** (no public ``require_admin`` FastAPI
     dependency) was the second paper-cut documented in this block but
@@ -135,6 +141,23 @@ def test_agents_md_documents_interim_v141_workarounds() -> None:
     assert "absolute imports" in body, (
         "AGENTS.md interim-guidance block must mention "
         "`absolute imports` (#14 workaround — routes/ sibling imports)"
+    )
+    # #14 post-#874: pin the permanent-convention reclassification so
+    # the block can't silently regress back to "workaround until v1.4.1"
+    # for the routes-imports paragraph. The #874 marker + "permanent
+    # convention" wording together make the contract auditable.
+    assert "permanent convention as of v1.4.1, #874" in body, (
+        "AGENTS.md interim-guidance #14 paragraph must mark the "
+        "absolute-imports rule as a permanent convention (post-#874), "
+        "not a workaround scheduled to retire"
+    )
+    # #874 also re-emphasises the absolute-imports rule under the
+    # main "Wiring a route" section so the convention is visible
+    # without needing to scroll into the interim-guidance subsection.
+    assert "Imports inside route files: use absolute imports" in body, (
+        "AGENTS.md must surface the absolute-imports rule as a "
+        "permanent bullet under 'Wiring a route' (#874), not only "
+        "inside the interim-guidance subsection"
     )
 
 

@@ -51,6 +51,8 @@ That mounts at `/profile/`. The path-to-prefix rule: `routes/api/users.py` → `
 
 **Route names are Python identifiers, not URL slugs.** `tool_add_route('/foo-bar')` and `parbaked add-route '/foo-bar'` both reject the hyphen with a 422-shaped error — use `/foo_bar` instead. Route files autoload via Python module imports, so route names must be valid Python identifiers: lowercase letters, digits, and underscores; no hyphens, no dots, no leading digit.
 
+**Imports inside route files: use absolute imports.** Route files are autoloaded under the internal `parbaked_routes.*` namespace (synthetic, no real parent in `sys.modules`), so sibling-relative imports (`from ..models import Note`) raise `attempted relative import beyond top-level package` at boot. The scaffold ships `models.py` / `hooks.py` at project root — import them by bare module name (`from models import Note`). The `routes/_example.py` template demonstrates the pattern.
+
 `current_user` returns `401` for missing/invalid/revoked tokens, `403` for non-active accounts. A token is revoked when the user's row has a `revoked_at` timestamp ≥ the token's `iat` — set on admin reject and successful password reset.
 
 **Per-route rate limiting** — apply `@ratelimit("5/minute")` to gate a custom route on the same per-IP slowapi bucket family the kernel uses. The argument is the standard slowapi rate-limit string (same syntax as `PARBAKED_RATELIMIT_*` env vars), with explicit semantics: `"5/minute"` means **up to 5 requests in the minute window — the 6th gets 429**.
@@ -89,7 +91,7 @@ The lower-level `parbaked.auth.tokens.verify_admin_session_token` symbol stays a
 
 One paper-cut in v1.4.0 has a decided fix scheduled for v1.4.1; use the workaround until then.
 
-- **Imports inside `routes/` (until v1.4.1, TESTER finding #14).** Route files are loaded under the internal `parbaked_routes.*` namespace, so sibling-relative imports (`from ..models import Note`) raise `attempted relative import beyond top-level package` at boot. Use **absolute imports** — `from models import Note`, `from myapp.models import Note` — exactly as in the rest of this guide. The relative form is scheduled to start working in v1.4.1; the absolute form is the stable shape.
+- **Imports inside `routes/` (TESTER finding #14 — permanent convention as of v1.4.1, #874).** Route files are loaded under the internal `parbaked_routes.*` namespace via `importlib.util.spec_from_file_location`; that namespace has no real parent package in `sys.modules`, so sibling-relative imports (`from ..models import Note`) raise `attempted relative import beyond top-level package` at boot. This is a CPython relative-import constraint, not a v1.4.0 paper-cut: the absolute form (`from models import Note` against the scaffold's root-level `models.py`, or `from myapp.models import Note` against a packaged consumer module) is the stable shape. v1.4.1 documents this as permanent and the scaffold's `routes/_example.py` demonstrates it.
 
 ## Background work
 
