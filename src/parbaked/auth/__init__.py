@@ -2,6 +2,7 @@
 
 from parbaked.auth.deps import make_current_user
 from parbaked.auth.models import User, UserStatus
+from parbaked.auth.ratelimit import ratelimit
 from parbaked.auth.require import require_admin
 from parbaked.auth.router import build_auth_router
 
@@ -10,5 +11,6 @@ __all__ = [
     "UserStatus",
     "build_auth_router",
     "make_current_user",
+    "ratelimit",
     "require_admin",
 ]
