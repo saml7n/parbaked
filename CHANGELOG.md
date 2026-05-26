@@ -9,6 +9,18 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ## [Unreleased]
 
+## [1.4.1a2] — 2026-05-26
+
+Docs-delta over a1. First real exercise of the new `publish-mcp.yml` `workflow_run` trigger (#893 — sequenced after `release.yml` success rather than racing it on tag push).
+
+### Changed
+
+- **Discovery / SEO baseline (#891).** README headline + leading paragraphs rewritten to surface the agent-native + invite-only kernel positioning. `pyproject.toml` keyword list expanded from 6 → 26 entries (FastAPI-scaffold / starter / boilerplate / template family + agent-native / MCP-server + fly-io / deploy + invite-only / approval / magic-link surfaces) for better PyPI search hits. New `docs/discovery-baseline.md` captures the pre-change Google/PyPI/MCP-Registry baseline so we can measure SEO impact at v1.5.0. Pure docs/metadata change — no behaviour, no API, no runtime touched.
+
+### Fixed
+
+- **publish-mcp.yml workflow sequencing (#892).** The workflow added in #881 was triggered by `on: push: tags: v*` in parallel with `release.yml`, but the MCP Registry validates that the PyPI version in `server.json` exists at publish time (despite #881's design comment claiming otherwise). On the v1.4.1a1 tag push the parallel fire hit a PyPI 404. Fixed by switching to `on: workflow_run: workflows: [release]: types: [completed]` with an `if: github.event.workflow_run.conclusion == 'success'` gate. `workflow_dispatch` retained for manual recovery (used to backfill the v1.4.1a1 MCP Registry entry). Honest design-comment refresh referencing the empirical-fail-mode + new sequencing.
+
 ## [1.4.1a1] — 2026-05-26
 
 First alpha of the v1.4.1 hotfix cycle. Closes the polish + security backlog deferred from v1.4.0 stable plus a fairshare-prod-blocking deploy regression (#888). 11 PRs across 19 GH issues + 5 a32-deferral findings — all carry the **Invariant + Siblings + Per-site disposition** discipline from the structural-over-spot-fix rule.
