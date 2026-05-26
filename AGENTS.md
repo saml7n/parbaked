@@ -59,9 +59,16 @@ That mounts at `/profile/`. The path-to-prefix rule: `routes/api/users.py` → `
 
 ```python
 # routes/contact.py — @ratelimit("5/minute") on a custom route
+from fastapi import APIRouter, Request
+from parbaked import ratelimit
+
+router = APIRouter()
+
 @router.post("/")
 @ratelimit("5/minute")  # 5 requests/minute per IP; the 6th in the window returns 429
-def submit(body: ContactRequest):
+def submit(request: Request, body: ContactRequest):
+    # ``request: Request`` is required — slowapi reads the bucket key
+    # off the request. Without it the decorator raises at request time.
     return {"ok": True}
 ```
 
