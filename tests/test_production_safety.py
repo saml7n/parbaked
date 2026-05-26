@@ -37,7 +37,10 @@ def _prod_config(**overrides) -> ParbakedConfig:
         "env": "production",
         "app_url": "https://prod.example.com",
         "jwt_secret": "x" * 32,
-        "approval_token_secret": "x" * 32,
+        # #902: approval_token_secret in prod must be >=48 chars when set
+        # explicitly. The fixture pins the new floor so prod-path tests
+        # don't double as silent regressions of that guard.
+        "approval_token_secret": "x" * 48,
     }
     return ParbakedConfig(**{**defaults, **overrides})
 
