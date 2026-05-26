@@ -769,7 +769,19 @@ def build_admin_router(
             )
 
     def _set_session_cookie(response: Response) -> None:
-        """Mint + plant the admin session cookie. Used by both login paths."""
+        """Mint + plant the admin session cookie. Used by both login paths.
+
+        Path is ``/`` (not ``prefix``) so the cookie is sent on routes the
+        consumer mounts OUTSIDE ``/auth/admin/*`` — exactly the use case
+        the public ``parbaked.require_admin`` dependency (#873) documents.
+        With ``Path=/auth/admin``, a browser would refuse to send the
+        cookie on e.g. ``/admin/stats`` and ``require_admin`` would 401
+        in every browser test (#897). Widening is safe: the cookie is
+        ``HttpOnly`` (JS can't read it on consumer routes) and ``Secure``
+        (HTTPS-only), so the Path scope was defence-in-depth, not a
+        security boundary. The logout ``delete_cookie`` must mirror this
+        Path or browsers won't clear the cookie on sign-out.
+        """
         token = create_admin_session_token(config, ttl_hours=_COOKIE_TTL_HOURS)
         response.set_cookie(
             key=_COOKIE_NAME,
@@ -778,7 +790,7 @@ def build_admin_router(
             httponly=True,
             secure=cookie_secure,
             samesite="lax",
-            path=prefix,  # cookie scoped to the admin tree only
+            path="/",  # widened from prefix in #897 — see docstring
         )
 
     def _require_admin(
@@ -970,7 +982,15 @@ def build_admin_router(
             except InvalidAdminSession:
                 pass
         response = RedirectResponse(url=login_url, status_code=status.HTTP_303_SEE_OTHER)
-        response.delete_cookie(key=_COOKIE_NAME, path=prefix)
+        # Path MUST mirror the write site (#897): the session cookie is
+        # set with Path=/ so the consumer's admin-gated routes outside
+        # /auth/admin/* can read it. If we delete-cookie at Path=prefix,
+        # the browser keeps the Path=/ cookie around and a stale
+        # post-logout JWT lingers in the jar — the revocation table
+        # would still reject it, but the cookie itself would be visibly
+        # present. CSRF cookie stays at Path=prefix because it's never
+        # widened on the write side either.
+        response.delete_cookie(key=_COOKIE_NAME, path="/")
         response.delete_cookie(key=_CSRF_COOKIE, path=prefix)
         log_event("admin.logout", ip=client_ip(request, config), success=True)
         return response
