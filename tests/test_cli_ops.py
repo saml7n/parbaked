@@ -362,13 +362,29 @@ def test_dev_falls_back_to_uv_run_when_uvicorn_not_on_path(runner, tmp_path, mon
 
 def _fake_socket(connect_ex_returns: int) -> type:
     """Build a context-manager socket stub whose ``connect_ex`` returns a
-    pinned value. ``0`` = listener present, non-zero = port free."""
+    pinned value. ``0`` = listener present, non-zero = port free.
+
+    ``bind`` mirrors the connect_ex result for #876: when the stub reports
+    "listener present" (the port-in-use tests), ``bind`` raises
+    ``OSError(EADDRINUSE)`` to match the real-socket behaviour the
+    ``_port_bindable`` probe relies on; when the stub reports "port free",
+    ``bind`` succeeds. This keeps the two-stage pre-flight (connect_ex +
+    bind) self-consistent under the mock — without it ``_port_bindable``
+    would either crash on AttributeError or report a different verdict
+    than ``_port_in_use`` and the test would flap."""
     class _FakeSocket:
         def __init__(self, *args, **kwargs) -> None: pass
         def __enter__(self): return self
         def __exit__(self, *exc) -> None: pass
         def settimeout(self, _t) -> None: pass
         def connect_ex(self, _addr) -> int: return connect_ex_returns
+        def bind(self, _addr) -> None:
+            if connect_ex_returns == 0:
+                # Listener present in the connect probe → bind must
+                # fail to match real-kernel behaviour for the #876
+                # bind-tightening pre-flight.
+                import errno as _errno
+                raise OSError(_errno.EADDRINUSE, "Address already in use")
     return _FakeSocket
 
 

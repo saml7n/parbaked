@@ -2939,6 +2939,12 @@ def test_dev_writes_and_removes_dev_port_file(tmp_path: Path, monkeypatch) -> No
         def __exit__(self, *exc) -> None: pass
         def settimeout(self, _t) -> None: pass
         def connect_ex(self, _addr) -> int: return 1
+        def bind(self, _addr) -> None:
+            # #876 bind-tightening pre-flight: `_port_bindable` does a real
+            # bind to close the concurrent-dev race window. The "free" stub
+            # must succeed so the bind probe agrees with the connect probe
+            # and we don't false-positive on the pre-flight.
+            return None
 
     def fake_run(cmd, *args, **kwargs):
         # While uvicorn is "running", the port file must exist with the
