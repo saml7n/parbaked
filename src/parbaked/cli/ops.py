@@ -11,7 +11,7 @@ import logging
 import os
 import re
 import shutil
-import socket  # noqa: F401  retained so tests can ``patch("parbaked.cli.ops.socket.socket")`` after the #428 lift of ``_port_in_use`` into ``parbaked._net`` (the patch targets the global socket module by reference, this import keeps the reference path live)
+import socket  # noqa: E501 — used by ``_port_bindable`` (#876); also the patch target for tests asserting against ``_port_in_use`` after the #428 lift into ``parbaked._net`` (the patch ``parbaked.cli.ops.socket.socket`` targets the global socket module by reference, this import keeps the reference path live)
 import subprocess
 import threading
 import time
@@ -443,6 +443,272 @@ def _identify_port_holder(port: int) -> tuple[int | None, str | None]:
     return (None, None)
 
 
+def _port_bindable(host: str, port: int) -> bool:
+    """Return ``True`` if we can briefly ``bind`` ``(host, port)`` ourselves (#876).
+
+    Belt to ``parbaked._net.port_in_use``'s suspenders. The original
+    ``connect_ex`` pre-flight (#315) asks "is anyone listening right
+    now?" — but two concurrent ``parbaked dev`` invocations both see
+    "no listener" because the answer flips only AFTER uvicorn binds.
+    a32 Phase 2D reproduced this race: invocation A passes the probe,
+    invocation B passes the probe (still no listener), A finishes
+    binding, B's uvicorn child then crashes with a raw
+    ``[Errno 48] Address already in use`` traceback (and on some
+    layouts B silently becomes a no-op proxying to A's listener).
+
+    A real ``bind()`` collapses the race window: the kernel arbitrates
+    bind calls, so two concurrent ``_port_bindable`` calls cannot both
+    succeed. We close immediately so uvicorn gets the port a few
+    microseconds later — there's still a microscopic window between
+    our close and uvicorn's bind, but the boot-time fail-loud catch
+    in ``_run_uvicorn_with_bind_check`` covers that. Together the two
+    mechanisms make the race-then-traceback shape ~impossible.
+
+    ``host=0.0.0.0`` and ``host=""`` substitute the loopback the same
+    way ``parbaked._net.port_in_use`` does, so the bind check is
+    consistent with the connect probe and never trips on a host an
+    AF_INET socket can't actually bind to.
+
+    Returns ``False`` (treat as in-use) for any unexpected error so
+    the caller falls back to the existing friendly-error envelope
+    rather than crashing.
+    """
+    probe_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            # Intentionally NOT setting SO_REUSEADDR — we want the bind to
+            # fail loudly if anyone else holds the port, which is exactly
+            # the race-detection signal we need. SO_REUSEADDR would let
+            # the bind silently succeed under TIME_WAIT and on some
+            # platforms when another process holds the port, defeating
+            # the whole point of this probe.
+            sock.bind((probe_host, port))
+            return True
+    except OSError:
+        # EADDRINUSE / EACCES / EADDRNOTAVAIL all land here. Any of them
+        # means "we couldn't grab this port" which is the conservative
+        # answer for the caller.
+        return False
+    except (UnicodeError, TypeError, socket.gaierror):
+        # IPv6 hosts (``::``, ``::1``) raise ``gaierror`` against an
+        # ``AF_INET`` socket — mirror the same widening
+        # ``parbaked._net.port_in_use`` does post-#743. Returning True
+        # here means "we couldn't probe, let the boot-time catch handle
+        # it" — same degrade-then-let-uvicorn-decide stance the
+        # connect-side probe takes.
+        return True
+
+
+# uvicorn's stderr lines that indicate the bind failed. Match on the
+# stable phrases (kernel errno text + uvicorn's own wording) so a
+# future uvicorn cosmetic-format change doesn't silently break the
+# detection — we match BOTH the OS error text (``address already in
+# use``, which the kernel surfaces on every supported OS) and
+# uvicorn's framing token (``error while attempting to bind``).
+_BIND_FAILURE_MARKERS = (
+    "address already in use",
+    "[errno 48]",  # macOS EADDRINUSE
+    "[errno 98]",  # Linux EADDRINUSE
+    "winerror 10048",  # Windows WSAEADDRINUSE
+    "error while attempting to bind",
+)
+
+
+def _emit_port_in_use(port: int) -> None:
+    """Emit the friendly ``Port N is already in use`` envelope (#876).
+
+    Extracted from the inline #315 pre-flight so the boot-time fail-loud
+    catch in ``_run_uvicorn_with_bind_check`` surfaces the same message
+    shape, with the same lsof-based holder identification and the same
+    suggested-port hint (capped per #775).
+
+    Does NOT raise — the caller decides whether to ``typer.Exit(1)``
+    (pre-flight, where the parent owns the exit code) or just return
+    ``1`` (boot-time, where uvicorn already exited and we're
+    translating its RC).
+    """
+    suggested = port + 1 if port < 65535 else 8000
+    pid, name = _identify_port_holder(port)
+    if pid is not None:
+        holder = f"{name} (pid {pid})" if name else f"pid {pid}"
+        error(
+            f"Port {port} is already in use by {holder}.\n"
+            f"  Stop it with: kill {pid}\n"
+            f"  Or pick a different port: parbaked dev --port {suggested}"
+        )
+    else:
+        # lsof missing / unparseable (Windows, minimal Linux images).
+        # Skip the holder identification but still give the operator
+        # an actionable next step.
+        error(
+            f"Port {port} is already in use.\n"
+            f"  Pick a different port: parbaked dev --port {suggested}"
+        )
+
+
+def _run_uvicorn_with_bind_check(
+    cmd: list[str], *, env: dict[str, str], port: int
+) -> int:
+    """Run the uvicorn subprocess; translate a bind failure into the friendly envelope (#876).
+
+    Uses ``subprocess.run`` as the syscall boundary so existing test
+    mocks (``patch("parbaked.cli.ops.subprocess.run", ...)``) — the
+    seam everywhere else in this module uses — keep working with no
+    churn. uvicorn's stderr is piped through a temp file that a
+    background thread tails in real time, so:
+
+    1. **Live streaming** — the operator sees uvicorn's startup
+       banner (``INFO: Uvicorn running on …``) as it's written, not
+       buffered until exit. Critical for the long-running dev session
+       UX; without this the operator types ``parbaked dev`` and sees
+       silence for hours despite the server being up.
+    2. **Bind-failure detection** — the same thread scans each line
+       for ``[Errno 48]`` / ``[Errno 98]`` / ``WinError 10048`` /
+       ``address already in use`` / ``error while attempting to bind``
+       markers (covering macOS / Linux / Windows + uvicorn's framing).
+       On hit, the thread sets a sentinel; the parent reads it after
+       the child exits and re-emits the parbaked friendly envelope
+       (suppressing the raw traceback).
+
+    Pre-#876, when the pre-flight probe lost the race against a
+    concurrent ``parbaked dev`` (a32 Phase 2D), uvicorn booted, failed
+    to bind, and dumped a raw multi-line Python traceback + a
+    ``coroutine ... was never awaited`` warning. The pre-flight
+    bind-check (``_port_bindable``) collapses MOST of that race
+    window; this wrapper covers the residual microseconds-wide sliver
+    between our ``bind()`` close and uvicorn's ``bind()`` open.
+
+    ``KeyboardInterrupt`` mirrors ``_run``'s contract — Ctrl-C is a
+    clean exit, RC=0, no traceback.
+    """
+    import tempfile
+
+    # Spool stderr to a temp file. The parent tails it in real time
+    # via a daemon thread — this gives us live streaming AND the
+    # ability to scan for bind-failure markers without losing the
+    # interactive UX. Using a file (rather than a Popen PIPE) keeps
+    # ``subprocess.run`` as the syscall boundary, which is what the
+    # existing test suite mocks; the file fd is just passed through.
+    stderr_buf = tempfile.NamedTemporaryFile(  # noqa: SIM115
+        mode="w+", suffix=".uvicorn-stderr", delete=False, encoding="utf-8"
+    )
+    stderr_path = stderr_buf.name
+    bind_failed = threading.Event()
+    tail_stop = threading.Event()
+
+    def _tail() -> None:
+        # Open a SEPARATE read handle on the same path so we don't
+        # race against the child's write fd. Tail by repeatedly
+        # reading new lines; ``time.sleep(0.05)`` keeps the busy-wait
+        # cheap (50ms latency on the banner is well under operator
+        # perception threshold).
+        #
+        # Streaming policy:
+        # - Lines without bind-failure markers stream through to the
+        #   operator's stderr (live banner + access log + normal errors).
+        # - Once we see the FIRST bind-failure marker we stop streaming
+        #   stderr to the operator — uvicorn writes the kernel errno
+        #   line FIRST, then dumps the multi-line asyncio traceback +
+        #   "coroutine was never awaited" warning, all of which is
+        #   noise the parbaked friendly envelope replaces. This keeps
+        #   the no-raw-traceback contract (#538 / #745 / #850) on the
+        #   bind-race shape.
+        try:
+            with open(stderr_path, encoding="utf-8") as reader:
+                while not tail_stop.is_set():
+                    line = reader.readline()
+                    if not line:
+                        time.sleep(0.05)
+                        continue
+                    lower = line.lower()
+                    if any(
+                        marker in lower for marker in _BIND_FAILURE_MARKERS
+                    ):
+                        # Start suppressing — set sentinel, drop this
+                        # line and every line that follows.
+                        bind_failed.set()
+                        continue
+                    if bind_failed.is_set():
+                        # Already detected; this is traceback noise
+                        # we're suppressing.
+                        continue
+                    # Pass-through to operator's stderr.
+                    stderr_console.print(
+                        line.rstrip("\n"),
+                        markup=False,
+                        highlight=False,
+                    )
+                # Final drain after the child exits (the child may
+                # have written more bytes between our last readline
+                # and the tail_stop signal).
+                remaining = reader.read()
+                if remaining:
+                    lower = remaining.lower()
+                    # If the marker landed in this final chunk, set
+                    # the sentinel and suppress the whole chunk.
+                    if any(
+                        m in lower for m in _BIND_FAILURE_MARKERS
+                    ):
+                        bind_failed.set()
+                    elif not bind_failed.is_set():
+                        # No marker and no prior detection — stream
+                        # the tail to the operator so they see
+                        # uvicorn's final stderr output.
+                        stderr_console.print(
+                            remaining.rstrip("\n"),
+                            markup=False,
+                            highlight=False,
+                        )
+        except OSError:
+            # File got removed mid-tail (extremely rare); just exit
+            # the thread — the parent will report whatever uvicorn's
+            # RC was without our envelope translation. Safer than
+            # crashing the thread.
+            pass
+
+    tail_thread = threading.Thread(target=_tail, daemon=True)
+    tail_thread.start()
+
+    try:
+        try:
+            result = subprocess.run(
+                cmd,
+                env=env,
+                check=False,
+                stderr=stderr_buf,
+            )
+            rc = result.returncode
+        except KeyboardInterrupt:
+            rc = 0
+    finally:
+        # Stop the tail thread, drain remaining bytes, clean up.
+        tail_stop.set()
+        tail_thread.join(timeout=2.0)
+        import contextlib as _contextlib
+        # safety: lifetime — temp file we created in this call.
+        with _contextlib.suppress(OSError):
+            stderr_buf.close()
+        # safety: lifetime — temp file we created in this call.
+        with _contextlib.suppress(OSError):
+            os.unlink(stderr_path)
+
+    if bind_failed.is_set():
+        # Tail-thread already suppressed the bind-failure-onwards
+        # stderr lines (one-line errno + multi-line asyncio traceback
+        # + "coroutine was never awaited"). Emit the parbaked friendly
+        # envelope as the actionable last word so the operator's eye
+        # lands on the kill / --port hint, not on whatever
+        # banner / startup lines streamed before the failure marker.
+        _emit_port_in_use(port)
+        # Force RC=1 even if uvicorn surfaced a different code on the
+        # bind-failure path (some platforms exit 3, asyncio's
+        # default-exception-handler can land on 1). The friendly-
+        # envelope contract is "exit 1 on port-in-use", same as the
+        # pre-flight branch.
+        return 1
+    return rc
+
+
 def dev(
     port: int | None = typer.Option(
         None,
@@ -677,35 +943,28 @@ def dev(
     # despite passing --tunnel — confusing and wrong.
     if tunnel:
         _require("cloudflared", _CLOUDFLARED_INSTALL_HINT)
-    # Pre-flight port check (#315). Without this, uvicorn boots, fails
-    # with a bare ``[Errno 48] Address already in use``, and dumps a
-    # Python traceback + a ``coroutine ... was never awaited`` warning.
-    # Probe the port ourselves, identify the holder via lsof when we can,
-    # and surface a friendly message before uvicorn ever runs.
-    if _port_in_use(host, port):
-        # #775: cap the "try a different port" hint at the top of the valid
-        # TCP range. Pre-fix, ``parbaked dev --port 65535`` (collision) hinted
-        # ``--port 65536`` — which is out-of-range and rejected by uvicorn and
-        # by the #391 port-range guard above. The hint must always name a
-        # port the operator can actually pass. When ``port`` is at the cap
-        # (65535), suggest a lower port instead of an invalid +1.
-        suggested = port + 1 if port < 65535 else 8000
-        pid, name = _identify_port_holder(port)
-        if pid is not None:
-            holder = f"{name} (pid {pid})" if name else f"pid {pid}"
-            error(
-                f"Port {port} is already in use by {holder}.\n"
-                f"  Stop it with: kill {pid}\n"
-                f"  Or pick a different port: parbaked dev --port {suggested}"
-            )
-        else:
-            # lsof missing / unparseable (Windows, minimal Linux images).
-            # Skip the holder identification but still give the operator
-            # an actionable next step.
-            error(
-                f"Port {port} is already in use.\n"
-                f"  Pick a different port: parbaked dev --port {suggested}"
-            )
+    # Pre-flight port check (#315, hardened in #876). Without this,
+    # uvicorn boots, fails with a bare ``[Errno 48] Address already in
+    # use``, and dumps a Python traceback + a ``coroutine ... was never
+    # awaited`` warning.
+    #
+    # Two-stage probe (#876):
+    # 1. ``_port_in_use`` (connect_ex): cheap, fast, catches the common
+    #    "stale dev server already up" case AND lets us run the
+    #    lsof-based holder identification while there's still a process
+    #    to identify.
+    # 2. ``_port_bindable`` (real bind+close): closes the concurrent-dev
+    #    race window that a32 Phase 2D hit. Two ``parbaked dev``
+    #    invocations both pass the connect probe (no listener yet) but
+    #    only one can win the actual ``bind()`` call — the kernel
+    #    arbitrates. The other gets ``False`` here and surfaces the same
+    #    friendly envelope BEFORE its uvicorn child even spawns.
+    # The boot-time fail-loud in ``_run_uvicorn_with_bind_check`` is
+    # the third layer — it catches anything that slips through the
+    # microsecond window between our ``bind`` close and uvicorn's
+    # ``bind`` open.
+    if _port_in_use(host, port) or not _port_bindable(host, port):
+        _emit_port_in_use(port)
         raise typer.Exit(1)
     app = "parbaked.runtime:create_app"
 
@@ -860,7 +1119,12 @@ def dev(
         port_file = _write_dev_port(port)
 
     try:
-        rc = _run(cmd, env=env)
+        # #876 — wrap subprocess.run so a bind-failure at uvicorn boot
+        # (race winner of the close→bind window the pre-flight can't
+        # fully eliminate) surfaces the same friendly envelope shape as
+        # the pre-flight branch instead of dumping a raw ``[Errno 48]``
+        # traceback + ``coroutine never awaited`` asyncio noise.
+        rc = _run_uvicorn_with_bind_check(cmd, env=env, port=port)
     finally:
         if cloudflared_proc is not None:
             cloudflared_proc.terminate()
