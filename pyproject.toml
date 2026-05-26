@@ -48,7 +48,7 @@ dependencies = [
     # to resolve a project whose transitive deps lack a wheel for the
     # current platform. greenlet is a transitive dep via SQLAlchemy.
     # Re-evaluate once upstream ships Linux wheels.
-    "greenlet<3.5.1",
+    "greenlet<3.5.2",
     # ``mcp>=1.0`` promoted from optional-dependencies to a hard
     # dep in v1.3.2.post2 (#320, MCP Server Registry prep). parbaked
     # is agent-native by design: an MCP-disabled install is the rare
