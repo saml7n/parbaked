@@ -20,6 +20,8 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Changed
 
+- **AGENTS.md polish — hyphenated-path + `@ratelimit` one-liners (#875)** — route-wiring section now documents (a) the hyphen-rejection convention for `tool_add_route('/foo-bar')` / `parbaked add-route '/foo-bar'` (route files autoload via Python module imports, so route names must be valid Python identifiers — lowercase + underscore, no hyphens) and (b) the `@ratelimit("5/minute")` decorator one-liner with explicit slowapi semantics (*up to 5 requests in the minute window, the 6th gets 429*) pinned per a32 TESTER's clarification. Docs-only — no behaviour change. Pinned by a new `test_agents_md_documents_route_wiring_polish` assertion in `tests/test_data_format_guarantees.py`.
+
 ### Security
 
 - **Reject Cf-category Unicode in user-supplied name fields (#772)** —
