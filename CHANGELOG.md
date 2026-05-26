@@ -11,6 +11,12 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Added
 
+- **a27 stable-prep polish bundle** — `CONTRIBUTING.md` (#813),
+  `CODE_OF_CONDUCT.md` (#829), `/.well-known/security.txt` (#820),
+  Dependabot config (#821), CodeQL workflow (#822), open-redirect
+  audit + invariant test (#823). All text/config/audit; zero
+  app-behaviour change. Closes a tested-stable OSS hygiene gap.
+
 ### Changed
 
 ### Security

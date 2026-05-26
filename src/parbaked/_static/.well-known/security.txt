@@ -1,0 +1,14 @@
+# parbaked security.txt — RFC 9116
+#
+# Reachable at https://<your-deployment>/.well-known/security.txt when a
+# consumer app deploys parbaked. Researchers: please use the contact
+# below for vulnerability reports rather than the public issue tracker.
+#
+# RFC 9116 mandates a non-stale Expires field. Rotate this file annually
+# (or when ownership changes) and bump the date below.
+
+Contact: mailto:sam.leighton1@gmail.com
+Expires: 2027-05-24T00:00:00Z
+Preferred-Languages: en
+Canonical: https://github.com/saml7n/parbaked/security/policy
+Policy: https://github.com/saml7n/parbaked/security/policy
