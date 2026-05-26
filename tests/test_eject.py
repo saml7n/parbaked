@@ -1651,3 +1651,112 @@ def test_eject_schema_postgres_includes_metadata_indexes(tmp_path: Path) -> None
         f"Postgres dialect must not carry SQLite-specific COLLATE NOCASE: "
         f"{pg_email_line!r}"
     )
+
+
+# -------------- #921: row-deserialise corruption → friendly envelope -------
+#
+# Pre-fix, an off-band corrupt ``_parbaked_jobs`` row (raw-sqlite tampering
+# of a timestamp column) leaked a full SQLAlchemy traceback to stdout
+# during the CSV dump and (non-JSON) exited with RC=0 — so
+# ``parbaked eject && tar czf export.tgz parbaked-export`` silently tarred
+# an incomplete export. Now ``_dump_table_csv`` raises :class:`EjectError`
+# on the same ``_CORRUPT_ROW_EXC`` family the CLI / MCP / admin /
+# worker surfaces already collapse, so the existing CLI + MCP catches
+# turn it into the standard friendly envelope with RC=1.
+
+
+def _seed_corrupt_eject_job(tmp_path: Path, sql: str, params: tuple = ()) -> None:
+    """Helper: INSERT a corrupt row directly via raw sqlite3, bypassing
+    SQLModel validation. Mirrors the #921 / TESTER reproducer shape —
+    the same trick a hand-edited DB would represent."""
+    import sqlite3
+
+    con = sqlite3.connect(str(tmp_path / "parbaked.db"))
+    con.execute(sql, params)
+    con.commit()
+    con.close()
+
+
+def test_eject_python_api_raises_eject_error_on_corrupt_jobs_row(
+    tmp_path: Path,
+) -> None:
+    """#921: ``parbaked.eject()`` (the Python API) must raise
+    :class:`EjectError` rather than leak a raw ``ValueError`` from
+    SQLAlchemy's ``str_to_datetime`` row decoder. The wording mirrors
+    the friendly envelope shape every other ``_parbaked_jobs``
+    materialisation site already produces (#913).
+    """
+    from parbaked.exceptions import EjectError
+
+    config = _seed_db(tmp_path)
+    _seed_corrupt_eject_job(
+        tmp_path,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.fn', '{}', 'NOT-A-TIMESTAMP', 0, 'pending')",
+    )
+    with pytest.raises(EjectError) as ei:
+        eject(tmp_path / "export", config=config)
+    # The recovery hint names the offending table + sqlite3 inspection path
+    # so the operator can act.
+    assert "_parbaked_jobs" in str(ei.value)
+    assert "failed to deserialise" in str(ei.value)
+    assert "sqlite3" in str(ei.value)
+
+
+def test_cli_eject_corrupt_row_friendly_envelope_rc1(tmp_path: Path) -> None:
+    """#921 BLOCKER (non-JSON): ``parbaked eject`` against a corrupt
+    row used to dump a wall of traceback to stdout AND return RC=0
+    (so a chained ``&& tar czf …`` silently tarred a half-written
+    export). Now: ``EjectError`` envelope, no traceback, RC=1.
+    """
+    _seed_db(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "x"\n')
+    _seed_corrupt_eject_job(
+        tmp_path,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.fn', '{}', 'NOT-A-TIMESTAMP', 0, 'pending')",
+    )
+    result = runner.invoke(
+        cli_app,
+        ["eject", "--output", str(tmp_path / "out"), "--force"],
+    )
+    assert result.exit_code == 1, result.output
+    assert "Traceback" not in result.output, result.output
+    assert "failed to deserialise" in result.output
+    assert "_parbaked_jobs" in result.output
+
+
+def test_cli_eject_json_corrupt_row_envelope_on_stderr(tmp_path: Path) -> None:
+    """#921 BLOCKER (--json): ``parbaked eject --json`` against a
+    corrupt row used to break the envelope contract — full traceback
+    on stdout, no ``{"ok": false, "error": ...}`` payload. Now:
+    envelope on stderr, stdout empty, RC=1 — matching every other
+    ``--json`` failure path (#643 stream discipline).
+    """
+    import json as _json
+
+    _seed_db(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "x"\n')
+    _seed_corrupt_eject_job(
+        tmp_path,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.fn', '{}', 'NOT-A-TIMESTAMP', 0, 'pending')",
+    )
+    try:
+        split_runner = CliRunner(mix_stderr=False)
+    except TypeError:
+        split_runner = CliRunner()
+    result = split_runner.invoke(
+        cli_app,
+        ["eject", "--output", str(tmp_path / "out"), "--json", "--force"],
+    )
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    assert result.stdout.strip() == "", result.stdout
+    assert "Traceback" not in result.stderr, result.stderr
+    payload = _json.loads(result.stderr.strip())
+    assert payload["ok"] is False
+    assert "failed to deserialise" in payload["error"]
+    assert "_parbaked_jobs" in payload["error"]

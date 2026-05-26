@@ -1781,3 +1781,140 @@ def test_canonicalise_negative_control_genuinely_different_files(
 
     job = pq.enqueue(hooks_mod.send_followup, email="alice@example.com")
     assert job.function_ref == "hooks.send_followup"
+
+
+# -------------- #937: worker poll loop friendly-warn on corrupt row --------
+#
+# Pre-fix, an off-band corrupt ``_parbaked_jobs`` row (raw-sqlite tampering
+# of a timestamp column) made :meth:`JobWorker._pick_eligible_job` raise
+# raw ``ValueError`` from SQLAlchemy's row decoder; the outer except in
+# :meth:`_run` ran ``logger.exception(...)`` which dumped a full
+# traceback every ``poll_interval_seconds`` (default 2s) until the
+# operator hand-fixed the row. Now: single rate-limited
+# ``logger.warning`` per corruption signature with the same recovery
+# hint the CLI envelope uses. Other exception shapes still go through
+# ``logger.exception`` (a transient DB-locked / programming error is
+# still worth a stack trace).
+
+
+def _seed_corrupt_worker_row(engine, sql: str) -> None:
+    """Helper: INSERT a corrupt ``_parbaked_jobs`` row via raw SQL,
+    bypassing SQLModel validation. Mirrors the TESTER reproducer shape."""
+    from sqlalchemy import text as _text
+
+    with engine.begin() as conn:
+        conn.execute(_text(sql))
+
+
+def test_worker_run_corrupt_row_emits_single_warning_not_traceback(
+    engine, caplog,
+) -> None:
+    """#937: ``_run`` against a corrupt row emits one
+    ``logger.warning(...)`` line and does NOT call ``logger.exception``
+    (i.e. no traceback in the log output).
+    """
+    import logging as _logging
+
+    _seed_corrupt_worker_row(
+        engine,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.fn', '{}', 'NOT-A-TIMESTAMP', 0, 'pending')",
+    )
+
+    worker = JobWorker(engine, clock=FakeClock())
+    with caplog.at_level(_logging.WARNING, logger="parbaked.queue"):
+        # ``_run`` would spin forever; drive the same code path
+        # directly through one ``_tick()`` and route the exception to
+        # the worker's ``_warn_corrupt_row`` helper like ``_run`` would.
+        try:
+            worker._tick()
+        except pq._CORRUPT_ROW_EXC as exc:
+            worker._warn_corrupt_row(exc)
+        else:
+            pytest.fail(
+                "expected _tick to raise from row materialisation"
+            )
+
+    warnings = [
+        rec for rec in caplog.records
+        if rec.levelno == _logging.WARNING
+        and "corrupt" in rec.getMessage().lower()
+    ]
+    assert len(warnings) == 1, (
+        f"expected exactly one corruption WARNING; got {warnings!r}"
+    )
+    # Recovery hint mirrors the CLI envelope shape.
+    msg = warnings[0].getMessage()
+    assert "_parbaked_jobs" in msg
+    assert "sqlite3" in msg
+    # No exception payload attached (would produce a traceback render).
+    assert warnings[0].exc_info is None, (
+        f"corrupt-row WARNING must not carry exc_info (no traceback); "
+        f"got {warnings[0].exc_info!r}"
+    )
+
+
+def test_worker_corrupt_row_warning_is_rate_limited(engine, caplog) -> None:
+    """#937: repeat hits with the same ``(type, message)`` signature
+    log only once. Otherwise the loop would re-flood the log every
+    ``poll_interval_seconds``.
+    """
+    import logging as _logging
+
+    _seed_corrupt_worker_row(
+        engine,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.fn', '{}', 'NOT-A-TIMESTAMP', 0, 'pending')",
+    )
+
+    worker = JobWorker(engine, clock=FakeClock())
+    with caplog.at_level(_logging.WARNING, logger="parbaked.queue"):
+        for _ in range(5):
+            try:
+                worker._tick()
+            except pq._CORRUPT_ROW_EXC as exc:
+                worker._warn_corrupt_row(exc)
+
+    warnings = [
+        rec for rec in caplog.records
+        if rec.levelno == _logging.WARNING
+        and "corrupt" in rec.getMessage().lower()
+    ]
+    assert len(warnings) == 1, (
+        f"expected rate-limited to exactly ONE WARNING across 5 hits "
+        f"with the same signature; got {len(warnings)}: {warnings!r}"
+    )
+
+
+def test_worker_recover_orphan_running_friendly_warn_on_corrupt_row(
+    engine, caplog,
+) -> None:
+    """#937 sibling: boot-time corrupt ``running`` row used to crash
+    worker startup (``JobWorker.start`` → ``_recover_orphan_running``
+    leaked ``ValueError``). Now: friendly-warn + return, so the
+    worker still boots and processes other rows.
+    """
+    import logging as _logging
+
+    _seed_corrupt_worker_row(
+        engine,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.fn', '{}', 'NOT-A-TIMESTAMP', 0, 'running')",
+    )
+
+    worker = JobWorker(engine, clock=FakeClock())
+    with caplog.at_level(_logging.WARNING, logger="parbaked.queue"):
+        # Must not raise — boot-time recovery has to be robust.
+        worker._recover_orphan_running()
+
+    warnings = [
+        rec for rec in caplog.records
+        if rec.levelno == _logging.WARNING
+        and "corrupt" in rec.getMessage().lower()
+    ]
+    assert len(warnings) == 1, (
+        f"expected one corruption WARNING at boot; got {warnings!r}"
+    )
