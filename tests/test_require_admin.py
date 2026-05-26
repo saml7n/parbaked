@@ -71,10 +71,11 @@ def app_setup(tmp_path: Path):
 def _force_admin_session(client: TestClient, config) -> None:
     """Plant a valid admin session cookie at the consumer route's path.
 
-    ``admin_force_session`` from ``_admin_helpers`` scopes the cookie
-    to ``/auth/admin``; the consumer route is mounted at root, so the
-    cookie has to be scoped wide enough to be sent on
-    ``GET /custom-admin``.
+    Post-#897 the kernel writes the cookie at ``Path=/`` natively, so
+    ``admin_force_session`` from ``_admin_helpers`` would also produce
+    a cookie that's sent on consumer routes. We keep this helper
+    independent (mints directly, no GET round-trip) because some tests
+    here only need the cookie planted, not a CSRF round-trip.
     """
     from parbaked.admin import _COOKIE_TTL_HOURS
 
@@ -209,6 +210,14 @@ def test_end_to_end_kernel_login_unlocks_consumer_route(app_setup) -> None:
     route. Locks in the contract that the public helper sits on top
     of the kernel admin session — no parallel cookie, no parallel
     verify path.
+
+    Post-#897: no manual widening of the cookie Path. The kernel writes
+    the cookie at ``Path=/`` directly, so a consumer route mounted
+    OUTSIDE ``/auth/admin/*`` receives it on a normal browser session
+    without the test having to re-plant the cookie. This is the
+    headline #897 fix: the previous shape forced consumers to either
+    mount under ``/auth/admin/...`` or manually widen the cookie, which
+    contradicted #873's "any route" framing.
     """
     client, _ = app_setup
     # Kernel login.
@@ -216,15 +225,121 @@ def test_end_to_end_kernel_login_unlocks_consumer_route(app_setup) -> None:
     assert r.status_code == 303
     assert "parbaked_admin_session" in client.cookies
 
-    # ``admin_login`` plants the cookie scoped to ``/auth/admin``;
-    # widen it so the cookie is sent on the consumer-mounted route at
-    # root. Real apps that put consumer admin routes under
-    # ``/auth/admin/...`` (which is what the kernel scopes the cookie
-    # to) don't need to do this — they're scoped right by construction.
-    raw = client.cookies.get("parbaked_admin_session")
-    client.cookies.set("parbaked_admin_session", raw, path="/")
-
+    # The consumer route is at ``/custom-admin`` — OUTSIDE the admin
+    # tree. With #897 the cookie is sent here automatically; no
+    # re-planting needed.
     r = client.get("/custom-admin")
+    assert r.status_code == 200, r.text
+    assert r.json()["sub"] == "admin"
+
+
+def _session_cookie_attrs(response) -> str:
+    """Pull the ``parbaked_admin_session`` Set-Cookie's attributes.
+
+    HTTPX (which the FastAPI TestClient is built on) flattens multiple
+    ``Set-Cookie`` headers into one comma-joined string in
+    ``response.headers["set-cookie"]``. Cookie attributes themselves
+    can also contain commas (``expires=Tue, 26-May-2026 ...``), so a
+    naive ``split(",")`` is wrong. ``response.headers.get_list`` yields
+    one entry per actual cookie — that's the right API.
+
+    Returns the lowercased attribute string for the
+    ``parbaked_admin_session`` cookie. Asserts the cookie is present.
+    """
+    cookies = response.headers.get_list("set-cookie")
+    matches = [c for c in cookies if c.startswith("parbaked_admin_session=")]
+    assert matches, f"no parbaked_admin_session cookie in {cookies!r}"
+    # Last one wins if for some reason there are multiple — matches
+    # browser behaviour.
+    return matches[-1].lower()
+
+
+def test_login_cookie_is_path_root_so_consumer_routes_see_it(app_setup) -> None:
+    """The kernel's ``Set-Cookie: parbaked_admin_session`` on a
+    successful login MUST advertise ``Path=/`` (not ``Path=/auth/admin``).
+
+    This is the #897 invariant. With ``Path=/auth/admin`` a browser
+    refuses to send the cookie on a consumer route mounted outside
+    that subtree (e.g. ``/admin/stats`` or ``/dashboard/admin``), and
+    ``parbaked.require_admin`` (#873) 401s in every browser test —
+    breaking the headline v1.4.1 public-API improvement.
+
+    We inspect the raw ``Set-Cookie`` header (not the TestClient
+    cookie jar, which normalises ``Path``) so a future regression
+    that silently re-scopes the cookie to the prefix fails here.
+    """
+    client, _ = app_setup
+    r = admin_login(client, "testadminpass")
+    assert r.status_code == 303
+    attrs = _session_cookie_attrs(r)
+    # ``Path=/`` must appear (matched by "; path=/;" or "; path=/" at
+    # the end of the attribute string). We assert the substring
+    # ``path=/`` exists AND ``path=/auth/admin`` does NOT.
+    assert "path=/" in attrs, attrs
+    assert "path=/auth/admin" not in attrs, (
+        "regression: session cookie re-scoped to /auth/admin; browsers "
+        "will refuse to send it on consumer routes outside that tree (#897)"
+    )
+    # Sibling invariants we don't want to lose while widening Path:
+    assert "httponly" in attrs
+    # ``Secure`` only emitted when the app URL is https. The default
+    # test config is http://testserver, so we don't assert Secure here.
+
+
+def test_logout_clears_cookie_at_path_root(app_setup) -> None:
+    """``POST /auth/admin/logout`` must emit ``Set-Cookie:
+    parbaked_admin_session=; ... Path=/`` so the browser actually
+    deletes the cookie. Cookie deletion matches on (name, Path,
+    Domain): if the login plants the cookie at ``Path=/`` but logout
+    clears at ``Path=/auth/admin``, the browser keeps the Path=/
+    cookie alive — visibly present in the jar post-logout, even
+    though the revocation table would still reject any replay.
+    """
+    from tests._admin_helpers import admin_post
+
+    client, _ = app_setup
+    r = admin_login(client, "testadminpass")
+    assert r.status_code == 303
+    logout = admin_post(client, "/auth/admin/logout")
+    assert logout.status_code == 303
+    attrs = _session_cookie_attrs(logout)
+    assert "path=/" in attrs, attrs
+    assert "path=/auth/admin" not in attrs, (
+        "regression: logout delete-cookie still scoped to /auth/admin; "
+        "the browser will keep the Path=/ session cookie alive after "
+        "sign-out (#897)"
+    )
+
+
+def test_consumer_route_outside_admin_tree_works_via_browser_jar(app_setup) -> None:
+    """Browser-flavoured reproducer for #897.
+
+    A consumer mounts an admin-gated route at ``/dashboard/admin`` —
+    outside ``/auth/admin/*``. They sign in via the kernel's
+    ``/auth/admin/login`` form. Their browser submits the resulting
+    cookie on the consumer route. The route must return 200.
+
+    The test client mirrors a browser by respecting cookie Path
+    scoping: it will NOT send a ``Path=/auth/admin`` cookie on a
+    ``GET /dashboard/admin`` request. Pre-#897 fix this asserted
+    401; with the fix the cookie is ``Path=/`` and the test sees
+    200 without any manual cookie re-plant.
+    """
+    client, pb = app_setup
+
+    # Register a second consumer route at a path well outside the
+    # admin tree, just to be extra sure we're not coincidentally
+    # hitting a prefix that overlaps.
+    @client.app.get("/dashboard/admin")
+    def dashboard_admin(claims: dict = Depends(require_admin)) -> dict:
+        return {"ok": True, "sub": claims["sub"]}
+
+    r = admin_login(client, "testadminpass")
+    assert r.status_code == 303
+    assert "parbaked_admin_session" in client.cookies
+
+    # No manual widening — this is the whole point of #897.
+    r = client.get("/dashboard/admin")
     assert r.status_code == 200, r.text
     assert r.json()["sub"] == "admin"
 
