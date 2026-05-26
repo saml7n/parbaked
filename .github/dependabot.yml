@@ -1,0 +1,27 @@
+# Dependabot configuration (#821).
+#
+# Free auto-CVE PRs across Python deps + GitHub Actions. Weekly to keep
+# noise low. parbaked's dep surface is small (FastAPI + SQLModel + a
+# few sibling libs) so one PR per affected package is fine.
+
+version: 2
+updates:
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    labels:
+      - "dependencies"
+      - "python"
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    labels:
+      - "dependencies"
+      - "ci"
+    open-pull-requests-limit: 5
