@@ -63,11 +63,32 @@ def submit(body: ContactRequest):
     return {"ok": True}
 ```
 
+### Custom admin-gated routes — `require_admin`
+
+To gate a consumer-defined route on the admin session cookie minted by the kernel's `/auth/admin/login` flow, use the public `require_admin` FastAPI dependency:
+
+```python
+# routes/admin_dashboard.py
+from fastapi import APIRouter, Depends
+from parbaked import require_admin
+
+router = APIRouter()
+
+@router.get("/stats")
+def admin_stats(claims: dict = Depends(require_admin)):
+    # claims["sub"] == "admin"; claims has "jti" / "exp" / "iat" / "iss".
+    return {"signed_in_as": claims["sub"]}
+```
+
+`require_admin` reads the `parbaked_admin_session` cookie, validates it (audience-scoped JWT, per-app `iss` binding so a cookie from App A can't unlock App B), and checks the persistent revocation table so a captured cookie can't be replayed after admin logout. Raises `HTTPException(401)` with a `WWW-Authenticate: Cookie` header on any failure — missing cookie, forged/expired token, wrong-app issuer, or revoked session. Returns the decoded JWT payload (`dict` with `sub` / `jti` / `exp` / `iat` / `iss` / `aud`) on success.
+
+The lower-level `parbaked.auth.tokens.verify_admin_session_token` symbol stays as internal API for kernel-owned routes; consumer routes should always go through the public `require_admin` helper above.
+
+
 ### Interim guidance — workarounds until v1.4.1
 
-Two paper-cuts in v1.4.0 have decided fixes scheduled for v1.4.1; use the workaround until then.
+One paper-cut in v1.4.0 has a decided fix scheduled for v1.4.1; use the workaround until then.
 
-- **Custom admin routes (until v1.4.1, TESTER finding #13).** There is no public `require_admin` FastAPI dependency yet. To gate a route on admin auth, import `verify_admin_session_token` directly: `from parbaked.auth.tokens import verify_admin_session_token` — then read the `parbaked_admin_session` cookie and call it inside a `Depends(...)` (raise `HTTPException(401)` on `InvalidAdminSession`). Empirically verified against the v1.4.0a30 wheel.
 - **Imports inside `routes/` (until v1.4.1, TESTER finding #14).** Route files are loaded under the internal `parbaked_routes.*` namespace, so sibling-relative imports (`from ..models import Note`) raise `attempted relative import beyond top-level package` at boot. Use **absolute imports** — `from models import Note`, `from myapp.models import Note` — exactly as in the rest of this guide. The relative form is scheduled to start working in v1.4.1; the absolute form is the stable shape.
 
 ## Background work

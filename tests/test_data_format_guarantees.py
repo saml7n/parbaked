@@ -98,35 +98,38 @@ def test_agents_md_documents_starter_replacement_contract() -> None:
 
 def test_agents_md_documents_interim_v141_workarounds() -> None:
     """AGENTS.md must carry the v1.4.0 → v1.4.1 interim-guidance block
-    documenting the two agent-DX paper-cuts whose proper fixes are
-    deferred to v1.4.1 (TESTER findings #13 and #14 from the a29
-    Phase 4B sweep):
+    for the one remaining agent-DX paper-cut whose proper fix is still
+    deferred (TESTER finding #14 from the a29 Phase 4B sweep):
 
-    - **#13** — no public ``require_admin`` FastAPI dependency yet.
-      Workaround: import ``verify_admin_session_token`` from
-      ``parbaked.auth.tokens`` and use it inside ``Depends(...)``.
     - **#14** — sibling-relative imports inside ``routes/`` fail at
       boot (route files load under the internal ``parbaked_routes.*``
       namespace, so ``from ..models import X`` raises
       ``attempted relative import beyond top-level package``).
       Workaround: use absolute imports (``from models import X``).
 
-    Both workarounds were empirically verified against the v1.4.0a30
-    wheel before this test was added. Pin the block against accidental
-    deletion — without these instructions in AGENTS.md, new users
-    between v1.4.0 and v1.4.1 hit footguns we already know about.
-    Retires when v1.4.1 ships the public surfaces and this guidance
-    becomes obsolete.
+    TESTER finding **#13** (no public ``require_admin`` FastAPI
+    dependency) was the second paper-cut documented in this block but
+    has been resolved in v1.4.1 by issue #873: ``parbaked.require_admin``
+    is now the canonical public surface. The corresponding workaround
+    paragraph has been retired from AGENTS.md and this assertion no
+    longer covers it.
+
+    The remaining workaround was empirically verified against the
+    v1.4.0a30 wheel before this test was added. Pin the block against
+    accidental deletion — without these instructions in AGENTS.md, new
+    users between v1.4.0 and v1.4.1 hit footguns we already know about.
+    Retires entirely when v1.4.1 ships the relative-import fix as well.
     """
     body = (REPO_ROOT / "AGENTS.md").read_text()
     assert "Interim guidance — workarounds until v1.4.1" in body, (
         "AGENTS.md is missing the interim-guidance subsection heading "
-        "(TESTER findings #13 + #14)"
+        "(TESTER finding #14)"
     )
-    # #13: name the symbol path that's the workaround.
-    assert "verify_admin_session_token" in body, (
-        "AGENTS.md interim-guidance block must name "
-        "`verify_admin_session_token` (#13 workaround — custom admin routes)"
+    # #13 superseded: AGENTS.md must point at the public ``require_admin``
+    # helper, not the bare ``verify_admin_session_token`` workaround.
+    assert "require_admin" in body, (
+        "AGENTS.md must document the public `require_admin` FastAPI "
+        "dependency (resolves #13)"
     )
     # #14: name the absolute-vs-relative imports distinction.
     assert "absolute imports" in body, (
