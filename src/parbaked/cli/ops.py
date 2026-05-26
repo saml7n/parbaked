@@ -813,12 +813,20 @@ def dev(
     # gate, ``parbaked dev --port 99999`` would dump a raw traceback.
     _validate_port_range(port)
     # Kernel runtime is the canonical (and only) entry point.
+    #
+    # #904: emit the canonical outside-project envelope ("No parbaked.toml
+    # found. Run `parbaked dev` at your project root.") rather than the
+    # pre-fix ad-hoc "in this directory" + "parbaked new <name>" hint.
+    # ``parbaked status`` / ``parbaked jobs`` / and every other project-
+    # scoped verb route through :func:`outside_project_error` (via the
+    # :func:`require_in_project` guard or a direct call) and emit the
+    # ``...at your project root`` phrasing. ``dev`` was the lone holdout
+    # — same condition, asymmetric copy — caught by TESTER Phase 2A on
+    # v1.4.1a3.
     if not Path("parbaked.toml").exists():
-        error(
-            "No parbaked.toml in this directory.\n"
-            "  Run `parbaked new <name>` to scaffold a project, "
-            "or cd into one."
-        )
+        from parbaked.cli._project import outside_project_error
+
+        error(outside_project_error("dev"))
         raise typer.Exit(1)
     # Seed ``os.environ`` from ``.env`` BEFORE we copy it for the uvicorn
     # child (#408). pydantic-settings already reads ``.env`` into the
