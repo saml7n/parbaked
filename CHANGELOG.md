@@ -22,6 +22,23 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Security
 
+- **Reject Cf-category Unicode in user-supplied name fields (#772)** —
+  `SignupRequest.name` now refuses any string containing a Unicode
+  general-category-`Cf` ("Format") code point: RLO (U+202E), LRO/LRE/RLE
+  (U+202A-U+202D), bidi-isolates (U+2066-U+2069), ZWSP/ZWNJ/ZWJ
+  (U+200B-U+200D), BOM (U+FEFF), WORD JOINER (U+2060), and the rest of
+  the closed Cf bucket. Pre-fix the value flowed into welcome emails +
+  the admin dashboard verbatim, letting an attacker store a name as
+  `"Bob ‮elppa"` that renders as `"Bob apple"` to a moderator and as
+  `"Bob elppa"` (with embedded RLO) in plain-text rendering paths;
+  the same family enables ZWSP homograph rows where two visually-
+  identical names map to distinct user rows. Legitimate Unicode is
+  untouched: emoji (`So`), accents (`Mn`), CJK (`Lo`), and native-RTL
+  scripts (Arabic `Lo`) all still pass — only Cf is rejected. The new
+  `reject_format_category_unicode` helper in `parbaked.auth.validators`
+  is the reusable seam any future user-supplied name field (CLI bulk
+  import shapes, MCP user-create tools) plugs into.
+
 ### Fixed
 
 - `parbaked dev --port 65535` collision hint suggested `--port 65536` (off-by-one — out of TCP range, rejected by uvicorn and by the #391 argv guard). Hint is now capped at 65535: when `--port` is at the top of the valid range and collides, the hint suggests `--port 8000` instead of `+1`. Fix applies to BOTH branches of the collision message (lsof-available and lsof-missing) (#775).
