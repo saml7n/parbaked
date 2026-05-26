@@ -207,6 +207,14 @@ def _root_callback(
     signatures don't need to grow a parameter.
     """
     # Mutually exclusive — ``parbaked -q -v anything`` is a usage error.
+    # Note (#942): the argv-level guard ``_argv_check_verbosity_mutex``
+    # in :mod:`parbaked.cli._argv_guards` runs first inside
+    # :func:`cli_entry` and emits the canonical ``✗ ...`` (or JSON
+    # envelope under ``--json``) before typer ever dispatches, so this
+    # branch is unreachable for the normal console-script path. It
+    # stays defensively here for embedded callers that invoke ``app()``
+    # directly (skipping ``cli_entry``); the ``typer.BadParameter``
+    # rendering is acceptable on that diagnostic-only fallback.
     if quiet and verbose:
         raise typer.BadParameter(
             "--quiet/-q and --verbose/-v are mutually exclusive."

@@ -7,12 +7,18 @@ Three helpers in ``parbaked.cli.main`` run BEFORE typer dispatch:
 - :func:`parbaked.cli.main._argv_check_new_path_args` (#736)
 
 Pre-#748 each emitted raw text on stderr regardless of ``--json``, so
-``parbaked -q -v status --json`` printed ``Error: --quiet/-q and
---verbose/-v are mutually exclusive.`` instead of the standard
-``{"ok": false, "error": "..."}`` envelope every typer-dispatched verb
-already honours. Net effect: a consumer doing ``parbaked … --json |
-jq`` on these argv-pre-typer failure paths got a JSONDecodeError on a
-raw-text line — directly contradicting the #538 contract.
+``parbaked -q -v status --json`` printed a raw text line (then
+``Error: ...`` for the mutex helper specifically) instead of the
+standard ``{"ok": false, "error": "..."}`` envelope every
+typer-dispatched verb already honours. Net effect: a consumer doing
+``parbaked … --json | jq`` on these argv-pre-typer failure paths got
+a JSONDecodeError on a raw-text line — directly contradicting the
+#538 contract.
+
+#942 follow-up: the mutex helper's text-mode body (NOT under
+``--json``) was also aligned from the Click ``Error: ...`` shape to
+the canonical ``✗ ...`` envelope every other argv-level guard already
+emits. The JSON-mode body is unchanged from #748.
 
 The fix: each helper detects ``--json`` in argv via the shared
 :func:`parbaked.cli.main._argv_has_json_flag` and emits the envelope
@@ -92,10 +98,15 @@ def test_verbosity_mutex_long_flags_with_json_returns_envelope(
 def test_verbosity_mutex_without_json_still_emits_text(
     monkeypatch, capsys
 ) -> None:
-    """Sanity: the human-text path is unchanged for invocations WITHOUT
-    ``--json``. ``parbaked -q -v status`` still gets
-    ``Error: --quiet/-q and --verbose/-v are mutually exclusive.`` on
-    stderr — only the JSON-mode path is new (#748).
+    """Sanity: the human-text path emits the canonical ``✗`` envelope
+    on stderr — only the JSON-mode path is the alternate envelope (#942
+    aligned the text-mode shape; #748 added the JSON branch).
+
+    Pre-#942 the text-mode body was ``Error: --quiet/-q and --verbose/-v
+    are mutually exclusive.`` (raw Click usage-error shape). #942
+    wrapped this argv-level guard to use ``error()`` like every other
+    argv-level guard already does, so the on-wire body now starts with
+    ``✗``. The JSON-mode envelope shape is unchanged.
     """
     from parbaked.cli import main as cli_main
 
@@ -105,7 +116,9 @@ def test_verbosity_mutex_without_json_still_emits_text(
     assert excinfo.value.code == 2
 
     err = capsys.readouterr().err
-    assert "Error:" in err
+    # #942: canonical ``✗`` envelope, NOT the Click ``Error:`` shape.
+    assert "✗" in err
+    assert "Error:" not in err
     assert "mutually exclusive" in err
     # And the body is NOT JSON in text mode.
     with pytest.raises(json.JSONDecodeError):

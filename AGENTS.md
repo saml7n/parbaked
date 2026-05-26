@@ -502,7 +502,7 @@ The kernel runtime mounts these without you doing anything:
 - `GET /auth/admin/signin/{token}` — landing route for the email-mode magic link; verifies the token, sets the session cookie, redirects to `/auth/admin`.
 - `GET /auth/admin` — pending / active / rejected dashboard, gated by the admin cookie. Includes Suspend / Restore buttons.
 - `POST /auth/admin/logout` — clears the cookie.
-- `GET /health` — uptime probe.
+- `GET /health` (and `GET /healthz`, the k8s-idiomatic alias mounted on the same handler, #898) — uptime probe. Returns `200 {"status": "ok", "db": "ok"}` when the request loop is alive and a one-shot `SELECT 1` against the configured database succeeds; `503 {"status": "fail", "db": "fail", "error": "<ExceptionClassName>"}` when the DB ping raises (#419). The two-key healthy body shape and three-key failure body shape are public contract — added under #943 to pin what `/healthz` already returned in v1.4.0+ but was previously unspecified in #912's acceptance. Body MUST NOT carry the raw exception repr / DSN / driver text — only the sanitised exception class name.
 
 ### Admin JSON+Bearer API (`/admin/api/*`) — hidden from `/openapi.json` (#570)
 

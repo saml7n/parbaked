@@ -28,8 +28,11 @@ Why argv-level instead of typer-level:
 
 ``_argv_has_json_flag`` is the helper every guard uses to decide whether
 to emit the ``{"ok": false, "error": "..."}`` envelope on stderr or the
-human ``Error: ...`` / ``✗`` line — same #538 contract every
-typer-dispatched verb already honours.
+canonical human ``✗ ...`` line — same #538 contract every
+typer-dispatched verb already honours. (Pre-#942 the verbosity mutex
+helper alone surfaced the Click ``Error: ...`` shape in text mode;
+#942 aligned it with the ``error()``-rendered ``✗`` envelope every
+other argv-level guard already used.)
 """
 
 from __future__ import annotations
@@ -113,14 +116,19 @@ def _argv_check_verbosity_mutex() -> None:
             if "v" in chars:
                 has_v = True
     if has_q and has_v:
-        # Match typer's ``BadParameter`` user-visible shape (``Error:
-        # ...\n`` on stderr, exit 2) so the behaviour is byte-identical
-        # to the existing root-callback path — the only difference is
-        # which code paths it now also covers.
+        # Wrap in parbaked's canonical envelope (#942): every other
+        # argv-level guard (``_argv_hint_leading_hyphen_name``,
+        # ``_argv_check_new_path_args``) surfaces text-mode rejections
+        # through ``error()`` (red ``✗`` glyph + message on stderr), but
+        # pre-#942 this one branch wrote a raw Click-style
+        # ``Error: ...\n`` line — single asymmetric site in an otherwise
+        # uniform envelope discipline. Aligning here means an operator /
+        # agent who greps stderr for ``✗`` catches every CLI rejection
+        # without a special case for the mutex.
         #
         # Honour ``--json`` (#748): if the operator opted into the JSON
         # envelope contract, emit the standard ``{"ok": false, "error":
-        # "..."}`` shape on stderr instead of the human ``Error: ...``
+        # "..."}`` shape on stderr instead of the human ``✗ ...``
         # line. Same #538 contract every typer-dispatched verb already
         # honours — extending it to the argv-level pre-typer guards
         # closes the last surface where ``parbaked … --json`` could
@@ -131,7 +139,9 @@ def _argv_check_verbosity_mutex() -> None:
 
             sys.stderr.write(_json.dumps({"ok": False, "error": msg}) + "\n")
         else:
-            sys.stderr.write(f"Error: {msg}\n")
+            from parbaked.cli._console import error
+
+            error(msg)
         sys.exit(2)
 
 
