@@ -25,6 +25,7 @@ from parbaked._clientip import client_ip
 from parbaked._form_css import _FORM_CSS
 from parbaked.auth.deps import make_current_user
 from parbaked.auth.models import User, UserStatus
+from parbaked.auth.passwords import PWNED_PASSWORD_ERROR_MESSAGE
 from parbaked.auth.service import (
     AuthenticateOutcome,
     EmailChangeCompleteOutcome,
@@ -50,6 +51,7 @@ from parbaked.auth.tokens import (
 from parbaked.auth.validators import (
     reject_format_category_unicode,
     reject_lone_surrogates,
+    reject_pwned_password,
 )
 from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailTransport
@@ -118,6 +120,23 @@ class SignupRequest(BaseModel):
     _reject_cf_unicode_name = field_validator("name", mode="before")(
         reject_format_category_unicode
     )
+
+    # Reject signup attempts that reuse one of the bundled top-10K
+    # most-commonly-breached passwords (#824). ``mode="after"`` so we
+    # only probe the frozenset for well-formed candidates that already
+    # cleared the type / min_length / max_length / surrogate gates above
+    # — the cheap rules run first. Anti-enumeration: the canonical
+    # rejection message (PWNED_PASSWORD_ERROR_MESSAGE, defined alongside
+    # the wordlist loader in :mod:`parbaked.auth.passwords`) names
+    # neither the underlying list nor any partial match; it surfaces as
+    # the same 422 + ``detail[*]`` shape as every other field-validator
+    # refusal so consumers don't need a new branch. Applied here rather
+    # than at the model-level so the validation-error redaction layer
+    # (#815) still scrubs the echoed password value verbatim — the
+    # field-named loc lets that layer recognise the password slot.
+    _reject_pwned_password_signup = field_validator(
+        "password", mode="after"
+    )(reject_pwned_password)
 
     @field_validator("name")
     @classmethod
@@ -902,6 +921,23 @@ def build_auth_router(
                     f"{prefix}/reset/{token}",
                     user.email,
                     error=f"Password is too long (max {_BCRYPT_MAX_BYTES} bytes).",
+                ),
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            )
+        if outcome is ResetOutcome.pwned_password:
+            # Same 422 + form re-render as the too-long branch above;
+            # the canonical anti-enumeration message lives in
+            # :data:`parbaked.auth.passwords.PWNED_PASSWORD_ERROR_MESSAGE`
+            # so the signup-side field-validator and the reset-side
+            # form surface keep the wording in lockstep (#824). The
+            # message names neither the underlying list nor a partial
+            # match, mirroring the no-enumeration discipline the rest
+            # of the auth surfaces follow.
+            return HTMLResponse(
+                _render_reset_form(
+                    f"{prefix}/reset/{token}",
+                    user.email,
+                    error=PWNED_PASSWORD_ERROR_MESSAGE,
                 ),
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             )

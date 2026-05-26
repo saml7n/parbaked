@@ -37,6 +37,19 @@ promises a CHANGELOG migration recipe for every breaking change.
   `reject_format_category_unicode` helper in `parbaked.auth.validators`
   is the reusable seam any future user-supplied name field (CLI bulk
   import shapes, MCP user-create tools) plugs into.
+- Reject Pwned Passwords top-10K at password-set time (#824). Signup
+  (`POST /auth/signup`) and the password-reset form
+  (`POST /auth/reset/{token}`) now refuse any password present in the
+  bundled top-10K most-commonly-breached passwords list (SecLists,
+  MIT). Membership check is case-insensitive (so capitalising a single
+  letter doesn't bypass the gate) and runs at validation time
+  alongside the existing length / composition / 72-byte-bcrypt rules.
+  Anti-enumeration: the user-facing rejection message names neither
+  the underlying list nor any partial match — same 422 + `detail[*]`
+  shape every other field-validator refusal uses. Wordlist ships at
+  `parbaked/_static/pwned_passwords_top_10k.txt`; loaded once at import
+  into a module-level frozenset so the per-request probe is O(1) and
+  doesn't touch disk.
 
 ### Fixed
 
