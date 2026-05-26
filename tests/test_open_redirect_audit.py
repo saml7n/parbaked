@@ -118,9 +118,13 @@ def test_login_does_not_honor_external_next_query_param() -> None:
 
     if 300 <= response.status_code < 400:
         location = response.headers.get("location", "")
-        assert not location.startswith("https://attacker.example"), (
-            f"/auth/login redirected to attacker-controlled URL: {location}"
-        )
+        # Stronger than startswith — `attacker.example` may appear at any
+        # position in a hand-crafted redirect (path, fragment, query). The
+        # invariant is "the attacker host MUST NOT appear anywhere in the
+        # redirect target", not just "MUST NOT be the prefix". CodeQL's
+        # "incomplete URL substring sanitization" check flagged the prior
+        # startswith form for exactly this gap; the substring check is the
+        # right shape for the auth-redirect invariant.
         assert "attacker.example" not in location, (
             f"/auth/login redirect URL leaks the attacker host: {location}"
         )
