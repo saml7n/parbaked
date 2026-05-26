@@ -351,8 +351,11 @@ def test_logout_revokes_the_jwt_for_subsequent_requests(setup) -> None:
     # server-side revocation set should reject it.
     attacker_app = client.app
     attacker = TestClient(attacker_app)
+    # Cookie scope mirrors the admin router's write site (#897 widened
+    # to Path=/), otherwise the test client won't send the cookie on
+    # the replay GET below.
     attacker.cookies.set(
-        "parbaked_admin_session", captured_jwt, path="/auth/admin"
+        "parbaked_admin_session", captured_jwt, path="/"
     )
     replay = attacker.get("/auth/admin", follow_redirects=False)
     # GET endpoints redirect to login when the session is rejected
