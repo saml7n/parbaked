@@ -80,6 +80,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp
 
+from parbaked._kernel_routes import get_reserved_route_prefixes
+
 #: HTTP methods that can carry a body and whose body-bearing variant we
 #: want to gate. GET / HEAD / DELETE / OPTIONS are passed through —
 #: even when a client illegally attaches a body to one, FastAPI ignores
@@ -87,13 +89,14 @@ from starlette.types import ASGIApp
 _BODY_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH"})
 
 #: URL prefixes parbaked owns end-to-end. Matches the route-reservation
-#: contract in :mod:`parbaked._reserved_paths`: the auth router lives
+#: contract in :mod:`parbaked._reserved_paths` (single source of truth
+#: in :mod:`parbaked._kernel_routes` post-#877): the auth router lives
 #: under ``/auth/`` (including its ``/auth/admin/*`` HTML surface) and
 #: the JSON admin API under ``/admin/api/``. Consumer-owned routes are
 #: deliberately outside this set — a consumer who wires a
 #: ``multipart/form-data`` upload route on ``routes/api/upload.py``
 #: shouldn't get rejected by parbaked's JSON-only gate.
-_PARBAKED_OWNED_PREFIXES: tuple[str, ...] = ("/auth/", "/admin/api/")
+_PARBAKED_OWNED_PREFIXES: tuple[str, ...] = get_reserved_route_prefixes()
 
 #: Path patterns for the five parbaked routes that legitimately accept
 #: ``application/x-www-form-urlencoded`` bodies (form-based admin and
