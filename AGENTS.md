@@ -49,7 +49,19 @@ def view(user = Depends(current_user)):
 
 That mounts at `/profile/`. The path-to-prefix rule: `routes/api/users.py` → `/api/users`, `routes/index.py` → `/`. Files starting with `_` are skipped (helpers convention). Import errors abort startup with a clear diagnostic naming the offending file.
 
+**Route names are Python identifiers, not URL slugs.** `tool_add_route('/foo-bar')` and `parbaked add-route '/foo-bar'` both reject the hyphen with a 422-shaped error — use `/foo_bar` instead. Route files autoload via Python module imports, so route names must be valid Python identifiers: lowercase letters, digits, and underscores; no hyphens, no dots, no leading digit.
+
 `current_user` returns `401` for missing/invalid/revoked tokens, `403` for non-active accounts. A token is revoked when the user's row has a `revoked_at` timestamp ≥ the token's `iat` — set on admin reject and successful password reset.
+
+**Per-route rate limiting** — apply `@ratelimit("5/minute")` to gate a custom route on the same per-IP slowapi bucket family the kernel uses. The argument is the standard slowapi rate-limit string (same syntax as `PARBAKED_RATELIMIT_*` env vars), with explicit semantics: `"5/minute"` means **up to 5 requests in the minute window — the 6th gets 429**.
+
+```python
+# routes/contact.py — @ratelimit("5/minute") on a custom route
+@router.post("/")
+@ratelimit("5/minute")  # 5 requests/minute per IP; the 6th in the window returns 429
+def submit(body: ContactRequest):
+    return {"ok": True}
+```
 
 ### Interim guidance — workarounds until v1.4.1
 

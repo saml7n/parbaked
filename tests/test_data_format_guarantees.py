@@ -135,6 +135,52 @@ def test_agents_md_documents_interim_v141_workarounds() -> None:
     )
 
 
+def test_agents_md_documents_route_wiring_polish() -> None:
+    """AGENTS.md's route-wiring section must carry the two #875 polish
+    one-liners surfaced by TESTER's a30/a31/a32 Phase 4B sweeps:
+
+    - **Hyphenated-path rejection.** ``tool_add_route('/foo-bar')`` and
+      ``parbaked add-route '/foo-bar'`` both reject the hyphen because
+      route files autoload via Python module imports and route names
+      must therefore be valid Python identifiers (lowercase letters,
+      digits, underscores; no hyphens, no dots, no leading digit).
+      Without this note, agents drift toward URL-slug-style hyphenated
+      paths and hit the 422 with no in-AGENTS.md context.
+    - **``@ratelimit("5/minute")`` decorator + semantics.** Per a32
+      TESTER's slowapi-semantics clarification, ``"5/minute"`` means
+      *up to 5 requests in the minute window, the 6th gets 429*. Pin
+      both the decorator one-liner AND the semantics wording so future
+      copy edits don't drift the spec ("5 per minute", "5/min cap",
+      etc. are slowapi-shaped strings with the same window semantics
+      — keep the wording on the documented form).
+    """
+    body = (REPO_ROOT / "AGENTS.md").read_text()
+    # Hyphenated-path: pin the example + the convention statement.
+    assert "tool_add_route('/foo-bar')" in body, (
+        "AGENTS.md route-wiring section must show the hyphenated-path "
+        "rejection example `tool_add_route('/foo-bar')` (#875)"
+    )
+    assert "valid Python identifiers" in body, (
+        "AGENTS.md route-wiring section must state the convention — "
+        "route names must be `valid Python identifiers` (#875)"
+    )
+    # @ratelimit: pin the decorator one-liner + the slowapi semantics
+    # wording so future edits don't drift "5/minute" away from
+    # "up to 5 requests in the minute window".
+    assert '@ratelimit("5/minute")' in body, (
+        "AGENTS.md route-wiring section must show the "
+        '`@ratelimit("5/minute")` decorator one-liner (#875)'
+    )
+    assert "up to 5 requests in the minute window" in body, (
+        "AGENTS.md must pin the slowapi semantics wording — "
+        "`up to 5 requests in the minute window` (#875, a32 TESTER)"
+    )
+    assert "the 6th gets 429" in body, (
+        "AGENTS.md must pin the slowapi semantics wording — "
+        "`the 6th gets 429` (#875, a32 TESTER)"
+    )
+
+
 def test_password_hash_matches_documented_format() -> None:
     """The docs commit to bcrypt 2b at cost 12. If we ever silently
     switch implementations (argon2, scrypt, different cost), this
