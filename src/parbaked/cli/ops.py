@@ -683,13 +683,20 @@ def dev(
     # Probe the port ourselves, identify the holder via lsof when we can,
     # and surface a friendly message before uvicorn ever runs.
     if _port_in_use(host, port):
+        # #775: cap the "try a different port" hint at the top of the valid
+        # TCP range. Pre-fix, ``parbaked dev --port 65535`` (collision) hinted
+        # ``--port 65536`` — which is out-of-range and rejected by uvicorn and
+        # by the #391 port-range guard above. The hint must always name a
+        # port the operator can actually pass. When ``port`` is at the cap
+        # (65535), suggest a lower port instead of an invalid +1.
+        suggested = port + 1 if port < 65535 else 8000
         pid, name = _identify_port_holder(port)
         if pid is not None:
             holder = f"{name} (pid {pid})" if name else f"pid {pid}"
             error(
                 f"Port {port} is already in use by {holder}.\n"
                 f"  Stop it with: kill {pid}\n"
-                f"  Or pick a different port: parbaked dev --port {port + 1}"
+                f"  Or pick a different port: parbaked dev --port {suggested}"
             )
         else:
             # lsof missing / unparseable (Windows, minimal Linux images).
@@ -697,7 +704,7 @@ def dev(
             # an actionable next step.
             error(
                 f"Port {port} is already in use.\n"
-                f"  Pick a different port: parbaked dev --port {port + 1}"
+                f"  Pick a different port: parbaked dev --port {suggested}"
             )
         raise typer.Exit(1)
     app = "parbaked.runtime:create_app"
@@ -1018,7 +1025,23 @@ def _require_onboarded(action: str) -> None:
     raise typer.Exit(1)
 
 
-def deploy(skip_frontend_preflight: bool = False) -> None:
+def _deploy_json_error(msg: str) -> typer.Exit:
+    """Emit the standard ``{"ok": false, "error": "..."}`` envelope on stderr
+    for the ``--json`` path of ``parbaked deploy``. Returns a ``typer.Exit(1)``
+    the caller can ``raise ... from None``. #769 sibling carry-over from
+    the rest of the ``--json``-emitting verbs.
+    """
+    import json as _json
+    import sys as _sys
+
+    print(_json.dumps({"ok": False, "error": msg}), file=_sys.stderr)
+    return typer.Exit(1)
+
+
+def deploy(
+    skip_frontend_preflight: bool = False,
+    as_json: bool = False,
+) -> None:
     """Run ``fly deploy``, generating Dockerfile + fly.toml from parbaked.toml.
 
     v1.0 behaviour: if neither ``Dockerfile`` nor ``fly.toml`` exists at
@@ -1045,25 +1068,51 @@ def deploy(skip_frontend_preflight: bool = False) -> None:
     tool calls the same operation directly so the two surfaces don't
     drift — the frontend pre-flight now runs in both surfaces from
     #450 onward (pre-#450 only the CLI inlined it).
+
+    ``as_json`` (``--json`` on the CLI) routes pre-flight gate failures
+    (missing flyctl, no parbaked.toml, not onboarded, bad config, bad
+    generator output) through the standard ``{"ok": false, "error":
+    "..."}`` envelope on stderr + exit 1 — same shape every other
+    ``--json`` verb on this CLI uses. On success the verb still defers
+    to ``fly deploy`` for the actual upload (its output is a live
+    streaming log, not JSON); the trailing envelope on stdout reports
+    ``{"ok": true|false, "exit_code": N, "fly_app_name": "..."}`` so
+    agents can branch on the final outcome without parsing fly's text.
+    #769 sibling carry-over.
     """
-    _require(
-        "fly",
-        "Install flyctl: https://fly.io/docs/flyctl/install/ "
-        "(or `brew install flyctl` on macOS).",
-    )
+    import json as _json
+
+    if not shutil.which("fly"):
+        if as_json:
+            raise _deploy_json_error(
+                "fly (flyctl) not found on PATH. Install: "
+                "https://fly.io/docs/flyctl/install/"
+            ) from None
+        _require(
+            "fly",
+            "Install flyctl: https://fly.io/docs/flyctl/install/ "
+            "(or `brew install flyctl` on macOS).",
+        )
 
     from parbaked.cli.deploy_gen import user_owns_deploy_files
     from parbaked.operations.deploy import frontend_preflight, generate_deploy_files
 
     if user_owns_deploy_files():
-        info("Using your Dockerfile / fly.toml at project root.")
-        raise typer.Exit(_run(["fly", "deploy"]))
+        if not as_json:
+            info("Using your Dockerfile / fly.toml at project root.")
+        rc = _run(["fly", "deploy"])
+        if as_json:
+            print(_json.dumps({"ok": rc == 0, "exit_code": rc}))
+        raise typer.Exit(rc)
 
     if not Path("parbaked.toml").exists():
-        error(
+        msg = (
             "No parbaked.toml and no Dockerfile/fly.toml found. "
             "Run `parbaked new <name>` to scaffold a project."
         )
+        if as_json:
+            raise _deploy_json_error(msg) from None
+        error(msg)
         raise typer.Exit(1)
 
     # Precondition (#153): generating from parbaked.toml only works after
@@ -1072,7 +1121,19 @@ def deploy(skip_frontend_preflight: bool = False) -> None:
     # ``fly deploy`` errors with a cryptic "could not find app" that
     # doesn't mention parbaked at all — the dev's first deploy interaction
     # is a fly error and their conclusion is "parbaked deploy is broken."
-    _require_onboarded("deploy")
+    if as_json:
+        # Inline the onboarded check so we can surface the standard JSON
+        # envelope rather than the rich-formatted human banner. Same gate,
+        # different surface.
+        from parbaked.cli.deploy_wizard import already_onboarded as _onboarded
+        if not _onboarded():
+            raise _deploy_json_error(
+                "this project hasn't been onboarded to fly.io yet — run "
+                "`parbaked init` first (claims a fly app name and runs "
+                "the first deploy)."
+            ) from None
+    else:
+        _require_onboarded("deploy")
 
     # #755 Lift 2: route ``ParbakedConfig`` through the shared envelope
     # helper for the ``ValidationError`` / ``NoSuchModuleError`` (bad
@@ -1094,13 +1155,15 @@ def deploy(skip_frontend_preflight: bool = False) -> None:
     from parbaked.exceptions import ParbakedError
 
     try:
-        config = _load_config_or_envelope(as_json=False)
+        config = _load_config_or_envelope(as_json=as_json)
     except (ParbakedError, ValueError) as exc:
         # Malformed parbaked.toml / unknown keys (#221) — surface friendly
         # error before we touch the frontend preflight or generator. Same
         # local-catch pattern as #221's original fix; the lift just moves
         # the construction site to the shared helper without removing the
         # per-verb safety net.
+        if as_json:
+            raise _deploy_json_error(str(exc)) from None
         error(str(exc))
         raise typer.Exit(1) from None
 
@@ -1114,12 +1177,17 @@ def deploy(skip_frontend_preflight: bool = False) -> None:
     # touch fly."
     if not skip_frontend_preflight:
         try:
-            frontend_preflight(config, on_message=_cli_preflight_logger)
+            # Suppress preflight logger in JSON mode — we want stdout
+            # reserved for the trailing envelope.
+            logger = None if as_json else _cli_preflight_logger
+            frontend_preflight(config, on_message=logger)
         except KeyboardInterrupt:
             # Ctrl-C during the npm build: treat as a clean abort, not
             # a preflight failure. The user told the process to stop.
             raise typer.Exit(130) from None
         except (ParbakedError, ValueError) as exc:
+            if as_json:
+                raise _deploy_json_error(str(exc)) from None
             error(str(exc))
             raise typer.Exit(1) from None
 
@@ -1132,25 +1200,41 @@ def deploy(skip_frontend_preflight: bool = False) -> None:
         # generator's own friendly-error path (#193 Devin: narrowing to
         # only ParbakedError dropped TOMLDecodeError back into a raw
         # traceback).
+        if as_json:
+            raise _deploy_json_error(str(exc)) from None
         error(str(exc))
         raise typer.Exit(1) from None
 
-    info(f"Generated {files.dockerfile}")
-    info(f"Generated {files.fly_toml}")
-    if files.dockerignore_written is not None:
-        info(f"Generated {files.dockerignore_written}")
-    if files.volume_ready:
-        success(f"fly volume parbaked_data ({config.fly_region}) ready")
+    if not as_json:
+        info(f"Generated {files.dockerfile}")
+        info(f"Generated {files.fly_toml}")
+        if files.dockerignore_written is not None:
+            info(f"Generated {files.dockerignore_written}")
+        if files.volume_ready:
+            success(f"fly volume parbaked_data ({config.fly_region}) ready")
 
-    raise typer.Exit(
-        _run(
-            [
-                "fly", "deploy",
-                "--config", str(files.fly_toml),
-                "--dockerfile", str(files.dockerfile),
-            ]
-        )
+    rc = _run(
+        [
+            "fly", "deploy",
+            "--config", str(files.fly_toml),
+            "--dockerfile", str(files.dockerfile),
+        ]
     )
+    if as_json:
+        # #769: trailing envelope on stdout so agents can branch on the
+        # final outcome. ``fly deploy``'s own output streamed to the
+        # process stdio (rich live banners, image push progress) — not
+        # JSON-friendly to capture per-line. The envelope reports the
+        # exit code so a non-zero fly outcome is still parseable.
+        from parbaked.cli.deploy_wizard import load_state
+        envelope: dict = {"ok": rc == 0, "exit_code": rc}
+        fly_app_name = load_state().get("fly_app_name")
+        if fly_app_name:
+            envelope["fly_app_name"] = fly_app_name
+        if rc != 0:
+            envelope["error"] = f"fly deploy exited with code {rc}"
+        print(_json.dumps(envelope))
+    raise typer.Exit(rc)
 
 
 def logs() -> None:

@@ -16,6 +16,7 @@ promises a CHANGELOG migration recipe for every breaking change.
   Dependabot config (#821), CodeQL workflow (#822), open-redirect
   audit + invariant test (#823). All text/config/audit; zero
   app-behaviour change. Closes a tested-stable OSS hygiene gap.
+- `parbaked email setup --json` / `parbaked email test --json` / `parbaked deploy --json` — three remaining verbs in the #538 `--json` contract sweep. Mirror the `admin reset-password --json` envelope shape (`{"ok": true, ...}` on success, `{"ok": false, "error": "..."}` on failure, stderr+exit-1 on error, stdout-empty discipline preserved). `email setup --json` refuses the interactive prompt and requires `--key` explicitly. The Resend API key is NEVER included in any envelope on either verb — agents read it back from the `.env` path the envelope names. `deploy --json` routes every pre-flight gate (missing flyctl, no parbaked.toml, not onboarded, bad config, generator failure) through the envelope, then emits a trailing `{"ok": true|false, "exit_code": N, "fly_app_name": "..."}` envelope on stdout after `fly deploy` exits so agents can branch on the final outcome without parsing fly's live streaming text (#769).
 
 ### Changed
 
@@ -52,6 +53,8 @@ promises a CHANGELOG migration recipe for every breaking change.
   doesn't touch disk.
 
 ### Fixed
+
+- `parbaked dev --port 65535` collision hint suggested `--port 65536` (off-by-one — out of TCP range, rejected by uvicorn and by the #391 argv guard). Hint is now capped at 65535: when `--port` is at the top of the valid range and collides, the hint suggests `--port 8000` instead of `+1`. Fix applies to BOTH branches of the collision message (lsof-available and lsof-missing) (#775).
 
 ## [1.4.0] — 2026-05-26
 

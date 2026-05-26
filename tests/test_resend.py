@@ -383,3 +383,161 @@ def test_email_test_aborts_on_bad_env(_project_dir: Path, monkeypatch) -> None:
     assert mock_post.call_count == 0, (
         f"Resend was called despite bad PARBAKED_ENV: {mock_post.call_args!r}"
     )
+
+
+# -------------------- #769: email setup / test --json --------------------
+#
+# #769 sibling sweep: ``parbaked email setup`` and ``parbaked email test``
+# missed the #538 ``--json`` contract — agent-driven workflows had to parse
+# CLI text to drive them. Add ``--json`` mirroring ``admin reset-password
+# --json`` (#749): structured envelope on stdout for success, envelope on
+# stderr for failure, never leaking the Resend API key in either surface.
+
+
+def _split_runner() -> CliRunner:
+    try:
+        return CliRunner(mix_stderr=False)
+    except TypeError:
+        return CliRunner()
+
+
+def test_email_setup_json_success_envelope(_project_dir: Path) -> None:
+    """``parbaked email setup --key re_xxx --json`` exits 0 and emits
+    ``{"ok": true, "env_file": "<absolute path>"}`` on stdout. The key
+    value is NEVER included in the envelope — agents read it back from
+    the ``.env`` path the envelope names (same contract as
+    ``admin reset-password --json``)."""
+    import json as _json
+
+    result = runner.invoke(
+        cli_app, ["email", "setup", "--key", "re_envelope_test", "--json"]
+    )
+    assert result.exit_code == 0, result.output
+    payload = _json.loads(result.output.strip())
+    assert payload["ok"] is True
+    assert payload["env_file"].endswith(".env")
+    # Resend key must never leak into the envelope.
+    assert "re_envelope_test" not in result.output, (
+        "API key value leaked into --json output — must only be on disk"
+    )
+    # And the key did land in .env on disk.
+    env = (_project_dir / ".env").read_text()
+    assert "PARBAKED_RESEND_KEY=re_envelope_test" in env
+
+
+def test_email_setup_json_includes_mail_from(_project_dir: Path) -> None:
+    """``--from`` value appears in the envelope (it's not a secret, just
+    the public sender address — agents may want it for verification)."""
+    import json as _json
+
+    result = runner.invoke(
+        cli_app,
+        ["email", "setup", "--key", "re_abc", "--from", "noreply@my.dev", "--json"],
+    )
+    assert result.exit_code == 0, result.output
+    payload = _json.loads(result.output.strip())
+    assert payload["ok"] is True
+    assert payload["mail_from"] == "noreply@my.dev"
+
+
+def test_email_setup_json_rejects_non_resend_key(_project_dir: Path) -> None:
+    """Invalid key under ``--json`` emits the standard error envelope on
+    stderr with exit 1, stdout empty — matching every other ``--json``
+    error contract."""
+    import json as _json
+
+    split = _split_runner()
+    result = split.invoke(
+        cli_app, ["email", "setup", "--key", "SG.notresend", "--json"]
+    )
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    assert result.stdout.strip() == "", (
+        f"stdout must stay empty under --json on failure; got {result.stdout!r}"
+    )
+    payload = _json.loads(result.stderr)
+    assert payload["ok"] is False
+    assert "re_" in payload["error"]
+
+
+def test_email_setup_json_without_key_refuses_prompt(_project_dir: Path) -> None:
+    """Under ``--json``, omitting ``--key`` must NOT trigger the
+    interactive prompt (agents have no stdin); emit the envelope so the
+    caller passes ``--key`` explicitly."""
+    import json as _json
+
+    split = _split_runner()
+    result = split.invoke(cli_app, ["email", "setup", "--json"])
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    payload = _json.loads(result.stderr)
+    assert payload["ok"] is False
+    assert "--key" in payload["error"]
+
+
+def test_email_test_json_success_envelope(_project_dir: Path) -> None:
+    """``parbaked email test --json`` emits ``{"ok": true, "recipient":
+    "...", "mail_from": "..."}`` on stdout when Resend accepts the send.
+    Key value is NEVER in the envelope."""
+    import json as _json
+
+    with patch("parbaked.cli.email.post_json") as mock_post:
+        mock_post.return_value = b'{"id":"abc"}'
+        result = runner.invoke(
+            cli_app,
+            [
+                "email", "test", "you@example.com",
+                "--key", "re_envelope_check",
+                "--json",
+            ],
+        )
+    assert result.exit_code == 0, result.output
+    payload = _json.loads(result.output.strip())
+    assert payload["ok"] is True
+    assert payload["recipient"] == "you@example.com"
+    assert "mail_from" in payload
+    assert "re_envelope_check" not in result.output, (
+        "API key value must not appear in --json output"
+    )
+
+
+def test_email_test_json_error_envelope_on_resend_rejection(
+    _project_dir: Path,
+) -> None:
+    """Resend rejection under ``--json`` emits the standard error
+    envelope to stderr with exit 1, stdout empty."""
+    import json as _json
+
+    split = _split_runner()
+    with patch(
+        "parbaked.cli.email.post_json",
+        side_effect=HTTPEmailError("401 invalid api key"),
+    ):
+        result = split.invoke(
+            cli_app,
+            [
+                "email", "test", "you@example.com",
+                "--key", "re_bad",
+                "--json",
+            ],
+        )
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    assert result.stdout.strip() == "", (
+        f"stdout must stay empty under --json on failure; got {result.stdout!r}"
+    )
+    payload = _json.loads(result.stderr)
+    assert payload["ok"] is False
+    assert "invalid api key" in payload["error"] or "Resend" in payload["error"]
+
+
+def test_email_test_json_missing_key_returns_envelope(_project_dir: Path) -> None:
+    """No ``--key`` and no ``PARBAKED_RESEND_KEY`` env var under
+    ``--json`` emits the envelope, not the human ``✗`` line."""
+    import json as _json
+
+    split = _split_runner()
+    result = split.invoke(
+        cli_app, ["email", "test", "you@example.com", "--json"]
+    )
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    payload = _json.loads(result.stderr)
+    assert payload["ok"] is False
+    assert "API key" in payload["error"] or "PARBAKED_RESEND_KEY" in payload["error"]
