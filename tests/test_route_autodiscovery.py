@@ -488,6 +488,78 @@ def test_scaffold_routes_example_demonstrates_absolute_imports() -> None:
     )
 
 
+# -------------------- #905: scaffold self-doc extension --------------------
+
+
+def test_scaffold_routes_example_self_documents_load_bearing_rules() -> None:
+    """The packaged ``routes/_example.py`` scaffold template must
+    self-contain short-form duplications of the load-bearing
+    agent-DX rules so a scaffolded project remains discoverable
+    offline-from-PyPI (#905).
+
+    ``AGENTS.md`` is GitHub-hosted; the wheel doesn't ship a copy.
+    Agents working off the installed package can't read it. The
+    scaffold's docstring already demonstrates the absolute-imports
+    rule (#874); v1.4.1 (#905) extends the same pattern to the
+    other three rules that surface in the first hour of a new
+    project:
+
+    - ``require_admin`` usage (post-#873)
+    - ``@ratelimit("5/minute")`` decorator (per #875)
+    - Hyphen-rejection in route file names (per #875)
+
+    Pin each rule by the smallest brittle marker that proves the
+    docstring carries the convention — same shape as the #874 pin
+    above. AGENTS.md stays canonical; the scaffold carries the
+    irreducible-minimum subset.
+    """
+    from parbaked.operations.scaffold import _starter_templates_dir
+
+    example = _starter_templates_dir() / "routes" / "_example.py"
+    body = example.read_text()
+
+    # require_admin: the canonical public-surface import + the
+    # Depends(require_admin) pattern.
+    assert "from parbaked import require_admin" in body, (
+        "scaffold routes/_example.py must demonstrate the public "
+        "`from parbaked import require_admin` import (post-#873, #905)"
+    )
+    assert "Depends(require_admin)" in body, (
+        "scaffold routes/_example.py must demonstrate the "
+        "`Depends(require_admin)` dependency-injection shape so a "
+        "new agent can copy-paste the pattern (#905)"
+    )
+
+    # @ratelimit decorator + the up-to-5/6th-gets-429 semantics so
+    # the agent reading the docstring knows the exact off-by-one
+    # behaviour without needing to scroll AGENTS.md.
+    assert '@ratelimit("5/minute")' in body, (
+        "scaffold routes/_example.py must demonstrate the "
+        '`@ratelimit("5/minute")` decorator one-liner (#875, #905)'
+    )
+    assert "429" in body, (
+        "scaffold routes/_example.py must name the 429 response "
+        "code so the rate-limit semantics are unambiguous (#905)"
+    )
+
+    # Hyphen-rejection: route file names are Python identifiers,
+    # not URL slugs. Pin both the example payload and the rule.
+    assert "/foo-bar" in body, (
+        "scaffold routes/_example.py must show the rejected "
+        "`/foo-bar` shape so the agent recognises the failure "
+        "mode they will hit on `tool_add_route` (#875, #905)"
+    )
+    assert "/foo_bar" in body, (
+        "scaffold routes/_example.py must show the corrected "
+        "`/foo_bar` underscore form alongside the rejection (#905)"
+    )
+    assert "Python identifier" in body, (
+        "scaffold routes/_example.py must name the "
+        "`Python identifier` rule so the constraint is explicit "
+        "(not just shown by example) (#875, #905)"
+    )
+
+
 def _clear_consumer_tables_874() -> None:
     """Strip non-parbaked tables from ``SQLModel.metadata`` so the
     #874 pair of tests can each define a fresh model class without
