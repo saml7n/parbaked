@@ -2958,6 +2958,21 @@ final piece.
 
 ### Changed
 
+- **Internal refactor: kernel route prefix consolidation (#877).** The
+  kernel route prefix tuples — previously duplicated across
+  `_reserved_paths.py` (`/auth/`, `/admin/api/`), `content_type_guard.py`
+  (same), and `body_limit.py` (`/auth/`, `/admin/` — broader, by
+  design) — now live in a single source-of-truth module
+  `parbaked/_kernel_routes.py` exposing
+  `get_reserved_route_prefixes()` (narrow surface) and
+  `get_kernel_owned_prefixes()` (broad surface, superset). Every
+  consumer's runtime behaviour is byte-identical pre- and
+  post-consolidation; only the source of truth moves. Closes the
+  drift surface TESTER a32 Phase 7 pen-test flagged: a future
+  kernel-route addition (say, `/auth2/`) now needs to be added in
+  one place, not three. A regression test pins the superset
+  invariant and per-consumer wiring.
+
 ### Security
 
 ### Fixed
