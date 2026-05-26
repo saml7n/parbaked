@@ -11,6 +11,7 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Added
 
+- **`parbaked.require_admin` — public FastAPI dependency for admin-gated consumer routes (#873).** Drop-in `Depends(require_admin)` on any consumer-defined route to gate it on the kernel admin session cookie. Reads `parbaked_admin_session`, validates the audience-scoped JWT against the live `ParbakedConfig` (per-app `iss` binding from #747, so a cookie from App A can't unlock App B), checks the persistent revocation table (#200 / #424 — captured cookies can't be replayed after admin logout), and returns the decoded payload (`sub` / `jti` / `exp` / `iat` / `iss` / `aud`) so the route can read claims. Raises `HTTPException(401)` with `WWW-Authenticate: Cookie` on missing/forged/expired/cross-app/revoked. Supersedes the AGENTS.md-documented v1.4.0 workaround that asked consumers to call `verify_admin_session_token` from `parbaked.auth.tokens` directly inside a `Depends(...)`; the internal symbol stays in place because the kernel's own admin routes still use it. Importable as both `from parbaked import require_admin` (canonical top-level surface) and `from parbaked.auth import require_admin`.
 - **a27 stable-prep polish bundle** — `CONTRIBUTING.md` (#813),
   `CODE_OF_CONDUCT.md` (#829), `/.well-known/security.txt` (#820),
   Dependabot config (#821), CodeQL workflow (#822), open-redirect
