@@ -11,6 +11,38 @@ real parent package in ``sys.modules``, so ``from ..xxx`` raises
 The scaffold ships ``models.py`` / ``hooks.py`` at project root —
 import them by bare module name. See AGENTS.md "Routes" for the
 full rule.
+
+Route file names are Python identifiers, not URL slugs.
+``tool_add_route('/foo-bar')`` and ``parbaked add-route '/foo-bar'``
+both reject the hyphen with a 422-shaped error — use ``/foo_bar``
+instead. Route files autoload via Python module imports, so the
+name must be a valid identifier: lowercase letters, digits, and
+underscores; no hyphens, no dots, no leading digit.
+
+Per-route rate limiting: apply ``@ratelimit("5/minute")`` to gate a
+route on the same per-IP slowapi bucket family the kernel uses.
+The argument is the standard slowapi rate-limit string; semantics
+are explicit — ``"5/minute"`` means up to 5 requests in the minute
+window, the 6th gets 429.
+
+    @router.post("")
+    @ratelimit("5/minute")  # 5/min per IP; the 6th in window → 429
+    def submit(...): ...
+
+Custom admin-gated routes: depend on ``require_admin`` from the
+public surface to gate a consumer route on the admin session
+cookie minted by ``/auth/admin/login`` (post-#873):
+
+    from parbaked import require_admin
+
+    @router.get("/stats")
+    def admin_stats(claims: dict = Depends(require_admin)):
+        return {"signed_in_as": claims["sub"]}
+
+``require_admin`` validates the audience-scoped JWT + checks the
+revocation table; raises ``HTTPException(401)`` on missing /
+forged / expired / wrong-app / revoked cookie. Returns the
+decoded claims dict on success.
 """
 
 from fastapi import APIRouter, Depends
