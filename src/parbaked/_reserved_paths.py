@@ -22,14 +22,36 @@ Post-#877 the prefix TUPLE itself lives in
 check here, the JSON-only middleware in
 :mod:`parbaked.content_type_guard`, and (via the broader
 kernel-owned superset) the body-size cap in
-:mod:`parbaked.body_limit`. The matching SEMANTIC (trailing-slash
-normalisation, subpath sweep) stays here — only the source of truth
-moves.
+:mod:`parbaked.body_limit`.
+
+Post-#929 the MATCHING SEMANTIC itself also lives in
+:mod:`parbaked._kernel_routes` (the :func:`claim_check` registry —
+:class:`ClaimKind` / :class:`ClaimResult`). The four sites that need
+to answer "what owns this path?" now route through the registry with
+the kind axis selecting which question they're asking. This module's
+:func:`is_reserved_path` is a thin bool-returning wrapper around
+``claim_check(path, kind=RESERVATION)`` — the registry returns
+:attr:`ClaimResult.KERNEL_OWNED` for any reserved-subtree match, and
+this helper translates that to ``True``. The narrow-vs-broad
+asymmetry between sites is explicit per the kind axis instead of
+buried in per-site predicate functions that drifted silently.
 """
 
 from __future__ import annotations
 
-from parbaked._kernel_routes import get_reserved_route_prefixes
+from parbaked._kernel_routes import (
+    ClaimKind,
+    ClaimResult,
+    claim_check,
+    get_reserved_route_prefixes,
+)
+
+# Re-export to keep ``from parbaked._reserved_paths import
+# get_reserved_route_prefixes`` working — the helper moved to
+# :mod:`parbaked._kernel_routes` in #877 but the public name stayed
+# importable from here for backward compatibility with consumer-test
+# code.
+__all__ = ["is_reserved_path", "get_reserved_route_prefixes"]
 
 
 def is_reserved_path(path: str) -> bool:
@@ -46,9 +68,17 @@ def is_reserved_path(path: str) -> bool:
     #602) must casefold the candidate themselves — the helper stays
     case-sensitive so the runtime's HTTP-layer collision check matches
     the on-wire case-sensitive routing semantics.
+
+    Post-#929 the check delegates to
+    :func:`parbaked._kernel_routes.claim_check` with
+    :attr:`ClaimKind.RESERVATION` — same subtree-only semantic as the
+    pre-#929 contract, but the source-of-truth membership check lives
+    in the registry. Kernel-mounted exact paths (``/health``,
+    ``/healthz``) and FastAPI-owned exact paths (``/docs``, ``/redoc``)
+    are NOT caught by this helper — the runtime handles them via an
+    exact-match check against ``app.routes``, and the MCP tool catches
+    them via :attr:`ClaimKind.ADD_ROUTE`. Pre-#929 the same
+    distinction was implicit; post-#929 the kind axis makes it
+    explicit per call.
     """
-    p = path if path.endswith("/") else path + "/"
-    return any(
-        p.startswith(prefix) or p == prefix.rstrip("/") + "/"
-        for prefix in get_reserved_route_prefixes()
-    )
+    return claim_check(path, kind=ClaimKind.RESERVATION) is ClaimResult.KERNEL_OWNED

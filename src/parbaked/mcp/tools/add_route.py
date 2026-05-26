@@ -9,11 +9,18 @@ The subtree-reservation check delegates to
 mirrors #755 Lifts 1-4). The kernel-mounted exact-path set comes from
 :func:`parbaked._kernel_routes.get_kernel_exact_paths` (#898 — single
 source of truth for kernel-mounted exact paths, mirrors #877's
-prefix-tuple consolidation). The local ``_FASTAPI_OWNED_EXACT`` set
-covers FastAPI's own exact paths (``/docs``, ``/redoc``,
-``/openapi.json``) that FastAPI mounts itself — pinned here so the
-MCP tool doesn't need a live FastAPI instance to know what's
-reserved.
+prefix-tuple consolidation).
+
+Post-#929 the FULL collision check (subtree + kernel-exact +
+FastAPI-owned exact + file-vs-directory) routes through the unified
+:func:`parbaked._kernel_routes.claim_check` registry with
+:attr:`ClaimKind.ADD_ROUTE`. The MCP tool, the runtime autoloader,
+:func:`parbaked._reserved_paths.is_reserved_path`, and
+:class:`parbaked.body_limit.BodySizeLimitMiddleware` all now ask the
+same registry with the kind axis selecting which question is being
+asked. Pre-#929 each site held its own predicate function and they
+disagreed silently on edge cases (TESTER Phase 2C external review
+flagged the 4-way ``/admin/`` asymmetry — #929).
 
 Pre-#898 this module carried its own hardcoded ``_RESERVED_EXACT``
 literal that listed ``/health`` but missed ``/healthz`` (added by the
@@ -21,10 +28,21 @@ literal that listed ``/health`` but missed ``/healthz`` (added by the
 returned ``ok=True`` and wrote the file; the next ``parbaked dev``
 boot failed hard with a runtime collision against the kernel-mounted
 ``/healthz`` alias — the write-then-fail UX the tool's docstring
-explicitly says it prevents. Reading from
-:func:`get_kernel_exact_paths` closes the drift AND any future k8s
-alias addition (``/readyz``, ``/livez``) inherits the rejection
-automatically.
+explicitly says it prevents. Reading from the registry closes the
+drift AND any future k8s alias addition (``/readyz``, ``/livez``)
+inherits the rejection automatically.
+
+#930 added a sibling drift: ``tool_add_route('/admin/')`` writes
+``routes/admin.py`` while ``tool_add_route('/admin/foo')`` writes
+``routes/admin/foo.py`` — the on-disk layout ends up with a
+``routes/admin.py`` file AND a ``routes/admin/`` directory. The
+autoloader handles the import via ``spec_from_file_location`` which
+bypasses the package-vs-module ambiguity, but the eject path's
+``from routes.admin import router`` shape breaks (Python prefers
+file over directory and ignores the directory's contents). The
+unified registry's :attr:`ClaimResult.FILE_DIR_COLLISION` return
+catches the collision shape and surfaces it as a structured rejection
+before the file lands.
 """
 
 from __future__ import annotations
@@ -36,69 +54,44 @@ import textwrap
 from pathlib import Path
 from typing import Any
 
-from parbaked._kernel_routes import get_kernel_exact_paths
-from parbaked._reserved_paths import is_reserved_path
+from parbaked._kernel_routes import (
+    ClaimKind,
+    ClaimResult,
+    claim_check,
+    get_fastapi_owned_exact_paths,
+)
 from parbaked.cli._paths import validate_path_arg
 from parbaked.mcp._shared import load_config, with_config_error_envelope
 
-#: FastAPI-owned EXACT paths the consumer can't claim. FastAPI mounts
-#: ``/docs``, ``/redoc``, ``/openapi.json`` itself when ``Parbaked(...)``
-#: wraps the app — listing them here keeps the MCP tool able to reject
-#: them without a live FastAPI instance.
-#:
-#: Parbaked-kernel-mounted exact paths (``/health``, ``/healthz``,
-#: future k8s aliases) live in
-#: :func:`parbaked._kernel_routes.get_kernel_exact_paths` (#898 single
-#: source of truth) and are unioned in below. Pre-#898 this module
-#: carried both sets in one hardcoded ``_RESERVED_EXACT`` literal; the
-#: ``/healthz`` drift surfaced when a v1.4.0 kernel-mount addition
-#: wasn't propagated here, and TESTER Phase 7 pen-test on v1.4.1a3
-#: caught the write-then-fail UX.
-#:
-#: The subtree reservation (``/auth/*``, ``/admin/api/*``) is enforced
-#: by :func:`parbaked._reserved_paths.is_reserved_path`; this set
-#: covers exact-match paths that aren't under those subtrees (or, in
-#: the case of ``/auth`` / ``/admin/api``, the bare prefix string —
-#: which ``is_reserved_path`` already covers, but listing them keeps
-#: the error message specific). Reserved-name pattern mirrors
-#: ``_RESERVED_MODEL_NAMES`` (#484/#507).
-#:
-#: NOTE: ``/admin`` is NOT in this set — a consumer SPA route at
-#: ``/admin/foo`` (an in-app admin dashboard distinct from parbaked's
-#: ``/auth/admin/*`` HTML tree) is legitimate consumer territory.
-#: Pre-#789, the tool over-blocked ALL of ``/admin/*`` (false-positive
-#: that bounced legit consumer HTML pages). Post-#789 only
-#: ``/admin/api/`` is reserved, consistent with the SPA-fallback scope
-#: split documented in ``runtime.py`` ``_BACKEND_PREFIXES``.
-#:
-#: Closes #521 (``/auth/*`` + ``/health``), #530 (``/docs`` /
-#: ``/redoc``), #789 (``/admin/*`` over-block + ``/admin/api/*``
-#: under-block drift between this tool and ``runtime``), and #898
-#: (``/healthz`` drift between kernel mount and MCP-tool literal).
-_FASTAPI_OWNED_EXACT: frozenset[str] = frozenset({
-    "/docs",
-    "/redoc",
-    "/openapi.json",
-})
+#: Back-compat re-export — pre-#929 :mod:`parbaked.mcp.server`
+#: re-exports this name for tests that asserted the FastAPI-owned
+#: exact set lived on the tool module. The single source of truth
+#: moved to :func:`parbaked._kernel_routes.get_fastapi_owned_exact_paths`
+#: (#929 consolidation), and this alias snapshots the helper at import
+#: time so the back-compat shape stays a frozenset.
+_FASTAPI_OWNED_EXACT: frozenset[str] = get_fastapi_owned_exact_paths()
 
 
-def _reserved_path_collision(path: str) -> str | None:
-    """Return a reservation label if ``path`` collides with one parbaked
-    (or FastAPI under parbaked) owns, else ``None``.
+def _reserved_path_collision(
+    path: str, routes_dir: Path | None = None
+) -> tuple[str, ClaimResult] | None:
+    """Return ``(label, claim)`` if ``path`` collides with a reserved
+    surface, else ``None``.
 
-    Exact-match paths return themselves (``"/health"``). Subtree
-    matches return the prefix glob (``"/auth/*"`` / ``"/admin/api/*"``)
-    so the error message can name the rule, not just one offending
-    leaf.
+    ``label`` is the human-readable offender (``"/health"`` for an
+    exact match, ``"/auth/*"`` for a subtree, the offending sibling
+    path for a file-vs-dir collision) so the error message can name
+    the rule, not just one offending leaf. ``claim`` is the
+    :class:`ClaimResult` enum the registry returned — callers that
+    want to specialise the error wording per claim-kind (e.g. "FastAPI
+    owns /docs" vs "parbaked owns /health" vs "routes/admin.py and
+    routes/admin/ both exist") can branch on it.
 
-    Subtree reservation goes through
-    :func:`parbaked._reserved_paths.is_reserved_path` (#789 Lift 5
-    single source of truth). The exact-match table here unions the
-    kernel-mounted exact paths from
-    :func:`parbaked._kernel_routes.get_kernel_exact_paths` (#898
-    — ``/health``, ``/healthz``, future k8s aliases) with the
-    FastAPI-owned exact paths (``/docs``, ``/redoc``,
-    ``/openapi.json``) that FastAPI mounts itself.
+    Subtree reservation, kernel-mounted exact paths, FastAPI-owned
+    exact paths, and file-vs-directory collision all route through the
+    unified :func:`parbaked._kernel_routes.claim_check` registry with
+    :attr:`ClaimKind.ADD_ROUTE` (#929 / #930 — single source of
+    truth, replaces the per-site predicate functions).
 
     Case-fold the candidate before comparing (#602): URL routing is
     case-sensitive at the HTTP layer, but the consumer-route case
@@ -110,21 +103,56 @@ def _reserved_path_collision(path: str) -> str | None:
     are equivalent — pick ``casefold()`` to mirror the #584 pattern.
     """
     candidate = path.casefold()
-    # Union the kernel-mounted exact paths with the FastAPI-owned ones.
-    # Pulling the kernel set live (not stashed in a module-level frozen
-    # snapshot) means a runtime-time addition to
-    # ``get_kernel_exact_paths()`` flows through without an explicit
-    # re-import — the same shape ``is_reserved_path`` uses for the
-    # prefix tuple. The set itself is a frozenset so the union is
-    # constant-time per call and the result hashable.
-    reserved_exact = get_kernel_exact_paths() | _FASTAPI_OWNED_EXACT
-    if candidate in reserved_exact:
-        return candidate
-    if is_reserved_path(candidate):
-        # Name the reserved subtree, not the offending leaf.
-        if candidate == "/auth" or candidate.startswith("/auth/"):
-            return "/auth/*"
-        return "/admin/api/*"
+    claim = claim_check(candidate, kind=ClaimKind.ADD_ROUTE, routes_dir=routes_dir)
+    if claim is ClaimResult.AVAILABLE:
+        return None
+    if claim is ClaimResult.KERNEL_OWNED:
+        # Exact-match kernel paths echo the offender; subtree matches
+        # name the rule.
+        if candidate in {"/auth", "/admin/api"} or candidate.startswith(
+            ("/auth/", "/admin/api/")
+        ):
+            label = "/auth/*" if (
+                candidate == "/auth" or candidate.startswith("/auth/")
+            ) else "/admin/api/*"
+        else:
+            label = candidate
+        return (label, claim)
+    if claim is ClaimResult.FASTAPI_OWNED:
+        return (candidate, claim)
+    if claim is ClaimResult.FILE_DIR_COLLISION:
+        # Report the on-disk sibling that the proposed write would
+        # collide with — the agent gets the actual offending path,
+        # not just the abstract rule. Recompute the offender path the
+        # registry would have flagged so the error message can name
+        # it directly.
+        assert routes_dir is not None  # registry only returns this when set
+        offender = _file_dir_collision_offender(path, routes_dir)
+        return (offender or candidate, claim)
+    return None  # pragma: no cover — exhaustive over ClaimResult
+
+
+def _file_dir_collision_offender(path: str, routes_dir: Path) -> str | None:
+    """Return the on-disk path the proposed ``path`` write collides
+    with under the file-vs-directory rule (#930), or ``None``.
+
+    Mirrors the detection logic in
+    :func:`parbaked._kernel_routes._detect_file_dir_collision` — walks
+    every prefix of the URL segments looking for a sibling-file shape,
+    then checks the leaf for a sibling-directory shape. Returns the
+    first match so the rejection message can name the exact on-disk
+    offender.
+    """
+    parts = [p for p in path.strip("/").split("/") if p]
+    if not parts:
+        return None
+    for i in range(1, len(parts)):
+        ancestor_file = routes_dir.joinpath(*parts[:i]).with_suffix(".py")
+        if ancestor_file.is_file():
+            return str(ancestor_file)
+    leaf_dir = routes_dir.joinpath(*parts)
+    if leaf_dir.is_dir():
+        return str(leaf_dir)
     return None
 
 
@@ -245,9 +273,31 @@ def tool_add_route(
     # normalisation it's ``["docs"]`` → mounts at ``/docs`` and
     # collides with FastAPI's Swagger UI. Normalise first so the
     # reservation check sees the same shape the file system will.
+    #
+    # Post-#929 / #930 the collision check delegates to the unified
+    # :func:`parbaked._kernel_routes.claim_check` registry via the
+    # local wrapper, which detects subtree reservation, kernel-mounted
+    # exact paths, FastAPI-owned exact paths, AND file-vs-directory
+    # sibling collisions (#930) in one call. The ``routes_dir`` is
+    # passed through so the file-vs-dir branch has the project layout
+    # to inspect.
     normalised_path = "/" + "/".join(parts) if parts else "/"
-    offender = _reserved_path_collision(normalised_path)
-    if offender is not None:
+    routes_dir = Path("routes")
+    collision = _reserved_path_collision(normalised_path, routes_dir=routes_dir)
+    if collision is not None:
+        offender, claim = collision
+        if claim is ClaimResult.FILE_DIR_COLLISION:
+            return {
+                "ok": False,
+                "error": (
+                    f"path {path!r} would create a file-vs-directory "
+                    f"collision under routes/: the on-disk layout "
+                    f"already has {offender!r}, and Python's import "
+                    "machinery cannot disambiguate a routes/admin.py "
+                    "file from a routes/admin/ directory. Pick a "
+                    "different path or remove the conflicting sibling."
+                ),
+            }
         return {
             "ok": False,
             "error": (
