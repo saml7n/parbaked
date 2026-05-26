@@ -798,15 +798,30 @@ def test_dev_uses_kernel_runtime_when_signals_present(
 def test_dev_without_parbaked_toml_errors_with_scaffold_hint(
     runner, tmp_path, monkeypatch
 ) -> None:
-    """No `parbaked.toml` → not a parbaked project → exit 1 with a clear
-    pointer at `parbaked new`. No silent fallback to `main:app`; the
-    kernel runtime is the only runtime."""
+    """No `parbaked.toml` → not a parbaked project → exit 1 with the
+    canonical outside-project envelope (#904). No silent fallback to
+    ``main:app``; the kernel runtime is the only runtime.
+
+    #904: pre-fix this site emitted ``"No parbaked.toml in this
+    directory.\\n  Run `parbaked new <name>` to scaffold a project, or
+    cd into one."`` while every other project-scoped verb (``status``,
+    ``jobs``, ``users``, ``admin``, …) emitted ``"No parbaked.toml
+    found. Run `parbaked <cmd>` at your project root."`` — same
+    condition, asymmetric copy. Aligned to canonical via
+    :func:`outside_project_error` so the wording matches the rest of
+    the CLI.
+    """
     monkeypatch.chdir(tmp_path)
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
          patch("parbaked.cli.ops.subprocess.run") as run_mock:
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 1
-    assert "parbaked new" in result.output
+    # Canonical outside-project envelope — byte-identical to what every
+    # other project-scoped CLI verb emits via ``outside_project_error``.
+    assert "No parbaked.toml found" in result.output
+    assert "Run `parbaked dev` at your project root" in result.output
+    # The pre-#904 asymmetric phrasing must be gone.
+    assert "in this directory" not in result.output
     assert run_mock.call_count == 0  # never invoked uvicorn
 
 
