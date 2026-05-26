@@ -433,3 +433,174 @@ def test_routes_dir_defaults_from_config(tmp_path: Path) -> None:
         banner=False,
     )
     assert TestClient(app).get("/ping").json() == {"pong": True}
+
+
+# -------------------- #874: routes/ sibling-relative imports --------------------
+
+
+def test_scaffold_routes_example_demonstrates_absolute_imports() -> None:
+    """The packaged ``routes/_example.py`` scaffold template must
+    demonstrate the absolute-imports convention (#874).
+
+    Background: route files are autoloaded under the synthetic
+    ``parbaked_routes.*`` namespace via
+    ``importlib.util.spec_from_file_location``. That namespace has
+    no real parent package in ``sys.modules``, so sibling-relative
+    imports (``from ..models import X``) raise
+    ``attempted relative import beyond top-level package`` at boot.
+    Pre-#874 the scaffold's ``_example.py`` was silent on this and
+    new users discovered the constraint by stack trace; v1.4.1
+    teaches the template to surface the rule + demonstrate the
+    absolute form.
+
+    Pin the template content so future drift can't silently delete
+    the convention line. Brittle by design — if the convention
+    changes (Path A in #874's brief, mounting under a consumer
+    namespace) this test fires and forces the doc + template + this
+    pin to all move in lockstep.
+    """
+    from parbaked.operations.scaffold import _starter_templates_dir
+
+    example = _starter_templates_dir() / "routes" / "_example.py"
+    body = example.read_text()
+    # The convention is explained in the docstring.
+    assert "absolute imports" in body, (
+        "scaffold routes/_example.py must explain the absolute-imports "
+        "convention in its docstring (#874)"
+    )
+    assert "parbaked_routes.*" in body, (
+        "scaffold routes/_example.py must name the parbaked_routes.* "
+        "namespace so the reader understands WHY relative imports fail "
+        "(#874)"
+    )
+    # And demonstrates the absolute form (commented to keep _example
+    # a no-op shape, but visible to anyone reading the template).
+    assert "from models import" in body, (
+        "scaffold routes/_example.py must demonstrate the absolute "
+        "`from models import ...` form, not just describe it (#874)"
+    )
+    # And explicitly calls out the relative form as the wrong pattern.
+    assert "from ..models" in body, (
+        "scaffold routes/_example.py must explicitly mention the "
+        "relative `from ..models` form as the wrong pattern so the "
+        "agent reading the file can match the error message they "
+        "saw (#874)"
+    )
+
+
+def _clear_consumer_tables_874() -> None:
+    """Strip non-parbaked tables from ``SQLModel.metadata`` so the
+    #874 pair of tests can each define a fresh model class without
+    tripping SQLAlchemy's "Table 'X' is already defined" registry
+    error. Mirrors the helper in ``test_models_autoload.py``.
+    """
+    from sqlmodel import SQLModel
+
+    _parbaked_tables = {
+        "users",
+        "_parbaked_schema_version",
+        "_parbaked_admin_signin_nonce",
+        "_parbaked_admin_revocations",
+        "_parbaked_jobs",
+    }
+    for name in list(SQLModel.metadata.tables):
+        if name not in _parbaked_tables:
+            SQLModel.metadata.remove(SQLModel.metadata.tables[name])
+
+
+def test_routes_file_absolute_import_from_models_boots(tmp_path: Path) -> None:
+    """End-to-end pin (#874): a ``routes/foo.py`` that uses
+    ``from models import Note874Abs`` against the scaffold's
+    root-level ``models.py`` boots cleanly and the route serves
+    traffic.
+
+    Duplicates the shape of ``test_models_autoload``'s round-trip
+    test but with a narrower assertion — this is the contract the
+    scaffold-template fix asks consumer code to follow, so an
+    independent pin here insures #874's recommendation against
+    quiet runtime-side drift. Uses a uniquely-named table
+    (``Note874Abs``) so it can't collide with concurrent tests in
+    the same session that define ``Note``.
+    """
+    _clear_consumer_tables_874()
+    (tmp_path / "models.py").write_text(textwrap.dedent("""
+        from sqlmodel import Field, SQLModel
+
+        class Note874Abs(SQLModel, table=True):
+            id: int | None = Field(default=None, primary_key=True)
+            body: str
+    """).lstrip())
+
+    routes = tmp_path / "routes"
+    routes.mkdir()
+    (routes / "notes.py").write_text(textwrap.dedent("""
+        from fastapi import APIRouter
+        from models import Note874Abs
+
+        router = APIRouter()
+
+        @router.get("")
+        def list_notes():
+            return {"table": Note874Abs.__tablename__}
+    """).lstrip())
+
+    app = _build_app(tmp_path, routes_dir=routes)
+    client = TestClient(app)
+    r = client.get("/notes")
+    assert r.status_code == 200, r.text
+    assert r.json() == {"table": "note874abs"}
+    _clear_consumer_tables_874()
+
+
+def test_routes_file_sibling_relative_import_fails_with_diagnostic(
+    tmp_path: Path,
+) -> None:
+    """Pin the CPython relative-import constraint (#874): a
+    ``routes/foo.py`` using ``from ..models import X`` raises a
+    ``RuntimeError`` at boot — and the diagnostic names the offending
+    file so the agent can find it.
+
+    This is the constraint v1.4.1 reclassifies as permanent (it's a
+    CPython rule about ``__package__`` resolution, not a parbaked
+    paper-cut we can fix without re-mounting under a consumer
+    namespace). The scaffold + AGENTS.md both now route around it
+    by documenting the absolute form. This test pins the failure
+    mode so a future runtime change (e.g. Path A in #874's brief —
+    synthesising parent packages in ``sys.modules``) makes a
+    *deliberate* decision rather than a silent one.
+    """
+    _clear_consumer_tables_874()
+    (tmp_path / "models.py").write_text(textwrap.dedent("""
+        from sqlmodel import Field, SQLModel
+
+        class Note874Rel(SQLModel, table=True):
+            id: int | None = Field(default=None, primary_key=True)
+            body: str
+    """).lstrip())
+
+    routes = tmp_path / "routes"
+    routes.mkdir()
+    (routes / "notes.py").write_text(textwrap.dedent("""
+        from fastapi import APIRouter
+        from ..models import Note874Rel  # noqa: TID252 — pinning the failure
+
+        router = APIRouter()
+    """).lstrip())
+
+    with pytest.raises(RuntimeError) as exc_info:
+        _build_app(tmp_path, routes_dir=routes)
+    msg = str(exc_info.value)
+    # The diagnostic must name the offending file so the agent can
+    # find it without grepping.
+    assert "notes.py" in msg, (
+        f"#874: route-import-failure diagnostic must name the offending "
+        f"file (got: {msg!r})"
+    )
+    # And the underlying ImportError text — surfaces the actual
+    # CPython constraint so the reader knows it's not parbaked-fixable.
+    assert "relative import" in msg, (
+        f"#874: diagnostic must surface the CPython "
+        f"'attempted relative import beyond top-level package' text "
+        f"so the agent recognises it (got: {msg!r})"
+    )
+    _clear_consumer_tables_874()

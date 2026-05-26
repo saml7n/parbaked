@@ -22,6 +22,20 @@ promises a CHANGELOG migration recipe for every breaking change.
 ### Changed
 
 - **AGENTS.md polish — hyphenated-path + `@ratelimit` one-liners (#875)** — route-wiring section now documents (a) the hyphen-rejection convention for `tool_add_route('/foo-bar')` / `parbaked add-route '/foo-bar'` (route files autoload via Python module imports, so route names must be valid Python identifiers — lowercase + underscore, no hyphens) and (b) the `@ratelimit("5/minute")` decorator one-liner with explicit slowapi semantics (*up to 5 requests in the minute window, the 6th gets 429*) pinned per a32 TESTER's clarification. Docs-only — no behaviour change. Pinned by a new `test_agents_md_documents_route_wiring_polish` assertion in `tests/test_data_format_guarantees.py`.
+- **`routes/_example.py` scaffold demonstrates the absolute-imports
+  convention (#874)** — route files autoload under the synthetic
+  `parbaked_routes.*` namespace via
+  `importlib.util.spec_from_file_location`, so sibling-relative
+  imports (`from ..models import Note`) raise
+  `attempted relative import beyond top-level package` at boot — a
+  CPython relative-import constraint, not a parbaked paper-cut. The
+  scaffold's `routes/_example.py` now carries a docstring explaining
+  the rule + a commented `from models import Note` line showing the
+  absolute form against the scaffold's root-level `models.py`.
+  AGENTS.md's "Wiring a route" section surfaces the convention as a
+  permanent bullet; the interim-guidance #14 paragraph is rewritten
+  to mark the rule as **permanent** (post-#874) rather than a
+  workaround scheduled to retire. Runtime behaviour unchanged.
 
 ### Security
 
