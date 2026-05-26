@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
 
 
-def tool_dev(port: int = 8000) -> dict[str, Any]:
+def tool_dev(port: Annotated[int, Field(strict=True)] = 8000) -> dict[str, Any]:
     """Start ``parbaked dev`` in the background. Returns the local URL.
 
     The dev server is left running; the agent should expect the user to
