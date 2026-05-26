@@ -13,7 +13,9 @@ the JWT secret. The other admin tool (``tool_admin_signin``) lives in
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
 
 from parbaked.mcp._shared import with_config_error_envelope
 
@@ -175,7 +177,9 @@ def tool_status() -> dict[str, Any]:
 
 
 @with_config_error_envelope
-def tool_admin_bearer(ttl_hours: int = 12) -> dict[str, Any]:
+def tool_admin_bearer(
+    ttl_hours: Annotated[int, Field(strict=True)] = 12,
+) -> dict[str, Any]:
     """Mint an admin Bearer token for ``/admin/api/*`` (#562).
 
     Returns the same admin-session JWT the cookie carries — drop it
