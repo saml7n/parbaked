@@ -5482,3 +5482,124 @@ def test_mcp_tool_normal_env_still_works(tmp_path: Path) -> None:
     assert "ok" in result
     # And specifically not the #746 error shape — the env is clean.
     assert "PARBAKED_ENV" not in result.get("error", "")
+
+
+# -------------------- #899: Strict[int] on bool-guard-relevant params --------------------
+#
+# #601 added Python-level isinstance(x, bool) guards to ``tool_dev.port``
+# and ``tool_admin_bearer.ttl_hours``; #676 did the same for
+# ``tool_jobs_retry.id`` / ``tool_jobs_cancel.id``. Those guards fire on
+# DIRECT Python calls (``mcp.tool_dev(port=True)``) but were SHADOWED at
+# the MCP protocol surface: FastMCP wraps every tool in a pydantic
+# ``validate_call`` model derived from the param annotations, and plain
+# ``int`` lets pydantic coerce ``True`` → ``1`` BEFORE the function body
+# runs — so an MCP client sending ``{"port": true}`` got a dev server on
+# port 1 (not a structured rejection).
+#
+# Fix: annotate each bool-guard-relevant param as
+# ``Annotated[int, Field(strict=True)]`` so the MCP-side pydantic model
+# rejects ``bool`` (and ``float``) at the boundary. ``ValidationError``
+# is wrapped as ``ToolError`` by FastMCP — the standard MCP wire-protocol
+# error response. Pin behaviour by driving the tool through FastMCP's
+# tool manager (the same code path the stdio transport uses).
+
+
+_BOOL_GUARD_PARAMS = [
+    # (tool_name, kwarg_name)
+    ("dev", "port"),
+    ("admin_bearer", "ttl_hours"),
+    ("jobs_retry", "id"),
+    ("jobs_cancel", "id"),
+]
+
+
+@pytest.mark.parametrize(
+    "tool_name,kwarg_name",
+    _BOOL_GUARD_PARAMS,
+    ids=[f"{t}.{k}" for (t, k) in _BOOL_GUARD_PARAMS],
+)
+def test_mcp_strict_int_rejects_bool_at_protocol_boundary(
+    tool_name: str, kwarg_name: str, tmp_path: Path, monkeypatch
+) -> None:
+    """#899: every MCP tool int param targeted by the #601/#676 bool-guards
+    must REJECT ``True`` at the pydantic boundary instead of letting
+    FastMCP coerce ``True`` → ``1`` past the guard.
+
+    Pre-fix repro: an agent sending ``{"port": true}`` over the MCP wire
+    silently started a dev server on port 1. Post-fix: the pydantic
+    model raises ``ValidationError`` (wrapped as ``ToolError`` by
+    FastMCP) before the function body runs.
+    """
+    import asyncio
+
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+    # Belt-and-braces: if anything slipped past the strict-int guard,
+    # don't let it actually spawn uvicorn / bind a port.
+    monkeypatch.setattr(mcp, "_port_in_use", lambda _p: False)
+    monkeypatch.setattr(mcp, "_port_bindable", lambda _p: True)
+
+    server = mcp.build_server()
+    tool = server._tool_manager._tools[tool_name]
+
+    with pytest.raises(ToolError) as exc:
+        asyncio.run(tool.run({kwarg_name: True}))
+
+    # The pydantic int_type error is part of the FastMCP wrapper's
+    # message — pin the bits that anchor the diagnosis.
+    msg = str(exc.value)
+    assert kwarg_name in msg
+    assert "int" in msg.lower()
+    # Pydantic's strict-int message contains either "int_type" or
+    # "valid integer" — accept either; we don't own the wording.
+    assert ("int_type" in msg) or ("valid integer" in msg)
+
+
+@pytest.mark.parametrize(
+    "tool_name,kwarg_name,value",
+    [
+        ("dev", "port", 8080),
+        ("admin_bearer", "ttl_hours", 24),
+        ("jobs_retry", "id", 1),
+        ("jobs_cancel", "id", 1),
+    ],
+    ids=["dev.port", "admin_bearer.ttl_hours", "jobs_retry.id", "jobs_cancel.id"],
+)
+def test_mcp_strict_int_still_accepts_plain_int(
+    tool_name: str, kwarg_name: str, value: int, tmp_path: Path, monkeypatch
+) -> None:
+    """#899 sanity: the strict-int guard rejects ``bool`` but leaves
+    plain ``int`` arguments untouched — the happy path must keep working
+    over the MCP transport."""
+    import asyncio
+
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+    monkeypatch.setattr(mcp, "_port_in_use", lambda _p: False)
+    monkeypatch.setattr(mcp, "_port_bindable", lambda _p: True)
+    # Stub Popen for tool_dev so we don't actually fork a uvicorn.
+    import subprocess as _subprocess
+
+    class _FakePopen:
+        pid = 99999
+
+        def __init__(self, *a, **k):
+            pass
+
+    monkeypatch.setattr(_subprocess, "Popen", _FakePopen)
+    monkeypatch.setattr(mcp.subprocess, "Popen", _FakePopen)
+
+    server = mcp.build_server()
+    tool = server._tool_manager._tools[tool_name]
+
+    # The call may still return ok=False for a downstream reason (no
+    # jobs table, etc.) — that's fine. The thing this test pins is that
+    # the strict-int guard didn't reject the int at the boundary.
+    result = asyncio.run(tool.run({kwarg_name: value}))
+    assert isinstance(result, dict)
+    # The guard would have raised ``ToolError`` if it tripped — getting
+    # a dict back means the int passed validation.
