@@ -1,0 +1,79 @@
+name: publish-mcp-registry
+
+# Publishes parbaked to the official MCP Registry (registry.modelcontextprotocol.io).
+#
+# Triggers:
+#   - push:tags v* — fires automatically on every stable + alpha tag, so each
+#     release.yml PyPI publish is mirrored to the MCP Registry without manual
+#     work.
+#   - workflow_dispatch — manual trigger so we can re-publish an existing tag
+#     (e.g. when adding this workflow for the first time and v1.4.0 already
+#     shipped without a registry entry).
+#
+# Auth: GitHub OIDC. No PAT, no DNS, no secrets — `id-token: write` is the
+# only permission needed. mcp-publisher exchanges the OIDC token with the
+# registry on `login github-oidc`.
+#
+# Sequencing vs release.yml:
+#   release.yml runs first (verifies tag matches pyproject.toml, runs tests,
+#   builds wheel, publishes to PyPI). This workflow runs independently on the
+#   same tag — there's no hard dependency, but if release.yml fails the
+#   registry will point at a PyPI version that doesn't exist. server.json
+#   `packages[0].identifier = parbaked` from `pypi` registry, so the registry
+#   listing is meaningful only AFTER PyPI publish lands. We don't gate on
+#   release.yml completion explicitly — both run on the same tag push, and
+#   mcp-publisher will just publish the server.json as-is (it doesn't probe
+#   PyPI for liveness at publish time).
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Tag to publish (e.g. v1.4.0). Defaults to current ref."
+        required: false
+        default: ""
+
+permissions:
+  id-token: write   # OIDC token for `mcp-publisher login github-oidc`
+  contents: read    # checkout
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+        with:
+          # When workflow_dispatch is fired with an explicit ref, use it.
+          # Otherwise default to whatever ref triggered the workflow (the
+          # tag for push:tags, the branch for ad-hoc dispatch with no input).
+          ref: ${{ github.event.inputs.ref || github.ref }}
+
+      - name: Verify server.json version matches tag
+        # Same guard pattern release.yml uses for pyproject.toml — catches
+        # the case where server.json drifts behind the tag (e.g. someone
+        # forgets to bump it before tagging). If the version is wrong we
+        # want to fail loudly here rather than publish a mismatched entry
+        # to the registry.
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          version=$(python3 -c 'import json; print(json.load(open("server.json"))["version"])')
+          if [ "$tag" != "$version" ]; then
+            echo "✗ tag $tag != server.json version $version"
+            echo "  Update server.json[version] and server.json[packages][0][version] before tagging."
+            exit 1
+          fi
+          echo "✓ tag $tag matches server.json"
+
+      - name: Install mcp-publisher
+        run: |
+          curl -L "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
+
+      - name: Authenticate to MCP Registry (GitHub OIDC)
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish server to MCP Registry
+        run: ./mcp-publisher publish
