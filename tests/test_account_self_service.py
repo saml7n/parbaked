@@ -1028,3 +1028,46 @@ def test_change_email_sends_courtesy_notice_to_old_address(setup) -> None:
     # Notice goes to the OLD address.
     assert re.search(r"To:\s+alice@example\.com", log)
     assert "changed" in log.lower()
+
+
+def test_email_change_courtesy_notice_sent_to_both_addresses(setup) -> None:
+    """After the swap completes, the courtesy notice fires to BOTH the
+    OLD and the NEW inbox (#906). The OLD-only design caught only the
+    typical attack scenario (attacker changes a legitimate user's email,
+    rightful owner sees the signal at OLD). The symmetric case (legit
+    user moved to a NEW address recently, attacker then compromises and
+    changes again) is only caught if NEW also gets the notice. Both
+    sends share byte-identical copy."""
+    client, buf, pb, _ = setup
+    _, jwt = _sign_up_and_get_token(
+        client, buf, pb, "alice@example.com", "originalpassword"
+    )
+    client.post(
+        "/auth/me/email",
+        json={"new_email": "alice.new@example.com"},
+        headers={"Authorization": f"Bearer {jwt}"},
+    )
+    verify_url = _verify_email_change_url(buf)
+
+    # Clear the recorded sends from signup/verify/approve/request so we
+    # only see the courtesy-notice fan-out below.
+    pb.email.sent.clear()
+    client.get(verify_url)
+
+    # Exactly two sends — one to OLD, one to NEW — and both carry the
+    # same subject/body/html (only the recipient differs).
+    assert len(pb.email.sent) == 2, [m.to for m in pb.email.sent]
+    recipients = {m.to for m in pb.email.sent}
+    assert recipients == {"alice@example.com", "alice.new@example.com"}
+
+    # Both messages are byte-identical apart from ``to``: the subject /
+    # body / html copy is invariant across recipients, so a future
+    # template tweak that drifts the two apart is caught here.
+    old_msg = next(m for m in pb.email.sent if m.to == "alice@example.com")
+    new_msg = next(
+        m for m in pb.email.sent if m.to == "alice.new@example.com"
+    )
+    assert old_msg.subject == new_msg.subject
+    assert old_msg.body == new_msg.body
+    assert old_msg.html == new_msg.html
+    assert "changed" in old_msg.body.lower()
