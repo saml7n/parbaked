@@ -14,6 +14,7 @@ from __future__ import annotations
 import csv
 import logging
 import re
+import shutil
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -640,6 +641,208 @@ def _deserialize_cell(value: str):
     return value
 
 
+# Consumer-code copy whitelist (#812).
+#
+# Pre-fix, eject copied ONLY the kernel runtime artifacts (schema, CSVs,
+# Dockerfile, fly.toml, .env.example, MANIFEST). The "you can leave
+# anytime" promise was materially incomplete — the operator got their
+# data but not the consumer code that talked to it. Moving to a
+# non-parbaked deploy meant re-implementing every route, hook, and
+# SQLModel from scratch.
+#
+# This list pins what eject copies from the project root into the
+# export. Whitelist (not blacklist) by design — a blacklist would
+# silently pull in ``.env`` / ``.git`` / ``.venv`` / SQLite DBs / any
+# secret file the consumer happened to keep in the project root the
+# first time it gained a new shape. The exclusions further below are
+# defence-in-depth for the recursive directory walks.
+#
+# - Top-level FILES: ``hooks.py`` (auth lifecycle hooks; #288),
+#   ``models.py`` (consumer SQLModel tables; #302), ``pyproject.toml``
+#   (Python project metadata + dependencies; needed to install the
+#   ejected project anywhere).
+# - Top-level DIRECTORIES (recursive): ``routes/`` (FastAPI route
+#   modules auto-discovered at boot; #181), ``models/`` (the package
+#   form of ``models.py`` — ``_autoload_consumer_models`` accepts
+#   either), ``web/`` (the SPA / static frontend the starter scaffolds).
+#
+# Adding a new whitelist entry: update both ``_CONSUMER_CODE_FILES`` /
+# ``_CONSUMER_CODE_DIRS`` and the manifest's "consumer code" section
+# in :func:`_render_manifest`. The test ``test_eject_completeness.py``
+# pins the contract; a future scaffold addition (e.g. ``cli/``) that
+# should round-trip belongs here.
+_CONSUMER_CODE_FILES = (
+    "hooks.py",
+    "models.py",
+    "pyproject.toml",
+)
+_CONSUMER_CODE_DIRS = (
+    "routes",
+    "models",  # package form of ``models.py``
+    "web",
+)
+
+# Names that NEVER get copied when walking a whitelisted directory.
+# Defence-in-depth against:
+#
+# - ``__pycache__`` — compiled bytecode caches; binary, regenerable,
+#   noise in the export.
+# - ``.git`` / ``.venv`` / ``.parbaked`` — version-control state,
+#   virtualenv binaries, parbaked's own runtime state (secrets file
+#   ``.parbaked.json`` lives here). Pulling any of these into the
+#   export would leak machine paths, GB of binaries, or the
+#   per-deploy secrets file.
+# - ``.env`` / ``.env.*`` — production secrets. The whitelist above
+#   doesn't include them, but a future routes-subdirectory ``.env``
+#   (some consumers split per-route config) would otherwise ride
+#   along with the recursive copy.
+# - ``*.db`` / ``*.sqlite*`` — SQLite databases. The data already
+#   ships as CSVs in ``data/``; the raw DB file would duplicate the
+#   payload AND carry every internal kernel table (admin nonces,
+#   revocations) the operator may not want round-tripped verbatim.
+# - ``.DS_Store`` / ``*.pyc`` — OS / Python noise.
+#
+# Names match either exactly (``.env``, ``__pycache__``) or by glob
+# (``*.db``, ``.env.*``). The walk applies both forms.
+_CONSUMER_CODE_EXCLUDE_NAMES = frozenset({
+    "__pycache__",
+    ".git",
+    ".venv",
+    ".parbaked",
+    ".env",
+    ".DS_Store",
+})
+_CONSUMER_CODE_EXCLUDE_GLOBS = (
+    ".env.*",
+    "*.db",
+    "*.sqlite",
+    "*.sqlite3",
+    "*.sqlite-journal",
+    "*.pyc",
+)
+
+
+def _is_excluded_consumer_path(name: str) -> bool:
+    """Return True if ``name`` matches the eject exclusion list (#812).
+
+    Applied to every entry the recursive consumer-code copy walks. The
+    whitelist above pins WHAT we copy from the project root; this
+    function pins what we PRUNE during the per-directory walk. A
+    ``.env`` file living three levels deep inside ``routes/`` is
+    excluded by the same rule as a top-level ``.env`` — the operator
+    never has to audit the export for secret bleed.
+    """
+    if name in _CONSUMER_CODE_EXCLUDE_NAMES:
+        return True
+    import fnmatch
+    return any(fnmatch.fnmatch(name, pat) for pat in _CONSUMER_CODE_EXCLUDE_GLOBS)
+
+
+def _copy_consumer_code(
+    project_root: Path, output_dir: Path
+) -> list[str]:
+    """Copy the consumer's project files into ``output_dir`` (#812).
+
+    Walks :data:`_CONSUMER_CODE_FILES` and :data:`_CONSUMER_CODE_DIRS`
+    (a whitelist — never a blacklist) from ``project_root`` and copies
+    each entry into ``output_dir`` preserving relative structure.
+    Missing entries (the consumer hasn't scaffolded everything) are
+    skipped silently; ``hooks.py`` is optional, ``models.py`` is
+    optional, etc.
+
+    Symlinks are deliberately NOT followed: a symlinked ``routes/``
+    pointing at ``/etc/passwd`` would otherwise traverse the FS via
+    the recursive copy. ``shutil.copy2`` on a file copies content +
+    metadata; for directories we use ``shutil.copytree`` with
+    ``symlinks=True`` so links are preserved as links (not chased),
+    and an ``ignore`` callback prunes the exclusion list at every
+    level of the walk.
+
+    Returns the sorted list of relative paths copied — used by the
+    manifest renderer to tell the operator what's inside the
+    consumer-code section. An empty list (e.g. ``parbaked new x &&
+    cd x && parbaked eject`` before the consumer has written anything
+    custom — actually still lists the scaffold) is fine; the manifest
+    section is just omitted.
+
+    The output_dir must NOT itself be inside ``project_root`` in a
+    way that would create a recursive copy. The whitelist of explicit
+    names sidesteps this for the default case (``parbaked-export/``
+    isn't in the list), but if a consumer somehow added
+    ``parbaked-export`` to one of the whitelist dir names we'd still
+    skip it at the dir-walk level — the resolved output path is the
+    sentinel.
+    """
+    copied: list[str] = []
+    resolved_output = output_dir.resolve()
+
+    def _ignore(src_dir: str, names: list[str]) -> list[str]:
+        # ``shutil.copytree``'s ignore callback fires once per
+        # directory visited; return the entries to skip. Filters
+        # both the exclusion-name set AND any path that resolves
+        # back into the output directory (the symlink-loop guard).
+        pruned: list[str] = []
+        for name in names:
+            if _is_excluded_consumer_path(name):
+                pruned.append(name)
+                continue
+            try:
+                full = (Path(src_dir) / name).resolve()
+            except OSError:
+                pruned.append(name)
+                continue
+            if full == resolved_output or resolved_output in full.parents:
+                pruned.append(name)
+        return pruned
+
+    for filename in _CONSUMER_CODE_FILES:
+        src = project_root / filename
+        if not src.is_file():
+            continue
+        # Refuse to follow a symlink at the top level — a malicious
+        # ``hooks.py -> /etc/passwd`` shouldn't leak.
+        if src.is_symlink():
+            logger.warning(
+                "Skipping consumer file %r: symlinks are not copied by "
+                "eject (security).",
+                filename,
+            )
+            continue
+        dest = output_dir / filename
+        shutil.copy2(src, dest)
+        copied.append(filename)
+
+    for dirname in _CONSUMER_CODE_DIRS:
+        src = project_root / dirname
+        if not src.is_dir():
+            continue
+        if src.is_symlink():
+            logger.warning(
+                "Skipping consumer directory %r: symlinks are not "
+                "followed by eject (security).",
+                dirname,
+            )
+            continue
+        dest = output_dir / dirname
+        # If a prior eject left a copy in place, overwrite — eject's
+        # idempotency contract (#290) extends to consumer code.
+        if dest.exists():
+            shutil.rmtree(dest)
+        shutil.copytree(
+            src,
+            dest,
+            symlinks=True,
+            ignore=_ignore,
+        )
+        # Walk what landed so the manifest enumerates the files, not
+        # just the directory name.
+        for path in sorted(dest.rglob("*")):
+            if path.is_file():
+                copied.append(str(path.relative_to(output_dir)))
+
+    return sorted(copied)
+
+
 def _render_env_example(config: ParbakedConfig) -> str:
     """Produce a .env.example listing every PARBAKED_* knob the deployed
     app would expect, with the in-use values commented out as starting
@@ -681,8 +884,10 @@ def _render_manifest(
     row_counts: dict[str, int],
     consumer_table_names: list[str] | None = None,
     live_dialect: str = "sqlite",
+    consumer_code_files: list[str] | None = None,
 ) -> str:
     consumer_table_names = consumer_table_names or []
+    consumer_code_files = consumer_code_files or []
     parbaked_rows = "\n".join(
         f"- ``data/{name}.csv`` — {count} row(s)"
         for name, count in row_counts.items()
@@ -706,6 +911,27 @@ with ``sqlite3 <db> < schema.sqlite.sql``.
 {consumer_rows}"""
     else:
         consumer_block = ""
+
+    if consumer_code_files:
+        consumer_code_rows = "\n".join(
+            f"- ``{path}``" for path in consumer_code_files
+        )
+        consumer_code_block = f"""
+
+### Consumer code — your application source
+
+Copied verbatim from your project root so the export is a
+self-contained project layout (#812). The whitelist is
+intentional and conservative: ``hooks.py`` / ``models.py`` /
+``pyproject.toml`` + ``routes/`` / ``models/`` / ``web/``. The
+following are **never** copied (security): ``.env`` / ``.env.*`` /
+``.parbaked/`` / ``.venv/`` / ``.git/`` / ``__pycache__/`` /
+``*.db`` / ``*.sqlite*``. Audit before redistributing if you
+added secrets to ``pyproject.toml`` or to a route module.
+
+{consumer_code_rows}"""
+    else:
+        consumer_code_block = ""
 
     return f"""\
 {MANIFEST_SENTINEL}
@@ -746,7 +972,7 @@ from parbaked **v{__version__}**.
   ``parbaked_data`` volume mount.
 - ``.env.example`` — every ``PARBAKED_*`` knob the deployed app expected.
   Secrets are listed by name only; copy your live values from your
-  secret store.
+  secret store.{consumer_code_block}
 
 ## Format details
 
@@ -1100,6 +1326,18 @@ def eject(
     # Env-var contract.
     (output_dir / ".env.example").write_text(_render_env_example(config))
 
+    # Consumer code (#812). Copy hooks.py / models.py / routes/ /
+    # pyproject.toml from the project root so the operator gets a
+    # self-contained project layout — not just the kernel runtime +
+    # DB. Whitelist of explicit names sidesteps secret bleed
+    # (``.env`` / ``.parbaked/`` / SQLite files); see
+    # :data:`_CONSUMER_CODE_FILES` / :data:`_CONSUMER_CODE_DIRS`
+    # and :func:`_copy_consumer_code` for the contract. Project
+    # root is cwd (the directory containing parbaked.toml — same
+    # convention as ``require_in_project`` / ``_autoload_consumer_models``).
+    project_root = Path.cwd()
+    consumer_code_files = _copy_consumer_code(project_root, output_dir)
+
     # Manifest pointing at the public Data Format Guarantees doc.
     # ``live_dialect`` lets the manifest tell the operator which of the
     # per-dialect schema files ``schema.sql`` is a copy of (#577).
@@ -1110,6 +1348,7 @@ def eject(
             row_counts,
             consumer_table_names,
             live_dialect=manifest_dialect,
+            consumer_code_files=consumer_code_files,
         )
     )
 

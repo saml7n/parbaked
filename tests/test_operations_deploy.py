@@ -68,22 +68,31 @@ def test_generate_deploy_files_writes_dockerignore_at_cwd(
 
     files = deploy_op.generate_deploy_files(config)
 
-    assert files.dockerignore_written == Path(".dockerignore")
+    assert files.dockerignore == Path(".dockerignore")
+    assert files.dockerignore_updated is True
     assert (tmp_path / ".dockerignore").exists()
     # Must NOT have been written inside the build dir.
     assert not (tmp_path / ".parbaked" / "build" / ".dockerignore").exists()
 
 
-def test_generate_deploy_files_leaves_user_dockerignore_alone(
+def test_generate_deploy_files_overwrites_stale_dockerignore(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """If the user has hand-written a ``.dockerignore``, we don't
-    clobber it — ``dockerignore_written`` is ``None`` so the surface
-    can suppress its "Generated .dockerignore" banner."""
+    """#888: pre-#248-era projects carry a ``.dockerignore`` missing
+    the ``.venv/`` line. ``parbaked deploy`` MUST regenerate it on
+    every deploy (same contract as Dockerfile + fly.toml) so the
+    upgrade path doesn't silently boot-loop the container.
+
+    Headline regression test: a stale ``.dockerignore`` shaped like
+    fairshare's pre-v1.4 file gets fixed in place.
+    """
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
-    (tmp_path / ".dockerignore").write_text("# user-owned\n")
-    original = (tmp_path / ".dockerignore").read_text()
+    # Pre-#248-era file: no ``.venv/`` line — exactly the fairshare
+    # upgrade-path footgun.
+    (tmp_path / ".dockerignore").write_text(
+        "__pycache__/\n*.pyc\n.git/\nserver/.venv/\n"
+    )
     monkeypatch.setattr(
         "parbaked.operations.deploy.ensure_volume", lambda _config: True
     )
@@ -91,8 +100,97 @@ def test_generate_deploy_files_leaves_user_dockerignore_alone(
 
     files = deploy_op.generate_deploy_files(config)
 
-    assert files.dockerignore_written is None
-    assert (tmp_path / ".dockerignore").read_text() == original
+    assert files.dockerignore_updated is True, (
+        "stale .dockerignore must be regenerated — leaving it in place "
+        "is the #888 prod regression"
+    )
+    body = (tmp_path / ".dockerignore").read_text()
+    assert ".venv/" in body, (
+        "regenerated .dockerignore MUST include .venv/ — without it the "
+        "host's .venv/ COPYs into the container and clobbers the freshly-"
+        "built Linux .venv/bin/uvicorn (#888 root cause)"
+    )
+    # And the stale "server/.venv/" pattern is gone — the new template
+    # supersedes whatever was there.
+    assert "server/.venv/" not in body
+
+
+def test_generate_deploy_files_dockerignore_idempotent_when_current(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#888: a second ``parbaked deploy`` against a project that already
+    has the managed ``.dockerignore`` is a no-op for that file — no
+    mtime churn, no rewrite, no spurious ``git status`` diff. Devs
+    run ``parbaked deploy`` multiple times per session and each call
+    must not dirty the working tree.
+    """
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+    monkeypatch.setattr(
+        "parbaked.operations.deploy.ensure_volume", lambda _config: True
+    )
+    config = ParbakedConfig()
+
+    # First deploy: writes the managed file.
+    files_first = deploy_op.generate_deploy_files(config)
+    assert files_first.dockerignore_updated is True
+
+    import os
+    mtime_after_first = os.stat(tmp_path / ".dockerignore").st_mtime
+
+    # Second deploy: bytes already match → no write, idempotent.
+    files_second = deploy_op.generate_deploy_files(config)
+    assert files_second.dockerignore_updated is False, (
+        "second deploy on an up-to-date .dockerignore must be a no-op"
+    )
+    assert os.stat(tmp_path / ".dockerignore").st_mtime == mtime_after_first, (
+        "idempotent path must skip the write so the mtime doesn't change "
+        "and `git status` stays quiet"
+    )
+
+
+def test_run_deploy_skips_dockerignore_when_user_owns_deploy_files(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#888 escape hatch: an operator who wants to keep a hand-crafted
+    ``.dockerignore`` keeps a hand-written ``Dockerfile`` (or
+    ``fly.toml``) at project root too. ``user_owns_deploy_files()``
+    short-circuits ``run_deploy`` before ``generate_deploy_files`` is
+    ever called — so the user's ``.dockerignore`` stays untouched
+    across deploys.
+
+    This is the same eject-style escape ``Dockerfile`` + ``fly.toml``
+    use today. Operators don't lose their customisations; they just
+    take ownership of the whole build surface.
+    """
+    monkeypatch.chdir(tmp_path)
+    # User-owned Dockerfile at project root: parbaked steps out of the way.
+    (tmp_path / "Dockerfile").write_text("FROM python:3.12-slim\n")
+    user_dockerignore = "# my hand-crafted ignore list\nfoo/\nbar/\n"
+    (tmp_path / ".dockerignore").write_text(user_dockerignore)
+
+    def fake_run(cmd, *args, **kwargs):
+        class _R:
+            returncode = 0
+        return _R()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    # No frontend preflight needed; bare-Config short-circuit is fine.
+    rc = deploy_op.run_deploy(
+        ParbakedConfig.model_construct(),
+        skip_frontend_preflight=True,
+    )
+
+    assert rc == 0
+    # The user's .dockerignore is byte-for-byte preserved — parbaked
+    # never touches the project root once the user owns the deploy
+    # files.
+    assert (tmp_path / ".dockerignore").read_text() == user_dockerignore, (
+        "user-owned deploy projects (hand-written Dockerfile at root) "
+        "must keep their own .dockerignore untouched — this is the "
+        "#888 escape hatch"
+    )
 
 
 def test_generate_deploy_files_propagates_value_error(
