@@ -583,6 +583,16 @@ def test_add_route_rejects_dotdot_anywhere_in_path(tmp_path: Path) -> None:
         "/admin/api",
         "/admin/api/users",
         "/health",
+        # #898: ``/healthz`` is the k8s-idiomatic alias mounted by the
+        # parbaked kernel since v1.4.0 (4B-LOW1, a31 LOWs). Pre-fix the
+        # MCP tool's hardcoded ``_RESERVED_EXACT`` literal listed only
+        # ``/health``, so ``tool_add_route("/healthz")`` wrote the file
+        # and the next ``parbaked dev`` boot crashed on the runtime
+        # collision check — the exact write-then-fail UX the tool's
+        # docstring says it prevents. Now driven by
+        # ``get_kernel_exact_paths()`` so any future k8s alias the
+        # kernel adds inherits the rejection automatically.
+        "/healthz",
         "/docs",
         "/redoc",
         "/openapi.json",
@@ -634,6 +644,11 @@ def test_add_route_valid_path_still_accepted(tmp_path: Path) -> None:
         "/docs/",
         "/redoc/",
         "/health/",
+        # #898: ``/healthz/`` trailing-slash variant of the k8s alias.
+        # Same normalisation pin as ``/docs/`` etc. — the
+        # ``/`` + ``/``-joined-parts normaliser collapses to
+        # ``/healthz`` and the reservation check trips on the helper.
+        "/healthz/",
         "/auth/",
         "/admin/api/",
         "/openapi.json/",
@@ -667,6 +682,15 @@ def test_add_route_rejects_reserved_paths_with_trailing_slash(
         "/Auth/login",
         "/Health",
         "/HEALTH",
+        # #898: ``/healthz`` k8s-alias case variants — same casefold
+        # rule that closed the ``/Auth`` / ``/Health`` gap applies to
+        # the new alias too. ``get_kernel_exact_paths()`` returns
+        # lowercase ASCII paths, and the tool casefolds the candidate
+        # before the membership check, so capitalisation flips can't
+        # bypass the reservation.
+        "/Healthz",
+        "/HEALTHZ",
+        "/HealthZ",
         "/Admin/api",
         "/Admin/api/users",
         "/ADMIN/api/users",
@@ -719,6 +743,11 @@ def test_add_route_allows_lookalike_consumer_paths(tmp_path: Path) -> None:
     for legitimate in (
         "/authentic",
         "/healthy",
+        # #898: ``/healthz`` is reserved but lookalike leaves that
+        # merely share a letter prefix must still pass. Pins the
+        # boundary precision around the new k8s alias.
+        "/healthier",
+        "/healthcheck",
         "/administrators",
         "/docsite",
         # #789: consumer /admin/* HTML namespace (non-api) is now allowed.
