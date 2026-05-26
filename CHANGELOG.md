@@ -9,6 +9,20 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ## [Unreleased]
 
+## [1.4.1a1] — 2026-05-26
+
+First alpha of the v1.4.1 hotfix cycle. Closes the polish + security backlog deferred from v1.4.0 stable plus a fairshare-prod-blocking deploy regression (#888). 11 PRs across 19 GH issues + 5 a32-deferral findings — all carry the **Invariant + Siblings + Per-site disposition** discipline from the structural-over-spot-fix rule.
+
+**Headline themes:**
+
+- **Security hardening.** Pwned Passwords top-10K bundled wordlist gates signup + reset (#824); Cf-category Unicode rejected on user-supplied name fields (#772 — closes RLO/LRE/ZWSP family); open-redirect audit + invariant test (#823); CodeQL workflow lands (#822); security.txt at `/.well-known/security.txt` (#820); Dependabot config (#821).
+- **Deploy / fly upgrade-path completeness.** `parbaked deploy` now regenerates `.dockerignore` on every invocation as a framework-managed file (#888) — closes the silent `.venv` clobber on pre-#248 projects upgrading across versions. Sibling of #851's Dockerfile-managed-file pattern.
+- **Public surfaces stabilise.** `parbaked.require_admin` FastAPI dependency for admin-gated consumer routes (#873). `parbaked.get_reserved_route_prefixes()` + `get_kernel_owned_prefixes()` (#877) consolidate kernel route ownership across three internal consumers.
+- **CLI / dev DX.** `parbaked dev` fails loudly on port-bind race via pre-flight `bind()` + stderr-marker catch (#876, multi-OS); top-of-range collision hint capped at 65535 (#775); three new `--json` verbs (`email setup` / `email test` / `deploy`) (#769); CONTRIBUTING.md (#813) + CODE_OF_CONDUCT.md (#829).
+- **Eject completeness.** Byte-identical CSV NULL round-trip pinned (#811); consumer app code (hooks/models/routes/pyproject) now copied with whitelist + security exclusions (#812).
+- **MCP Registry publishing.** `publish-mcp-registry` GitHub workflow via OIDC publishes `server.json` to `registry.modelcontextprotocol.io` on every tag push (#881).
+- **Agent-native docs.** AGENTS.md hyphenated-path + `@ratelimit("5/minute")` one-liners (#875). `routes/_example.py` scaffold demonstrates absolute-imports convention; #14 reclassified from interim workaround to **permanent CPython relative-import convention** (#874).
+
 ### Added
 
 - **`parbaked.require_admin` — public FastAPI dependency for admin-gated consumer routes (#873).** Drop-in `Depends(require_admin)` on any consumer-defined route to gate it on the kernel admin session cookie. Reads `parbaked_admin_session`, validates the audience-scoped JWT against the live `ParbakedConfig` (per-app `iss` binding from #747, so a cookie from App A can't unlock App B), checks the persistent revocation table (#200 / #424 — captured cookies can't be replayed after admin logout), and returns the decoded payload (`sub` / `jti` / `exp` / `iat` / `iss` / `aud`) so the route can read claims. Raises `HTTPException(401)` with `WWW-Authenticate: Cookie` on missing/forged/expired/cross-app/revoked. Supersedes the AGENTS.md-documented v1.4.0 workaround that asked consumers to call `verify_admin_session_token` from `parbaked.auth.tokens` directly inside a `Depends(...)`; the internal symbol stays in place because the kernel's own admin routes still use it. Importable as both `from parbaked import require_admin` (canonical top-level surface) and `from parbaked.auth import require_admin`.
