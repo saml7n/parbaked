@@ -547,6 +547,34 @@ def test_add_route_then_autoloader_mounts_without_crashing(tmp_path: Path) -> No
     ), [getattr(r, "path", None) for r in app.routes]
 
 
+# -------------------- add_route (#924: broken-toml gate) --------------------
+
+
+def test_add_route_surfaces_broken_toml_and_skips_write(tmp_path: Path) -> None:
+    """#924: ``tool_add_route('/foo')`` against a malformed
+    ``parbaked.toml`` must surface the standard parse-error envelope
+    AND leave the filesystem untouched. Pre-fix, the tool silently
+    bypassed the broken-toml gate (returned ``ok: True``, wrote
+    ``routes/foo.py``) while every other MCP tool — ``tool_status``,
+    ``tool_users_list``, ``tool_jobs_list``, ``tool_admin_bearer``,
+    ``tool_email_setup_status`` — correctly surfaced "Failed to parse
+    parbaked.toml: TOMLDecodeError...". Agents driving a broken
+    project would happily layer routes on top of a config that won't
+    boot. The fix wires :func:`parbaked.mcp._shared.load_config` (and
+    the ``@with_config_error_envelope`` translator) into the tool so
+    the broken-toml gate is byte-identical across the MCP surface."""
+    (tmp_path / "parbaked.toml").write_text("this is = not [ valid toml ]]] }}}")
+    result = mcp.tool_add_route("/foo")
+    assert result["ok"] is False
+    # Same wording as the other broken-toml surfaces (#335).
+    assert "parbaked.toml" in result["error"]
+    assert "TOMLDecodeError" in result["error"]
+    # No route file written — the write-then-fail UX the gate prevents.
+    assert not (tmp_path / "routes").exists() or not any(
+        (tmp_path / "routes").iterdir()
+    )
+
+
 # -------------------- add_route (#151: path traversal) --------------------
 
 
@@ -2189,6 +2217,55 @@ def test_add_model_exact_case_duplicate_still_uses_existing_error(
     assert second["ok"] is False
     assert "already defines" in second["error"]
     assert "Thing" in second["error"]
+
+
+# -------------------- add_model (#924: broken-toml gate) ---------------------
+
+
+def test_add_model_surfaces_broken_toml_fields_dict(tmp_path: Path) -> None:
+    """#924: ``tool_add_model('Note', {...})`` against a malformed
+    ``parbaked.toml`` must surface the standard parse-error envelope
+    AND leave ``models.py`` untouched. Pre-fix, every entry path
+    (``fields=None`` / ``fields={}`` / ``fields={...}``) silently
+    bypassed the broken-toml gate that every other MCP tool honoured.
+    Fix mirrors the ``tool_add_route`` gate via
+    :func:`parbaked.mcp._shared.load_config` + the
+    ``@with_config_error_envelope`` translator."""
+    (tmp_path / "parbaked.toml").write_text("this is = not [ valid toml ]]] }}}")
+    result = mcp.tool_add_model("Note", {"body": "str"})
+    assert result["ok"] is False
+    assert "parbaked.toml" in result["error"]
+    assert "TOMLDecodeError" in result["error"]
+    # No models.py written — write-then-fail UX the gate prevents.
+    assert not (tmp_path / "models.py").exists()
+
+
+def test_add_model_surfaces_broken_toml_fields_none(tmp_path: Path) -> None:
+    """#924 (``fields=None`` path): pre-fix this path returned the
+    ``fields must be a dict, got None`` envelope without ever parsing
+    parbaked.toml — agents who would have hit the broken-toml gate
+    on every other tool got an unrelated error message here. Post-fix
+    the gate runs FIRST so the operator gets the same parse-error
+    surface regardless of which entry path they took."""
+    (tmp_path / "parbaked.toml").write_text("this is = not [ valid toml ]]] }}}")
+    result = mcp.tool_add_model("Note")  # fields=None default
+    assert result["ok"] is False
+    assert "parbaked.toml" in result["error"]
+    assert "TOMLDecodeError" in result["error"]
+    assert not (tmp_path / "models.py").exists()
+
+
+def test_add_model_surfaces_broken_toml_empty_fields(tmp_path: Path) -> None:
+    """#924 (``fields={}`` path): the per_user template would otherwise
+    append a class with just ``id`` + ``user_id`` (no consumer fields)
+    against a broken-config project. Post-fix the gate fires first
+    and ``models.py`` stays untouched."""
+    (tmp_path / "parbaked.toml").write_text("this is = not [ valid toml ]]] }}}")
+    result = mcp.tool_add_model("Note", {})
+    assert result["ok"] is False
+    assert "parbaked.toml" in result["error"]
+    assert "TOMLDecodeError" in result["error"]
+    assert not (tmp_path / "models.py").exists()
 
 
 # -------------------- users_list / users_approve --------------------

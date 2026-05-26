@@ -20,6 +20,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from parbaked.cli._paths import validate_path_arg
+from parbaked.mcp._shared import load_config, with_config_error_envelope
 
 _SAFE_ANNOTATION_NODES: tuple[type[ast.AST], ...] = (
     ast.Name,
@@ -463,6 +464,7 @@ def _insert_imports(source: str, imports: list[str]) -> str:
     return head + block + tail
 
 
+@with_config_error_envelope
 def tool_add_model(
     name: str,
     fields: dict[str, str] | None = None,
@@ -486,6 +488,24 @@ def tool_add_model(
 
     if not _srv._in_parbaked_project():
         return _srv._outside_project('add_model')
+    # #924: surface a broken ``parbaked.toml`` BEFORE writing to
+    # ``models.py``. Pre-fix, ``tool_add_model('Note', {...})`` against
+    # a malformed parbaked.toml returned ``ok: True`` and appended the
+    # SQLModel class — agents would then layer further models on top of
+    # a project that won't boot. Every OTHER MCP tool surfaces the TOML
+    # parse error via :func:`parbaked.mcp._shared.load_config` (the
+    # ``ParbakedConfig`` constructor's ``_read_file`` translates
+    # ``tomllib.TOMLDecodeError`` into ``ParbakedConfigError``, and the
+    # ``@with_config_error_envelope`` decorator wraps it as the standard
+    # MCP envelope). Mirror the same precheck here so the broken-toml
+    # gate is byte-identical across the tool surface. Runs at the top
+    # of the function (before the ``fields`` type-guard) so EVERY entry
+    # path (``fields=None`` / ``fields={}`` / ``fields={...}``) gets
+    # the gate — pre-fix only the ``fields={}`` / ``fields={...}``
+    # paths would later trip the parser, and the ``fields=None`` path
+    # never did. The result is intentionally discarded — we only need
+    # the parse to fire.
+    load_config()
     # #690: type-guard ``name`` up front. Pre-fix, a non-str argument
     # (int/bool/float/None) leaked raw ``AttributeError`` from
     # ``name.isidentifier()`` / ``name.lower()`` instead of the standard
