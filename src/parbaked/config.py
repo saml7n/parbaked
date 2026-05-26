@@ -1014,6 +1014,41 @@ class ParbakedConfig(BaseSettings):
                     "to brute-force against issued tokens."
                 )
 
+            # Post-construction guard for the ``approval_token_secret``
+            # prod-entropy floor (#902). Independent of jwt_secret's
+            # floor because the fallback chain in
+            # :meth:`effective_approval_secret` only kicks in when
+            # ``approval_token_secret`` is empty — if an operator
+            # explicitly sets it to a weak value (``"secret"``,
+            # ``"x" * 4``, etc.) jwt_secret's validator never sees the
+            # value and the weak secret keys every admin-approval /
+            # email-verify / password-reset HMAC. Defense-in-depth:
+            # only the explicit-non-empty path is validated; empty is
+            # allowed through so the documented fallback continues to
+            # work.
+            if self.approval_token_secret:
+                approval_stripped = self.approval_token_secret.strip()
+                if len(approval_stripped) < 48:
+                    from parbaked.exceptions import ParbakedConfigError
+
+                    raise ParbakedConfigError(
+                        "approval_token_secret must be at least 48 "
+                        "non-whitespace characters in production mode "
+                        "when set explicitly. Got a value of length "
+                        f"{len(self.approval_token_secret)} "
+                        f"({len(approval_stripped)} after stripping "
+                        "whitespace). Leave it unset to inherit "
+                        "``jwt_secret`` (the documented fallback), or "
+                        "generate a strong dedicated secret with "
+                        "`openssl rand -hex 32` and set it via "
+                        "PARBAKED_APPROVAL_TOKEN_SECRET (or fly "
+                        "secrets / equivalent). This secret keys the "
+                        "HMAC on admin-approval, email-verify, and "
+                        "password-reset magic links — a short or "
+                        "placeholder value here makes those tokens "
+                        "trivial to forge."
+                    )
+
     def effective_approval_secret(self) -> str:
         """Return the secret used to sign approval tokens (fallback chain)."""
         return self.approval_token_secret or self.jwt_secret
