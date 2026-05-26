@@ -17,6 +17,39 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
+## [1.4.0] — 2026-05-26
+
+First stable release of the v1.4 minor. Identical wheel contents to `v1.4.0a32` — no code delta between a32 and stable, just the version-string bump. Consolidates 32 alphas of structural hardening, security closures, and agent-DX work.
+
+**Headline themes across a9 → a32:**
+
+- **Durable job queue.** `enqueue()` + autoload-`hooks.py` + worker retry-with-backoff (#445/#446/#447); idempotency keys via partial UNIQUE index (#475); script-bootstrap `function_ref` canonicalisation via `__code__.co_filename` + `os.path.samefile()` (#10, #859); `--json` RC parity sweep across 17 verbs (#11); failure-tolerant concurrent migration envelope (Sam's 8th a31 item).
+- **Auth/admin hardening.** Approval-decision nonce + email-change nonce + admin-signin one-shot (#205/#542/#629); reset-password + email-change `fp` is HMAC of the bcrypt salt prefix (no salt leakage in public tokens — #819); per-user revocation via `revoked_at` (#424); admin session JTI cross-restart persistence; full pydantic-422 input redaction across dict + list + scalar + form-encoded + text/plain + multipart shapes (#815, #842, #842-scalar, #842-multipart structural via Content-Type 415-reject).
+- **Schema migration discipline.** `MigrationStateCorrupt` envelope covers all 9 corruption shapes (multi-row, future-version, unknown-version, NULL, str-in-int-column, float, etc.) via single `isinstance(version, int)` guard (#807, #12, #850 family); the helper `current_version` is now public so `parbaked status` (CLI + MCP) + `parbaked dev` pre-flight share the same loud-failure semantics; concurrent `apply_migrations` race-symptom IntegrityError → friendly envelope (a31 8th item).
+- **Deploy / fly.io integration.** Dockerfile drops privileges via runtime entrypoint shim (gosu) instead of image-level `USER parbaked`, closing the pre-existing-fly-volume permission regression that broke upgrade-path deploys (#851); deploy wizard persists `fly_app_name` immediately after `fly apps create` to close the orphaned-paid-app footgun (#9); generated `fly.toml` defaults `trust_proxy_headers=False` with explicit boot WARN if opted in (#794).
+- **Eject completeness.** Round-trip preserves UNIQUE indexes (#840), canonical NULL marker for CSV (#811), data-format guarantees pinned across surfaces.
+- **HTTP correctness.** `--no-proxy-headers` on uvicorn so parbaked owns the X-Forwarded-For trust decision (#722); body size limit middleware; SPA-fallback path handling; `/healthz` alias on `/health` for k8s liveness probes (4B-LOW1); JSON-only endpoints return HTTP 415 for non-JSON Content-Type before pydantic touches the body (#2B / a32).
+- **CLI / MCP surface.** `parbaked status` + MCP `tool_status` agree on schema-version state (#848/#849); MCP `tool_add_route` accepts FastAPI path-param segments (#15); `tool_users_issue_reset` mirrors #790 default-omit URL pattern (#841); HMAC algo-tag validation on inbound webhook headers (#3a); friendly envelope discipline at the `parbaked dev` boundary covering `hooks.py` import errors (#4).
+- **Agent-native polish.** AGENTS.md interim-guidance for the v1.4.1 deferred items (#13 `verify_admin_session_token` workaround, #14 absolute-imports convention); 21 cumulative cycles of #629 canonical SHA preserved; 4 consecutive cycles of #851 prod-gate clear on fairshare2.
+
+**Test surface at cut:** 2503+ pytest pass / 0 fail / 2 skipped across the full kernel suite + 11-phase FULL-SUITE framework (CLI exhaustive, HTTP exhaustive, MCP exhaustive, admin UI, SPA, queue+migrations adversarial, frontend XSS + logging, webhook + hooks + wizard adversarial, generated artifacts + eject + DB edges, correctness reproducers, fairshare2 real-prod, build-new-project DX, live email transport, pen-test).
+
+**v1.4.1 polish backlog (non-blocking, documented):**
+
+- AGENTS.md #13 recipe: `verify_admin_session_token` signature + `InvalidAdminSession` module path (a31 #862 carryover).
+- AGENTS.md `add_route` hyphenated-path + `@ratelimit` decorator one-liners.
+- Boot-time bind-in-use detection on `parbaked dev` (a32 Phase 2D observation).
+- `get_kernel_route_prefixes()` consolidation across `_reserved_paths`, `content_type_guard`, `body_limit` (a32 pen-test 1-point withhold).
+- Flat-filename mount convention clarification in scaffold/AGENTS.md.
+
+**v1.5.0 hardening backlog:**
+
+- `approval_token_secret` independent length validator (pre-existing carry across a28 → a32).
+- Public `require_admin` FastAPI dependency (#13).
+- `routes/` sibling-relative imports scaffold-template fix (#14).
+- Pwned Passwords top-10K reject (#824), per-user lockout after N failed logins (#825), session revocation on pwd change (#826).
+- Architectural lifts beyond a25-a26's Lifts 1-6: middleware stack ownership formalisation (#837), route-module sys.modules isolation (#802), `create_app` cwd-independence (#801), SPA fallback ASGI middleware (#797).
+
 ## [1.4.0a32] — 2026-05-26
 
 Thirty-second alpha — both a31 stable-blockers closed structurally per Sam's 2026-05-25 Option A ruling.
