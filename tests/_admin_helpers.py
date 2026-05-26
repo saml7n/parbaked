@@ -60,7 +60,10 @@ def admin_force_session(client: TestClient, config) -> None:
     from parbaked.auth.tokens import create_admin_session_token
 
     token = create_admin_session_token(config, ttl_hours=_COOKIE_TTL_HOURS)
-    client.cookies.set("parbaked_admin_session", token, path="/auth/admin")
+    # Path mirrors the kernel write site (#897 widened to ``/``): the
+    # admin session cookie is sent on every route, so consumer admin
+    # routes mounted outside /auth/admin/* receive it too.
+    client.cookies.set("parbaked_admin_session", token, path="/")
     # GET the dashboard once so the server plants a fresh CSRF cookie.
     client.get("/auth/admin")
 
