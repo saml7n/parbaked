@@ -73,7 +73,10 @@ def _build_app(tmp_path: Path, app_name: str = "Test App", env: str = "developme
         app_name=app_name,
         app_url="https://testserver" if env == "production" else "http://testserver",
         jwt_secret="test-jwt-secret-at-least-32-bytes-long",
-        approval_token_secret="test-approval-secret-at-least-32-bytes-long",
+        # #902: prod-mode floor on approval_token_secret is now >=48 chars;
+        # this fixture is reused for both dev and prod builds so it must
+        # clear the higher bar.
+        approval_token_secret="test-approval-secret-at-least-48-bytes-long-padd",
         # Loose so the rate-limit-headers test still gets headers before
         # tripping the bucket on the first request.
         ratelimit_signup="100/minute",

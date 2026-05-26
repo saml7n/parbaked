@@ -315,6 +315,97 @@ def test_prod_refuses_empty_jwt_secret(tmp_path: Path) -> None:
     assert "empty" in msg.lower()
 
 
+# -------------------- #902: production approval_token_secret entropy floor --------------------
+
+
+def test_prod_refuses_short_approval_token_secret(tmp_path: Path) -> None:
+    """#902: ``PARBAKED_ENV=production`` + explicit ``approval_token_secret``
+    < 48 chars raises ``ParbakedConfigError``. The fallback chain in
+    :meth:`ParbakedConfig.effective_approval_secret` only inherits
+    ``jwt_secret`` when ``approval_token_secret`` is empty, so an
+    operator setting a weak explicit value bypasses ``jwt_secret``'s
+    own length floor entirely. This independent guard catches that.
+    """
+    from parbaked.exceptions import ParbakedConfigError
+
+    with pytest.raises(ParbakedConfigError) as exc:
+        ParbakedConfig(
+            env="production",
+            jwt_secret="x" * 32,
+            approval_token_secret="weak",
+        )
+    msg = str(exc.value)
+    assert "approval_token_secret" in msg
+    assert "48" in msg
+    assert "production" in msg.lower()
+
+
+def test_prod_accepts_empty_approval_token_secret(tmp_path: Path) -> None:
+    """Empty ``approval_token_secret`` is the documented fallback path
+    — :meth:`effective_approval_secret` returns ``jwt_secret`` when
+    the dedicated field is unset. The new validator must not break
+    that contract.
+    """
+    config = ParbakedConfig(
+        env="production",
+        jwt_secret="x" * 32,
+        approval_token_secret="",
+    )
+    assert config.approval_token_secret == ""
+    assert config.effective_approval_secret() == "x" * 32
+
+
+def test_prod_accepts_48_char_approval_token_secret(tmp_path: Path) -> None:
+    """Boundary: exactly 48 chars passes. Matches the documented
+    ``openssl rand -hex 24`` output (24 bytes hex = 48 chars).
+    """
+    config = ParbakedConfig(
+        env="production",
+        jwt_secret="x" * 32,
+        approval_token_secret="y" * 48,
+    )
+    assert config.approval_token_secret == "y" * 48
+
+
+def test_prod_refuses_47_char_approval_token_secret(tmp_path: Path) -> None:
+    """Boundary: 47 chars is below the floor."""
+    from parbaked.exceptions import ParbakedConfigError
+
+    with pytest.raises(ParbakedConfigError) as exc:
+        ParbakedConfig(
+            env="production",
+            jwt_secret="x" * 32,
+            approval_token_secret="y" * 47,
+        )
+    assert "approval_token_secret" in str(exc.value)
+
+
+def test_prod_refuses_whitespace_padded_approval_token_secret(tmp_path: Path) -> None:
+    """Whitespace padding does not count — ``"  secret  "`` has 2 chars
+    of non-whitespace, which is also below the floor.
+    """
+    from parbaked.exceptions import ParbakedConfigError
+
+    with pytest.raises(ParbakedConfigError):
+        ParbakedConfig(
+            env="production",
+            jwt_secret="x" * 32,
+            approval_token_secret=" " * 50,
+        )
+
+
+def test_dev_allows_short_approval_token_secret(tmp_path: Path) -> None:
+    """Gate is production-only — matches the ``jwt_secret`` pattern.
+    Dev fixtures historically pass short values to keep tests
+    readable; the new guard mustn't break them.
+    """
+    config = ParbakedConfig(
+        env="development",
+        approval_token_secret="short",
+    )
+    assert config.approval_token_secret == "short"
+
+
 # -------------------- #582: jwt_expiry_days bounds --------------------
 
 
