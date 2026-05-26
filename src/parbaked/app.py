@@ -561,6 +561,13 @@ class Parbaked:
         add_security_headers(app)
 
         limiter = install_rate_limiting(app, self.config)
+        # Bind the limiter on the Parbaked instance so the public
+        # ``@ratelimit`` decorator (#916) can look it up via
+        # ``request.app.state.parbaked.limiter`` at request time — same
+        # ``app.state.parbaked``-lookup contract ``require_admin`` (#873)
+        # uses for ``config``. Module-level state is the wrong shape
+        # (#793 Lift 6); per-app state is what consumer decorators need.
+        self.limiter = limiter
         app.include_router(
             build_auth_router(
                 self.config,
