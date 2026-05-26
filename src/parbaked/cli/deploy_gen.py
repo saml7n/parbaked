@@ -193,9 +193,9 @@ def _validate_frontend_inside_project_root(config: ParbakedConfig) -> None:
         )
 
 
-def write_dockerignore_if_missing() -> Path | None:
-    """Write a ``.dockerignore`` at the project root (the docker build
-    context) if one isn't already there.
+def write_dockerignore() -> tuple[Path, bool]:
+    """Regenerate ``.dockerignore`` at the project root (docker build
+    context) with the framework-managed content.
 
     Docker reads ``.dockerignore`` from the build context root, not from
     next to the Dockerfile — so this MUST land at CWD, not in BUILD_DIR.
@@ -203,29 +203,54 @@ def write_dockerignore_if_missing() -> Path | None:
     into the image and overwrites the freshly built Linux ``.venv/``,
     making the CMD a wrong-arch binary (#248).
 
-    Returns the written path, or ``None`` if a user-owned ``.dockerignore``
-    already existed.
+    Pre-#888 this was ``write_dockerignore_if_missing()`` — it only
+    wrote the file when one wasn't already on disk. That left
+    pre-#248-era projects carrying a stale ``.dockerignore`` (missing
+    the ``.venv/`` line) forward across every ``parbaked deploy``
+    upgrade. Fairshare hit this on the v1.3→v1.4 upgrade path:
+    Dockerfile regenerated cleanly, ``.dockerignore`` didn't, and the
+    container boot-looped with cryptic ``exec failed: no such file or
+    directory``. (#888 root cause.)
 
-    Called from the deploy path only — ``eject`` deliberately doesn't
-    invoke this so its "leave the project root untouched" contract
-    holds (#248 Devin follow-up).
+    Post-#888: ``.dockerignore`` is a parbaked-managed file, same
+    contract as ``.parbaked/build/Dockerfile`` and
+    ``.parbaked/build/fly.toml`` — every deploy overwrites it with the
+    template bytes. The escape hatch is the same one ``Dockerfile`` /
+    ``fly.toml`` use: drop a hand-written ``Dockerfile`` (or
+    ``fly.toml``) at the project root and :func:`user_owns_deploy_files`
+    short-circuits the entire generation path. Operators who keep a
+    custom ``.dockerignore`` keep their custom Dockerfile too.
+
+    Idempotent: if the on-disk content already matches the template, no
+    write happens — re-running deploy produces no filesystem churn /
+    git diff noise. Returns ``(path, was_updated)`` where
+    ``was_updated`` is ``True`` iff this call rewrote the file (or
+    created it fresh).
+
+    Called from the deploy path only — ``generate()`` doesn't invoke
+    it so the (data-export) ``eject`` flow stays read-only against the
+    project root.
     """
     target = Path(".dockerignore")
-    if target.exists():
-        return None
     # Template is named ``dockerignore.tpl`` to avoid dotfile-packaging
     # surprises with hatch's wheel target; written as ``.dockerignore``.
-    target.write_text(_read_template("dockerignore.tpl"))
-    return target
+    managed = _read_template("dockerignore.tpl")
+    if target.exists() and target.read_text() == managed:
+        # Idempotence: byte-for-byte match, leave the file alone so the
+        # filesystem timestamp doesn't churn and ``git status`` stays
+        # quiet across no-op deploys.
+        return target, False
+    target.write_text(managed)
+    return target, True
 
 
 def generate(target_dir: Path, config: ParbakedConfig) -> tuple[Path, Path]:
     """Render Dockerfile + fly.toml into ``target_dir`` from ``config``.
 
     Does NOT write ``.dockerignore`` — callers that need it (i.e. the
-    deploy path) must call :func:`write_dockerignore_if_missing`
-    explicitly. ``eject`` shares this function but must not touch the
-    project root (#248 Devin follow-up).
+    deploy path) must call :func:`write_dockerignore` explicitly.
+    ``eject`` shares this function but must not touch the project root
+    (#248 Devin follow-up).
 
     Returns ``(dockerfile_path, fly_toml_path)``. Overwrites existing
     files in the target dir — this is the parbaked-owned build cache,

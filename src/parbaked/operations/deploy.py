@@ -40,7 +40,7 @@ from parbaked.cli.deploy_gen import (
     BUILD_DIR,
     ensure_volume,
     generate,
-    write_dockerignore_if_missing,
+    write_dockerignore,
 )
 from parbaked.config import ParbakedConfig
 from parbaked.exceptions import ParbakedDeployError
@@ -64,9 +64,14 @@ class DeployFiles:
         dockerfile: Path to the rendered ``Dockerfile`` inside the
             build directory.
         fly_toml: Path to the rendered ``fly.toml``.
-        dockerignore_written: Path to the ``.dockerignore`` if this
-            call wrote one; ``None`` if a user-owned ``.dockerignore``
-            was already present and we left it alone (#248).
+        dockerignore: Path to the framework-managed ``.dockerignore``
+            at the project root. Always set — parbaked owns this file
+            the same way it owns ``Dockerfile`` + ``fly.toml`` (#888).
+        dockerignore_updated: ``True`` iff this call rewrote (or first-
+            wrote) ``.dockerignore``. ``False`` means the on-disk
+            content already matched the managed template, so the file
+            was left untouched to keep ``git status`` quiet across no-
+            op deploys.
         volume_ready: True iff :func:`ensure_volume` confirmed the
             ``parbaked_data`` fly volume exists (or just created it).
             ``False`` means we couldn't verify — non-fatal, fly itself
@@ -75,7 +80,8 @@ class DeployFiles:
 
     dockerfile: Path
     fly_toml: Path
-    dockerignore_written: Path | None
+    dockerignore: Path
+    dockerignore_updated: bool
     volume_ready: bool
 
 
@@ -89,10 +95,18 @@ def generate_deploy_files(
 
     Returns a :class:`DeployFiles` capturing every artifact the deploy
     needs so callers can print their own progress banner. Always
-    attempts to write a ``.dockerignore`` at the build-context root
-    (CWD) — Docker reads ``.dockerignore`` from there, not from next
-    to the Dockerfile — but leaves a user-owned ``.dockerignore``
-    untouched (#248).
+    rewrites ``.dockerignore`` at the build-context root (CWD) with
+    the framework-managed content — Docker reads ``.dockerignore``
+    from the context root, not from next to the Dockerfile, and
+    pre-#248-era stale files were a silent upgrade-path footgun
+    (#888). Hand-edits are clobbered; the escape hatch is to drop a
+    hand-written ``Dockerfile`` at project root, which short-circuits
+    the entire generation path via :func:`user_owns_deploy_files`.
+
+    The rewrite is idempotent: if the on-disk bytes already match the
+    template, the file is left untouched and ``dockerignore_updated``
+    is ``False`` — no spurious mtime churn or ``git status`` noise
+    across no-op deploys.
 
     May raise :class:`parbaked.exceptions.ParbakedDeployError` if
     ``frontend.source_dir`` resolves outside the project root (#121);
@@ -104,7 +118,7 @@ def generate_deploy_files(
     # ``.dockerignore`` lands at the build-context root (CWD), not in
     # ``build_dir``. Only the deploy path needs this — ``eject`` shares
     # ``generate`` but must not touch the project root (#248).
-    dockerignore = write_dockerignore_if_missing()
+    dockerignore, dockerignore_updated = write_dockerignore()
     # Ensure the SQLite volume exists. Non-fatal if this fails — fly
     # itself will surface a clearer error when the deploy hits the
     # missing volume, so we capture the boolean and let the caller
@@ -113,7 +127,8 @@ def generate_deploy_files(
     return DeployFiles(
         dockerfile=dockerfile,
         fly_toml=fly_toml,
-        dockerignore_written=dockerignore,
+        dockerignore=dockerignore,
+        dockerignore_updated=dockerignore_updated,
         volume_ready=volume_ready,
     )
 

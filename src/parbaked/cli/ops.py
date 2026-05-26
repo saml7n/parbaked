@@ -1472,8 +1472,12 @@ def deploy(
     if not as_json:
         info(f"Generated {files.dockerfile}")
         info(f"Generated {files.fly_toml}")
-        if files.dockerignore_written is not None:
-            info(f"Generated {files.dockerignore_written}")
+        # #888: ``.dockerignore`` is parbaked-managed now — same regen-
+        # every-deploy contract as Dockerfile + fly.toml. Only print the
+        # banner when we actually rewrote the bytes so a no-op deploy
+        # stays quiet (idempotent path).
+        if files.dockerignore_updated:
+            info(f"Generated {files.dockerignore}")
         if files.volume_ready:
             success(f"fly volume parbaked_data ({config.fly_region}) ready")
 
