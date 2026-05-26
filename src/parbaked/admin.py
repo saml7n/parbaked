@@ -519,6 +519,9 @@ def _render_jobs_dashboard(
     # surface (and SQLModel registration of :class:`JobRecord`) into
     # every parbaked process at import time. Apps that never use the
     # durable queue would otherwise pay this cost for nothing.
+    from pydantic import ValidationError as _PydValidationError
+    from sqlalchemy.exc import InvalidRequestError as _InvalidRequestError
+
     from parbaked.queue import JobRecord
 
     if status_filter not in _JOBS_DASHBOARD_FILTERS:
@@ -545,13 +548,44 @@ def _render_jobs_dashboard(
     total = int(total)
 
     offset = (page - 1) * _JOBS_DASHBOARD_PAGE_SIZE
-    rows = list(
-        session.exec(
-            base_query.order_by(JobRecord.enqueued_at.desc())
-            .limit(_JOBS_DASHBOARD_PAGE_SIZE)
-            .offset(offset)
-        ).all()
-    )
+    # #896 — off-band ``_parbaked_jobs`` row corruption (raw-sqlite
+    # tampering) makes the row-materialisation here raise
+    # ``ValueError`` / ``ValidationError`` / ``InvalidRequestError``.
+    # Pre-fix that bubbled out as a FastAPI 500 (and a stderr stack
+    # trace in dev). Render the friendly "couldn't load jobs" page
+    # instead — same family-collapse as the CLI / MCP ``jobs *``
+    # surfaces. Severity-wise this surface is lower than CLI/MCP
+    # (admin-auth-gated, no traceback in the HTML body), but the
+    # structural-discipline default (Sam 2026-05-24) widens it
+    # alongside the headline fix.
+    try:
+        rows = list(
+            session.exec(
+                base_query.order_by(JobRecord.enqueued_at.desc())
+                .limit(_JOBS_DASHBOARD_PAGE_SIZE)
+                .offset(offset)
+            ).all()
+        )
+    except (ValueError, _PydValidationError, _InvalidRequestError) as exc:
+        body = _JOBS_DASHBOARD_HTML.format(
+            app_name=_esc(config.app_name),
+            summary=_esc(
+                f"{total} job(s) — error loading rows"
+            ),
+            users_href=_esc(prefix, quote=True),
+            jobs_href=_esc(f"{prefix}/jobs", quote=True),
+            filter_chips="",
+            table_html=(
+                '<p class="empty">_parbaked_jobs row failed to '
+                "deserialise — likely off-band row corruption "
+                "(hand-edited DB or raw SQL write). Inspect via "
+                "<code>sqlite3 parbaked.db &quot;SELECT * FROM "
+                "_parbaked_jobs&quot;</code>. Underlying error: "
+                f"{_esc(type(exc).__name__)}: {_esc(str(exc))}</p>"
+            ),
+            pager_html="",
+        )
+        return HTMLResponse(body, status_code=500)
 
     # ---- chips ------------------------------------------------------
     chip_links = []

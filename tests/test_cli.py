@@ -3520,6 +3520,139 @@ def test_jobs_huge_int_plain_output_no_traceback(
     assert "OverflowError" not in result.output, result.output
 
 
+# -------------------- #896: row-deserialisation corruption envelope --------------------
+#
+# Pre-fix, raw-sqlite tampering of ``_parbaked_jobs`` (off the in-band
+# write path — what a hand-edit or recovery script would do) leaked the
+# underlying ``ValueError`` / ``ValidationError`` / ``InvalidRequestError``
+# traceback from SQLAlchemy's row decoder out to stderr. Now every
+# ``parbaked jobs <verb>`` surface routes the failure through the
+# shared friendly-envelope helper. Same family as #12 / a31's
+# ``_current_version`` widening; same family-collapse discipline as
+# the OperationalError "no such table" path.
+#
+# C5 (timestamp corruption) is the headline reproducer from TESTER's
+# Phase 2F sweep on v1.4.1a3. C6/C7/C8 are companion shapes the issue
+# named explicitly; empirically only C5 currently leaks under the a3
+# row-decoder behaviour (the others are silently accepted by sqlite
+# type-affinity), but the catch widening covers them defensively in
+# case a future sqlalchemy/pydantic version starts validating those
+# columns on row materialisation.
+
+
+def _seed_corrupt_job(project_dir: Path, sql: str, params: tuple = ()) -> None:
+    """Helper: directly INSERT a corrupt row via raw sqlite3, bypassing
+    SQLModel's validation. Mirrors the TESTER C5/C6/C7/C8 reproducer
+    shape — the same trick a hand-edited DB would represent."""
+    import sqlite3
+
+    con = sqlite3.connect(str(project_dir / "parbaked.db"))
+    con.execute(sql, params)
+    con.commit()
+    con.close()
+
+
+def test_jobs_list_corrupt_timestamp_friendly_envelope(project_dir: Path) -> None:
+    """#896 C5: a garbage ``enqueued_at`` value used to leak a raw
+    ``ValueError: Invalid isoformat string`` traceback from
+    sqlalchemy's row decoder. Now: friendly envelope, exit 1, no
+    traceback."""
+    _seed_corrupt_job(
+        project_dir,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.fn', '{}', 'NOT-A-TIMESTAMP', 0, 'pending')",
+    )
+    result = runner.invoke(cli_app, ["jobs", "list"])
+    assert result.exit_code == 1, result.output
+    assert "Traceback" not in result.output, result.output
+    assert "failed to deserialise" in result.output
+    # The recovery hint names the right command shape so an operator
+    # has a path forward.
+    assert "sqlite3" in result.output
+
+
+def test_jobs_list_json_corrupt_timestamp_envelope_on_stderr(
+    project_dir: Path,
+) -> None:
+    """#896 C5 + #643 stream-discipline: under --json the error envelope
+    lands on stderr (not stdout), exit 1, pure JSON, no traceback."""
+    _seed_corrupt_job(
+        project_dir,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.fn', '{}', 'BAD', 0, 'pending')",
+    )
+    split_runner = _split_runner()
+    result = split_runner.invoke(cli_app, ["jobs", "list", "--json"])
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    assert result.stdout.strip() == "", result.stdout
+    assert "Traceback" not in result.stderr, result.stderr
+    payload = json.loads(result.stderr)
+    assert payload["ok"] is False
+    assert "failed to deserialise" in payload["error"]
+
+
+def test_jobs_retry_corrupt_timestamp_friendly_envelope(project_dir: Path) -> None:
+    """#896 sibling: ``jobs retry`` against a row whose own ``enqueued_at``
+    is corrupt used to leak the same ``ValueError`` traceback from
+    ``session.get(JobRecord, id)``. Now: friendly envelope, exit 1."""
+    _seed_corrupt_job(
+        project_dir,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.fn', '{}', 'BAD', 0, 'failed')",
+    )
+    # Look up the id we just inserted.
+    import sqlite3
+
+    con = sqlite3.connect(str(project_dir / "parbaked.db"))
+    job_id = con.execute("SELECT id FROM _parbaked_jobs").fetchone()[0]
+    con.close()
+    result = runner.invoke(cli_app, ["jobs", "retry", str(job_id)])
+    assert result.exit_code == 1, result.output
+    assert "Traceback" not in result.output, result.output
+    assert "failed to deserialise" in result.output
+
+
+def test_jobs_cancel_corrupt_timestamp_friendly_envelope(project_dir: Path) -> None:
+    """#896 sibling: ``jobs cancel`` mirrors ``jobs retry`` for the
+    row-deserialise leak."""
+    _seed_corrupt_job(
+        project_dir,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.fn', '{}', 'BAD', 0, 'pending')",
+    )
+    import sqlite3
+
+    con = sqlite3.connect(str(project_dir / "parbaked.db"))
+    job_id = con.execute("SELECT id FROM _parbaked_jobs").fetchone()[0]
+    con.close()
+    result = runner.invoke(cli_app, ["jobs", "cancel", str(job_id)])
+    assert result.exit_code == 1, result.output
+    assert "Traceback" not in result.output, result.output
+    assert "failed to deserialise" in result.output
+
+
+def test_jobs_purge_corrupt_timestamp_friendly_envelope(project_dir: Path) -> None:
+    """#896 sibling: ``jobs purge`` materialises every candidate row
+    before deleting it; a corrupt row in that result set used to leak
+    the same ``ValueError`` traceback. Now: friendly envelope, exit 1."""
+    # Row needs to look eligible for purge (status in done/failed,
+    # completed_at older than cutoff) so it gets into the SELECT.
+    _seed_corrupt_job(
+        project_dir,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status, completed_at) "
+        "VALUES ('m.fn', '{}', 'BAD', 0, 'done', '2020-01-01T00:00:00+00:00')",
+    )
+    result = runner.invoke(cli_app, ["jobs", "purge", "--older-than", "1d"])
+    assert result.exit_code == 1, result.output
+    assert "Traceback" not in result.output, result.output
+    assert "failed to deserialise" in result.output
+
+
 # -------------------- eject --json (#551) --------------------
 
 

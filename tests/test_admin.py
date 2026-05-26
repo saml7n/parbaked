@@ -641,3 +641,43 @@ def test_admin_dashboard_nav_links_to_jobs(setup) -> None:
     # The "Jobs" link in the admin nav points at the new dashboard.
     assert 'href="/auth/admin/jobs"' in body
     assert ">Jobs</a>" in body
+
+
+# -------------------- #896: admin UI row-corruption envelope --------------------
+#
+# Sibling of the CLI / MCP #896 fixes. Pre-fix, an off-band corrupt
+# ``_parbaked_jobs`` row (raw-sqlite tampering) caused the admin UI's
+# row-materialisation in ``_render_jobs_dashboard`` to raise
+# ``ValueError`` / ``ValidationError`` / ``InvalidRequestError``,
+# bubbling out as a FastAPI 500 with a stderr stack trace in dev mode.
+# Now the renderer catches the family and emits a friendly "couldn't
+# load jobs" body with a 500 status (so monitoring still pages on it)
+# but no traceback in the response.
+
+
+def test_admin_jobs_dashboard_corrupt_row_renders_friendly_error(setup) -> None:
+    """#896 sibling (admin UI): a corrupt ``enqueued_at`` used to leak
+    the underlying ``ValueError`` traceback out as a FastAPI 500. Now
+    the page renders the friendly recovery hint with no traceback in
+    the body."""
+    import sqlite3
+
+    client, pb = setup
+    # Drop a corrupt row directly into the test DB.
+    con = sqlite3.connect(str(pb.engine.url.database))
+    con.execute(
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.fn', '{}', 'NOT-A-TIMESTAMP', 0, 'pending')"
+    )
+    con.commit()
+    con.close()
+
+    _sign_in(client)
+    r = client.get("/auth/admin/jobs")
+    # 500 (something IS broken) but no leaked traceback.
+    assert r.status_code == 500
+    assert "Traceback" not in r.text
+    assert "failed to deserialise" in r.text
+    # Recovery hint names the right tooling.
+    assert "sqlite3" in r.text
