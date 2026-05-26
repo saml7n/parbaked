@@ -4733,6 +4733,104 @@ def test_tool_jobs_retry_normal_id_still_works(
     assert "out of range" not in result["error"]
 
 
+# -------------- #896: MCP row-deserialisation corruption envelope ----
+#
+# Mirrors the CLI #896 pinning tests on the MCP side. Pre-fix, an
+# off-band corrupt row (raw-sqlite tampering of ``_parbaked_jobs``)
+# leaked a raw ``ValueError`` / ``ValidationError`` /
+# ``InvalidRequestError`` traceback back through FastMCP's
+# ``ToolError`` wrapping. Now every ``tool_jobs_*`` surface routes the
+# failure through the shared :func:`_corrupt_row_envelope` helper.
+# Same family-collapse as the CLI ``_CORRUPT_ROW_EXC`` widening.
+
+
+def _seed_corrupt_mcp_job(tmp_path: Path, sql: str, params: tuple = ()) -> int:
+    """Helper: INSERT a corrupt row into the MCP test project's DB via
+    raw sqlite3, bypassing SQLModel validation. Returns the row id."""
+    import sqlite3
+
+    con = sqlite3.connect(str(tmp_path / "pb.db"))
+    con.execute(sql, params)
+    con.commit()
+    job_id = con.execute("SELECT id FROM _parbaked_jobs").fetchone()[0]
+    con.close()
+    return job_id
+
+
+def test_tool_jobs_list_corrupt_row_returns_friendly_envelope(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """#896 C5 (MCP): bad ``enqueued_at`` used to leak ``ValueError``
+    back through FastMCP. Now: friendly envelope, no traceback."""
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    _seed_corrupt_mcp_job(
+        tmp_path,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.fn', '{}', 'NOT-A-TIMESTAMP', 0, 'pending')",
+    )
+    result = mcp.tool_jobs_list()
+    assert result["ok"] is False
+    assert "failed to deserialise" in result["error"]
+    # Recovery hint names the right command shape.
+    assert "sqlite3" in result["error"]
+
+
+def test_tool_jobs_retry_corrupt_row_returns_friendly_envelope(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """#896 sibling (MCP): ``tool_jobs_retry`` against a corrupt row
+    used to leak ``ValueError`` from ``session.get(JobRecord, id)``."""
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    job_id = _seed_corrupt_mcp_job(
+        tmp_path,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.fn', '{}', 'BAD', 0, 'failed')",
+    )
+    result = mcp.tool_jobs_retry(job_id)
+    assert result["ok"] is False
+    assert "failed to deserialise" in result["error"]
+
+
+def test_tool_jobs_cancel_corrupt_row_returns_friendly_envelope(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """#896 sibling (MCP): ``tool_jobs_cancel`` mirrors ``tool_jobs_retry``."""
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    job_id = _seed_corrupt_mcp_job(
+        tmp_path,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.fn', '{}', 'BAD', 0, 'pending')",
+    )
+    result = mcp.tool_jobs_cancel(job_id)
+    assert result["ok"] is False
+    assert "failed to deserialise" in result["error"]
+
+
+def test_tool_jobs_purge_corrupt_row_returns_friendly_envelope(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """#896 sibling (MCP): ``tool_jobs_purge`` materialises the candidate
+    rows before deleting them; a corrupt row in that set used to leak
+    ``ValueError`` mid-sweep."""
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    _seed_corrupt_mcp_job(
+        tmp_path,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status, completed_at) "
+        "VALUES ('m.fn', '{}', 'BAD', 0, 'done', '2020-01-01T00:00:00+00:00')",
+    )
+    result = mcp.tool_jobs_purge(older_than="1d")
+    assert result["ok"] is False
+    assert "failed to deserialise" in result["error"]
+
+
 # -------------- #682 / #683: envelope-discipline follow-ups (#661 family) ----
 #
 # Two carry-overs the #661 sweep missed: ``tool_add_model`` only typeguarded
