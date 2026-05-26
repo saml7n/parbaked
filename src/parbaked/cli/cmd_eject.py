@@ -196,8 +196,22 @@ def eject_cmd(
     # of traceback — making the bridge structural (one helper, both
     # paths) means a future regression would have to break the bridge
     # itself, not just one branch of an if-as_json ladder.
+    # #931: collect skipped-table names + warning prose so the human
+    # path can surface partial-success too. The JSON path returns the
+    # same fields via the ``tool_eject`` delegation above; this
+    # mirrors that on the text path so a consumer table declared in
+    # models.py but missing from the live DB doesn't silently vanish
+    # off the operator's terminal.
+    skipped_tables: list[str] = []
+    warnings: list[str] = []
     try:
-        out = _eject(Path(output), config=config, force=force)
+        out = _eject(
+            Path(output),
+            config=config,
+            force=force,
+            skipped_tables_out=skipped_tables,
+            warnings_out=warnings,
+        )
     except EjectError as exc:
         _emit_eject_envelope(
             {"ok": False, "error": str(exc)}, as_json=False,
@@ -208,5 +222,12 @@ def eject_cmd(
         # the helper might be called in a non-exiting mode.
         raise typer.Exit(1) from exc
     success(f"exported parbaked data to {out}")
+    if skipped_tables:
+        info("")
+        info(
+            f"⚠ skipped consumer tables (not in live DB): "
+            f"{', '.join(sorted(skipped_tables))}"
+        )
+        info("  Run `parbaked dev` to materialise them, then re-eject.")
     info("")
     info("Read MANIFEST.md inside for the file map + format details.")
