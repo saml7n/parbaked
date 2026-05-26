@@ -11,6 +11,7 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Added
 
+- **`parbaked.require_admin` — public FastAPI dependency for admin-gated consumer routes (#873).** Drop-in `Depends(require_admin)` on any consumer-defined route to gate it on the kernel admin session cookie. Reads `parbaked_admin_session`, validates the audience-scoped JWT against the live `ParbakedConfig` (per-app `iss` binding from #747, so a cookie from App A can't unlock App B), checks the persistent revocation table (#200 / #424 — captured cookies can't be replayed after admin logout), and returns the decoded payload (`sub` / `jti` / `exp` / `iat` / `iss` / `aud`) so the route can read claims. Raises `HTTPException(401)` with `WWW-Authenticate: Cookie` on missing/forged/expired/cross-app/revoked. Supersedes the AGENTS.md-documented v1.4.0 workaround that asked consumers to call `verify_admin_session_token` from `parbaked.auth.tokens` directly inside a `Depends(...)`; the internal symbol stays in place because the kernel's own admin routes still use it. Importable as both `from parbaked import require_admin` (canonical top-level surface) and `from parbaked.auth import require_admin`.
 - **a27 stable-prep polish bundle** — `CONTRIBUTING.md` (#813),
   `CODE_OF_CONDUCT.md` (#829), `/.well-known/security.txt` (#820),
   Dependabot config (#821), CodeQL workflow (#822), open-redirect
@@ -19,6 +20,8 @@ promises a CHANGELOG migration recipe for every breaking change.
 - `parbaked email setup --json` / `parbaked email test --json` / `parbaked deploy --json` — three remaining verbs in the #538 `--json` contract sweep. Mirror the `admin reset-password --json` envelope shape (`{"ok": true, ...}` on success, `{"ok": false, "error": "..."}` on failure, stderr+exit-1 on error, stdout-empty discipline preserved). `email setup --json` refuses the interactive prompt and requires `--key` explicitly. The Resend API key is NEVER included in any envelope on either verb — agents read it back from the `.env` path the envelope names. `deploy --json` routes every pre-flight gate (missing flyctl, no parbaked.toml, not onboarded, bad config, generator failure) through the envelope, then emits a trailing `{"ok": true|false, "exit_code": N, "fly_app_name": "..."}` envelope on stdout after `fly deploy` exits so agents can branch on the final outcome without parsing fly's live streaming text (#769).
 
 ### Changed
+
+- **AGENTS.md polish — hyphenated-path + `@ratelimit` one-liners (#875)** — route-wiring section now documents (a) the hyphen-rejection convention for `tool_add_route('/foo-bar')` / `parbaked add-route '/foo-bar'` (route files autoload via Python module imports, so route names must be valid Python identifiers — lowercase + underscore, no hyphens) and (b) the `@ratelimit("5/minute")` decorator one-liner with explicit slowapi semantics (*up to 5 requests in the minute window, the 6th gets 429*) pinned per a32 TESTER's clarification. Docs-only — no behaviour change. Pinned by a new `test_agents_md_documents_route_wiring_polish` assertion in `tests/test_data_format_guarantees.py`.
 
 ### Security
 
