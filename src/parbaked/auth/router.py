@@ -47,7 +47,10 @@ from parbaked.auth.tokens import (
     verify_approval_token,
     verify_password_reset_token,
 )
-from parbaked.auth.validators import reject_lone_surrogates
+from parbaked.auth.validators import (
+    reject_format_category_unicode,
+    reject_lone_surrogates,
+)
 from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailTransport
 from parbaked.email.templates import Templates
@@ -99,6 +102,22 @@ class SignupRequest(BaseModel):
     _reject_lone_surrogates_name_password = field_validator(
         "name", "password", mode="before"
     )(reject_lone_surrogates)
+
+    # Reject Unicode ``Cf`` ("Format") category characters in ``name``
+    # before the value reaches the welcome-email body, audit log, admin
+    # dashboard, or any other rendering surface (#772). RLO (U+202E),
+    # ZWSP / ZWNJ / ZWJ (U+200B/C/D), BOM (U+FEFF), and WORD JOINER
+    # (U+2060) all render as zero glyphs but reshape neighbouring text —
+    # the canonical attack is a name stored as ``"Bob ‮elppa‬"`` that
+    # renders as ``"Bob apple"`` in a moderator's dashboard while the
+    # underlying string is ``"Bob elppa"`` with an embedded RLO override.
+    # Same family enables ZWSP homograph rows where two visually-identical
+    # names map to distinct users. Catches the whole category rather than
+    # an enumerated allowlist of code points so any future ``Cf`` shipped
+    # by Unicode is blocked by construction.
+    _reject_cf_unicode_name = field_validator("name", mode="before")(
+        reject_format_category_unicode
+    )
 
     @field_validator("name")
     @classmethod
