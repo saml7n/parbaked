@@ -77,6 +77,11 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from parbaked.auth.passwords import (
+    PWNED_PASSWORD_ERROR_MESSAGE,
+    is_pwned_password,
+)
+
 
 def reject_lone_surrogates(v: Any) -> Any:
     """``mode="before"`` field validator that rejects lone-surrogate strings.
@@ -489,6 +494,38 @@ async def _validation_error_handler(
         status_code=422,
         content={"detail": sanitized},
     )
+
+
+def reject_pwned_password(v: Any) -> Any:
+    """``mode="after"`` field validator that rejects breached passwords (#824).
+
+    Returns ``v`` unchanged for non-str inputs (pydantic's prior
+    type-coercion / length / composition checks have already accepted
+    the value at this point — the ``mode="after"`` ordering means we
+    only see well-formed strings) and for passwords NOT in the bundled
+    top-10K breached set. Raises ``ValueError`` — pydantic's documented
+    "this value is bad" protocol — for passwords found in the list,
+    with the canonical anti-enumeration message
+    :data:`parbaked.auth.passwords.PWNED_PASSWORD_ERROR_MESSAGE`.
+
+    Apply via ``@field_validator("password")`` on auth request models —
+    see :class:`parbaked.auth.router.SignupRequest`. The reset-form
+    POST surface enforces the same gate at the service layer (the
+    ``Form(...)`` parameters there don't go through a pydantic model
+    we own — see :func:`parbaked.auth.service.complete_password_reset`
+    and the ``ResetOutcome.pwned_password`` outcome).
+
+    Pairs with :func:`reject_lone_surrogates` (#414) as a ``mode="after"``
+    follow-up: surrogate guards run ``mode="before"`` (refusing
+    un-encodable values up front), the pwned check runs after pydantic
+    has confirmed the string parses + meets length bounds so we only
+    pay the O(1) frozenset probe for plausible candidates.
+    """
+    if not isinstance(v, str):
+        return v
+    if is_pwned_password(v):
+        raise ValueError(PWNED_PASSWORD_ERROR_MESSAGE)
+    return v
 
 
 def install_validation_error_handler(app: FastAPI) -> None:
