@@ -11,7 +11,9 @@ The ``_VALID_JOBS_LIST_STATUSES`` constant is only used by
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
 
 from parbaked.mcp._shared import with_config_error_envelope
 
@@ -92,7 +94,7 @@ def tool_jobs_list(status: str | None = None) -> dict[str, Any]:
 
 
 @with_config_error_envelope
-def tool_jobs_retry(id: int) -> dict[str, Any]:
+def tool_jobs_retry(id: Annotated[int, Field(strict=True)]) -> dict[str, Any]:
     """Reset a terminal-status job back to ``pending`` (#446).
 
     Mirrors ``parbaked jobs retry`` byte-for-byte: same envelope shape
@@ -152,7 +154,7 @@ def tool_jobs_retry(id: int) -> dict[str, Any]:
 
 
 @with_config_error_envelope
-def tool_jobs_cancel(id: int) -> dict[str, Any]:
+def tool_jobs_cancel(id: Annotated[int, Field(strict=True)]) -> dict[str, Any]:
     """Mark a pending job as cancelled (#446).
 
     Mirrors ``parbaked jobs cancel`` — same envelope, same semantics
