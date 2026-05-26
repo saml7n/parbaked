@@ -76,10 +76,54 @@ def setup(
         "--env-file",
         help="Target .env file (default: ./.env).",
     ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help=(
+            "Emit a structured JSON envelope on stdout instead of the "
+            "human banner — ``{\"ok\": true, \"env_file\": \"...\", "
+            "\"mail_from\": \"...\"}`` on success, ``{\"ok\": false, "
+            "\"error\": \"...\"}`` on failure. The API key value is NEVER "
+            "included in either surface (mirrors ``admin reset-password "
+            "--json``: write to the file, return the path)."
+        ),
+    ),
 ) -> None:
-    """Set up Resend for real email delivery. Writes PARBAKED_RESEND_KEY to .env."""
-    require_in_project("email setup")
+    """Set up Resend for real email delivery. Writes PARBAKED_RESEND_KEY to .env.
+
+    ``--json`` emits the standard envelope on stdout so agents can
+    branch on the result without parsing the human banner — same shape
+    every other ``--json`` verb on this CLI uses (``admin signin
+    --json``, ``users * --json``, ``email status --json``). When
+    ``--json`` is set the interactive prompt for the missing key is
+    refused as a usage error (agents must pass ``--key`` explicitly);
+    the Resend key value itself is NEVER written to stdout — only the
+    ``.env`` path it landed in. #769 sibling carry-over from
+    ``admin reset-password --json`` (#749).
+    """
+    # #769: under ``--json`` an outside-project invocation must emit the
+    # standard ``{"ok": false, "error": "..."}`` envelope to stderr +
+    # exit 1, not the human ``✗`` banner. Thread ``as_json`` through the
+    # shared ``require_in_project`` helper (same path every other
+    # ``--json`` verb already uses).
+    require_in_project("email setup", as_json=as_json)
     if key is None:
+        if as_json:
+            # No interactive prompt under ``--json`` — agents are the
+            # prime audience and there's no terminal to prompt at.
+            # Refuse with the standard envelope shape so the caller
+            # branches structurally rather than hangs on stdin.
+            print(
+                _json.dumps({
+                    "ok": False,
+                    "error": (
+                        "--key is required under --json (no interactive "
+                        "prompt). Pass --key re_... explicitly."
+                    ),
+                }),
+                file=_sys.stderr,
+            )
+            raise typer.Exit(1)
         # Banner contains URLs + glyphs but no rich markup — print it
         # verbatim so braces / brackets in any future copy don't get
         # accidentally parsed as markup.
@@ -87,12 +131,31 @@ def setup(
         key = typer.prompt("Resend API key", hide_input=False).strip()
 
     if not key.startswith("re_"):
-        error(
-            "that doesn't look like a Resend API key (should start with 're_')."
-        )
+        msg = "that doesn't look like a Resend API key (should start with 're_')."
+        if as_json:
+            print(
+                _json.dumps({"ok": False, "error": msg}),
+                file=_sys.stderr,
+            )
+            raise typer.Exit(1)
+        error(msg)
         raise typer.Exit(1)
 
     _write_env(env_file, key, mail_from)
+    if as_json:
+        # Envelope payload: path + optional sender, never the key.
+        # Mirrors ``admin reset-password --json``'s "return the path,
+        # not the value" contract — the secrets are on disk, not in
+        # stdout / shell scrollback.
+        payload: dict = {
+            "ok": True,
+            "env_file": str(env_file.resolve()),
+        }
+        if mail_from:
+            payload["mail_from"] = mail_from
+        print(_json.dumps(payload))
+        return
+
     success(f"wrote PARBAKED_RESEND_KEY to {env_file.resolve()}")
     if mail_from:
         success(f"wrote PARBAKED_MAIL_FROM={mail_from}")
@@ -119,9 +182,26 @@ def test(
         envvar="PARBAKED_MAIL_FROM",
         help="From address. Defaults to Resend's sandbox sender.",
     ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help=(
+            "Emit a structured JSON envelope on stdout instead of the "
+            "human banner — ``{\"ok\": true, \"recipient\": \"...\", "
+            "\"mail_from\": \"...\"}`` on success, ``{\"ok\": false, "
+            "\"error\": \"...\"}`` on failure (outside-project, "
+            "missing key, Resend rejection)."
+        ),
+    ),
 ) -> None:
-    """Send a one-off test email. Useful to verify Resend is wired up."""
-    require_in_project("email test")
+    """Send a one-off test email. Useful to verify Resend is wired up.
+
+    ``--json`` emits the standard envelope on stdout so agents can
+    branch on the send result without parsing the human banner — same
+    shape every other ``--json`` verb on this CLI uses. The API key
+    value is NEVER included in either surface. #769 sibling carry-over.
+    """
+    require_in_project("email test", as_json=as_json)
     # #782: pre-flight ``_load_config_or_envelope`` so a bad ``PARBAKED_*``
     # env var (e.g. ``PARBAKED_ENV=prod`` typo) surfaces the standard
     # ``✗ PARBAKED_<UPPER>='val': reason`` envelope + ``typer.Exit(1)``
@@ -130,12 +210,19 @@ def test(
     # covered; ``email test`` was missed in the audit.
     from parbaked.cli._db import _load_config_or_envelope
 
-    _load_config_or_envelope(as_json=False)
+    _load_config_or_envelope(as_json=as_json)
     if not key:
-        error(
+        msg = (
             "no API key. Set PARBAKED_RESEND_KEY or pass --key. "
             "Run `parbaked email setup` for an interactive walkthrough."
         )
+        if as_json:
+            print(
+                _json.dumps({"ok": False, "error": msg}),
+                file=_sys.stderr,
+            )
+            raise typer.Exit(1)
+        error(msg)
         raise typer.Exit(1)
 
     msg = EmailMessage(
@@ -146,7 +233,8 @@ def test(
             "If you're seeing this, your Resend setup is working.\n"
         ),
     )
-    info(f"→ sending test email to {recipient}...")
+    if not as_json:
+        info(f"→ sending test email to {recipient}...")
     try:
         post_json(
             "https://api.resend.com/emails",
@@ -159,9 +247,25 @@ def test(
             headers={"Authorization": f"Bearer {key}"},
         )
     except HTTPEmailError as exc:
+        err_msg = f"Resend rejected the send: {exc}"
+        if as_json:
+            print(
+                _json.dumps({"ok": False, "error": err_msg}),
+                file=_sys.stderr,
+            )
+            raise typer.Exit(1) from exc
         error(f"Resend rejected the send:\n  {exc}")
         raise typer.Exit(1) from exc
 
+    if as_json:
+        print(
+            _json.dumps({
+                "ok": True,
+                "recipient": recipient,
+                "mail_from": mail_from,
+            })
+        )
+        return
     success(f"sent. Check {recipient}'s inbox.")
 
 

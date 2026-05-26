@@ -91,6 +91,13 @@ class _FakeSocketFree:
         # Non-zero = port free (matches the _port_in_use semantics).
         return 1
 
+    def bind(self, _addr) -> None:
+        # #876 bind-tightening: ``_port_bindable`` does a real ``bind()``
+        # to close the concurrent-dev race window. The "free" stub must
+        # succeed (no raise) so the bind probe agrees with the connect
+        # probe and we don't false-positive on the pre-flight.
+        return None
+
 
 @pytest.fixture
 def runner() -> CliRunner:
