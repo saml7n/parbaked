@@ -69,12 +69,18 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+
+from parbaked.auth.passwords import (
+    PWNED_PASSWORD_ERROR_MESSAGE,
+    is_pwned_password,
+)
 
 
 def reject_lone_surrogates(v: Any) -> Any:
@@ -106,6 +112,70 @@ def reject_lone_surrogates(v: Any) -> Any:
             "contains characters that cannot be encoded as UTF-8 "
             "(lone surrogate)"
         ) from exc
+    return v
+
+
+def reject_format_category_unicode(v: Any) -> Any:
+    """``mode="before"`` field validator that rejects Unicode ``Cf`` ("Format")
+    characters on user-supplied name fields (#772).
+
+    Unicode's ``Cf`` general category is the bucket of invisible /
+    formatting code points: bidi-overrides (U+202A-U+202E, U+2066-U+2069),
+    zero-width spacing (U+200B ZWSP / U+200C ZWNJ / U+200D ZWJ /
+    U+FEFF BOM / U+2060 WORD JOINER), interlinear annotation marks, and
+    similar non-glyph control characters. They render as zero visible
+    pixels but reshape neighbouring text — the canonical attack is RLO
+    (U+202E) flipping the rendering of a trailing substring so a name
+    stored as ``"Bob ‮elppa‬"`` appears as ``"Bob apple"`` in the admin
+    dashboard and welcome email, while the underlying string is
+    ``"Bob elppa"`` with an embedded RLO. Same family enables ZWSP
+    homograph attacks where ``"alice"`` and ``"al​ice"`` look
+    identical to a moderator scanning the user list but are distinct rows.
+
+    Reject the whole ``Cf`` category up front rather than enumerating
+    individual code points — the bidi-override / zero-width family is
+    closed by definition, and rejecting the category keeps the validator
+    forward-compatible with any new Cf code points Unicode ships later.
+
+    What is NOT rejected (preserved on purpose):
+
+    * Emoji and emoji modifiers (``So`` / ``Sk`` / ``Mn`` joiner sequences):
+      ``"🦄 unicorn"``, ``"👨‍👩‍👧"``. (ZWJ inside an emoji ZWJ sequence is
+      ``Cf`` — but pasting raw ZWJ into a name field is the attack
+      surface, and parbaked's user-supplied ``name`` is a display string,
+      not an emoji sequence canvas. Names that need a ZWJ sequence will
+      hit this validator; that's a rare-edge tradeoff documented here.)
+    * Combining marks for accents (``Mn``): ``"José"``, ``"Müller"``.
+    * CJK ideographs (``Lo``): ``"李雷"``, ``"山田 太郎"``.
+    * Right-to-left scripts that don't need overrides (Arabic ``Lo``):
+      ``"محمد"``. The script renders RTL natively from its character
+      properties; only the explicit bidi-override formatting codes are
+      blocked.
+
+    Apply via ``@field_validator(..., mode="before")`` on user-supplied
+    ``name`` fields — see :class:`parbaked.auth.router.SignupRequest`.
+    Pairs with :func:`reject_lone_surrogates` (#414) and the
+    whitespace/control-char guard already on ``SignupRequest._name_not_whitespace``
+    (#212) to lock the name surface against three orthogonal injection
+    classes: UTF-8-unencodable strings, control-character newline
+    injection, and bidi-spoof / invisible-character spoofing.
+
+    Returns ``v`` unchanged for non-str inputs (pydantic will then run
+    its usual type coercion / refusal) and for strings containing no
+    ``Cf`` code points. Raises ``ValueError`` — pydantic's documented
+    protocol for "this value is bad" — for any string with at least one
+    ``Cf`` character. The error message is the user-facing copy
+    requested in #772 verbatim so the same string ships in 422 detail,
+    audit logs, and any consumer-app re-render.
+    """
+    if not isinstance(v, str):
+        return v
+    for ch in v:
+        if unicodedata.category(ch).startswith("Cf"):
+            raise ValueError(
+                "Name contains invisible or formatting characters "
+                "that aren't allowed."
+            )
     return v
 
 
@@ -424,6 +494,38 @@ async def _validation_error_handler(
         status_code=422,
         content={"detail": sanitized},
     )
+
+
+def reject_pwned_password(v: Any) -> Any:
+    """``mode="after"`` field validator that rejects breached passwords (#824).
+
+    Returns ``v`` unchanged for non-str inputs (pydantic's prior
+    type-coercion / length / composition checks have already accepted
+    the value at this point — the ``mode="after"`` ordering means we
+    only see well-formed strings) and for passwords NOT in the bundled
+    top-10K breached set. Raises ``ValueError`` — pydantic's documented
+    "this value is bad" protocol — for passwords found in the list,
+    with the canonical anti-enumeration message
+    :data:`parbaked.auth.passwords.PWNED_PASSWORD_ERROR_MESSAGE`.
+
+    Apply via ``@field_validator("password")`` on auth request models —
+    see :class:`parbaked.auth.router.SignupRequest`. The reset-form
+    POST surface enforces the same gate at the service layer (the
+    ``Form(...)`` parameters there don't go through a pydantic model
+    we own — see :func:`parbaked.auth.service.complete_password_reset`
+    and the ``ResetOutcome.pwned_password`` outcome).
+
+    Pairs with :func:`reject_lone_surrogates` (#414) as a ``mode="after"``
+    follow-up: surrogate guards run ``mode="before"`` (refusing
+    un-encodable values up front), the pwned check runs after pydantic
+    has confirmed the string parses + meets length bounds so we only
+    pay the O(1) frozenset probe for plausible candidates.
+    """
+    if not isinstance(v, str):
+        return v
+    if is_pwned_password(v):
+        raise ValueError(PWNED_PASSWORD_ERROR_MESSAGE)
+    return v
 
 
 def install_validation_error_handler(app: FastAPI) -> None:

@@ -9,19 +9,98 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ## [Unreleased]
 
+## [1.4.1a2] — 2026-05-26
+
+Docs-delta over a1. First real exercise of the new `publish-mcp.yml` `workflow_run` trigger (#893 — sequenced after `release.yml` success rather than racing it on tag push).
+
+### Changed
+
+- **Discovery / SEO baseline (#891).** README headline + leading paragraphs rewritten to surface the agent-native + invite-only kernel positioning. `pyproject.toml` keyword list expanded from 6 → 26 entries (FastAPI-scaffold / starter / boilerplate / template family + agent-native / MCP-server + fly-io / deploy + invite-only / approval / magic-link surfaces) for better PyPI search hits. New `docs/discovery-baseline.md` captures the pre-change Google/PyPI/MCP-Registry baseline so we can measure SEO impact at v1.5.0. Pure docs/metadata change — no behaviour, no API, no runtime touched.
+
+### Fixed
+
+- **publish-mcp.yml workflow sequencing (#892).** The workflow added in #881 was triggered by `on: push: tags: v*` in parallel with `release.yml`, but the MCP Registry validates that the PyPI version in `server.json` exists at publish time (despite #881's design comment claiming otherwise). On the v1.4.1a1 tag push the parallel fire hit a PyPI 404. Fixed by switching to `on: workflow_run: workflows: [release]: types: [completed]` with an `if: github.event.workflow_run.conclusion == 'success'` gate. `workflow_dispatch` retained for manual recovery (used to backfill the v1.4.1a1 MCP Registry entry). Honest design-comment refresh referencing the empirical-fail-mode + new sequencing.
+
+## [1.4.1a1] — 2026-05-26
+
+First alpha of the v1.4.1 hotfix cycle. Closes the polish + security backlog deferred from v1.4.0 stable plus a fairshare-prod-blocking deploy regression (#888). 11 PRs across 19 GH issues + 5 a32-deferral findings — all carry the **Invariant + Siblings + Per-site disposition** discipline from the structural-over-spot-fix rule.
+
+**Headline themes:**
+
+- **Security hardening.** Pwned Passwords top-10K bundled wordlist gates signup + reset (#824); Cf-category Unicode rejected on user-supplied name fields (#772 — closes RLO/LRE/ZWSP family); open-redirect audit + invariant test (#823); CodeQL workflow lands (#822); security.txt at `/.well-known/security.txt` (#820); Dependabot config (#821).
+- **Deploy / fly upgrade-path completeness.** `parbaked deploy` now regenerates `.dockerignore` on every invocation as a framework-managed file (#888) — closes the silent `.venv` clobber on pre-#248 projects upgrading across versions. Sibling of #851's Dockerfile-managed-file pattern.
+- **Public surfaces stabilise.** `parbaked.require_admin` FastAPI dependency for admin-gated consumer routes (#873). `parbaked.get_reserved_route_prefixes()` + `get_kernel_owned_prefixes()` (#877) consolidate kernel route ownership across three internal consumers.
+- **CLI / dev DX.** `parbaked dev` fails loudly on port-bind race via pre-flight `bind()` + stderr-marker catch (#876, multi-OS); top-of-range collision hint capped at 65535 (#775); three new `--json` verbs (`email setup` / `email test` / `deploy`) (#769); CONTRIBUTING.md (#813) + CODE_OF_CONDUCT.md (#829).
+- **Eject completeness.** Byte-identical CSV NULL round-trip pinned (#811); consumer app code (hooks/models/routes/pyproject) now copied with whitelist + security exclusions (#812).
+- **MCP Registry publishing.** `publish-mcp-registry` GitHub workflow via OIDC publishes `server.json` to `registry.modelcontextprotocol.io` on every tag push (#881).
+- **Agent-native docs.** AGENTS.md hyphenated-path + `@ratelimit("5/minute")` one-liners (#875). `routes/_example.py` scaffold demonstrates absolute-imports convention; #14 reclassified from interim workaround to **permanent CPython relative-import convention** (#874).
+
 ### Added
 
+- **`parbaked.require_admin` — public FastAPI dependency for admin-gated consumer routes (#873).** Drop-in `Depends(require_admin)` on any consumer-defined route to gate it on the kernel admin session cookie. Reads `parbaked_admin_session`, validates the audience-scoped JWT against the live `ParbakedConfig` (per-app `iss` binding from #747, so a cookie from App A can't unlock App B), checks the persistent revocation table (#200 / #424 — captured cookies can't be replayed after admin logout), and returns the decoded payload (`sub` / `jti` / `exp` / `iat` / `iss` / `aud`) so the route can read claims. Raises `HTTPException(401)` with `WWW-Authenticate: Cookie` on missing/forged/expired/cross-app/revoked. Supersedes the AGENTS.md-documented v1.4.0 workaround that asked consumers to call `verify_admin_session_token` from `parbaked.auth.tokens` directly inside a `Depends(...)`; the internal symbol stays in place because the kernel's own admin routes still use it. Importable as both `from parbaked import require_admin` (canonical top-level surface) and `from parbaked.auth import require_admin`.
 - **a27 stable-prep polish bundle** — `CONTRIBUTING.md` (#813),
   `CODE_OF_CONDUCT.md` (#829), `/.well-known/security.txt` (#820),
   Dependabot config (#821), CodeQL workflow (#822), open-redirect
   audit + invariant test (#823). All text/config/audit; zero
   app-behaviour change. Closes a tested-stable OSS hygiene gap.
+- `parbaked email setup --json` / `parbaked email test --json` / `parbaked deploy --json` — three remaining verbs in the #538 `--json` contract sweep. Mirror the `admin reset-password --json` envelope shape (`{"ok": true, ...}` on success, `{"ok": false, "error": "..."}` on failure, stderr+exit-1 on error, stdout-empty discipline preserved). `email setup --json` refuses the interactive prompt and requires `--key` explicitly. The Resend API key is NEVER included in any envelope on either verb — agents read it back from the `.env` path the envelope names. `deploy --json` routes every pre-flight gate (missing flyctl, no parbaked.toml, not onboarded, bad config, generator failure) through the envelope, then emits a trailing `{"ok": true|false, "exit_code": N, "fly_app_name": "..."}` envelope on stdout after `fly deploy` exits so agents can branch on the final outcome without parsing fly's live streaming text (#769).
 
 ### Changed
 
+- **AGENTS.md polish — hyphenated-path + `@ratelimit` one-liners (#875)** — route-wiring section now documents (a) the hyphen-rejection convention for `tool_add_route('/foo-bar')` / `parbaked add-route '/foo-bar'` (route files autoload via Python module imports, so route names must be valid Python identifiers — lowercase + underscore, no hyphens) and (b) the `@ratelimit("5/minute")` decorator one-liner with explicit slowapi semantics (*up to 5 requests in the minute window, the 6th gets 429*) pinned per a32 TESTER's clarification. Docs-only — no behaviour change. Pinned by a new `test_agents_md_documents_route_wiring_polish` assertion in `tests/test_data_format_guarantees.py`.
+- **`routes/_example.py` scaffold demonstrates the absolute-imports
+  convention (#874)** — route files autoload under the synthetic
+  `parbaked_routes.*` namespace via
+  `importlib.util.spec_from_file_location`, so sibling-relative
+  imports (`from ..models import Note`) raise
+  `attempted relative import beyond top-level package` at boot — a
+  CPython relative-import constraint, not a parbaked paper-cut. The
+  scaffold's `routes/_example.py` now carries a docstring explaining
+  the rule + a commented `from models import Note` line showing the
+  absolute form against the scaffold's root-level `models.py`.
+  AGENTS.md's "Wiring a route" section surfaces the convention as a
+  permanent bullet; the interim-guidance #14 paragraph is rewritten
+  to mark the rule as **permanent** (post-#874) rather than a
+  workaround scheduled to retire. Runtime behaviour unchanged.
+
 ### Security
 
+- **Reject Cf-category Unicode in user-supplied name fields (#772)** —
+  `SignupRequest.name` now refuses any string containing a Unicode
+  general-category-`Cf` ("Format") code point: RLO (U+202E), LRO/LRE/RLE
+  (U+202A-U+202D), bidi-isolates (U+2066-U+2069), ZWSP/ZWNJ/ZWJ
+  (U+200B-U+200D), BOM (U+FEFF), WORD JOINER (U+2060), and the rest of
+  the closed Cf bucket. Pre-fix the value flowed into welcome emails +
+  the admin dashboard verbatim, letting an attacker store a name as
+  `"Bob ‮elppa"` that renders as `"Bob apple"` to a moderator and as
+  `"Bob elppa"` (with embedded RLO) in plain-text rendering paths;
+  the same family enables ZWSP homograph rows where two visually-
+  identical names map to distinct user rows. Legitimate Unicode is
+  untouched: emoji (`So`), accents (`Mn`), CJK (`Lo`), and native-RTL
+  scripts (Arabic `Lo`) all still pass — only Cf is rejected. The new
+  `reject_format_category_unicode` helper in `parbaked.auth.validators`
+  is the reusable seam any future user-supplied name field (CLI bulk
+  import shapes, MCP user-create tools) plugs into.
+- Reject Pwned Passwords top-10K at password-set time (#824). Signup
+  (`POST /auth/signup`) and the password-reset form
+  (`POST /auth/reset/{token}`) now refuse any password present in the
+  bundled top-10K most-commonly-breached passwords list (SecLists,
+  MIT). Membership check is case-insensitive (so capitalising a single
+  letter doesn't bypass the gate) and runs at validation time
+  alongside the existing length / composition / 72-byte-bcrypt rules.
+  Anti-enumeration: the user-facing rejection message names neither
+  the underlying list nor any partial match — same 422 + `detail[*]`
+  shape every other field-validator refusal uses. Wordlist ships at
+  `parbaked/_static/pwned_passwords_top_10k.txt`; loaded once at import
+  into a module-level frozenset so the per-request probe is O(1) and
+  doesn't touch disk.
+
 ### Fixed
+
+- **`parbaked dev` fails loudly on port-bind race (#876).** Pre-fix, two concurrent `parbaked dev` invocations against the same port could both pass the `connect_ex`-based pre-flight probe (#315) because the race winner hadn't yet completed `bind()`. The loser's uvicorn child then crashed with a raw `[Errno 48] Address already in use` traceback (breaking the no-raw-traceback envelope contract — see #538 / #745 / #850 family) or, on some layouts, silently became a no-op proxying to the winner's listener. Two complementary fixes: (a) **pre-flight tightening** — the new `_port_bindable` helper does a real `bind()` + immediate close so the kernel arbitrates the race instead of the application; two concurrent calls cannot both succeed. (b) **boot-time fail-loud** — `_run_uvicorn_with_bind_check` captures uvicorn's stderr, detects `[Errno 48]` / `[Errno 98]` / `WinError 10048` / `address already in use` / `error while attempting to bind` markers (covering macOS / Linux / Windows + uvicorn's own framing), suppresses the raw traceback, and surfaces the parbaked friendly envelope (`✗ Port {port} is already in use … kill <pid> … or pick a different port: parbaked dev --port {port+1}`). Together the two mechanisms make the race-then-traceback shape ~impossible (a32 Phase 2D observation).
+- `parbaked dev --port 65535` collision hint suggested `--port 65536` (off-by-one — out of TCP range, rejected by uvicorn and by the #391 argv guard). Hint is now capped at 65535: when `--port` is at the top of the valid range and collides, the hint suggests `--port 8000` instead of `+1`. Fix applies to BOTH branches of the collision message (lsof-available and lsof-missing) (#775).
+- **`parbaked eject` CSV round-trip is byte-identical for empty datetime cells (#811).** The writer was already emitting the canonical `\N` NULL marker (#811 partial), but the reader contract was untested — a re-encode of the decoded rows could drift the bytes if either side changed. The new `tests/test_eject_completeness.py::test_csv_round_trip_byte_identical_for_empty_datetime` pins the symmetry: `_deserialize_cell(_serialize_cell(None))` is `None` and a full read-decode-re-encode cycle produces the same on-disk bytes. The `\N` marker remains the PostgreSQL `COPY` convention; no on-disk format change.
+- **`parbaked eject` now copies the consumer's application code (#812).** Pre-fix the export contained only the kernel runtime + DB; `hooks.py`, `models.py`, `routes/`, and `pyproject.toml` were silently dropped, so operators moving to a non-parbaked deploy had to rewrite their HTTP surface from scratch. Eject is now whitelist-driven: top-level files (`hooks.py`, `models.py`, `pyproject.toml`) and directories (`routes/`, `models/`, `web/`) are copied verbatim; `.env` / `.env.*` / `.parbaked/` / `.venv/` / `.git/` / `__pycache__/` / `*.db` / `*.sqlite*` / `.DS_Store` are explicitly excluded at every directory level (security — secrets-in-project-root must not bleed into the archive). Symlinks are not followed. The manifest enumerates every copied path so the operator can audit the archive without untarring it. `docs/data-format-guarantees.md` documents the whitelist + exclusion list as part of the eject contract.
 
 ## [1.4.0] — 2026-05-26
 
@@ -2922,6 +3001,21 @@ final piece.
   + idempotency keys land in a5 (#447).
 
 ### Changed
+
+- **Internal refactor: kernel route prefix consolidation (#877).** The
+  kernel route prefix tuples — previously duplicated across
+  `_reserved_paths.py` (`/auth/`, `/admin/api/`), `content_type_guard.py`
+  (same), and `body_limit.py` (`/auth/`, `/admin/` — broader, by
+  design) — now live in a single source-of-truth module
+  `parbaked/_kernel_routes.py` exposing
+  `get_reserved_route_prefixes()` (narrow surface) and
+  `get_kernel_owned_prefixes()` (broad surface, superset). Every
+  consumer's runtime behaviour is byte-identical pre- and
+  post-consolidation; only the source of truth moves. Closes the
+  drift surface TESTER a32 Phase 7 pen-test flagged: a future
+  kernel-route addition (say, `/auth2/`) now needs to be added in
+  one place, not three. A regression test pins the superset
+  invariant and per-consumer wiring.
 
 ### Security
 

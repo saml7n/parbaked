@@ -16,30 +16,20 @@ Pre-#789, four sites disagreed on what was reserved:
     yet a third view of what ``/admin/*`` meant.
 
 One helper, one contract. Lift 5 shape, mirrors #755 Lifts 1-4.
+
+Post-#877 the prefix TUPLE itself lives in
+:mod:`parbaked._kernel_routes` so the same set drives the reservation
+check here, the JSON-only middleware in
+:mod:`parbaked.content_type_guard`, and (via the broader
+kernel-owned superset) the body-size cap in
+:mod:`parbaked.body_limit`. The matching SEMANTIC (trailing-slash
+normalisation, subpath sweep) stays here — only the source of truth
+moves.
 """
 
 from __future__ import annotations
 
-#: Reserved subtrees — consumer mounts here are rejected at boot
-#: (``runtime._collides_with_parbaked``) AND rejected by
-#: ``tool_add_route`` (``mcp.tools.add_route``). Same set, single
-#: source.
-#:
-#: ``/auth/`` covers parbaked's own auth router and its HTML admin
-#: subtree at ``/auth/admin/*`` (which is the canonical parbaked
-#: admin surface — see ``admin.py`` ``build_admin_router`` prefix).
-#:
-#: ``/admin/api/`` covers parbaked's JSON admin API (``admin_api.py``
-#: ``build_admin_api_router``). The reservation is ``/admin/api/``
-#: SPECIFICALLY, not the broader ``/admin/`` — a consumer SPA route
-#: at ``/admin/foo`` (an in-app admin dashboard distinct from
-#: parbaked's) is legitimate client-side territory. The
-#: ``runtime.py`` SPA-fallback ``_BACKEND_PREFIXES`` comment
-#: documents this scope split; this helper enforces it.
-_RESERVED_SUBTREES: tuple[str, ...] = (
-    "/auth/",
-    "/admin/api/",
-)
+from parbaked._kernel_routes import get_reserved_route_prefixes
 
 
 def is_reserved_path(path: str) -> bool:
@@ -60,5 +50,5 @@ def is_reserved_path(path: str) -> bool:
     p = path if path.endswith("/") else path + "/"
     return any(
         p.startswith(prefix) or p == prefix.rstrip("/") + "/"
-        for prefix in _RESERVED_SUBTREES
+        for prefix in get_reserved_route_prefixes()
     )
