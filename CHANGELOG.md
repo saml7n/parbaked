@@ -9,6 +9,23 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ## [Unreleased]
 
+## [1.4.1a3] — 2026-05-26
+
+Dependabot-bundled CI/dep bumps. FULL-SUITE candidate per Sam's 2026-05-26 sequencing.
+
+### Changed
+
+- **Dependabot CI/dep bumps (#821).** First wave of bumps from the v1.4.1a1-introduced Dependabot config landed:
+  - `github/codeql-action` 3 → 4 (#868). v4 requires CodeQL bundle ≥2.19.4; GitHub-hosted runners satisfy this. CodeQL workflow unchanged otherwise.
+  - `actions/checkout` 4 → 6 (#869). Routine major bump, current API.
+  - `softprops/action-gh-release` 2 → 3 (#870). Routine major bump.
+  - `astral-sh/setup-uv` 3 → 7 (#871). Thin wrapper around the `uv` binary; action interface stable across this jump.
+  - `greenlet` ceiling `<3.5.1` → `<3.5.2` (#872). Single-patch ceiling expansion, transitive dep via SQLAlchemy.
+
+  All five were TESTER-LGTM'd ("CI green is sufficient gate") and rebased through the cascade. Empirical sweep: full 4-check CI green on every PR post-rebase.
+
+- **Dependabot labels created.** `ci` / `dependencies` / `python` labels created in the repo to match `dependabot.yml`'s `labels:` clause. Resolves the "labels could not be found" warning on every Dependabot PR.
+
 ## [1.4.1a2] — 2026-05-26
 
 Docs-delta over a1. First real exercise of the new `publish-mcp.yml` `workflow_run` trigger (#893 — sequenced after `release.yml` success rather than racing it on tag push).
