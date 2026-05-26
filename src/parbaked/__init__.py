@@ -47,11 +47,12 @@ and "Testing-only surface", and ``docs/data-format-guarantees.md``):
 3. **Internal** — every other module. May change without notice.
 """
 
-__version__ = "1.4.0"
+__version__ = "1.4.1a2"
 
 from fastapi import BackgroundTasks
 
 from parbaked.auth.models import User, UserStatus
+from parbaked.auth.require import require_admin
 from parbaked.config import ParbakedConfig
 from parbaked.eject import eject
 from parbaked.exceptions import (
@@ -74,6 +75,7 @@ __all__ = [
     "current_user",
     "eject",
     "get_session",
+    "require_admin",
     "session_scope",
     "verify_hmac",
     "webhook",

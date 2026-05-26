@@ -98,40 +98,112 @@ def test_agents_md_documents_starter_replacement_contract() -> None:
 
 def test_agents_md_documents_interim_v141_workarounds() -> None:
     """AGENTS.md must carry the v1.4.0 → v1.4.1 interim-guidance block
-    documenting the two agent-DX paper-cuts whose proper fixes are
-    deferred to v1.4.1 (TESTER findings #13 and #14 from the a29
-    Phase 4B sweep):
+    for the one remaining agent-DX paper-cut whose proper fix is still
+    deferred (TESTER finding #14 from the a29 Phase 4B sweep):
 
-    - **#13** — no public ``require_admin`` FastAPI dependency yet.
-      Workaround: import ``verify_admin_session_token`` from
-      ``parbaked.auth.tokens`` and use it inside ``Depends(...)``.
+
     - **#14** — sibling-relative imports inside ``routes/`` fail at
       boot (route files load under the internal ``parbaked_routes.*``
-      namespace, so ``from ..models import X`` raises
-      ``attempted relative import beyond top-level package``).
-      Workaround: use absolute imports (``from models import X``).
+      namespace via ``importlib.util.spec_from_file_location``, so
+      ``from ..models import X`` raises ``attempted relative import
+      beyond top-level package``). v1.4.1 (#874) reclassifies the
+      absolute-imports rule as a **permanent convention** rather
+      than a workaround: the constraint is a CPython relative-import
+      rule, not a parbaked-removable paper-cut. The scaffold's
+      ``routes/_example.py`` now demonstrates the pattern; the rule
+      also appears as a permanent line under "Wiring a route".
 
-    Both workarounds were empirically verified against the v1.4.0a30
-    wheel before this test was added. Pin the block against accidental
-    deletion — without these instructions in AGENTS.md, new users
-    between v1.4.0 and v1.4.1 hit footguns we already know about.
-    Retires when v1.4.1 ships the public surfaces and this guidance
-    becomes obsolete.
+    TESTER finding **#13** (no public ``require_admin`` FastAPI
+    dependency) was the second paper-cut documented in this block but
+    has been resolved in v1.4.1 by issue #873: ``parbaked.require_admin``
+    is now the canonical public surface. The corresponding workaround
+    paragraph has been retired from AGENTS.md and this assertion no
+    longer covers it.
+
+    The remaining workaround was empirically verified against the
+    v1.4.0a30 wheel before this test was added. Pin the block against
+    accidental deletion — without these instructions in AGENTS.md, new
+    users between v1.4.0 and v1.4.1 hit footguns we already know about.
+    Retires entirely when v1.4.1 ships the relative-import fix as well.
     """
     body = (REPO_ROOT / "AGENTS.md").read_text()
     assert "Interim guidance — workarounds until v1.4.1" in body, (
         "AGENTS.md is missing the interim-guidance subsection heading "
-        "(TESTER findings #13 + #14)"
+        "(TESTER finding #14)"
     )
-    # #13: name the symbol path that's the workaround.
-    assert "verify_admin_session_token" in body, (
-        "AGENTS.md interim-guidance block must name "
-        "`verify_admin_session_token` (#13 workaround — custom admin routes)"
+    # #13 superseded: AGENTS.md must point at the public ``require_admin``
+    # helper, not the bare ``verify_admin_session_token`` workaround.
+    assert "require_admin" in body, (
+        "AGENTS.md must document the public `require_admin` FastAPI "
+        "dependency (resolves #13)"
     )
     # #14: name the absolute-vs-relative imports distinction.
     assert "absolute imports" in body, (
         "AGENTS.md interim-guidance block must mention "
         "`absolute imports` (#14 workaround — routes/ sibling imports)"
+    )
+    # #14 post-#874: pin the permanent-convention reclassification so
+    # the block can't silently regress back to "workaround until v1.4.1"
+    # for the routes-imports paragraph. The #874 marker + "permanent
+    # convention" wording together make the contract auditable.
+    assert "permanent convention as of v1.4.1, #874" in body, (
+        "AGENTS.md interim-guidance #14 paragraph must mark the "
+        "absolute-imports rule as a permanent convention (post-#874), "
+        "not a workaround scheduled to retire"
+    )
+    # #874 also re-emphasises the absolute-imports rule under the
+    # main "Wiring a route" section so the convention is visible
+    # without needing to scroll into the interim-guidance subsection.
+    assert "Imports inside route files: use absolute imports" in body, (
+        "AGENTS.md must surface the absolute-imports rule as a "
+        "permanent bullet under 'Wiring a route' (#874), not only "
+        "inside the interim-guidance subsection"
+    )
+
+
+def test_agents_md_documents_route_wiring_polish() -> None:
+    """AGENTS.md's route-wiring section must carry the two #875 polish
+    one-liners surfaced by TESTER's a30/a31/a32 Phase 4B sweeps:
+
+    - **Hyphenated-path rejection.** ``tool_add_route('/foo-bar')`` and
+      ``parbaked add-route '/foo-bar'`` both reject the hyphen because
+      route files autoload via Python module imports and route names
+      must therefore be valid Python identifiers (lowercase letters,
+      digits, underscores; no hyphens, no dots, no leading digit).
+      Without this note, agents drift toward URL-slug-style hyphenated
+      paths and hit the 422 with no in-AGENTS.md context.
+    - **``@ratelimit("5/minute")`` decorator + semantics.** Per a32
+      TESTER's slowapi-semantics clarification, ``"5/minute"`` means
+      *up to 5 requests in the minute window, the 6th gets 429*. Pin
+      both the decorator one-liner AND the semantics wording so future
+      copy edits don't drift the spec ("5 per minute", "5/min cap",
+      etc. are slowapi-shaped strings with the same window semantics
+      — keep the wording on the documented form).
+    """
+    body = (REPO_ROOT / "AGENTS.md").read_text()
+    # Hyphenated-path: pin the example + the convention statement.
+    assert "tool_add_route('/foo-bar')" in body, (
+        "AGENTS.md route-wiring section must show the hyphenated-path "
+        "rejection example `tool_add_route('/foo-bar')` (#875)"
+    )
+    assert "valid Python identifiers" in body, (
+        "AGENTS.md route-wiring section must state the convention — "
+        "route names must be `valid Python identifiers` (#875)"
+    )
+    # @ratelimit: pin the decorator one-liner + the slowapi semantics
+    # wording so future edits don't drift "5/minute" away from
+    # "up to 5 requests in the minute window".
+    assert '@ratelimit("5/minute")' in body, (
+        "AGENTS.md route-wiring section must show the "
+        '`@ratelimit("5/minute")` decorator one-liner (#875)'
+    )
+    assert "up to 5 requests in the minute window" in body, (
+        "AGENTS.md must pin the slowapi semantics wording — "
+        "`up to 5 requests in the minute window` (#875, a32 TESTER)"
+    )
+    assert "the 6th gets 429" in body, (
+        "AGENTS.md must pin the slowapi semantics wording — "
+        "`the 6th gets 429` (#875, a32 TESTER)"
     )
 
 
