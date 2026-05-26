@@ -6,11 +6,25 @@ definition here. ``server.py`` re-exports the function so
 
 The subtree-reservation check delegates to
 :mod:`parbaked._reserved_paths` (#789 Lift 5 — single source of truth,
-mirrors #755 Lifts 1-4). The local ``_RESERVED_EXACT`` set covers
-FastAPI- and runtime-owned exact paths (``/health``, ``/docs``,
-``/redoc``, ``/openapi.json``) that the kernel mounts dynamically at
-boot — same set, pinned here so the MCP tool doesn't need a live
-FastAPI instance to know what's reserved.
+mirrors #755 Lifts 1-4). The kernel-mounted exact-path set comes from
+:func:`parbaked._kernel_routes.get_kernel_exact_paths` (#898 — single
+source of truth for kernel-mounted exact paths, mirrors #877's
+prefix-tuple consolidation). The local ``_FASTAPI_OWNED_EXACT`` set
+covers FastAPI's own exact paths (``/docs``, ``/redoc``,
+``/openapi.json``) that FastAPI mounts itself — pinned here so the
+MCP tool doesn't need a live FastAPI instance to know what's
+reserved.
+
+Pre-#898 this module carried its own hardcoded ``_RESERVED_EXACT``
+literal that listed ``/health`` but missed ``/healthz`` (added by the
+4B-LOW1 k8s-alias work in v1.4.0). ``tool_add_route("/healthz")``
+returned ``ok=True`` and wrote the file; the next ``parbaked dev``
+boot failed hard with a runtime collision against the kernel-mounted
+``/healthz`` alias — the write-then-fail UX the tool's docstring
+explicitly says it prevents. Reading from
+:func:`get_kernel_exact_paths` closes the drift AND any future k8s
+alias addition (``/readyz``, ``/livez``) inherits the rejection
+automatically.
 """
 
 from __future__ import annotations
@@ -22,16 +36,30 @@ import textwrap
 from pathlib import Path
 from typing import Any
 
+from parbaked._kernel_routes import get_kernel_exact_paths
 from parbaked._reserved_paths import is_reserved_path
 from parbaked.cli._paths import validate_path_arg
 
-#: FastAPI- and parbaked-owned EXACT paths the consumer can't claim.
+#: FastAPI-owned EXACT paths the consumer can't claim. FastAPI mounts
+#: ``/docs``, ``/redoc``, ``/openapi.json`` itself when ``Parbaked(...)``
+#: wraps the app — listing them here keeps the MCP tool able to reject
+#: them without a live FastAPI instance.
+#:
+#: Parbaked-kernel-mounted exact paths (``/health``, ``/healthz``,
+#: future k8s aliases) live in
+#: :func:`parbaked._kernel_routes.get_kernel_exact_paths` (#898 single
+#: source of truth) and are unioned in below. Pre-#898 this module
+#: carried both sets in one hardcoded ``_RESERVED_EXACT`` literal; the
+#: ``/healthz`` drift surfaced when a v1.4.0 kernel-mount addition
+#: wasn't propagated here, and TESTER Phase 7 pen-test on v1.4.1a3
+#: caught the write-then-fail UX.
+#:
 #: The subtree reservation (``/auth/*``, ``/admin/api/*``) is enforced
 #: by :func:`parbaked._reserved_paths.is_reserved_path`; this set
 #: covers exact-match paths that aren't under those subtrees (or, in
 #: the case of ``/auth`` / ``/admin/api``, the bare prefix string —
-#: which ``is_reserved_path`` already covers, but listing them here
-#: keeps the error message specific). Reserved-name pattern mirrors
+#: which ``is_reserved_path`` already covers, but listing them keeps
+#: the error message specific). Reserved-name pattern mirrors
 #: ``_RESERVED_MODEL_NAMES`` (#484/#507).
 #:
 #: NOTE: ``/admin`` is NOT in this set — a consumer SPA route at
@@ -43,10 +71,10 @@ from parbaked.cli._paths import validate_path_arg
 #: split documented in ``runtime.py`` ``_BACKEND_PREFIXES``.
 #:
 #: Closes #521 (``/auth/*`` + ``/health``), #530 (``/docs`` /
-#: ``/redoc``), and #789 (``/admin/*`` over-block + ``/admin/api/*``
-#: under-block drift between this tool and ``runtime``).
-_RESERVED_EXACT = frozenset({
-    "/health",
+#: ``/redoc``), #789 (``/admin/*`` over-block + ``/admin/api/*``
+#: under-block drift between this tool and ``runtime``), and #898
+#: (``/healthz`` drift between kernel mount and MCP-tool literal).
+_FASTAPI_OWNED_EXACT: frozenset[str] = frozenset({
     "/docs",
     "/redoc",
     "/openapi.json",
@@ -64,9 +92,12 @@ def _reserved_path_collision(path: str) -> str | None:
 
     Subtree reservation goes through
     :func:`parbaked._reserved_paths.is_reserved_path` (#789 Lift 5
-    single source of truth). The exact-match table here covers the
-    FastAPI- and runtime-owned bare paths (``/health``, ``/docs``,
-    ``/redoc``, ``/openapi.json``) that aren't subtree-shaped.
+    single source of truth). The exact-match table here unions the
+    kernel-mounted exact paths from
+    :func:`parbaked._kernel_routes.get_kernel_exact_paths` (#898
+    — ``/health``, ``/healthz``, future k8s aliases) with the
+    FastAPI-owned exact paths (``/docs``, ``/redoc``,
+    ``/openapi.json``) that FastAPI mounts itself.
 
     Case-fold the candidate before comparing (#602): URL routing is
     case-sensitive at the HTTP layer, but the consumer-route case
@@ -78,7 +109,15 @@ def _reserved_path_collision(path: str) -> str | None:
     are equivalent — pick ``casefold()`` to mirror the #584 pattern.
     """
     candidate = path.casefold()
-    if candidate in _RESERVED_EXACT:
+    # Union the kernel-mounted exact paths with the FastAPI-owned ones.
+    # Pulling the kernel set live (not stashed in a module-level frozen
+    # snapshot) means a runtime-time addition to
+    # ``get_kernel_exact_paths()`` flows through without an explicit
+    # re-import — the same shape ``is_reserved_path`` uses for the
+    # prefix tuple. The set itself is a frozenset so the union is
+    # constant-time per call and the result hashable.
+    reserved_exact = get_kernel_exact_paths() | _FASTAPI_OWNED_EXACT
+    if candidate in reserved_exact:
         return candidate
     if is_reserved_path(candidate):
         # Name the reserved subtree, not the offending leaf.
