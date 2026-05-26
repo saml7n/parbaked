@@ -132,6 +132,15 @@ def _parse_signature_header(
             key, _, val = part.partition("=")
             key = key.strip()
             val = val.strip()
+            if not key:
+                # #900 sibling: a Stripe-style part of the shape
+                # ``=<val>`` has an empty key. The existing allowlist
+                # (``"t"`` / ``"v1"`` / ``"sha256"``) implicitly rejects
+                # this by never matching, but an explicit guard pins
+                # the invariant alongside the GitHub-branch fix so a
+                # future allowlist expansion can't silently regress
+                # empty-key acceptance.
+                continue
             if key == "t" and ts is None:
                 ts = val
             elif key in ("v1", "sha256") and sig is None:
@@ -150,9 +159,17 @@ def _parse_signature_header(
         algo_tag, _, sig = value.partition("=")
         algo_tag = algo_tag.strip()
         sig = sig.strip()
+        if not algo_tag:
+            # #900 (sibling of #3a): header form ``=<hex>`` — empty
+            # algo-tag with a bare hex on the RHS. The ``=`` separator
+            # signalled a named-algo shape, but the name is missing.
+            # Reject rather than fall through to the bare-hex path
+            # (which would silently trust the hex against the
+            # configured digestmod under no algo binding). Defense-in-
+            # depth — the secret is still required for a real bypass.
+            return None, None
         if (
             expected_algorithm is not None
-            and algo_tag
             and algo_tag.lower() != expected_algorithm.lower()
         ):
             # Named algo with the wrong name (e.g. ``md5=<sha256_hex>``
