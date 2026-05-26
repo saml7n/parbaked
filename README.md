@@ -1,12 +1,14 @@
-# parbaked
+# parbaked — agent-native FastAPI scaffold for invite-only Python apps
 
-**The auth, admin dashboard, and fly.io deploy story you'd otherwise write by hand — done. For invite-only Python apps with a small, known audience.**
+**A FastAPI starter template with auth, admin dashboard, signup approval workflow, and one-command fly.io deploy — built so an AI coding agent can scaffold and ship the whole app via MCP tool calls.**
 
-[![PyPI](https://img.shields.io/pypi/v/parbaked?label=parbaked)](https://pypi.org/project/parbaked/) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/saml7n/parbaked/blob/main/LICENSE) [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/downloads/)
+[![PyPI](https://img.shields.io/pypi/v/parbaked?label=parbaked)](https://pypi.org/project/parbaked/) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/saml7n/parbaked/blob/main/LICENSE) [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/downloads/) [![MCP](https://img.shields.io/badge/MCP-server-purple)](https://glama.ai/mcp/servers/saml7n/parbaked)
 
-Signup with admin approval, rate limiting, an admin dashboard, and a [published off-boarding contract](https://github.com/saml7n/parbaked/blob/main/docs/data-format-guarantees.md) — set up in two commands.
+Signup with admin approval, JWT sessions, rate limiting, magic-link admin login, SQLite-on-fly-volume persistence, and a [published off-boarding contract](https://github.com/saml7n/parbaked/blob/main/docs/data-format-guarantees.md) — set up in two commands. Ships as both a Python package (`pip install parbaked`) and an MCP server (`claude mcp add parbaked -- uvx parbaked mcp`) so the same kernel works whether you're writing code by hand or having an agent build it.
 
-> If you ship PoCs on fly.io, two things eventually bite you: anyone on the internet can spin up accounts in a loop (and run up your bill), and you write the same auth boilerplate every time. parbaked is the slice between "I have an idea" and "this is safe to put online."
+> Why exists: if you ship PoCs on fly.io, two things bite you — anyone on the internet can spin up accounts in a loop (and run up your bill), and you write the same auth + admin boilerplate every time. parbaked is the slice between "I have an idea" and "this is safe to put online."
+
+**Searchable terms:** FastAPI scaffold, FastAPI starter template, FastAPI boilerplate, Python admin dashboard, FastAPI invite-only auth, FastAPI fly.io deploy, MCP server FastAPI, Python web app scaffold, FastAPI authentication template, Python SaaS starter, FastAPI with admin panel, FastAPI signup admin approval.
 
 ## 30-second quickstart
 
@@ -214,9 +216,21 @@ uv run pytest
 
 Issues and PRs welcome.
 
-## How does this compare to Pocketbase?
+## How does this compare to other FastAPI scaffolds?
 
-Pocketbase is a single Go binary that ships its own auth, admin, realtime, and file storage — drop-and-run. parbaked is a Python scaffolding layer over FastAPI — same single-instance philosophy and admin-dashboard goal, but FastAPI-native (drop in any FastAPI route), no realtime / no file storage primitives, and the data layer is just SQLite + SQLModel so you can `parbaked eject` to real Postgres without parbaked-specific decoders.
+The FastAPI scaffolding/template space has a few well-known options. Quick honest comparison:
+
+**vs. [`fastapi/full-stack-fastapi-template`](https://github.com/fastapi/full-stack-fastapi-template)** (the official template) — full-stack-fastapi-template ships React + Postgres + Docker Compose + an SQLAdmin panel, designed for teams building a customer-facing SaaS. It's the right pick if you want a production-grade React+API monorepo from day one. parbaked is the right pick if you want to **ship a single-instance Python web app to fly.io today with invite-only auth as the headline feature** — no React build pipeline, no Postgres bootstrap, no DIY approval workflow. Two commands from zero to deployed.
+
+**vs. [`fastapi-users`](https://github.com/fastapi-users/fastapi-users)** + a separate admin panel — fastapi-users is a solid auth-primitives library but is now in maintenance mode (no new features), and you'd still build the admin UI, the approval queue, the rate limiter, the magic-link flow, the deploy story, and the Dockerfile yourself. parbaked bundles all of that, plus an MCP server so an agent can extend it via tool calls.
+
+**vs. [`sqladmin`](https://github.com/aminalaee/sqladmin)** + DIY auth — sqladmin gives you a Django-style `/admin` for any SQLAlchemy model in ~10 lines. Excellent for adding an admin to an existing app, but you're still building the entire auth + approval + deploy pipeline. parbaked includes sqladmin-grade admin out of the box and adds the auth/deploy/MCP-server pieces.
+
+**vs. [Pocketbase](https://pocketbase.io)** — Pocketbase is a single Go binary with its own auth, admin, realtime, and file storage — drop-and-run. parbaked is a Python scaffolding layer over FastAPI — same single-instance philosophy and admin-dashboard goal, but FastAPI-native (drop in any FastAPI route), no realtime / no file storage primitives yet, and the data layer is plain SQLite + SQLModel so you can `parbaked eject` to real Postgres without parbaked-specific decoders.
+
+**vs. [FastAPI-Amis-Admin](https://github.com/amisadmin/fastapi-amis-admin)** — FastAPI-Amis-Admin is the closest "Django admin for FastAPI" with RBAC built in. Last release was March 2025, docs are heavily Chinese-first. parbaked is English-first, actively maintained (cut today), and has a tighter MCP/agent surface.
+
+**vs. agent-built-from-scratch** — if you let Claude Code or Cursor write a FastAPI app from scratch they'll typically generate ~500 lines covering signup + JWT + an admin route + a Dockerfile + fly.toml + a half-broken approval workflow. parbaked is the same shape, but 32 alphas + a full pen-test suite ahead on security, deploy reliability, and edge cases like password redaction in 422 errors. Cost: you accept parbaked's conventions (flat module layout, magic-link admin login, opinionated rate-limit defaults).
 
 ## License
 
