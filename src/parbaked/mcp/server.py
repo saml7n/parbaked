@@ -207,6 +207,7 @@ from parbaked.mcp.tools.add_model import (  # noqa: E402
     _AUTO_IMPORTABLE_STDLIB_TYPES,  # noqa: F401
     _AUTO_IMPORTABLE_TYPES,  # noqa: F401
     _DUNDER_FIELD_NAME_RE,  # noqa: F401
+    _FRAMEWORK_RESERVED_MODEL_NAMES,  # noqa: F401
     _PRIVATE_FIELD_NAME_RE,  # noqa: F401
     _PYDANTIC_RESERVED_FIELD_NAMES,  # noqa: F401
     _RESERVED_AUTO_FIELD_NAMES_GLOBAL,  # noqa: F401
