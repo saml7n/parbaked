@@ -243,8 +243,18 @@ def ratelimit(rate_str: str) -> Callable[[Callable[..., Any]], Callable[..., Any
             # converts to a 429 with the standard ``x-ratelimit-*``
             # headers. ``in_middleware=False`` mirrors the stock
             # decorator's call (we're at handler scope, not middleware).
-            limiter._check_request_limit(request, func, False)
-            request.state._rate_limiting_complete = True
+            #
+            # Skip when the pre-handler middleware
+            # (:class:`parbaked.ratelimit._PreHandlerRateLimitMiddleware`,
+            # #922) already counted this request — that's the
+            # ASGI-scope counter the kernel installs to close the
+            # pre-handler-rejection bypass. Double-counting would
+            # halve the documented limit (the 6th request would 429
+            # at the 4th hit). slowapi's own stock decorator honours
+            # the same marker; we mirror that contract.
+            if not getattr(request.state, "_rate_limiting_complete", False):
+                limiter._check_request_limit(request, func, False)
+                request.state._rate_limiting_complete = True
 
             return func(*args, **kwargs)
 
