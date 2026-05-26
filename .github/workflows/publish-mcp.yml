@@ -58,8 +58,16 @@ jobs:
         # forgets to bump it before tagging). If the version is wrong we
         # want to fail loudly here rather than publish a mismatched entry
         # to the registry.
+        #
+        # Source the ref from the SAME expression the checkout step uses,
+        # not from $GITHUB_REF_NAME — under workflow_dispatch with an
+        # `inputs.ref=v1.4.0` value, $GITHUB_REF_NAME is the branch the
+        # dispatch came from (typically `main`), not the dispatched ref.
+        # TESTER caught this in the 2026-05-26 a32 review.
+        env:
+          REF: ${{ github.event.inputs.ref || github.ref_name }}
         run: |
-          tag="${GITHUB_REF_NAME#v}"
+          tag="${REF#v}"
           version=$(python3 -c 'import json; print(json.load(open("server.json"))["version"])')
           if [ "$tag" != "$version" ]; then
             echo "✗ tag $tag != server.json version $version"
