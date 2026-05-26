@@ -67,10 +67,68 @@ declare a Response param.
 from __future__ import annotations
 
 import functools
+import inspect
 from collections.abc import Callable
 from typing import Any
 
 from fastapi import Request
+
+
+def _handler_accepts_request(func: Callable[..., Any]) -> bool:
+    """Return True iff ``func``'s signature can receive a ``Request``.
+
+    #940: a route handler that forgets the ``request: Request`` parameter
+    pre-fix produced a request-time ``RuntimeError`` swallowed by
+    FastAPI's exception handler into a silent HTTP 500 — no traceback in
+    the server log unless the operator dug for it. The decorator's
+    contract is exactly "give me a request", which is a STATIC property
+    of the handler signature — there's no reason to wait for traffic to
+    enforce it.
+
+    We accept the param under either:
+
+    - An explicit ``request: Request`` annotation on any positional or
+      keyword param (the canonical, documented shape).
+    - A param literally named ``request`` (regardless of annotation) —
+      mirrors slowapi's own name-based lookup so a string-annotated
+      ``request: "Request"`` (forward ref) or unannotated
+      ``def handler(request, body)`` still satisfies the contract.
+    - A ``**kwargs`` catch-all (we can't prove absence — fall through
+      to the request-time check as defence in depth).
+
+    Returns ``True`` iff at least one of those holds. ``False`` means
+    the decorator should raise ``RuntimeError`` at decoration time.
+    """
+    try:
+        sig = inspect.signature(func)
+    except (TypeError, ValueError):
+        # Built-ins / C-implementations don't expose signatures. Fall
+        # back to the request-time check rather than refusing to
+        # decorate a callable we can't introspect.
+        return True
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            # ``**kwargs`` could absorb a ``request=`` kwarg at call
+            # time — can't statically disprove.
+            return True
+        if param.name == "request":
+            return True
+        # Annotation may be the class itself OR a string (under
+        # ``from __future__ import annotations`` every annotation is
+        # stringified until ``get_type_hints`` is called). Accept
+        # either: the class identity for the runtime form, the bare
+        # name ``"Request"`` for the stringified form. We deliberately
+        # don't ``get_type_hints`` to resolve — that would import the
+        # module's globals which the decorator runs at module-import
+        # time, when those globals may not all be in place yet.
+        annotation = param.annotation
+        if annotation is Request:
+            return True
+        if isinstance(annotation, str) and annotation in (
+            "Request", "fastapi.Request", "starlette.requests.Request"
+        ):
+            return True
+    return False
 
 
 def ratelimit(rate_str: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
@@ -107,6 +165,23 @@ def ratelimit(rate_str: str) -> Callable[[Callable[..., Any]], Callable[..., Any
     """
 
     def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
+        # #940: enforce the ``request: Request`` parameter at decoration
+        # time. Pre-fix the wrapper raised ``RuntimeError`` at request
+        # time, which FastAPI's exception handler swallowed into a
+        # silent HTTP 500 with no traceback in the server log. The
+        # signature is a static property of the handler — there's no
+        # reason to wait for traffic. Mirror @webhook's import-time
+        # discipline (#940), but checked at the signature rather than
+        # at the env-var level. Raised on import — the failing module
+        # never finishes loading, so the bad route never registers.
+        if not _handler_accepts_request(func):
+            raise RuntimeError(
+                f"@ratelimit-decorated handler {func.__name__!r} must "
+                f"accept a ``request: Request`` parameter — slowapi "
+                f"needs it to extract the per-IP bucket key. Add "
+                f"``request: Request`` to the handler signature (any "
+                f"position) and re-import the module."
+            )
         # Per-limiter cache of "did we already register this func
         # with this limiter's ``_route_limits`` table". Registration
         # mutates the limiter, so we only do it once per (limiter,

@@ -1,13 +1,18 @@
-"""Tests for #752: ``parbaked completions <invalid-shell>`` exits 2.
+"""Tests for #933: ``parbaked completions <invalid-shell>`` exits 1.
 
-Pre-fix, ``parbaked completions notashell`` exited with code 1. The
-rest of the parbaked CLI uses exit 2 for argv-rejection cases (port
-range #391, host shape #735, path arg #736) — the completions
-subcommand was the odd one out. #752 aligns it.
+Pre-#933 the completions subcommand exited 2 on an unsupported shell
+(#752 deliberately aligned it with typer's ``BadParameter`` convention
+on the theory that the shell name was just another argv value). #933
+reverses that read: the argument PARSES fine as a string — the
+rejection happens AFTER parse, on a semantic allow-list check, which
+puts it in the same RC=1 class as #380 "no such user" / #604 invalid
+identifier shape / every other post-parse domain rejection across the
+parbaked CLI. RC=2 is reserved for argv-shape failures
+(``typer.BadParameter`` / argparse-level errors).
 
 Tests cover:
 
-- the rejection case (invalid shell name → exit 2)
+- the rejection case (invalid shell name → exit 1)
 - a sanity check that valid shells still exit 0 (so the validator
   doesn't accidentally over-reject)
 
@@ -26,17 +31,18 @@ from parbaked.cli.main import app as cli_app
 runner = CliRunner()
 
 
-def test_completions_invalid_shell_exits_2() -> None:
+def test_completions_invalid_shell_exits_1() -> None:
     """``parbaked completions tcsh`` (or any non-supported shell)
-    must exit 2, not 1 (#752).
+    must exit 1, not 2 (#933 — reverses #752).
 
-    Exit 2 is Typer / Click's convention for argv-error: the value
-    handed on the command line wasn't accepted. ``typer.BadParameter``
-    raises exit 2 natively; the completions subcommand validates the
-    shell name itself (so it can list the valid choices) and now
-    matches that convention via ``typer.Exit(2)``."""
+    Exit 1 is parbaked's convention for post-parse domain rejections
+    (#380 "no such user", #604 / #716 identifier shape) — the shell
+    name parses cleanly as a string; the rejection is on the explicit
+    allow-list check, semantically equivalent to "no such user". Exit
+    2 stays reserved for argv-shape failures (``typer.BadParameter`` /
+    argparse-level errors)."""
     result = runner.invoke(cli_app, ["completions", "tcsh"])
-    assert result.exit_code == 2, result.output
+    assert result.exit_code == 1, result.output
     # The friendly-error envelope ("Unsupported shell: ..." + the
     # list of valid choices) is still emitted — the exit code change
     # is the only behavioural change.

@@ -216,17 +216,13 @@ def tool_admin_bearer(
     from parbaked.auth.tokens import create_admin_session_token
     from parbaked.cli._db import load_config
 
-    config = load_config()
-    if not config.effective_approval_secret():
-        return {
-            "ok": False,
-            "error": (
-                "No JWT / approval-token secret configured. Set "
-                "PARBAKED_JWT_SECRET (or PARBAKED_APPROVAL_TOKEN_SECRET) "
-                "and try again."
-            ),
-        }
-
+    # #936: validate ``ttl_hours`` BEFORE the secret-missing branch so a
+    # genuinely-invalid value (``0`` / ``-1`` / ``2**63``) is rejected
+    # as the argv shape error it is, regardless of whether a JWT secret
+    # is configured. Pre-fix the order was config-secret → ttl_hours
+    # bounds, which meant a fresh project (no secret yet) returned the
+    # secret-missing error for ``tool_admin_bearer(0)`` — masking the
+    # underlying ``ttl_hours`` problem until the agent set up secrets.
     # Coerce + range-check ttl_hours (#598). Pre-fix, ``ttl_hours="abc"``
     # leaked a raw ``TypeError`` and ``ttl_hours=2**63`` leaked an
     # ``OverflowError`` from the JWT ``exp`` claim. Reject ``bool``/
@@ -251,11 +247,25 @@ def tool_admin_bearer(
                 "error": f"ttl_hours must be an integer (got {ttl_hours!r})",
             }
     # Cap at one week — anything longer and an agent-minted admin token
-    # is a credential management problem, not a session.
+    # is a credential management problem, not a session. #936: this
+    # lower bound (``>= 1``) is the canonical fix for the 0/-1 case
+    # which previously fell through to the JWT ``exp`` claim and minted
+    # an already-expired or perpetual-past bearer.
     if not (1 <= ttl_hours <= 168):
         return {
             "ok": False,
             "error": f"ttl_hours must be between 1 and 168 (got {ttl_hours})",
+        }
+
+    config = load_config()
+    if not config.effective_approval_secret():
+        return {
+            "ok": False,
+            "error": (
+                "No JWT / approval-token secret configured. Set "
+                "PARBAKED_JWT_SECRET (or PARBAKED_APPROVAL_TOKEN_SECRET) "
+                "and try again."
+            ),
         }
 
     token = create_admin_session_token(config, ttl_hours=ttl_hours)

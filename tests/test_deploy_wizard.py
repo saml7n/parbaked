@@ -80,6 +80,54 @@ def test_already_onboarded_corrupt_state_returns_false(tmp_path: Path) -> None:
     assert deploy_wizard.already_onboarded() is False
 
 
+def test_939_save_state_diagnostic_when_parbaked_is_a_file(
+    tmp_path: Path,
+) -> None:
+    """#939: ``.parbaked`` exists as a regular file → ``_save_state``
+    surfaces a friendly ``ParbakedConfigError`` naming the conflict
+    path, not a raw ``FileExistsError`` from pathlib.
+
+    Pre-fix the deep ``FileExistsError`` traceback leaked past the CLI
+    + MCP error envelopes — the user had no signal as to which path
+    was the conflict.
+    """
+    from parbaked.exceptions import ParbakedConfigError
+
+    # Plant a regular file where ``.parbaked/`` is supposed to be.
+    (tmp_path / ".parbaked").write_text("oops, not a directory")
+
+    with pytest.raises(ParbakedConfigError) as excinfo:
+        deploy_wizard._save_state({"fly_app_name": "myapp"})
+    msg = str(excinfo.value)
+    assert ".parbaked" in msg, msg
+    assert "regular file" in msg, msg
+    # The original raw FileExistsError must be chained, not lost —
+    # downstream callers that want the original cause can still get it.
+    assert isinstance(excinfo.value.__cause__, FileExistsError)
+
+
+def test_939_save_state_diagnostic_when_deploy_json_is_a_dir(
+    tmp_path: Path,
+) -> None:
+    """#939 symmetric: ``.parbaked/deploy.json`` exists as a directory
+    → ``_save_state`` surfaces a friendly ``ParbakedConfigError``
+    rather than the raw ``IsADirectoryError`` from
+    ``Path.write_text``."""
+    from parbaked.exceptions import ParbakedConfigError
+
+    # Plant the collision: ``.parbaked/`` as a directory (fine) BUT
+    # ``deploy.json`` as a sub-directory inside it (broken).
+    (tmp_path / ".parbaked").mkdir()
+    (tmp_path / ".parbaked" / "deploy.json").mkdir()
+
+    with pytest.raises(ParbakedConfigError) as excinfo:
+        deploy_wizard._save_state({"fly_app_name": "myapp"})
+    msg = str(excinfo.value)
+    assert "deploy.json" in msg, msg
+    assert "directory" in msg, msg
+    assert isinstance(excinfo.value.__cause__, IsADirectoryError)
+
+
 # -------------------- flyctl missing --------------------
 
 
