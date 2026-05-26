@@ -459,3 +459,49 @@ def test_verify_hmac_stripe_v1_still_treated_as_sha256() -> None:
     digest = hmac.new(b"k", f"{ts}.".encode() + body, hashlib.sha256).hexdigest()
     sig = f"t={ts},v1={digest}"
     assert verify_hmac(body, sig, "k", algorithm="sha256") is True
+
+
+# ---- #900: empty algo-tag (=<hex>) sibling of #3a ----
+
+
+def test_verify_hmac_rejects_empty_algo_tag_with_right_hex() -> None:
+    """#900 (sibling of #3a) — a header of shape ``=<hex>`` has an
+    empty algo-tag with a bare hex on the RHS. The presence of ``=``
+    signalled a named-algo shape, so we MUST NOT fall through to the
+    bare-hex path and silently accept the hex against the configured
+    digestmod under no algo binding. Pre-fix, the GitHub-style branch
+    only validated the algo-tag when it was non-empty (``and algo_tag``
+    clause), so an empty tag was discarded and the hex was trusted
+    blind. Defense-in-depth: an attacker still needs the secret, but
+    the empty-key shape should be refused by the parser."""
+    body = b"hello"
+    digest = hmac.new(b"k", body, hashlib.sha256).hexdigest()
+    # Empty tag, correct hex: must NOT validate even though the hex
+    # would round-trip under a bare-hex parse.
+    sig = f"={digest}"
+    assert verify_hmac(body, sig, "k", algorithm="sha256") is False
+
+
+def test_verify_hmac_rejects_bare_equals_sign() -> None:
+    """#900 boundary case: a header consisting only of ``=`` has both
+    an empty algo-tag and an empty hex. Already rejected pre-fix via
+    the ``sig or None`` path returning ``None`` from the parser, but
+    pin the behaviour so the new empty-algo-tag guard doesn't
+    accidentally change the result."""
+    assert verify_hmac(b"x", "=", "k", algorithm="sha256") is False
+
+
+def test_verify_hmac_stripe_rejects_empty_key_part() -> None:
+    """#900 sibling site — the Stripe-style comma-list branch parses
+    each ``key=value`` part the same way; an empty key like
+    ``t=<ts>,=<hex>`` MUST NOT be picked up as a signature. The
+    existing ``v1``/``sha256`` allowlist already excludes this
+    implicitly, but the explicit guard pins the invariant so a future
+    allowlist expansion (e.g. adding a third algo) can't silently
+    regress empty-key acceptance."""
+    body = b"stripe-ish"
+    ts = str(int(time.time()))
+    digest = hmac.new(b"k", f"{ts}.".encode() + body, hashlib.sha256).hexdigest()
+    # Empty key part instead of v1=/sha256=.
+    sig = f"t={ts},={digest}"
+    assert verify_hmac(body, sig, "k", algorithm="sha256") is False
