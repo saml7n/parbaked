@@ -227,7 +227,7 @@ from parbaked.mcp.tools.add_model import (  # noqa: E402
     tool_add_model,
 )
 from parbaked.mcp.tools.add_route import (  # noqa: E402
-    _RESERVED_EXACT,  # noqa: F401
+    _FASTAPI_OWNED_EXACT,  # noqa: F401
     _reserved_path_collision,  # noqa: F401
     tool_add_route,
 )
