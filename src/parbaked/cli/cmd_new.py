@@ -181,10 +181,11 @@ def new(
         "--yes",
         "-y",
         help=(
-            "With ``--deploy``: skip the pre-deploy confirmation prompt. "
-            "Default is y/N (default N) before ``fly deploy`` runs. "
-            "Pass for non-interactive flows where consent is explicit "
-            "elsewhere."
+            "With ``--deploy``: skip both the pre-create (#932) and "
+            "pre-deploy (#490) confirmation prompts. Default is y/N "
+            "(default N) before ``fly apps create`` and again before "
+            "``fly deploy`` runs. Pass for non-interactive flows where "
+            "consent is explicit elsewhere."
         ),
     ),
     no_install: bool = typer.Option(
