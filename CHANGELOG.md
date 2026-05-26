@@ -9,6 +9,10 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Email-change courtesy notice now fires to BOTH old + new addresses (#906).** The post-swap courtesy notice in `complete_email_change` was sent to the OLD address only — caught the typical attack scenario (attacker changes a legit user's email, rightful owner sees the signal at OLD) but silently dropped the symmetric case (legit user moved to NEW recently, attacker compromises and changes again — only NEW would see the signal in time). Widened to send to both. Template renders the same subject/body/html for either recipient; the second send is built via `dataclasses.replace(notice, to=new_email)` so both inboxes get byte-identical copy. Defense-in-depth; no exploit path. PM ruled WIDEN per TESTER Phase 5 sub-finding 2.
+
 ## [1.4.1a3] — 2026-05-26
 
 Dependabot-bundled CI/dep bumps. FULL-SUITE candidate per Sam's 2026-05-26 sequencing.
