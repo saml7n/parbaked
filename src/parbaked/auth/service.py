@@ -32,7 +32,7 @@ from sqlmodel import Session, select
 
 from parbaked.auth.jwt import create_jwt
 from parbaked.auth.models import User, UserStatus
-from parbaked.auth.passwords import hash_password, verify_password
+from parbaked.auth.passwords import hash_password, is_pwned_password, verify_password
 from parbaked.auth.tokens import (
     InvalidEmailChangeToken,
     InvalidPasswordResetToken,
@@ -786,6 +786,10 @@ class ResetOutcome(enum.StrEnum):
     invalid_token = "invalid_token"
     password_mismatch = "password_mismatch"
     password_too_long = "password_too_long"
+    pwned_password = "pwned_password"
+    """Submitted password appears in the bundled top-10K breached
+    passwords list (#824). Caller re-renders the reset form with the
+    canonical anti-enumeration error message; no DB write happens."""
     success = "success"
 
 
@@ -842,6 +846,29 @@ def complete_password_reset(
     # their tail silently dropped (#167).
     if len(password.encode("utf-8")) > _BCRYPT_MAX_BYTES:
         return ResetOutcome.password_too_long, user
+
+    # Reject reuse of any password in the bundled top-10K most-commonly-
+    # breached passwords list (#824). Mirrors the signup-side
+    # field-validator gate in :class:`SignupRequest`; the reset surface
+    # can't use a pydantic field-validator because the ``/auth/reset/{token}``
+    # POST takes ``Form(...)`` parameters directly, not a body model we
+    # own. The check runs AFTER the mismatch + too-long checks so the
+    # user's UX gets the most-specific refusal possible — e.g. a
+    # confirm-mismatch is reported as a mismatch even if the candidate
+    # also happens to be in the breached list. Anti-enumeration: the
+    # caller surfaces the canonical PWNED_PASSWORD_ERROR_MESSAGE
+    # without naming the underlying list. Audit event records the
+    # refusal so operators can see the gate firing.
+    if is_pwned_password(password):
+        log_event(
+            "password_reset.fail",
+            user_id=str(user.id),
+            email=user.email,
+            ip=ip,
+            success=False,
+            extra={"reason": "pwned_password"},
+        )
+        return ResetOutcome.pwned_password, user
 
     user.password_hash = hash_password(password)
     # Forgot-password is the canonical "I think my account is compromised"

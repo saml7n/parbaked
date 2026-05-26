@@ -16,12 +16,47 @@ promises a CHANGELOG migration recipe for every breaking change.
   Dependabot config (#821), CodeQL workflow (#822), open-redirect
   audit + invariant test (#823). All text/config/audit; zero
   app-behaviour change. Closes a tested-stable OSS hygiene gap.
+- `parbaked email setup --json` / `parbaked email test --json` / `parbaked deploy --json` — three remaining verbs in the #538 `--json` contract sweep. Mirror the `admin reset-password --json` envelope shape (`{"ok": true, ...}` on success, `{"ok": false, "error": "..."}` on failure, stderr+exit-1 on error, stdout-empty discipline preserved). `email setup --json` refuses the interactive prompt and requires `--key` explicitly. The Resend API key is NEVER included in any envelope on either verb — agents read it back from the `.env` path the envelope names. `deploy --json` routes every pre-flight gate (missing flyctl, no parbaked.toml, not onboarded, bad config, generator failure) through the envelope, then emits a trailing `{"ok": true|false, "exit_code": N, "fly_app_name": "..."}` envelope on stdout after `fly deploy` exits so agents can branch on the final outcome without parsing fly's live streaming text (#769).
 
 ### Changed
 
 ### Security
 
+- **Reject Cf-category Unicode in user-supplied name fields (#772)** —
+  `SignupRequest.name` now refuses any string containing a Unicode
+  general-category-`Cf` ("Format") code point: RLO (U+202E), LRO/LRE/RLE
+  (U+202A-U+202D), bidi-isolates (U+2066-U+2069), ZWSP/ZWNJ/ZWJ
+  (U+200B-U+200D), BOM (U+FEFF), WORD JOINER (U+2060), and the rest of
+  the closed Cf bucket. Pre-fix the value flowed into welcome emails +
+  the admin dashboard verbatim, letting an attacker store a name as
+  `"Bob ‮elppa"` that renders as `"Bob apple"` to a moderator and as
+  `"Bob elppa"` (with embedded RLO) in plain-text rendering paths;
+  the same family enables ZWSP homograph rows where two visually-
+  identical names map to distinct user rows. Legitimate Unicode is
+  untouched: emoji (`So`), accents (`Mn`), CJK (`Lo`), and native-RTL
+  scripts (Arabic `Lo`) all still pass — only Cf is rejected. The new
+  `reject_format_category_unicode` helper in `parbaked.auth.validators`
+  is the reusable seam any future user-supplied name field (CLI bulk
+  import shapes, MCP user-create tools) plugs into.
+- Reject Pwned Passwords top-10K at password-set time (#824). Signup
+  (`POST /auth/signup`) and the password-reset form
+  (`POST /auth/reset/{token}`) now refuse any password present in the
+  bundled top-10K most-commonly-breached passwords list (SecLists,
+  MIT). Membership check is case-insensitive (so capitalising a single
+  letter doesn't bypass the gate) and runs at validation time
+  alongside the existing length / composition / 72-byte-bcrypt rules.
+  Anti-enumeration: the user-facing rejection message names neither
+  the underlying list nor any partial match — same 422 + `detail[*]`
+  shape every other field-validator refusal uses. Wordlist ships at
+  `parbaked/_static/pwned_passwords_top_10k.txt`; loaded once at import
+  into a module-level frozenset so the per-request probe is O(1) and
+  doesn't touch disk.
+
 ### Fixed
+
+- `parbaked dev --port 65535` collision hint suggested `--port 65536` (off-by-one — out of TCP range, rejected by uvicorn and by the #391 argv guard). Hint is now capped at 65535: when `--port` is at the top of the valid range and collides, the hint suggests `--port 8000` instead of `+1`. Fix applies to BOTH branches of the collision message (lsof-available and lsof-missing) (#775).
+- **`parbaked eject` CSV round-trip is byte-identical for empty datetime cells (#811).** The writer was already emitting the canonical `\N` NULL marker (#811 partial), but the reader contract was untested — a re-encode of the decoded rows could drift the bytes if either side changed. The new `tests/test_eject_completeness.py::test_csv_round_trip_byte_identical_for_empty_datetime` pins the symmetry: `_deserialize_cell(_serialize_cell(None))` is `None` and a full read-decode-re-encode cycle produces the same on-disk bytes. The `\N` marker remains the PostgreSQL `COPY` convention; no on-disk format change.
+- **`parbaked eject` now copies the consumer's application code (#812).** Pre-fix the export contained only the kernel runtime + DB; `hooks.py`, `models.py`, `routes/`, and `pyproject.toml` were silently dropped, so operators moving to a non-parbaked deploy had to rewrite their HTTP surface from scratch. Eject is now whitelist-driven: top-level files (`hooks.py`, `models.py`, `pyproject.toml`) and directories (`routes/`, `models/`, `web/`) are copied verbatim; `.env` / `.env.*` / `.parbaked/` / `.venv/` / `.git/` / `__pycache__/` / `*.db` / `*.sqlite*` / `.DS_Store` are explicitly excluded at every directory level (security — secrets-in-project-root must not bleed into the archive). Symlinks are not followed. The manifest enumerates every copied path so the operator can audit the archive without untarring it. `docs/data-format-guarantees.md` documents the whitelist + exclusion list as part of the eject contract.
 
 ## [1.4.0] — 2026-05-26
 
@@ -2922,6 +2957,21 @@ final piece.
   + idempotency keys land in a5 (#447).
 
 ### Changed
+
+- **Internal refactor: kernel route prefix consolidation (#877).** The
+  kernel route prefix tuples — previously duplicated across
+  `_reserved_paths.py` (`/auth/`, `/admin/api/`), `content_type_guard.py`
+  (same), and `body_limit.py` (`/auth/`, `/admin/` — broader, by
+  design) — now live in a single source-of-truth module
+  `parbaked/_kernel_routes.py` exposing
+  `get_reserved_route_prefixes()` (narrow surface) and
+  `get_kernel_owned_prefixes()` (broad surface, superset). Every
+  consumer's runtime behaviour is byte-identical pre- and
+  post-consolidation; only the source of truth moves. Closes the
+  drift surface TESTER a32 Phase 7 pen-test flagged: a future
+  kernel-route addition (say, `/auth2/`) now needs to be added in
+  one place, not three. A regression test pins the superset
+  invariant and per-consumer wiring.
 
 ### Security
 

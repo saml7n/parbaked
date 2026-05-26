@@ -142,10 +142,12 @@ The format is stable across versions — only the value (`version`) changes as p
 
 `parbaked eject` produces an archive containing:
 
-- The SQLite DB (raw `.db` file — opens in any SQLite tool).
+- Per-dialect schema DDL (`schema.postgres.sql`, `schema.sqlite.sql`) and a back-compat `schema.sql` (a copy of whichever dialect the live engine speaks).
+- One CSV per table under `data/` — parbaked-owned tables (`users`, `_parbaked_*`) and consumer-defined tables (declared in your `models.py`). NULL handling is the `\N` marker contract below.
 - A `MANIFEST.md` listing what's inside and pointing back at this page. The first line is the sentinel `# parbaked-export (v1)` — see "Output-directory contract" below for why the shape is pinned.
 - The generated `Dockerfile` and `fly.toml` (so you can take ownership and stop regenerating).
-- The `parbaked.toml` config snapshot.
+- A `.env.example` listing every `PARBAKED_*` knob the running app respected (secrets shown by name only).
+- **Your consumer code** — `hooks.py`, `models.py`, `pyproject.toml`, `routes/`, `models/`, `web/` (whichever you scaffolded). Whitelist-driven; see "Consumer-code copy (#812)" below for the explicit exclusion list.
 
 See [#60](https://github.com/saml7n/parbaked/issues/60) for the eject command. The point of this page is that you can verify every byte in that archive against the formats above with off-the-shelf tools — no parbaked-specific decoder needed.
 
@@ -169,6 +171,29 @@ The eject CSVs use **`\N` (backslash + capital N) as the canonical NULL marker**
 - **Loading via `csv.DictReader`** in Python: cells equal to `'\N'` are SQL NULL; convert to `None` before constructing your model. The shared decoder lives at `parbaked.eject._deserialize_cell` (paired with the writer's `_serialize_cell`).
 
 This contract distinguishes "the value is SQL NULL" from "the value is the empty string" — both are valid states in nullable columns, and pre-#811 they collided in the CSV (both wrote as `""`). The marker is symmetric: the writer emits it, the documented decoder consumes it, every nullable type rides on the same one rule.
+
+### Consumer-code copy (#812)
+
+The export carries your application source alongside the kernel runtime artifacts so it's a self-contained project layout — not just a data dump. The copy is **whitelist-driven** (never a blacklist) so secrets in the project root can't bleed into the archive by accident.
+
+**Copied** (when present at the project root):
+
+- Top-level files: `hooks.py`, `models.py`, `pyproject.toml`.
+- Top-level directories (recursive): `routes/`, `models/` (the package form of `models.py`), `web/`.
+
+**Never copied** (security):
+
+- `.env`, `.env.*` — production secrets.
+- `.parbaked/` — the runtime secrets file (`.parbaked.json` carries the JWT signing key + admin password).
+- `.venv/` — gigabytes of platform-specific binaries; would also leak machine paths.
+- `.git/` — version-control history (may contain accidentally-committed secrets).
+- `__pycache__/`, `*.pyc` — compiled bytecode noise.
+- `*.db`, `*.sqlite`, `*.sqlite3` — raw DB files. The CSVs in `data/` carry the row data already.
+- `.DS_Store` — macOS Finder noise.
+
+Symlinks are NOT followed: a symlinked `hooks.py` pointing at `/etc/passwd` is skipped with a warning rather than traversed. The exclusion list applies at every level of every directory walk — a `.env` three levels deep inside `routes/` is excluded by the same rule as a top-level `.env`.
+
+Audit before redistributing: parbaked excludes the common-case secrets paths, but if you added secrets to `pyproject.toml` (a real API key in `[tool.myapp]`, for example) or to a route module the whitelist will still copy it. Treat `parbaked eject` output as no more sensitive than your repo's public files.
 
 ---
 

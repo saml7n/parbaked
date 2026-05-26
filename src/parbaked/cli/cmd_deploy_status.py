@@ -57,6 +57,19 @@ def _deploy_callback(
             "you've already built `web/dist` on another machine or in CI."
         ),
     ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help=(
+            "Emit a structured JSON envelope on stdout for pre-flight "
+            "gate failures and a trailing envelope after `fly deploy` "
+            "exits — same ``{\"ok\": true|false, \"exit_code\": N, "
+            "\"fly_app_name\": \"...\"}`` shape every other ``--json`` "
+            "verb honours. Live fly output streams to stderr in this "
+            "mode (no JSON parser would parse it anyway); the final "
+            "stdout envelope is what agents branch on."
+        ),
+    ),
 ) -> None:
     """Run ``fly deploy``, generating Dockerfile + fly.toml from parbaked.toml.
 
@@ -82,13 +95,24 @@ def _deploy_callback(
     ``--skip-frontend-preflight`` bypasses this for the
     "built on another machine" case.
 
+    ``--json`` routes pre-flight gate failures (missing flyctl,
+    no parbaked.toml, not onboarded, bad config, bad generator output)
+    through the standard ``{"ok": false, "error": "..."}`` envelope on
+    stderr + exit 1 — same shape every other ``--json`` verb on this
+    CLI uses. On success the trailing envelope on stdout reports
+    ``{"ok": true, "exit_code": 0, "fly_app_name": "..."}`` so agents
+    can branch on the final outcome without parsing fly's text.
+
     Orchestration lives in ``parbaked.operations.deploy.run_deploy``;
     this command is the typer wrapper that prints progress banners and
     translates exceptions to ``typer.Exit``. The MCP ``tool_deploy``
     tool calls the same operation directly so the two surfaces don't drift.
     """
     if ctx.invoked_subcommand is None:
-        ops.deploy(skip_frontend_preflight=skip_frontend_preflight)
+        ops.deploy(
+            skip_frontend_preflight=skip_frontend_preflight,
+            as_json=as_json,
+        )
 
 
 @deploy_app.command("status")

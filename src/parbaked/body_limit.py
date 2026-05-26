@@ -33,6 +33,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp
 
+from parbaked._kernel_routes import get_kernel_owned_prefixes
+
 # 8KB is comfortably larger than every parbaked payload (longest is the
 # magic-link claim body, under 1KB) yet small enough that a flood can't
 # pin memory. Methods that never carry a body (GET, HEAD, DELETE,
@@ -44,17 +46,26 @@ _BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
 #: URL prefixes parbaked owns end-to-end and for which the body-size
 #: cap is the load-bearing defence against unauthenticated body-flood
 #: DoS (#533). The auth router lives under ``/auth/`` (its
-#: ``/auth/admin/*`` HTML surface included), the admin JSON API under
-#: ``/admin/api/``. Consumer-owned routes (``routes/api/*.py``,
+#: ``/auth/admin/*`` HTML surface included), the admin tree under
+#: ``/admin/`` (broader than the route-reservation contract — the cap
+#: is defence-in-depth over the whole kernel-route surface, including
+#: any consumer ``/admin/foo`` HTML POST). Consumer-owned routes
+#: outside ``/auth/`` and ``/admin/`` (``routes/api/*.py``,
 #: ``routes/webhooks/*.py``, custom mounts) are deliberately outside
 #: this set — a consumer who wants streaming uploads on their own
 #: routes shouldn't be forced into the parbaked-shaped rejection
 #: contract.
 #:
+#: Single source of truth post-#877: :mod:`parbaked._kernel_routes`
+#: (``get_kernel_owned_prefixes()``). This is the BROADER kernel-owned
+#: surface — superset of the reservation surface used by
+#: :mod:`parbaked._reserved_paths` and
+#: :mod:`parbaked.content_type_guard`.
+#:
 #: Kept as a tuple so the membership check is a single startswith()
 #: sweep rather than a regex; the prefix list is short and stable, and
 #: the middleware runs on every request.
-_PARBAKED_OWNED_PREFIXES = ("/auth/", "/admin/")
+_PARBAKED_OWNED_PREFIXES = get_kernel_owned_prefixes()
 
 
 class BodySizeLimitMiddleware(BaseHTTPMiddleware):

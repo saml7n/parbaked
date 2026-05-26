@@ -452,6 +452,107 @@ def test_dev_port_in_use_without_lsof_still_friendly(
     assert "Traceback" not in result.output
 
 
+# -------------------- #775: port-collision hint stays in valid range --------------------
+#
+# #775 polish: when ``parbaked dev --port 65535`` collides, the friendly
+# hint used to suggest ``--port 65536`` — which is out-of-range and
+# rejected by uvicorn AND by the #391 ``1-65535`` argv guard. The hint
+# must always name a port the operator can actually pass.
+
+
+def test_dev_port_collision_hint_caps_at_65535_with_lsof(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """#775: ``--port 65535`` collision must NOT hint ``--port 65536``.
+    With ``lsof`` available, the kill-and-retry hint is shown."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+
+    lsof_stdout = (
+        "COMMAND  PID USER   FD   TYPE  DEVICE SIZE/OFF NODE NAME\n"
+        "Python  4823  sam    3u  IPv4  0x123      0t0  TCP  *:65535 (LISTEN)\n"
+    )
+
+    def fake_lsof_run(cmd, *args, **kwargs):
+        assert cmd[0] == "lsof", f"unexpected subprocess: {cmd!r}"
+        class _R:
+            returncode = 0
+            stdout = lsof_stdout
+            stderr = ""
+        return _R()
+
+    with patch("parbaked.cli.ops.socket.socket", _fake_socket(0)), \
+         patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_lsof_run):
+        result = runner.invoke(app, ["dev", "--port", "65535"])
+    assert result.exit_code == 1, result.output
+    assert "already in use" in result.output
+    # The fix: do NOT suggest 65536 (out of TCP range).
+    assert "--port 65536" not in result.output, (
+        "off-by-one regression: hint suggested out-of-range port 65536"
+    )
+    # And the suggested port must itself be inside the valid 1-65535 range.
+    import re
+    suggested = re.search(r"--port (\d+)", result.output)
+    assert suggested is not None, f"no --port hint in: {result.output!r}"
+    suggested_port = int(suggested.group(1))
+    assert 1 <= suggested_port <= 65535, (
+        f"hint suggested out-of-range port {suggested_port}"
+    )
+
+
+def test_dev_port_collision_hint_caps_at_65535_without_lsof(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """#775 sibling: same off-by-one applies to the lsof-missing branch
+    of the port-collision hint (the second ``port + 1`` site in
+    ``ops.py``). Both branches must be capped."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+
+    def fake_run(cmd, *args, **kwargs):
+        assert cmd[0] == "lsof"
+        raise FileNotFoundError("lsof not installed")
+
+    with patch("parbaked.cli.ops.socket.socket", _fake_socket(0)), \
+         patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(app, ["dev", "--port", "65535"])
+    assert result.exit_code == 1, result.output
+    assert "already in use" in result.output
+    assert "--port 65536" not in result.output, (
+        "off-by-one regression: lsof-missing branch suggested 65536"
+    )
+    import re
+    suggested = re.search(r"--port (\d+)", result.output)
+    assert suggested is not None
+    assert 1 <= int(suggested.group(1)) <= 65535
+
+
+def test_dev_port_collision_hint_below_cap_still_increments(
+    runner, tmp_path, monkeypatch
+) -> None:
+    """#775 regression guard: the hint must STILL increment for ports
+    below the cap. A fix that always suggested a fixed port would pass
+    the off-by-one tests above but break the common ``--port 8000`` →
+    ``--port 8001`` hint pattern operators rely on."""
+    monkeypatch.chdir(tmp_path)
+    _kernel_project(tmp_path)
+
+    def fake_run(cmd, *args, **kwargs):
+        assert cmd[0] == "lsof"
+        raise FileNotFoundError("lsof not installed")
+
+    with patch("parbaked.cli.ops.socket.socket", _fake_socket(0)), \
+         patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = runner.invoke(app, ["dev", "--port", "8000"])
+    assert result.exit_code == 1, result.output
+    assert "--port 8001" in result.output, (
+        f"hint regression: expected --port 8001, got {result.output!r}"
+    )
+
+
 def test_dev_port_free_proceeds_to_uvicorn(runner, tmp_path, monkeypatch) -> None:
     """When ``connect_ex`` returns a non-zero errno (ECONNREFUSED — nothing
     listening), uvicorn must launch as before. The pre-flight check is a
@@ -1669,6 +1770,163 @@ def test_deploy_errors_when_fly_missing(runner) -> None:
     assert result.exit_code == 1
     assert "fly not found" in result.output
     assert "fly.io/docs/flyctl/install" in result.output
+
+
+# -------------------- #769: deploy --json envelope contract --------------------
+#
+# #769 sibling sweep: ``parbaked deploy`` (bare) missed the #538 ``--json``
+# contract. Pre-flight gate failures (missing flyctl, no parbaked.toml,
+# not onboarded, bad config) now emit the standard ``{"ok": false,
+# "error": "..."}`` envelope on stderr + exit 1, matching every other
+# ``--json`` verb. The final ``{"ok": true|false, "exit_code": N,
+# "fly_app_name": "..."}`` envelope on stdout lets agents branch on the
+# fly subprocess outcome without parsing fly's live text.
+
+
+def _split_runner_for_deploy() -> CliRunner:
+    try:
+        return CliRunner(mix_stderr=False)
+    except TypeError:
+        return CliRunner()
+
+
+def test_deploy_json_envelope_when_fly_missing(tmp_path, monkeypatch) -> None:
+    """#769: ``parbaked deploy --json`` with no flyctl on PATH emits the
+    standard ``{"ok": false, "error": "..."}`` envelope on stderr +
+    exit 1. Pre-fix, the verb hit ``_require()`` which rendered the
+    human banner and bypassed the envelope contract."""
+    import json as _json
+    monkeypatch.chdir(tmp_path)
+    split = _split_runner_for_deploy()
+    with patch("parbaked.cli.ops.shutil.which", return_value=None):
+        result = split.invoke(app, ["deploy", "--json"])
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    assert result.stdout.strip() == "", (
+        f"stdout must stay empty under --json on failure; got {result.stdout!r}"
+    )
+    payload = _json.loads(result.stderr)
+    assert payload["ok"] is False
+    assert "fly" in payload["error"].lower()
+
+
+def test_deploy_json_envelope_without_parbaked_toml(tmp_path, monkeypatch) -> None:
+    """#769: outside a parbaked project under ``--json`` emits the
+    envelope, never the rich-formatted error line."""
+    import json as _json
+    monkeypatch.chdir(tmp_path)
+    split = _split_runner_for_deploy()
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"):
+        result = split.invoke(app, ["deploy", "--json"])
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    assert result.stdout.strip() == "", (
+        f"stdout must stay empty under --json on failure; got {result.stdout!r}"
+    )
+    payload = _json.loads(result.stderr)
+    assert payload["ok"] is False
+    assert "parbaked.toml" in payload["error"] or "parbaked new" in payload["error"]
+
+
+def test_deploy_json_envelope_without_init(tmp_path, monkeypatch) -> None:
+    """#769: scaffolded but not-onboarded project under ``--json``
+    emits the envelope pointing at ``parbaked init``."""
+    import json as _json
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    split = _split_runner_for_deploy()
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"):
+        result = split.invoke(app, ["deploy", "--json"])
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    payload = _json.loads(result.stderr)
+    assert payload["ok"] is False
+    assert "parbaked init" in payload["error"]
+
+
+def test_deploy_json_trailing_envelope_on_success(
+    tmp_path, monkeypatch
+) -> None:
+    """#769: on a successful fly subprocess, ``parbaked deploy --json``
+    emits a trailing ``{"ok": true, "exit_code": 0, "fly_app_name":
+    "..."}`` envelope on stdout. Agents branch on this rather than
+    parsing fly's streaming output."""
+    import json as _json
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    (tmp_path / ".parbaked").mkdir()
+    (tmp_path / ".parbaked" / "deploy.json").write_text(
+        '{"fly_app_name": "myapp-abcde", '
+        '"first_deploy_at": "2026-05-18T00:00:00+00:00"}\n'
+    )
+
+    def fake_run(cmd, *args, **kwargs):
+        class _R:
+            returncode = 0
+            stdout = "[]"
+            stderr = ""
+        return _R()
+
+    split = _split_runner_for_deploy()
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
+         patch("parbaked.cli.deploy_gen.subprocess.run", side_effect=fake_run), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = split.invoke(app, ["deploy", "--json"])
+    assert result.exit_code == 0, (result.stdout, result.stderr)
+    # The trailing envelope must be the LAST line of stdout (after any
+    # captured fly output above it, though tests don't generate any here).
+    stdout_lines = [
+        line for line in result.stdout.strip().splitlines() if line.strip()
+    ]
+    assert stdout_lines, f"no stdout output to parse; stderr was {result.stderr!r}"
+    payload = _json.loads(stdout_lines[-1])
+    assert payload["ok"] is True
+    assert payload["exit_code"] == 0
+    assert payload.get("fly_app_name") == "myapp-abcde"
+
+
+def test_deploy_json_trailing_envelope_propagates_fly_exit_code(
+    tmp_path, monkeypatch
+) -> None:
+    """#769: when fly itself exits non-zero, the trailing envelope is
+    ``{"ok": false, "exit_code": N, "error": "..."}`` and the verb exits
+    with the same code as fly — agents can detect deploy failures
+    structurally."""
+    import json as _json
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    (tmp_path / ".parbaked").mkdir()
+    (tmp_path / ".parbaked" / "deploy.json").write_text(
+        '{"fly_app_name": "myapp-abcde", '
+        '"first_deploy_at": "2026-05-18T00:00:00+00:00"}\n'
+    )
+
+    fly_call_count = {"n": 0}
+
+    def fake_run(cmd, *args, **kwargs):
+        class _R:
+            returncode = 0
+            stdout = "[]"
+            stderr = ""
+        # The actual ``fly deploy`` call gets a non-zero RC; the volume-
+        # probe shell-outs that ``deploy_gen`` makes return 0.
+        if cmd[:2] == ["fly", "deploy"]:
+            fly_call_count["n"] += 1
+            _R.returncode = 7
+        return _R()
+
+    split = _split_runner_for_deploy()
+    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
+         patch("parbaked.cli.deploy_gen.subprocess.run", side_effect=fake_run), \
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+        result = split.invoke(app, ["deploy", "--json"])
+    assert fly_call_count["n"] == 1
+    assert result.exit_code == 7, (result.stdout, result.stderr)
+    stdout_lines = [
+        line for line in result.stdout.strip().splitlines() if line.strip()
+    ]
+    assert stdout_lines
+    payload = _json.loads(stdout_lines[-1])
+    assert payload["ok"] is False
+    assert payload["exit_code"] == 7
+    assert "error" in payload
 
 
 # -------------------- deploy: requires `parbaked init` first (#153) --------------------
