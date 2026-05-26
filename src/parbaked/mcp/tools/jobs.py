@@ -13,9 +13,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any
 
-from pydantic import Field
-
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 from sqlalchemy.exc import InvalidRequestError as _InvalidRequestError
 
 from parbaked.mcp._shared import with_config_error_envelope
