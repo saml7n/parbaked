@@ -363,6 +363,55 @@ def test_email_test_reports_resend_failures(_project_dir: Path) -> None:
     assert "Resend rejected" in result.output or "invalid api key" in result.output
 
 
+def test_email_test_reads_resend_key_from_dotenv(_project_dir: Path, monkeypatch) -> None:
+    """#901: ``parbaked email test`` honours ``PARBAKED_RESEND_KEY`` in
+    ``.env`` without an explicit ``--key`` — same .env discovery chain
+    ``parbaked dev`` / ``parbaked admin signin`` / ``parbaked users *``
+    inherit via ``load_config()``. Pre-fix, only an explicit ``--key`` or
+    a shell-exported ``PARBAKED_RESEND_KEY`` worked; ``.env`` was the
+    asymmetric site (sibling-CLI gap vs every other config-touching verb).
+    """
+    # Belt-and-braces: ensure no shell-level value masks the .env read.
+    monkeypatch.delenv("PARBAKED_RESEND_KEY", raising=False)
+    monkeypatch.delenv("PARBAKED_MAIL_FROM", raising=False)
+    (_project_dir / ".env").write_text(
+        "PARBAKED_RESEND_KEY=re_from_dotenv\n"
+        "PARBAKED_MAIL_FROM=hello@example.com\n"
+    )
+
+    with patch("parbaked.cli.email.post_json") as mock_post:
+        mock_post.return_value = b'{"id":"abc"}'
+        result = runner.invoke(cli_app, ["email", "test", "you@example.com"])
+
+    assert result.exit_code == 0, result.output
+    # Resend got called with the .env key + sender — not the typer
+    # "missing key" branch and not the sandbox sender default.
+    args, kwargs = mock_post.call_args
+    assert kwargs["headers"] == {"Authorization": "Bearer re_from_dotenv"}
+    assert args[1]["from"] == "hello@example.com"
+
+
+def test_email_test_explicit_key_wins_over_dotenv(
+    _project_dir: Path, monkeypatch
+) -> None:
+    """``--key`` explicitly passed beats whatever's in ``.env`` — same
+    precedence pydantic-settings uses (CLI > env > .env). Pinned so a
+    future refactor of the #901 backfill can't silently invert this."""
+    monkeypatch.delenv("PARBAKED_RESEND_KEY", raising=False)
+    (_project_dir / ".env").write_text("PARBAKED_RESEND_KEY=re_from_dotenv\n")
+
+    with patch("parbaked.cli.email.post_json") as mock_post:
+        mock_post.return_value = b'{"id":"abc"}'
+        result = runner.invoke(
+            cli_app,
+            ["email", "test", "you@example.com", "--key", "re_explicit"],
+        )
+
+    assert result.exit_code == 0, result.output
+    _args, kwargs = mock_post.call_args
+    assert kwargs["headers"] == {"Authorization": "Bearer re_explicit"}
+
+
 def test_email_test_aborts_on_bad_env(_project_dir: Path, monkeypatch) -> None:
     """#782: ``parbaked email test`` pre-flights ``_load_config_or_envelope``
     so a bad ``PARBAKED_*`` env var (here ``PARBAKED_ENV=prod`` — only

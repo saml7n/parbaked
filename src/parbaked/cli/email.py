@@ -173,14 +173,18 @@ def test(
     key: str = typer.Option(
         None,
         "--key",
-        envvar="PARBAKED_RESEND_KEY",
-        help="Resend API key. Defaults to PARBAKED_RESEND_KEY env var.",
+        help=(
+            "Resend API key. Defaults to PARBAKED_RESEND_KEY from env / "
+            ".env (via the canonical config-load helper)."
+        ),
     ),
     mail_from: str = typer.Option(
-        "onboarding@resend.dev",
+        None,
         "--from",
-        envvar="PARBAKED_MAIL_FROM",
-        help="From address. Defaults to Resend's sandbox sender.",
+        help=(
+            "From address. Defaults to PARBAKED_MAIL_FROM from env / "
+            ".env, else Resend's sandbox sender (onboarding@resend.dev)."
+        ),
     ),
     as_json: bool = typer.Option(
         False,
@@ -210,7 +214,20 @@ def test(
     # covered; ``email test`` was missed in the audit.
     from parbaked.cli._db import _load_config_or_envelope
 
-    _load_config_or_envelope(as_json=as_json)
+    # #901: backfill ``key`` / ``mail_from`` from the canonical
+    # config-load helper so ``PARBAKED_RESEND_KEY`` / ``PARBAKED_MAIL_FROM``
+    # set in ``.env`` (not exported to the shell) are honoured — every
+    # other CLI verb (``dev``, ``admin signin``, ``users *``) inherits
+    # ``.env`` via ``load_config()``; ``email test`` was the asymmetric
+    # site that only honoured explicit ``--key`` / ``PARBAKED_*`` already
+    # in ``os.environ``. ``--key`` / ``--from`` still win over .env when
+    # explicitly passed (env > .env precedence preserved by checking
+    # truthiness before backfilling).
+    config = _load_config_or_envelope(as_json=as_json)
+    if not key:
+        key = config.resend_key or None
+    if not mail_from:
+        mail_from = config.mail_from or "onboarding@resend.dev"
     if not key:
         msg = (
             "no API key. Set PARBAKED_RESEND_KEY or pass --key. "
