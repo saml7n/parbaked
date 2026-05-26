@@ -1737,16 +1737,71 @@ def test_add_model_plain_foo_field_still_accepts(tmp_path: Path) -> None:
 # -------------------- add_model (#642: DoS-priority envelope guards) ---------
 
 
-def test_add_model_rejects_none_fields(tmp_path: Path) -> None:
-    """#642: ``fields=None`` previously crashed with raw ``TypeError`` at
-    the first ``fields.items()`` call — the MCP server surfaced the
-    traceback instead of the standard envelope. Pre-check returns
-    ``{ok: False, error: ...}`` so an agent can recover."""
+def test_add_model_default_fields_succeeds(tmp_path: Path) -> None:
+    """#923: ``tool_add_model("Note")`` (no ``fields`` arg, default
+    ``None``) MUST succeed — the signature advertises
+    ``fields: dict[str, str] | None = None`` as a documented default, so
+    an agent's first exploratory call has to land. Pre-#923 the body
+    rejected ``None`` outright (``{ok: False, error: "fields must be a
+    dict, got None"}``), breaking every agent's first add_model call.
+    The fix normalises ``None`` → ``{}``; per_user=True (the default)
+    still gives a valid join-table shape with ``id`` + ``user_id``."""
     (tmp_path / "parbaked.toml").write_text("")
-    result = mcp.tool_add_model("X", fields=None)
+    result = mcp.tool_add_model("Note")
+    assert result["ok"] is True, f"default-fields call failed: {result.get('error')}"
+    assert result["model"] == "Note"
+    assert result["per_user"] is True
+    assert set(result["fields"]) == {"id", "user_id"}
+    # File materialised and imports cleanly — pre-#923 there was no
+    # write at all, so this is the positive control.
+    models_py = Path(result["file"])
+    assert models_py.exists()
+    loaded = _load_models_module(models_py)
+    assert not isinstance(loaded, Exception), (
+        f"models.py failed to import: {loaded!r}\n--- file ---\n{models_py.read_text()}"
+    )
+
+
+def test_add_model_empty_fields_dict_succeeds(tmp_path: Path) -> None:
+    """#923 sibling pin: ``fields={}`` (explicit empty-dict) must
+    succeed identically to the default-arg path. Was already accepted
+    pre-#923 (the None-reject only fired on the implicit default), but
+    the contract is now "default == empty dict" — pin both paths so a
+    future regression on either side fails the suite."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Note", fields={})
+    assert result["ok"] is True, f"empty-dict call failed: {result.get('error')}"
+    assert result["model"] == "Note"
+    assert result["per_user"] is True
+    assert set(result["fields"]) == {"id", "user_id"}
+
+
+def test_add_model_explicit_fields_path_still_works(tmp_path: Path) -> None:
+    """#923 regression-pin: the explicit-fields happy path is unchanged
+    by the None→{} normalisation. The validator chain downstream
+    (#642 type-guard, #682 non-string-key, #524 annotation allow-list)
+    keeps its "``fields`` is a dict" invariant via the upfront
+    normalisation, so a real fields dict still threads through."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Note", fields={"body": "str"})
+    assert result["ok"] is True, f"explicit-fields call failed: {result.get('error')}"
+    assert result["model"] == "Note"
+    assert "body" in result["fields"]
+    body = Path(result["file"]).read_text()
+    assert "body: str" in body
+
+
+def test_add_model_rejects_non_dict_non_none_fields(tmp_path: Path) -> None:
+    """#642 (preserved across #923): non-dict, non-None arguments
+    (``list``, ``str``, ``int``…) still get the standard rejection
+    envelope rather than leaking ``TypeError`` from the first
+    ``.items()`` call. Only the ``None`` case was relaxed in #923;
+    everything else still trips the type-guard."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("X", fields=[("a", "str")])  # type: ignore[arg-type]
     assert result["ok"] is False
     assert "dict" in result["error"]
-    assert "None" in result["error"]
+    assert "list" in result["error"]
     # No partial-write side-effect.
     assert not (tmp_path / "models.py").exists()
 
