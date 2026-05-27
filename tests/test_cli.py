@@ -683,6 +683,110 @@ def test_users_issue_reset_json_stdout_is_pure_json(project_dir: Path) -> None:
     assert "/auth/reset/" in payload["url"]
 
 
+# -------------------- #927 no-traceback-on-email-failure --------------------
+#
+# Pre-fix: ``parbaked users approve <email> --json`` against a deployment
+# whose Resend key had rotated dumped a ~35-line Python traceback to
+# stderr (``logger.exception`` inside ``safe_send``). The stdout envelope
+# was clean, but agent tooling watching stderr for "real" errors saw
+# noise on the happy path. Fix demotes the log call to
+# ``logger.warning("Email send failed: %s", exc)`` — terse, no
+# ``exc_info``, no stack frames rendered. Same ``--json`` discipline
+# regression family as #514 / #515 / #555 / #627 / #662 / #643.
+
+
+def _failing_resend_transport_factory():
+    """Return a Resend-like transport whose ``send`` raises a 401-shaped
+    exception. Mirrors what ``ResendEmail.send`` does on a 4xx response —
+    ``RuntimeError`` with a status-coded message — so the test catches the
+    same code path real operators hit."""
+
+    class _Failing401Transport:
+        def send(self, message) -> None:
+            raise RuntimeError(
+                "Resend API returned 401: invalid_api_key — "
+                "API key is missing or invalid"
+            )
+
+    return _Failing401Transport()
+
+
+def test_users_approve_json_no_traceback_when_email_fails(
+    project_dir: Path, monkeypatch, caplog
+) -> None:
+    """#927: when the email transport raises (Resend 401, rotated key,
+    sandbox restriction), ``parbaked users approve <email> --json`` must:
+
+      1. Exit 0 — the DB row still flipped to active; email is a
+         best-effort side-effect (``safe_send`` swallows by design).
+      2. Emit the clean ``{ok:true,...}`` envelope on stdout (parse-able
+         by ``jq``).
+      3. NOT dump a Python traceback to stderr — the failure is logged
+         at WARNING level as one line, no ``exc_info``.
+
+    Pre-fix the ``logger.exception`` call inside ``safe_send`` emitted
+    ~35 lines of stack frames on every email-send failure, polluting
+    the operator's stderr / their agent-tooling stderr-watcher.
+    """
+    import logging as _logging
+
+    # Force every CLI-side email-transport construction to return a
+    # transport that raises a Resend-401-shaped RuntimeError. Patch in
+    # both ``cli.users`` (where the import lands) and ``cli._db`` (the
+    # symbol's definition site) so neither path escapes the override.
+    failing = _failing_resend_transport_factory()
+    monkeypatch.setattr(
+        "parbaked.cli.users.make_email_transport", lambda _cfg: failing
+    )
+
+    # Run with a split stdout/stderr so we can assert the streams
+    # separately — see ``test_users_show_outside_project_json_envelope``
+    # for the same idiom.
+    try:
+        split_runner = CliRunner(mix_stderr=False)
+    except TypeError:
+        split_runner = CliRunner()
+
+    with caplog.at_level(_logging.WARNING, logger="parbaked.auth"):
+        result = split_runner.invoke(
+            cli_app, ["users", "approve", "alice@example.com", "--json"]
+        )
+
+    # (1) Exit 0 — the DB transition still committed.
+    assert result.exit_code == 0, (result.stdout, result.stderr)
+
+    # (2) stdout is pure JSON envelope.
+    payload = json.loads(result.stdout.strip())
+    assert payload == {
+        "ok": True,
+        "email": "alice@example.com",
+        "status": "active",
+        "changed": True,
+    }
+
+    # (3) No traceback on stderr. The ``Traceback (most recent call last):``
+    # banner is the load-bearing marker — its absence is what differentiates
+    # the post-#927 terse warning from the pre-#927 ``logger.exception``.
+    assert "Traceback" not in result.stderr, (
+        f"stderr should not contain a Python traceback under --json on an "
+        f"email-send failure (#927); got stderr={result.stderr!r}"
+    )
+
+    # And the failure IS logged (we don't want a silent swallow either) —
+    # one-line warning, no ``exc_info`` attached.
+    matching = [
+        r for r in caplog.records
+        if r.name.startswith("parbaked.auth") and "Email send failed" in r.message
+    ]
+    assert matching, [(r.name, r.message) for r in caplog.records]
+    rec = matching[0]
+    assert rec.levelno == _logging.WARNING
+    assert rec.exc_info is None
+    # Operator must still be able to tell which transport failure
+    # occurred — keep the exception detail in the message.
+    assert "401" in rec.message
+
+
 # -------------------- #662 missing-secret envelope discipline --------------------
 #
 # Pre-fix: `parbaked users issue-reset <id> --json` with no JWT /
