@@ -156,8 +156,18 @@ def safe_send(email: EmailTransport, message: EmailMessage) -> bool:
     """
     try:
         email.send(message)
-    except Exception:  # noqa: BLE001 — best-effort by design
-        logger.exception("Email send failed; continuing with auth flow.")
+    except Exception as exc:  # noqa: BLE001 — best-effort by design
+        # Terse one-line warning rather than ``logger.exception`` (#927).
+        # The transport failure is expected/recoverable (Resend 401, rate
+        # limit, sandbox restriction, network blip) and the caller's
+        # response/CLI envelope is built to handle ``safe_send`` returning
+        # False. A 35-line traceback on the operator's stderr for every
+        # ``parbaked users approve --json`` against a deployment whose
+        # Resend key has rotated is noise, and worse: it pollutes the
+        # ``--json`` happy-path stderr that agent tooling watches for
+        # genuine errors. Keep the message + repr(exc) so the operator
+        # can still tell at a glance which transport failure occurred.
+        logger.warning("Email send failed: %s", exc)
         return False
     return True
 

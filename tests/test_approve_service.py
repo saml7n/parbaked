@@ -185,10 +185,23 @@ def test_safe_send_logs_but_swallows_exceptions(caplog) -> None:
     failing.send.side_effect = RuntimeError("Resend is having a bad day")
 
     msg = EmailMessage(to="u@example.com", subject="hi", body="hi")
-    with caplog.at_level(logging.ERROR, logger="parbaked.auth"):
+    # #927: demoted from ``logger.exception`` (ERROR + traceback) to a
+    # terse ``logger.warning`` — the happy-path ``--json`` envelope must
+    # not dump a 35-line stack on stderr when Resend 401s. We capture at
+    # WARNING (the new floor) and assert no exc_info/stack is attached.
+    with caplog.at_level(logging.WARNING, logger="parbaked.auth"):
         safe_send(failing, msg)  # must not raise
-    # The failure is logged
-    assert any("Email send failed" in r.message for r in caplog.records)
+    # The failure is logged (one line, includes the exception message)
+    matching = [r for r in caplog.records if "Email send failed" in r.message]
+    assert matching, [r.message for r in caplog.records]
+    rec = matching[0]
+    # WARNING, not ERROR — #927 demotion.
+    assert rec.levelno == logging.WARNING
+    # No traceback attached → handlers won't render a stack on stderr.
+    assert rec.exc_info is None
+    # The exception detail is still in the message so an operator can
+    # tell *which* transport failure occurred without grepping a stack.
+    assert "Resend is having a bad day" in rec.message
 
 
 def test_safe_send_succeeds_silently_when_transport_works() -> None:
