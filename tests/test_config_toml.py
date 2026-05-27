@@ -315,7 +315,7 @@ def test_prod_refuses_empty_jwt_secret(tmp_path: Path) -> None:
     assert "empty" in msg.lower()
 
 
-# -------------------- #902 / #948: production approval_token_secret entropy floor --------------------
+# ---------- #902 / #948: production approval_token_secret entropy floor ----------
 #
 # v1.4.1a4 (#909) introduced a hard-raise on <48-char
 # ``approval_token_secret`` in production mode. The shim in v1.4.1a5+
