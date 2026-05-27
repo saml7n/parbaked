@@ -1026,27 +1026,35 @@ class ParbakedConfig(BaseSettings):
             # only the explicit-non-empty path is validated; empty is
             # allowed through so the documented fallback continues to
             # work.
+            #
+            # v1.4.1: WARN-only back-compat shim (#948). The a4 hard-fail
+            # wedged production apps (e.g. fairshare2) that had been
+            # running cleanly with a <48-char ``approval_token_secret``
+            # since well before #902 landed. Per
+            # [[feedback-back-compat-default]] the entropy floor stays as
+            # an advisory deprecation banner in the v1.4.x line and the
+            # raise returns in v1.5.0.
             if self.approval_token_secret:
                 approval_stripped = self.approval_token_secret.strip()
                 if len(approval_stripped) < 48:
-                    from parbaked.exceptions import ParbakedConfigError
-
-                    raise ParbakedConfigError(
-                        "approval_token_secret must be at least 48 "
-                        "non-whitespace characters in production mode "
-                        "when set explicitly. Got a value of length "
-                        f"{len(self.approval_token_secret)} "
-                        f"({len(approval_stripped)} after stripping "
-                        "whitespace). Leave it unset to inherit "
-                        "``jwt_secret`` (the documented fallback), or "
-                        "generate a strong dedicated secret with "
-                        "`openssl rand -hex 32` and set it via "
-                        "PARBAKED_APPROVAL_TOKEN_SECRET (or fly "
-                        "secrets / equivalent). This secret keys the "
-                        "HMAC on admin-approval, email-verify, and "
-                        "password-reset magic links — a short or "
-                        "placeholder value here makes those tokens "
-                        "trivial to forge."
+                    # DEPRECATION: hard-fail in v1.5.0 per #948. Replace
+                    # the ``logger.warning(...)`` block below with the
+                    # original ``raise ParbakedConfigError(...)`` (kept
+                    # in git history at v1.4.1a4's
+                    # ``src/parbaked/config.py`` line ~1034) when cutting
+                    # v1.5.0.
+                    logger.warning(
+                        "approval_token_secret is %d non-whitespace "
+                        "characters; v1.5.0 will require >=48 in "
+                        "production mode (advisory in v1.4.x). The "
+                        "current value keys the HMAC on admin-approval, "
+                        "email-verify, and password-reset magic links — "
+                        "rotate to a stronger secret (`openssl rand -hex "
+                        "32`) before upgrading to v1.5.0 to avoid a "
+                        "hard-fail at startup. Leaving "
+                        "PARBAKED_APPROVAL_TOKEN_SECRET unset inherits "
+                        "the documented jwt_secret fallback.",
+                        len(approval_stripped),
                     )
 
     def effective_approval_secret(self) -> str:
