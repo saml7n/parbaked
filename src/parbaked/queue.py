@@ -156,10 +156,26 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 
+from pydantic import ValidationError as _PydValidationError
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import InvalidRequestError as _InvalidRequestError
 from sqlmodel import Field, Session, SQLModel, select
+
+# Family of exceptions that fire when SQLAlchemy materialises a
+# ``_parbaked_jobs`` row whose on-disk data was corrupted off the normal
+# in-band write path (raw-sqlite ``INSERT`` / hand-edit). Mirrors
+# :data:`parbaked.cli.jobs._CORRUPT_ROW_EXC` from #913 — kept in sync so
+# the CLI / MCP / admin-dashboard / worker / eject surfaces collapse the
+# same row-deserialisation-failure family at every materialisation site.
+# Per [[feedback-structural-over-spot-fix]]: one shared catch family
+# rather than per-site spot fixes. See the CLI module for the empirical
+# verification of the three exception types under sqlalchemy 2.0 +
+# pydantic 2.13.
+_CORRUPT_ROW_EXC: tuple[type[Exception], ...] = (
+    ValueError, _PydValidationError, _InvalidRequestError,
+)
 
 logger = logging.getLogger("parbaked.queue")
 
@@ -1415,6 +1431,12 @@ class JobWorker:
         self.max_attempts = max_attempts
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        # #937 — last logged ``(exc_type, exc_message)`` signature for
+        # the corrupt-row warning rate-limiter. ``None`` until the first
+        # corrupt-row hit; updated by :meth:`_warn_corrupt_row` so
+        # subsequent identical hits stay silent until either the
+        # operator fixes the row or the signature changes.
+        self._last_corrupt_signature: tuple[str, str] | None = None
 
     # -- lifecycle ----------------------------------------------------
 
@@ -1469,9 +1491,22 @@ class JobWorker:
         "magically" came back to life.
         """
         with Session(self.engine) as session:
-            stuck = session.exec(
-                select(JobRecord).where(JobRecord.status == "running")
-            ).all()
+            try:
+                stuck = session.exec(
+                    select(JobRecord).where(JobRecord.status == "running")
+                ).all()
+            except _CORRUPT_ROW_EXC as exc:
+                # #937 sibling — boot-time corrupt-row gap. Pre-fix, a
+                # raw-sqlite-tampered ``running`` row leaked the same
+                # row-deserialisation traceback at worker startup
+                # (``JobWorker.start`` → ``_recover_orphan_running``)
+                # and crashed the worker thread before the poll loop
+                # even started. Emit the same one-shot recovery hint
+                # the poll loop uses and continue boot — the operator
+                # still gets a working worker (just one that skips the
+                # corrupt row).
+                self._warn_corrupt_row(exc)
+                return
             if not stuck:
                 return
             for row in stuck:
@@ -1520,10 +1555,31 @@ class JobWorker:
         the process could exit. The FakeClock-driven tests don't run
         :meth:`_run` itself (they call ``_tick`` directly), so this
         doesn't lose any test coverage of the backoff filter.
+
+        #937 — sibling-fix gap from #913: pre-fix, an off-band corrupt
+        ``_parbaked_jobs`` row leaked a full SQLAlchemy traceback from
+        :meth:`_pick_eligible_job`'s row materialisation every
+        ``poll_interval_seconds`` (default 2s) via ``logger.exception``
+        — until the operator hand-fixed the row, the log was unreadable.
+        Now: detect the :data:`_CORRUPT_ROW_EXC` family, emit a single
+        rate-limited ``logger.warning`` per corruption signature with
+        the same recovery hint the ``jobs list`` envelope uses, and
+        back off to the normal poll interval. Other exception shapes
+        still go through ``logger.exception`` — a transient DB locked
+        / programming error is still worth a stack trace.
         """
         while not self._stop_event.is_set():
             try:
                 processed = self._tick()
+            except _CORRUPT_ROW_EXC as exc:
+                # #937 — off-band ``_parbaked_jobs`` row corruption.
+                # The poll-loop can't make progress until the operator
+                # fixes the row; emit a one-shot recovery hint per
+                # signature (rather than ``logger.exception`` every
+                # poll, which floods the log with identical tracebacks)
+                # and back off.
+                self._warn_corrupt_row(exc)
+                processed = False
             except Exception:  # noqa: BLE001 — see docstring
                 logger.exception("Job worker poll tick crashed; will retry")
                 processed = False
@@ -1534,6 +1590,38 @@ class JobWorker:
                 # set during the wait) is unused — we re-check the
                 # event at the top of the loop anyway.
                 self._stop_event.wait(self.poll_interval_seconds)
+
+    def _warn_corrupt_row(self, exc: Exception) -> None:
+        """Rate-limited warning for a corrupt ``_parbaked_jobs`` row.
+
+        Tracks the last logged ``(type, message)`` signature on the
+        worker so repeat occurrences (which fire every
+        ``poll_interval_seconds`` until the operator hand-fixes the
+        row) don't flood the log with identical lines. Same recovery
+        hint wording as :func:`parbaked.cli.jobs._corrupt_row_error`
+        so an operator who grepped the log and the CLI sees one
+        coherent message.
+
+        Heuristic-only by design: we don't try to identify the
+        specific corrupt row id (the exception fires during row
+        materialisation, before any per-row id is available), and we
+        don't try to mark it ``failed`` (would require successfully
+        loading the very row that's failing to load). Visibility is
+        what the operator needs; remediation is via the documented
+        ``sqlite3`` inspection path.
+        """
+        signature = (type(exc).__name__, str(exc))
+        if getattr(self, "_last_corrupt_signature", None) == signature:
+            return
+        self._last_corrupt_signature = signature
+        logger.warning(
+            "Job worker skipping corrupt _parbaked_jobs row(s) — likely "
+            "off-band row corruption (hand-edited DB or raw SQL write). "
+            "Inspect via `sqlite3 parbaked.db \"SELECT * FROM "
+            "_parbaked_jobs\"`. Underlying error: %s: %s",
+            type(exc).__name__,
+            exc,
+        )
 
     def _tick(self) -> bool:
         """Do one poll cycle. Returns True if a job was processed."""
