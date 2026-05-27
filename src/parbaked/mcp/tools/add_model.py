@@ -613,12 +613,26 @@ def tool_add_model(
                 "names; pick an ASCII transliteration."
             ),
         }
-    # #642 (DoS-priority): None-guard + type-guard on ``fields``. Pre-fix,
-    # ``tool_add_model("X", fields=None)`` crashed with raw ``TypeError``
-    # at the first ``fields.items()`` / ``fields.values()`` call, and the
-    # MCP server surfaced the traceback instead of the standard envelope.
+    # #923: ``fields=None`` is the documented default — the signature
+    # advertises ``fields: dict[str, str] | None = None``, so an agent's
+    # first exploratory ``tool_add_model("Note")`` call MUST succeed.
+    # Pre-#923 the body rejected ``None`` outright (carried over from
+    # #642's DoS-priority None-guard, which was correct at the time but
+    # ossified the contract once the per_user side-table convention made
+    # an empty-fields class meaningful — ``id`` + ``user_id`` is a valid
+    # join-table shape). Normalise to an empty dict here so the rest of
+    # the validator chain (#642 DoS type-guard, #682 non-string-key,
+    # #524 / #635 / #640 / #660 annotation walks) keeps its invariant
+    # of "``fields`` is a ``dict``" without each site needing its own
+    # None-handling branch.
     if fields is None:
-        return {"ok": False, "error": "fields must be a dict, got None"}
+        fields = {}
+    # #642 (DoS-priority): type-guard ``fields``. Pre-fix, a non-dict
+    # argument leaked raw ``TypeError`` from the first ``.items()`` /
+    # ``.values()`` call; the MCP server surfaced the traceback instead
+    # of the standard envelope. The None case is now handled by the
+    # #923 normalisation above; this guard catches everything else
+    # (list, str, int, ...).
     if not isinstance(fields, dict):
         return {
             "ok": False,
