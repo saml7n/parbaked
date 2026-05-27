@@ -9,6 +9,10 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`tool_add_model(fields=None)` default now succeeds (#923).** The signature advertised `fields: dict[str, str] | None = None`, but the body's first guard rejected `None` outright with `{"ok": False, "error": "fields must be a dict, got None"}` — every agent's first exploratory `tool_add_model("Note")` call failed. Normalise `fields = {}` when `None` is passed; the per_user=True default still gives a valid join-table shape with `id` + `user_id`. The #642 non-None type-guard (list, str, int, …) is preserved. Same docs-vs-API family as v1.4.1a4's #897 / #916; the contract advertised by the signature must actually hold.
+
 ## [1.4.1a4] — 2026-05-26
 
 Eleven structural fixes from the a3 FULL-SUITE Phase 8 verdict + Sam's "no v1.4.2, fix all" scope expansion + one mid-review STABLE-BLOCKER finding (advertised-API gap on `@ratelimit`). Candidate-stable per the watertight discipline.
