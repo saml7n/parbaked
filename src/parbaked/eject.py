@@ -20,10 +20,12 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
+from pydantic import ValidationError as _PydValidationError
 from sqlalchemy import Column, MetaData, Table, inspect, text
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.dialects.postgresql import CreateEnumType
+from sqlalchemy.exc import InvalidRequestError as _InvalidRequestError
 from sqlalchemy.schema import CreateIndex, CreateTable
 from sqlmodel import Session, SQLModel, create_engine, select
 
@@ -519,11 +521,47 @@ def _dump_table_csv(engine, model, csv_path: Path) -> int:
     passed through :func:`_safe_csv_cell` so formula-trigger
     characters in user-controlled fields can't execute when the
     operator opens the file in a spreadsheet app (#403).
+
+    #921: extends the #913 ``_CORRUPT_ROW_EXC`` family-collapse to the
+    eject surface — pre-fix, an off-band corrupt ``_parbaked_jobs`` row
+    (raw-sqlite tampering of a timestamp column) leaked a raw
+    ``ValueError`` / ``ValidationError`` / ``InvalidRequestError``
+    traceback from SQLAlchemy's row decoder during the CSV dump.
+    Non-JSON ``parbaked eject`` ended with **RC=0** despite the
+    traceback (so ``parbaked eject && tar czf export.tgz
+    parbaked-export`` silently tarred an incomplete export); ``--json``
+    broke the envelope contract. Surface the same friendly-envelope
+    shape ``jobs list`` produces by raising :class:`EjectError` so the
+    existing CLI / MCP catches turn it into ``{"ok": false, "error":
+    "..."}`` with RC=1.
+
+    Same family as #913: collapse the whole row-deserialisation-failure
+    family at the materialisation site rather than spot-fixing each
+    corruption shape. See :data:`parbaked.cli.jobs._CORRUPT_ROW_EXC`
+    for the empirical justification of the three exception types.
     """
     column_names = [c.name for c in inspect(model.__table__).columns]
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     with Session(engine) as session:
-        rows = session.exec(select(model)).all()
+        try:
+            rows = session.exec(select(model)).all()
+        except (ValueError, _PydValidationError, _InvalidRequestError) as exc:
+            # #921 — off-band row corruption (raw-sqlite tampering) of
+            # the source table. Mirrors the friendly-envelope wording
+            # from :func:`parbaked.cli.jobs._corrupt_row_error` so the
+            # CLI / MCP / eject surfaces speak the same recovery
+            # language. ``model.__tablename__`` names the offending
+            # table so the operator knows where to look — eject walks
+            # multiple tables, so the generic "_parbaked_jobs"-hardcoded
+            # wording from the jobs surface wouldn't be precise enough.
+            raise EjectError(
+                f"{model.__tablename__} row failed to deserialise during "
+                "eject — likely off-band row corruption (hand-edited DB "
+                f"or raw SQL write). Open the DB directly to inspect: "
+                f"`sqlite3 parbaked.db \"SELECT * FROM "
+                f"{model.__tablename__}\"`. Underlying error: "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
         with csv_path.open("w", newline="", encoding="utf-8") as fh:
             writer = csv.writer(fh, quoting=csv.QUOTE_NONNUMERIC)
             writer.writerow(column_names)
