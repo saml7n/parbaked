@@ -1760,3 +1760,85 @@ def test_cli_eject_json_corrupt_row_envelope_on_stderr(tmp_path: Path) -> None:
     assert payload["ok"] is False
     assert "failed to deserialise" in payload["error"]
     assert "_parbaked_jobs" in payload["error"]
+
+
+# -------------------- #952: RC=1 bridge --------------------
+#
+# Pins the structural RC=1-on-``ok: false`` invariant added in #952
+# (PR-#952 TESTER REQUEST CHANGES on the original #921 fix). Both the
+# ``--json`` and human paths must converge on RC=1 for ANY envelope
+# carrying ``ok: false`` — corrupt-row (already covered above),
+# refused-overwrite, type-guard, containment, path-validation. Mirrors
+# the contract :func:`parbaked.cli.jobs._emit_envelope` already
+# enforces for ``jobs list/retry/cancel/purge`` (#11 RC parity).
+
+
+def test_cli_eject_refused_overwrite_rc1_non_json(tmp_path: Path) -> None:
+    """#952 RC=1 bridge: refused-overwrite (non-empty target dir without
+    ``--force``) must return RC=1 with a friendly envelope on the human
+    path. Pre-#952 this lived on an implicit ``except EjectError``
+    ladder; lifting through ``_emit_eject_envelope`` makes the RC=1
+    invariant structural rather than per-branch.
+    """
+    _seed_db(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "x"\n')
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    (out_dir / "unrelated.txt").write_text("don't clobber me")
+    result = runner.invoke(
+        cli_app,
+        ["eject", "--output", str(out_dir)],
+    )
+    assert result.exit_code == 1, result.output
+    assert "Traceback" not in result.output, result.output
+    assert "not empty" in result.output
+
+
+def test_cli_eject_refused_overwrite_rc1_json(tmp_path: Path) -> None:
+    """#952 RC=1 bridge (--json twin): refused-overwrite must RC=1 with
+    envelope on stderr, stdout empty. Same #643 stream discipline as
+    every other ``--json`` failure path.
+    """
+    import json as _json
+
+    _seed_db(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "x"\n')
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    (out_dir / "unrelated.txt").write_text("don't clobber me")
+    try:
+        split_runner = CliRunner(mix_stderr=False)
+    except TypeError:
+        split_runner = CliRunner()
+    result = split_runner.invoke(
+        cli_app,
+        ["eject", "--output", str(out_dir), "--json"],
+    )
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    assert result.stdout.strip() == "", result.stdout
+    assert "Traceback" not in result.stderr, result.stderr
+    payload = _json.loads(result.stderr.strip())
+    assert payload["ok"] is False
+    assert "not empty" in payload["error"]
+
+
+def test_cli_eject_json_outside_project_rc1(tmp_path: Path) -> None:
+    """#952 RC=1 bridge (--json twin, ``tool_eject`` early-return):
+    invoking ``eject --json`` outside a parbaked project returns the
+    standard ``outside-project`` envelope. Must RC=1.
+    """
+    import json as _json
+
+    # No parbaked.toml + no DB seeded — definitionally outside-project.
+    try:
+        split_runner = CliRunner(mix_stderr=False)
+    except TypeError:
+        split_runner = CliRunner()
+    result = split_runner.invoke(
+        cli_app,
+        ["eject", "--output", str(tmp_path / "out"), "--json", "--force"],
+    )
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    assert result.stdout.strip() == "", result.stdout
+    payload = _json.loads(result.stderr.strip())
+    assert payload["ok"] is False
