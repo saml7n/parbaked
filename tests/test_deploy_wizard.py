@@ -580,6 +580,241 @@ def test_wizard_prints_app_name_and_url_before_prompt(
     )
 
 
+# -------------------- #932: pre-create confirmation prompt --------------------
+
+
+def test_wizard_aborts_cleanly_when_user_declines_create(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#932 CRITICAL — billable-orphan footgun.
+
+    Pre-fix: ``run_wizard`` ran ``fly apps create`` + ``fly secrets
+    import`` end-to-end on an already-authed flyctl session BEFORE
+    the existing deploy-confirm prompt fired. By the time the
+    operator saw ``Deploy to fly.io now? [y/N]`` a paid-tier billable
+    fly app had been created + secrets pushed. Pressing "n" left an
+    orphan fly app on the user's account.
+
+    Post-fix: a y/N (default N) confirmation fires BEFORE
+    ``fly apps create``. Decline exits cleanly (status 0) with NO
+    flyctl side-effect — no orphan app, no secrets pushed, no state
+    cached.
+    """
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+
+    # Track every fly subprocess invocation. After decline we must
+    # see ONLY the read-only probes (``fly auth whoami``, ``fly
+    # status``) — no ``fly apps create``, no ``fly secrets import``,
+    # no ``fly deploy``.
+    fly_cmds: list = []
+
+    def fake_run(cmd, *args, **kwargs):
+        fly_cmds.append(list(cmd))
+        rc = 0
+        if cmd[:2] == ["fly", "status"]:
+            # App does NOT yet exist → trigger the create branch.
+            rc = 1
+        class _R:
+            returncode = rc
+            stdout = "user@example.com"
+            stderr = ""
+        return _R()
+
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
+
+    # Decline at the FIRST prompt — the create-confirm. The autouse
+    # fixture sets ``typer.confirm`` to always-True; override here.
+    monkeypatch.setattr(
+        "parbaked.cli.deploy_wizard.typer.confirm",
+        lambda *a, **kw: False,
+    )
+
+    deploy_called = {"fired": False}
+
+    def fake_deploy():
+        deploy_called["fired"] = True
+
+    with patch("parbaked.cli.ops.deploy", side_effect=fake_deploy):
+        with pytest.raises(typer.Exit) as ei:
+            deploy_wizard.run_wizard("myapp", open_browser=False)
+        assert ei.value.exit_code == 0, (
+            "decline at the create-confirm should exit cleanly (status 0), "
+            f"got exit_code={ei.value.exit_code}"
+        )
+
+    # No billable side-effect: no ``fly apps create``, no ``fly
+    # secrets import``, no ``fly deploy``. Only the read-only probes
+    # are allowed.
+    assert not any(
+        c[:3] == ["fly", "apps", "create"] for c in fly_cmds
+    ), f"create-confirm decline must NOT run `fly apps create`. fly_cmds={fly_cmds}"
+    assert not any(
+        c[:3] == ["fly", "secrets", "import"] for c in fly_cmds
+    ), f"create-confirm decline must NOT push secrets. fly_cmds={fly_cmds}"
+    assert not any(
+        c[:2] == ["fly", "deploy"] for c in fly_cmds
+    ), f"create-confirm decline must NOT run `fly deploy`. fly_cmds={fly_cmds}"
+    assert deploy_called["fired"] is False, (
+        "decline at the create-confirm must suppress the fly deploy step"
+    )
+
+    # No state cached — the fly app name was never claimed, so a
+    # re-run can pick a fresh suffix without orphaning anything.
+    assert not deploy_wizard.STATE_FILE.exists(), (
+        "create-confirm decline must NOT cache fly_app_name "
+        "(nothing was claimed)"
+    )
+
+
+def test_wizard_proceeds_when_user_accepts_create(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Confirmation = y at the create-prompt → wizard continues
+    through ``fly apps create``, ``fly secrets import``, and the
+    existing deploy-confirm. Mirrors the existing happy-path test
+    but pins explicitly that BOTH prompts fire and that the create
+    prompt defaults to N (the issue's UX contract)."""
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+
+    seq = [
+        (0, "user@example.com", ""),       # _logged_in: whoami
+        (1, "", "no such app"),             # _fly_app_exists: not yet
+        (0, "", ""),                        # fly apps create
+        (0, "", ""),                        # fly secrets import (stdin)
+    ]
+    monkeypatch.setattr(
+        deploy_wizard.subprocess, "run", _fake_run_factory(seq)
+    )
+
+    confirm_prompts: list[str] = []
+
+    def fake_confirm(prompt, *args, **kwargs):
+        confirm_prompts.append(prompt)
+        # Both prompts default to False (the [y/N] UX contract).
+        assert kwargs.get("default") is False, (
+            f"prompt {prompt!r} default must be False (N), "
+            f"got {kwargs.get('default')!r}"
+        )
+        return True
+
+    monkeypatch.setattr(
+        "parbaked.cli.deploy_wizard.typer.confirm", fake_confirm
+    )
+
+    deploy_called = {"fired": False}
+
+    def fake_deploy():
+        deploy_called["fired"] = True
+
+    with patch("parbaked.cli.ops.deploy", side_effect=fake_deploy):
+        deploy_wizard.run_wizard("myapp", open_browser=False)
+
+    # Both prompts fired, in order: create first, deploy second.
+    assert len(confirm_prompts) == 2, (
+        f"expected 2 prompts (create then deploy), got: {confirm_prompts}"
+    )
+    assert "Create fly app" in confirm_prompts[0], (
+        f"first prompt should be the create-confirm, got: {confirm_prompts[0]!r}"
+    )
+    assert "Deploy to fly.io" in confirm_prompts[1], (
+        f"second prompt should be the deploy-confirm, got: {confirm_prompts[1]!r}"
+    )
+    assert deploy_called["fired"] is True
+    state = json.loads(deploy_wizard.STATE_FILE.read_text())
+    assert state["fly_app_name"] == "myapp"
+    assert "first_deploy_at" in state
+
+
+def test_wizard_yes_flag_skips_create_confirmation_too(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``--yes`` (passed as ``yes=True``) skips BOTH the create-
+    confirm (#932) and the deploy-confirm (#490). CI / agent
+    automations that have explicit consent on a different surface
+    rely on this — a non-interactive run that pipes from /dev/null
+    would block forever on a stdin read if either prompt merely
+    defaulted to "yes" instead of being skipped entirely.
+    """
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+
+    seq = [
+        (0, "user@example.com", ""),       # _logged_in: whoami
+        (1, "", "no such app"),             # _fly_app_exists: not yet
+        (0, "", ""),                        # fly apps create
+        (0, "", ""),                        # fly secrets import (stdin)
+    ]
+    monkeypatch.setattr(
+        deploy_wizard.subprocess, "run", _fake_run_factory(seq)
+    )
+
+    confirm_called = {"count": 0}
+
+    def fake_confirm(*args, **kwargs):
+        confirm_called["count"] += 1
+        return True
+
+    monkeypatch.setattr(
+        "parbaked.cli.deploy_wizard.typer.confirm", fake_confirm
+    )
+
+    with patch("parbaked.cli.ops.deploy"):
+        deploy_wizard.run_wizard("myapp", open_browser=False, yes=True)
+
+    # Neither prompt should have driven stdin.
+    assert confirm_called["count"] == 0, (
+        "--yes must skip BOTH the create-confirm and the deploy-confirm; "
+        f"saw {confirm_called['count']} prompt invocation(s)"
+    )
+
+
+def test_wizard_skips_create_prompt_when_app_already_exists(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Re-entry path: when ``_step_launch`` short-circuits (the fly
+    app is already claimed from a previous run), no billable side-
+    effect fires, so the create-confirm must NOT prompt. Otherwise
+    every retry after a kill-mid-deploy would re-ask a question
+    whose answer has already been acted on.
+    """
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+
+    seq = [
+        (0, "user@example.com", ""),       # _logged_in: whoami
+        (0, "App: myapp", ""),              # _fly_app_exists: already claimed
+        (0, "", ""),                        # fly secrets import (stdin)
+    ]
+    monkeypatch.setattr(
+        deploy_wizard.subprocess, "run", _fake_run_factory(seq)
+    )
+
+    confirm_prompts: list[str] = []
+
+    def fake_confirm(prompt, *args, **kwargs):
+        confirm_prompts.append(prompt)
+        return True
+
+    monkeypatch.setattr(
+        "parbaked.cli.deploy_wizard.typer.confirm", fake_confirm
+    )
+
+    with patch("parbaked.cli.ops.deploy"):
+        deploy_wizard.run_wizard("myapp", open_browser=False)
+
+    # Only the deploy-confirm should have fired — no create-confirm
+    # when there's nothing to create.
+    assert len(confirm_prompts) == 1, (
+        f"expected only 1 prompt (deploy-confirm) on the re-entry "
+        f"path, got: {confirm_prompts}"
+    )
+    assert "Deploy to fly.io" in confirm_prompts[0], (
+        f"sole prompt should be the deploy-confirm, got: {confirm_prompts[0]!r}"
+    )
+
+
 def test_wizard_signs_up_when_not_logged_in(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
     (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
