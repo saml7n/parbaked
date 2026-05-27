@@ -25,10 +25,11 @@ def init(
         "--yes",
         "-y",
         help=(
-            "Skip the pre-deploy confirmation prompt. Non-interactive "
-            "callers (CI, agent automations) pass this when the user has "
-            "already consented to the deploy on a different surface. "
-            "Default is to prompt y/N (default N) before the spend-money "
+            "Skip the pre-create and pre-deploy confirmation prompts. "
+            "Non-interactive callers (CI, agent automations) pass this "
+            "when the user has already consented on a different surface. "
+            "Default is to prompt y/N (default N) before claiming the "
+            "fly app and again before the spend-money "
             "``fly deploy`` step."
         ),
     ),
@@ -41,12 +42,20 @@ def init(
     deploys. After the first successful run, ``parbaked deploy`` is the
     one-shot redeploy command — no prompts.
 
-    A y/N confirmation prompt fires after the free-but-irreversible
-    setup steps (claim app name, push secrets) and before
-    ``fly deploy`` (which builds the docker image, creates a paid
-    volume, and launches the machine). Pass ``--yes`` to skip the
-    prompt — that's the non-interactive escape hatch for CI and
-    agent automations that have explicit consent elsewhere.
+    Two y/N confirmation prompts fire on a fresh project:
+
+      * ``Create fly app '<name>'? [y/N]`` — before any
+        flyctl side-effect. Decline exits cleanly with no fly app
+        claimed and no secrets pushed.
+      * ``Deploy to fly.io now? [y/N]`` — before
+        ``fly deploy`` builds the docker image, creates the paid
+        volume, and launches the machine. Decline exits cleanly;
+        the already-claimed fly app and secrets stay in place so
+        ``parbaked deploy`` can resume.
+
+    Pass ``--yes`` to skip both prompts — that's the non-interactive
+    escape hatch for CI and agent automations that have explicit
+    consent elsewhere.
     """
     if not Path("parbaked.toml").exists():
         error("No parbaked.toml found. Run `parbaked init` at your project root.")
