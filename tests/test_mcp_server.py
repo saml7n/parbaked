@@ -3768,6 +3768,111 @@ def test_eject_refuses_cwd_as_target_dir(tmp_path: Path, monkeypatch) -> None:
         assert parbaked_toml.stat().st_ino == pre_inode
 
 
+# -------- #931: tool_eject surfaces skipped_tables + warnings --------
+
+
+def test_eject_clean_run_returns_empty_skipped_tables_and_warnings(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#931: a clean eject (no consumer models, no degradations) MUST
+    surface ``skipped_tables: []`` AND ``warnings: []`` — both keys
+    always present, both empty arrays. Callers branch on
+    ``payload["skipped_tables"]`` without a ``.get()`` dance; a missing
+    key would be ambiguous (silently-omitted vs deliberately-empty).
+    """
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    result = mcp.tool_eject(target_dir="export")
+    assert result["ok"] is True
+    # Both keys present, both lists, both empty.
+    assert "skipped_tables" in result, result
+    assert "warnings" in result, result
+    assert isinstance(result["skipped_tables"], list)
+    assert isinstance(result["warnings"], list)
+    assert result["skipped_tables"] == []
+    assert result["warnings"] == []
+
+
+def test_eject_skipped_consumer_table_surfaces_in_envelope(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#931 headline: a consumer table declared in ``models.py`` but
+    NOT materialised in the live DB (e.g. the consumer added a model
+    and hasn't run ``parbaked dev`` since) MUST surface in the
+    envelope's ``skipped_tables`` AND ``warnings`` — pre-fix the
+    skipped name only landed on stderr via ``logger.warning`` and the
+    envelope returned ``ok: True`` with no structured signal that any
+    consumer data had been silently omitted.
+    """
+    import sqlalchemy as _sa
+    import sqlmodel as _sqlmodel
+
+    # Boot the kernel ONCE to materialise the parbaked-owned schema —
+    # the phantom-table contract requires the live DB already exist
+    # (consumer "added a model after the last dev boot").
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    # Plant a models.py declaring a consumer table that's NOT in the
+    # live DB. ``_autoload_consumer_models`` (called inside ``eject``)
+    # imports this file and registers ``phantom_eject_931`` on
+    # SQLModel.metadata; ``_consumer_tables_in_live_db`` then sees
+    # it's metadata-declared but missing from the live DB and skips
+    # it — exactly the partial-success path #931 fixes.
+    (tmp_path / "models.py").write_text(
+        "from sqlmodel import SQLModel, Field\n"
+        "\n"
+        "class PhantomEject931(SQLModel, table=True):\n"
+        "    __tablename__ = 'phantom_eject_931'\n"
+        "\n"
+        "    id: int | None = Field(default=None, primary_key=True)\n"
+        "    body: str\n"
+    )
+
+    # SQLModel.metadata is process-global. Snapshot + restore around
+    # the autoload so the phantom table doesn't leak into sibling
+    # tests. Mirrors the ``_load_models_module`` helper's metadata
+    # swap.
+    saved_metadata = _sqlmodel.SQLModel.metadata
+    _sqlmodel.SQLModel.metadata = _sa.MetaData()
+    import sys as _sys
+    _sys.modules.pop("models", None)
+    try:
+        result = mcp.tool_eject(target_dir="export")
+    finally:
+        _sqlmodel.SQLModel.metadata = saved_metadata
+        _sys.modules.pop("models", None)
+
+    # Eject SUCCEEDS — the partial-export contract from #287 stays
+    # intact. The parbaked-owned tables still land in the export.
+    assert result["ok"] is True, result
+    target = Path(result["target"])
+    assert (target / "MANIFEST.md").exists()
+    assert (target / "data" / "users.csv").exists()
+    # The phantom table is NOT in the data directory — that's the
+    # whole point of the skip.
+    assert not (target / "data" / "phantom_eject_931.csv").exists()
+
+    # Headline pin: skipped name surfaces in the envelope.
+    assert result["skipped_tables"] == ["phantom_eject_931"], result
+    # And the warnings list names the same table with a human-
+    # readable prose explaining what to do.
+    assert len(result["warnings"]) >= 1, result
+    matching = [w for w in result["warnings"] if "phantom_eject_931" in w]
+    assert matching, (
+        f"warnings must name the skipped table; got {result['warnings']!r}"
+    )
+    # And the prose is the same shape eject's stderr logger.warning
+    # emits — "declared in models but missing from the live DB".
+    assert "declared in models" in matching[0]
+    assert "missing from the live DB" in matching[0]
+
+
 # -------------------- email_setup_status --------------------
 
 

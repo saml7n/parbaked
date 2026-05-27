@@ -158,17 +158,26 @@ def _tidy_ddl(raw: str) -> str:
     return "\n".join(lines)
 
 
-def _consumer_tables_in_live_db(engine) -> list:
-    """Return the SQLAlchemy ``Table`` objects for consumer-defined tables
-    that exist in the live DB, in metadata declaration order.
+def _consumer_tables_in_live_db(engine) -> tuple[list, list[str]]:
+    """Return the consumer-defined tables alongside the names that were
+    skipped because they're declared in models.py but missing from the
+    live DB.
 
     Tables declared in ``models.py`` but not yet materialised in the DB
     (e.g. the consumer added a table after the last ``parbaked dev``
     boot) are skipped with a warning rather than crashing the export —
     eject must always succeed (#287).
+
+    Returns ``(consumer_tables, skipped_names)``. Pre-#931 this returned
+    only the ``consumer_tables`` list and the skipped names were
+    available only via ``logger.warning`` on stderr — an agent calling
+    ``tool_eject`` saw ``ok=True`` with no structured signal that any
+    consumer data had been skipped. Surfacing skipped names lets the
+    envelope explicitly report partial-success.
     """
     live_names = set(inspect(engine).get_table_names())
     consumer = []
+    skipped: list[str] = []
     for name, table in SQLModel.metadata.tables.items():
         if name in _PARBAKED_OWNED_TABLES:
             continue
@@ -179,14 +188,17 @@ def _consumer_tables_in_live_db(engine) -> list:
                 "then re-eject.",
                 name,
             )
+            skipped.append(name)
             continue
         consumer.append(table)
-    return consumer
+    return consumer, skipped
 
 
 def _live_sqlite_indexes(
     engine,
     exported_table_columns: dict[str, set[str]],
+    *,
+    warnings_out: list[str] | None = None,
 ) -> dict[str, list[tuple[str, str]]]:
     """Return ``{table_name: [(index_name, raw_ddl), ...]}`` for every
     user-defined index in the live SQLite DB whose columns are all
@@ -272,6 +284,13 @@ def _live_sqlite_indexes(
                     tbl_name,
                     sorted(missing),
                 )
+                if warnings_out is not None:
+                    warnings_out.append(
+                        f"Skipping index {index_name!r} on {tbl_name!r}: "
+                        f"references column(s) {sorted(missing)!r} not "
+                        "present in the exported table DDL (likely a "
+                        "migration orphan)."
+                    )
                 continue
             rows.setdefault(tbl_name, []).append((index_name, sql))
     return rows
@@ -767,7 +786,12 @@ def _is_excluded_consumer_path(name: str) -> bool:
     return any(fnmatch.fnmatch(name, pat) for pat in _CONSUMER_CODE_EXCLUDE_GLOBS)
 
 
-def _copy_consumer_code(project_root: Path, output_dir: Path) -> list[str]:
+def _copy_consumer_code(
+    project_root: Path,
+    output_dir: Path,
+    *,
+    warnings_out: list[str] | None = None,
+) -> list[str]:
     """Copy the consumer's project files into ``output_dir`` (#812).
 
     Walks :data:`_CONSUMER_CODE_FILES` and :data:`_CONSUMER_CODE_DIRS`
@@ -833,6 +857,11 @@ def _copy_consumer_code(project_root: Path, output_dir: Path) -> list[str]:
                 "Skipping consumer file %r: symlinks are not copied by eject (security).",
                 filename,
             )
+            if warnings_out is not None:
+                warnings_out.append(
+                    f"Skipping consumer file {filename!r}: symlinks are "
+                    "not copied by eject (security)."
+                )
             continue
         dest = output_dir / filename
         shutil.copy2(src, dest)
@@ -847,6 +876,11 @@ def _copy_consumer_code(project_root: Path, output_dir: Path) -> list[str]:
                 "Skipping consumer directory %r: symlinks are not followed by eject (security).",
                 dirname,
             )
+            if warnings_out is not None:
+                warnings_out.append(
+                    f"Skipping consumer directory {dirname!r}: symlinks "
+                    "are not followed by eject (security)."
+                )
             continue
         dest = output_dir / dirname
         # If a prior eject left a copy in place, overwrite — eject's
@@ -1354,8 +1388,21 @@ def eject(
     *,
     config: ParbakedConfig | None = None,
     force: bool = False,
+    skipped_tables_out: list[str] | None = None,
+    warnings_out: list[str] | None = None,
 ) -> Path:
     """Run the full eject. Returns the absolute path of the output dir.
+
+    ``skipped_tables_out`` and ``warnings_out`` are optional out-parameter
+    lists. When passed, ``eject`` appends the names of any consumer
+    tables that were skipped (declared in models.py but missing from the
+    live DB — see :func:`_consumer_tables_in_live_db`) to
+    ``skipped_tables_out``, and human-readable warning strings (broken
+    ``models.py`` autoload, skipped symlinks under
+    :func:`_copy_consumer_code`, orphan-index skips in
+    :func:`_live_sqlite_indexes`) to ``warnings_out``. Existing callers
+    that pass neither see the legacy ``Path``-only return value with no
+    shape change (#931 back-compat).
 
     Refuses to write into a non-empty directory unless either:
 
@@ -1422,12 +1469,14 @@ def eject(
     try:
         _autoload_consumer_models()
     except RuntimeError as exc:
-        logger.warning(
-            "Consumer tables not exported: %s. The parbaked-owned "
+        msg = (
+            f"Consumer tables not exported: {exc}. The parbaked-owned "
             "tables (users, _parbaked_*) still landed in the export; "
-            "fix models.py and re-run eject to include consumer data.",
-            exc,
+            "fix models.py and re-run eject to include consumer data."
         )
+        logger.warning(msg)
+        if warnings_out is not None:
+            warnings_out.append(msg)
 
     output_dir = output_dir.resolve()
     _gate_output_dir(output_dir, force=force)
@@ -1485,7 +1534,16 @@ def eject(
 
         apply_migrations(engine)
 
-    consumer_tables = _consumer_tables_in_live_db(engine)
+    consumer_tables, skipped_consumer_names = _consumer_tables_in_live_db(engine)
+    if skipped_tables_out is not None:
+        skipped_tables_out.extend(skipped_consumer_names)
+    if warnings_out is not None:
+        for name in skipped_consumer_names:
+            warnings_out.append(
+                f"Skipping consumer table {name!r}: declared in models but "
+                "missing from the live DB. Run `parbaked dev` to "
+                "materialise it, then re-eject."
+            )
 
     # Schema DDL — emit per-dialect files (#577). Pre-fix the single
     # ``schema.sql`` mixed Postgres CREATE TYPE for parbaked-owned tables
@@ -1509,7 +1567,9 @@ def eject(
     }
     for t in consumer_tables:
         exported_table_columns[t.name] = {c.name for c in t.columns}
-    live_indexes = _live_sqlite_indexes(engine, exported_table_columns)
+    live_indexes = _live_sqlite_indexes(
+        engine, exported_table_columns, warnings_out=warnings_out,
+    )
     postgres_ddl = _render_postgres_schema_sql(consumer_tables)
     sqlite_ddl = _render_sqlite_schema_sql(consumer_tables, live_indexes=live_indexes)
     (output_dir / "schema.postgres.sql").write_text(postgres_ddl)
@@ -1552,6 +1612,11 @@ def eject(
                 "Skipping stale CSV cleanup for %r: resolved path escapes data/.",
                 stale,
             )
+            if warnings_out is not None:
+                warnings_out.append(
+                    f"Skipping stale CSV cleanup for {stale!r}: "
+                    "resolved path escapes data/."
+                )
             continue
         if stale_csv.is_file():
             # ``stale`` came from the prior MANIFEST.md's table
@@ -1576,7 +1641,9 @@ def eject(
     # root is cwd (the directory containing parbaked.toml — same
     # convention as ``require_in_project`` / ``_autoload_consumer_models``).
     project_root = Path.cwd()
-    consumer_code_files = _copy_consumer_code(project_root, output_dir)
+    consumer_code_files = _copy_consumer_code(
+        project_root, output_dir, warnings_out=warnings_out,
+    )
 
     # Manifest pointing at the public Data Format Guarantees doc.
     # ``live_dialect`` lets the manifest tell the operator which of the

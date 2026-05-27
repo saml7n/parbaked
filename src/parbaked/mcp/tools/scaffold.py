@@ -143,12 +143,29 @@ def tool_eject(
     ``shutil.rmtree`` the target — files are overwritten by name, so
     unrelated artifacts in the target survive (#290).
 
-    Returns ``{"ok": True, "target": "<abs path>", "files": [...]}``
-    on success, ``{"ok": False, "error": "..."}`` on a refused
-    overwrite. ``files`` lists the export's artifacts —
+    Returns ``{"ok": True, "target": "<abs path>", "files": [...],
+    "skipped_tables": [...], "warnings": [...]}`` on success,
+    ``{"ok": False, "error": "..."}`` on a refused overwrite.
+    ``files`` lists the export's artifacts —
     schema/Dockerfile/fly.toml/.env.example/MANIFEST.md plus each
     data CSV. The agent can then read MANIFEST.md or the CSVs
     directly if it wants to verify the dump shape.
+
+    ``skipped_tables`` (#931) names any consumer tables declared in
+    ``models.py`` but missing from the live DB. Pre-#931 those names
+    only surfaced via ``logger.warning`` on stderr — the envelope's
+    ``ok: True`` gave agents no structured signal that any consumer
+    data had been silently skipped, so an agent driving an
+    off-boarding flow would proceed thinking the export was complete.
+    A clean eject has ``skipped_tables: []`` and ``warnings: []``; a
+    partial eject names exactly which tables were skipped.
+
+    ``warnings`` is the human-readable string form of every soft
+    degradation that landed in the export — same membership as
+    ``skipped_tables`` for the consumer-table case, plus the
+    ``Consumer tables not exported`` autoload-failure path,
+    symlink-skipped consumer code files / directories, orphan-index
+    skips, and stale-CSV cleanup escapes.
     """
     from parbaked.mcp import server as _srv
 
@@ -253,8 +270,24 @@ def tool_eject(
         }
 
     config = load_config()
+    # #931: collect skipped consumer-table names + soft-degradation
+    # warnings via out-parameter lists so the envelope below can
+    # surface partial-success explicitly. Pre-#931 the eject helper
+    # emitted ``logger.warning`` on stderr — useful for a human
+    # running ``parbaked eject``, invisible to an agent reading the
+    # MCP JSON envelope (which is the entire reason an agent would
+    # call this tool over the CLI). ``ok: True`` with a non-empty
+    # ``skipped_tables`` is the canonical partial-success signal.
+    skipped_tables: list[str] = []
+    warnings: list[str] = []
     try:
-        out = _eject(target_abs, config=config, force=force)
+        out = _eject(
+            target_abs,
+            config=config,
+            force=force,
+            skipped_tables_out=skipped_tables,
+            warnings_out=warnings,
+        )
     except EjectError as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -271,4 +304,11 @@ def tool_eject(
         "ok": True,
         "target": str(out),
         "files": files,
+        # #931: always present, always lists — even a clean eject
+        # returns ``[]`` for both keys so callers can branch on
+        # ``payload["skipped_tables"]`` without a ``.get(...)``
+        # dance. ``skipped_tables`` is the structured signal
+        # (consumer table names); ``warnings`` is the human prose.
+        "skipped_tables": sorted(skipped_tables),
+        "warnings": warnings,
     }
