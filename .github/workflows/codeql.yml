@@ -39,6 +39,10 @@ jobs:
         with:
           languages: ${{ matrix.language }}
           queries: security-and-quality
+          # #940 (v1.4.1a5 CodeQL triage): lint-domain and architectural
+          # filters live in ``.github/codeql-config.yml`` — see that file's
+          # header for per-rule rationale.
+          config-file: ./.github/codeql-config.yml
 
       - name: Autobuild
         uses: github/codeql-action/autobuild@v4
