@@ -538,6 +538,216 @@ def test_env_example_lists_secrets_by_name_only(tmp_path: Path) -> None:
     assert "PARBAKED_APP_NAME" in env_body
 
 
+# -------------------- #925 / #926: per-field metadata renderer --------------------
+
+
+def _env_example_lines(tmp_path: Path, config=None):
+    """Return the rendered .env.example as a list of lines for assertions."""
+    if config is None:
+        config = _seed_db(tmp_path)
+    out = eject(tmp_path / "export", config=config)
+    return (out / ".env.example").read_text().splitlines()
+
+
+def test_env_example_non_secret_fields_with_password_in_name_not_flagged(
+    tmp_path: Path,
+) -> None:
+    """#925: ``password_reset_expiry_hours`` and ``ratelimit_password_reset``
+    are NOT secrets — they're a numeric duration and a slowapi rate-limit
+    string respectively. The previous substring-match heuristic
+    (``"password" in field_name``) misflagged both as
+    ``# secret — set explicitly``, misleading operators into either
+    suppressing the real defaults or leaving the knobs unset.
+
+    Pin: neither line carries the ``secret`` marker, and both expose
+    their actual default value so the operator can copy it.
+    """
+    lines = _env_example_lines(tmp_path)
+
+    pwd_expiry = [
+        line for line in lines if "PARBAKED_PASSWORD_RESET_EXPIRY_HOURS=" in line
+    ]
+    assert pwd_expiry, "password_reset_expiry_hours line missing"
+    assert "secret" not in pwd_expiry[0].lower(), pwd_expiry[0]
+    # The numeric default (1 hour) must be visible.
+    assert "=1" in pwd_expiry[0], pwd_expiry[0]
+
+    ratelimit = [
+        line for line in lines if "PARBAKED_RATELIMIT_PASSWORD_RESET=" in line
+    ]
+    assert ratelimit, "ratelimit_password_reset line missing"
+    assert "secret" not in ratelimit[0].lower(), ratelimit[0]
+    # The slowapi rate-limit default must be visible.
+    assert "5/minute" in ratelimit[0], ratelimit[0]
+
+
+def test_env_example_real_secrets_still_flagged(tmp_path: Path) -> None:
+    """#925 inverse: explicit-allow-list secret detection must still
+    flag the actual secret fields (jwt_secret, approval_token_secret,
+    resend_key). The fix swaps substring-match for an allow-list — pin
+    the allow-list catches everything the old heuristic did, for the
+    right reasons.
+    """
+    lines = _env_example_lines(tmp_path)
+    for name in (
+        "PARBAKED_JWT_SECRET",
+        "PARBAKED_APPROVAL_TOKEN_SECRET",
+        "PARBAKED_RESEND_KEY",
+    ):
+        line = next((line for line in lines if line.startswith(f"# {name}=")), None)
+        assert line is not None, f"{name} line missing"
+        assert "secret" in line.lower(), f"{name} not flagged as secret: {line}"
+        # Comment-only form: no value after the `=`.
+        assert line.startswith(f"# {name}=  #"), line
+
+
+def test_env_example_nested_email_emits_dunder_leaves_not_repr(
+    tmp_path: Path,
+) -> None:
+    """#926: ``email: _EmailConfig`` is a nested BaseModel. The previous
+    renderer emitted ``str(current)`` which produced
+    ``# PARBAKED_EMAIL=subjects=EmailSubjects(user_verify=None, ...)`` —
+    NOT valid env-var syntax. pydantic-settings parses nested via the
+    configured ``env_nested_delimiter="_"``, so the .env.example must
+    enumerate the leaf fields as ``PARBAKED_EMAIL_SUBJECTS_<FIELD>``.
+
+    Pin: no repr-shaped line, and every leaf field of
+    :class:`EmailSubjects` is present as a single-underscore-delimited
+    env var.
+    """
+    lines = _env_example_lines(tmp_path)
+
+    # Negative: no repr line of the form ``PARBAKED_EMAIL=subjects=...``.
+    repr_lines = [
+        line
+        for line in lines
+        if line.startswith("# PARBAKED_EMAIL=")
+        and ("subjects=" in line or "EmailSubjects(" in line)
+    ]
+    assert not repr_lines, f"repr-shaped EMAIL line leaked: {repr_lines}"
+
+    # Positive: every EmailSubjects leaf is represented.
+    from parbaked.config import EmailSubjects
+
+    for leaf in EmailSubjects.model_fields:
+        marker = f"PARBAKED_EMAIL_SUBJECTS_{leaf.upper()}="
+        assert any(marker in line for line in lines), f"missing leaf: {marker}"
+
+
+def test_env_example_nested_frontend_uses_json_shape(tmp_path: Path) -> None:
+    """#926: ``frontend: FrontendConfig | None`` — nested-dunder is
+    unreliable for ``Optional[BaseModel]`` in pydantic-settings (setting
+    one leaf var instantiates the model but doesn't apply the value).
+    The renderer falls back to JSON, which pydantic-settings parses
+    cleanly.
+
+    Pin: when frontend is None (default) the line is comment-only with
+    a JSON-shape hint; when frontend is set, the value is emitted as
+    valid JSON (no repr).
+    """
+    cfg = _seed_db(tmp_path)
+    assert cfg.frontend is None
+    lines = _env_example_lines(tmp_path, cfg)
+    frontend_line = next(
+        (line for line in lines if line.startswith("# PARBAKED_FRONTEND=")), None
+    )
+    assert frontend_line is not None
+    assert "source_dir=" not in frontend_line, (
+        "repr leaked into FRONTEND line: " + frontend_line
+    )
+    assert "FrontendConfig(" not in frontend_line, frontend_line
+    assert "JSON" in frontend_line or "json" in frontend_line, frontend_line
+
+    # Configured case
+    from parbaked.config import FrontendConfig
+
+    cfg.frontend = FrontendConfig(
+        source_dir="my-web",
+        build_command="npm run build",
+        dist_subpath="out",
+        build_image="node:18",
+    )
+    lines = _env_example_lines(tmp_path, cfg)
+    frontend_line = next(
+        (line for line in lines if line.startswith("# PARBAKED_FRONTEND=")), None
+    )
+    assert frontend_line is not None
+    # The value after `=` must be a JSON object, not a repr.
+    import json as _json
+
+    # Strip the comment suffix to isolate the JSON payload.
+    value_part = frontend_line[len("# PARBAKED_FRONTEND="):].split("  #", 1)[0]
+    parsed = _json.loads(value_part)
+    assert parsed["source_dir"] == "my-web"
+    assert parsed["build_command"] == "npm run build"
+
+
+def test_env_example_every_line_is_well_formed(tmp_path: Path) -> None:
+    """Invariant for #925 + #926: every non-blank, non-header line in
+    .env.example must be either a comment header (``# something``) or
+    a comment-disabled env-var assignment of the shape
+    ``# PARBAKED_<NAME>=<value>[  # note]``. No repr-shaped lines, no
+    bare ``# something_that_looks_like(...)`` debris.
+    """
+    lines = _env_example_lines(tmp_path)
+
+    env_line = re.compile(r"^# PARBAKED_[A-Z][A-Z0-9_]*=([^#]*)(  # .*)?$")
+    header = re.compile(r"^# [^P].*$")  # comments that don't start with PARBAKED
+    section_hint = re.compile(r"^# PARBAKED_[A-Z][A-Z0-9_]* — .*$")
+
+    for line in lines:
+        if not line.strip():
+            continue
+        if header.match(line) or section_hint.match(line):
+            continue
+        assert env_line.match(line), f"malformed line: {line!r}"
+        # Negative: no repr-shaped payloads.
+        assert "EmailSubjects(" not in line, line
+        assert "FrontendConfig(" not in line, line
+
+
+def test_env_example_round_trips_via_pydantic_settings(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """End-to-end: uncomment a representative subset of emitted lines,
+    feed them back as env vars, and pin that pydantic-settings parses
+    them into the expected shapes. This is the closest we get to the
+    operator workflow (copy line, drop `#`, deploy).
+    """
+    monkeypatch.setenv("PARBAKED_EMAIL_SUBJECTS_USER_VERIFY", "Welcome to {app_name}")
+    monkeypatch.setenv("PARBAKED_RATELIMIT_PASSWORD_RESET", "5/minute")
+    monkeypatch.setenv("PARBAKED_PASSWORD_RESET_EXPIRY_HOURS", "1")
+    monkeypatch.setenv(
+        "PARBAKED_FRONTEND",
+        '{"source_dir":"web","build_command":"","dist_subpath":"dist",'
+        '"build_image":"node:20-alpine"}',
+    )
+
+    cfg = ParbakedConfig()
+    assert cfg.email.subjects.user_verify == "Welcome to {app_name}"
+    assert cfg.ratelimit_password_reset == "5/minute"
+    assert cfg.password_reset_expiry_hours == 1
+    assert cfg.frontend is not None
+    assert cfg.frontend.source_dir == "web"
+
+
+def test_env_example_metadata_covers_every_config_field(tmp_path: Path) -> None:
+    """Sibling-sweep guard (#925, #926): a new field added to
+    :class:`ParbakedConfig` without a matching entry in
+    ``_ENV_FIELD_METADATA`` must fail loudly at render time — not
+    silently fall through to the old substring-match / repr default.
+    This pin breaks if the structural fix's coverage drifts.
+    """
+    from parbaked.eject import _ENV_FIELD_METADATA
+
+    actual = set(ParbakedConfig.model_fields) - {"model_config"}
+    declared = set(_ENV_FIELD_METADATA)
+    missing = actual - declared
+    extra = declared - actual
+    assert not missing, f"_ENV_FIELD_METADATA missing entries for: {sorted(missing)}"
+    assert not extra, f"_ENV_FIELD_METADATA has stale entries: {sorted(extra)}"
+
+
 # -------------------- MANIFEST.md --------------------
 
 
