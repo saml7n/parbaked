@@ -182,7 +182,44 @@ def _step_login() -> None:
     success("signed in")
 
 
-def _step_launch(app_name: str) -> None:
+def _confirm_create(app_name: str, *, yes: bool) -> bool:
+    """Prompt the operator before claiming the fly app (#932).
+
+    Returns ``True`` if the create should proceed, ``False`` to abort.
+    ``yes=True`` skips the prompt and returns ``True`` — same
+    non-interactive escape hatch as :func:`_confirm_deploy` (CI runs,
+    ``parbaked new --deploy``, agent automations with explicit
+    consent on a different surface).
+
+    Why this exists: pre-#932, ``run_wizard`` ran ``fly apps create``
+    + ``fly secrets import`` end-to-end on an already-authed flyctl
+    session before the existing deploy-confirm prompt fired. By the
+    time the operator saw "Deploy to fly.io now? [y/N]", a paid-tier
+    billable fly app had already been created and secrets pushed.
+    Pressing "n" at that point left an orphan fly app on the user's
+    account. The gate now fires BEFORE any flyctl side-effect on a
+    fresh project, while the existing deploy-confirm continues to
+    gate the spend-money step (``fly deploy`` → docker build →
+    volume create → machine launch).
+
+    Default N — the create step is billable on fly's tier model and
+    requires explicit consent. ``typer.confirm`` writes the prompt to
+    stderr; the False default matches the issue's ``[y/N]`` UX
+    contract. Tests monkeypatch ``typer.confirm`` to stub the answer
+    without driving stdin.
+    """
+    if yes:
+        info("--yes set; skipping fly app create confirmation prompt.")
+        return True
+    return typer.confirm(
+        f"Create fly app `{app_name}`? "
+        "This claims the name on your fly.io account and pushes "
+        "parbaked secrets to it.",
+        default=False,
+    )
+
+
+def _step_launch(app_name: str, *, yes: bool = False) -> None:
     """Claim the fly app name via ``fly apps create``.
 
     Was previously ``fly launch --copy-config --no-deploy``, but launch
@@ -198,10 +235,29 @@ def _step_launch(app_name: str) -> None:
     org and stops there. No filesystem side-effects, no fly.toml
     generation — leaves the field clear for parbaked's own generator
     (which writes to ``.parbaked/build/``).
+
+    #932: when the app doesn't yet exist (i.e. we are about to call
+    ``fly apps create`` for real), confirm with the operator first.
+    On decline we exit cleanly (status 0) with no flyctl side-effect.
+    The re-entry path (app already claimed) skips the prompt — there
+    is no billable side-effect to gate, and the operator already
+    consented on the first run.
     """
     if _fly_app_exists(app_name):
         success(f"fly app `{app_name}` already exists")
         return
+
+    if not _confirm_create(app_name, yes=yes):
+        # Operator declined the create. Exit cleanly (status 0) with
+        # NO flyctl side-effect — no orphan app, no secrets pushed,
+        # no state cached. The fly app name was not claimed, so a
+        # re-run can pick a fresh suffix without orphaning anything.
+        info("")
+        info(
+            "Aborted before claiming any fly app. "
+            "Re-run `parbaked init` when you're ready to deploy."
+        )
+        raise typer.Exit(0)
 
     info(f"Claiming fly app `{app_name}`…")
     rc = subprocess.run(
@@ -578,29 +634,46 @@ def run_wizard(
     Raises ``typer.Exit`` with a non-zero code on any failure step;
     the calling CLI command should propagate that exit code.
 
-    ``yes=True`` skips the pre-deploy confirmation prompt (#490). The
-    flag is the documented non-interactive escape hatch — CI runs,
-    ``parbaked new --deploy``, and agent automations that have
-    explicit user consent on a different surface pass it through. By
-    default the prompt is shown with default N: pre-#490, an
-    already-authed flyctl session would run end-to-end without any
-    pause, creating a paid fly app + volume + live deploy before the
-    operator could abort.
+    ``yes=True`` skips BOTH the pre-create confirmation (#932) and
+    the pre-deploy confirmation (#490). The flag is the documented
+    non-interactive escape hatch — CI runs, ``parbaked new --deploy``,
+    and agent automations that have explicit user consent on a
+    different surface pass it through. By default each prompt is
+    shown with default N: pre-#932 / pre-#490, an already-authed
+    flyctl session would run end-to-end without any pause, creating
+    a paid fly app + volume + live deploy before the operator could
+    abort.
 
-    The confirmation runs AFTER the irreversible-but-free wizard
-    steps (claim app name, push secrets) and BEFORE
-    ``_step_deploy``, which kicks off the docker build, volume
-    create, and machine launch chain that actually spends money.
-    The ``fly_app_name`` state is persisted up front so that an
-    operator who declines the deploy and later runs
-    ``parbaked deploy`` lands on the same fly app — no re-rolling
-    the random suffix.
+    Sequence on a fresh project:
+
+      1. ``Create fly app '<name>'? [y/N]`` (#932) — fires BEFORE
+         any flyctl side-effect. Decline exits cleanly (status 0)
+         with no fly app claimed, no secrets pushed, no state cached.
+      2. ``fly apps create`` (billable claim).
+      3. ``fly secrets import`` (pushes the parbaked secrets the
+         prod-safety gate requires).
+      4. ``Deploy to fly.io now? [y/N]`` (#490) — fires BEFORE the
+         spend-money step. Decline exits cleanly (status 0); the
+         already-claimed fly app + secrets stay in place so the
+         operator can resume with ``parbaked deploy``.
+      5. ``fly deploy`` (docker build → volume create → machine
+         launch chain).
+
+    The ``fly_app_name`` state is persisted between steps 2 and 3 so
+    that an operator who declines step 4 (or is killed during step 3)
+    and later runs ``parbaked deploy`` lands on the same fly app —
+    no re-rolling the random suffix, no orphan app on the user's
+    account.
     """
     info("Setting up your first fly.io deploy…")
     info("")
     _step_install_flyctl()
     _step_login()
-    _step_launch(app_name)
+    # #932: ``_step_launch`` now gates ``fly apps create`` behind its
+    # own y/N confirm. ``yes`` skips the prompt the same way it skips
+    # the existing deploy-confirm — same non-interactive escape hatch
+    # for CI / ``parbaked new --deploy`` / agent automations.
+    _step_launch(app_name, yes=yes)
 
     # Persist ``fly_app_name`` IMMEDIATELY after ``fly apps create``
     # succeeds — BEFORE any subsequent step (push_secrets, deploy)
