@@ -101,11 +101,11 @@ def test_logout_revocation_survives_process_restart(tmp_path: Path) -> None:
 
     # --- instance #2: same DB, fresh process simulation --------------
     client2, _pb2 = _build_app(tmp_path)
-    # Replay the captured cookie. Scope must match what the admin
-    # router sets (path=/auth/admin), otherwise the test client won't
+    # Replay the captured cookie. Scope mirrors what the admin router
+    # sets (#897 widened to path=/), otherwise the test client won't
     # send the cookie on the GET below.
     client2.cookies.set(
-        "parbaked_admin_session", captured_jwt, path="/auth/admin"
+        "parbaked_admin_session", captured_jwt, path="/"
     )
 
     replay = client2.get("/auth/admin", follow_redirects=False)

@@ -23,9 +23,10 @@ import json as _json
 import sys as _sys
 
 import typer
+from pydantic import ValidationError
 from rich.markup import escape as _rich_escape
 from rich.table import Table
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import InvalidRequestError, OperationalError
 from sqlmodel import select
 
 from parbaked.cli._console import console, error, info
@@ -63,6 +64,58 @@ jobs_app = typer.Typer(
 _VALID_STATUS_FILTERS = frozenset({
     "pending", "running", "done", "failed", "cancelled",
 })
+
+
+# Family of exceptions that can fire when SQLAlchemy materialises a
+# ``_parbaked_jobs`` row whose on-disk data was corrupted off the
+# normal in-band write path (a raw-sqlite ``INSERT`` / hand-edit).
+# Per [[feedback-structural-over-spot-fix]] — collapse the whole
+# row-deserialisation-failure family at one catch site rather than
+# spot-fixing each shape (#896).
+#
+# Concretely (verified empirically on a3 wheel under
+# pydantic 2.13 / sqlalchemy 2.0):
+#
+# - ``ValueError`` — bad ISO timestamp in ``enqueued_at`` /
+#   ``started_at`` / ``completed_at`` / ``run_after`` leaks from
+#   SQLAlchemy's ``str_to_datetime`` cyextension processor. This is
+#   the headline shape from TESTER's C5 reproducer; the issue text
+#   calls it ``pydantic.ValidationError`` but the actual leak is
+#   built-in ``ValueError`` (sqlalchemy raises before pydantic gets
+#   a turn).
+# - ``ValidationError`` — pydantic v2 type-validation failure on
+#   field shapes the sqlalchemy decoder lets through (e.g. an
+#   integer where a string is expected for ``function_ref``). Held
+#   defensively in case a future SQLAlchemy version starts routing
+#   row materialisation through ``model_validate``.
+# - ``InvalidRequestError`` — sqlalchemy session decoder leak on
+#   oversized / pathological string columns (TESTER's C6 shape).
+# - ``OperationalError`` — the existing "no such table" case kept
+#   first so its specific recovery hint still fires; everything
+#   else falls into the generic corruption envelope.
+_CORRUPT_ROW_EXC = (ValueError, ValidationError, InvalidRequestError)
+
+
+def _corrupt_row_error(exc: Exception) -> str:
+    """Build the friendly envelope string for a row-corruption failure.
+
+    Shared across ``jobs list`` / ``retry`` / ``cancel`` / ``purge`` so
+    every CLI surface emits the same recovery wording when a
+    ``_parbaked_jobs`` row's on-disk data doesn't deserialise. The
+    advice (open SQLite directly + inspect / fix) is the only path
+    available — parbaked can't auto-repair a hand-edited row.
+
+    Mirrors the :class:`MigrationStateCorrupt` discipline from
+    ``_current_version`` (#807 / #850 / a31 #12) — same family of
+    corruption-envelope hardening, just at the jobs surface.
+    """
+    return (
+        "_parbaked_jobs row failed to deserialise — likely off-band "
+        "row corruption (hand-edited DB or raw SQL write). Open the "
+        "DB directly to inspect: `sqlite3 parbaked.db \"SELECT * FROM "
+        f"_parbaked_jobs\"`. Underlying error: {type(exc).__name__}: "
+        f"{exc}"
+    )
 
 
 @jobs_app.command("list")
@@ -143,6 +196,24 @@ def list_jobs(
             )
             raise typer.Exit(1) from exc
         raise
+    except _CORRUPT_ROW_EXC as exc:
+        # #896 — off-band row corruption (raw-sqlite tampering of
+        # ``_parbaked_jobs``) used to leak the underlying ``ValueError``
+        # / ``ValidationError`` / ``InvalidRequestError`` traceback to
+        # stderr. Surface the same friendly-envelope shape the
+        # ``no such table`` branch above uses. Same family as #12 /
+        # a31's ``_current_version`` widening — collapse the whole
+        # row-deserialisation-failure family at one catch site rather
+        # than spot-fixing each corruption shape.
+        msg = _corrupt_row_error(exc)
+        if as_json:
+            print(
+                _json.dumps({"ok": False, "error": msg}),
+                file=_sys.stderr,
+            )
+            raise typer.Exit(1) from exc
+        error(msg)
+        raise typer.Exit(1) from exc
 
     if as_json:
         # Mirror ``tool_jobs_list``'s envelope exactly. Use plain
@@ -280,11 +351,24 @@ def retry_job(
             _emit_envelope(envelope, as_json=as_json)
             return
         raise
-    except (OverflowError, ValueError):
+    except OverflowError:
         # #718: an out-of-range id (huge int) overflows SQLite's INTEGER
         # binding. Surface the standard envelope instead of leaking the
-        # raw traceback. Same family as #662 / #643.
+        # raw traceback. Same family as #662 / #643. Split out of the
+        # ``(OverflowError, ValueError)`` tuple in #896 so the ValueError
+        # branch can route through the row-corruption envelope below
+        # (the two cases now diverge: id-out-of-range vs row-deserialise-
+        # failure).
         envelope = {"ok": False, "error": f"job id {id} is out of range"}
+        _emit_envelope(envelope, as_json=as_json)
+        return
+    except _CORRUPT_ROW_EXC as exc:
+        # #896 — off-band corruption of the ``_parbaked_jobs`` row this
+        # retry would touch (raw-sqlite tampering) used to leak a
+        # ``ValueError`` / ``ValidationError`` / ``InvalidRequestError``
+        # traceback from ``session.get(JobRecord, id)``'s row decoder.
+        # Same family-collapse as the ``list`` site above (#896).
+        envelope = {"ok": False, "error": _corrupt_row_error(exc)}
         _emit_envelope(envelope, as_json=as_json)
         return
     if not envelope.get("ok", False):
@@ -330,10 +414,19 @@ def cancel_job(
             _emit_envelope(envelope, as_json=as_json)
             return
         raise
-    except (OverflowError, ValueError):
+    except OverflowError:
         # #718: huge-int id overflows SQLite INTEGER binding. Same
-        # envelope-discipline family as #662 / #643.
+        # envelope-discipline family as #662 / #643. Split out of the
+        # ``(OverflowError, ValueError)`` tuple in #896 — see ``retry``
+        # above for the reasoning.
         envelope = {"ok": False, "error": f"job id {id} is out of range"}
+        _emit_envelope(envelope, as_json=as_json)
+        return
+    except _CORRUPT_ROW_EXC as exc:
+        # #896 — off-band corruption of the ``_parbaked_jobs`` row this
+        # cancel would touch leaked a raw row-decoder traceback. Route
+        # through the shared row-corruption envelope.
+        envelope = {"ok": False, "error": _corrupt_row_error(exc)}
         _emit_envelope(envelope, as_json=as_json)
         return
     _emit_envelope(
@@ -423,11 +516,21 @@ def purge_jobs(
             _emit_envelope(envelope, as_json=as_json)
             return
         raise
-    except (OverflowError, ValueError):
+    except OverflowError:
         # #718: huge ``--older-than`` overflows ``timedelta(seconds=...)``
         # inside ``purge_jobs``. Surface the envelope instead of the
-        # raw traceback. Same family as #662 / #643.
+        # raw traceback. Same family as #662 / #643. Split out of the
+        # ``(OverflowError, ValueError)`` tuple in #896 — see ``retry``
+        # above for the reasoning.
         envelope = {"ok": False, "error": "--older-than is out of range"}
+        _emit_envelope(envelope, as_json=as_json)
+        return
+    except _CORRUPT_ROW_EXC as exc:
+        # #896 — ``purge_jobs`` materialises the selected rows (so the
+        # ``delete(row)`` loop has IDs to drop) and any one of them
+        # could trip the same row-deserialisation family. Route through
+        # the shared envelope.
+        envelope = {"ok": False, "error": _corrupt_row_error(exc)}
         _emit_envelope(envelope, as_json=as_json)
         return
     _emit_envelope(

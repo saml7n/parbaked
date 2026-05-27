@@ -683,6 +683,110 @@ def test_users_issue_reset_json_stdout_is_pure_json(project_dir: Path) -> None:
     assert "/auth/reset/" in payload["url"]
 
 
+# -------------------- #927 no-traceback-on-email-failure --------------------
+#
+# Pre-fix: ``parbaked users approve <email> --json`` against a deployment
+# whose Resend key had rotated dumped a ~35-line Python traceback to
+# stderr (``logger.exception`` inside ``safe_send``). The stdout envelope
+# was clean, but agent tooling watching stderr for "real" errors saw
+# noise on the happy path. Fix demotes the log call to
+# ``logger.warning("Email send failed: %s", exc)`` — terse, no
+# ``exc_info``, no stack frames rendered. Same ``--json`` discipline
+# regression family as #514 / #515 / #555 / #627 / #662 / #643.
+
+
+def _failing_resend_transport_factory():
+    """Return a Resend-like transport whose ``send`` raises a 401-shaped
+    exception. Mirrors what ``ResendEmail.send`` does on a 4xx response —
+    ``RuntimeError`` with a status-coded message — so the test catches the
+    same code path real operators hit."""
+
+    class _Failing401Transport:
+        def send(self, message) -> None:
+            raise RuntimeError(
+                "Resend API returned 401: invalid_api_key — "
+                "API key is missing or invalid"
+            )
+
+    return _Failing401Transport()
+
+
+def test_users_approve_json_no_traceback_when_email_fails(
+    project_dir: Path, monkeypatch, caplog
+) -> None:
+    """#927: when the email transport raises (Resend 401, rotated key,
+    sandbox restriction), ``parbaked users approve <email> --json`` must:
+
+      1. Exit 0 — the DB row still flipped to active; email is a
+         best-effort side-effect (``safe_send`` swallows by design).
+      2. Emit the clean ``{ok:true,...}`` envelope on stdout (parse-able
+         by ``jq``).
+      3. NOT dump a Python traceback to stderr — the failure is logged
+         at WARNING level as one line, no ``exc_info``.
+
+    Pre-fix the ``logger.exception`` call inside ``safe_send`` emitted
+    ~35 lines of stack frames on every email-send failure, polluting
+    the operator's stderr / their agent-tooling stderr-watcher.
+    """
+    import logging as _logging
+
+    # Force every CLI-side email-transport construction to return a
+    # transport that raises a Resend-401-shaped RuntimeError. Patch in
+    # both ``cli.users`` (where the import lands) and ``cli._db`` (the
+    # symbol's definition site) so neither path escapes the override.
+    failing = _failing_resend_transport_factory()
+    monkeypatch.setattr(
+        "parbaked.cli.users.make_email_transport", lambda _cfg: failing
+    )
+
+    # Run with a split stdout/stderr so we can assert the streams
+    # separately — see ``test_users_show_outside_project_json_envelope``
+    # for the same idiom.
+    try:
+        split_runner = CliRunner(mix_stderr=False)
+    except TypeError:
+        split_runner = CliRunner()
+
+    with caplog.at_level(_logging.WARNING, logger="parbaked.auth"):
+        result = split_runner.invoke(
+            cli_app, ["users", "approve", "alice@example.com", "--json"]
+        )
+
+    # (1) Exit 0 — the DB transition still committed.
+    assert result.exit_code == 0, (result.stdout, result.stderr)
+
+    # (2) stdout is pure JSON envelope.
+    payload = json.loads(result.stdout.strip())
+    assert payload == {
+        "ok": True,
+        "email": "alice@example.com",
+        "status": "active",
+        "changed": True,
+    }
+
+    # (3) No traceback on stderr. The ``Traceback (most recent call last):``
+    # banner is the load-bearing marker — its absence is what differentiates
+    # the post-#927 terse warning from the pre-#927 ``logger.exception``.
+    assert "Traceback" not in result.stderr, (
+        f"stderr should not contain a Python traceback under --json on an "
+        f"email-send failure (#927); got stderr={result.stderr!r}"
+    )
+
+    # And the failure IS logged (we don't want a silent swallow either) —
+    # one-line warning, no ``exc_info`` attached.
+    matching = [
+        r for r in caplog.records
+        if r.name.startswith("parbaked.auth") and "Email send failed" in r.message
+    ]
+    assert matching, [(r.name, r.message) for r in caplog.records]
+    rec = matching[0]
+    assert rec.levelno == _logging.WARNING
+    assert rec.exc_info is None
+    # Operator must still be able to tell which transport failure
+    # occurred — keep the exception detail in the message.
+    assert "401" in rec.message
+
+
 # -------------------- #662 missing-secret envelope discipline --------------------
 #
 # Pre-fix: `parbaked users issue-reset <id> --json` with no JWT /
@@ -3518,6 +3622,139 @@ def test_jobs_huge_int_plain_output_no_traceback(
     assert result.exit_code == 1, result.output
     assert "Traceback" not in result.output, result.output
     assert "OverflowError" not in result.output, result.output
+
+
+# -------------------- #896: row-deserialisation corruption envelope --------------------
+#
+# Pre-fix, raw-sqlite tampering of ``_parbaked_jobs`` (off the in-band
+# write path — what a hand-edit or recovery script would do) leaked the
+# underlying ``ValueError`` / ``ValidationError`` / ``InvalidRequestError``
+# traceback from SQLAlchemy's row decoder out to stderr. Now every
+# ``parbaked jobs <verb>`` surface routes the failure through the
+# shared friendly-envelope helper. Same family as #12 / a31's
+# ``_current_version`` widening; same family-collapse discipline as
+# the OperationalError "no such table" path.
+#
+# C5 (timestamp corruption) is the headline reproducer from TESTER's
+# Phase 2F sweep on v1.4.1a3. C6/C7/C8 are companion shapes the issue
+# named explicitly; empirically only C5 currently leaks under the a3
+# row-decoder behaviour (the others are silently accepted by sqlite
+# type-affinity), but the catch widening covers them defensively in
+# case a future sqlalchemy/pydantic version starts validating those
+# columns on row materialisation.
+
+
+def _seed_corrupt_job(project_dir: Path, sql: str, params: tuple = ()) -> None:
+    """Helper: directly INSERT a corrupt row via raw sqlite3, bypassing
+    SQLModel's validation. Mirrors the TESTER C5/C6/C7/C8 reproducer
+    shape — the same trick a hand-edited DB would represent."""
+    import sqlite3
+
+    con = sqlite3.connect(str(project_dir / "parbaked.db"))
+    con.execute(sql, params)
+    con.commit()
+    con.close()
+
+
+def test_jobs_list_corrupt_timestamp_friendly_envelope(project_dir: Path) -> None:
+    """#896 C5: a garbage ``enqueued_at`` value used to leak a raw
+    ``ValueError: Invalid isoformat string`` traceback from
+    sqlalchemy's row decoder. Now: friendly envelope, exit 1, no
+    traceback."""
+    _seed_corrupt_job(
+        project_dir,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.fn', '{}', 'NOT-A-TIMESTAMP', 0, 'pending')",
+    )
+    result = runner.invoke(cli_app, ["jobs", "list"])
+    assert result.exit_code == 1, result.output
+    assert "Traceback" not in result.output, result.output
+    assert "failed to deserialise" in result.output
+    # The recovery hint names the right command shape so an operator
+    # has a path forward.
+    assert "sqlite3" in result.output
+
+
+def test_jobs_list_json_corrupt_timestamp_envelope_on_stderr(
+    project_dir: Path,
+) -> None:
+    """#896 C5 + #643 stream-discipline: under --json the error envelope
+    lands on stderr (not stdout), exit 1, pure JSON, no traceback."""
+    _seed_corrupt_job(
+        project_dir,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.fn', '{}', 'BAD', 0, 'pending')",
+    )
+    split_runner = _split_runner()
+    result = split_runner.invoke(cli_app, ["jobs", "list", "--json"])
+    assert result.exit_code == 1, (result.stdout, result.stderr)
+    assert result.stdout.strip() == "", result.stdout
+    assert "Traceback" not in result.stderr, result.stderr
+    payload = json.loads(result.stderr)
+    assert payload["ok"] is False
+    assert "failed to deserialise" in payload["error"]
+
+
+def test_jobs_retry_corrupt_timestamp_friendly_envelope(project_dir: Path) -> None:
+    """#896 sibling: ``jobs retry`` against a row whose own ``enqueued_at``
+    is corrupt used to leak the same ``ValueError`` traceback from
+    ``session.get(JobRecord, id)``. Now: friendly envelope, exit 1."""
+    _seed_corrupt_job(
+        project_dir,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.fn', '{}', 'BAD', 0, 'failed')",
+    )
+    # Look up the id we just inserted.
+    import sqlite3
+
+    con = sqlite3.connect(str(project_dir / "parbaked.db"))
+    job_id = con.execute("SELECT id FROM _parbaked_jobs").fetchone()[0]
+    con.close()
+    result = runner.invoke(cli_app, ["jobs", "retry", str(job_id)])
+    assert result.exit_code == 1, result.output
+    assert "Traceback" not in result.output, result.output
+    assert "failed to deserialise" in result.output
+
+
+def test_jobs_cancel_corrupt_timestamp_friendly_envelope(project_dir: Path) -> None:
+    """#896 sibling: ``jobs cancel`` mirrors ``jobs retry`` for the
+    row-deserialise leak."""
+    _seed_corrupt_job(
+        project_dir,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.fn', '{}', 'BAD', 0, 'pending')",
+    )
+    import sqlite3
+
+    con = sqlite3.connect(str(project_dir / "parbaked.db"))
+    job_id = con.execute("SELECT id FROM _parbaked_jobs").fetchone()[0]
+    con.close()
+    result = runner.invoke(cli_app, ["jobs", "cancel", str(job_id)])
+    assert result.exit_code == 1, result.output
+    assert "Traceback" not in result.output, result.output
+    assert "failed to deserialise" in result.output
+
+
+def test_jobs_purge_corrupt_timestamp_friendly_envelope(project_dir: Path) -> None:
+    """#896 sibling: ``jobs purge`` materialises every candidate row
+    before deleting it; a corrupt row in that result set used to leak
+    the same ``ValueError`` traceback. Now: friendly envelope, exit 1."""
+    # Row needs to look eligible for purge (status in done/failed,
+    # completed_at older than cutoff) so it gets into the SELECT.
+    _seed_corrupt_job(
+        project_dir,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status, completed_at) "
+        "VALUES ('m.fn', '{}', 'BAD', 0, 'done', '2020-01-01T00:00:00+00:00')",
+    )
+    result = runner.invoke(cli_app, ["jobs", "purge", "--older-than", "1d"])
+    assert result.exit_code == 1, result.output
+    assert "Traceback" not in result.output, result.output
+    assert "failed to deserialise" in result.output
 
 
 # -------------------- eject --json (#551) --------------------

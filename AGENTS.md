@@ -59,9 +59,16 @@ That mounts at `/profile/`. The path-to-prefix rule: `routes/api/users.py` → `
 
 ```python
 # routes/contact.py — @ratelimit("5/minute") on a custom route
+from fastapi import APIRouter, Request
+from parbaked import ratelimit
+
+router = APIRouter()
+
 @router.post("/")
 @ratelimit("5/minute")  # 5 requests/minute per IP; the 6th in the window returns 429
-def submit(body: ContactRequest):
+def submit(request: Request, body: ContactRequest):
+    # ``request: Request`` is required — slowapi reads the bucket key
+    # off the request. Without it the decorator raises at request time.
     return {"ok": True}
 ```
 
@@ -461,7 +468,7 @@ def on_delete(user):
         session.commit()
 ```
 
-`POST /auth/me/email` mints a verify link bound to (user_id, new_email, password_hash fingerprint) and **emails it to the new address** — GDPR-correct flow: prove you can read the destination inbox before parbaked moves the account onto it. The current email is unchanged until the user clicks through. Clicking the verify link swaps the email, revokes outstanding JWTs, and sends a courtesy "your email was changed" notice to the old address.
+`POST /auth/me/email` mints a verify link bound to (user_id, new_email, password_hash fingerprint) and **emails it to the new address** — GDPR-correct flow: prove you can read the destination inbox before parbaked moves the account onto it. The current email is unchanged until the user clicks through. Clicking the verify link swaps the email, revokes outstanding JWTs, and sends a courtesy "your email was changed" notice to **both** the old and the new address (#906 — defense-in-depth so a recently-changed account is also signalled at the NEW inbox if it's attacked again).
 
 ## Single-instance contract
 
@@ -600,7 +607,7 @@ Every transactional email parbaked sends — the renderer that builds it (`src/p
 | `password_reset` | `POST /auth/forgot-password` — user requests a reset link, OR admin issues one via `users issue-reset` / `tool_users_issue_reset` / `POST /admin/api/users/{email}/reset-password` | The user |
 | `admin_signin` | `POST /auth/admin/login` in email-mode (admin email entered into the dashboard form), or `parbaked admin signin` / `tool_admin_signin` break-glass | `PARBAKED_ADMIN_EMAIL` |
 | `email_change_verify` | `POST /auth/me/email` — user requests an email change (GDPR Article 16, #275) | The **new** address (proof of inbox control before the swap) |
-| `email_changed_notice` | `GET /auth/me/email/verify/{token}` — user clicks through and the swap commits | The **old** address (courtesy / breach-detection signal) |
+| `email_changed_notice` | `GET /auth/me/email/verify/{token}` — user clicks through and the swap commits | **Both** the old and the new address (courtesy / breach-detection signal — #906 widened from old-only so the symmetric attack scenario is also caught) |
 
 All eight are rendered by `parbaked.email.templates`. Override copy or HTML wholesale by building a `Templates(...)` instance with your own callable and passing it to `create_app(templates=...)`. Override just the subject line via `[email.subjects]` below.
 

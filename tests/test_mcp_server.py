@@ -547,6 +547,34 @@ def test_add_route_then_autoloader_mounts_without_crashing(tmp_path: Path) -> No
     ), [getattr(r, "path", None) for r in app.routes]
 
 
+# -------------------- add_route (#924: broken-toml gate) --------------------
+
+
+def test_add_route_surfaces_broken_toml_and_skips_write(tmp_path: Path) -> None:
+    """#924: ``tool_add_route('/foo')`` against a malformed
+    ``parbaked.toml`` must surface the standard parse-error envelope
+    AND leave the filesystem untouched. Pre-fix, the tool silently
+    bypassed the broken-toml gate (returned ``ok: True``, wrote
+    ``routes/foo.py``) while every other MCP tool — ``tool_status``,
+    ``tool_users_list``, ``tool_jobs_list``, ``tool_admin_bearer``,
+    ``tool_email_setup_status`` — correctly surfaced "Failed to parse
+    parbaked.toml: TOMLDecodeError...". Agents driving a broken
+    project would happily layer routes on top of a config that won't
+    boot. The fix wires :func:`parbaked.mcp._shared.load_config` (and
+    the ``@with_config_error_envelope`` translator) into the tool so
+    the broken-toml gate is byte-identical across the MCP surface."""
+    (tmp_path / "parbaked.toml").write_text("this is = not [ valid toml ]]] }}}")
+    result = mcp.tool_add_route("/foo")
+    assert result["ok"] is False
+    # Same wording as the other broken-toml surfaces (#335).
+    assert "parbaked.toml" in result["error"]
+    assert "TOMLDecodeError" in result["error"]
+    # No route file written — the write-then-fail UX the gate prevents.
+    assert not (tmp_path / "routes").exists() or not any(
+        (tmp_path / "routes").iterdir()
+    )
+
+
 # -------------------- add_route (#151: path traversal) --------------------
 
 
@@ -583,6 +611,16 @@ def test_add_route_rejects_dotdot_anywhere_in_path(tmp_path: Path) -> None:
         "/admin/api",
         "/admin/api/users",
         "/health",
+        # #898: ``/healthz`` is the k8s-idiomatic alias mounted by the
+        # parbaked kernel since v1.4.0 (4B-LOW1, a31 LOWs). Pre-fix the
+        # MCP tool's hardcoded ``_RESERVED_EXACT`` literal listed only
+        # ``/health``, so ``tool_add_route("/healthz")`` wrote the file
+        # and the next ``parbaked dev`` boot crashed on the runtime
+        # collision check — the exact write-then-fail UX the tool's
+        # docstring says it prevents. Now driven by
+        # ``get_kernel_exact_paths()`` so any future k8s alias the
+        # kernel adds inherits the rejection automatically.
+        "/healthz",
         "/docs",
         "/redoc",
         "/openapi.json",
@@ -634,6 +672,11 @@ def test_add_route_valid_path_still_accepted(tmp_path: Path) -> None:
         "/docs/",
         "/redoc/",
         "/health/",
+        # #898: ``/healthz/`` trailing-slash variant of the k8s alias.
+        # Same normalisation pin as ``/docs/`` etc. — the
+        # ``/`` + ``/``-joined-parts normaliser collapses to
+        # ``/healthz`` and the reservation check trips on the helper.
+        "/healthz/",
         "/auth/",
         "/admin/api/",
         "/openapi.json/",
@@ -667,6 +710,15 @@ def test_add_route_rejects_reserved_paths_with_trailing_slash(
         "/Auth/login",
         "/Health",
         "/HEALTH",
+        # #898: ``/healthz`` k8s-alias case variants — same casefold
+        # rule that closed the ``/Auth`` / ``/Health`` gap applies to
+        # the new alias too. ``get_kernel_exact_paths()`` returns
+        # lowercase ASCII paths, and the tool casefolds the candidate
+        # before the membership check, so capitalisation flips can't
+        # bypass the reservation.
+        "/Healthz",
+        "/HEALTHZ",
+        "/HealthZ",
         "/Admin/api",
         "/Admin/api/users",
         "/ADMIN/api/users",
@@ -719,6 +771,11 @@ def test_add_route_allows_lookalike_consumer_paths(tmp_path: Path) -> None:
     for legitimate in (
         "/authentic",
         "/healthy",
+        # #898: ``/healthz`` is reserved but lookalike leaves that
+        # merely share a letter prefix must still pass. Pins the
+        # boundary precision around the new k8s alias.
+        "/healthier",
+        "/healthcheck",
         "/administrators",
         "/docsite",
         # #789: consumer /admin/* HTML namespace (non-api) is now allowed.
@@ -1060,6 +1117,132 @@ def test_add_model_genuinely_invalid_identifier_still_returns_case_error(
     result = mcp.tool_add_model("123foo", {"x": "str"})
     assert result["ok"] is False
     assert "must be a valid Python identifier" in result["error"]
+
+
+# -------------------- add_model (#928: framework-symbol reservations) --------
+
+
+@pytest.mark.parametrize(
+    "reserved",
+    sorted(mcp._FRAMEWORK_RESERVED_MODEL_NAMES),
+)
+def test_add_model_rejects_framework_reserved_name(
+    tmp_path: Path, reserved: str
+) -> None:
+    """#928: SQLModel / SQLAlchemy / Pydantic public symbols
+    (``Users``, ``Session``, ``Base``, ``BaseModel``, ``Field``,
+    ``Column``, ``Relationship``, ``SQLModel``) must be rejected at the
+    tool boundary. Pre-fix, ``tool_add_model('Session', {})`` returned
+    ``ok=True`` and wrote ``class Session(SQLModel, table=True)`` to
+    ``models.py``; the next ``parbaked dev`` boot crashed with
+    ``sqlalchemy.exc.InvalidRequestError: Table 'session' is already
+    defined`` because ``parbaked.queue`` already registered ``Session``
+    in the SQLAlchemy class registry under the same key. Same
+    write-then-fail family as #484 / #507 — closed here on the
+    framework-symbol axis. Tests pin the full set so a future framework
+    name addition can't slip out of the guard unnoticed.
+    """
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model(reserved, {})
+    assert result["ok"] is False
+    assert "reserved" in result["error"].lower()
+    # The rejection envelope must name the colliding framework symbol
+    # so the agent reading the error can pick a non-clashing name.
+    assert reserved in result["error"]
+    # And critically — no models.py was written. A reserved-name
+    # rejection that nevertheless dropped the class to disk would
+    # defeat the point (mirrors the #484 acceptance criterion).
+    assert not (tmp_path / "models.py").exists()
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "session",
+        "SESSION",
+        "sEsSion",
+        "users",
+        "USERS",
+        "field",
+        "FIELD",
+        "basemodel",
+        "BASEMODEL",
+        "sqlmodel",
+        "SQLMODEL",
+        "column",
+        "relationship",
+        "base",
+    ],
+)
+def test_add_model_rejects_framework_reserved_name_case_insensitive(
+    tmp_path: Path, variant: str
+) -> None:
+    """#928: every case variant of a framework-reserved name collides
+    too. SQLModel lowercases the class name to derive ``__tablename__``,
+    so ``session`` / ``SESSION`` / ``sEsSion`` all resolve to the same
+    table-registry key the framework's ``Session`` already owns. Same
+    case-insensitive discipline as the #484 parbaked-owned guard
+    applied to the framework-symbol axis.
+
+    An agent capitalizing or mis-casing the name (a plausible vibe-
+    coding move when emphasizing an entity) must get the reservation
+    rejection on iteration #1 — burning a second round-trip on a
+    case-fix that wouldn't help anyway is the exact #507 trap.
+    """
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model(variant, {})
+    assert result["ok"] is False
+    assert "reserved" in result["error"].lower()
+    # Must not fall into the case validator's "must start with
+    # uppercase" branch — that wording would mislead the agent into a
+    # doomed titlecasing retry (the #507 lesson, applied here).
+    assert "must be a valid Python identifier" not in result["error"]
+    assert not (tmp_path / "models.py").exists()
+
+
+def test_add_model_framework_reservation_error_names_the_collision(
+    tmp_path: Path,
+) -> None:
+    """The framework-reservation error message must explicitly call out
+    the SQLModel / SQLAlchemy / Pydantic origin of the collision — not
+    just borrow the parbaked-owned-class wording. An agent reading
+    "clashes with parbaked-owned SQLModel 'Session'" would go hunting
+    for a kernel-owned ``Session`` table that doesn't exist; the
+    distinct wording points them at the framework name to avoid.
+    """
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Session", {})
+    assert result["ok"] is False
+    # Names the framework family explicitly.
+    assert "SQLModel" in result["error"] or "SQLAlchemy" in result["error"]
+    # And does NOT claim parbaked ownership of the colliding name,
+    # which would be inaccurate for framework symbols.
+    assert "parbaked-owned" not in result["error"]
+
+
+def test_add_model_session_does_not_write_models_py(tmp_path: Path) -> None:
+    """#928 headline reproducer pin. ``tool_add_model('Session',
+    fields={})`` must reject with a descriptive error naming the
+    SQLModel collision AND must not write ``models.py``. The original
+    Phase 2C finding was that the tool returned ``ok=True`` and the
+    next boot crashed; this is the regression pin that flips that
+    contract.
+    """
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Session", fields={})
+    assert result["ok"] is False
+    # Descriptive error naming the SQLModel collision.
+    assert "Session" in result["error"]
+    assert "reserved" in result["error"].lower()
+    # Framework-family wording (SQLModel/SQLAlchemy/Pydantic) so an
+    # agent doesn't mistake this for a parbaked-owned-class clash.
+    assert (
+        "SQLModel" in result["error"]
+        or "SQLAlchemy" in result["error"]
+        or "Pydantic" in result["error"]
+    )
+    # No write happened — the whole point of the guard.
+    assert not (tmp_path / "models.py").exists()
 
 
 def test_add_model_still_accepts_non_reserved_names(tmp_path: Path) -> None:
@@ -1708,16 +1891,71 @@ def test_add_model_plain_foo_field_still_accepts(tmp_path: Path) -> None:
 # -------------------- add_model (#642: DoS-priority envelope guards) ---------
 
 
-def test_add_model_rejects_none_fields(tmp_path: Path) -> None:
-    """#642: ``fields=None`` previously crashed with raw ``TypeError`` at
-    the first ``fields.items()`` call — the MCP server surfaced the
-    traceback instead of the standard envelope. Pre-check returns
-    ``{ok: False, error: ...}`` so an agent can recover."""
+def test_add_model_default_fields_succeeds(tmp_path: Path) -> None:
+    """#923: ``tool_add_model("Note")`` (no ``fields`` arg, default
+    ``None``) MUST succeed — the signature advertises
+    ``fields: dict[str, str] | None = None`` as a documented default, so
+    an agent's first exploratory call has to land. Pre-#923 the body
+    rejected ``None`` outright (``{ok: False, error: "fields must be a
+    dict, got None"}``), breaking every agent's first add_model call.
+    The fix normalises ``None`` → ``{}``; per_user=True (the default)
+    still gives a valid join-table shape with ``id`` + ``user_id``."""
     (tmp_path / "parbaked.toml").write_text("")
-    result = mcp.tool_add_model("X", fields=None)
+    result = mcp.tool_add_model("Note")
+    assert result["ok"] is True, f"default-fields call failed: {result.get('error')}"
+    assert result["model"] == "Note"
+    assert result["per_user"] is True
+    assert set(result["fields"]) == {"id", "user_id"}
+    # File materialised and imports cleanly — pre-#923 there was no
+    # write at all, so this is the positive control.
+    models_py = Path(result["file"])
+    assert models_py.exists()
+    loaded = _load_models_module(models_py)
+    assert not isinstance(loaded, Exception), (
+        f"models.py failed to import: {loaded!r}\n--- file ---\n{models_py.read_text()}"
+    )
+
+
+def test_add_model_empty_fields_dict_succeeds(tmp_path: Path) -> None:
+    """#923 sibling pin: ``fields={}`` (explicit empty-dict) must
+    succeed identically to the default-arg path. Was already accepted
+    pre-#923 (the None-reject only fired on the implicit default), but
+    the contract is now "default == empty dict" — pin both paths so a
+    future regression on either side fails the suite."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Note", fields={})
+    assert result["ok"] is True, f"empty-dict call failed: {result.get('error')}"
+    assert result["model"] == "Note"
+    assert result["per_user"] is True
+    assert set(result["fields"]) == {"id", "user_id"}
+
+
+def test_add_model_explicit_fields_path_still_works(tmp_path: Path) -> None:
+    """#923 regression-pin: the explicit-fields happy path is unchanged
+    by the None→{} normalisation. The validator chain downstream
+    (#642 type-guard, #682 non-string-key, #524 annotation allow-list)
+    keeps its "``fields`` is a dict" invariant via the upfront
+    normalisation, so a real fields dict still threads through."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Note", fields={"body": "str"})
+    assert result["ok"] is True, f"explicit-fields call failed: {result.get('error')}"
+    assert result["model"] == "Note"
+    assert "body" in result["fields"]
+    body = Path(result["file"]).read_text()
+    assert "body: str" in body
+
+
+def test_add_model_rejects_non_dict_non_none_fields(tmp_path: Path) -> None:
+    """#642 (preserved across #923): non-dict, non-None arguments
+    (``list``, ``str``, ``int``…) still get the standard rejection
+    envelope rather than leaking ``TypeError`` from the first
+    ``.items()`` call. Only the ``None`` case was relaxed in #923;
+    everything else still trips the type-guard."""
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("X", fields=[("a", "str")])  # type: ignore[arg-type]
     assert result["ok"] is False
     assert "dict" in result["error"]
-    assert "None" in result["error"]
+    assert "list" in result["error"]
     # No partial-write side-effect.
     assert not (tmp_path / "models.py").exists()
 
@@ -2160,6 +2398,55 @@ def test_add_model_exact_case_duplicate_still_uses_existing_error(
     assert second["ok"] is False
     assert "already defines" in second["error"]
     assert "Thing" in second["error"]
+
+
+# -------------------- add_model (#924: broken-toml gate) ---------------------
+
+
+def test_add_model_surfaces_broken_toml_fields_dict(tmp_path: Path) -> None:
+    """#924: ``tool_add_model('Note', {...})`` against a malformed
+    ``parbaked.toml`` must surface the standard parse-error envelope
+    AND leave ``models.py`` untouched. Pre-fix, every entry path
+    (``fields=None`` / ``fields={}`` / ``fields={...}``) silently
+    bypassed the broken-toml gate that every other MCP tool honoured.
+    Fix mirrors the ``tool_add_route`` gate via
+    :func:`parbaked.mcp._shared.load_config` + the
+    ``@with_config_error_envelope`` translator."""
+    (tmp_path / "parbaked.toml").write_text("this is = not [ valid toml ]]] }}}")
+    result = mcp.tool_add_model("Note", {"body": "str"})
+    assert result["ok"] is False
+    assert "parbaked.toml" in result["error"]
+    assert "TOMLDecodeError" in result["error"]
+    # No models.py written — write-then-fail UX the gate prevents.
+    assert not (tmp_path / "models.py").exists()
+
+
+def test_add_model_surfaces_broken_toml_fields_none(tmp_path: Path) -> None:
+    """#924 (``fields=None`` path): pre-fix this path returned the
+    ``fields must be a dict, got None`` envelope without ever parsing
+    parbaked.toml — agents who would have hit the broken-toml gate
+    on every other tool got an unrelated error message here. Post-fix
+    the gate runs FIRST so the operator gets the same parse-error
+    surface regardless of which entry path they took."""
+    (tmp_path / "parbaked.toml").write_text("this is = not [ valid toml ]]] }}}")
+    result = mcp.tool_add_model("Note")  # fields=None default
+    assert result["ok"] is False
+    assert "parbaked.toml" in result["error"]
+    assert "TOMLDecodeError" in result["error"]
+    assert not (tmp_path / "models.py").exists()
+
+
+def test_add_model_surfaces_broken_toml_empty_fields(tmp_path: Path) -> None:
+    """#924 (``fields={}`` path): the per_user template would otherwise
+    append a class with just ``id`` + ``user_id`` (no consumer fields)
+    against a broken-config project. Post-fix the gate fires first
+    and ``models.py`` stays untouched."""
+    (tmp_path / "parbaked.toml").write_text("this is = not [ valid toml ]]] }}}")
+    result = mcp.tool_add_model("Note", {})
+    assert result["ok"] is False
+    assert "parbaked.toml" in result["error"]
+    assert "TOMLDecodeError" in result["error"]
+    assert not (tmp_path / "models.py").exists()
 
 
 # -------------------- users_list / users_approve --------------------
@@ -4733,6 +5020,104 @@ def test_tool_jobs_retry_normal_id_still_works(
     assert "out of range" not in result["error"]
 
 
+# -------------- #896: MCP row-deserialisation corruption envelope ----
+#
+# Mirrors the CLI #896 pinning tests on the MCP side. Pre-fix, an
+# off-band corrupt row (raw-sqlite tampering of ``_parbaked_jobs``)
+# leaked a raw ``ValueError`` / ``ValidationError`` /
+# ``InvalidRequestError`` traceback back through FastMCP's
+# ``ToolError`` wrapping. Now every ``tool_jobs_*`` surface routes the
+# failure through the shared :func:`_corrupt_row_envelope` helper.
+# Same family-collapse as the CLI ``_CORRUPT_ROW_EXC`` widening.
+
+
+def _seed_corrupt_mcp_job(tmp_path: Path, sql: str, params: tuple = ()) -> int:
+    """Helper: INSERT a corrupt row into the MCP test project's DB via
+    raw sqlite3, bypassing SQLModel validation. Returns the row id."""
+    import sqlite3
+
+    con = sqlite3.connect(str(tmp_path / "pb.db"))
+    con.execute(sql, params)
+    con.commit()
+    job_id = con.execute("SELECT id FROM _parbaked_jobs").fetchone()[0]
+    con.close()
+    return job_id
+
+
+def test_tool_jobs_list_corrupt_row_returns_friendly_envelope(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """#896 C5 (MCP): bad ``enqueued_at`` used to leak ``ValueError``
+    back through FastMCP. Now: friendly envelope, no traceback."""
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    _seed_corrupt_mcp_job(
+        tmp_path,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.fn', '{}', 'NOT-A-TIMESTAMP', 0, 'pending')",
+    )
+    result = mcp.tool_jobs_list()
+    assert result["ok"] is False
+    assert "failed to deserialise" in result["error"]
+    # Recovery hint names the right command shape.
+    assert "sqlite3" in result["error"]
+
+
+def test_tool_jobs_retry_corrupt_row_returns_friendly_envelope(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """#896 sibling (MCP): ``tool_jobs_retry`` against a corrupt row
+    used to leak ``ValueError`` from ``session.get(JobRecord, id)``."""
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    job_id = _seed_corrupt_mcp_job(
+        tmp_path,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.fn', '{}', 'BAD', 0, 'failed')",
+    )
+    result = mcp.tool_jobs_retry(job_id)
+    assert result["ok"] is False
+    assert "failed to deserialise" in result["error"]
+
+
+def test_tool_jobs_cancel_corrupt_row_returns_friendly_envelope(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """#896 sibling (MCP): ``tool_jobs_cancel`` mirrors ``tool_jobs_retry``."""
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    job_id = _seed_corrupt_mcp_job(
+        tmp_path,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.fn', '{}', 'BAD', 0, 'pending')",
+    )
+    result = mcp.tool_jobs_cancel(job_id)
+    assert result["ok"] is False
+    assert "failed to deserialise" in result["error"]
+
+
+def test_tool_jobs_purge_corrupt_row_returns_friendly_envelope(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """#896 sibling (MCP): ``tool_jobs_purge`` materialises the candidate
+    rows before deleting them; a corrupt row in that set used to leak
+    ``ValueError`` mid-sweep."""
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    _seed_corrupt_mcp_job(
+        tmp_path,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status, completed_at) "
+        "VALUES ('m.fn', '{}', 'BAD', 0, 'done', '2020-01-01T00:00:00+00:00')",
+    )
+    result = mcp.tool_jobs_purge(older_than="1d")
+    assert result["ok"] is False
+    assert "failed to deserialise" in result["error"]
+
+
 # -------------- #682 / #683: envelope-discipline follow-ups (#661 family) ----
 #
 # Two carry-overs the #661 sweep missed: ``tool_add_model`` only typeguarded
@@ -5453,3 +5838,124 @@ def test_mcp_tool_normal_env_still_works(tmp_path: Path) -> None:
     assert "ok" in result
     # And specifically not the #746 error shape — the env is clean.
     assert "PARBAKED_ENV" not in result.get("error", "")
+
+
+# -------------------- #899: Strict[int] on bool-guard-relevant params --------------------
+#
+# #601 added Python-level isinstance(x, bool) guards to ``tool_dev.port``
+# and ``tool_admin_bearer.ttl_hours``; #676 did the same for
+# ``tool_jobs_retry.id`` / ``tool_jobs_cancel.id``. Those guards fire on
+# DIRECT Python calls (``mcp.tool_dev(port=True)``) but were SHADOWED at
+# the MCP protocol surface: FastMCP wraps every tool in a pydantic
+# ``validate_call`` model derived from the param annotations, and plain
+# ``int`` lets pydantic coerce ``True`` → ``1`` BEFORE the function body
+# runs — so an MCP client sending ``{"port": true}`` got a dev server on
+# port 1 (not a structured rejection).
+#
+# Fix: annotate each bool-guard-relevant param as
+# ``Annotated[int, Field(strict=True)]`` so the MCP-side pydantic model
+# rejects ``bool`` (and ``float``) at the boundary. ``ValidationError``
+# is wrapped as ``ToolError`` by FastMCP — the standard MCP wire-protocol
+# error response. Pin behaviour by driving the tool through FastMCP's
+# tool manager (the same code path the stdio transport uses).
+
+
+_BOOL_GUARD_PARAMS = [
+    # (tool_name, kwarg_name)
+    ("dev", "port"),
+    ("admin_bearer", "ttl_hours"),
+    ("jobs_retry", "id"),
+    ("jobs_cancel", "id"),
+]
+
+
+@pytest.mark.parametrize(
+    "tool_name,kwarg_name",
+    _BOOL_GUARD_PARAMS,
+    ids=[f"{t}.{k}" for (t, k) in _BOOL_GUARD_PARAMS],
+)
+def test_mcp_strict_int_rejects_bool_at_protocol_boundary(
+    tool_name: str, kwarg_name: str, tmp_path: Path, monkeypatch
+) -> None:
+    """#899: every MCP tool int param targeted by the #601/#676 bool-guards
+    must REJECT ``True`` at the pydantic boundary instead of letting
+    FastMCP coerce ``True`` → ``1`` past the guard.
+
+    Pre-fix repro: an agent sending ``{"port": true}`` over the MCP wire
+    silently started a dev server on port 1. Post-fix: the pydantic
+    model raises ``ValidationError`` (wrapped as ``ToolError`` by
+    FastMCP) before the function body runs.
+    """
+    import asyncio
+
+    from mcp.server.fastmcp.exceptions import ToolError
+
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+    # Belt-and-braces: if anything slipped past the strict-int guard,
+    # don't let it actually spawn uvicorn / bind a port.
+    monkeypatch.setattr(mcp, "_port_in_use", lambda _p: False)
+    monkeypatch.setattr(mcp, "_port_bindable", lambda _p: True)
+
+    server = mcp.build_server()
+    tool = server._tool_manager._tools[tool_name]
+
+    with pytest.raises(ToolError) as exc:
+        asyncio.run(tool.run({kwarg_name: True}))
+
+    # The pydantic int_type error is part of the FastMCP wrapper's
+    # message — pin the bits that anchor the diagnosis.
+    msg = str(exc.value)
+    assert kwarg_name in msg
+    assert "int" in msg.lower()
+    # Pydantic's strict-int message contains either "int_type" or
+    # "valid integer" — accept either; we don't own the wording.
+    assert ("int_type" in msg) or ("valid integer" in msg)
+
+
+@pytest.mark.parametrize(
+    "tool_name,kwarg_name,value",
+    [
+        ("dev", "port", 8080),
+        ("admin_bearer", "ttl_hours", 24),
+        ("jobs_retry", "id", 1),
+        ("jobs_cancel", "id", 1),
+    ],
+    ids=["dev.port", "admin_bearer.ttl_hours", "jobs_retry.id", "jobs_cancel.id"],
+)
+def test_mcp_strict_int_still_accepts_plain_int(
+    tool_name: str, kwarg_name: str, value: int, tmp_path: Path, monkeypatch
+) -> None:
+    """#899 sanity: the strict-int guard rejects ``bool`` but leaves
+    plain ``int`` arguments untouched — the happy path must keep working
+    over the MCP transport."""
+    import asyncio
+
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+    monkeypatch.setattr(mcp, "_port_in_use", lambda _p: False)
+    monkeypatch.setattr(mcp, "_port_bindable", lambda _p: True)
+    # Stub Popen for tool_dev so we don't actually fork a uvicorn.
+    import subprocess as _subprocess
+
+    class _FakePopen:
+        pid = 99999
+
+        def __init__(self, *a, **k):
+            pass
+
+    monkeypatch.setattr(_subprocess, "Popen", _FakePopen)
+    monkeypatch.setattr(mcp.subprocess, "Popen", _FakePopen)
+
+    server = mcp.build_server()
+    tool = server._tool_manager._tools[tool_name]
+
+    # The call may still return ok=False for a downstream reason (no
+    # jobs table, etc.) — that's fine. The thing this test pins is that
+    # the strict-int guard didn't reject the int at the boundary.
+    result = asyncio.run(tool.run({kwarg_name: value}))
+    assert isinstance(result, dict)
+    # The guard would have raised ``ToolError`` if it tripped — getting
+    # a dict back means the int passed validation.

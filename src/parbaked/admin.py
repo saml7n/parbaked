@@ -519,6 +519,9 @@ def _render_jobs_dashboard(
     # surface (and SQLModel registration of :class:`JobRecord`) into
     # every parbaked process at import time. Apps that never use the
     # durable queue would otherwise pay this cost for nothing.
+    from pydantic import ValidationError as _PydValidationError
+    from sqlalchemy.exc import InvalidRequestError as _InvalidRequestError
+
     from parbaked.queue import JobRecord
 
     if status_filter not in _JOBS_DASHBOARD_FILTERS:
@@ -545,13 +548,44 @@ def _render_jobs_dashboard(
     total = int(total)
 
     offset = (page - 1) * _JOBS_DASHBOARD_PAGE_SIZE
-    rows = list(
-        session.exec(
-            base_query.order_by(JobRecord.enqueued_at.desc())
-            .limit(_JOBS_DASHBOARD_PAGE_SIZE)
-            .offset(offset)
-        ).all()
-    )
+    # #896 — off-band ``_parbaked_jobs`` row corruption (raw-sqlite
+    # tampering) makes the row-materialisation here raise
+    # ``ValueError`` / ``ValidationError`` / ``InvalidRequestError``.
+    # Pre-fix that bubbled out as a FastAPI 500 (and a stderr stack
+    # trace in dev). Render the friendly "couldn't load jobs" page
+    # instead — same family-collapse as the CLI / MCP ``jobs *``
+    # surfaces. Severity-wise this surface is lower than CLI/MCP
+    # (admin-auth-gated, no traceback in the HTML body), but the
+    # structural-discipline default (Sam 2026-05-24) widens it
+    # alongside the headline fix.
+    try:
+        rows = list(
+            session.exec(
+                base_query.order_by(JobRecord.enqueued_at.desc())
+                .limit(_JOBS_DASHBOARD_PAGE_SIZE)
+                .offset(offset)
+            ).all()
+        )
+    except (ValueError, _PydValidationError, _InvalidRequestError) as exc:
+        body = _JOBS_DASHBOARD_HTML.format(
+            app_name=_esc(config.app_name),
+            summary=_esc(
+                f"{total} job(s) — error loading rows"
+            ),
+            users_href=_esc(prefix, quote=True),
+            jobs_href=_esc(f"{prefix}/jobs", quote=True),
+            filter_chips="",
+            table_html=(
+                '<p class="empty">_parbaked_jobs row failed to '
+                "deserialise — likely off-band row corruption "
+                "(hand-edited DB or raw SQL write). Inspect via "
+                "<code>sqlite3 parbaked.db &quot;SELECT * FROM "
+                "_parbaked_jobs&quot;</code>. Underlying error: "
+                f"{_esc(type(exc).__name__)}: {_esc(str(exc))}</p>"
+            ),
+            pager_html="",
+        )
+        return HTMLResponse(body, status_code=500)
 
     # ---- chips ------------------------------------------------------
     chip_links = []
@@ -735,7 +769,19 @@ def build_admin_router(
             )
 
     def _set_session_cookie(response: Response) -> None:
-        """Mint + plant the admin session cookie. Used by both login paths."""
+        """Mint + plant the admin session cookie. Used by both login paths.
+
+        Path is ``/`` (not ``prefix``) so the cookie is sent on routes the
+        consumer mounts OUTSIDE ``/auth/admin/*`` — exactly the use case
+        the public ``parbaked.require_admin`` dependency (#873) documents.
+        With ``Path=/auth/admin``, a browser would refuse to send the
+        cookie on e.g. ``/admin/stats`` and ``require_admin`` would 401
+        in every browser test (#897). Widening is safe: the cookie is
+        ``HttpOnly`` (JS can't read it on consumer routes) and ``Secure``
+        (HTTPS-only), so the Path scope was defence-in-depth, not a
+        security boundary. The logout ``delete_cookie`` must mirror this
+        Path or browsers won't clear the cookie on sign-out.
+        """
         token = create_admin_session_token(config, ttl_hours=_COOKIE_TTL_HOURS)
         response.set_cookie(
             key=_COOKIE_NAME,
@@ -744,7 +790,7 @@ def build_admin_router(
             httponly=True,
             secure=cookie_secure,
             samesite="lax",
-            path=prefix,  # cookie scoped to the admin tree only
+            path="/",  # widened from prefix in #897 — see docstring
         )
 
     def _require_admin(
@@ -936,7 +982,15 @@ def build_admin_router(
             except InvalidAdminSession:
                 pass
         response = RedirectResponse(url=login_url, status_code=status.HTTP_303_SEE_OTHER)
-        response.delete_cookie(key=_COOKIE_NAME, path=prefix)
+        # Path MUST mirror the write site (#897): the session cookie is
+        # set with Path=/ so the consumer's admin-gated routes outside
+        # /auth/admin/* can read it. If we delete-cookie at Path=prefix,
+        # the browser keeps the Path=/ cookie around and a stale
+        # post-logout JWT lingers in the jar — the revocation table
+        # would still reject it, but the cookie itself would be visibly
+        # present. CSRF cookie stays at Path=prefix because it's never
+        # widened on the write side either.
+        response.delete_cookie(key=_COOKIE_NAME, path="/")
         response.delete_cookie(key=_CSRF_COOKIE, path=prefix)
         log_event("admin.logout", ip=client_ip(request, config), success=True)
         return response

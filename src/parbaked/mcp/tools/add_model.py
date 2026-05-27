@@ -20,6 +20,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from parbaked.cli._paths import validate_path_arg
+from parbaked.mcp._shared import load_config, with_config_error_envelope
 
 _SAFE_ANNOTATION_NODES: tuple[type[ast.AST], ...] = (
     ast.Name,
@@ -344,18 +345,102 @@ _RESERVED_MODEL_NAMES = frozenset({
 })
 
 
-def _reserved_collision(name: str) -> str | None:
-    """Return the reserved class name ``name`` collides with, or ``None``.
+# #928: SQLModel / SQLAlchemy / Pydantic framework symbols that the
+# generated ``models.py`` either imports at module scope or relies on
+# being a class in the SQLAlchemy registry. Distinct from
+# ``_RESERVED_MODEL_NAMES`` above (which lists parbaked-owned tables);
+# these are framework-level names that would shadow the import OR
+# collide with a name SQLAlchemy already has in its class registry,
+# regardless of whether parbaked itself imported the symbol.
+#
+# Failure modes — all surface at the next ``parbaked dev`` boot, after
+# the file has been written, mirroring the write-then-fail UX that
+# #484 / #507 close for parbaked-owned-class collisions:
+#
+#   - ``Users`` — the kernel's ``User`` has ``__tablename__ = "users"``.
+#     A consumer ``class Users(SQLModel, table=True)`` derives
+#     ``__tablename__ = "users"`` (SQLModel lowercases the class name)
+#     and SQLAlchemy raises ``InvalidRequestError: Table 'users' is
+#     already defined``. Pre-#928 the case-insensitive guard rejected
+#     ``user`` / ``USER`` / ``uSer`` but skirted ``Users`` (the plural
+#     differs from ``User`` in more than case), so the plural form
+#     slipped through into the write-then-fail trap.
+#
+#   - ``Session`` — ``parbaked.queue`` imports ``Session`` from
+#     ``sqlmodel`` and binds it into the SQLAlchemy session-class
+#     registry. A consumer ``class Session(SQLModel, table=True)``
+#     re-registers a different class under the same ``Session`` key
+#     and crashes ``import models`` with the same
+#     ``InvalidRequestError: Table 'session' is already defined``
+#     shape. This is the issue's headline reproducer.
+#
+#   - ``Base`` / ``BaseModel`` — Pydantic v2's ``BaseModel`` is the
+#     parent class SQLModel inherits from; ``Base`` is the SQLAlchemy
+#     ``DeclarativeBase`` convention. Either name as a consumer class
+#     either shadows the framework symbol at the class-body line where
+#     SQLModel's metaclass is resolving inheritance, or crashes with
+#     ``InvalidRequestError`` once the consumer class registers.
+#
+#   - ``Field`` / ``Column`` / ``Relationship`` / ``SQLModel`` — these
+#     are the public symbols ``tool_add_model``'s generated ``models.py``
+#     imports at module scope (``from sqlmodel import Field, SQLModel``).
+#     A consumer ``class Field(SQLModel, table=True)`` REBINDS ``Field``
+#     in the module namespace; the very next column definition
+#     (``x: int = Field(default=None, primary_key=True)``) then calls
+#     the consumer's class as if it were a constructor and crashes with
+#     ``TypeError: __init__() got an unexpected keyword argument
+#     'default'``. Same write-then-fail family as the SQLAlchemy
+#     registry collisions — the agent's tool call returned ``ok=True``
+#     but the next boot dies.
+#
+# Case-insensitive, same as the parbaked-owned set: SQLModel lowercases
+# the class name to derive ``__tablename__``, so ``session`` / ``SESSION``
+# / ``sEsSion`` all collide with the framework's ``Session`` registration
+# at the same registry key. An agent capitalizing or mis-casing the name
+# (a plausible vibe-coding move) still gets the reservation rejection
+# on iteration #1.
+_FRAMEWORK_RESERVED_MODEL_NAMES = frozenset({
+    "Users",
+    "Session",
+    "Base",
+    "BaseModel",
+    "Field",
+    "Column",
+    "Relationship",
+    "SQLModel",
+})
+
+
+def _reserved_collision(name: str) -> tuple[str, str] | None:
+    """Return ``(reserved_name, kind)`` for the reservation ``name``
+    collides with, or ``None``.
+
+    ``kind`` is ``"parbaked"`` for a parbaked-owned SQLModel collision
+    (the #484 / #507 family — the class names the kernel itself
+    registers at boot) or ``"framework"`` for a SQLModel / SQLAlchemy
+    / Pydantic framework symbol (#928 — names that shadow an import
+    parbaked's generated ``models.py`` makes, or collide in the
+    SQLAlchemy class registry against a framework-owned key).
 
     Match is case-insensitive: ``user``, ``USER``, ``uSer`` all collide
     with ``User`` because SQLModel lowercases the class name to derive
     ``__tablename__`` and the SQLAlchemy registry keys on the bare
-    class name. See ``_RESERVED_MODEL_NAMES`` for the rationale.
+    class name; the same applies to ``session`` / ``SESSION`` /
+    ``sEsSion`` against framework-owned ``Session``. See
+    ``_RESERVED_MODEL_NAMES`` and ``_FRAMEWORK_RESERVED_MODEL_NAMES``
+    for the per-name rationale.
+
+    Parbaked-owned takes precedence on the (currently empty) overlap
+    between the two sets so the error wording stays accurate when a
+    name happens to collide on both axes.
     """
     lowered = name.lower()
     for reserved in _RESERVED_MODEL_NAMES:
         if reserved.lower() == lowered:
-            return reserved
+            return (reserved, "parbaked")
+    for reserved in _FRAMEWORK_RESERVED_MODEL_NAMES:
+        if reserved.lower() == lowered:
+            return (reserved, "framework")
     return None
 
 
@@ -463,6 +548,7 @@ def _insert_imports(source: str, imports: list[str]) -> str:
     return head + block + tail
 
 
+@with_config_error_envelope
 def tool_add_model(
     name: str,
     fields: dict[str, str] | None = None,
@@ -486,6 +572,24 @@ def tool_add_model(
 
     if not _srv._in_parbaked_project():
         return _srv._outside_project('add_model')
+    # #924: surface a broken ``parbaked.toml`` BEFORE writing to
+    # ``models.py``. Pre-fix, ``tool_add_model('Note', {...})`` against
+    # a malformed parbaked.toml returned ``ok: True`` and appended the
+    # SQLModel class — agents would then layer further models on top of
+    # a project that won't boot. Every OTHER MCP tool surfaces the TOML
+    # parse error via :func:`parbaked.mcp._shared.load_config` (the
+    # ``ParbakedConfig`` constructor's ``_read_file`` translates
+    # ``tomllib.TOMLDecodeError`` into ``ParbakedConfigError``, and the
+    # ``@with_config_error_envelope`` decorator wraps it as the standard
+    # MCP envelope). Mirror the same precheck here so the broken-toml
+    # gate is byte-identical across the tool surface. Runs at the top
+    # of the function (before the ``fields`` type-guard) so EVERY entry
+    # path (``fields=None`` / ``fields={}`` / ``fields={...}``) gets
+    # the gate — pre-fix only the ``fields={}`` / ``fields={...}``
+    # paths would later trip the parser, and the ``fields=None`` path
+    # never did. The result is intentionally discarded — we only need
+    # the parse to fire.
+    load_config()
     # #690: type-guard ``name`` up front. Pre-fix, a non-str argument
     # (int/bool/float/None) leaked raw ``AttributeError`` from
     # ``name.isidentifier()`` / ``name.lower()`` instead of the standard
@@ -529,12 +633,26 @@ def tool_add_model(
                 "names; pick an ASCII transliteration."
             ),
         }
-    # #642 (DoS-priority): None-guard + type-guard on ``fields``. Pre-fix,
-    # ``tool_add_model("X", fields=None)`` crashed with raw ``TypeError``
-    # at the first ``fields.items()`` / ``fields.values()`` call, and the
-    # MCP server surfaced the traceback instead of the standard envelope.
+    # #923: ``fields=None`` is the documented default — the signature
+    # advertises ``fields: dict[str, str] | None = None``, so an agent's
+    # first exploratory ``tool_add_model("Note")`` call MUST succeed.
+    # Pre-#923 the body rejected ``None`` outright (carried over from
+    # #642's DoS-priority None-guard, which was correct at the time but
+    # ossified the contract once the per_user side-table convention made
+    # an empty-fields class meaningful — ``id`` + ``user_id`` is a valid
+    # join-table shape). Normalise to an empty dict here so the rest of
+    # the validator chain (#642 DoS type-guard, #682 non-string-key,
+    # #524 / #635 / #640 / #660 annotation walks) keeps its invariant
+    # of "``fields`` is a ``dict``" without each site needing its own
+    # None-handling branch.
     if fields is None:
-        return {"ok": False, "error": "fields must be a dict, got None"}
+        fields = {}
+    # #642 (DoS-priority): type-guard ``fields``. Pre-fix, a non-dict
+    # argument leaked raw ``TypeError`` from the first ``.items()`` /
+    # ``.values()`` call; the MCP server surfaced the traceback instead
+    # of the standard envelope. The None case is now handled by the
+    # #923 normalisation above; this guard catches everything else
+    # (list, str, int, ...).
     if not isinstance(fields, dict):
         return {
             "ok": False,
@@ -584,14 +702,33 @@ def tool_add_model(
     # identifiers (``"123foo"``, ``"foo bar"``, reserved keywords).
     collision = _reserved_collision(name)
     if collision is not None:
+        reserved_name, kind = collision
+        if kind == "parbaked":
+            return {
+                "ok": False,
+                "error": (
+                    f"name {name!r} is reserved by parbaked "
+                    f"(clashes with parbaked-owned SQLModel "
+                    f"{reserved_name!r}, case-insensitive). "
+                    f"Pick a different name (e.g. {reserved_name}Profile) "
+                    f"and key on the kernel's primary table where needed."
+                ),
+            }
+        # #928: framework-owned name. Same case-insensitive rejection,
+        # different cause to surface in the error envelope so an agent
+        # reading the message doesn't go hunting for a parbaked-owned
+        # class that doesn't exist.
         return {
             "ok": False,
             "error": (
-                f"name {name!r} is reserved by parbaked "
-                f"(clashes with parbaked-owned SQLModel "
-                f"{collision!r}, case-insensitive). "
-                f"Pick a different name (e.g. {collision}Profile) "
-                f"and key on the kernel's primary table where needed."
+                f"name {name!r} is reserved "
+                f"(clashes with SQLModel/SQLAlchemy/Pydantic name "
+                f"{reserved_name!r}, case-insensitive). "
+                f"Using it as a model class shadows the framework "
+                f"symbol or collides with SQLAlchemy's class registry "
+                f"and crashes the next ``parbaked dev`` boot. "
+                f"Pick a different name (e.g. ``My{reserved_name}`` or "
+                f"a domain-specific noun)."
             ),
         }
     if (

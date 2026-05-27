@@ -22,6 +22,7 @@ import enum
 import functools
 import logging
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
@@ -155,8 +156,18 @@ def safe_send(email: EmailTransport, message: EmailMessage) -> bool:
     """
     try:
         email.send(message)
-    except Exception:  # noqa: BLE001 — best-effort by design
-        logger.exception("Email send failed; continuing with auth flow.")
+    except Exception as exc:  # noqa: BLE001 — best-effort by design
+        # Terse one-line warning rather than ``logger.exception`` (#927).
+        # The transport failure is expected/recoverable (Resend 401, rate
+        # limit, sandbox restriction, network blip) and the caller's
+        # response/CLI envelope is built to handle ``safe_send`` returning
+        # False. A 35-line traceback on the operator's stderr for every
+        # ``parbaked users approve --json`` against a deployment whose
+        # Resend key has rotated is noise, and worse: it pollutes the
+        # ``--json`` happy-path stderr that agent tooling watches for
+        # genuine errors. Keep the message + repr(exc) so the operator
+        # can still tell at a glance which transport failure occurred.
+        logger.warning("Email send failed: %s", exc)
         return False
     return True
 
@@ -1205,8 +1216,9 @@ def complete_email_change(
     - ``revoked_at`` is set to ``now()`` so every outstanding JWT for the
       account is invalidated — a stolen device cookie can't follow the
       account onto the new address.
-    - A courtesy notice is sent to the OLD email so the previous-inbox
-      owner notices an unauthorised change and can ping their admin.
+    - A courtesy notice is sent to BOTH the OLD and the NEW email so
+      either inbox-owner notices an unauthorised change and can ping
+      their admin (#906 — widened from old-only).
     - Audit event ``user.email_changed`` records both addresses in
       ``extra``.
 
@@ -1348,12 +1360,19 @@ def complete_email_change(
         return EmailChangeCompleteOutcome.conflict, user
     session.refresh(user)
 
-    # Courtesy notification to the OLD inbox so the previous-address
-    # owner notices an unauthorised change and can ping the admin.
-    safe_send(
-        email_transport,
-        templates.email_changed_notice(user, old_email, user.email, config),
-    )
+    # Courtesy notification to BOTH the OLD and the NEW inbox (#906).
+    # The OLD-only design catches the typical attacker scenario (attacker
+    # changes a legitimate user's email, the rightful owner notices the
+    # signal at the OLD address). The symmetric scenario — legitimate
+    # user moved to a NEW address recently, attacker then compromises
+    # and changes again — is only caught if the NEW address also gets
+    # the notice. Send to both for defense-in-depth. The template
+    # renders the same subject/body/html for either recipient; we render
+    # once and ``dataclasses.replace`` the ``to`` field for the second
+    # send so both inboxes see byte-identical copy.
+    notice = templates.email_changed_notice(user, old_email, user.email, config)
+    safe_send(email_transport, notice)
+    safe_send(email_transport, replace(notice, to=user.email))
 
     log_event(
         "user.email_changed",

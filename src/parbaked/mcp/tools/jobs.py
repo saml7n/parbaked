@@ -11,13 +11,50 @@ The ``_VALID_JOBS_LIST_STATUSES`` constant is only used by
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field, ValidationError
+from sqlalchemy.exc import InvalidRequestError as _InvalidRequestError
 
 from parbaked.mcp._shared import with_config_error_envelope
 
 _VALID_JOBS_LIST_STATUSES = frozenset({
     "pending", "running", "done", "failed", "cancelled",
 })
+
+
+# Mirrors :data:`parbaked.cli.jobs._CORRUPT_ROW_EXC` — kept in sync so
+# the CLI and MCP surfaces collapse the same row-deserialisation
+# family at their respective ``session.exec`` / ``session.get`` sites
+# (#896). ``ValueError`` is the headline shape from TESTER's C5
+# reproducer (SQLAlchemy's ``str_to_datetime`` processor raises plain
+# ``ValueError`` for a bad ISO timestamp); ``ValidationError`` and
+# ``InvalidRequestError`` are held defensively for the other shapes
+# the issue text names. See the CLI module for the empirical
+# verification on the a3 wheel.
+_CORRUPT_ROW_EXC = (ValueError, ValidationError, _InvalidRequestError)
+
+
+def _corrupt_row_envelope(exc: Exception, *, verb: str) -> dict[str, Any]:
+    """Build the MCP envelope for a ``_parbaked_jobs`` row corruption.
+
+    Mirrors :func:`parbaked.cli.jobs._corrupt_row_error` byte-for-byte
+    so the CLI and MCP surfaces emit textually-identical recovery
+    wording for the same corruption — agents grepping either surface
+    match the same string. ``verb`` differentiates the four tool
+    surfaces in the prose (``list`` / ``retry`` / ``cancel`` /
+    ``purge``).
+    """
+    return {
+        "ok": False,
+        "error": (
+            f"_parbaked_jobs row failed to deserialise during jobs "
+            f"{verb} — likely off-band row corruption (hand-edited "
+            f"DB or raw SQL write). Open the DB directly to inspect: "
+            f"`sqlite3 parbaked.db \"SELECT * FROM _parbaked_jobs\"`. "
+            f"Underlying error: {type(exc).__name__}: {exc}"
+        ),
+    }
 
 
 @with_config_error_envelope
@@ -60,7 +97,7 @@ def tool_jobs_list(status: str | None = None) -> dict[str, Any]:
                 "pending, running, done, failed, cancelled."
             ),
         }
-    from sqlalchemy.exc import InvalidRequestError, OperationalError
+    from sqlalchemy.exc import OperationalError
     from sqlmodel import select
 
     from parbaked.cli._db import open_session
@@ -82,8 +119,18 @@ def tool_jobs_list(status: str | None = None) -> dict[str, Any]:
                 ),
             }
         raise
-    except (InvalidRequestError, TypeError, AttributeError) as exc:
+    except _CORRUPT_ROW_EXC as exc:
+        # #896 — off-band row corruption (raw-sqlite tampering of
+        # ``_parbaked_jobs``) used to leak a ``ValueError`` /
+        # ``ValidationError`` / ``InvalidRequestError`` traceback. Route
+        # through the shared row-corruption envelope. Same family-
+        # collapse as the CLI ``jobs list`` site (#896).
+        return _corrupt_row_envelope(exc, verb="list")
+    except (TypeError, AttributeError) as exc:
         # Defence-in-depth — same #676 rationale as ``tool_jobs_retry``.
+        # ``InvalidRequestError`` was moved to ``_CORRUPT_ROW_EXC`` in
+        # #896; the #676 typeguard kept ``TypeError`` /
+        # ``AttributeError`` as catches for the type-error family.
         return {"ok": False, "error": f"jobs list failed: {exc}"}
     return {
         "ok": True,
@@ -92,7 +139,7 @@ def tool_jobs_list(status: str | None = None) -> dict[str, Any]:
 
 
 @with_config_error_envelope
-def tool_jobs_retry(id: int) -> dict[str, Any]:
+def tool_jobs_retry(id: Annotated[int, Field(strict=True)]) -> dict[str, Any]:
     """Reset a terminal-status job back to ``pending`` (#446).
 
     Mirrors ``parbaked jobs retry`` byte-for-byte: same envelope shape
@@ -120,7 +167,7 @@ def tool_jobs_retry(id: int) -> dict[str, Any]:
             "ok": False,
             "error": f"id must be an int, got {type(id).__name__}",
         }
-    from sqlalchemy.exc import InvalidRequestError, OperationalError
+    from sqlalchemy.exc import OperationalError
 
     from parbaked.cli._db import open_engine
     from parbaked.queue import retry_job
@@ -138,21 +185,34 @@ def tool_jobs_retry(id: int) -> dict[str, Any]:
                 ),
             }
         raise
-    except (OverflowError, ValueError):
+    except OverflowError:
         # #725: an out-of-range id (huge int) overflows SQLite's INTEGER
         # binding. Surface the standard envelope instead of leaking the
         # raw traceback. Mirrors the #718 CLI fix on the MCP side; same
-        # envelope-discipline family as #661 / #676.
+        # envelope-discipline family as #661 / #676. Split out of the
+        # ``(OverflowError, ValueError)`` tuple in #896 so the
+        # ValueError branch can route through the row-corruption
+        # envelope below (the two cases diverge: id-out-of-range vs
+        # row-deserialise-failure).
         return {"ok": False, "error": f"job id {id} is out of range"}
-    except (InvalidRequestError, TypeError, AttributeError) as exc:
+    except _CORRUPT_ROW_EXC as exc:
+        # #896 — off-band corruption of the ``_parbaked_jobs`` row this
+        # retry would touch leaked a raw row-decoder traceback. Route
+        # through the shared row-corruption envelope. Mirrors the CLI
+        # ``jobs retry`` site.
+        return _corrupt_row_envelope(exc, verb="retry")
+    except (TypeError, AttributeError) as exc:
         # Defence-in-depth in case a non-int slips past the typeguard
         # (e.g. a subclass that satisfies ``isinstance(int)`` but breaks
         # SQLAlchemy's PK lookup). Same #661 envelope discipline.
+        # ``InvalidRequestError`` was moved to ``_CORRUPT_ROW_EXC`` in
+        # #896 — those leaks were specifically the oversized-string /
+        # row-deserialise family the issue named.
         return {"ok": False, "error": f"jobs retry failed: {exc}"}
 
 
 @with_config_error_envelope
-def tool_jobs_cancel(id: int) -> dict[str, Any]:
+def tool_jobs_cancel(id: Annotated[int, Field(strict=True)]) -> dict[str, Any]:
     """Mark a pending job as cancelled (#446).
 
     Mirrors ``parbaked jobs cancel`` — same envelope, same semantics
@@ -172,7 +232,7 @@ def tool_jobs_cancel(id: int) -> dict[str, Any]:
             "ok": False,
             "error": f"id must be an int, got {type(id).__name__}",
         }
-    from sqlalchemy.exc import InvalidRequestError, OperationalError
+    from sqlalchemy.exc import OperationalError
 
     from parbaked.cli._db import open_engine
     from parbaked.queue import cancel_job
@@ -190,13 +250,21 @@ def tool_jobs_cancel(id: int) -> dict[str, Any]:
                 ),
             }
         raise
-    except (OverflowError, ValueError):
+    except OverflowError:
         # #725: huge-int id overflows SQLite INTEGER binding. Same
         # envelope-discipline family as #661 / #676; mirrors the #718
-        # CLI fix on the MCP side.
+        # CLI fix on the MCP side. Split out of the
+        # ``(OverflowError, ValueError)`` tuple in #896 — see
+        # ``tool_jobs_retry`` for the reasoning.
         return {"ok": False, "error": f"job id {id} is out of range"}
-    except (InvalidRequestError, TypeError, AttributeError) as exc:
+    except _CORRUPT_ROW_EXC as exc:
+        # #896 — off-band corruption of the ``_parbaked_jobs`` row this
+        # cancel would touch leaked a raw row-decoder traceback. Same
+        # family-collapse as ``tool_jobs_retry`` above.
+        return _corrupt_row_envelope(exc, verb="cancel")
+    except (TypeError, AttributeError) as exc:
         # Defence-in-depth — same rationale as ``tool_jobs_retry``.
+        # ``InvalidRequestError`` moved to ``_CORRUPT_ROW_EXC`` in #896.
         return {"ok": False, "error": f"jobs cancel failed: {exc}"}
 
 
@@ -237,7 +305,7 @@ def tool_jobs_purge(
             "ok": False,
             "error": f"older_than must be a str, got {type(older_than).__name__}",
         }
-    from sqlalchemy.exc import InvalidRequestError, OperationalError
+    from sqlalchemy.exc import OperationalError
 
     from parbaked.cli._db import open_engine
     from parbaked.queue import parse_older_than, purge_jobs
@@ -281,14 +349,22 @@ def tool_jobs_purge(
                 ),
             }
         raise
-    except (OverflowError, ValueError):
+    except OverflowError:
         # #725: huge ``older_than`` overflows ``timedelta(seconds=...)``
         # inside ``purge_jobs``. Surface the standard envelope instead
         # of the raw traceback. Mirrors the #718 CLI fix on the MCP side.
+        # Split out of the ``(OverflowError, ValueError)`` tuple in #896.
         return {
             "ok": False,
             "error": "older_than out of range; use <= 36500d (100 years)",
         }
-    except (InvalidRequestError, TypeError, AttributeError) as exc:
+    except _CORRUPT_ROW_EXC as exc:
+        # #896 — ``purge_jobs`` materialises the candidate rows so the
+        # ``delete(row)`` loop has IDs to drop; any one of them could
+        # trip the row-deserialisation family. Same envelope as the
+        # CLI ``jobs purge`` site.
+        return _corrupt_row_envelope(exc, verb="purge")
+    except (TypeError, AttributeError) as exc:
         # Defence-in-depth — same rationale as ``tool_jobs_retry``.
+        # ``InvalidRequestError`` moved to ``_CORRUPT_ROW_EXC`` in #896.
         return {"ok": False, "error": f"jobs purge failed: {exc}"}
