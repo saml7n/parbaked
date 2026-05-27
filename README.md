@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/parbaked-logo-256.png" alt="parbaked" width="200" />
+</p>
+
 # parbaked — agent-native FastAPI scaffold for invite-only Python apps
 
 **A FastAPI starter template with auth, admin dashboard, signup approval workflow, and one-command fly.io deploy — built so an AI coding agent can scaffold and ship the whole app via MCP tool calls.**
