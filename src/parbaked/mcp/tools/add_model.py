@@ -344,18 +344,102 @@ _RESERVED_MODEL_NAMES = frozenset({
 })
 
 
-def _reserved_collision(name: str) -> str | None:
-    """Return the reserved class name ``name`` collides with, or ``None``.
+# #928: SQLModel / SQLAlchemy / Pydantic framework symbols that the
+# generated ``models.py`` either imports at module scope or relies on
+# being a class in the SQLAlchemy registry. Distinct from
+# ``_RESERVED_MODEL_NAMES`` above (which lists parbaked-owned tables);
+# these are framework-level names that would shadow the import OR
+# collide with a name SQLAlchemy already has in its class registry,
+# regardless of whether parbaked itself imported the symbol.
+#
+# Failure modes — all surface at the next ``parbaked dev`` boot, after
+# the file has been written, mirroring the write-then-fail UX that
+# #484 / #507 close for parbaked-owned-class collisions:
+#
+#   - ``Users`` — the kernel's ``User`` has ``__tablename__ = "users"``.
+#     A consumer ``class Users(SQLModel, table=True)`` derives
+#     ``__tablename__ = "users"`` (SQLModel lowercases the class name)
+#     and SQLAlchemy raises ``InvalidRequestError: Table 'users' is
+#     already defined``. Pre-#928 the case-insensitive guard rejected
+#     ``user`` / ``USER`` / ``uSer`` but skirted ``Users`` (the plural
+#     differs from ``User`` in more than case), so the plural form
+#     slipped through into the write-then-fail trap.
+#
+#   - ``Session`` — ``parbaked.queue`` imports ``Session`` from
+#     ``sqlmodel`` and binds it into the SQLAlchemy session-class
+#     registry. A consumer ``class Session(SQLModel, table=True)``
+#     re-registers a different class under the same ``Session`` key
+#     and crashes ``import models`` with the same
+#     ``InvalidRequestError: Table 'session' is already defined``
+#     shape. This is the issue's headline reproducer.
+#
+#   - ``Base`` / ``BaseModel`` — Pydantic v2's ``BaseModel`` is the
+#     parent class SQLModel inherits from; ``Base`` is the SQLAlchemy
+#     ``DeclarativeBase`` convention. Either name as a consumer class
+#     either shadows the framework symbol at the class-body line where
+#     SQLModel's metaclass is resolving inheritance, or crashes with
+#     ``InvalidRequestError`` once the consumer class registers.
+#
+#   - ``Field`` / ``Column`` / ``Relationship`` / ``SQLModel`` — these
+#     are the public symbols ``tool_add_model``'s generated ``models.py``
+#     imports at module scope (``from sqlmodel import Field, SQLModel``).
+#     A consumer ``class Field(SQLModel, table=True)`` REBINDS ``Field``
+#     in the module namespace; the very next column definition
+#     (``x: int = Field(default=None, primary_key=True)``) then calls
+#     the consumer's class as if it were a constructor and crashes with
+#     ``TypeError: __init__() got an unexpected keyword argument
+#     'default'``. Same write-then-fail family as the SQLAlchemy
+#     registry collisions — the agent's tool call returned ``ok=True``
+#     but the next boot dies.
+#
+# Case-insensitive, same as the parbaked-owned set: SQLModel lowercases
+# the class name to derive ``__tablename__``, so ``session`` / ``SESSION``
+# / ``sEsSion`` all collide with the framework's ``Session`` registration
+# at the same registry key. An agent capitalizing or mis-casing the name
+# (a plausible vibe-coding move) still gets the reservation rejection
+# on iteration #1.
+_FRAMEWORK_RESERVED_MODEL_NAMES = frozenset({
+    "Users",
+    "Session",
+    "Base",
+    "BaseModel",
+    "Field",
+    "Column",
+    "Relationship",
+    "SQLModel",
+})
+
+
+def _reserved_collision(name: str) -> tuple[str, str] | None:
+    """Return ``(reserved_name, kind)`` for the reservation ``name``
+    collides with, or ``None``.
+
+    ``kind`` is ``"parbaked"`` for a parbaked-owned SQLModel collision
+    (the #484 / #507 family — the class names the kernel itself
+    registers at boot) or ``"framework"`` for a SQLModel / SQLAlchemy
+    / Pydantic framework symbol (#928 — names that shadow an import
+    parbaked's generated ``models.py`` makes, or collide in the
+    SQLAlchemy class registry against a framework-owned key).
 
     Match is case-insensitive: ``user``, ``USER``, ``uSer`` all collide
     with ``User`` because SQLModel lowercases the class name to derive
     ``__tablename__`` and the SQLAlchemy registry keys on the bare
-    class name. See ``_RESERVED_MODEL_NAMES`` for the rationale.
+    class name; the same applies to ``session`` / ``SESSION`` /
+    ``sEsSion`` against framework-owned ``Session``. See
+    ``_RESERVED_MODEL_NAMES`` and ``_FRAMEWORK_RESERVED_MODEL_NAMES``
+    for the per-name rationale.
+
+    Parbaked-owned takes precedence on the (currently empty) overlap
+    between the two sets so the error wording stays accurate when a
+    name happens to collide on both axes.
     """
     lowered = name.lower()
     for reserved in _RESERVED_MODEL_NAMES:
         if reserved.lower() == lowered:
-            return reserved
+            return (reserved, "parbaked")
+    for reserved in _FRAMEWORK_RESERVED_MODEL_NAMES:
+        if reserved.lower() == lowered:
+            return (reserved, "framework")
     return None
 
 
@@ -598,14 +682,33 @@ def tool_add_model(
     # identifiers (``"123foo"``, ``"foo bar"``, reserved keywords).
     collision = _reserved_collision(name)
     if collision is not None:
+        reserved_name, kind = collision
+        if kind == "parbaked":
+            return {
+                "ok": False,
+                "error": (
+                    f"name {name!r} is reserved by parbaked "
+                    f"(clashes with parbaked-owned SQLModel "
+                    f"{reserved_name!r}, case-insensitive). "
+                    f"Pick a different name (e.g. {reserved_name}Profile) "
+                    f"and key on the kernel's primary table where needed."
+                ),
+            }
+        # #928: framework-owned name. Same case-insensitive rejection,
+        # different cause to surface in the error envelope so an agent
+        # reading the message doesn't go hunting for a parbaked-owned
+        # class that doesn't exist.
         return {
             "ok": False,
             "error": (
-                f"name {name!r} is reserved by parbaked "
-                f"(clashes with parbaked-owned SQLModel "
-                f"{collision!r}, case-insensitive). "
-                f"Pick a different name (e.g. {collision}Profile) "
-                f"and key on the kernel's primary table where needed."
+                f"name {name!r} is reserved "
+                f"(clashes with SQLModel/SQLAlchemy/Pydantic name "
+                f"{reserved_name!r}, case-insensitive). "
+                f"Using it as a model class shadows the framework "
+                f"symbol or collides with SQLAlchemy's class registry "
+                f"and crashes the next ``parbaked dev`` boot. "
+                f"Pick a different name (e.g. ``My{reserved_name}`` or "
+                f"a domain-specific noun)."
             ),
         }
     if (

@@ -1091,6 +1091,132 @@ def test_add_model_genuinely_invalid_identifier_still_returns_case_error(
     assert "must be a valid Python identifier" in result["error"]
 
 
+# -------------------- add_model (#928: framework-symbol reservations) --------
+
+
+@pytest.mark.parametrize(
+    "reserved",
+    sorted(mcp._FRAMEWORK_RESERVED_MODEL_NAMES),
+)
+def test_add_model_rejects_framework_reserved_name(
+    tmp_path: Path, reserved: str
+) -> None:
+    """#928: SQLModel / SQLAlchemy / Pydantic public symbols
+    (``Users``, ``Session``, ``Base``, ``BaseModel``, ``Field``,
+    ``Column``, ``Relationship``, ``SQLModel``) must be rejected at the
+    tool boundary. Pre-fix, ``tool_add_model('Session', {})`` returned
+    ``ok=True`` and wrote ``class Session(SQLModel, table=True)`` to
+    ``models.py``; the next ``parbaked dev`` boot crashed with
+    ``sqlalchemy.exc.InvalidRequestError: Table 'session' is already
+    defined`` because ``parbaked.queue`` already registered ``Session``
+    in the SQLAlchemy class registry under the same key. Same
+    write-then-fail family as #484 / #507 — closed here on the
+    framework-symbol axis. Tests pin the full set so a future framework
+    name addition can't slip out of the guard unnoticed.
+    """
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model(reserved, {})
+    assert result["ok"] is False
+    assert "reserved" in result["error"].lower()
+    # The rejection envelope must name the colliding framework symbol
+    # so the agent reading the error can pick a non-clashing name.
+    assert reserved in result["error"]
+    # And critically — no models.py was written. A reserved-name
+    # rejection that nevertheless dropped the class to disk would
+    # defeat the point (mirrors the #484 acceptance criterion).
+    assert not (tmp_path / "models.py").exists()
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "session",
+        "SESSION",
+        "sEsSion",
+        "users",
+        "USERS",
+        "field",
+        "FIELD",
+        "basemodel",
+        "BASEMODEL",
+        "sqlmodel",
+        "SQLMODEL",
+        "column",
+        "relationship",
+        "base",
+    ],
+)
+def test_add_model_rejects_framework_reserved_name_case_insensitive(
+    tmp_path: Path, variant: str
+) -> None:
+    """#928: every case variant of a framework-reserved name collides
+    too. SQLModel lowercases the class name to derive ``__tablename__``,
+    so ``session`` / ``SESSION`` / ``sEsSion`` all resolve to the same
+    table-registry key the framework's ``Session`` already owns. Same
+    case-insensitive discipline as the #484 parbaked-owned guard
+    applied to the framework-symbol axis.
+
+    An agent capitalizing or mis-casing the name (a plausible vibe-
+    coding move when emphasizing an entity) must get the reservation
+    rejection on iteration #1 — burning a second round-trip on a
+    case-fix that wouldn't help anyway is the exact #507 trap.
+    """
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model(variant, {})
+    assert result["ok"] is False
+    assert "reserved" in result["error"].lower()
+    # Must not fall into the case validator's "must start with
+    # uppercase" branch — that wording would mislead the agent into a
+    # doomed titlecasing retry (the #507 lesson, applied here).
+    assert "must be a valid Python identifier" not in result["error"]
+    assert not (tmp_path / "models.py").exists()
+
+
+def test_add_model_framework_reservation_error_names_the_collision(
+    tmp_path: Path,
+) -> None:
+    """The framework-reservation error message must explicitly call out
+    the SQLModel / SQLAlchemy / Pydantic origin of the collision — not
+    just borrow the parbaked-owned-class wording. An agent reading
+    "clashes with parbaked-owned SQLModel 'Session'" would go hunting
+    for a kernel-owned ``Session`` table that doesn't exist; the
+    distinct wording points them at the framework name to avoid.
+    """
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Session", {})
+    assert result["ok"] is False
+    # Names the framework family explicitly.
+    assert "SQLModel" in result["error"] or "SQLAlchemy" in result["error"]
+    # And does NOT claim parbaked ownership of the colliding name,
+    # which would be inaccurate for framework symbols.
+    assert "parbaked-owned" not in result["error"]
+
+
+def test_add_model_session_does_not_write_models_py(tmp_path: Path) -> None:
+    """#928 headline reproducer pin. ``tool_add_model('Session',
+    fields={})`` must reject with a descriptive error naming the
+    SQLModel collision AND must not write ``models.py``. The original
+    Phase 2C finding was that the tool returned ``ok=True`` and the
+    next boot crashed; this is the regression pin that flips that
+    contract.
+    """
+    (tmp_path / "parbaked.toml").write_text("")
+    result = mcp.tool_add_model("Session", fields={})
+    assert result["ok"] is False
+    # Descriptive error naming the SQLModel collision.
+    assert "Session" in result["error"]
+    assert "reserved" in result["error"].lower()
+    # Framework-family wording (SQLModel/SQLAlchemy/Pydantic) so an
+    # agent doesn't mistake this for a parbaked-owned-class clash.
+    assert (
+        "SQLModel" in result["error"]
+        or "SQLAlchemy" in result["error"]
+        or "Pydantic" in result["error"]
+    )
+    # No write happened — the whole point of the guard.
+    assert not (tmp_path / "models.py").exists()
+
+
 def test_add_model_still_accepts_non_reserved_names(tmp_path: Path) -> None:
     """Negative-space check: the reserved-name guard must not
     over-reject. ``Pinboard`` and ``Note`` are common consumer model
