@@ -315,36 +315,56 @@ def test_prod_refuses_empty_jwt_secret(tmp_path: Path) -> None:
     assert "empty" in msg.lower()
 
 
-# -------------------- #902: production approval_token_secret entropy floor --------------------
+# -------------------- #902 / #948: production approval_token_secret entropy floor --------------------
+#
+# v1.4.1a4 (#909) introduced a hard-raise on <48-char
+# ``approval_token_secret`` in production mode. The shim in v1.4.1a5+
+# (#948) demotes that to a WARN-only deprecation banner — the raise
+# returns in v1.5.0. These tests pin both the back-compat boot path and
+# the deprecation log shape so the v1.5.0 cleanup PR has a single
+# unambiguous flip-point.
 
 
-def test_prod_refuses_short_approval_token_secret(tmp_path: Path) -> None:
-    """#902: ``PARBAKED_ENV=production`` + explicit ``approval_token_secret``
-    < 48 chars raises ``ParbakedConfigError``. The fallback chain in
-    :meth:`ParbakedConfig.effective_approval_secret` only inherits
-    ``jwt_secret`` when ``approval_token_secret`` is empty, so an
-    operator setting a weak explicit value bypasses ``jwt_secret``'s
-    own length floor entirely. This independent guard catches that.
+def test_prod_warns_on_short_approval_token_secret(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """#948: a short explicit ``approval_token_secret`` in production
+    mode now WARNs (instead of raising) so existing deployments with
+    previously-accepted secrets boot cleanly. fairshare2's 43-char
+    secret is the canonical incident shape.
     """
-    from parbaked.exceptions import ParbakedConfigError
+    import logging
 
-    with pytest.raises(ParbakedConfigError) as exc:
-        ParbakedConfig(
+    with caplog.at_level(logging.WARNING, logger="parbaked.config"):
+        config = ParbakedConfig(
             env="production",
             jwt_secret="x" * 32,
-            approval_token_secret="weak",
+            approval_token_secret="a" * 43,  # fairshare2 prod incident shape
         )
-    msg = str(exc.value)
+
+    # Boot succeeded — no exception raised, config object is usable.
+    assert config.approval_token_secret == "a" * 43
+
+    warns = [
+        rec
+        for rec in caplog.records
+        if rec.name == "parbaked.config" and rec.levelname == "WARNING"
+    ]
+    assert warns, "expected a deprecation warning for the short secret"
+    msg = warns[-1].getMessage()
     assert "approval_token_secret" in msg
-    assert "48" in msg
-    assert "production" in msg.lower()
+    assert "43" in msg
+    # The deprecation banner must name v1.5.0 explicitly so operators
+    # can plan the rotation against a known deadline.
+    assert "v1.5.0" in msg
 
 
 def test_prod_accepts_empty_approval_token_secret(tmp_path: Path) -> None:
     """Empty ``approval_token_secret`` is the documented fallback path
     — :meth:`effective_approval_secret` returns ``jwt_secret`` when
-    the dedicated field is unset. The new validator must not break
-    that contract.
+    the dedicated field is unset. Regression-pin: the back-compat shim
+    must not change this contract.
     """
     config = ParbakedConfig(
         env="production",
@@ -355,55 +375,107 @@ def test_prod_accepts_empty_approval_token_secret(tmp_path: Path) -> None:
     assert config.effective_approval_secret() == "x" * 32
 
 
-def test_prod_accepts_48_char_approval_token_secret(tmp_path: Path) -> None:
-    """Boundary: exactly 48 chars passes. Matches the documented
-    ``openssl rand -hex 24`` output (24 bytes hex = 48 chars).
+def test_prod_accepts_48_char_approval_token_secret(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Boundary: exactly 48 chars passes silently — no deprecation
+    warning. Matches the documented ``openssl rand -hex 24`` output
+    (24 bytes hex = 48 chars).
     """
-    config = ParbakedConfig(
-        env="production",
-        jwt_secret="x" * 32,
-        approval_token_secret="y" * 48,
-    )
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="parbaked.config"):
+        config = ParbakedConfig(
+            env="production",
+            jwt_secret="x" * 32,
+            approval_token_secret="y" * 48,
+        )
     assert config.approval_token_secret == "y" * 48
+    # No deprecation warning at or above the floor.
+    assert not [
+        rec
+        for rec in caplog.records
+        if rec.name == "parbaked.config"
+        and rec.levelname == "WARNING"
+        and "approval_token_secret" in rec.getMessage()
+    ]
 
 
-def test_prod_refuses_47_char_approval_token_secret(tmp_path: Path) -> None:
-    """Boundary: 47 chars is below the floor."""
-    from parbaked.exceptions import ParbakedConfigError
+def test_prod_warns_on_47_char_approval_token_secret(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Boundary: 47 chars is below the floor — WARN, do not raise."""
+    import logging
 
-    with pytest.raises(ParbakedConfigError) as exc:
-        ParbakedConfig(
+    with caplog.at_level(logging.WARNING, logger="parbaked.config"):
+        config = ParbakedConfig(
             env="production",
             jwt_secret="x" * 32,
             approval_token_secret="y" * 47,
         )
-    assert "approval_token_secret" in str(exc.value)
+    assert config.approval_token_secret == "y" * 47
+    warns = [
+        rec
+        for rec in caplog.records
+        if rec.name == "parbaked.config"
+        and rec.levelname == "WARNING"
+        and "approval_token_secret" in rec.getMessage()
+    ]
+    assert warns and "47" in warns[-1].getMessage()
 
 
-def test_prod_refuses_whitespace_padded_approval_token_secret(tmp_path: Path) -> None:
-    """Whitespace padding does not count — ``"  secret  "`` has 2 chars
-    of non-whitespace, which is also below the floor.
+def test_prod_warns_on_whitespace_padded_approval_token_secret(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Whitespace padding does not count — ``" " * 50`` has 0 chars of
+    non-whitespace and still WARNs (does not raise).
     """
-    from parbaked.exceptions import ParbakedConfigError
+    import logging
 
-    with pytest.raises(ParbakedConfigError):
+    with caplog.at_level(logging.WARNING, logger="parbaked.config"):
         ParbakedConfig(
             env="production",
             jwt_secret="x" * 32,
             approval_token_secret=" " * 50,
         )
+    warns = [
+        rec
+        for rec in caplog.records
+        if rec.name == "parbaked.config"
+        and rec.levelname == "WARNING"
+        and "approval_token_secret" in rec.getMessage()
+    ]
+    assert warns, "expected a deprecation warning for the whitespace-only secret"
+    # Length reported is the stripped length (0), not the raw 50.
+    assert " 0 " in warns[-1].getMessage() or "0 non-whitespace" in warns[-1].getMessage()
 
 
-def test_dev_allows_short_approval_token_secret(tmp_path: Path) -> None:
+def test_dev_allows_short_approval_token_secret(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """Gate is production-only — matches the ``jwt_secret`` pattern.
     Dev fixtures historically pass short values to keep tests
-    readable; the new guard mustn't break them.
+    readable; neither the raise nor the WARN should fire in dev.
     """
-    config = ParbakedConfig(
-        env="development",
-        approval_token_secret="short",
-    )
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="parbaked.config"):
+        config = ParbakedConfig(
+            env="development",
+            approval_token_secret="short",
+        )
     assert config.approval_token_secret == "short"
+    assert not [
+        rec
+        for rec in caplog.records
+        if rec.name == "parbaked.config"
+        and rec.levelname == "WARNING"
+        and "approval_token_secret" in rec.getMessage()
+    ]
 
 
 # -------------------- #582: jwt_expiry_days bounds --------------------
