@@ -23,7 +23,14 @@ attacker stream an arbitrarily large body past the cap) is closed for
 parbaked-owned paths in #533: any request to ``/auth/*`` or
 ``/admin/*`` that uses chunked transfer encoding is refused with a 411
 before the body is consumed. Consumer-owned routes outside those
-prefixes still accept streaming uploads if the consumer wires them.
+prefixes still accept **chunked-transfer-encoded** streaming uploads
+if the consumer wires them — the 411 chunked-refusal is the
+parbaked-owned-only carve-out (#944). A declared ``Content-Length``
+above the 8KB cap still trips the 413 globally on EVERY path,
+including consumer routes; the cap is not scoped to parbaked-owned
+prefixes. So "streaming uploads on consumer routes" specifically
+means ``Transfer-Encoding: chunked`` without a declared
+``Content-Length``, never a large declared-length body.
 """
 
 from __future__ import annotations
@@ -111,9 +118,13 @@ class BodySizeLimitMiddleware(BaseHTTPMiddleware):
     chunked POST / PUT / PATCH is refused with 411 before the body is
     read; outside them (consumer ``routes/api/*.py``, custom mounts,
     SPA static-asset POSTs) the post-#489 behaviour is unchanged so
-    legitimate streaming uploads keep working. Operators who want a
-    different policy — e.g. reject chunked across the board — can
-    subclass the middleware and override the prefix tuple.
+    legitimate **chunked-transfer-encoded** streaming uploads keep
+    working (#944 docstring scope-fix — only the chunked-TE path is
+    consumer-route-permissive; a declared ``Content-Length`` above
+    ``max_bytes`` still trips the 413 globally on every path,
+    including consumer routes). Operators who want a different policy
+    — e.g. reject chunked across the board — can subclass the
+    middleware and override the prefix tuple.
 
     The middleware runs at ASGI-level, before FastAPI's route matching,
     so the prefix check is a path-string match against

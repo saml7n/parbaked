@@ -221,3 +221,70 @@ def test_healthz_supports_head(secrets_file: Path, db_url: str) -> None:
     client = TestClient(app)
     r = client.head("/healthz")
     assert r.status_code == 200
+
+
+# -------------------- #943: full-shape pin --------------------
+
+
+def test_healthz_body_shape_pinned_exact_keys(
+    secrets_file: Path, db_url: str
+) -> None:
+    """#943 — ``/healthz`` (and ``/health``, same handler) returns the
+    exact two-key body ``{"status": "ok", "db": "ok"}`` on the healthy
+    path. The earlier acceptance for the k8s-alias work (#912 / #898)
+    left the response-body shape unspecified — pinning it post-hoc here
+    so a future refactor that adds a third key (``version``,
+    ``uptime``, ...) is caught as a public-contract change.
+
+    The contract is the **exact** set of keys, not a subset — an extra
+    field on a load-balancer-polled JSON endpoint is a breaking change
+    for downstream consumers that pattern-match the body (some uptime
+    monitors do, k8s exec probes do, internal dashboards do). Adding
+    a key needs the deprecation cycle from
+    ``docs/data-format-guarantees.md``.
+    """
+    app, _ = _build(secrets_file, db_url)
+    client = TestClient(app)
+
+    for path in ("/health", "/healthz"):
+        r = client.get(path)
+        assert r.status_code == 200, path
+        body = r.json()
+        # Exact-set assertion — extra keys would slip past a subset check.
+        assert set(body.keys()) == {"status", "db"}, (path, body)
+        assert body == {"status": "ok", "db": "ok"}, (path, body)
+
+
+def test_healthz_body_shape_pinned_failure_path(
+    secrets_file: Path, db_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#943 — DB-down branch returns the exact three-key body
+    ``{"status": "fail", "db": "fail", "error": "<ExceptionClassName>"}``.
+
+    Three-key contract: ``status`` + ``db`` (both literal ``"fail"``)
+    plus a sanitised ``error`` carrying ONLY the exception class name —
+    never the repr / message / DSN / driver text. Same exact-set
+    discipline as the healthy-path pin: extra keys slipping in is a
+    breaking change.
+    """
+    app, pb = _build(secrets_file, db_url)
+
+    class _PinError(RuntimeError):
+        pass
+
+    def _raise(*_args: object, **_kwargs: object) -> object:
+        raise _PinError("postgres://user:hunter2@db.internal/x")
+
+    monkeypatch.setattr(pb.engine, "connect", _raise)
+
+    client = TestClient(app)
+    for path in ("/health", "/healthz"):
+        r = client.get(path)
+        assert r.status_code == 503, path
+        body = r.json()
+        assert set(body.keys()) == {"status", "db", "error"}, (path, body)
+        assert body == {
+            "status": "fail",
+            "db": "fail",
+            "error": "_PinError",
+        }, (path, body)

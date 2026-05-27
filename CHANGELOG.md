@@ -11,7 +11,16 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ### Fixed
 
-- **`tool_add_model(fields=None)` default now succeeds (#923).** The signature advertised `fields: dict[str, str] | None = None`, but the body's first guard rejected `None` outright with `{"ok": False, "error": "fields must be a dict, got None"}` — every agent's first exploratory `tool_add_model("Note")` call failed. Normalise `fields = {}` when `None` is passed; the per_user=True default still gives a valid join-table shape with `id` + `user_id`. The #642 non-None type-guard (list, str, int, …) is preserved. Same docs-vs-API family as v1.4.1a4's #897 / #916; the contract advertised by the signature must actually hold.
+- **`--quiet --verbose` mutex rejection uses canonical `✗` envelope (#942).** Pre-fix, the argv-level mutex guard wrote a raw Click usage-error `Error: --quiet/-q and --verbose/-v are mutually exclusive.` to stderr, while every other argv-level guard (leading-hyphen-name, NUL-in-path) surfaced text-mode rejections through the framework's `error()` helper (red `✗` glyph). Aligned the mutex helper to the same canonical envelope; JSON-mode body shape is unchanged. Operators / agents grepping stderr for `✗` now catch the mutex rejection without a special case.
+
+### Changed
+
+- **`GET /health` and `GET /healthz` body shape pinned (#943).** The healthy body is `{"status": "ok", "db": "ok"}` (exact two-key set, no extras); the DB-down body is `{"status": "fail", "db": "fail", "error": "<ExceptionClassName>"}` (exact three-key set, sanitised class name only — never the raw repr / DSN / driver text). v1.4.0+ already returned this shape; the original acceptance for the k8s-alias work (#912 / #898) just didn't pin the body in AGENTS.md. Updated the AGENTS.md route table to spell it out and added an exact-set regression-pin in `tests/test_health.py` so future refactors that add a third key (`version`, `uptime`, ...) trip the test instead of silently shipping a breaking change to load-balancer-polled JSON.
+- **`body_limit.py` docstring scopes "streaming uploads on consumer routes" to chunked transfer encoding only (#944).** The module + class docstring claim that consumer routes outside `/auth/*` / `/admin/*` "still accept streaming uploads" is true ONLY for `Transfer-Encoding: chunked` without a declared `Content-Length` — a declared `Content-Length` above the 8KB `max_bytes` cap still trips the 413 globally on every path, including consumer routes. Pure docstring scope-fix; runtime behaviour unchanged.
+
+### Clarified
+
+- **`parbaked jobs retry` of terminal-status jobs (`done` / `failed` / `cancelled`) is intentional per the `JobScheduler` contract.** Re-queuing a terminal-state job is the supported path for replaying failed work after a fix lands, for re-running a one-shot reconciliation, or for hand-testing a worker change against historical input. Not a bug; not a "double-execution" guard hole. This is a clarification-only entry — no code change.
 
 ## [1.4.1a4] — 2026-05-26
 
