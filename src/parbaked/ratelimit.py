@@ -35,6 +35,8 @@ brief used to imply.
 
 from __future__ import annotations
 
+import contextlib
+
 from fastapi import FastAPI, Request
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -304,13 +306,11 @@ class _PreHandlerRateLimitMiddleware(BaseHTTPMiddleware):
         # #922 invariant.
         view_rate_limit = getattr(request.state, "view_rate_limit", None)
         if view_rate_limit is not None and "x-ratelimit-limit" not in response.headers:
-            try:
+            # ``_inject_headers`` already swallows its own errors internally;
+            # the outer suppress is belt-and-braces for any future slowapi
+            # shape-shift.
+            with contextlib.suppress(Exception):  # pragma: no cover — defensive
                 limiter._inject_headers(response, view_rate_limit)
-            except Exception:  # pragma: no cover — defensive
-                # ``_inject_headers`` already swallows its own errors
-                # internally; the outer guard is belt-and-braces for
-                # any future slowapi shape-shift.
-                pass
         return response
 
 

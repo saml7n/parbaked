@@ -350,11 +350,14 @@ def test_valid_signup_still_counted_after_fix() -> None:
     circuit fires correctly and the bucket sees exactly N requests,
     not 2N."""
     client = _tight_client(ratelimit_signup="2/minute")
-    payload = lambda letter: {
-        "email": f"{letter}@example.com",
-        "name": letter.upper(),
-        "password": "longenoughpassword",
-    }
+
+    def payload(letter: str) -> dict[str, str]:
+        return {
+            "email": f"{letter}@example.com",
+            "name": letter.upper(),
+            "password": "longenoughpassword",
+        }
+
     assert client.post("/auth/signup", json=payload("a")).status_code == 201
     assert client.post("/auth/signup", json=payload("b")).status_code == 201
     assert client.post("/auth/signup", json=payload("c")).status_code == 429
