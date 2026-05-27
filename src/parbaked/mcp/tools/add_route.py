@@ -39,6 +39,7 @@ from typing import Any
 from parbaked._kernel_routes import get_kernel_exact_paths
 from parbaked._reserved_paths import is_reserved_path
 from parbaked.cli._paths import validate_path_arg
+from parbaked.mcp._shared import load_config, with_config_error_envelope
 
 #: FastAPI-owned EXACT paths the consumer can't claim. FastAPI mounts
 #: ``/docs``, ``/redoc``, ``/openapi.json`` itself when ``Parbaked(...)``
@@ -127,6 +128,7 @@ def _reserved_path_collision(path: str) -> str | None:
     return None
 
 
+@with_config_error_envelope
 def tool_add_route(
     path: str,
     requires_auth: bool = False,
@@ -142,6 +144,19 @@ def tool_add_route(
 
     if not _srv._in_parbaked_project():
         return _srv._outside_project('add_route')
+    # #924: surface a broken ``parbaked.toml`` BEFORE writing any
+    # ``routes/*.py`` file. Pre-fix, ``tool_add_route('/foo')`` against
+    # a malformed parbaked.toml returned ``ok: True`` and wrote the
+    # route file — agents would then layer further routes on top of a
+    # project that won't boot. Every OTHER MCP tool surfaces the TOML
+    # parse error via :func:`parbaked.mcp._shared.load_config` (the
+    # ``ParbakedConfig`` constructor's ``_read_file`` translates
+    # ``tomllib.TOMLDecodeError`` into ``ParbakedConfigError``, and the
+    # ``@with_config_error_envelope`` decorator wraps it as the standard
+    # MCP envelope). Mirror the same precheck here so the broken-toml
+    # gate is byte-identical across the tool surface. The result is
+    # intentionally discarded — we only need the parse to fire.
+    load_config()
     # #661: type-guard ``path`` up front. Pre-fix, ``tool_add_route(None)``
     # / ``tool_add_route(42)`` / ``tool_add_route([])`` leaked raw
     # ``AttributeError`` from ``path.startswith("/")`` instead of the
