@@ -46,6 +46,55 @@ def test_sanitise_falls_back_when_empty() -> None:
     assert _sanitise_base("") == "parbaked-app"
 
 
+def test_938_sanitise_clamps_long_input() -> None:
+    """#938: ``_sanitise_base`` clamps its output so the joined
+    ``<base>-<5-char-suffix>`` stays under fly's 30-char app-name
+    ceiling. Pre-fix a 10K-char input fell through unchanged and only
+    got rejected downstream by ``fly apps create`` with an opaque
+    ``Name has length ... exceeds`` error."""
+    from parbaked.cli.deploy_wizard import _BASE_MAX, _sanitise_base
+
+    huge = "a" * 10_000
+    out = _sanitise_base(huge)
+    # Cap is 24 chars (30 - 1 dash - 5 suffix) so the eventual
+    # ``<base>-<5-char-suffix>`` is exactly 30.
+    assert len(out) <= _BASE_MAX, (
+        f"#938: sanitised output {out!r} ({len(out)} chars) exceeds "
+        f"base cap of {_BASE_MAX} chars"
+    )
+    # Sanity: the alphabet is preserved (no smuggling in the truncate).
+    assert set(out).issubset(set("abcdefghijklmnopqrstuvwxyz0123456789-"))
+
+
+def test_938_sanitise_trailing_dash_stripped_after_truncate() -> None:
+    """#938: after the truncation step, any trailing dash is stripped
+    so we never hand fly an ``ends-with-dash`` name (which fly rejects
+    with a separate error). Constructed input: a base whose char at
+    position _BASE_MAX (0-indexed) is a dash."""
+    from parbaked.cli.deploy_wizard import _BASE_MAX, _sanitise_base
+
+    # ``_BASE_MAX`` of 'a' then a dash then more 'a's. After truncate
+    # the last char would be ``-`` without the rstrip.
+    crafted = ("a" * (_BASE_MAX - 1)) + "-" + ("a" * 100)
+    out = _sanitise_base(crafted)
+    assert not out.endswith("-"), (
+        f"#938: sanitised output ends in trailing dash: {out!r}"
+    )
+
+
+def test_938_pick_fly_app_name_fits_in_fly_30_char_cap() -> None:
+    """#938: ``pick_fly_app_name(<huge>)`` returns a name that fits in
+    fly's 30-char cap. Pre-fix the suffix join produced a 10K+5+1 char
+    name that fly rejected post-hoc."""
+    from parbaked.cli.deploy_wizard import pick_fly_app_name
+
+    name = pick_fly_app_name("a" * 10_000)
+    assert len(name) <= 30, (
+        f"#938: pick_fly_app_name returned {len(name)}-char name "
+        f"{name!r} — fly's cap is 30"
+    )
+
+
 def test_pick_fly_app_name_appends_suffix() -> None:
     name = pick_fly_app_name("myapp")
     assert name.startswith("myapp-")

@@ -227,13 +227,28 @@ def tool_eject(
     # scaffold creates a subdirectory; eject's contract is different.
     # (#280 Devin — critical-vector belt; #290 — refuse-or-overwrite is
     # the braces.)
-    if target_abs == cwd or not target_abs.is_relative_to(cwd):
+    # #935: branch the rejection message — pre-fix, an OUTSIDE-cwd
+    # target (``/tmp/outside``) got the same "pointing at cwd"
+    # wording as a target==cwd hit, which was actively misleading.
+    # Same rejection envelope shape, but the human prose now matches
+    # which arm of the predicate fired.
+    if target_abs == cwd:
         return {
             "ok": False,
             "error": (
                 "eject target_dir must be a STRICT subdirectory of the "
                 "current working directory — pointing at cwd itself would "
                 "scatter export files across the project tree."
+            ),
+        }
+    if not target_abs.is_relative_to(cwd):
+        return {
+            "ok": False,
+            "error": (
+                "eject target_dir must be a STRICT subdirectory of the "
+                "current working directory — the resolved target "
+                f"({target_abs}) is outside the current working directory "
+                f"({cwd})."
             ),
         }
 

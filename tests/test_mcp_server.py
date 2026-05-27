@@ -2644,6 +2644,67 @@ def test_users_show_outside_project_fails(tmp_path: Path) -> None:
     assert "parbaked.toml" in result["error"]
 
 
+def test_934_users_show_rejects_invalid_email_shape(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#934: ``tool_users_show("not-an-email")`` must return the
+    canonical ``invalid email format`` envelope rather than reaching
+    the DB lookup and surfacing ``no user with email '...'``.
+
+    Pre-#934 the malformed argv masqueraded as a "user not found"
+    miss, which confused agents into chasing a missing-user state
+    when the real issue was an argv shape error. Same family as #604
+    (app_name Cf/Cc rejection) / #716 (model identifier rejection)
+    — push the shape error to the tool boundary.
+    """
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    for bad in ("not-an-email", "@", "foo@", "@bar", "no-at-sign"):
+        result = mcp.tool_users_show(bad)
+        assert result["ok"] is False, (bad, result)
+        assert "invalid email format" in result["error"], (bad, result)
+        # NOT the no-user miss message — that's the regression
+        # #934 explicitly closes.
+        assert "no user with email" not in result["error"], (bad, result)
+
+
+def test_934_users_approve_rejects_invalid_email_shape(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Mirror of the show test (#934). ``tool_users_approve("@")``
+    must return ``invalid email format`` rather than ``no user with
+    email '@'``."""
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    result = mcp.tool_users_approve("not-an-email")
+    assert result["ok"] is False
+    assert "invalid email format" in result["error"]
+    assert "no user with email" not in result["error"]
+
+
+def test_934_users_reject_rejects_invalid_email_shape(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Mirror of the show/approve tests (#934). ``tool_users_reject``
+    enforces the same shape guard so all three identifier surfaces
+    behave symmetrically."""
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    result = mcp.tool_users_reject("not-an-email", no_email=True)
+    assert result["ok"] is False
+    assert "invalid email format" in result["error"]
+    assert "no user with email" not in result["error"]
+
+
 def test_users_show_friendly_error_when_db_not_initialised(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -3380,6 +3441,37 @@ def test_admin_bearer_rejects_nonpositive_ttl(tmp_path: Path, monkeypatch) -> No
     assert "ttl_hours" in result["error"]
 
 
+def test_936_admin_bearer_ttl_validated_before_secret_check(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#936: ``ttl_hours`` bounds must be validated BEFORE the
+    JWT-secret-missing branch. Pre-fix the order was secret →
+    ttl_hours bounds, which meant a fresh project (no JWT secret)
+    saw the secret-missing error for ``tool_admin_bearer(0)`` —
+    masking the underlying ttl_hours problem. The fix swaps the
+    order so the same input gets the same diagnosis regardless
+    of secret configuration state.
+
+    Tests both ``0`` and ``-1`` to pin the lower bound — those
+    values would otherwise have minted a token with a past or
+    instantly-past ``exp`` claim once a secret was configured.
+    """
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    # Deliberately NO PARBAKED_JWT_SECRET / APPROVAL_TOKEN_SECRET.
+    monkeypatch.delenv("PARBAKED_JWT_SECRET", raising=False)
+    monkeypatch.delenv("PARBAKED_APPROVAL_TOKEN_SECRET", raising=False)
+
+    for bad in (0, -1, -1000):
+        result = mcp.tool_admin_bearer(ttl_hours=bad)
+        assert result["ok"] is False, (bad, result)
+        # The ttl_hours-out-of-bounds message must surface — NOT
+        # the "No JWT / approval-token secret configured" message.
+        assert "ttl_hours" in result["error"], (bad, result)
+        assert "between 1 and 168" in result["error"], (bad, result)
+        assert "No JWT" not in result["error"], (bad, result)
+
+
 def test_admin_bearer_rejects_ttl_above_cap(tmp_path: Path, monkeypatch) -> None:
     """#598: ``ttl_hours`` above the 168h (1 week) cap is rejected —
     longer than that an agent-minted admin token is a credential
@@ -3581,7 +3673,12 @@ def test_eject_rejects_target_outside_cwd(tmp_path: Path, monkeypatch) -> None:
     """Containment discipline — eject writes a whole directory tree,
     so an unbounded target_dir lets a misbehaving agent stomp on
     arbitrary paths. Mirrors tool_scaffold's parent-must-be-inside-cwd
-    check (#152)."""
+    check (#152).
+
+    #935: the error message must accurately name the OUTSIDE-cwd arm
+    of the predicate — pre-fix the message claimed the target was
+    "pointing at cwd itself" even when the target was clearly
+    elsewhere on disk, which was actively misleading."""
     _make_project(tmp_path)
     monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
     monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
@@ -3591,8 +3688,40 @@ def test_eject_rejects_target_outside_cwd(tmp_path: Path, monkeypatch) -> None:
     result = mcp.tool_eject(target_dir=escape)
     assert result["ok"] is False
     assert "current working directory" in result["error"]
+    # #935: message must NOT claim "pointing at cwd" for an
+    # outside-cwd target — that wording is reserved for the
+    # target==cwd arm. The fix-branch wording names the actual
+    # outside-cwd reason ("is outside the current working directory").
+    assert "pointing at cwd" not in result["error"], (
+        f"#935: outside-cwd target got the pointing-at-cwd wording: "
+        f"{result['error']!r}"
+    )
+    assert "outside" in result["error"].lower(), (
+        f"#935: outside-cwd target message must say so: "
+        f"{result['error']!r}"
+    )
     # And nothing got created at the escape location.
     assert not Path(escape).exists()
+
+
+def test_935_eject_cwd_target_keeps_pointing_at_cwd_wording(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Symmetric pin (#935): the target==cwd arm KEEPS the original
+    "pointing at cwd itself would scatter export files" wording — the
+    fix branches the message, it doesn't drop the cwd-pointing-at-cwd
+    diagnosis."""
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    result = mcp.tool_eject(target_dir=".")
+    assert result["ok"] is False
+    assert "pointing at cwd" in result["error"], (
+        f"#935: target==cwd arm dropped the cwd-pointing-at-cwd "
+        f"wording: {result['error']!r}"
+    )
 
 
 def test_eject_outside_project_fails(tmp_path: Path) -> None:

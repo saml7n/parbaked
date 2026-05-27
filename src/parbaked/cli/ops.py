@@ -1010,6 +1010,17 @@ def dev(
         # event before include-matching, so without explicit excludes a
         # plain ``logger.info(...)`` write to ``hook_audit.log`` hard-
         # shuts-down the server mid-request.
+        #
+        # #941 note (unreproducible): the Phase 4B sweep observed
+        # ``parbaked dev`` (default ``--reload``) silently die in two
+        # test runs with no exception in the server log; ``--no-reload``
+        # was rock-solid. The exclude list above is the candidate
+        # culprit — a stray write to a path not in the excludes can
+        # trip watchfiles into a reload-then-die loop where the
+        # respawn fails for some reason that doesn't surface in stderr.
+        # No reliable repro yet; leaving this note in case the symptom
+        # resurfaces under heavier load (likely needs a 60s idle smoke
+        # under traffic to confirm the exclude list is exhaustive).
         cmd.extend([
             "--reload-include", "*.py",
             "--reload-include", "parbaked.toml",
