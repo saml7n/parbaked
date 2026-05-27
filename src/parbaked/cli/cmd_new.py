@@ -181,8 +181,8 @@ def new(
         "--yes",
         "-y",
         help=(
-            "With ``--deploy``: skip both the pre-create (#932) and "
-            "pre-deploy (#490) confirmation prompts. Default is y/N "
+            "With ``--deploy``: skip both the pre-create and "
+            "pre-deploy confirmation prompts. Default is y/N "
             "(default N) before ``fly apps create`` and again before "
             "``fly deploy`` runs. Pass for non-interactive flows where "
             "consent is explicit elsewhere."

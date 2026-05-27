@@ -29,8 +29,8 @@ def init(
             "Non-interactive callers (CI, agent automations) pass this "
             "when the user has already consented on a different surface. "
             "Default is to prompt y/N (default N) before claiming the "
-            "fly app (#932) and again before the spend-money "
-            "``fly deploy`` step (#490)."
+            "fly app and again before the spend-money "
+            "``fly deploy`` step."
         ),
     ),
 ) -> None:
@@ -44,10 +44,10 @@ def init(
 
     Two y/N confirmation prompts fire on a fresh project:
 
-      * ``Create fly app '<name>'? [y/N]`` (#932) — before any
+      * ``Create fly app '<name>'? [y/N]`` — before any
         flyctl side-effect. Decline exits cleanly with no fly app
         claimed and no secrets pushed.
-      * ``Deploy to fly.io now? [y/N]`` (#490) — before
+      * ``Deploy to fly.io now? [y/N]`` — before
         ``fly deploy`` builds the docker image, creates the paid
         volume, and launches the machine. Decline exits cleanly;
         the already-claimed fly app and secrets stay in place so
