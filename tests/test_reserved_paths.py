@@ -240,16 +240,27 @@ def test_runtime_allows_admin_non_api_consumer_route(tmp_path: Path) -> None:
 
 def test_runtime_and_mcp_share_reserved_subtree_contract() -> None:
     """Pin the structural-shape invariant: both ``runtime`` and the
-    MCP ``add_route`` tool route their subtree check through
-    :func:`is_reserved_path`. Pre-#789 they diverged — runtime missed
-    ``/admin/api/*``, the MCP tool over-blocked ``/admin/*``. Lift 5
-    is "one helper, one contract". If a future change adds a third
-    reserved subtree, both sites pick it up automatically because
-    they both call the same function — this test ensures the import
-    plumbing stays wired."""
+    MCP ``add_route`` tool route their subtree check through the
+    unified :func:`parbaked._kernel_routes.claim_check` registry.
+    Pre-#789 they diverged — runtime missed ``/admin/api/*``, the MCP
+    tool over-blocked ``/admin/*``. Lift 5 was "one helper, one
+    contract"; #929 / #930 extended it to "one REGISTRY, one
+    contract" — every site that asks "what owns this path?" now
+    routes through :func:`claim_check` with a :class:`ClaimKind` axis
+    so the cross-boundary asymmetry is explicit per call. If a future
+    change adds a third reserved subtree, both sites pick it up
+    automatically because they both call the same function — this
+    test ensures the import plumbing stays wired."""
     from parbaked import runtime as runtime_module
+    from parbaked._kernel_routes import claim_check
     from parbaked.mcp.tools import add_route as add_route_module
 
-    # Both modules must import the helper from the same place.
-    assert add_route_module.is_reserved_path is is_reserved_path
+    # Both modules must import the unified registry from the same
+    # place. ``runtime`` still uses ``is_reserved_path`` for its
+    # subtree-only fast path (it has a live ``app.routes`` snapshot
+    # for the exact-path check) AND routes through ``claim_check``
+    # for the kind-aware question; the MCP tool routes its full
+    # ADD_ROUTE check through ``claim_check`` directly.
     assert runtime_module.is_reserved_path is is_reserved_path
+    assert runtime_module.claim_check is claim_check
+    assert add_route_module.claim_check is claim_check

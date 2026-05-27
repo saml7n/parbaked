@@ -220,16 +220,24 @@ def test_add_route_uses_kernel_exact_paths_helper() -> None:
     listed ``/health`` but missed ``/healthz`` — exactly the drift
     this pin prevents. If a future refactor accidentally re-introduces
     a hardcoded literal, the divergence shows up here.
+
+    Post-#929 the wrapper returns a ``(label, ClaimResult)`` tuple so
+    callers can specialise the error message per claim kind; the
+    exact-path offenders return :attr:`ClaimResult.KERNEL_OWNED` with
+    the casefolded path as the label.
     """
+    from parbaked._kernel_routes import ClaimResult
     from parbaked.mcp.tools.add_route import _reserved_path_collision
 
     # Every path in the helper's set MUST be rejected by the tool's
     # collision check. Loop the full set so a future addition is
     # automatically covered.
     for path in get_kernel_exact_paths():
-        offender = _reserved_path_collision(path)
-        assert offender is not None, path
+        collision = _reserved_path_collision(path)
+        assert collision is not None, path
+        offender, claim = collision
         # Exact-match paths return themselves (the collision label
         # echoes the offending path) — see ``_reserved_path_collision``
         # docstring.
         assert offender == path.casefold(), path
+        assert claim is ClaimResult.KERNEL_OWNED, path

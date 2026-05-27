@@ -40,7 +40,12 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp
 
-from parbaked._kernel_routes import get_kernel_owned_prefixes
+from parbaked._kernel_routes import (
+    ClaimKind,
+    ClaimResult,
+    claim_check,
+    get_kernel_owned_prefixes,
+)
 
 # 8KB is comfortably larger than every parbaked payload (longest is the
 # magic-link claim body, under 1KB) yet small enough that a flood can't
@@ -160,8 +165,21 @@ class BodySizeLimitMiddleware(BaseHTTPMiddleware):
         who has a streaming-upload route outside ``/auth/*`` /
         ``/admin/*``) can override one method instead of monkey-patching
         a tuple.
+
+        Post-#929 the membership check delegates to the unified
+        :func:`parbaked._kernel_routes.claim_check` registry with
+        :attr:`ClaimKind.BODY_CAP` — same broad-surface semantic
+        (``/auth/*``, ``/admin/*``) as the pre-#929 inline
+        ``startswith`` sweep, but routed through the single source of
+        truth alongside the reservation check
+        (:func:`parbaked._reserved_paths.is_reserved_path`), the
+        runtime autoloader collision check, and the MCP
+        ``tool_add_route``. The BODY_CAP / RESERVATION asymmetry —
+        ``/admin/foo`` is body-capped but consumer-territory for
+        routing — is the documented behaviour the registry's kind
+        axis makes explicit.
         """
-        return any(path.startswith(p) for p in _PARBAKED_OWNED_PREFIXES)
+        return claim_check(path, kind=ClaimKind.BODY_CAP) is ClaimResult.KERNEL_OWNED
 
     async def dispatch(self, request: Request, call_next):
         if request.method in _BODY_METHODS:

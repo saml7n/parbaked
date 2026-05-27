@@ -42,8 +42,17 @@ from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlmodel import Session
 
+from parbaked._kernel_routes import ClaimKind, ClaimResult, claim_check
 from parbaked._path_utils import ensure_project_root_importable
-from parbaked._reserved_paths import is_reserved_path
+
+# Kept as a top-level import so ``runtime.is_reserved_path`` resolves
+# at the module attribute layer — :mod:`tests.test_reserved_paths`
+# pins the import plumbing on this attribute path so a future refactor
+# that decouples this site from the helper breaks loudly. The
+# collision-check function itself routes through the unified
+# :func:`claim_check` registry post-#929; this import stays for the
+# back-compat surface only.
+from parbaked._reserved_paths import is_reserved_path  # noqa: F401
 from parbaked.app import Parbaked
 from parbaked.config import ParbakedConfig
 
@@ -350,10 +359,22 @@ def _collides_with_parbaked(path: str, parbaked_paths: set[str]) -> str | None:
     the real admin JSON API — an exfiltration primitive a vibe-coding
     agent could trip into accidentally. Routing through
     ``is_reserved_path()`` closes that gap.
+
+    Post-#929 the subtree check delegates to the unified path-claim
+    registry (:func:`parbaked._kernel_routes.claim_check` with
+    :attr:`ClaimKind.RESERVATION`). Same semantic — the registry is
+    the single source of truth across this helper, ``is_reserved_path``,
+    ``content_type_guard``, and the MCP ``tool_add_route``. ``/health``
+    and other kernel-mounted exact paths land in the exact-match
+    branch above (against the live ``app.routes`` snapshot), not via
+    the registry — the runtime has live FastAPI state available, so
+    it doesn't need the hardcoded kernel-exact set the MCP tool reads
+    from.
     """
     if path in parbaked_paths:
         return path
-    if is_reserved_path(path):
+    claim = claim_check(path, kind=ClaimKind.RESERVATION)
+    if claim is ClaimResult.KERNEL_OWNED:
         # Return the reservation glob (not the leaf) so the error
         # message names the rule, not just one offending path.
         if path == "/auth" or path.startswith("/auth/"):

@@ -751,7 +751,9 @@ def test_add_route_rejects_reserved_paths_case_insensitive(
     assert not routes.exists() or not any(routes.rglob("*.py")), case_variant_path
 
 
-def test_add_route_allows_lookalike_consumer_paths(tmp_path: Path) -> None:
+def test_add_route_allows_lookalike_consumer_paths(
+    tmp_path: Path, monkeypatch
+) -> None:
     """#602 negative control: the case-fold check must only fire on a
     PATH-SEGMENT boundary match against the reserved set — not on a
     substring or prefix-into-a-segment. ``/authentic`` shares the
@@ -766,8 +768,17 @@ def test_add_route_allows_lookalike_consumer_paths(tmp_path: Path) -> None:
     ``/admin/dashboard`` — the route-reservation contract narrowed
     from all of ``/admin/*`` to just ``/admin/api/*``, so a consumer
     in-app admin HTML page is now legitimate territory. Pre-#789
-    those were false-positive rejections."""
-    (tmp_path / "parbaked.toml").write_text("")
+    those were false-positive rejections.
+
+    Post-#930 each candidate is tested in an isolated routes/ tree —
+    pre-#930 this loop ran every write against a single tmp_path/routes
+    and the ``/admin`` + ``/admin/foo`` pair silently produced a
+    file-vs-directory collision (``routes/admin.py`` + ``routes/admin/``)
+    that the autoloader handled via ``spec_from_file_location`` but the
+    eject path broke. The isolated-routes setup keeps the lookalike
+    pin focused on the segment-boundary precision and lets the
+    file-vs-dir collision get its own pin in
+    :mod:`tests.test_path_claim_registry`."""
     for legitimate in (
         "/authentic",
         "/healthy",
@@ -783,6 +794,14 @@ def test_add_route_allows_lookalike_consumer_paths(tmp_path: Path) -> None:
         "/admin/foo",
         "/admin/dashboard",
     ):
+        # Isolate each candidate in its own tmp directory so the
+        # file-vs-directory collision check (#930) only fires on a
+        # genuine collision, not on a stale routes/ tree left over
+        # from a previous candidate in the loop.
+        sub = tmp_path / legitimate.replace("/", "_")
+        sub.mkdir()
+        (sub / "parbaked.toml").write_text("")
+        monkeypatch.chdir(sub)
         result = mcp.tool_add_route(legitimate)
         assert result["ok"] is True, f"{legitimate}: {result}"
 
