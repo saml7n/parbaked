@@ -70,14 +70,16 @@ def completions(
             f"Unsupported shell: {shell!r}. "
             f"Choose one of: {', '.join(_VALID_SHELLS)}."
         )
-        # #752: exit 2 (Typer / Click's usage-error convention) rather
-        # than 1. The shell name IS the argv value — an unrecognised
-        # value is the same shape as ``typer.BadParameter`` and every
-        # other argv-rejection across the parbaked CLI (#391 port
-        # range, #735 host shape, #736 path arg). Exit 1 was a vestige
-        # from when the subcommand was introduced (#318); align with
-        # the rest of the CLI's usage-error convention.
-        raise typer.Exit(2)
+        # #933: exit 1 (parbaked user-error convention) rather than 2.
+        # The shell name parses fine as a string — it's the *semantic*
+        # value that's rejected by our explicit allow-list, which puts
+        # it in the user-error class alongside #380 "no such user",
+        # #604 invalid identifier shapes, and other post-parse domain
+        # rejections. Click's RC=2 (#752) was reserved for argv-shape
+        # rejections (typer.BadParameter / argparse-level failures);
+        # this rejection happens AFTER the argument has parsed cleanly
+        # so it shares the RC=1 lane.
+        raise typer.Exit(1)
 
     # typer derives the completion env-var name from the prog name
     # (``parbaked`` → ``_PARBAKED_COMPLETE``); we hard-code "parbaked"

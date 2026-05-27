@@ -19,6 +19,40 @@ from typing import Any
 from parbaked.mcp._shared import no_such_table_response, with_config_error_envelope
 
 
+def _email_shape_error(email: str) -> dict[str, Any] | None:
+    """Return an MCP error envelope if ``email`` doesn't parse as a valid
+    address shape, else ``None``.
+
+    #934: pre-fix, ``tool_users_show("not-an-email")`` /
+    ``tool_users_approve("@")`` reached the DB lookup and surfaced
+    ``no user with email '...'`` — the same shape a non-existent (but
+    well-formed) address gets. That confused agents into chasing a
+    "missing user" when the real issue was an argv shape error.
+
+    Reuses :func:`parbaked.auth.tokens._is_valid_email_shape` (the same
+    pydantic ``EmailStr`` validator the HTTP signup / change-email
+    surfaces use, via ``ChangeEmailRequest`` / ``SignupRequest``) so
+    every parbaked surface that accepts an email argument enforces the
+    same shape. Same discipline as #604 (app_name Cf/Cc rejection) /
+    #716 (model identifier rejection) — push the argv-shape error to
+    the boundary rather than letting it bleed into a domain-lookup
+    miss.
+
+    Called AFTER the existing ``isinstance(email, str)`` (#661) and
+    surrogate-codepoint (#714) guards: those are guarding pydantic's
+    own crash modes, while this guard is the post-type structural
+    check that ``pydantic.EmailStr`` itself runs.
+    """
+    from parbaked.auth.tokens import _is_valid_email_shape
+
+    if not _is_valid_email_shape(email):
+        return {
+            "ok": False,
+            "error": f"invalid email format: {email!r}",
+        }
+    return None
+
+
 def _mcp_safe_email_transport(config):
     """Return an EmailTransport safe to use over the MCP stdio channel.
 
@@ -153,6 +187,13 @@ def tool_users_show(email: str) -> dict[str, Any]:
             "ok": False,
             "error": "email contains surrogate codepoints (not valid UTF-8)",
         }
+    # #934: enforce email-shape at the tool boundary so an obviously-
+    # malformed argv (``"not-an-email"`` / ``"@"`` / ``"foo@"``) is
+    # rejected as an argv shape error rather than masquerading as a
+    # "no user with email ..." miss.
+    shape_error = _email_shape_error(email)
+    if shape_error is not None:
+        return shape_error
     from sqlalchemy.exc import OperationalError
     from sqlmodel import select
 
@@ -236,6 +277,12 @@ def tool_users_approve(email: str) -> dict[str, Any]:
             "ok": False,
             "error": "email contains surrogate codepoints (not valid UTF-8)",
         }
+    # #934: shape-validate the address at the tool boundary so
+    # ``tool_users_approve("not-an-email")`` returns ``invalid email
+    # format`` rather than the misleading ``no user with email`` miss.
+    shape_error = _email_shape_error(email)
+    if shape_error is not None:
+        return shape_error
     from sqlalchemy.exc import OperationalError
     from sqlmodel import select
 
@@ -350,6 +397,14 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
                 f"no_email must be a bool, got {type(no_email).__name__}"
             ),
         }
+    # #934: shape-validate the address at the tool boundary, mirroring
+    # ``tool_users_approve`` / ``tool_users_show``. An invalid argv
+    # ``"@"`` / ``"not-an-email"`` now returns the canonical
+    # ``invalid email format`` envelope rather than the misleading
+    # ``no user with email`` miss.
+    shape_error = _email_shape_error(email)
+    if shape_error is not None:
+        return shape_error
     from sqlalchemy.exc import OperationalError
     from sqlmodel import select
 

@@ -32,6 +32,7 @@ from pathlib import Path
 import typer
 
 from parbaked.cli._console import console, error, info, stderr_console, success, warn
+from parbaked.exceptions import ParbakedConfigError
 
 STATE_DIR = Path(".parbaked")
 STATE_FILE = STATE_DIR / "deploy.json"
@@ -44,6 +45,16 @@ STATE_FILE = STATE_DIR / "deploy.json"
 # same fly app.
 _SUFFIX_ALPHABET = string.ascii_lowercase + string.digits
 _SUFFIX_LEN = 5
+
+# #938: fly app names are capped at 30 chars total (fly Machines docs +
+# observed ``Name too long`` rejection at 31). After the ``-<5-char-
+# suffix>`` join the base portion has 30 - 1 (dash) - 5 (suffix) = 24
+# characters of headroom. Pre-fix a 10K-char input fell through
+# ``_sanitise_base`` unchanged and only got rejected downstream by
+# ``fly apps create`` — opaque late surface for what is really an
+# argv-shape rejection.
+_FLY_APP_NAME_MAX = 30
+_BASE_MAX = _FLY_APP_NAME_MAX - 1 - _SUFFIX_LEN  # 24
 
 _INSTALL_HINTS = {
     "darwin": "brew install flyctl",
@@ -99,8 +110,36 @@ def _load_state() -> dict:
 
 
 def _save_state(data: dict) -> None:
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(json.dumps(data, indent=2) + "\n")
+    # #939: wrap the FS-collision cases (``.parbaked`` exists as a
+    # regular file; ``.parbaked/deploy.json`` exists as a directory)
+    # with a diagnostic that names the offending path. Pre-fix the
+    # caller saw a raw ``FileExistsError`` / ``IsADirectoryError`` from
+    # deep inside ``pathlib`` — opaque for the user, and downstream
+    # callers (CLI ``deploy``, MCP ``tool_deploy``) had to know the
+    # underlying exception types to translate.
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+    except FileExistsError as exc:
+        # ``.parbaked`` exists, but as a regular file — ``mkdir`` with
+        # ``exist_ok=True`` only swallows the case where the existing
+        # entry is itself a directory. Wrap with the concrete path so
+        # the user knows which file to move out of the way.
+        raise ParbakedConfigError(
+            f"Cannot create state directory: {STATE_DIR.resolve()} exists "
+            f"as a regular file (not a directory). Move or rename that "
+            f"file so parbaked can write its deploy state there."
+        ) from exc
+    try:
+        STATE_FILE.write_text(json.dumps(data, indent=2) + "\n")
+    except IsADirectoryError as exc:
+        # ``.parbaked/deploy.json`` exists, but as a directory. Same
+        # treatment as the mkdir branch above — name the path so the
+        # user can resolve the collision without grepping the trace.
+        raise ParbakedConfigError(
+            f"Cannot write deploy state: {STATE_FILE.resolve()} exists "
+            f"as a directory (not a regular file). Remove or rename "
+            f"that directory so parbaked can write its deploy state."
+        ) from exc
 
 
 def already_onboarded() -> bool:
@@ -129,8 +168,24 @@ def load_state() -> dict:
 
 
 def _sanitise_base(base: str) -> str:
-    """Lowercase + dash-collapse a project name into fly's allowed alphabet."""
+    """Lowercase + dash-collapse a project name into fly's allowed alphabet.
+
+    Result is clamped at :data:`_BASE_MAX` chars so the joined
+    ``<base>-<suffix>`` stays under fly's 30-char app-name ceiling
+    (#938). Pre-fix a 10K-char input fell through unchanged and only
+    got rejected downstream by ``fly apps create`` with an opaque
+    ``Name has length ... exceeds`` error; the cap surfaces the same
+    rejection synchronously at the wizard boundary.
+    """
     sanitised = re.sub(r"[^a-z0-9-]+", "-", base.lower()).strip("-")
+    if len(sanitised) > _BASE_MAX:
+        # Re-``strip("-")`` AFTER the truncation so we never hand fly a
+        # name ending in a dash (which fly rejects with a separate error
+        # at create time). Edge case: ``_BASE_MAX`` chars of dashes from
+        # a long ``"---foo---"`` input — the strip leaves a non-empty
+        # core; only the all-disallowed branch below falls back to the
+        # canonical ``parbaked-app`` placeholder.
+        sanitised = sanitised[:_BASE_MAX].rstrip("-")
     return sanitised or "parbaked-app"
 
 

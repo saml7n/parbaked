@@ -201,30 +201,67 @@ def test_unlimited_routes_not_affected(tmp_path: Path) -> None:
         assert client.post("/unlimited").status_code == 200
 
 
-def test_signature_without_request_raises_at_call_time(tmp_path: Path) -> None:
-    """A handler decorated with ``@ratelimit(...)`` but missing the
-    required ``request: Request`` parameter must raise a clear
-    diagnostic at request time (slowapi can't extract the bucket key
-    without it). The error message should name the fix.
+def test_signature_without_request_raises_at_decoration_time() -> None:
+    """#940: a handler decorated with ``@ratelimit(...)`` but missing
+    the required ``request: Request`` parameter must raise the
+    diagnostic ``RuntimeError`` at DECORATION TIME, not at request
+    time.
+
+    Pre-#940 the wrapper raised ``RuntimeError`` at request time,
+    which FastAPI's exception handler swallowed into a silent HTTP
+    500 with no traceback in the server log. The signature is a
+    static property of the handler — there's no reason to wait for
+    traffic to enforce it. Mirrors @webhook's import-time discipline.
+
+    The error message must still name the fix so the developer can
+    fix the signature without grepping the parbaked source tree.
     """
     import pytest
 
-    client, _ = _make_app(tmp_path)
-    app = client.app
+    def _try_decorate() -> None:
+        @ratelimit("5/minute")
+        def no_request() -> dict:  # type: ignore[misc]
+            return {"ok": True}
 
-    @app.get("/no-request")
+    with pytest.raises(RuntimeError, match="request: Request"):
+        _try_decorate()
+
+
+def test_940_decoration_accepts_unannotated_request_param() -> None:
+    """#940: the decoration-time check accepts a param literally named
+    ``request`` regardless of annotation — mirrors slowapi's own
+    name-based lookup. A handler with ``def fn(request, body)`` (no
+    annotation) satisfies the contract."""
     @ratelimit("5/minute")
-    def no_request() -> dict:  # type: ignore[misc]
+    def unannotated(request, body):  # type: ignore[misc, no-untyped-def]
         return {"ok": True}
 
-    # TestClient defaults to ``raise_server_exceptions=True`` — the
-    # handler's RuntimeError propagates to the test rather than being
-    # caught by FastAPI's exception middleware. Either shape (raise
-    # or 500-class response) satisfies the diagnostic contract; we
-    # assert the raise + message here because that's the default
-    # TestClient behaviour.
-    with pytest.raises(RuntimeError, match="request: Request"):
-        client.get("/no-request")
+    # If the guard mis-rejected this, the decorator would raise above.
+    assert callable(unannotated)
+
+
+def test_940_decoration_accepts_request_under_different_name_with_annotation() -> None:
+    """#940: a handler with ``def fn(req: Request, body)`` (Request
+    annotation under a different param name) also satisfies the
+    contract — slowapi's request lookup also accepts an annotated
+    Request param regardless of name."""
+    @ratelimit("5/minute")
+    def annotated_alt(req: Request, body: dict):
+        return {"ok": True}
+
+    assert callable(annotated_alt)
+
+
+def test_940_decoration_accepts_kwargs_passthrough() -> None:
+    """#940: ``**kwargs`` could absorb a ``request=`` kwarg at call
+    time — the static check can't statically disprove the contract,
+    so it falls through to the request-time check rather than
+    refusing to decorate."""
+    @ratelimit("5/minute")
+    def with_kwargs(**kwargs):  # type: ignore[no-untyped-def]
+        return {"ok": True}
+
+    assert callable(with_kwargs)
 
 
 # ----------------------------- semantics pins ----------------------
