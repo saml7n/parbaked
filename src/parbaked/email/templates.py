@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from html import escape as _esc
+from html import escape
 
 from parbaked.auth.models import User
 from parbaked.config import ParbakedConfig
@@ -124,12 +124,12 @@ def render_user_verify_email(
     # & or <. URLs are constructed from config + base64url tokens (safe alphabet)
     # but we escape them too as defence-in-depth.
     html = _shell(
-        title=f"Confirm your email — {_esc(config.app_name)}",
-        heading=f"Welcome to {_esc(config.app_name)}",
-        app_name=_esc(config.app_name),
+        title=f"Confirm your email — {escape(config.app_name)}",
+        heading=f"Welcome to {escape(config.app_name)}",
+        app_name=escape(config.app_name),
         content=(
-            f'<p style="margin:0 0 12px 0;line-height:1.5;color:#374151;">Hi {_esc(user.name)}, please confirm your email address to finish signing up.</p>'
-            + _BUTTON.format(url=_esc(verify_url, quote=True), label="Confirm email")
+            f'<p style="margin:0 0 12px 0;line-height:1.5;color:#374151;">Hi {escape(user.name)}, please confirm your email address to finish signing up.</p>'
+            + _BUTTON.format(url=escape(verify_url, quote=True), label="Confirm email")
             + f'<p style="margin:24px 0 0 0;line-height:1.5;color:#6b7280;font-size:13px;">'
             f"The link expires in {config.approval_token_expiry_hours} hours. "
             "If you didn't sign up, you can ignore this email."
@@ -177,17 +177,17 @@ def render_admin_approval_request(
     # signup `name` / `email` arbitrarily, so embedding either un-escaped would
     # let them phish the admin (e.g. inject a fake "Approve" link to evil.com).
     html = _shell(
-        title=f"New signup — {_esc(config.app_name)}",
-        heading=f"New signup: {_esc(user.name)}",
-        app_name=_esc(config.app_name),
+        title=f"New signup — {escape(config.app_name)}",
+        heading=f"New signup: {escape(user.name)}",
+        app_name=escape(config.app_name),
         content=(
             f'<p style="margin:0 0 4px 0;color:#6b7280;font-size:13px;">Name</p>'
-            f'<p style="margin:0 0 16px 0;line-height:1.5;color:#111;">{_esc(user.name)}</p>'
+            f'<p style="margin:0 0 16px 0;line-height:1.5;color:#111;">{escape(user.name)}</p>'
             f'<p style="margin:0 0 4px 0;color:#6b7280;font-size:13px;">Email</p>'
-            f'<p style="margin:0 0 16px 0;line-height:1.5;color:#111;">{_esc(user.email)}</p>'
-            + _BUTTON.format(url=_esc(approve_url, quote=True), label="Approve")
+            f'<p style="margin:0 0 16px 0;line-height:1.5;color:#111;">{escape(user.email)}</p>'
+            + _BUTTON.format(url=escape(approve_url, quote=True), label="Approve")
             + f'<p style="margin:8px 0 0 0;font-size:13px;color:#6b7280;">'
-            f'Not them? <a href="{_esc(reject_url, quote=True)}" style="color:#b91c1c;text-decoration:underline;">Reject this signup</a>.'
+            f'Not them? <a href="{escape(reject_url, quote=True)}" style="color:#b91c1c;text-decoration:underline;">Reject this signup</a>.'
             "</p>"
             f'<p style="margin:24px 0 0 0;line-height:1.5;color:#9ca3af;font-size:12px;">'
             f"Links expire in {config.approval_token_expiry_hours} hours."
@@ -214,14 +214,14 @@ def render_user_approved(user: User, login_url: str, config: ParbakedConfig) -> 
     )
     first_name = user.name.split()[0] if user.name.split() else user.name
     html = _shell(
-        title=f"You're in — {_esc(config.app_name)}",
-        heading=f"You're in, {_esc(first_name)}",
-        app_name=_esc(config.app_name),
+        title=f"You're in — {escape(config.app_name)}",
+        heading=f"You're in, {escape(first_name)}",
+        app_name=escape(config.app_name),
         content=(
             f'<p style="margin:0 0 12px 0;line-height:1.5;color:#374151;">'
-            f"Your {_esc(config.app_name)} account is active. Sign in below to get started."
+            f"Your {escape(config.app_name)} account is active. Sign in below to get started."
             "</p>"
-            + _BUTTON.format(url=_esc(login_url, quote=True), label="Sign in")
+            + _BUTTON.format(url=escape(login_url, quote=True), label="Sign in")
         ),
     )
     return EmailMessage(to=user.email, subject=subject, body=body, html=html)
@@ -251,15 +251,15 @@ def render_password_reset_email(
         "password won't change.\n"
     )
     html = _shell(
-        title=f"Reset your password — {_esc(config.app_name)}",
+        title=f"Reset your password — {escape(config.app_name)}",
         heading="Reset your password",
-        app_name=_esc(config.app_name),
+        app_name=escape(config.app_name),
         content=(
             f'<p style="margin:0 0 12px 0;line-height:1.5;color:#374151;">'
-            f"Hi {_esc(user.name)}, someone requested a password reset for your "
-            f"{_esc(config.app_name)} account. Click the button below to choose a new password."
+            f"Hi {escape(user.name)}, someone requested a password reset for your "
+            f"{escape(config.app_name)} account. Click the button below to choose a new password."
             "</p>"
-            + _BUTTON.format(url=_esc(reset_url, quote=True), label="Reset password")
+            + _BUTTON.format(url=escape(reset_url, quote=True), label="Reset password")
             + f'<p style="margin:24px 0 0 0;line-height:1.5;color:#6b7280;font-size:13px;">'
             f"This link expires in {hours} {hour_unit} "
             "and can only be used once. If you didn't request this, you can "
@@ -299,14 +299,14 @@ def render_admin_signin(signin_url: str, config: ParbakedConfig) -> EmailMessage
         "If you didn't request this, you can ignore the email.\n"
     )
     html = _shell(
-        title=f"Sign in to admin — {_esc(config.app_name)}",
-        heading=f"Sign in to {_esc(config.app_name)} admin",
-        app_name=_esc(config.app_name),
+        title=f"Sign in to admin — {escape(config.app_name)}",
+        heading=f"Sign in to {escape(config.app_name)} admin",
+        app_name=escape(config.app_name),
         content=(
             '<p style="margin:0 0 12px 0;line-height:1.5;color:#374151;">'
             "Click the button below to sign in to the admin dashboard."
             "</p>"
-            + _BUTTON.format(url=_esc(signin_url, quote=True), label="Sign in")
+            + _BUTTON.format(url=escape(signin_url, quote=True), label="Sign in")
             + '<p style="margin:24px 0 0 0;line-height:1.5;color:#6b7280;font-size:13px;">'
             "This link expires in 15 minutes. "
             "If you didn't request it, you can ignore this email."
@@ -347,17 +347,17 @@ def render_email_change_verify(
         "change happens until the link is clicked.\n"
     )
     html = _shell(
-        title=f"Confirm your new email — {_esc(config.app_name)}",
+        title=f"Confirm your new email — {escape(config.app_name)}",
         heading="Confirm your new email",
-        app_name=_esc(config.app_name),
+        app_name=escape(config.app_name),
         content=(
             f'<p style="margin:0 0 12px 0;line-height:1.5;color:#374151;">'
-            f"Hi {_esc(user.name)}, you asked to change the email on your "
-            f"{_esc(config.app_name)} account to "
-            f"<strong>{_esc(new_email)}</strong>. Click the button below to "
+            f"Hi {escape(user.name)}, you asked to change the email on your "
+            f"{escape(config.app_name)} account to "
+            f"<strong>{escape(new_email)}</strong>. Click the button below to "
             "confirm."
             "</p>"
-            + _BUTTON.format(url=_esc(verify_url, quote=True), label="Confirm new email")
+            + _BUTTON.format(url=escape(verify_url, quote=True), label="Confirm new email")
             + f'<p style="margin:24px 0 0 0;line-height:1.5;color:#6b7280;font-size:13px;">'
             f"This link expires in {hours} {hour_unit} "
             "and can only be used once. If you didn't request this, you can "
@@ -393,14 +393,14 @@ def render_email_changed_notice(
         "freeze the account.\n"
     )
     html = _shell(
-        title=f"Your email was changed — {_esc(config.app_name)}",
+        title=f"Your email was changed — {escape(config.app_name)}",
         heading="Your email address was changed",
-        app_name=_esc(config.app_name),
+        app_name=escape(config.app_name),
         content=(
             f'<p style="margin:0 0 12px 0;line-height:1.5;color:#374151;">'
-            f"Hi {_esc(user.name)}, the email address on your "
-            f"{_esc(config.app_name)} account was just changed to "
-            f"<strong>{_esc(new_email)}</strong>. Your existing sessions have "
+            f"Hi {escape(user.name)}, the email address on your "
+            f"{escape(config.app_name)} account was just changed to "
+            f"<strong>{escape(new_email)}</strong>. Your existing sessions have "
             "been signed out as a precaution."
             "</p>"
             f'<p style="margin:24px 0 0 0;line-height:1.5;color:#6b7280;font-size:13px;">'
@@ -428,12 +428,12 @@ def render_user_rejected(user: User, config: ParbakedConfig) -> EmailMessage:
         "— The team\n"
     )
     html = _shell(
-        title=f"About your signup — {_esc(config.app_name)}",
+        title=f"About your signup — {escape(config.app_name)}",
         heading="About your signup",
-        app_name=_esc(config.app_name),
+        app_name=escape(config.app_name),
         content=(
             f'<p style="margin:0 0 12px 0;line-height:1.5;color:#374151;">'
-            f"Hi {_esc(user.name)}, thanks for your interest in {_esc(config.app_name)}. "
+            f"Hi {escape(user.name)}, thanks for your interest in {escape(config.app_name)}. "
             "Unfortunately we weren't able to approve your account at this time."
             "</p>"
         ),

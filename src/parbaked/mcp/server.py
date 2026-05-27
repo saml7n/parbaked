@@ -136,7 +136,7 @@ def _coerce_port(port: Any) -> tuple[int | None, dict[str, Any] | None]:
 
 
 def _port_bindable(port: int) -> bool:
-    """Return True iff the current process can bind ``0.0.0.0:port``.
+    """Return True iff the current process can bind ``127.0.0.1:port``.
 
     Probes with a short-lived non-blocking socket so the MCP transport
     isn't held up by any kernel-level retry. ``PermissionError`` on
@@ -144,11 +144,19 @@ def _port_bindable(port: int) -> bool:
     ``CAP_NET_BIND_SERVICE`` / root) surfaces as ``False`` so
     :func:`tool_dev` can return the friendly envelope instead of
     spawning a doomed uvicorn (#559).
+
+    The probe address matches what ``tool_dev`` actually launches
+    uvicorn against (``--host 127.0.0.1``) so a successful probe
+    really does predict a successful uvicorn bind. Probing on
+    ``0.0.0.0`` (the pre-codeql-triage default) would also trip
+    ``py/bind-socket-all-network-interfaces`` (#940) without giving
+    a more accurate signal, since uvicorn never asks for the
+    wildcard interface from this code path.
     """
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setblocking(False)
     try:
-        sock.bind(("0.0.0.0", port))
+        sock.bind(("127.0.0.1", port))
     except PermissionError:
         return False
     except OSError:

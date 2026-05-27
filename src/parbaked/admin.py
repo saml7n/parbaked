@@ -27,7 +27,7 @@ import random as _random
 import secrets as _secrets
 import time
 from collections.abc import Callable
-from html import escape as _esc
+from html import escape
 from uuid import UUID
 
 from fastapi import APIRouter, Cookie, Depends, Form, HTTPException, Query, Request, status
@@ -292,10 +292,10 @@ def _render_password_login_form(
     action_url: str, csrf: str, error: str | None = None
 ) -> str:
     """No-email mode: form asks for the shared admin password."""
-    message_html = f'<p class="err">{_esc(error)}</p>' if error else ""
+    message_html = f'<p class="err">{escape(error)}</p>' if error else ""
     return _LOGIN_FORM_HTML.format(
-        action=_esc(action_url, quote=True),
-        csrf=_esc(csrf, quote=True),
+        action=escape(action_url, quote=True),
+        csrf=escape(csrf, quote=True),
         sub="Sign in to manage signups.",
         message_html=message_html,
         field_id="password",
@@ -317,14 +317,14 @@ def _render_email_login_form(
     """Email mode: form asks for the admin email; on submit a magic link
     is mailed if the address matches ``config.admin_email``."""
     if error:
-        message_html = f'<p class="err">{_esc(error)}</p>'
+        message_html = f'<p class="err">{escape(error)}</p>'
     elif info:
-        message_html = f'<p class="ok">{_esc(info)}</p>'
+        message_html = f'<p class="ok">{escape(info)}</p>'
     else:
         message_html = ""
     return _LOGIN_FORM_HTML.format(
-        action=_esc(action_url, quote=True),
-        csrf=_esc(csrf, quote=True),
+        action=escape(action_url, quote=True),
+        csrf=escape(csrf, quote=True),
         sub="Enter your admin email — we'll send a one-time sign-in link.",
         message_html=message_html,
         field_id="email",
@@ -358,8 +358,8 @@ def _render_action_row(
     from parbaked but are escaped defensively. ``user.id`` is a UUID
     (safe alphabet) and the action triple is hard-coded by the caller.
     """
-    safe_prefix = _esc(prefix, quote=True)
-    safe_csrf = _esc(csrf, quote=True)
+    safe_prefix = escape(prefix, quote=True)
+    safe_csrf = escape(csrf, quote=True)
     forms = "\n          ".join(
         f'<form method="post" action="{safe_prefix}/{user.id}/{path}" style="display: inline">\n'
         f'            <input type="hidden" name="_csrf" value="{safe_csrf}">\n'
@@ -369,8 +369,8 @@ def _render_action_row(
     )
     return f"""\
       <tr>
-        <td>{_esc(user.name)}</td>
-        <td>{_esc(user.email)}</td>
+        <td>{escape(user.name)}</td>
+        <td>{escape(user.email)}</td>
         <td>{when}</td>
         <td class="actions">
           {forms}
@@ -568,12 +568,12 @@ def _render_jobs_dashboard(
         )
     except (ValueError, _PydValidationError, _InvalidRequestError) as exc:
         body = _JOBS_DASHBOARD_HTML.format(
-            app_name=_esc(config.app_name),
-            summary=_esc(
+            app_name=escape(config.app_name),
+            summary=escape(
                 f"{total} job(s) — error loading rows"
             ),
-            users_href=_esc(prefix, quote=True),
-            jobs_href=_esc(f"{prefix}/jobs", quote=True),
+            users_href=escape(prefix, quote=True),
+            jobs_href=escape(f"{prefix}/jobs", quote=True),
             filter_chips="",
             table_html=(
                 '<p class="empty">_parbaked_jobs row failed to '
@@ -581,7 +581,7 @@ def _render_jobs_dashboard(
                 "(hand-edited DB or raw SQL write). Inspect via "
                 "<code>sqlite3 parbaked.db &quot;SELECT * FROM "
                 "_parbaked_jobs&quot;</code>. Underlying error: "
-                f"{_esc(type(exc).__name__)}: {_esc(str(exc))}</p>"
+                f"{escape(type(exc).__name__)}: {escape(str(exc))}</p>"
             ),
             pager_html="",
         )
@@ -594,7 +594,7 @@ def _render_jobs_dashboard(
         cls = "chip active" if name == status_filter else "chip"
         href = base_href if name == "all" else f"{base_href}?status={name}"
         chip_links.append(
-            f'<a class="{cls}" href="{_esc(href, quote=True)}">{_esc(name)}</a>'
+            f'<a class="{cls}" href="{escape(href, quote=True)}">{escape(name)}</a>'
         )
     filter_chips_html = "\n    ".join(chip_links)
 
@@ -623,14 +623,14 @@ def _render_jobs_dashboard(
         prev_html = '<span class="stale">‹ prev</span>'
     else:
         prev_html = (
-            f'<a href="{_esc(base_href, quote=True)}'
+            f'<a href="{escape(base_href, quote=True)}'
             f'?page={page - 1}{qs_suffix}">‹ prev</a>'
         )
     if next_disabled:
         next_html = '<span class="stale">next ›</span>'
     else:
         next_html = (
-            f'<a href="{_esc(base_href, quote=True)}'
+            f'<a href="{escape(base_href, quote=True)}'
             f'?page={page + 1}{qs_suffix}">next ›</a>'
         )
     pager_html = (
@@ -642,10 +642,10 @@ def _render_jobs_dashboard(
         summary += f" · filter: {status_filter}"
 
     body = _JOBS_DASHBOARD_HTML.format(
-        app_name=_esc(config.app_name),
-        summary=_esc(summary),
-        users_href=_esc(prefix, quote=True),
-        jobs_href=_esc(f"{prefix}/jobs", quote=True),
+        app_name=escape(config.app_name),
+        summary=escape(summary),
+        users_href=escape(prefix, quote=True),
+        jobs_href=escape(f"{prefix}/jobs", quote=True),
         filter_chips=filter_chips_html,
         table_html=table_html,
         pager_html=pager_html,
@@ -673,7 +673,7 @@ def _render_job_row(row) -> str:
     } else "pending"
     enqueued = row.enqueued_at.strftime("%Y-%m-%d %H:%M") if row.enqueued_at else "—"
     if row.status == "failed" and row.last_error:
-        last_activity = f'<span class="error-line">{_esc((row.last_error or "")[:60])}</span>'
+        last_activity = f'<span class="error-line">{escape((row.last_error or "")[:60])}</span>'
     elif row.completed_at:
         last_activity = row.completed_at.strftime("%Y-%m-%d %H:%M")
     elif row.started_at:
@@ -693,14 +693,14 @@ def _render_job_row(row) -> str:
     details_block = (
         "<details>"
         "<summary>View details</summary>"
-        f"<pre>{_esc(chr(10).join(detail_lines))}</pre>"
+        f"<pre>{escape(chr(10).join(detail_lines))}</pre>"
         "</details>"
     )
     return (
         "<tr>"
         f'<td class="id">{row.id}</td>'
-        f'<td class="fn">{_esc(row.function_ref)}{details_block}</td>'
-        f'<td><span class="badge {badge_class}">{_esc(row.status)}</span></td>'
+        f'<td class="fn">{escape(row.function_ref)}{details_block}</td>'
+        f'<td><span class="badge {badge_class}">{escape(row.status)}</span></td>'
         f"<td>{row.attempts}</td>"
         f"<td>{enqueued}</td>"
         f'<td class="error">{last_activity}</td>'
@@ -1060,18 +1060,18 @@ def build_admin_router(
         )
         response = HTMLResponse(
             _DASHBOARD_HTML.format(
-                app_name=_esc(config.app_name),
+                app_name=escape(config.app_name),
                 pending_summary=f"{len(verified_pending)} pending{unverified_note}",
                 pending_table=pending_table,  # rows already escaped per-cell
                 active_table=active_table,
                 rejected_table=rejected_table,
-                logout_action=_esc(f"{prefix}/logout", quote=True),
-                csrf=_esc(csrf, quote=True),
+                logout_action=escape(f"{prefix}/logout", quote=True),
+                csrf=escape(csrf, quote=True),
                 # Nav links for the cross-page admin chrome added in
                 # #446 — Users (this page) is rendered active; Jobs
                 # routes to the new dashboard at ``/auth/admin/jobs``.
-                users_href=_esc(prefix, quote=True),
-                jobs_href=_esc(f"{prefix}/jobs", quote=True),
+                users_href=escape(prefix, quote=True),
+                jobs_href=escape(f"{prefix}/jobs", quote=True),
             )
         )
         _set_csrf_cookie(response, csrf)

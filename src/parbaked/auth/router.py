@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from html import escape as _esc
+from html import escape
 
 from fastapi import (
     APIRouter,
@@ -151,7 +151,7 @@ class SignupRequest(BaseModel):
         # like "Sam\nAdmin: type help" passes the basic length/empty checks but
         # garbles every plain-text email body that interpolates {user.name}
         # (the Mail.app reader sees a fake second line). HTML output is
-        # _esc()'d so it's visually safe, but the plain-text rendering of
+        # escape()'d so it's visually safe, but the plain-text rendering of
         # ``Hi {user.name},`` is broken on every client. A custom SMTP
         # transport would also be CRLF-injectable via the subject line.
         # Tab and ordinary space are the only whitespace we keep — names like
@@ -361,10 +361,10 @@ _RESET_FORM_HTML = (
 
 
 def _render_reset_form(action_url: str, email: str, error: str | None = None) -> str:
-    error_html = f'<p class="err">{_esc(error)}</p>' if error else ""
+    error_html = f'<p class="err">{escape(error)}</p>' if error else ""
     return _RESET_FORM_HTML.format(
-        action=_esc(action_url, quote=True),
-        email=_esc(email),
+        action=escape(action_url, quote=True),
+        email=escape(email),
         error_html=error_html,
     )
 
@@ -421,9 +421,9 @@ def _ok_page(heading: str, body: str) -> HTMLResponse:
     """
     return HTMLResponse(
         _PAGE_SHELL.format(
-            title=_esc(heading),
-            heading=_esc(heading),
-            body=_esc(body),
+            title=escape(heading),
+            heading=escape(heading),
+            body=escape(body),
             cls="ok",
         )
     )
@@ -433,9 +433,9 @@ def _err_page(heading: str, body: str, status_code: int = 400) -> HTMLResponse:
     """Render the error page. Same escaping contract as :func:`_ok_page`."""
     return HTMLResponse(
         _PAGE_SHELL.format(
-            title=_esc(heading),
-            heading=_esc(heading),
-            body=_esc(body),
+            title=escape(heading),
+            heading=escape(heading),
+            body=escape(body),
             cls="nope",
         ),
         status_code=status_code,
