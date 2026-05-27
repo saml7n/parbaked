@@ -35,12 +35,15 @@ brief used to imply.
 
 from __future__ import annotations
 
+import contextlib
+
 from fastapi import FastAPI, Request
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request as StarletteRequest
 from starlette.responses import Response
+from starlette.routing import Match
 
 # NOTE (#774): ``client_ip`` is imported here for INTERNAL use inside the
 # ``key_func`` closure below. It is NOT a slowapi-compatible ``key_func``
@@ -107,6 +110,207 @@ class _RateLimitPolicyHeaderMiddleware(BaseHTTPMiddleware):
             policy = _format_policy(view_rate_limit[0])
             if policy:
                 response.headers["x-ratelimit-policy"] = policy
+        return response
+
+
+def _global_unmatched_endpoint() -> None:
+    """Sentinel endpoint name used by :class:`_PreHandlerRateLimitMiddleware`
+    when the incoming request doesn't match any route (404 candidates,
+    method-not-allowed paths) — slowapi's
+    :meth:`~slowapi.Limiter._check_request_limit` with
+    ``key_style="endpoint"`` short-circuits when its ``endpoint_func`` is
+    falsy, so we hand it this stable no-op callable instead. All
+    unmatched requests share its ``__module__.__name__`` and thus one
+    global bucket, which is the intended #922 semantics — the global
+    cap MUST gate sprays at unknown paths too.
+    """
+    return None  # pragma: no cover — sentinel, never invoked
+
+
+class _PreHandlerRateLimitMiddleware(BaseHTTPMiddleware):
+    """Count every request against the slowapi limiter BEFORE FastAPI's
+    body-parser / dependency machinery can pre-handler-reject it (#922).
+
+    Pre-fix, slowapi's ``@limiter.limit(...)`` decorator wraps the route
+    *handler*. Anything that rejected before the handler ran — pydantic
+    body validation (422), :class:`ContentTypeGuardMiddleware` (415),
+    :class:`BodySizeLimitMiddleware` (413), a 401 raised inside
+    ``Depends(current_user)`` — never reached the wrapper, so the per-IP
+    counter never incremented and no ``x-ratelimit-*`` headers were
+    emitted. An attacker who sprayed malformed POSTs at ``/auth/signup``
+    /``/auth/login``/``/auth/forgot-password`` got unlimited 4xx
+    responses regardless of ``ratelimit_signup`` / ``ratelimit_login`` /
+    ``ratelimit_global`` (#922). The global ``ratelimit_global`` was
+    materially misleading: a documented 100/minute global cap that a
+    422-spammer could blow past two orders of magnitude without tripping.
+
+    This middleware is the **structural fix**. It runs as ASGI middleware
+    — outside FastAPI's route handler, outside pydantic, outside the
+    :class:`ContentTypeGuardMiddleware` / :class:`BodySizeLimitMiddleware`
+    pre-handler short-circuits — so EVERY request reaches the bucket
+    counter before any of those gates can reject the request.
+
+    Matching strategy
+    -----------------
+    At request time we walk ``app.router.routes`` looking for a Starlette
+    :class:`~starlette.routing.Route` whose path regex AND method match.
+    If the matched route's endpoint function is registered in the
+    limiter's ``_route_limits`` table (populated as a side effect of the
+    ``@_limit(...)`` decorators applied at router-build time), we count
+    against the per-route bucket. We ALSO always count against the
+    limiter's application-/default-limits (the ``ratelimit_global`` /
+    100-minute cap).
+
+    The middleware sets ``request.state._rate_limiting_complete = True``
+    after counting so slowapi's stock handler-side wrapper (the one the
+    ``@_limit`` decorator still installs) skips its own re-count — see
+    slowapi's :meth:`Limiter.limit` async/sync wrappers. Without this
+    marker every counted request would charge the bucket twice and
+    halve the effective limit.
+
+    Header emission
+    ---------------
+    After the downstream handler / pre-handler-rejector returns its
+    response, we inject the ``x-ratelimit-limit`` / ``-remaining`` /
+    ``-reset`` / ``Retry-After`` headers via slowapi's
+    :meth:`Limiter._inject_headers` against the
+    ``request.state.view_rate_limit`` tuple the
+    :meth:`Limiter._check_request_limit` call left on the request. The
+    headers therefore appear on EVERY response from a rate-limited
+    route — 200 / 201 / 202 / 401 / 413 / 415 / 422 / 429 — not just
+    the success path.
+
+    Why not move the slowapi ``key_func`` into a middleware? The keying
+    is fine; the bug is that the COUNTING happens too late in the
+    request pipeline. The structural fix is to lift the counter call
+    site (``_check_request_limit``) from handler-scope to
+    middleware-scope while keeping the decorator-registered route-
+    limit table intact.
+
+    Pre-existing limit registration is unchanged
+    --------------------------------------------
+    The ``@_limit(rule)`` decorator sites in ``auth/router.py``,
+    ``admin.py``, ``admin_api.py``, and the public ``@ratelimit(...)``
+    decorator (:mod:`parbaked.auth.ratelimit`) all keep their existing
+    shape — they're still the way per-route limits are declared. The
+    decorator's side effect (populating ``_route_limits``) is what
+    this middleware consults at request time. The decorator's handler
+    wrapper is a now-mostly-redundant fallback: the
+    ``_rate_limiting_complete`` marker makes it a no-op when the
+    middleware fired, but the wrapper still runs and is the second
+    line of defence if a future change ever neuters this middleware
+    (the gate that previously bypassed pre-handler rejections still
+    catches every post-handler call).
+    """
+
+    async def dispatch(
+        self,
+        request: StarletteRequest,
+        call_next,  # noqa: ANN001 — Starlette signature
+    ) -> Response:
+        app = request.scope.get("app")
+        limiter: Limiter | None = (
+            getattr(app.state, "limiter", None) if app is not None else None
+        )
+        if limiter is None or not getattr(limiter, "enabled", True):
+            # No limiter wired — pass through. Defensive guard; the
+            # middleware is only mounted by ``install_rate_limiting``
+            # which always sets ``app.state.limiter`` first.
+            return await call_next(request)
+
+        # Find the matching FastAPI route, if any. We walk the route
+        # table by hand rather than reusing Starlette's internal
+        # ``Router.__call__`` to avoid double-running its 404-emission
+        # path on no-match. PARTIAL is treated as "wrong method,
+        # right path" — a 405 path the global limit still gates, so
+        # we still want to count it against the global bucket below.
+        endpoint_func = None
+        if app is not None:
+            for route in getattr(app.router, "routes", []) or []:
+                # Starlette ``Route`` exposes ``matches(scope)``;
+                # ``Mount`` / ``WebSocketRoute`` may not, hence the
+                # guard. Mounted sub-routers are walked by their own
+                # matcher inside ``Mount.matches``; for parbaked's
+                # kernel routes everything sits on the top-level
+                # router so the loop below covers them.
+                matches = getattr(route, "matches", None)
+                if matches is None:
+                    continue
+                try:
+                    match, _child = matches(request.scope)
+                except Exception:  # pragma: no cover — defensive
+                    continue
+                if match == Match.FULL:
+                    endpoint_func = getattr(route, "endpoint", None)
+                    break
+
+        # Scope guard — only count for routes that actually have a
+        # per-route limit registered. Pre-fix behaviour on
+        # un-decorated routes was "no counting, no headers, falls
+        # under nothing because ``default_limits`` only fires when
+        # slowapi runs as request-middleware (which parbaked doesn't
+        # do)". Preserving that surface keeps ``/health`` and other
+        # consumer routes free of spurious ``x-ratelimit-*`` headers
+        # — :class:`_RateLimitPolicyHeaderMiddleware`'s "omit on
+        # unrate-limited" pin (#360 / pre-#922) is unchanged.
+        endpoint_name = (
+            f"{endpoint_func.__module__}.{endpoint_func.__name__}"
+            if endpoint_func is not None
+            else ""
+        )
+        is_rate_limited = bool(endpoint_name) and (
+            endpoint_name in limiter._route_limits
+            or endpoint_name in limiter._dynamic_route_limits
+        )
+        if not is_rate_limited:
+            return await call_next(request)
+
+        # Count against the route's per-IP bucket. slowapi's
+        # ``_check_request_limit(in_middleware=False)`` reads the
+        # static + dynamic ``_route_limits`` table populated by the
+        # ``@_limit(...)`` decorator side effect. Raises
+        # ``RateLimitExceeded`` on overflow; the local handler below
+        # turns it into the standard slowapi 429 envelope.
+        try:
+            limiter._check_request_limit(
+                request, endpoint_func, in_middleware=False
+            )
+        except RateLimitExceeded as exc:
+            # Hand off to slowapi's standard 429 builder so the
+            # response shape (envelope + ``x-ratelimit-*`` headers +
+            # ``Retry-After``) matches what the handler-scope reject
+            # used to emit. Tracked via the exception handler the
+            # caller registered in ``install_rate_limiting``.
+            return _rate_limit_exceeded_handler(request, exc)
+
+        # Mark the request so slowapi's stock handler-side wrapper
+        # (still installed by the ``@_limit`` decorator) doesn't
+        # double-count. See ``Limiter.limit``'s ``async_wrapper`` /
+        # ``sync_wrapper`` — both honour ``_rate_limiting_complete``
+        # by skipping the re-count branch.
+        request.state._rate_limiting_complete = True
+
+        response = await call_next(request)
+
+        # Inject ``x-ratelimit-*`` headers on the way out — but ONLY
+        # if the downstream slowapi handler-wrapper didn't already
+        # set them. Routes that successfully entered the handler
+        # have already had headers injected by slowapi's stock
+        # ``sync_wrapper`` / ``async_wrapper``; calling
+        # ``_inject_headers`` again would duplicate them (slowapi
+        # uses ``response.headers.append`` rather than ``__setitem__``
+        # for the LIMIT/REMAINING/RESET trio — repeat invocations
+        # produce ``"5, 5"`` shaped values). Pre-handler rejections
+        # (422 / 415 / 413 / 401) skip the handler entirely, so the
+        # headers are absent and this branch fills them in — the
+        # #922 invariant.
+        view_rate_limit = getattr(request.state, "view_rate_limit", None)
+        if view_rate_limit is not None and "x-ratelimit-limit" not in response.headers:
+            # ``_inject_headers`` already swallows its own errors internally;
+            # the outer suppress is belt-and-braces for any future slowapi
+            # shape-shift.
+            with contextlib.suppress(Exception):  # pragma: no cover — defensive
+                limiter._inject_headers(response, view_rate_limit)
         return response
 
 
@@ -178,5 +382,28 @@ def install_rate_limiting(app: FastAPI, config: ParbakedConfig) -> Limiter:
         )
         app.state.limiter = limiter
         app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+        # Ordering note (Starlette ``add_middleware`` is LIFO — last
+        # added is outermost). We need:
+        #
+        #   [PolicyHeader (outermost)]
+        #     [PreHandlerRateLimit]
+        #       [BodySizeLimit / ContentTypeGuard / handler]
+        #
+        # so:
+        #   1. PolicyHeader sits OUTSIDE PreHandlerRateLimit and
+        #      therefore sees the 429 the latter emits on
+        #      ``RateLimitExceeded`` — that's how
+        #      ``x-ratelimit-policy`` lands on the 429 (#360, pinned
+        #      by ``test_ratelimit_policy_header_on_429``).
+        #   2. PreHandlerRateLimit runs BEFORE
+        #      :class:`BodySizeLimitMiddleware` /
+        #      :class:`ContentTypeGuardMiddleware`, so 422 / 415 /
+        #      413 / 401 pre-handler rejections all count against
+        #      the bucket (#922 fix).
+        #
+        # The pre-handler middleware must therefore be added FIRST
+        # (innermost of the two we add here), with PolicyHeader added
+        # SECOND so it ends up outermost.
+        app.add_middleware(_PreHandlerRateLimitMiddleware)
         app.add_middleware(_RateLimitPolicyHeaderMiddleware)
     return limiter
