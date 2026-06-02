@@ -4405,6 +4405,87 @@ def test_dev_port_bindable_returns_false_on_permission_error(
     assert mcp._port_bindable(80) is False
 
 
+# -------------------- dev (#966: broken-toml gate, sibling of #924) ---------
+
+
+def test_dev_surfaces_broken_toml_and_skips_spawn(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """#966: ``tool_dev(port)`` against a malformed ``parbaked.toml``
+    must surface the standard parse-error envelope AND must NOT spawn
+    uvicorn. Pre-fix the tool returned ``ok: True`` with a pid + URL
+    for a server that immediately died inside the FastAPI app factory
+    on the ``ParbakedConfigError`` from ``_read_file`` — the operator
+    only found out by tailing ``.parbaked/dev.log``. Sibling-gap of
+    #924 (which wired the same gate into ``tool_add_route`` +
+    ``tool_add_model``). Fix mirrors #924 via
+    :func:`parbaked.mcp._shared.load_config` +
+    ``@with_config_error_envelope`` — runs immediately after the
+    ``_in_parbaked_project`` check so the gate fires BEFORE every
+    side effect (port probe, bind probe, ``Popen``)."""
+    (tmp_path / "parbaked.toml").write_text("this is = not [ valid toml ]]] }}}")
+    # Sentinels — any of these firing means the gate didn't run early
+    # enough. ``Popen`` is the headline bug (the spawned-but-doomed
+    # uvicorn); ``_port_in_use`` + ``_port_bindable`` are defensive
+    # pins so a future regression that moves the gate below the probes
+    # still gets caught.
+    monkeypatch.setattr(
+        mcp, "_port_in_use",
+        lambda _p: (_ for _ in ()).throw(
+            AssertionError("port probe should not fire on broken toml")
+        ),
+    )
+    monkeypatch.setattr(
+        mcp, "_port_bindable",
+        lambda _p: (_ for _ in ()).throw(
+            AssertionError("bind probe should not fire on broken toml")
+        ),
+    )
+    monkeypatch.setattr(
+        mcp.subprocess, "Popen",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("uvicorn must not be spawned on broken toml")
+        ),
+    )
+    result = mcp.tool_dev(port=8056)
+    assert result["ok"] is False
+    # Same wording as the other broken-toml surfaces (#335 / #924).
+    assert "parbaked.toml" in result["error"]
+    assert "TOMLDecodeError" in result["error"]
+    # No pid leak — the agent must NOT come away thinking a server is
+    # running. (Pre-fix this key was present alongside ``ok: True``.)
+    assert "pid" not in result
+
+
+def test_dev_broken_toml_gate_runs_before_port_coercion(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """#966 ordering pin: the broken-toml gate must run BEFORE
+    ``_coerce_port`` so a malformed parbaked.toml surfaces the
+    parse-error envelope regardless of whether the agent also passed
+    a non-int port. Pre-fix neither check ran for the broken-toml
+    case; this test pins that the parse error wins over an
+    otherwise-rejected port value (defensive against future reorders
+    that might gate the port coercion ahead of the config parse).
+    """
+    (tmp_path / "parbaked.toml").write_text("this is = not [ valid toml ]]] }}}")
+    monkeypatch.setattr(
+        mcp.subprocess, "Popen",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("uvicorn must not be spawned on broken toml")
+        ),
+    )
+    # Note: at the Python-direct-call level the strict ``Annotated[int,
+    # Field(strict=True)]`` isn't enforced (it's the FastMCP schema
+    # layer that validates), so a string port reaches the body — which
+    # is what we want here. The broken-toml gate sits ABOVE the port
+    # coerce, so the parse error fires first.
+    result = mcp.tool_dev(port=8056)
+    assert result["ok"] is False
+    assert "parbaked.toml" in result["error"]
+    assert "TOMLDecodeError" in result["error"]
+
+
 # -------------------- deploy --------------------
 
 
