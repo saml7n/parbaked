@@ -1274,6 +1274,43 @@ from parbaked **v{__version__}**.
   audit-events SQL table** to export — the events are in whatever log
   shipper you were running.
 
+## Scope and roadmap (what eject frees today vs v1.5.0)
+
+The escape-hatch promise has two halves. v1.4.x delivers one; v1.5.0
+will deliver the other. Stating both honestly so the operator
+reading this archive isn't surprised mid-migration:
+
+**Portable today (v1.4.x — what's in this archive):**
+
+- **Data.** Parbaked-owned tables AND your ``models.py`` tables ship
+  as CSVs (per-dialect DDL in ``schema.postgres.sql`` /
+  ``schema.sqlite.sql``). No parbaked-specific decoder needed.
+- **Consumer code.** ``hooks.py`` / ``models.py`` / ``routes/`` /
+  ``web/`` / ``pyproject.toml`` (plus the package-form ``models/``
+  directory) are copied verbatim from your project root.
+- **Deploy files.** ``Dockerfile`` + ``fly.toml`` are parbaked-generated
+  from ``parbaked.toml``; the copies here are the same files
+  ``parbaked deploy`` was building from. Edit them freely.
+
+Net: you can take your data + this archive + your cloud account and
+walk away.
+
+**Not yet generated — runtime independence (tracked in #972, v1.5.0):**
+
+- This archive does NOT include a standalone ``main.py`` that boots
+  WITHOUT parbaked installed. The ``Dockerfile`` CMD reads
+  ``uvicorn parbaked.runtime:create_app --factory`` — the kernel's
+  ASGI wiring ships by reference, not by inlined code.
+- To run the ejected app post-eject without parbaked on the dependency
+  list today, you'd write the entrypoint yourself: ~50-100 lines of
+  FastAPI covering route auto-discovery + the auth / admin / rate-limit
+  / body-size middleware stack.
+- v1.5.0 ships the lift via #972 — eject will emit a generated
+  ``main.py`` owning the ASGI app + middleware stack inline plus a
+  de-parbaked ``pyproject.toml``, so the export runs on plain
+  ``uvicorn main:app`` with no ``parbaked`` import. See
+  https://github.com/saml7n/parbaked/issues/972 for the v1.5.0 spec.
+
 ## Full contract
 
 The complete stability commitment — column-by-column schema notes,
@@ -1572,7 +1609,9 @@ def eject(
     for t in consumer_tables:
         exported_table_columns[t.name] = {c.name for c in t.columns}
     live_indexes = _live_sqlite_indexes(
-        engine, exported_table_columns, warnings_out=warnings_out,
+        engine,
+        exported_table_columns,
+        warnings_out=warnings_out,
     )
     postgres_ddl = _render_postgres_schema_sql(consumer_tables)
     sqlite_ddl = _render_sqlite_schema_sql(consumer_tables, live_indexes=live_indexes)
@@ -1618,8 +1657,7 @@ def eject(
             )
             if warnings_out is not None:
                 warnings_out.append(
-                    f"Skipping stale CSV cleanup for {stale!r}: "
-                    "resolved path escapes data/."
+                    f"Skipping stale CSV cleanup for {stale!r}: resolved path escapes data/."
                 )
             continue
         if stale_csv.is_file():
@@ -1646,7 +1684,9 @@ def eject(
     # convention as ``require_in_project`` / ``_autoload_consumer_models``).
     project_root = Path.cwd()
     consumer_code_files = _copy_consumer_code(
-        project_root, output_dir, warnings_out=warnings_out,
+        project_root,
+        output_dir,
+        warnings_out=warnings_out,
     )
 
     # Manifest pointing at the public Data Format Guarantees doc.

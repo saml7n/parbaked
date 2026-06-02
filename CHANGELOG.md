@@ -9,6 +9,10 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ## [Unreleased]
 
+### Documentation
+
+- **`parbaked eject` data-portability scope clarified; standalone-runtime lift split off to v1.5.0 (#812 + #972).** Three surfaces (README, AGENTS.md, and the generated `MANIFEST.md` template) now state explicitly what eject frees in v1.4.x versus what's coming in v1.5.0. Today's archive carries data (parbaked-owned + consumer-defined tables as CSVs / per-dialect SQL), consumer code (`hooks.py` / `models.py` / `routes/` / `web/` / `pyproject.toml`, already copied per the original #812 fix), and the parbaked-generated deploy files (`Dockerfile` / `fly.toml` / `.env.example`). The net is real: data + repo + cloud account = walk away anytime. What's **not** yet generated is a parbaked-independent ASGI entrypoint — the export's `Dockerfile` still boots via `uvicorn parbaked.runtime:create_app --factory`, so running the ejected app without parbaked on the dependency list today means writing the FastAPI wiring yourself. The runtime lift (generated `main.py` + de-parbaked `pyproject.toml`) is tracked in #972 for v1.5.0. No behaviour change; docs + MANIFEST template only. Closes #812; #972 remains open as the v1.5.0 deliverable.
+
 ## [1.4.1a5] — 2026-05-27
 
 Sixteen fixes spanning the a4 FULL-SUITE Phase 8 verdict (1 BLOCKER + 5 HIGH + 6 MED + 9 LOW + 3 spec/doc), one mid-review STABLE-BLOCKER (#916 advertised-API gap), the v1.4.1a4 prod-incident back-compat shim (#948 fairshare2 startup-validation regression), and the v1.4.1 CodeQL alert triage (141 → ~0 open).
