@@ -23,34 +23,33 @@ def _email_shape_error(email: str) -> dict[str, Any] | None:
     """Return an MCP error envelope if ``email`` doesn't parse as a valid
     address shape, else ``None``.
 
+    Thin re-export of
+    :func:`parbaked.auth._email_shape.email_shape_error_envelope` —
+    extracted into the shared module by #965 so the CLI ``users`` verbs
+    and the MCP ``tool_users_*`` tools call the same function and produce
+    identical rejection envelopes for the same malformed input. The
+    parity contract is locked by ``test_email_shape_parity_cli_mcp.py``.
+
+    Pre-#965 background:
+
     #934: pre-fix, ``tool_users_show("not-an-email")`` /
     ``tool_users_approve("@")`` reached the DB lookup and surfaced
     ``no user with email '...'`` — the same shape a non-existent (but
     well-formed) address gets. That confused agents into chasing a
     "missing user" when the real issue was an argv shape error.
 
-    Reuses :func:`parbaked.auth.tokens._is_valid_email_shape` (the same
-    pydantic ``EmailStr`` validator the HTTP signup / change-email
-    surfaces use, via ``ChangeEmailRequest`` / ``SignupRequest``) so
-    every parbaked surface that accepts an email argument enforces the
-    same shape. Same discipline as #604 (app_name Cf/Cc rejection) /
-    #716 (model identifier rejection) — push the argv-shape error to
-    the boundary rather than letting it bleed into a domain-lookup
-    miss.
+    Same discipline as #604 (app_name Cf/Cc rejection) / #716 (model
+    identifier rejection) — push the argv-shape error to the boundary
+    rather than letting it bleed into a domain-lookup miss.
 
     Called AFTER the existing ``isinstance(email, str)`` (#661) and
     surrogate-codepoint (#714) guards: those are guarding pydantic's
     own crash modes, while this guard is the post-type structural
     check that ``pydantic.EmailStr`` itself runs.
     """
-    from parbaked.auth.tokens import _is_valid_email_shape
+    from parbaked.auth._email_shape import email_shape_error_envelope
 
-    if not _is_valid_email_shape(email):
-        return {
-            "ok": False,
-            "error": f"invalid email format: {email!r}",
-        }
-    return None
+    return email_shape_error_envelope(email)
 
 
 def _mcp_safe_email_transport(config):
@@ -542,6 +541,19 @@ def tool_users_issue_reset(
             "ok": False,
             "error": "email contains surrogate codepoints (not valid UTF-8)",
         }
+    # #965: shape-validate the address at the tool boundary, mirroring
+    # the three sibling ``tool_users_*`` tools (#934 / PR #957) — which
+    # got this fix in v1.4.1a5 but missed this 4th tool. Pre-#965,
+    # ``tool_users_issue_reset("not-an-email")`` reached the DB lookup
+    # and surfaced ``no user with email 'not-an-email'``, the same
+    # shape a non-existent (but well-formed) address gets. Confuses
+    # agents into chasing a "missing user" when the real issue was an
+    # argv shape error. Shared helper with the CLI ``users issue-reset``
+    # verb so both surfaces return identical rejection envelopes (parity
+    # contract pinned by ``test_email_shape_parity_cli_mcp.py``).
+    shape_error = _email_shape_error(email)
+    if shape_error is not None:
+        return shape_error
     from sqlalchemy.exc import OperationalError
     from sqlmodel import select
 
