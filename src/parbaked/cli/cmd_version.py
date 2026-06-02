@@ -49,8 +49,11 @@ def version(
 ) -> None:
     """Print the installed parbaked version.
 
-    Default output is the bare version string for parity with
-    ``parbaked --version`` and the existing subcommand behaviour.
+    Default output is ``parbaked <v>`` — byte-identical to
+    ``parbaked --version`` / ``parbaked -V`` so an agent that parses
+    one and an agent that parses the other get the same string.
+    Pre-parity the subcommand emitted the bare version with no prefix,
+    which broke prefix-stripping parsers that exercised both surfaces.
     ``--json`` emits a structured envelope (``{"ok": true,
     "parbaked_version": "...", "python_version": "...", "install_path":
     "..."}``) for symmetry with ``parbaked status --json`` /
@@ -88,5 +91,7 @@ def version(
         return
 
     # ``markup=False`` so any future version string containing brackets
-    # round-trips verbatim.
-    console.print(__version__, markup=False, highlight=False)
+    # round-trips verbatim. Output is ``parbaked <v>`` (with prefix) to
+    # match ``--version`` / ``-V`` — agents parsing both surfaces get
+    # the same string (#967).
+    console.print(f"parbaked {__version__}", markup=False, highlight=False)
