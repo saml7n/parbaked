@@ -2298,11 +2298,18 @@ def purge_jobs(
     *,
     statuses: frozenset[str] | None = None,
     older_than_seconds: int = 7 * 24 * 3600,
+    include_corrupt: bool = False,
 ) -> dict[str, Any]:
     """Delete terminal-status rows whose ``completed_at`` is past the cutoff.
 
-    Returns ``{"ok": True, "deleted": N, "statuses": [...], "cutoff": "..."}``
-    so the caller can report "purged N row(s)" without re-querying.
+    Returns ``{"ok": True, "deleted": N, "statuses": [...], "cutoff": "...",
+    "corrupt_skipped": K, "corrupt_deleted": M}`` so the caller can
+    report "purged N row(s)" without re-querying. ``corrupt_skipped``
+    is the count of terminal rows whose ``completed_at`` failed to
+    parse as ISO 8601 (off-band row corruption — hand-edit / raw SQL)
+    and were therefore not touched by this sweep. ``corrupt_deleted``
+    is the count of such rows the operator opted to delete by passing
+    ``include_corrupt=True``.
 
     ``statuses`` defaults to ``{"done", "failed"}`` per the spec —
     ``cancelled`` rows are kept unless explicitly named so a forgetful
@@ -2314,9 +2321,26 @@ def purge_jobs(
     ``older_than_seconds`` is anchored on ``completed_at``, not
     ``enqueued_at`` — a job that ran to ``done`` last minute is fresh
     even if it was enqueued months ago. Spec default is 7 days
-    (604800 seconds). A row whose ``completed_at`` is ``None`` (would
-    only be a hand-edited DB) is excluded from the sweep by the cutoff
-    comparison.
+    (604800 seconds). A row whose ``completed_at`` is ``NULL`` is
+    excluded from the sweep (terminal-without-timestamp is itself a
+    corruption marker, but the cutoff-anchor semantic still applies).
+
+    Pre-#968 the candidate-selection went through the ORM with
+    ``WHERE completed_at < cutoff``, which SQLite evaluated as a
+    string-vs-datetime comparison: a non-ISO ``completed_at`` value
+    (``'also-bad'``, a hand-edit / raw-sqlite write) never matched
+    and the row was silently skipped, leaving an unpurgeable terminal
+    row that could only be removed by manual SQL (#968 — sibling-family
+    of #913 / #952 on the PURGE path). Now: pull
+    ``(id, completed_at)`` tuples via raw SQL (so the ORM's row-decoder
+    doesn't trip on the corrupt timestamp before we get a turn), parse
+    each ``completed_at`` in Python with :func:`datetime.fromisoformat`,
+    classify into eligible / inside-cutoff / corrupt, and delete by
+    id. Corrupt rows are surfaced in the envelope as ``corrupt_skipped``
+    by default; ``include_corrupt=True`` opts the operator in to
+    deleting them too (the escape hatch the issue named). The CLI
+    surfaces this via ``parbaked jobs purge --include-corrupt``; the
+    MCP via ``tool_jobs_purge(include_corrupt=True)``.
     """
     chosen = statuses if statuses is not None else _PURGE_DEFAULT_STATUSES
     invalid = chosen - TERMINAL_STATUSES
@@ -2329,26 +2353,101 @@ def purge_jobs(
             ),
         }
     cutoff = datetime.now(UTC) - _timedelta(seconds=older_than_seconds)
-    with Session(engine) as session:
-        rows = session.exec(
-            select(JobRecord)
-            .where(JobRecord.status.in_(list(chosen)))  # type: ignore[attr-defined]
-            .where(JobRecord.completed_at.is_not(None))  # type: ignore[union-attr]
-            .where(JobRecord.completed_at < cutoff)  # type: ignore[operator]
+    # Raw-SQL candidate scan: pull ``(id, completed_at)`` as strings so
+    # SQLAlchemy's row-decoder never sees the corrupt timestamp. The
+    # ORM ``select(JobRecord)`` path would trip ``_CORRUPT_ROW_EXC``
+    # on any row whose ``completed_at`` is unparseable (sibling of
+    # #913 / #952); we want a finer-grained surface here so the
+    # operator can see "you have K corrupt terminal rows" and decide
+    # whether to sweep them.
+    #
+    # Status filter stays in SQL — the corrupt-timestamp shape is
+    # specifically a ``completed_at`` problem, not a ``status``
+    # problem; SQLite type-affinity stores ``status`` as TEXT and
+    # an in-list match is safe regardless of timestamp shape.
+    #
+    # IN-binding uses the chosen set ordered so the SQL parameter
+    # list is deterministic for the logger / test snapshot below.
+    status_list = sorted(chosen)
+    placeholders = ", ".join(f":s{i}" for i in range(len(status_list)))
+    params = {f"s{i}": s for i, s in enumerate(status_list)}
+    eligible_ids: list[int] = []
+    corrupt_ids: list[int] = []
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT id, completed_at FROM _parbaked_jobs "
+                f"WHERE status IN ({placeholders}) "
+                "AND completed_at IS NOT NULL"
+            ),
+            params,
         ).all()
-        deleted = len(rows)
-        for row in rows:
-            session.delete(row)
-        session.commit()
+        for row_id, completed_at_raw in rows:
+            # Be tolerant of the column type the DB happens to hand
+            # back. SQLite stores ``completed_at`` as TEXT (SQLAlchemy
+            # serialises ``datetime`` to ISO 8601 on the in-band write
+            # path); a raw-sqlite write could put anything in here.
+            if isinstance(completed_at_raw, datetime):
+                # Some drivers / sqlite type-detect paths hand back a
+                # native datetime when the column was an ISO string.
+                parsed = (
+                    completed_at_raw
+                    if completed_at_raw.tzinfo is not None
+                    else completed_at_raw.replace(tzinfo=UTC)
+                )
+                if parsed < cutoff:
+                    eligible_ids.append(row_id)
+                continue
+            if not isinstance(completed_at_raw, str):
+                # Anything else (int / bytes) is corruption — the
+                # in-band write path never produces this shape.
+                corrupt_ids.append(row_id)
+                continue
+            try:
+                parsed = datetime.fromisoformat(completed_at_raw)
+            except ValueError:
+                # Off-band corruption — the headline #968 shape
+                # (``UPDATE ... SET completed_at='also-bad'``). Pre-#968
+                # the SQL cutoff comparison silently skipped this row;
+                # now we surface it.
+                corrupt_ids.append(row_id)
+                continue
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
+            if parsed < cutoff:
+                eligible_ids.append(row_id)
+        # Delete by id via raw SQL so we don't materialise the rows
+        # (sidestepping the ORM row-decoder one more time — same
+        # discipline as the candidate scan above).
+        to_delete = list(eligible_ids)
+        if include_corrupt:
+            to_delete.extend(corrupt_ids)
+        if to_delete:
+            id_placeholders = ", ".join(f":d{i}" for i in range(len(to_delete)))
+            del_params = {f"d{i}": rid for i, rid in enumerate(to_delete)}
+            conn.execute(
+                text(
+                    f"DELETE FROM _parbaked_jobs WHERE id IN ({id_placeholders})"
+                ),
+                del_params,
+            )
+            conn.commit()
+    deleted = len(eligible_ids) + (len(corrupt_ids) if include_corrupt else 0)
+    corrupt_skipped = 0 if include_corrupt else len(corrupt_ids)
+    corrupt_deleted = len(corrupt_ids) if include_corrupt else 0
     logger.info(
-        "purged %d job row(s) older than %s (statuses=%s)",
-        deleted, cutoff.isoformat(), sorted(chosen),
+        "purged %d job row(s) older than %s (statuses=%s, "
+        "corrupt_skipped=%d, corrupt_deleted=%d)",
+        deleted, cutoff.isoformat(), status_list,
+        corrupt_skipped, corrupt_deleted,
     )
     return {
         "ok": True,
         "deleted": deleted,
-        "statuses": sorted(chosen),
+        "statuses": status_list,
         "cutoff": cutoff.isoformat(),
+        "corrupt_skipped": corrupt_skipped,
+        "corrupt_deleted": corrupt_deleted,
     }
 
 
