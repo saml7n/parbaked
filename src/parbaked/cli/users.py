@@ -75,6 +75,56 @@ def _translate_no_such_table(exc: OperationalError, *, as_json: bool) -> None:
     raise typer.Exit(1) from exc
 
 
+def _reject_invalid_email_shape(email: str, *, as_json: bool) -> None:
+    """#965: enforce email-format up-front on the CLI ``users`` verbs.
+
+    Mirrors the MCP-side ``tool_users_*`` shape guard added in PR #957
+    (#934). Pre-fix, ``parbaked users approve not-an-email`` reached the
+    DB lookup and surfaced ``✗ no user with email 'not-an-email'`` — the
+    same shape a non-existent (but well-formed) address gets. That
+    confused agents into chasing a "missing user" when the real issue
+    was an argv shape error.
+
+    The MCP fix landed in v1.4.1a5 but missed the parallel CLI verbs
+    AND ``tool_users_issue_reset`` (the 4th MCP tool). #965 closes both
+    the CLI-parity gap and the missed 4th MCP tool, and extracts the
+    predicate + envelope helper into ``parbaked.auth._email_shape`` so
+    both surfaces consume one definition.
+
+    On rejection:
+
+    - ``--json`` mode: emit ``{"ok": False, "error": "invalid email
+      format: '<value>'"}`` envelope to stderr (matches MCP byte-for-
+      byte; the parity test asserts this) and raise ``typer.Exit(1)``.
+    - Plain mode: emit ``✗ invalid email format: '<value>'`` via
+      ``error()`` to stderr and raise ``typer.Exit(1)``.
+
+    On valid input: returns ``None`` — the caller proceeds with the
+    DB lookup.
+
+    Called BEFORE ``_find_user`` / any DB I/O so an invalid argv never
+    reaches the session.
+    """
+    # Import lazily so cold CLI import doesn't pay the pydantic
+    # validator construction cost on verbs that don't take an email
+    # (``users list``, ``users --help``).
+    from parbaked.auth._email_shape import email_shape_error_envelope
+
+    envelope = email_shape_error_envelope(email)
+    if envelope is None:
+        return
+    if as_json:
+        print(_json.dumps(envelope), file=_sys.stderr)
+        raise typer.Exit(1)
+    # Plain mode: surface the same error string the JSON envelope
+    # carries, prefixed by the standard ✗ glyph via ``error()``. The
+    # parity test asserts the substring is identical across CLI plain /
+    # CLI --json / MCP surfaces — don't reword without updating the
+    # test and the shared envelope helper in lockstep.
+    error(envelope["error"])
+    raise typer.Exit(1)
+
+
 def _find_user(session, email: str, *, as_json: bool = False) -> User:
     # Emails are stored lower-cased at signup (#164) — lower-case the
     # argument so `parbaked users show Foo@x.com` resolves the same row
@@ -241,6 +291,11 @@ def show_user(
     # #498: guard before any DB work so an outside-project invocation
     # doesn't leak a 0-byte ``parbaked.db`` into cwd.
     require_in_project("users show", as_json=as_json)
+    # #965: email-shape guard up front so a malformed argv returns the
+    # canonical ``invalid email format`` envelope rather than reaching
+    # the DB lookup and masquerading as ``no user with email '...'``.
+    # Mirrors ``tool_users_show`` via the shared helper.
+    _reject_invalid_email_shape(email, as_json=as_json)
     session = next(open_session(as_json=as_json))
     # In --json mode we must NOT let _find_user's rich ✗-prefixed
     # stderr leak — replace the human error with a JSON object on
@@ -344,6 +399,12 @@ def approve(
     # #498: guard before any DB work — see ``users show`` for the
     # 0-byte-db-leak rationale.
     require_in_project("users approve", as_json=as_json)
+    # #965: email-shape guard up front (mirrors ``tool_users_approve``
+    # via the shared helper). Pre-fix, ``parbaked users approve
+    # not-an-email`` reached the DB and surfaced ``no user with email
+    # 'not-an-email'`` instead of the canonical ``invalid email
+    # format`` envelope.
+    _reject_invalid_email_shape(email, as_json=as_json)
     from parbaked.cli.ops import resolved_localhost_base_url
 
     config = load_config(as_json=as_json)
@@ -470,6 +531,11 @@ def issue_reset(
     """
     # #498: guard before any DB work — same rationale as ``users show``.
     require_in_project("users issue-reset", as_json=as_json)
+    # #965: email-shape guard up front (mirrors ``tool_users_issue_reset``
+    # via the shared helper) so a malformed argv returns the canonical
+    # ``invalid email format`` envelope rather than the misleading ``no
+    # user with email`` miss.
+    _reject_invalid_email_shape(email, as_json=as_json)
     from parbaked.auth.tokens import create_password_reset_token
     from parbaked.cli.ops import (
         _read_dev_port,
@@ -578,6 +644,11 @@ def reject(
     """
     # #498: guard before any DB work — same rationale as ``users show``.
     require_in_project("users reject", as_json=as_json)
+    # #965: email-shape guard up front (mirrors ``tool_users_reject``
+    # via the shared helper) so a malformed argv returns the canonical
+    # ``invalid email format`` envelope rather than the misleading ``no
+    # user with email`` miss.
+    _reject_invalid_email_shape(email, as_json=as_json)
     from parbaked.cli.ops import resolved_localhost_base_url
 
     config = load_config(as_json=as_json)

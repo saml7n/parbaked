@@ -2724,6 +2724,35 @@ def test_934_users_reject_rejects_invalid_email_shape(
     assert "no user with email" not in result["error"]
 
 
+def test_965_users_issue_reset_rejects_invalid_email_shape(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#965: ``tool_users_issue_reset("not-an-email")`` must return
+    the canonical ``invalid email format`` envelope.
+
+    The original #934 fix (PR #957) added the shape guard to 3 of the
+    4 ``tool_users_*`` MCP tools but missed this 4th one. #965 closes
+    that sibling-sweep gap and extracts the helper into a shared
+    module so the CLI ``users`` verbs consume the same definition.
+    Sibling tests for the other 3 MCP tools live above
+    (``test_934_users_show_*`` / ``approve`` / ``reject``); the full
+    cross-surface matrix lives in
+    ``tests/test_email_shape_parity_cli_mcp.py``.
+    """
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    for bad in ("not-an-email", "@", "foo@", "@bar", "no-at-sign"):
+        result = mcp.tool_users_issue_reset(bad)
+        assert result["ok"] is False, (bad, result)
+        assert "invalid email format" in result["error"], (bad, result)
+        # NOT the no-user miss message — that's the regression
+        # #965 closes.
+        assert "no user with email" not in result["error"], (bad, result)
+
+
 def test_users_show_friendly_error_when_db_not_initialised(
     tmp_path: Path, monkeypatch
 ) -> None:
