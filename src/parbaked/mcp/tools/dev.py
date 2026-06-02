@@ -22,7 +22,10 @@ from typing import Annotated, Any
 
 from pydantic import Field
 
+from parbaked.mcp._shared import load_config, with_config_error_envelope
 
+
+@with_config_error_envelope
 def tool_dev(port: Annotated[int, Field(strict=True)] = 8000) -> dict[str, Any]:
     """Start ``parbaked dev`` in the background. Returns the local URL.
 
@@ -33,6 +36,24 @@ def tool_dev(port: Annotated[int, Field(strict=True)] = 8000) -> dict[str, Any]:
 
     if not _srv._in_parbaked_project():
         return _srv._outside_project('dev')
+    # #966: surface a broken ``parbaked.toml`` BEFORE spawning uvicorn.
+    # Pre-fix, ``tool_dev(port)`` against a malformed parbaked.toml
+    # returned ``ok: True`` with a pid + URL — but the spawned uvicorn
+    # immediately died on the ``ParbakedConfigError`` raised by the
+    # FastAPI app factory, and the operator only found out by tailing
+    # ``.parbaked/dev.log``. Sibling-gap of #924 which added the same
+    # gate to ``tool_add_route`` + ``tool_add_model``: every OTHER MCP
+    # tool surfaces the TOML parse error via
+    # :func:`parbaked.mcp._shared.load_config` (the ``ParbakedConfig``
+    # constructor's ``_read_file`` translates ``tomllib.TOMLDecodeError``
+    # into ``ParbakedConfigError``, and the ``@with_config_error_envelope``
+    # decorator wraps it as the standard MCP envelope). Mirror the same
+    # precheck here so the broken-toml gate is byte-identical across the
+    # tool surface — and crucially, runs BEFORE ``Popen`` so the agent
+    # gets a structured rejection envelope instead of a doomed-to-die
+    # subprocess pid. The result is intentionally discarded — we only
+    # need the parse to fire.
+    load_config()
     # Coerce non-int ``port`` to int up front (#579). Pre-fix,
     # ``tool_dev(port="abc")`` let the raw ``TypeError`` from the
     # downstream ``int(port)`` / ``socket.connect_ex`` escape the tool
