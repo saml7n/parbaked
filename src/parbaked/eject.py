@@ -1258,8 +1258,12 @@ from parbaked **v{__version__}**.
   with any bcrypt-compliant library (`bcrypt` in Python, `bcryptjs` in
   Node, etc).
 - **Session tokens:** RFC 7519 JWT, HS256. Claims: ``sub`` (user UUID
-  string), ``iat`` (epoch seconds), ``exp`` (epoch seconds). Signed with
-  the secret from ``PARBAKED_JWT_SECRET``.
+  string), ``iat`` (epoch seconds), ``exp`` (epoch seconds), ``iss``
+  (issuer, the per-deployment string ``parbaked:{{app_name}}`` —
+  verified on every decode so a token minted by one deployment is
+  rejected by another even if ``PARBAKED_JWT_SECRET`` is accidentally
+  shared, the cross-app-token-confusion defense per #537 / #747).
+  Signed with the secret from ``PARBAKED_JWT_SECRET``.
 - **Magic-link tokens** (verify, approve, reset, admin sign-in) use
   the same HS256 algorithm with distinct ``aud`` claims —
   ``parbaked-verify``, ``parbaked-approval``,

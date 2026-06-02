@@ -758,11 +758,14 @@ def test_manifest_documents_format_details(tmp_path: Path) -> None:
     # Bcrypt cost factor
     assert "bcrypt" in manifest.lower()
     assert "12" in manifest  # the cost factor
-    # JWT algo + claims
+    # JWT algo + claims. ``iss`` is mandatory post-#537/#747 — an app
+    # re-implementing verification from MANIFEST alone would skip the
+    # cross-app-token-confusion defense without it (#969).
     assert "HS256" in manifest
     assert "sub" in manifest
     assert "iat" in manifest
     assert "exp" in manifest
+    assert "iss" in manifest
     # parbaked version stamped
     from parbaked import __version__
     assert __version__ in manifest
