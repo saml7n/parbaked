@@ -45,26 +45,19 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 import jwt
-from pydantic import EmailStr, TypeAdapter, ValidationError
 from sqlalchemy import text
 from sqlmodel import Session
 
 from parbaked.auth._tokens_core import mint, verify
 from parbaked.config import ParbakedConfig
 
-# Same email validator the request models (SignupRequest, ChangeEmailRequest,
-# etc.) use at the HTTP boundary. Reused here on the verify side as defense-
-# in-depth (#651): even though the mint side type-checks ``new_email`` via
-# the ChangeEmailRequest pydantic model, a token forged via a leaked secret
-# or hand-rolled in a Python REPL by an operator could carry a malformed
-# ``new_email`` claim. The verify path independently re-validates the shape
-# so a successfully-signed-but-malformed token can't mutate ``user.email``
-# to garbage. Same pattern as the per-user nonce defense from #542 — the
-# mint side validates AND the verify side independently re-validates.
-_EMAIL_VALIDATOR = TypeAdapter(EmailStr)
-# RFC 5321 / parbaked policy cap; mirrors the ``Field(max_length=254)`` on
-# every ``email`` / ``new_email`` request-model field.
-_EMAIL_MAX_LENGTH = 254
+# Email-shape predicate + envelope live in
+# :mod:`parbaked.auth._email_shape` since #965 — the CLI ``users`` verbs
+# and MCP ``tool_users_*`` tools both consume the same helper there. The
+# ``_is_valid_email_shape`` symbol below is preserved here as a thin
+# back-compat re-export for the HTTP-side defense-in-depth call in
+# :func:`verify_email_change_token` (#651) and any tests that imported
+# it from this module pre-#965.
 
 ApprovalAction = Literal["approve", "reject"]
 _AUDIENCE = "parbaked-approval"
@@ -525,14 +518,17 @@ def _is_valid_email_shape(value: str) -> bool:
     ``new_email`` at the HTTP boundary, the verify side independently re-
     validates so a forged-or-hand-minted token with a malformed
     ``new_email`` claim can't slip through to the user-row mutation.
+
+    Back-compat thin wrapper around
+    :func:`parbaked.auth._email_shape.is_valid_email_shape` (#965). The
+    predicate moved to the shared module so the CLI ``users`` verbs and
+    the MCP ``tool_users_*`` tools could consume the same definition;
+    this name is preserved for the HTTP-layer callers (and pinned tests)
+    that already import it.
     """
-    if len(value) > _EMAIL_MAX_LENGTH:
-        return False
-    try:
-        _EMAIL_VALIDATOR.validate_python(value)
-    except ValidationError:
-        return False
-    return True
+    from parbaked.auth._email_shape import is_valid_email_shape
+
+    return is_valid_email_shape(value)
 
 
 def _fresh_email_change_nonce() -> str:

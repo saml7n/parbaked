@@ -1,0 +1,134 @@
+"""Shared email-shape predicate + envelope for CLI/MCP parity (#965).
+
+Single source of truth for "is this string a syntactically-valid email
+address?". Before #965 this lived as:
+
+- ``parbaked.auth.tokens._is_valid_email_shape`` — the predicate, used
+  on the HTTP boundary (``verify_email_change_token`` defense-in-
+  depth) and indirectly by the MCP wrapper below.
+- ``parbaked.mcp.tools.users._email_shape_error`` — wrapped the
+  predicate into an MCP error envelope, applied to 3 of the 4
+  email-arg MCP tools in PR #957 (the #934 fix).
+
+That split bit us in v1.4.1a5 (#965): the #934 fix landed only on
+the MCP surface, and the parallel CLI ``parbaked users
+show/approve/reject/issue-reset`` verbs never got the same shape
+guard. An agent that shape-validated via MCP but acted via CLI saw
+divergent error text for the same malformed input — breaking the
+CLI/MCP parity contract the surfaces' docstrings explicitly assert.
+
+The fix is structural per [[feedback-structural-over-spot-fix]]: hoist
+the predicate and the envelope helper into one shared module that
+BOTH surfaces consume. The accompanying parity regression test
+(``test_email_shape_parity_cli_mcp.py``) asserts every email-arg verb
+across both surfaces produces an equivalent rejection envelope on the
+same malformed input, locking the contract against future drift.
+
+Public API:
+
+- :func:`is_valid_email_shape` — the predicate. ``True`` iff the
+  string parses cleanly as a pydantic ``EmailStr`` and is <= 254
+  chars (RFC 5321 ceiling).
+- :func:`email_shape_error_envelope` — MCP-style envelope. Returns
+  ``{"ok": False, "error": "invalid email format: '<value>'"}`` if
+  the shape is invalid, ``None`` if it's fine. The CLI emits the same
+  string via its ``error()`` helper / ``--json`` stderr envelope so
+  the two surfaces' rejection text matches byte-for-byte (see the
+  parity test).
+
+The legacy ``parbaked.auth.tokens._is_valid_email_shape`` symbol is
+kept as a thin re-export so HTTP-layer callers (and any pinned tests)
+continue to work unchanged.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+# Pydantic's ``EmailStr`` validator is the same one the HTTP signup /
+# change-email surfaces use via ``SignupRequest`` / ``ChangeEmailRequest``.
+# Sharing it here keeps the four entrypoints (HTTP, CLI, MCP, plus the
+# token-verify defense-in-depth path) on a single definition of "valid
+# email" — RFC 5321 length + RFC 5322 grammar, as pydantic interprets it.
+#
+# Lazy-built at first call so importing this module doesn't pay the
+# pydantic-validator construction cost during cold imports.
+_EMAIL_MAX_LENGTH = 254  # RFC 5321 §4.5.3.1.3 — local + "@" + domain
+_EMAIL_VALIDATOR: Any = None
+
+
+def _get_validator() -> Any:
+    """Lazy-init the pydantic ``EmailStr`` TypeAdapter.
+
+    Avoids paying the pydantic-import cost (~30 ms cold) just to import
+    ``parbaked.auth._email_shape`` — relevant for CLI command boot,
+    where the email predicate is only needed once per invocation and
+    only if an email-taking verb was actually called.
+    """
+    global _EMAIL_VALIDATOR
+    if _EMAIL_VALIDATOR is None:
+        from pydantic import EmailStr, TypeAdapter
+
+        _EMAIL_VALIDATOR = TypeAdapter(EmailStr)
+    return _EMAIL_VALIDATOR
+
+
+def is_valid_email_shape(value: str) -> bool:
+    """Return ``True`` iff ``value`` parses as ``EmailStr`` and is <= 254 chars.
+
+    Single source of truth shared by the HTTP boundary
+    (:func:`parbaked.auth.tokens.verify_email_change_token` defense-in-
+    depth), the CLI ``users`` verbs, and the MCP ``tool_users_*`` tools.
+
+    Callers are expected to have already type-guarded ``value`` as
+    ``str`` — passing a non-str (raises ``AttributeError`` somewhere
+    deep in pydantic) is a programming error this helper does not
+    paper over.
+    """
+    # ValidationError is the only thing pydantic's validate_python
+    # raises on a malformed shape; any other exception is a genuine
+    # bug we want to surface.
+    from pydantic import ValidationError
+
+    if len(value) > _EMAIL_MAX_LENGTH:
+        return False
+    try:
+        _get_validator().validate_python(value)
+    except ValidationError:
+        return False
+    return True
+
+
+def email_shape_error_envelope(email: str) -> dict[str, Any] | None:
+    """Return the canonical ``{"ok": False, "error": ...}`` envelope
+    if ``email`` doesn't parse as a valid address shape, else ``None``.
+
+    Single source of truth shared by:
+
+    - MCP ``tool_users_show`` / ``tool_users_approve`` /
+      ``tool_users_reject`` / ``tool_users_issue_reset`` (returned
+      directly as the tool response on rejection).
+    - CLI ``parbaked users show`` / ``users approve`` /
+      ``users reject`` / ``users issue-reset`` — under ``--json`` the
+      same envelope is written to stderr with RC=1; under plain mode
+      the envelope's ``error`` string is surfaced via ``error()``
+      (red ✗ prefix) with RC=1.
+
+    The envelope shape (``ok`` + ``error`` with the ``invalid email
+    format: '<value>'`` string) is the parity contract — see
+    ``test_email_shape_parity_cli_mcp.py``. Don't change the wording
+    without updating both the MCP and CLI sites in lockstep AND the
+    parity test, otherwise a consumer matching on the error substring
+    diverges across surfaces.
+
+    Called AFTER any ``isinstance(email, str)`` (#661) and
+    surrogate-codepoint (#714) guards: those are guarding pydantic's
+    own crash modes, while this guard is the post-type structural
+    check that ``pydantic.EmailStr`` itself runs.
+    """
+    if not is_valid_email_shape(email):
+        return {
+            "ok": False,
+            "error": f"invalid email format: {email!r}",
+        }
+    return None
