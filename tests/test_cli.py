@@ -1832,13 +1832,33 @@ def test_version_flag_short_prints_version_and_exits_zero() -> None:
 
 def test_version_subcommand_still_works() -> None:
     """The existing ``parbaked version`` subcommand stays as-is — the
-    --version flag is additive, not a replacement.
+    --version flag is additive, not a replacement. Post-#967 the
+    subcommand emits ``parbaked <v>`` (matching ``--version`` / ``-V``)
+    rather than the bare version string.
     """
     from parbaked import __version__
 
     result = runner.invoke(cli_app, ["version"])
     assert result.exit_code == 0, result.output
-    assert __version__ in _flatten(result.output)
+    assert f"parbaked {__version__}" in _flatten(result.output)
+
+
+def test_version_subcommand_matches_flag_shape() -> None:
+    """``parbaked version`` and ``parbaked --version`` / ``-V`` emit the
+    same ``parbaked <v>`` string (#967). Pre-#967 the subcommand printed
+    the bare version with no ``parbaked `` prefix, so agents parsing
+    both surfaces got different strings — pinned here so the parity
+    can't drift again.
+    """
+    from parbaked import __version__
+
+    sub_out = _flatten(runner.invoke(cli_app, ["version"]).output).strip()
+    long_out = _flatten(runner.invoke(cli_app, ["--version"]).output).strip()
+    short_out = _flatten(runner.invoke(cli_app, ["-V"]).output).strip()
+    expected = f"parbaked {__version__}"
+    assert sub_out == expected
+    assert long_out == expected
+    assert short_out == expected
 
 
 def test_version_flag_listed_in_root_help() -> None:
@@ -1893,16 +1913,18 @@ def test_version_subcommand_json_emits_envelope() -> None:
     assert payload["install_path"] is None or isinstance(payload["install_path"], str)
 
 
-def test_version_subcommand_default_unchanged() -> None:
-    """``parbaked version`` without ``--json`` is byte-identical to its
-    pre-#393 output — just the bare version string. Pinned so adding
-    the ``--json`` branch can't regress the default surface.
+def test_version_subcommand_default_shape() -> None:
+    """``parbaked version`` without ``--json`` emits ``parbaked <v>``
+    (matching ``--version`` / ``-V``). Pinned so adding the ``--json``
+    branch can't regress the default surface, and so the post-#967
+    prefix can't drift back to the bare string an agent parsing both
+    surfaces would have to special-case.
     """
     from parbaked import __version__
 
     result = runner.invoke(cli_app, ["version"])
     assert result.exit_code == 0, result.output
-    assert __version__ in _flatten(result.output)
+    assert f"parbaked {__version__}" in _flatten(result.output)
 
 
 def test_version_subcommand_help_advertises_json() -> None:
