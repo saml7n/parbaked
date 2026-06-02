@@ -456,6 +456,18 @@ def purge_jobs(
             "(minutes), '60s' (seconds). Default: 7d."
         ),
     ),
+    include_corrupt: bool = typer.Option(
+        False,
+        "--include-corrupt",
+        help=(
+            "Also delete terminal-status rows whose ``completed_at`` "
+            "failed to parse as ISO 8601 (off-band corruption, e.g. "
+            "a raw-sqlite hand-edit). Without this flag, such rows "
+            "are surfaced in the envelope as ``corrupt_skipped`` and "
+            "left in place. #968 — sibling of #913 / #952 on the "
+            "purge path."
+        ),
+    ),
     as_json: bool = typer.Option(
         False,
         "--json",
@@ -468,6 +480,12 @@ def purge_jobs(
     considered fresh even if it was enqueued ages ago. ``running`` and
     ``pending`` rows are NEVER touched; deleting in-flight work would
     race the worker and lose state.
+
+    Corrupt-timestamp rows (off-band hand-edit / raw-sqlite write that
+    landed a non-ISO value in ``completed_at``) are surfaced in the
+    envelope as ``corrupt_skipped`` rather than silently ignored (the
+    pre-#968 behaviour). Pass ``--include-corrupt`` to delete them too;
+    the count of deleted corrupt rows lands in ``corrupt_deleted``.
     """
     require_in_project("jobs purge", as_json=as_json)
     try:
@@ -503,6 +521,7 @@ def purge_jobs(
             engine,
             statuses=statuses,
             older_than_seconds=older_than_seconds,
+            include_corrupt=include_corrupt,
         )
     except OperationalError as exc:
         if "no such table" in str(exc).lower():
@@ -526,15 +545,32 @@ def purge_jobs(
         _emit_envelope(envelope, as_json=as_json)
         return
     except _CORRUPT_ROW_EXC as exc:
-        # #896 — ``purge_jobs`` materialises the selected rows (so the
-        # ``delete(row)`` loop has IDs to drop) and any one of them
-        # could trip the same row-deserialisation family. Route through
-        # the shared envelope.
+        # #896 — pre-#968 the purge ORM-materialised the candidate
+        # rows; any one whose ``completed_at`` failed to deserialise
+        # tripped this family. The #968 rewrite walks rows via raw
+        # SQL so the ``completed_at`` shape can't trip the row decoder
+        # any more, but the catch stays for the sibling shapes
+        # (``enqueued_at`` etc. — those don't currently load on the
+        # raw-SQL path, but a future column add could). Same envelope
+        # as the ``list`` / ``retry`` / ``cancel`` sites above.
         envelope = {"ok": False, "error": _corrupt_row_error(exc)}
         _emit_envelope(envelope, as_json=as_json)
         return
+    # Augment the success template with the corruption-noted skip /
+    # delete counts so an operator running ``parbaked jobs purge``
+    # without ``--json`` still sees the corrupt-row situation rather
+    # than the pre-#968 silent skip. Only mention them when non-zero
+    # so the common-case output stays the familiar one-liner.
+    template = "purged {deleted} row(s)"
+    if envelope.get("ok") and envelope.get("corrupt_skipped"):
+        template += (
+            "; {corrupt_skipped} corrupt-timestamp row(s) skipped "
+            "(re-run with --include-corrupt to delete them)"
+        )
+    elif envelope.get("ok") and envelope.get("corrupt_deleted"):
+        template += " (including {corrupt_deleted} corrupt-timestamp row(s))"
     _emit_envelope(
         envelope,
         as_json=as_json,
-        success_template="purged {deleted} row(s)",
+        success_template=template,
     )

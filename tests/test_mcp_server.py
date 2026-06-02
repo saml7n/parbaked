@@ -4990,6 +4990,83 @@ def test_tool_jobs_purge_rejects_non_terminal_status(
     assert "non-terminal" in result["error"]
 
 
+# -------------------- #968: MCP purge handles corrupt completed_at --------
+#
+# Sibling of #913 / #952 on the PURGE path. Pre-#968 the SQL cutoff was
+# a string-vs-datetime comparison: a non-ISO ``completed_at`` (raw-sqlite
+# hand-edit) never matched, so the row was silently skipped — the CLI /
+# MCP envelope reported ``deleted: 0`` with no signal that anything was
+# off, leaving the row only removable via manual SQL. Now both surfaces
+# surface ``corrupt_skipped`` by default and accept ``include_corrupt``
+# (CLI: ``--include-corrupt``; MCP: ``include_corrupt=True``) as the
+# escape hatch.
+
+
+def _seed_corrupt_completed_at_mcp(tmp_path: Path, status: str = "done") -> int:
+    """Inject a terminal row with a non-ISO ``completed_at`` via raw
+    sqlite3 into the project's DB. Mirrors the TESTER #968 reproducer
+    shape. Returns the inserted row's id."""
+    import sqlite3
+
+    con = sqlite3.connect(str(tmp_path / "pb.db"))
+    cur = con.execute(
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status, completed_at) "
+        "VALUES ('m.fn', '{}', '2020-01-01T00:00:00+00:00', 0, ?, 'also-bad')",
+        (status,),
+    )
+    row_id = cur.lastrowid
+    con.commit()
+    con.close()
+    return row_id
+
+
+def test_tool_jobs_purge_surfaces_corrupt_skipped_by_default(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#968: a corrupt-timestamp terminal row is surfaced as
+    ``corrupt_skipped`` in the envelope, NOT silently skipped."""
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    _seed_corrupt_completed_at_mcp(tmp_path)
+
+    result = mcp.tool_jobs_purge(older_than="1s")
+    assert result["ok"] is True
+    assert result["deleted"] == 0
+    assert result["corrupt_skipped"] == 1
+    assert result["corrupt_deleted"] == 0
+
+
+def test_tool_jobs_purge_include_corrupt_deletes_row(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#968 escape hatch: ``include_corrupt=True`` deletes corrupt
+    terminal rows. The count lands in ``corrupt_deleted``."""
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    _seed_corrupt_completed_at_mcp(tmp_path)
+
+    result = mcp.tool_jobs_purge(older_than="1s", include_corrupt=True)
+    assert result["ok"] is True
+    assert result["deleted"] == 1
+    assert result["corrupt_skipped"] == 0
+    assert result["corrupt_deleted"] == 1
+
+
+def test_tool_jobs_purge_rejects_non_bool_include_corrupt(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#968 + #676 type-guard family: an agent calling
+    ``tool_jobs_purge(include_corrupt='yes')`` gets a clean envelope,
+    not the truthy-string footgun (any non-empty string would be
+    ``True``)."""
+    _make_project(tmp_path)
+    _wire_mcp_to_test_db(tmp_path, monkeypatch)
+    result = mcp.tool_jobs_purge(include_corrupt="yes")  # type: ignore[arg-type]
+    assert result["ok"] is False
+    assert "include_corrupt must be a bool" in result["error"]
+
+
 # -------------------- build_server --------------------
 
 
@@ -5462,12 +5539,18 @@ def test_tool_jobs_cancel_corrupt_row_returns_friendly_envelope(
     assert "failed to deserialise" in result["error"]
 
 
-def test_tool_jobs_purge_corrupt_row_returns_friendly_envelope(
+def test_tool_jobs_purge_corrupt_enqueued_at_is_swept_by_id(
     tmp_path: Path, monkeypatch,
 ) -> None:
-    """#896 sibling (MCP): ``tool_jobs_purge`` materialises the candidate
-    rows before deleting them; a corrupt row in that set used to leak
-    ``ValueError`` mid-sweep."""
+    """#896 + #968 (MCP): pre-#968 ``tool_jobs_purge`` ORM-materialised
+    every candidate row, which tripped ``_CORRUPT_ROW_EXC`` on a row
+    whose ``enqueued_at`` failed to deserialise — friendly envelope,
+    no traceback. The #968 rewrite walks candidates via raw SQL so
+    ``enqueued_at`` never loads — the row's ``completed_at`` parses
+    fine, lands past the cutoff, and is swept by id. Net result: an
+    operator who couldn't previously purge this row can now (same
+    family-collapse extended). The regression invariant is: no leaked
+    traceback, ok=True, row gone."""
     _make_project(tmp_path)
     _wire_mcp_to_test_db(tmp_path, monkeypatch)
     _seed_corrupt_mcp_job(
@@ -5477,8 +5560,15 @@ def test_tool_jobs_purge_corrupt_row_returns_friendly_envelope(
         "VALUES ('m.fn', '{}', 'BAD', 0, 'done', '2020-01-01T00:00:00+00:00')",
     )
     result = mcp.tool_jobs_purge(older_than="1d")
-    assert result["ok"] is False
-    assert "failed to deserialise" in result["error"]
+    assert result["ok"] is True
+    assert result["deleted"] == 1
+    # Confirm the row is gone.
+    import sqlite3
+
+    con = sqlite3.connect(str(tmp_path / "pb.db"))
+    remaining = con.execute("SELECT COUNT(*) FROM _parbaked_jobs").fetchone()[0]
+    con.close()
+    assert remaining == 0
 
 
 # -------------- #682 / #683: envelope-discipline follow-ups (#661 family) ----

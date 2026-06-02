@@ -1273,6 +1273,131 @@ def test_purge_jobs_skips_rows_inside_cutoff(engine) -> None:
     assert out["deleted"] == 0
 
 
+# -------------- #968: purge handles corrupt-timestamp terminal rows -----
+#
+# Pre-#968, the cutoff comparison was a SQL string-vs-datetime: a non-ISO
+# ``completed_at`` value (``'also-bad'`` from a raw-sqlite hand-edit) never
+# matched the ``WHERE completed_at < cutoff`` predicate, so the row was
+# silently skipped and only removable via manual SQL. Sibling-fix of
+# #913 / #952 on the purge path.
+
+
+def _seed_corrupt_completed_at(engine, status: str = "done") -> int:
+    """Inject a terminal row with a non-ISO ``completed_at`` via raw SQL,
+    bypassing SQLModel's validation. Mirrors the TESTER #968 reproducer
+    shape — the same trick a hand-edited DB would represent. Returns
+    the inserted row's id."""
+    with engine.connect() as conn:
+        conn.execute(
+            pq.text(
+                "INSERT INTO _parbaked_jobs "
+                "(function_ref, args_json, enqueued_at, attempts, status, "
+                "completed_at) VALUES "
+                "(:fn, '{}', :enq, 0, :st, 'also-bad')"
+            ),
+            {
+                "fn": "m.fn",
+                "enq": (datetime.now(UTC) - timedelta(days=30)).isoformat(),
+                "st": status,
+            },
+        )
+        row_id = conn.execute(
+            pq.text("SELECT id FROM _parbaked_jobs ORDER BY id DESC LIMIT 1")
+        ).scalar_one()
+        conn.commit()
+    return row_id
+
+
+def test_purge_jobs_surfaces_corrupt_timestamp_rows(engine) -> None:
+    """#968: a terminal row with a non-ISO ``completed_at`` (raw-sqlite
+    hand-edit) is surfaced in the envelope as ``corrupt_skipped`` rather
+    than silently skipped by the SQL string-vs-datetime cutoff."""
+    now = datetime.now(UTC)
+    # Healthy old row (should be deleted) + corrupt-timestamp row (should
+    # be skipped and surfaced).
+    with Session(engine) as session:
+        session.add(JobRecord(
+            function_ref="m.fn", args_json="{}", status="done",
+            completed_at=now - timedelta(days=30),
+        ))
+        session.commit()
+    corrupt_id = _seed_corrupt_completed_at(engine)
+
+    out = pq.purge_jobs(engine, older_than_seconds=86400)
+    assert out["ok"] is True
+    assert out["deleted"] == 1  # healthy row only
+    assert out["corrupt_skipped"] == 1
+    assert out["corrupt_deleted"] == 0
+    # The corrupt row survives in the table — operator must opt in.
+    with engine.connect() as conn:
+        survivors = conn.execute(
+            pq.text("SELECT id FROM _parbaked_jobs")
+        ).all()
+    assert [r[0] for r in survivors] == [corrupt_id]
+
+
+def test_purge_jobs_include_corrupt_deletes_corrupt_rows(engine) -> None:
+    """#968 escape hatch: ``include_corrupt=True`` opts the operator
+    in to deleting corrupt-timestamp terminal rows. Count lands in
+    ``corrupt_deleted``."""
+    _seed_corrupt_completed_at(engine, status="done")
+    _seed_corrupt_completed_at(engine, status="failed")
+
+    out = pq.purge_jobs(engine, older_than_seconds=1, include_corrupt=True)
+    assert out["ok"] is True
+    assert out["corrupt_skipped"] == 0
+    assert out["corrupt_deleted"] == 2
+    # ``deleted`` is the total — eligible + corrupt — so the operator's
+    # "purged N row(s)" line stays correct.
+    assert out["deleted"] == 2
+    with engine.connect() as conn:
+        survivors = conn.execute(
+            pq.text("SELECT id FROM _parbaked_jobs")
+        ).all()
+    assert survivors == []
+
+
+def test_purge_jobs_corrupt_row_inside_status_filter_only(engine) -> None:
+    """``--status cancelled`` should only consider cancelled rows for
+    the corrupt-skipped count — a corrupt ``done`` row outside the
+    chosen status set isn't this sweep's business."""
+    _seed_corrupt_completed_at(engine, status="done")  # OUT of scope
+
+    out = pq.purge_jobs(
+        engine,
+        older_than_seconds=1,
+        statuses=frozenset({"cancelled"}),
+    )
+    assert out["ok"] is True
+    assert out["corrupt_skipped"] == 0
+    assert out["corrupt_deleted"] == 0
+    assert out["deleted"] == 0
+
+
+def test_purge_jobs_corrupt_completed_at_does_not_block_eligible_sweep(
+    engine,
+) -> None:
+    """The presence of a corrupt-timestamp row must NOT block deletion
+    of eligible rows in the same sweep. Pre-#968 the SQL filter
+    silently dropped the corrupt row (no crash but also no surface);
+    the new raw-SQL candidate scan must still delete every eligible
+    row regardless of corruption neighbours."""
+    now = datetime.now(UTC)
+    with Session(engine) as session:
+        for _ in range(3):
+            session.add(JobRecord(
+                function_ref="m.fn", args_json="{}", status="done",
+                completed_at=now - timedelta(days=30),
+            ))
+        session.commit()
+    _seed_corrupt_completed_at(engine)
+
+    out = pq.purge_jobs(engine, older_than_seconds=86400)
+    assert out["ok"] is True
+    assert out["deleted"] == 3
+    assert out["corrupt_skipped"] == 1
+
+
 def test_parse_older_than_accepts_days_and_hours() -> None:
     """Spec: ``Nd`` and ``Nh`` only."""
     assert pq.parse_older_than("7d") == 7 * 86400

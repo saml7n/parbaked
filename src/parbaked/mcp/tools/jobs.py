@@ -272,6 +272,7 @@ def tool_jobs_cancel(id: Annotated[int, Field(strict=True)]) -> dict[str, Any]:
 def tool_jobs_purge(
     status: str | None = None,
     older_than: str = "7d",
+    include_corrupt: bool = False,
 ) -> dict[str, Any]:
     """Delete terminal-status rows older than a cutoff (#446).
 
@@ -283,8 +284,18 @@ def tool_jobs_purge(
 
     ``older_than`` parses the same ``Nd`` / ``Nh`` shapes the CLI
     accepts. Returns ``{"ok": True, "deleted": N, "statuses": [...],
-    "cutoff": "..."}`` on success, ``{"ok": False, "error": "..."}``
-    on a parse or filter rejection.
+    "cutoff": "...", "corrupt_skipped": K, "corrupt_deleted": M}`` on
+    success, ``{"ok": False, "error": "..."}`` on a parse or filter
+    rejection.
+
+    ``include_corrupt`` (default ``False``) controls handling of
+    corrupt-timestamp terminal rows — rows whose ``completed_at``
+    failed to parse as ISO 8601 (a raw-sqlite hand-edit etc.). Pre-#968
+    those rows were silently skipped by the SQL string-vs-datetime
+    cutoff comparison and only removable via manual SQL; now they're
+    surfaced as ``corrupt_skipped`` by default, and
+    ``include_corrupt=True`` deletes them by id (count lands in
+    ``corrupt_deleted``). Sibling-fix of #913 / #952 on the purge path.
     """
     from parbaked.mcp import server as _srv
 
@@ -304,6 +315,18 @@ def tool_jobs_purge(
         return {
             "ok": False,
             "error": f"older_than must be a str, got {type(older_than).__name__}",
+        }
+    # #968: same type-guard family as ``status`` / ``older_than`` —
+    # an agent calling ``tool_jobs_purge(include_corrupt="yes")``
+    # otherwise leaks the truthy-string footgun (any non-empty string
+    # is ``True``). Reject up front with a clear error envelope.
+    if not isinstance(include_corrupt, bool):
+        return {
+            "ok": False,
+            "error": (
+                f"include_corrupt must be a bool, got "
+                f"{type(include_corrupt).__name__}"
+            ),
         }
     from sqlalchemy.exc import OperationalError
 
@@ -338,6 +361,7 @@ def tool_jobs_purge(
             engine,
             statuses=statuses,
             older_than_seconds=older_than_seconds,
+            include_corrupt=include_corrupt,
         )
     except OperationalError as exc:
         if "no such table" in str(exc).lower():

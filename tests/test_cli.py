@@ -3762,12 +3762,16 @@ def test_jobs_cancel_corrupt_timestamp_friendly_envelope(project_dir: Path) -> N
     assert "failed to deserialise" in result.output
 
 
-def test_jobs_purge_corrupt_timestamp_friendly_envelope(project_dir: Path) -> None:
-    """#896 sibling: ``jobs purge`` materialises every candidate row
-    before deleting it; a corrupt row in that result set used to leak
-    the same ``ValueError`` traceback. Now: friendly envelope, exit 1."""
-    # Row needs to look eligible for purge (status in done/failed,
-    # completed_at older than cutoff) so it gets into the SELECT.
+def test_jobs_purge_corrupt_enqueued_at_is_swept_by_id(project_dir: Path) -> None:
+    """#896 + #968: pre-#968 ``jobs purge`` ORM-materialised every
+    candidate row, which tripped ``_CORRUPT_ROW_EXC`` on a row whose
+    ``enqueued_at`` failed to deserialise (RC=1 friendly envelope —
+    no traceback). The #968 rewrite walks candidates via raw SQL so
+    ``enqueued_at`` never loads — the row's ``completed_at`` parses
+    fine, it lands past the cutoff, and the purge sweeps it by id.
+    Net result: an operator who couldn't previously purge this row
+    can now. No traceback either way; the regression check is
+    "no traceback, RC=0, row gone"."""
     _seed_corrupt_job(
         project_dir,
         "INSERT INTO _parbaked_jobs "
@@ -3775,9 +3779,104 @@ def test_jobs_purge_corrupt_timestamp_friendly_envelope(project_dir: Path) -> No
         "VALUES ('m.fn', '{}', 'BAD', 0, 'done', '2020-01-01T00:00:00+00:00')",
     )
     result = runner.invoke(cli_app, ["jobs", "purge", "--older-than", "1d"])
-    assert result.exit_code == 1, result.output
+    assert result.exit_code == 0, result.output
     assert "Traceback" not in result.output, result.output
-    assert "failed to deserialise" in result.output
+    assert "purged 1 row(s)" in result.output
+    # Confirm the row is actually gone.
+    import sqlite3
+
+    con = sqlite3.connect(str(project_dir / "parbaked.db"))
+    remaining = con.execute("SELECT COUNT(*) FROM _parbaked_jobs").fetchone()[0]
+    con.close()
+    assert remaining == 0
+
+
+# -------------------- #968: purge handles corrupt completed_at -------------
+#
+# Pre-#968, the cutoff comparison was SQL string-vs-datetime. A non-ISO
+# ``completed_at`` value (raw-sqlite hand-edit) never matched, so the
+# row was silently skipped — RC=0 "purged 0 row(s)" with no signal that
+# anything was off. Sibling-family of #913 / #952 on the PURGE path.
+
+
+def test_jobs_purge_corrupt_completed_at_surfaces_skipped_count(
+    project_dir: Path,
+) -> None:
+    """#968: a terminal row whose ``completed_at`` is a non-ISO value
+    is surfaced as ``corrupt_skipped`` in the envelope, not silently
+    dropped. Default behaviour leaves the row in place (operator
+    must opt in to deletion via ``--include-corrupt``)."""
+    _seed_corrupt_job(
+        project_dir,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status, completed_at) "
+        "VALUES ('m.fn', '{}', '2020-01-01T00:00:00+00:00', 0, 'done', 'also-bad')",
+    )
+    result = runner.invoke(
+        cli_app, ["jobs", "purge", "--older-than", "1s", "--json"]
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["ok"] is True
+    assert payload["deleted"] == 0
+    assert payload["corrupt_skipped"] == 1
+    assert payload["corrupt_deleted"] == 0
+    # Row survives — operator must opt in.
+    import sqlite3
+
+    con = sqlite3.connect(str(project_dir / "parbaked.db"))
+    remaining = con.execute("SELECT COUNT(*) FROM _parbaked_jobs").fetchone()[0]
+    con.close()
+    assert remaining == 1
+
+
+def test_jobs_purge_corrupt_completed_at_human_output_mentions_skip(
+    project_dir: Path,
+) -> None:
+    """#968: the human (non-JSON) ``parbaked jobs purge`` output also
+    surfaces the corrupt-skipped count so an operator who doesn't
+    pipe through jq still sees the situation."""
+    _seed_corrupt_job(
+        project_dir,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status, completed_at) "
+        "VALUES ('m.fn', '{}', '2020-01-01T00:00:00+00:00', 0, 'done', 'also-bad')",
+    )
+    result = runner.invoke(cli_app, ["jobs", "purge", "--older-than", "1s"])
+    assert result.exit_code == 0, result.output
+    assert "purged 0 row(s)" in result.output
+    assert "corrupt-timestamp" in result.output
+    assert "--include-corrupt" in result.output
+
+
+def test_jobs_purge_include_corrupt_deletes_corrupt_rows(
+    project_dir: Path,
+) -> None:
+    """#968 escape hatch: ``--include-corrupt`` opts the operator in
+    to deleting corrupt-timestamp rows. The row is removed; the
+    envelope reports ``corrupt_deleted``."""
+    _seed_corrupt_job(
+        project_dir,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status, completed_at) "
+        "VALUES ('m.fn', '{}', '2020-01-01T00:00:00+00:00', 0, 'done', 'also-bad')",
+    )
+    result = runner.invoke(
+        cli_app,
+        ["jobs", "purge", "--older-than", "1s", "--include-corrupt", "--json"],
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["ok"] is True
+    assert payload["deleted"] == 1
+    assert payload["corrupt_skipped"] == 0
+    assert payload["corrupt_deleted"] == 1
+    import sqlite3
+
+    con = sqlite3.connect(str(project_dir / "parbaked.db"))
+    remaining = con.execute("SELECT COUNT(*) FROM _parbaked_jobs").fetchone()[0]
+    con.close()
+    assert remaining == 0
 
 
 # -------------------- eject --json (#551) --------------------
