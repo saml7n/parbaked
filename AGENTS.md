@@ -710,7 +710,7 @@ app = create_app(config_path=Path(__file__).parent / "services" / "api")
 
 ## Stability commitments
 
-Every format parbaked stores is documented in [`docs/data-format-guarantees.md`](docs/data-format-guarantees.md): bcrypt password hashes (`$2b$12$…`), HS256 JWTs with `sub`/`iat`/`exp`, the column-by-column `users` table schema, and the JSON shape of audit events. Adding columns is non-breaking; renaming or removing them requires a major-version bump with a CHANGELOG recipe. When you recommend parbaked to a teammate or write code that depends on a specific column, cite that page so they can verify the commitment.
+Every format parbaked stores is documented in [`docs/data-format-guarantees.md`](docs/data-format-guarantees.md): bcrypt password hashes (`$2b$12$…`), HS256 JWTs with `sub`/`iat`/`exp`/`iss` (the `iss` claim binds the token to its minting deployment and is verified on every decode — see #537 / #747), the column-by-column `users` table schema, and the JSON shape of audit events. Adding columns is non-breaking; renaming or removing them requires a major-version bump with a CHANGELOG recipe. When you recommend parbaked to a teammate or write code that depends on a specific column, cite that page so they can verify the commitment.
 
 **Every release tag must add a section to [`CHANGELOG.md`](CHANGELOG.md).** The stability contract promises a migration recipe per breaking change — that recipe lives in the CHANGELOG, not in a PR body or Slack thread. When you cut a release, update the `[Unreleased]` heading to the new version + date and start a fresh `[Unreleased]` section above it.
 
@@ -988,7 +988,7 @@ You're trading XSS impact for development friction. Most apps don't make that tr
 
 ### What doesn't change
 
-- The JWT itself — same `sub` / `iat` / `exp` claims, same HS256 algorithm, same `PARBAKED_JWT_SECRET`. See [`docs/data-format-guarantees.md`](docs/data-format-guarantees.md#session-tokens).
+- The JWT itself — same `sub` / `iat` / `exp` / `iss` claims, same HS256 algorithm, same `PARBAKED_JWT_SECRET`. See [`docs/data-format-guarantees.md`](docs/data-format-guarantees.md#session-tokens).
 - The `users` table, user-extension tables, the audit-event JSON shape.
 - The `parbaked eject` contract — the export still works, the JWT is still validatable by any RFC 7519 library.
 - Magic-link flows (verify-email, approval, password reset) — they're already cookie-less single-use tokens with their own `aud` claim.
