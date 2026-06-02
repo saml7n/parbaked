@@ -108,7 +108,11 @@ Every byte parbaked owns is in a public, importable format:
 - **Users table:** documented column-by-column in [`docs/data-format-guarantees.md`](https://github.com/saml7n/parbaked/blob/main/docs/data-format-guarantees.md). Additive changes only between major versions.
 - **Audit events:** one JSON object per stdout line — ships to any log aggregator.
 
-When you outgrow parbaked, run `parbaked eject`. You get a `parbaked-export/` directory: PostgreSQL-compatible `schema.sql`, CSV data dumps, the generated `Dockerfile` + `fly.toml`, an `.env.example` listing the env-var contract, and a `MANIFEST.md` pointing back at the format docs. No vendor-specific decoders. No lobster trap.
+When you outgrow parbaked, run `parbaked eject`. You get a `parbaked-export/` directory: PostgreSQL-compatible `schema.sql`, CSV data dumps, the generated `Dockerfile` + `fly.toml`, an `.env.example` listing the env-var contract, your consumer code (`hooks.py`, `models.py`, `routes/`, `web/`, `pyproject.toml`) copied verbatim, and a `MANIFEST.md` pointing back at the format docs. No vendor-specific decoders.
+
+**What "no lobster trap" means in v1.4.x — and what's coming in v1.5.** Today, eject frees the load-bearing pieces: your data is in CSV / SQL / RFC-7519 JWTs / bcrypt 2b hashes (no parbaked-specific decoder needed), your consumer code lives in your own repo and gets copied into the archive, and the deploy files (`Dockerfile`, `fly.toml`, `.env.example`) are reproducible from `parbaked.toml` via `parbaked deploy`. The net is real: at any time you can walk away with your data + your repo + your cloud account, no parbaked-side cooperation required.
+
+What's **not yet** generated today is a parbaked-independent runtime — the ejected app's `Dockerfile` still boots via `uvicorn parbaked.runtime:create_app --factory`, so running it without parbaked installed means writing ~50-100 lines of FastAPI wiring (route auto-discovery, the auth / admin / rate-limit middleware stack) yourself. That standalone-runtime lift is tracked in [#972](https://github.com/saml7n/parbaked/issues/972) and ships in v1.5.0. Until then: full data + code + deploy portability today; full runtime portability when v1.5 lands.
 
 Every release adds a section to [`CHANGELOG.md`](https://github.com/saml7n/parbaked/blob/main/CHANGELOG.md), and breaking changes ship a migration recipe there.
 

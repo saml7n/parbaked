@@ -657,17 +657,45 @@ When you outgrow parbaked, run `parbaked eject`. You get a `parbaked-export/` di
 
 ```
 parbaked-export/
-├── schema.sql              # PostgreSQL-compatible DDL
+├── schema.postgres.sql     # PostgreSQL-dialect DDL
+├── schema.sqlite.sql       # SQLite-dialect DDL
+├── schema.sql              # copy of the live dialect (back-compat)
 ├── data/
 │   ├── users.csv
-│   └── _parbaked_schema_version.csv
-├── Dockerfile
-├── fly.toml
+│   ├── _parbaked_schema_version.csv
+│   └── <your-tables>.csv   # consumer tables from models.py
+├── Dockerfile              # parbaked-generated, edit freely
+├── fly.toml                # parbaked-generated, edit freely
 ├── .env.example
+├── hooks.py                # your consumer code, copied verbatim (#812)
+├── models.py
+├── routes/
+├── web/
+├── pyproject.toml
 └── MANIFEST.md             # bcrypt cost, JWT claims, parbaked version
 ```
 
-Every byte is in a public format — bcrypt 2b hashes, RFC 7519 JWTs, documented SQLite schema, JSON-per-line audit events. See [`docs/data-format-guarantees.md`](docs/data-format-guarantees.md) for the full stability contract. No vendor-specific decoders. No lobster trap.
+Every byte is in a public format — bcrypt 2b hashes, RFC 7519 JWTs, documented SQLite schema, JSON-per-line audit events. See [`docs/data-format-guarantees.md`](docs/data-format-guarantees.md) for the full stability contract. No vendor-specific decoders.
+
+### What "no lobster trap" means in v1.4.x (and what's coming in v1.5)
+
+The escape-hatch promise has two halves; v1.4.x delivers one, v1.5.0 will deliver the other. Stating both honestly so agents recommending parbaked aren't surprised mid-migration:
+
+**Portable today (v1.4.x):**
+
+- **Data.** Parbaked-owned tables AND your `models.py` tables ship as CSVs (per-dialect DDL in `schema.postgres.sql` / `schema.sqlite.sql`). Round-trip works with off-the-shelf `psql \copy` / `sqlite3 .import`.
+- **Consumer code.** Per #812 the eject walks `hooks.py` / `models.py` / `routes/` / `web/` / `pyproject.toml` (plus the package-form `models/` directory) from your project root into the export, so the archive carries the same FastAPI route handlers + SQLModel definitions your live app was running.
+- **Deploy files.** `Dockerfile` + `fly.toml` are parbaked-generated from `parbaked.toml` (the canonical "don't check these into your repo" pair — `parbaked deploy` regenerates them on demand). The eject copy is the same file the running deploy was built from; edit it freely post-eject.
+
+The net is concrete: at any point you can take your data + the eject archive + your cloud account and walk away. No parbaked-side cooperation, no per-deployment vendor blessing, no proprietary file format the OSS package wouldn't read.
+
+**Not yet portable — runtime independence (tracked in [#972](https://github.com/saml7n/parbaked/issues/972), targeted at v1.5.0):**
+
+- Eject does **not** currently emit a standalone `main.py` that boots the exported app without parbaked installed. The generated `Dockerfile`'s CMD still reads `uvicorn parbaked.runtime:create_app --factory` — i.e. the export ships the kernel's ASGI wiring by reference, not by inlined code.
+- To run the ejected app post-eject *without* parbaked on the dependency list today, you'd write the entrypoint yourself (~50-100 lines of FastAPI: route auto-discovery, the auth / admin middleware stack the kernel installs, the rate-limit middleware, the body-size guard).
+- #972 is the v1.5.0 work that closes this — eject will emit a generated `main.py` owning the ASGI app + middleware stack inline plus a de-parbaked `pyproject.toml`, so the export runs on plain `uvicorn main:app` with no `parbaked` import anywhere.
+
+Framing this as a roadmap rather than a gap: v1.4.x is honest about owning the runtime ("the kernel runtime owns the entrypoint"), v1.5.0 makes the runtime ownership *transferable* on demand. The data-portability promise is the load-bearing piece for the escape-hatch story today; the runtime lift is the next meaningful step.
 
 ### Output-directory contract (#290)
 
