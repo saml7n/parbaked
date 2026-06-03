@@ -42,7 +42,7 @@ dependencies = [
     # — see ``parbaked.cli._console`` and the CLI commands). Declaring
     # it explicitly so a future typer release that drops rich doesn't
     # silently break the CLI surface (#221).
-    "rich>=13.0",
+    "rich>=15.0.0",
     # Pin greenlet below 3.5.1 — that release shipped without Linux
     # wheels (only macOS universal2 + Windows arm64), and uv refuses
     # to resolve a project whose transitive deps lack a wheel for the
