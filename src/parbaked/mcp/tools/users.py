@@ -28,7 +28,7 @@ def _email_shape_error(email: str) -> dict[str, Any] | None:
     extracted into the shared module by #965 so the CLI ``users`` verbs
     and the MCP ``tool_users_*`` tools call the same function and produce
     identical rejection envelopes for the same malformed input. The
-    parity contract is locked by ``test_email_shape_parity_cli_mcp.py``.
+    parity contract is locked by ``test_email_shape_parity_all_surfaces.py``.
 
     Pre-#965 background:
 
@@ -550,7 +550,7 @@ def tool_users_issue_reset(
     # agents into chasing a "missing user" when the real issue was an
     # argv shape error. Shared helper with the CLI ``users issue-reset``
     # verb so both surfaces return identical rejection envelopes (parity
-    # contract pinned by ``test_email_shape_parity_cli_mcp.py``).
+    # contract pinned by ``test_email_shape_parity_all_surfaces.py``).
     shape_error = _email_shape_error(email)
     if shape_error is not None:
         return shape_error

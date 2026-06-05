@@ -2737,7 +2737,7 @@ def test_965_users_issue_reset_rejects_invalid_email_shape(
     Sibling tests for the other 3 MCP tools live above
     (``test_934_users_show_*`` / ``approve`` / ``reject``); the full
     cross-surface matrix lives in
-    ``tests/test_email_shape_parity_cli_mcp.py``.
+    ``tests/test_email_shape_parity_all_surfaces.py``.
     """
     _make_project(tmp_path)
     monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")

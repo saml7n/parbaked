@@ -139,17 +139,11 @@ def _user_view_dict(user: User) -> dict:
         "status": user.status.value,
         "email_verified": user.email_verified_at is not None,
         "email_verified_at": (
-            user.email_verified_at.isoformat()
-            if user.email_verified_at is not None
-            else None
+            user.email_verified_at.isoformat() if user.email_verified_at is not None else None
         ),
         "created_at": user.created_at.isoformat(),
-        "approved_at": (
-            user.approved_at.isoformat() if user.approved_at is not None else None
-        ),
-        "revoked_at": (
-            user.revoked_at.isoformat() if user.revoked_at is not None else None
-        ),
+        "approved_at": (user.approved_at.isoformat() if user.approved_at is not None else None),
+        "revoked_at": (user.revoked_at.isoformat() if user.revoked_at is not None else None),
     }
 
 
@@ -175,7 +169,43 @@ def _find_user_by_email(session: Session, email: str) -> User:
     ``Foo@x.com`` resolves the same row as ``foo@x.com`` — same
     discipline the CLI ``_find_user`` and MCP ``tool_users_show`` use,
     so the three surfaces never disagree about whether a user exists.
+
+    Shape guard (#981). Before the DB lookup, the ``{email}`` path-param
+    is run through the single shared
+    :func:`parbaked.auth._email_shape.email_shape_error_envelope` helper
+    that the CLI ``users`` verbs (#965) and the MCP ``tool_users_*``
+    tools (#934/#957) already consume. A malformed shape
+    (``not-an-email``, ``@``, ``foo@``) is rejected with a structured
+    400 carrying the canonical ``invalid email format: '<value>'`` core
+    message — byte-consistent with the other two surfaces — INSTEAD of
+    falling through to the misleading ``no user with email ...`` 404 a
+    well-formed-but-absent address gets. This is the third consumer of
+    the shared helper; the invariant is that EVERY email-input surface
+    validates shape via that one helper and rejects identically (locked
+    by ``test_email_shape_parity_all_surfaces.py``).
+
+    400 (not 422) matches the sibling input-validation error in this
+    module — the ``invalid status_filter`` 400 on ``GET /users`` (#569)
+    — so the admin API's own validation-failure status code stays
+    consistent across its routes.
+
+    The canonical message embeds the offending value via ``repr`` (the
+    ``!r`` in the shared helper), which is the same sanitisation the CLI
+    / MCP envelopes apply: control bytes / newlines are escaped, so the
+    path-param can't inject raw bytes into the JSON ``detail`` (the
+    Phase 2G log-injection concern). The response is ``application/json``
+    + ``X-Content-Type-Options: nosniff`` so there is no HTML-render /
+    XSS surface either way.
     """
+    from parbaked.auth._email_shape import email_shape_error_envelope
+
+    shape_error = email_shape_error_envelope(email)
+    if shape_error is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=shape_error["error"],
+        )
+
     user = session.exec(select(User).where(User.email == email.lower())).first()
     if user is None:
         raise HTTPException(
@@ -433,9 +463,13 @@ def build_admin_api_router(
         body = body or _ApproveRejectBody()
         user = _find_user_by_email(session, email)
         outcome = approve_user(
-            user, session,
-            config=config, email=_pick_transport(not body.email_user),
-            templates=templates, hooks=hooks, via="api",
+            user,
+            session,
+            config=config,
+            email=_pick_transport(not body.email_user),
+            templates=templates,
+            hooks=hooks,
+            via="api",
             ip=client_ip(request, config),
         )
         changed = outcome is ApproveOutcome.approved
@@ -464,9 +498,13 @@ def build_admin_api_router(
         body = body or _ApproveRejectBody()
         user = _find_user_by_email(session, email)
         outcome = reject_user(
-            user, session,
-            config=config, email=_pick_transport(not body.email_user),
-            templates=templates, hooks=hooks, via="api",
+            user,
+            session,
+            config=config,
+            email=_pick_transport(not body.email_user),
+            templates=templates,
+            hooks=hooks,
+            via="api",
             ip=client_ip(request, config),
         )
         changed = outcome is RejectOutcome.rejected
