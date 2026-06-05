@@ -44,6 +44,10 @@ from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 from parbaked.app import Parbaked
+from parbaked.auth._email_shape import (
+    SURROGATE_EMAIL_ERROR,
+    email_shape_error_envelope,
+)
 from parbaked.cli.main import app as cli_app
 from parbaked.email import ConsoleEmail
 from parbaked.mcp import server as mcp
@@ -300,3 +304,124 @@ def test_malformed_email_never_reaches_db_lookup_cli(
         assert "DB session opened" not in (
             result.output + (result.stderr or "")
         ), (verb, result.output, result.stderr)
+
+
+# -------------------- surrogate-email TEXT parity (#983) --------------------
+#
+# #714/#727 added a surrogate-codepoint pre-guard to the MCP tools that
+# emitted ``"email contains surrogate codepoints (not valid UTF-8)"``,
+# while the CLI fell through to the generic ``"invalid email format:
+# '...'"`` for the SAME lone-surrogate input — a CLI/MCP error-TEXT
+# divergence on a path this parity test didn't cover. #983 folds the
+# surrogate detection + canonical message into the shared
+# ``email_shape_error_envelope`` helper so all surfaces emit the SAME,
+# more-diagnostic surrogate message. These tests pin that:
+#
+#  (a) CLI + MCP produce byte-identical core text for a surrogate email;
+#  (b) that text is the diagnostic surrogate string, DISTINCT from the
+#      generic ``invalid email format`` used for non-surrogate malformed
+#      input (so a consumer can still tell the two failure modes apart).
+
+# A lone high surrogate (U+D800) in the local part — a valid Python str
+# but not encodable to UTF-8. A real shell argv is always UTF-8 so the
+# CLI can't receive this in practice, but the JSON-RPC MCP channel can;
+# the parity contract still requires identical text if it ever does.
+#
+# ``SURROGATE_EMAIL_ERROR`` is imported from the shared helper at module
+# top so this test fails loudly if the canonical wording is changed in
+# only one place.
+_SURROGATE_EMAIL = "\ud800@x.com"
+
+
+def test_surrogate_message_is_distinct_from_generic_malformed() -> None:
+    """The surrogate email yields the diagnostic surrogate message; a
+    non-surrogate malformed email yields the generic ``invalid email
+    format`` string. The two failure modes stay textually distinct.
+    """
+    surrogate_env = email_shape_error_envelope(_SURROGATE_EMAIL)
+    assert surrogate_env == {"ok": False, "error": SURROGATE_EMAIL_ERROR}
+    assert SURROGATE_EMAIL_ERROR == (
+        "email contains surrogate codepoints (not valid UTF-8)"
+    )
+
+    generic_env = email_shape_error_envelope("not-an-email")
+    assert generic_env == {
+        "ok": False,
+        "error": "invalid email format: 'not-an-email'",
+    }
+    # Distinct messages — a consumer can branch on which failure it hit.
+    assert surrogate_env["error"] != generic_env["error"]
+    assert "surrogate" not in generic_env["error"]
+    assert "invalid email format" not in surrogate_env["error"]
+
+
+@pytest.mark.parametrize(
+    "verb,tool",
+    [
+        ("show", mcp.tool_users_show),
+        ("approve", mcp.tool_users_approve),
+        ("reject", lambda e: mcp.tool_users_reject(e, no_email=True)),
+        ("issue-reset", mcp.tool_users_issue_reset),
+    ],
+)
+def test_mcp_surrogate_email_emits_diagnostic_message(
+    project_dir: Path, verb: str, tool
+) -> None:
+    """All 4 MCP tools reject a lone-surrogate email with the shared
+    diagnostic surrogate message (no longer an inline MCP-only string).
+    """
+    result = tool(_SURROGATE_EMAIL)
+    assert result["ok"] is False, (verb, result)
+    assert result["error"] == SURROGATE_EMAIL_ERROR, (verb, result)
+
+
+@pytest.mark.parametrize(
+    "verb,argv_tail",
+    [
+        ("show", ["--json"]),
+        ("approve", ["--no-email", "--json"]),
+        ("reject", ["--no-email", "--json"]),
+        ("issue-reset", ["--json"]),
+    ],
+)
+def test_cli_json_surrogate_email_matches_mcp_text(
+    project_dir: Path, verb: str, argv_tail: list[str]
+) -> None:
+    """CLI ``--json`` now emits the SAME surrogate message MCP does for
+    a lone-surrogate email — the #983 text-parity fix. Byte-identical
+    ``ok``/``error`` envelope.
+    """
+    argv = ["users", verb, _SURROGATE_EMAIL, *argv_tail]
+    result = runner.invoke(cli_app, argv)
+    assert result.exit_code == 1, (verb, result.output)
+    last_stderr_line = _strip_ansi(result.stderr).strip().split("\n")[-1]
+    payload_dict = json.loads(last_stderr_line)
+    assert payload_dict == {
+        "ok": False,
+        "error": SURROGATE_EMAIL_ERROR,
+    }, (verb, result.stderr)
+
+
+@pytest.mark.parametrize(
+    "verb,argv_tail",
+    [
+        ("show", []),
+        ("approve", ["--no-email"]),
+        ("reject", ["--no-email"]),
+        ("issue-reset", []),
+    ],
+)
+def test_cli_plain_surrogate_email_matches_mcp_text(
+    project_dir: Path, verb: str, argv_tail: list[str]
+) -> None:
+    """Plain-mode CLI surfaces the same diagnostic surrogate substring
+    MCP returns, prefixed by the house ✗ glyph — and NOT the generic
+    ``invalid email format`` string.
+    """
+    argv = ["users", verb, _SURROGATE_EMAIL, *argv_tail]
+    result = runner.invoke(cli_app, argv)
+    assert result.exit_code == 1, (verb, result.output)
+    combined = _strip_ansi(result.output + (result.stderr or ""))
+    assert SURROGATE_EMAIL_ERROR in combined, (verb, combined)
+    assert "invalid email format" not in combined, (verb, combined)
+    assert "no user with email" not in combined, (verb, combined)

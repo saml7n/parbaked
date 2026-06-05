@@ -9,6 +9,10 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ## [Unreleased]
 
+### Fixed
+
+- **CLI/MCP surrogate-email error-TEXT parity (#983).** Follow-up to the #965 envelope-shape parity: a lone-surrogate email (`"\ud800@x.com"`) was rejected by both surfaces, but with *different wording* — MCP emitted the diagnostic `email contains surrogate codepoints (not valid UTF-8)` (the #714/#727 MCP-only inline pre-guard) while the CLI fell through to the generic `invalid email format: '<value>'`, a path the #965 parity test didn't cover. Moved the surrogate detection + canonical message into the shared `parbaked.auth._email_shape` helper (new `has_surrogate_codepoints` predicate + `SURROGATE_EMAIL_ERROR` constant; `email_shape_error_envelope` now emits the surrogate message first, the generic message otherwise). Removed the four duplicated MCP-only inline surrogate pre-guards in `tool_users_show / approve / reject / issue_reset` — the helper is now the single owner, so CLI + MCP (and the HTTP admin API once #981 adopts the same helper) emit byte-identical core text. The more-diagnostic surrogate string is promoted as canonical (it names *why* the value isn't a transmittable address); non-surrogate malformed input stays `invalid email format`. Parity test extended to pin both the cross-surface text match and the surrogate-vs-generic distinction.
+
 ## [1.4.1a6] — 2026-06-02
 
 Sixth alpha of the v1.4.1 hotfix cycle — the a5 FULL-SUITE Phase 8 findings (1 MED + 3 LOW + 1 doc) plus the #812 eject-scope clarification. **First release under the private-repo / tag-only flow** — `release.yml` + `publish-mcp.yml` + `codeql.yml` were removed (no PyPI publish, no MCP Registry, no GHAS); this version exists as a git tag only. The 68 existing PyPI releases (v1.4.0 chain + v1.4.1a1..a5) are untouched.
