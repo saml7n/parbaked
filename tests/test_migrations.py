@@ -430,7 +430,12 @@ def test_admin_migrate_cli_brings_schema_up_to_date(
         env={"PARBAKED_DATABASE_URL": f"sqlite:///{db_path}"},
     )
     assert result.exit_code == 0, result.output
-    assert "up to date" in result.output
+    # #982 — the v0.7 DB seeded above replays the whole chain (0 → LATEST),
+    # so the human banner now reports the applied-steps line rather than
+    # the old (inaccurate) "up to date".
+    latest = LATEST_VERSION() if callable(LATEST_VERSION) else LATEST_VERSION
+    assert f"applied {int(latest)} migration" in result.output
+    assert f"0 → {int(latest)}" in result.output
 
     # Columns added
     engine = create_engine(f"sqlite:///{db_path}")
@@ -487,8 +492,15 @@ def test_admin_migrate_json_emits_envelope(tmp_path: Path, monkeypatch) -> None:
 
     payload = _json.loads(result.stdout)
     assert payload["ok"] is True
-    assert payload["status"] == "up_to_date"
+    # #982 — the v0.7 DB seeded above has no version row, so the runner
+    # replays the whole chain (0 → LATEST) and the envelope must report
+    # ``migrated`` with the version delta + applied count rather than the
+    # old hardcoded ``up_to_date``.
     latest = LATEST_VERSION() if callable(LATEST_VERSION) else LATEST_VERSION
+    assert payload["status"] == "migrated"
+    assert payload["from_version"] == 0
+    assert payload["to_version"] == int(latest)
+    assert payload["applied"] == int(latest)
     assert payload["schema_version"] == int(latest)
     assert payload["database_url"] == f"sqlite:///{db_path}"
 
@@ -498,6 +510,173 @@ def test_admin_migrate_json_emits_envelope(tmp_path: Path, monkeypatch) -> None:
     engine = create_engine(f"sqlite:///{db_path}")
     cols = _columns(engine, "users")
     assert "revoked_at" in cols
+
+
+# -------------------- #982: migrated-vs-current status --------------------
+#
+# Pre-fix: ``admin migrate --json`` hardcoded ``"status": "up_to_date"``
+# regardless of whether forward steps ran — a genuine 6→11 migration
+# reported ``up_to_date`` despite advancing the schema. The runner now
+# returns a :class:`MigrationResult` (from/to/applied) and the envelope
+# derives ``migrated`` vs ``up_to_date`` from it.
+
+
+def _make_runner():
+    from typer.testing import CliRunner
+
+    try:
+        return CliRunner(mix_stderr=False)
+    except TypeError:
+        # click 8.2+ removed ``mix_stderr`` — stderr is always separate.
+        return CliRunner()
+
+
+def _stamp_version(db_path: Path, version: int) -> None:
+    """Force the recorded schema version of an already-built DB back to
+    ``version`` so the next ``apply_migrations`` replays the tail of the
+    chain (the migrations are idempotent, so replaying is safe)."""
+    engine = create_engine(f"sqlite:///{db_path}")
+    with engine.begin() as conn:
+        conn.execute(
+            text("UPDATE _parbaked_schema_version SET version = :v"),
+            {"v": version},
+        )
+    engine.dispose()
+
+
+def test_apply_migrations_returns_result_already_current(tmp_path: Path) -> None:
+    """A fully-built DB at LATEST reports ``applied == 0`` and is not
+    ``migrated`` (#982)."""
+    pb = _build(tmp_path)
+    latest = LATEST_VERSION() if callable(LATEST_VERSION) else LATEST_VERSION
+    result = apply_migrations(pb.engine)
+    assert result.applied == 0
+    assert result.migrated is False
+    assert result.from_version == int(latest)
+    assert result.to_version == int(latest)
+
+
+def test_apply_migrations_returns_result_migrated(tmp_path: Path) -> None:
+    """Stamping a built DB back to version 6 and re-running reports
+    ``migrated`` with ``from_version=6``, ``to_version=LATEST``,
+    ``applied=LATEST-6`` (#982)."""
+    db_path = tmp_path / "parbaked.db"
+    _build(tmp_path)  # build a full LATEST-shape DB
+    latest = LATEST_VERSION() if callable(LATEST_VERSION) else LATEST_VERSION
+    _stamp_version(db_path, 6)
+
+    engine = create_engine(f"sqlite:///{db_path}")
+    result = apply_migrations(engine)
+    engine.dispose()
+
+    assert result.migrated is True
+    assert result.from_version == 6
+    assert result.to_version == int(latest)
+    assert result.applied == int(latest) - 6
+
+
+def test_admin_migrate_json_reports_migrated_after_stamp_back(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``admin migrate --json`` on a DB stamped back to v6 reports
+    ``status: migrated`` with the correct from/to/applied counts — the
+    headline #982 fix. Pre-fix this hardcoded ``up_to_date``."""
+    import json as _json
+
+    from parbaked.cli.main import app as cli_app
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "testapp"\n')
+
+    db_path = tmp_path / "parbaked.db"
+    _build(tmp_path)  # full LATEST-shape DB
+    latest = LATEST_VERSION() if callable(LATEST_VERSION) else LATEST_VERSION
+    _stamp_version(db_path, 6)
+
+    result = _make_runner().invoke(
+        cli_app,
+        ["admin", "migrate", "--json"],
+        env={"PARBAKED_DATABASE_URL": f"sqlite:///{db_path}"},
+    )
+    assert result.exit_code == 0, result.stdout + (result.stderr or "")
+
+    payload = _json.loads(result.stdout)
+    assert payload["ok"] is True
+    assert payload["status"] == "migrated"
+    assert payload["from_version"] == 6
+    assert payload["to_version"] == int(latest)
+    assert payload["applied"] == int(latest) - 6
+    # Back-compat: schema_version retained, == to_version.
+    assert payload["schema_version"] == int(latest)
+
+
+def test_admin_migrate_json_already_current_reports_up_to_date(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``admin migrate --json`` on a DB already at LATEST reports
+    ``status: up_to_date`` with ``applied: 0`` (#982 already-current
+    path)."""
+    import json as _json
+
+    from parbaked.cli.main import app as cli_app
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "testapp"\n')
+
+    db_path = tmp_path / "parbaked.db"
+    _build(tmp_path)  # already at LATEST
+    latest = LATEST_VERSION() if callable(LATEST_VERSION) else LATEST_VERSION
+
+    result = _make_runner().invoke(
+        cli_app,
+        ["admin", "migrate", "--json"],
+        env={"PARBAKED_DATABASE_URL": f"sqlite:///{db_path}"},
+    )
+    assert result.exit_code == 0, result.stdout + (result.stderr or "")
+
+    payload = _json.loads(result.stdout)
+    assert payload["ok"] is True
+    assert payload["status"] == "up_to_date"
+    assert payload["applied"] == 0
+    assert payload["from_version"] == int(latest)
+    assert payload["to_version"] == int(latest)
+    assert payload["schema_version"] == int(latest)
+
+
+def test_admin_migrate_human_banner_distinguishes_migrated(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The human banner says "applied N migration steps" when steps ran,
+    and "up to date" when nothing ran — the sibling the issue called out
+    (#982)."""
+    from parbaked.cli.main import app as cli_app
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "testapp"\n')
+
+    db_path = tmp_path / "parbaked.db"
+    _build(tmp_path)
+    latest = LATEST_VERSION() if callable(LATEST_VERSION) else LATEST_VERSION
+    _stamp_version(db_path, 6)
+
+    runner = _make_runner()
+    migrated = runner.invoke(
+        cli_app,
+        ["admin", "migrate"],
+        env={"PARBAKED_DATABASE_URL": f"sqlite:///{db_path}"},
+    )
+    assert migrated.exit_code == 0, migrated.output
+    assert f"applied {int(latest) - 6} migration" in migrated.output
+    assert "6 → " + str(int(latest)) in migrated.output
+
+    # Second run: now already current → "up to date".
+    current = runner.invoke(
+        cli_app,
+        ["admin", "migrate"],
+        env={"PARBAKED_DATABASE_URL": f"sqlite:///{db_path}"},
+    )
+    assert current.exit_code == 0, current.output
+    assert "up to date" in current.output
 
 
 def test_admin_migrate_json_outside_project_emits_error_envelope(

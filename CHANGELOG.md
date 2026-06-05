@@ -9,6 +9,10 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`parbaked admin migrate --json` distinguishes migrated-vs-current (#982).** Pre-fix, the `--json` envelope hardcoded `"status": "up_to_date"` regardless of whether forward steps actually ran — a genuine 6→11 migration reported `up_to_date` despite advancing the schema, so a deploy script branching on "did the schema change?" couldn't tell. `apply_migrations` now returns a `MigrationResult` (`from_version` / `to_version` / `applied`); the envelope derives `"status": "migrated"` (with `from_version` < `to_version` and `applied` > 0) when steps ran, and keeps `"up_to_date"` with `applied: 0` when the DB was already current. `schema_version` (== `to_version`) is retained for back-compat; new `from_version` / `to_version` / `applied` fields are additive. Sibling: the human banner now prints `applied N migration steps (schema X → Y)` rather than always `schema is up to date`. Sibling-sweep: `parbaked status` (CLI + `--json`) and MCP `tool_status` already derive `up_to_date` accurately from `current == latest` (read-only state, REPORTS-ACCURATELY, untouched); the `parbaked dev` pre-flight only probes for schema-version corruption and emits no migrated-vs-current status string (OUT-OF-SCOPE); no admin-UI migration-status display exists (no site).
+
 ## [1.4.1a6] — 2026-06-02
 
 Sixth alpha of the v1.4.1 hotfix cycle — the a5 FULL-SUITE Phase 8 findings (1 MED + 3 LOW + 1 doc) plus the #812 eject-scope clarification. **First release under the private-repo / tag-only flow** — `release.yml` + `publish-mcp.yml` + `codeql.yml` were removed (no PyPI publish, no MCP Registry, no GHAS); this version exists as a git tag only. The 68 existing PyPI releases (v1.4.0 chain + v1.4.1a1..a5) are untouched.
