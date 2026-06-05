@@ -93,9 +93,10 @@ def _validate_app_name(name: str) -> None:
 
 def _bootstrap_project_venv(target: Path) -> None:
     """Run ``uv sync`` in the freshly-scaffolded project so the first
-    ``parbaked dev`` is instant and pins exactly the parbaked the CLI
-    came from (via the ``parbaked=={{PARBAKED_VERSION}}`` line written
-    into ``pyproject.toml``).
+    ``parbaked dev`` is instant and pins parbaked to a PyPI-resolvable
+    version (via the ``parbaked[mcp]==<_SCAFFOLD_PARBAKED_PIN>`` line
+    written into ``pyproject.toml`` — decoupled from the live
+    ``__version__`` under the tag-only flow, #980).
 
     Also runs ``uv lock`` to materialise ``uv.lock`` next to
     ``pyproject.toml``. The generated Dockerfile does
