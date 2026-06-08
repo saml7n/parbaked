@@ -1,0 +1,482 @@
+"""CLI ↔ MCP ↔ HTTP-admin-API rejection parity for email-shape (#965, #981).
+
+The structural lock for the #965 / #981 fixes. v1.4.1a5 shipped #934
+("invalid-email-up-front") on the MCP surface only — the parallel CLI
+verbs never got the same guard, AND ``tool_users_issue_reset`` (the
+4th MCP tool) was missed by the original PR #957. #965 closed both the
+CLI gap and the missed MCP tool by hoisting the predicate + envelope
+into the shared ``parbaked.auth._email_shape`` helper. But #965's
+"CLI/MCP parity" framing UNDER-SCOPED the real invariant: the JSON+
+Bearer HTTP admin API (``/admin/api/users/{email}`` + .../approve /
+.../reject / .../reset-password) was a THIRD email-input surface that
+never adopted the helper, so a malformed ``{email}`` path-param fell
+through to a misleading ``no user with email ...`` 404 instead of the
+canonical rejection (#981).
+
+The invariant this module now locks: EVERY email-input surface (CLI,
+MCP, HTTP admin API) validates email shape via the SINGLE shared
+``_email_shape`` helper and produces the SAME canonical rejection, so a
+NEW (4th) surface that re-implements the check inline — or skips it —
+fails the parity matrix instead of silently drifting.
+
+For every malformed-email payload, every email-arg verb across ALL
+THREE surfaces must produce an EQUIVALENT rejection:
+
+- the error string core (``invalid email format: '<value>'``) is
+  identical across CLI plain mode / CLI ``--json`` mode / MCP tool
+  output / HTTP admin API JSON ``detail``;
+- the failure lands on each surface's failure channel (stderr for CLI,
+  ``ok=False`` dict for MCP, a 400 with ``detail`` for the HTTP API —
+  matching the sibling ``invalid status_filter`` 400 in admin_api);
+- the DB lookup is never reached — the canonical rejection is returned
+  in place of the misleading ``no user with email '...'`` miss the
+  pre-fix code produced.
+
+The parity matrix is parametrized over
+
+  ``(surface ∈ {cli_plain, cli_json, mcp, http}) × (verb ∈ {show,
+  approve, reject, issue-reset}) × (payload ∈ representative malformed
+  shapes)``
+
+so adding a new payload OR a new verb extends coverage automatically.
+
+This is the regression test PR #957 lacked AND that #965 under-scoped:
+the three-surface matrix means a future 4th-surface email entrypoint
+that doesn't go through the shared helper fails here.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import UTC, datetime
+from io import StringIO
+from pathlib import Path
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlmodel import Session
+from typer.testing import CliRunner
+
+from parbaked import ParbakedConfig
+from parbaked.app import Parbaked
+from parbaked.auth.models import User, UserStatus
+from parbaked.auth.tokens import create_admin_session_token
+from parbaked.cli.main import app as cli_app
+from parbaked.email import ConsoleEmail
+from parbaked.mcp import server as mcp
+
+runner = CliRunner()
+
+# ANSI escape stripper — CLI plain-mode rejection goes through rich
+# ``error()`` which colours the ✗ glyph. Tests assert against the
+# unstyled body so the parity check doesn't accidentally turn into a
+# styling pin.
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _strip_ansi(s: str) -> str:
+    return _ANSI_RE.sub("", s)
+
+
+# Representative malformed-email payloads. The MCP-side #934 tests
+# (``test_934_users_show_rejects_invalid_email_shape``) pin the same
+# shapes — re-using them here means the parity test catches a future
+# divergence where the CLI's predicate drifts from the MCP's. Stays in
+# sync via the shared ``parbaked.auth._email_shape`` helper.
+MALFORMED_PAYLOADS = [
+    "not-an-email",
+    "@",
+    "foo@",
+    "@bar",
+    "no-at-sign",
+]
+
+
+@pytest.fixture
+def project_dir(tmp_path: Path, monkeypatch):
+    """Tmp parbaked project + booted DB + one verified user.
+
+    We need a real project so the ``require_in_project`` guard
+    passes and the rejection envelope under test is the SHAPE guard,
+    not the no-project guard. We seed one verified user so a
+    well-formed (but absent) email could still reach the DB lookup —
+    confirming the shape guard fires BEFORE that lookup.
+    """
+    import sys
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'parbaked.db'}")
+    monkeypatch.setenv("PARBAKED_ADMIN_EMAIL", "admin@example.com")
+    monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    _sys_path_snapshot = list(sys.path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "testapp"\n')
+
+    app = FastAPI()
+    Parbaked(
+        app,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'parbaked.db'}",
+        admin_password="testadmin",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    client = TestClient(app)
+    client.post(
+        "/auth/signup",
+        json={
+            "email": "alice@example.com",
+            "name": "Alice",
+            "password": "longenoughpassword",
+        },
+    )
+
+    yield tmp_path
+
+    sys.path[:] = _sys_path_snapshot
+    sys.modules.pop("parbaked_consumer_hooks", None)
+
+
+# -------------------- shared predicate --------------------
+
+
+def test_shared_helper_is_single_source_of_truth() -> None:
+    """The MCP tool's ``_email_shape_error``, the CLI's
+    ``_reject_invalid_email_shape``, AND the HTTP admin API's
+    ``_find_user_by_email`` ALL route through
+    ``parbaked.auth._email_shape.email_shape_error_envelope`` — that's
+    the structural lock that prevents the #934/#965/#981 drift from
+    recurring. This test is a brittle import-pin on purpose: if a
+    future PR re-implements any surface's check inline, this fails
+    and forces the author to reconcile.
+    """
+    import inspect
+
+    from parbaked import admin_api
+    from parbaked.auth import _email_shape
+    from parbaked.cli import users as cli_users
+    from parbaked.mcp.tools import users as mcp_users
+
+    # The shared module exports the canonical predicate + envelope.
+    assert hasattr(_email_shape, "is_valid_email_shape")
+    assert hasattr(_email_shape, "email_shape_error_envelope")
+
+    # All three surfaces use the SAME helper module (not a local
+    # re-impl). We check by exercising the envelope helper and asserting
+    # the rejection string matches what each surface emits below.
+    envelope = _email_shape.email_shape_error_envelope("not-an-email")
+    assert envelope is not None
+    assert envelope["ok"] is False
+    assert envelope["error"] == "invalid email format: 'not-an-email'"
+
+    # The CLI / MCP helpers exist and delegate.
+    assert callable(cli_users._reject_invalid_email_shape)
+    assert callable(mcp_users._email_shape_error)
+
+    # The HTTP admin API's shared ``{email}`` resolver (#981) calls the
+    # canonical envelope helper by name — source-level pin so an inline
+    # re-implementation on the third surface is caught here too.
+    admin_src = inspect.getsource(admin_api._find_user_by_email)
+    assert "email_shape_error_envelope" in admin_src
+
+
+# -------------------- MCP parity (4 tools × N payloads) --------------------
+
+
+@pytest.mark.parametrize("payload", MALFORMED_PAYLOADS)
+@pytest.mark.parametrize(
+    "verb,tool",
+    [
+        ("show", mcp.tool_users_show),
+        ("approve", mcp.tool_users_approve),
+        ("reject", lambda e: mcp.tool_users_reject(e, no_email=True)),
+        ("issue-reset", mcp.tool_users_issue_reset),
+    ],
+)
+def test_mcp_tool_rejects_malformed_email_shape(
+    project_dir: Path, verb: str, tool, payload: str
+) -> None:
+    """All 4 ``tool_users_*`` tools must return the canonical
+    ``invalid email format: '<value>'`` envelope on malformed input.
+
+    Pre-#965, ``tool_users_issue_reset`` was missed by #957 — the 4th
+    tool reached the DB lookup and surfaced ``no user with email``
+    instead. The parametrize over all 4 tools is the structural pin.
+    """
+    result = tool(payload)
+    assert result["ok"] is False, (verb, payload, result)
+    assert result["error"] == f"invalid email format: {payload!r}", (
+        verb,
+        payload,
+        result,
+    )
+    # NOT the no-user miss message — that's the regression #965 closes.
+    assert "no user with email" not in result["error"], (verb, payload, result)
+
+
+# -------------------- CLI --json parity (4 verbs × N payloads) --------------------
+
+
+@pytest.mark.parametrize("payload", MALFORMED_PAYLOADS)
+@pytest.mark.parametrize(
+    "verb,argv_tail",
+    [
+        ("show", ["--json"]),
+        ("approve", ["--no-email", "--json"]),
+        ("reject", ["--no-email", "--json"]),
+        ("issue-reset", ["--json"]),
+    ],
+)
+def test_cli_json_rejects_malformed_email_shape(
+    project_dir: Path, verb: str, argv_tail: list[str], payload: str
+) -> None:
+    """All 4 CLI verbs in ``--json`` mode must emit the same
+    rejection envelope MCP returns — same ``ok`` + same ``error``
+    string. The shared helper guarantees byte-for-byte parity.
+
+    Pre-#965, the CLI never got the #934 fix at all: a malformed
+    payload reached ``_find_user`` and surfaced ``{"ok": false,
+    "error": "no user with email 'not-an-email'"}`` — divergent from
+    the MCP envelope. Now both produce ``invalid email format``.
+    """
+    argv = ["users", verb, payload, *argv_tail]
+    result = runner.invoke(cli_app, argv)
+    assert result.exit_code == 1, (verb, payload, result.output)
+    # Envelope lands on stderr — the #510 contract for --json error
+    # envelopes (stdout must stay parse-clean).
+    last_stderr_line = _strip_ansi(result.stderr).strip().split("\n")[-1]
+    payload_dict = json.loads(last_stderr_line)
+    assert payload_dict == {
+        "ok": False,
+        "error": f"invalid email format: {payload!r}",
+    }, (verb, payload, result.stderr)
+
+
+# -------------------- CLI plain mode parity (4 verbs × N payloads) --------------------
+
+
+@pytest.mark.parametrize("payload", MALFORMED_PAYLOADS)
+@pytest.mark.parametrize(
+    "verb,argv_tail",
+    [
+        ("show", []),
+        ("approve", ["--no-email"]),
+        ("reject", ["--no-email"]),
+        ("issue-reset", []),
+    ],
+)
+def test_cli_plain_rejects_malformed_email_shape(
+    project_dir: Path, verb: str, argv_tail: list[str], payload: str
+) -> None:
+    """Plain-mode CLI rejection emits the same ``invalid email format``
+    substring the MCP envelope carries, prefixed by the house ``✗``
+    glyph. The substring parity is the contract — an agent matching
+    on ``"invalid email format"`` resolves the same way against either
+    surface in any mode.
+    """
+    argv = ["users", verb, payload, *argv_tail]
+    result = runner.invoke(cli_app, argv)
+    assert result.exit_code == 1, (verb, payload, result.output)
+    combined = _strip_ansi(result.output + (result.stderr or ""))
+    assert f"invalid email format: {payload!r}" in combined, (
+        verb,
+        payload,
+        combined,
+    )
+    # NOT the no-user miss message — the regression #965 closes is
+    # exactly this substring leaking when the real error was an argv
+    # shape failure.
+    assert "no user with email" not in combined, (verb, payload, combined)
+
+
+# -------------------- DB-lookup-never-reached invariant --------------------
+
+
+def test_malformed_email_never_reaches_db_lookup_cli(project_dir: Path, monkeypatch) -> None:
+    """The shape guard MUST fire before any DB I/O — pinning the
+    "boundary, not bleed" invariant the #604 / #716 / #934 family is
+    built on.
+
+    We monkeypatch ``open_session`` to raise; if any CLI verb tried to
+    open a session despite the malformed argv, the test would surface
+    that exception instead of the canonical rejection envelope.
+    """
+    from parbaked.cli import users as cli_users
+
+    def _explode(*args, **kwargs):
+        raise AssertionError("DB session opened despite malformed email arg")
+
+    monkeypatch.setattr(cli_users, "open_session", _explode)
+
+    for verb, argv_tail in [
+        ("show", ["--json"]),
+        ("approve", ["--no-email", "--json"]),
+        ("reject", ["--no-email", "--json"]),
+        ("issue-reset", ["--json"]),
+    ]:
+        result = runner.invoke(cli_app, ["users", verb, "not-an-email", *argv_tail])
+        assert result.exit_code == 1, (verb, result.output)
+        # Crucially: no AssertionError in the output — open_session
+        # was never called.
+        assert "DB session opened" not in (result.output + (result.stderr or "")), (
+            verb,
+            result.output,
+            result.stderr,
+        )
+
+
+# ==================== HTTP admin API parity (#981) ====================
+#
+# The THIRD email-input surface. Pre-#981 the four ``/admin/api/users/
+# {email}`` handlers called ``_find_user_by_email`` with NO shape guard,
+# so a malformed ``{email}`` path-param fell through to a misleading
+# ``no user with email ...`` 404 instead of the canonical
+# ``invalid email format: '<value>'`` rejection the CLI + MCP emit.
+# #981 routes all four through the shared helper → 400 with the same
+# core message. These tests lock the third surface alongside CLI/MCP.
+
+
+@pytest.fixture
+def http_admin(tmp_path: Path):
+    """Boot a real Parbaked app + admin Bearer headers + one seeded user.
+
+    Mirrors ``tests/test_admin_api.py``'s setup. A seeded verified user
+    means a well-formed-but-absent email could still reach the DB lookup
+    — confirming the shape guard fires BEFORE that lookup (the 404 path
+    only triggers for *valid* shapes).
+    """
+    config = ParbakedConfig(
+        app_url="http://testserver",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+        ratelimit_admin_login="1000/minute",
+        ratelimit_admin_reset="1000/minute",
+        ratelimit_global="10000/minute",
+    )
+    app = FastAPI()
+    pb = Parbaked(
+        app,
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'http.db'}",
+        admin_password="testadminpass",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    with Session(pb.engine) as s:
+        s.add(
+            User(
+                email="alice@example.com",
+                name="Alice",
+                password_hash="hashed",
+                status=UserStatus.pending,
+                email_verified_at=datetime.now(UTC),
+            )
+        )
+        s.commit()
+    headers = {"Authorization": f"Bearer {create_admin_session_token(pb.config, ttl_hours=12)}"}
+    return TestClient(app), headers
+
+
+# (method, path-template) for each of the four ``{email}`` routes. The
+# ``{email}`` placeholder is substituted with the raw payload; httpx
+# percent-encodes the path segment so ``@`` / spaces ride through.
+_HTTP_ROUTES = [
+    ("show", "GET", "/admin/api/users/{email}"),
+    ("approve", "POST", "/admin/api/users/{email}/approve"),
+    ("reject", "POST", "/admin/api/users/{email}/reject"),
+    ("issue-reset", "POST", "/admin/api/users/{email}/reset-password"),
+]
+
+
+@pytest.mark.parametrize("payload", MALFORMED_PAYLOADS)
+@pytest.mark.parametrize("verb,method,path_tmpl", _HTTP_ROUTES)
+def test_http_admin_api_rejects_malformed_email_shape(
+    http_admin, verb: str, method: str, path_tmpl: str, payload: str
+) -> None:
+    """All four ``/admin/api/users/{email}`` routes must reject a
+    malformed path-param with a 400 carrying the SAME canonical
+    ``invalid email format: '<value>'`` core message CLI + MCP emit
+    (#981). Byte-consistent with the MCP envelope's ``error`` field and
+    the CLI's stderr envelope.
+    """
+    client, headers = http_admin
+    path = path_tmpl.format(email=payload)
+    r = client.request(method, path, headers=headers)
+    assert r.status_code == 400, (verb, payload, r.status_code, r.text)
+    detail = r.json()["detail"]
+    # Same canonical core the MCP/CLI envelope carries, byte-for-byte.
+    assert detail == f"invalid email format: {payload!r}", (verb, payload, detail)
+    # NOT the misleading no-user 404 detail — the #981 regression is
+    # exactly this leaking when the real error was a malformed argv.
+    assert "no user with email" not in detail, (verb, payload, detail)
+
+
+@pytest.mark.parametrize("verb,method,path_tmpl", _HTTP_ROUTES)
+def test_http_admin_api_core_message_matches_other_surfaces(
+    http_admin, verb: str, method: str, path_tmpl: str
+) -> None:
+    """The HTTP surface's rejection ``detail`` equals the shared
+    helper's canonical envelope ``error`` string — the cross-surface
+    parity assertion. If the admin API ever stops delegating to the
+    shared helper, this drifts and fails.
+    """
+    from parbaked.auth._email_shape import email_shape_error_envelope
+
+    client, headers = http_admin
+    payload = "not-an-email"
+    canonical = email_shape_error_envelope(payload)
+    assert canonical is not None
+    r = client.request(method, path_tmpl.format(email=payload), headers=headers)
+    assert r.status_code == 400, (verb, r.text)
+    assert r.json()["detail"] == canonical["error"], (verb, r.json())
+
+
+def test_http_admin_api_no_raw_email_reflection(http_admin) -> None:
+    """Phase 2G LOW (#981): a malformed path-param must not be reflected
+    verbatim/unsanitised into the JSON body. The canonical message
+    embeds the value via ``repr`` (the shared helper's ``!r``), which
+    escapes control bytes / newlines — so a control-char or
+    HTML-looking payload can't inject raw bytes into the ``detail``.
+
+    We probe with an HTML-looking and a control-char payload and assert
+    (a) the response is the structured 400 envelope, not the reflecting
+    404, and (b) the raw control byte never appears verbatim in the
+    body (it's escaped by ``repr``). The angle-bracket bytes ARE present
+    (repr doesn't escape ``<>``), but the response is ``application/json``
+    + ``X-Content-Type-Options: nosniff`` so there is no HTML render /
+    XSS surface — consistent with CLI/MCP, which also repr the value.
+    """
+    client, headers = http_admin
+
+    # Control char (newline) — the log-injection concern. We send it
+    # PERCENT-ENCODED (``%0A``) so it survives httpx's own URL validation
+    # and is decoded back to a raw 0x0A by the ASGI server before the
+    # handler sees it. repr (the shared helper's ``!r``) then escapes it
+    # to a literal ``\n`` two-char sequence, so the raw 0x0A byte must
+    # NOT survive into the JSON ``detail``.
+    r = client.get("/admin/api/users/bad%0Aline@x", headers=headers)
+    assert r.status_code == 400, r.text
+    detail = r.json()["detail"]
+    assert "\n" not in detail, repr(detail)  # raw byte escaped, not reflected
+    assert "\\n" in detail, repr(detail)  # escaped two-char form present
+    # Not the reflecting 404 path.
+    assert "no user with email" not in r.text, r.text
+    # Content-type is JSON + nosniff (no HTML render surface), so even
+    # the (repr-preserved) angle-bracket bytes of an HTML-looking payload
+    # carry no XSS surface.
+    assert r.headers["content-type"].startswith("application/json")
+    assert r.headers.get("x-content-type-options") == "nosniff"
+
+    # HTML-looking payload: repr does NOT escape ``<>`` (matching CLI/MCP
+    # exactly — parity over paranoia), but the nosniff JSON response
+    # means no browser HTML-render. Assert it lands on the structured
+    # 400, not the reflecting 404.
+    r2 = client.get("/admin/api/users/%3Cscript%3E@x.com", headers=headers)
+    assert r2.status_code == 400, r2.text
+    assert r2.json()["detail"] == "invalid email format: '<script>@x.com'", r2.json()
+    assert "no user with email" not in r2.text, r2.text

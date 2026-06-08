@@ -20,7 +20,7 @@ CLI/MCP parity contract the surfaces' docstrings explicitly assert.
 The fix is structural per [[feedback-structural-over-spot-fix]]: hoist
 the predicate and the envelope helper into one shared module that
 BOTH surfaces consume. The accompanying parity regression test
-(``test_email_shape_parity_cli_mcp.py``) asserts every email-arg verb
+(``test_email_shape_parity_all_surfaces.py``) asserts every email-arg verb
 across both surfaces produces an equivalent rejection envelope on the
 same malformed input, locking the contract against future drift.
 
@@ -116,7 +116,7 @@ def email_shape_error_envelope(email: str) -> dict[str, Any] | None:
 
     The envelope shape (``ok`` + ``error`` with the ``invalid email
     format: '<value>'`` string) is the parity contract — see
-    ``test_email_shape_parity_cli_mcp.py``. Don't change the wording
+    ``test_email_shape_parity_all_surfaces.py``. Don't change the wording
     without updating both the MCP and CLI sites in lockstep AND the
     parity test, otherwise a consumer matching on the error substring
     diverges across surfaces.
