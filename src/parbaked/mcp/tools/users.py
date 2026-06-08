@@ -42,10 +42,19 @@ def _email_shape_error(email: str) -> dict[str, Any] | None:
     identifier rejection) — push the argv-shape error to the boundary
     rather than letting it bleed into a domain-lookup miss.
 
-    Called AFTER the existing ``isinstance(email, str)`` (#661) and
-    surrogate-codepoint (#714) guards: those are guarding pydantic's
-    own crash modes, while this guard is the post-type structural
-    check that ``pydantic.EmailStr`` itself runs.
+    Called AFTER the existing ``isinstance(email, str)`` (#661) guard:
+    that guards pydantic's non-str crash mode, while this helper runs
+    the post-type structural check ``pydantic.EmailStr`` itself runs.
+
+    #983: the surrogate-codepoint (#714/#727) rejection — previously a
+    duplicated MCP-only inline pre-guard in each of the four
+    ``tool_users_*`` tools — now lives inside
+    :func:`~parbaked.auth._email_shape.email_shape_error_envelope` too,
+    so a lone-surrogate email gets the same diagnostic message
+    (``"email contains surrogate codepoints (not valid UTF-8)"``) on
+    BOTH surfaces, while other malformed shapes stay ``"invalid email
+    format: ..."``. The inline MCP pre-guards are removed in favour of
+    this single owner.
     """
     from parbaked.auth._email_shape import email_shape_error_envelope
 
@@ -176,20 +185,14 @@ def tool_users_show(email: str) -> dict[str, Any]:
             "ok": False,
             "error": f"email must be a str, got {type(email).__name__}",
         }
-    # #714: surrogate-codepoint guard. A surrogate (U+D800–U+DFFF) is a
-    # valid Python str but invalid UTF-8 — the downstream SQLAlchemy /
-    # JSON encode path raises raw ``UnicodeEncodeError`` past the MCP
-    # envelope contract. Same family as #683 (NUL byte) / #693 (control
-    # chars).
-    if any(0xD800 <= ord(c) <= 0xDFFF for c in email):
-        return {
-            "ok": False,
-            "error": "email contains surrogate codepoints (not valid UTF-8)",
-        }
     # #934: enforce email-shape at the tool boundary so an obviously-
     # malformed argv (``"not-an-email"`` / ``"@"`` / ``"foo@"``) is
     # rejected as an argv shape error rather than masquerading as a
-    # "no user with email ..." miss.
+    # "no user with email ..." miss. #983: the surrogate-codepoint
+    # rejection (#714) now lives inside this shared helper too, so the
+    # MCP-only inline pre-guard is gone — the helper owns both the
+    # surrogate message and the generic shape message, identically for
+    # CLI + MCP.
     shape_error = _email_shape_error(email)
     if shape_error is not None:
         return shape_error
@@ -266,19 +269,12 @@ def tool_users_approve(email: str) -> dict[str, Any]:
             "ok": False,
             "error": f"email must be a str, got {type(email).__name__}",
         }
-    # #714: surrogate-codepoint guard. A surrogate (U+D800–U+DFFF) is a
-    # valid Python str but invalid UTF-8 — the downstream DB lookup /
-    # rendered approval email raises raw ``UnicodeEncodeError`` past the
-    # MCP envelope contract. Same family as #683 (NUL byte) / #693
-    # (control chars).
-    if any(0xD800 <= ord(c) <= 0xDFFF for c in email):
-        return {
-            "ok": False,
-            "error": "email contains surrogate codepoints (not valid UTF-8)",
-        }
     # #934: shape-validate the address at the tool boundary so
     # ``tool_users_approve("not-an-email")`` returns ``invalid email
     # format`` rather than the misleading ``no user with email`` miss.
+    # #983: surrogate-codepoint rejection (#714) folded into this shared
+    # helper, replacing the former MCP-only inline pre-guard so CLI + MCP
+    # emit identical core text for a surrogate-bearing email.
     shape_error = _email_shape_error(email)
     if shape_error is not None:
         return shape_error
@@ -374,16 +370,6 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
             "ok": False,
             "error": f"email must be a str, got {type(email).__name__}",
         }
-    # #714: surrogate-codepoint guard. A surrogate (U+D800–U+DFFF) is a
-    # valid Python str but invalid UTF-8 — the downstream DB lookup /
-    # rendered rejection email raises raw ``UnicodeEncodeError`` past the
-    # MCP envelope contract. Same family as #683 (NUL byte) / #693
-    # (control chars).
-    if any(0xD800 <= ord(c) <= 0xDFFF for c in email):
-        return {
-            "ok": False,
-            "error": "email contains surrogate codepoints (not valid UTF-8)",
-        }
     # #695: type-guard ``no_email`` BEFORE any DB write / email-send below.
     # Pre-fix, ``tool_users_reject("x@y", no_email=None)`` (and 42 / "true"
     # / []) was silently truthy-coerced — the rejection notification was
@@ -400,7 +386,9 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
     # ``tool_users_approve`` / ``tool_users_show``. An invalid argv
     # ``"@"`` / ``"not-an-email"`` now returns the canonical
     # ``invalid email format`` envelope rather than the misleading
-    # ``no user with email`` miss.
+    # ``no user with email`` miss. #983: surrogate-codepoint rejection
+    # (#714) folded into this shared helper, replacing the former
+    # MCP-only inline pre-guard.
     shape_error = _email_shape_error(email)
     if shape_error is not None:
         return shape_error
@@ -527,20 +515,6 @@ def tool_users_issue_reset(
                 f"include_url must be a bool, got {type(include_url).__name__}"
             ),
         }
-    # #727: surrogate-codepoint guard. Same-family sweep-gap close to
-    # #714/PR #717, which added this to the 5 sibling email-accepting
-    # MCP tools (``tool_users_show`` / ``tool_users_approve`` /
-    # ``tool_users_reject`` / ``tool_scaffold`` / ``tool_eject``) but
-    # narrowly missed this 6th one. A surrogate (U+D800–U+DFFF) is a
-    # valid Python str but invalid UTF-8 — the downstream SQLAlchemy /
-    # JSON encode path raises raw ``UnicodeEncodeError`` past the MCP
-    # envelope contract. Same family as #683 (NUL byte) / #693 (control
-    # chars).
-    if any(0xD800 <= ord(c) <= 0xDFFF for c in email):
-        return {
-            "ok": False,
-            "error": "email contains surrogate codepoints (not valid UTF-8)",
-        }
     # #965: shape-validate the address at the tool boundary, mirroring
     # the three sibling ``tool_users_*`` tools (#934 / PR #957) — which
     # got this fix in v1.4.1a5 but missed this 4th tool. Pre-#965,
@@ -550,7 +524,9 @@ def tool_users_issue_reset(
     # agents into chasing a "missing user" when the real issue was an
     # argv shape error. Shared helper with the CLI ``users issue-reset``
     # verb so both surfaces return identical rejection envelopes (parity
-    # contract pinned by ``test_email_shape_parity_all_surfaces.py``).
+    # contract pinned by ``test_email_shape_parity_all_surfaces.py``). #983:
+    # surrogate-codepoint rejection (#727) folded into this shared helper,
+    # replacing the former MCP-only inline pre-guard.
     shape_error = _email_shape_error(email)
     if shape_error is not None:
         return shape_error

@@ -29,12 +29,35 @@ Public API:
 - :func:`is_valid_email_shape` — the predicate. ``True`` iff the
   string parses cleanly as a pydantic ``EmailStr`` and is <= 254
   chars (RFC 5321 ceiling).
+- :func:`has_surrogate_codepoints` — sub-predicate. ``True`` iff the
+  string contains a lone Unicode surrogate (U+D800–U+DFFF), which is
+  a valid Python ``str`` but has no valid UTF-8 byte sequence. Such a
+  value crashes the downstream SQLAlchemy / JSON-encode path with a
+  raw ``UnicodeEncodeError`` past the envelope contract, so it gets
+  rejected at the boundary with a distinct, more-diagnostic message.
 - :func:`email_shape_error_envelope` — MCP-style envelope. Returns
-  ``{"ok": False, "error": "invalid email format: '<value>'"}`` if
-  the shape is invalid, ``None`` if it's fine. The CLI emits the same
-  string via its ``error()`` helper / ``--json`` stderr envelope so
-  the two surfaces' rejection text matches byte-for-byte (see the
-  parity test).
+  ``{"ok": False, "error": "<canonical message>"}`` if the shape is
+  invalid, ``None`` if it's fine. The canonical message is:
+
+  * ``"email contains surrogate codepoints (not valid UTF-8)"`` when
+    the value carries a lone surrogate (more diagnostic — tells the
+    caller *why* it's not a transmittable address);
+  * ``"invalid email format: '<value>'"`` for any other malformed
+    shape.
+
+  The CLI emits the same string via its ``error()`` helper / ``--json``
+  stderr envelope, so the two surfaces' rejection text matches
+  byte-for-byte (see the parity test).
+
+#983: the surrogate-codepoint message used to live as an MCP-only
+pre-guard (added by #714/#727) inline in the four ``tool_users_*``
+tools, while the CLI fell through to the generic ``invalid email
+format`` string for the same lone-surrogate input — a CLI/MCP error-
+*text* divergence on a path the #965 parity test didn't cover. Per
+[[feedback-structural-over-spot-fix]], the surrogate detection +
+canonical message now live HERE, in the one shared helper every
+surface consumes, so the four MCP pre-guards collapse into a single
+owner and the CLI/HTTP surfaces get the diagnostic message for free.
 
 The legacy ``parbaked.auth.tokens._is_valid_email_shape`` symbol is
 kept as a thin re-export so HTTP-layer callers (and any pinned tests)
@@ -55,6 +78,29 @@ from typing import Any
 # pydantic-validator construction cost during cold imports.
 _EMAIL_MAX_LENGTH = 254  # RFC 5321 §4.5.3.1.3 — local + "@" + domain
 _EMAIL_VALIDATOR: Any = None
+
+# Canonical rejection messages — the parity contract pinned by
+# ``test_email_shape_parity_cli_mcp.py``. Don't reword either string
+# without updating the test (and any consumer matching on the
+# substring) in lockstep.
+SURROGATE_EMAIL_ERROR = "email contains surrogate codepoints (not valid UTF-8)"
+
+
+def has_surrogate_codepoints(value: str) -> bool:
+    """Return ``True`` iff ``value`` contains a lone Unicode surrogate.
+
+    A surrogate code point (U+D800–U+DFFF) is a valid Python ``str``
+    element but has no valid UTF-8 byte sequence — ``.encode("utf-8")``
+    raises ``UnicodeEncodeError``. Left to reach the downstream
+    SQLAlchemy / JSON-encode path it surfaces a raw ``UnicodeEncodeError``
+    past the envelope contract (#714/#727), so every email-arg surface
+    rejects it at the boundary via :func:`email_shape_error_envelope`
+    with the more-diagnostic :data:`SURROGATE_EMAIL_ERROR` message.
+
+    Callers are expected to have already type-guarded ``value`` as
+    ``str`` (the #661 guard each surface runs first).
+    """
+    return any(0xD800 <= ord(c) <= 0xDFFF for c in value)
 
 
 def _get_validator() -> Any:
@@ -113,19 +159,44 @@ def email_shape_error_envelope(email: str) -> dict[str, Any] | None:
       same envelope is written to stderr with RC=1; under plain mode
       the envelope's ``error`` string is surfaced via ``error()``
       (red ✗ prefix) with RC=1.
+    - (#981, when it lands) the HTTP admin API ``{email}`` handlers —
+      a third consumer of this same helper.
 
-    The envelope shape (``ok`` + ``error`` with the ``invalid email
-    format: '<value>'`` string) is the parity contract — see
-    ``test_email_shape_parity_all_surfaces.py``. Don't change the wording
-    without updating both the MCP and CLI sites in lockstep AND the
-    parity test, otherwise a consumer matching on the error substring
-    diverges across surfaces.
+    Canonical messages (the parity contract — see
+    ``test_email_shape_parity_all_surfaces.py``):
 
-    Called AFTER any ``isinstance(email, str)`` (#661) and
-    surrogate-codepoint (#714) guards: those are guarding pydantic's
-    own crash modes, while this guard is the post-type structural
-    check that ``pydantic.EmailStr`` itself runs.
+    - lone-surrogate input → :data:`SURROGATE_EMAIL_ERROR`
+      (``"email contains surrogate codepoints (not valid UTF-8)"``).
+      Checked FIRST and as its own branch because it's the more
+      diagnostic message (it names the actual problem) AND because a
+      surrogate-bearing value would otherwise crash the downstream
+      UTF-8 / JSON-encode path with a raw ``UnicodeEncodeError`` past
+      the envelope contract (#714/#727).
+    - any other malformed shape → ``"invalid email format: '<value>'"``.
+
+    #983: the surrogate branch used to be an MCP-only inline pre-guard
+    duplicated across the four ``tool_users_*`` tools; the CLI fell
+    through to the generic ``invalid email format`` string for the same
+    input, diverging the error TEXT across surfaces. Folding the branch
+    in here makes this helper the sole owner, so CLI + MCP (+ HTTP)
+    emit byte-identical core text. Don't reword either string without
+    updating every consumer + the parity test in lockstep.
+
+    Called AFTER any ``isinstance(email, str)`` (#661) guard — that
+    guards a non-str crash mode this helper doesn't paper over.
     """
+    # Surrogate branch first: it's the more diagnostic message AND a
+    # surrogate-bearing value can't even be ``.encode("utf-8")``'d, so
+    # the generic EmailStr path below would itself surface a confusing
+    # crash rather than a clean rejection. ``is_valid_email_shape``
+    # already returns False for surrogates (pydantic raises
+    # ValidationError), so this branch only changes the *message*, not
+    # the accept/reject decision.
+    if has_surrogate_codepoints(email):
+        return {
+            "ok": False,
+            "error": SURROGATE_EMAIL_ERROR,
+        }
     if not is_valid_email_shape(email):
         return {
             "ok": False,
