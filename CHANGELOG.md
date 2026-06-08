@@ -7,6 +7,47 @@ release tag must add a section here — the
 [stability contract](docs/data-format-guarantees.md#versioning-policy)
 promises a CHANGELOG migration recipe for every breaking change.
 
+## [1.4.1a8] — 2026-06-08
+
+Eighth alpha of the v1.4.1 hotfix cycle — the a7 authoritative FULL-SUITE
+findings: 3 LOW, 0 BLOCKER/HIGH/MED. The cycle is essentially landed; this is
+the trailing LOW sweep. Git tag only — no PyPI (private-repo / tag-only flow).
+
+### Fixed
+
+- **HTTP admin API 404 reflects the email via `repr` (#994).** Sibling-miss of
+  the #981 family: `admin_api._find_user_by_email`'s 404 branch interpolated the
+  unresolved `{email}` raw (`detail=f"no user with email {email}"`) while every
+  other email-input site (the four CLI `users` verbs, the four MCP `tool_users_*`
+  tools) already used `{email!r}`. Aligned the one remaining site to `{email!r}`
+  so a control-byte / whitespace address can't reflect raw into the JSON
+  `detail`, matching the canonical-rejection wording the shape-guard branch above
+  it already emits. Sibling-sweep: this was the only raw-`{email}` reflection
+  left in `admin_api.py`; all 8 CLI/MCP sites confirmed already `!r`.
+- **Worker no longer stalls the whole queue on one corrupt row (#996).** A single
+  off-band-corrupt pending row (raw-sqlite tamper / hand-edit leaving e.g.
+  `enqueued_at='NOT-A-TIMESTAMP'`) wedged the durable queue: `_pick_eligible_job`'s
+  ORM `select(JobRecord).order_by(enqueued_at).limit(10).all()` decoded the corrupt
+  timestamp inside `.all()` and raised before any row could be claimed, so the
+  corrupt row — being oldest/pending — sat at the head of every batch forever and
+  every job behind it starved (head-of-line stall), while the poll loop logged a
+  misleading "skipping" WARN it never acted on. Fix mirrors the #968 raw-walk:
+  pull `(id, enqueued_at)` via raw SQL (no datetime decode), validate each sort
+  key in Python and SKIP corrupt rows (with the rate-limited recovery WARN — now
+  accurate), then materialise only the good candidates by id (per-row guarded, so
+  a corrupt `started_at`/`run_after` on a different row is skipped too). One bad
+  row can no longer abort the batch. New regression test pins that a corrupt
+  head-of-line row doesn't block a good row behind it.
+
+### Changed
+
+- **Scaffold `@ratelimit` snippet documents the required `request: Request`
+  param (#995).** The `routes/_example.py` docstring showed `@ratelimit("5/minute")`
+  over `def submit(...)` without the `request: Request` parameter slowapi needs to
+  key the per-IP bucket — copying the snippet verbatim produced a route that fails
+  to start. Updated the snippet to declare `request: Request` and note the
+  `from fastapi import Request` import; doc/template only, no behaviour change.
+
 ## [1.4.1a7] — 2026-06-08
 
 Seventh alpha of the v1.4.1 hotfix cycle — the a6 FULL-SUITE findings: one

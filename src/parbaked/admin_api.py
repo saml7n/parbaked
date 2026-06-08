@@ -210,7 +210,7 @@ def _find_user_by_email(session: Session, email: str) -> User:
     if user is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"no user with email {email}",
+            detail=f"no user with email {email!r}",
         )
     return user
 

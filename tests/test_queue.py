@@ -1934,9 +1934,15 @@ def _seed_corrupt_worker_row(engine, sql: str) -> None:
 def test_worker_run_corrupt_row_emits_single_warning_not_traceback(
     engine, caplog,
 ) -> None:
-    """#937: ``_run`` against a corrupt row emits one
-    ``logger.warning(...)`` line and does NOT call ``logger.exception``
-    (i.e. no traceback in the log output).
+    """#937 + #996: a corrupt row emits one ``logger.warning(...)`` line
+    and does NOT call ``logger.exception`` (no traceback in the log).
+
+    #996 changed the mechanism: the corrupt row is now SKIPPED inside
+    :meth:`_pick_eligible_job` (head-of-line skip-past) rather than
+    raising out of ``_tick`` — so ``_tick`` returns ``False`` (nothing
+    eligible) and the skip itself emits the single rate-limited recovery
+    WARN. The #937 invariant (one warning, no traceback render) still
+    holds.
     """
     import logging as _logging
 
@@ -1949,17 +1955,12 @@ def test_worker_run_corrupt_row_emits_single_warning_not_traceback(
 
     worker = JobWorker(engine, clock=FakeClock())
     with caplog.at_level(_logging.WARNING, logger="parbaked.queue"):
-        # ``_run`` would spin forever; drive the same code path
-        # directly through one ``_tick()`` and route the exception to
-        # the worker's ``_warn_corrupt_row`` helper like ``_run`` would.
-        try:
-            worker._tick()
-        except pq._CORRUPT_ROW_EXC as exc:
-            worker._warn_corrupt_row(exc)
-        else:
-            pytest.fail(
-                "expected _tick to raise from row materialisation"
-            )
+        # The corrupt row is skipped internally; _tick no longer raises.
+        processed = worker._tick()
+    assert processed is False, (
+        "a DB holding only a corrupt pending row has nothing eligible — "
+        "_tick should skip it and return False, not raise"
+    )
 
     warnings = [
         rec for rec in caplog.records
@@ -2010,6 +2011,63 @@ def test_worker_corrupt_row_warning_is_rate_limited(engine, caplog) -> None:
     assert len(warnings) == 1, (
         f"expected rate-limited to exactly ONE WARNING across 5 hits "
         f"with the same signature; got {len(warnings)}: {warnings!r}"
+    )
+
+
+def test_worker_corrupt_head_row_does_not_block_subsequent_jobs(
+    engine, caplog,
+) -> None:
+    """#996: a corrupt pending row at the HEAD of the queue (oldest
+    ``enqueued_at``) must not stall the worker.
+
+    Pre-fix, ``_pick_eligible_job``'s ORM
+    ``order_by(enqueued_at).limit(10).all()`` decoded the corrupt
+    timestamp inside ``.all()`` and raised before any row could be
+    claimed — so the corrupt row sat at the head of every batch forever
+    and every row behind it starved (head-of-line stall), while the poll
+    loop logged a misleading "skipping" WARN it never acted on. Now the
+    method pulls ids via raw SQL, skips the corrupt row (with the
+    now-accurate recovery WARN), and returns the next good row.
+    """
+    import logging as _logging
+
+    # Corrupt row is OLDEST → it's the head-of-line the queue used to
+    # wedge on.
+    _seed_corrupt_worker_row(
+        engine,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.corrupt', '{}', 'NOT-A-TIMESTAMP', 0, 'pending')",
+    )
+    # Good row enqueued behind it — must still be reachable.
+    _seed_corrupt_worker_row(
+        engine,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.good', '{}', '2020-01-02T00:00:00+00:00', 0, 'pending')",
+    )
+
+    worker = JobWorker(engine, clock=FakeClock())
+    with caplog.at_level(_logging.WARNING, logger="parbaked.queue"):
+        picked = worker._pick_eligible_job()
+
+    assert picked is not None, (
+        "corrupt head row must not block the queue — a good row is "
+        "behind it and should be returned"
+    )
+    assert picked.function_ref == "m.good", (
+        f"expected the good row to be picked past the corrupt head; "
+        f"got {picked.function_ref!r}"
+    )
+    # The skip-past still surfaces exactly one recovery WARN.
+    warnings = [
+        rec for rec in caplog.records
+        if rec.levelno == _logging.WARNING
+        and "corrupt" in rec.getMessage().lower()
+    ]
+    assert len(warnings) == 1, (
+        f"expected one recovery WARN for the skipped corrupt row; "
+        f"got {len(warnings)}: {warnings!r}"
     )
 
 

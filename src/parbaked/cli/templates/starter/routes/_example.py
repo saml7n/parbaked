@@ -23,11 +23,15 @@ Per-route rate limiting: apply ``@ratelimit("5/minute")`` to gate a
 route on the same per-IP slowapi bucket family the kernel uses.
 The argument is the standard slowapi rate-limit string; semantics
 are explicit — ``"5/minute"`` means up to 5 requests in the minute
-window, the 6th gets 429.
+window, the 6th gets 429. The decorated handler MUST declare a
+``request: Request`` parameter — slowapi reads the client IP off it
+to key the bucket, and the route fails to start without it.
+
+    from fastapi import Request
 
     @router.post("")
     @ratelimit("5/minute")  # 5/min per IP; the 6th in window → 429
-    def submit(...): ...
+    def submit(request: Request, ...): ...
 
 Custom admin-gated routes: depend on ``require_admin`` from the
 public surface to gate a consumer route on the admin session
