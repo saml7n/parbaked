@@ -22,11 +22,43 @@ from __future__ import annotations
 import logging
 import os
 import stat
+from dataclasses import dataclass
 from pathlib import Path
 
 from sqlalchemy import func, text
 from sqlalchemy.engine import Connection, Engine
 from sqlmodel import Session, SQLModel, select
+
+
+@dataclass(frozen=True)
+class MigrationResult:
+    """Outcome of an :func:`apply_migrations` pass (#982).
+
+    Lets callers (notably ``parbaked admin migrate --json``) distinguish
+    "the DB was already current — nothing ran" from "we just advanced the
+    schema N steps" instead of always reporting ``up_to_date``.
+
+    - ``from_version`` — the recorded schema version *before* this pass.
+      ``0`` for a brand-new DB that ``create_all`` just populated.
+    - ``to_version`` — the recorded schema version *after* this pass
+      (always :func:`LATEST_VERSION` on success).
+    - ``applied`` — how many forward migration steps actually ran. ``0``
+      when the DB was already current (or freshly created at the latest
+      shape — no historical steps to replay).
+
+    ``apply_migrations`` returns this; existing call sites that invoke it
+    as a bare statement (app boot, eject, the human ``admin migrate``
+    banner) simply ignore the value — fully back-compatible.
+    """
+
+    from_version: int
+    to_version: int
+    applied: int
+
+    @property
+    def migrated(self) -> bool:
+        """True when this pass advanced the schema (≥1 step ran)."""
+        return self.applied > 0
 
 
 class MigrationStateCorrupt(RuntimeError):
@@ -283,8 +315,15 @@ def _harden_sqlite_db_perms(engine: Engine) -> None:
         )
 
 
-def apply_migrations(engine: Engine) -> None:
+def apply_migrations(engine: Engine) -> MigrationResult:
     """Bring the parbaked DB up to the latest schema. Forward-only.
+
+    Returns a :class:`MigrationResult` describing the before/after
+    schema version and how many forward steps ran (#982) so callers — the
+    ``parbaked admin migrate --json`` envelope in particular — can tell
+    "already current" from "just migrated N steps". Existing callers that
+    invoke this as a bare statement (app boot, eject, the human-banner
+    migrate path) ignore the return value; the change is back-compatible.
 
     Concurrent-safe: when two processes invoke ``apply_migrations`` at
     once on a fresh-ish DB, both can race past ``_users_table_exists``
@@ -353,12 +392,19 @@ def apply_migrations(engine: Engine) -> None:
             # idempotent (DROP INDEX IF EXISTS + CREATE UNIQUE INDEX),
             # so calling it here is safe. Other migrations stay skipped
             # to preserve the v1.3 orphan-column contract (_002).
+            #
+            # A fresh DB is "up to date", not "migrated N steps": there is
+            # no historical schema to advance from, so ``applied`` is 0 and
+            # ``from_version`` is 0 (#982).
             _run_fresh_db_post_create_steps(engine)
             _set_version(session, latest)
-            return
+            return MigrationResult(from_version=0, to_version=latest, applied=0)
 
         if current >= latest:
-            return  # already up to date
+            # Already up to date — nothing ran.
+            return MigrationResult(
+                from_version=current, to_version=current, applied=0
+            )
 
         for idx in range(current, latest):
             migration = MIGRATIONS[idx]
@@ -367,6 +413,10 @@ def apply_migrations(engine: Engine) -> None:
             with engine.begin() as conn:
                 migration(conn)
             _set_version(session, idx + 1)
+
+        return MigrationResult(
+            from_version=current, to_version=latest, applied=latest - current
+        )
 
 
 def _run_fresh_db_post_create_steps(engine: Engine) -> None:
