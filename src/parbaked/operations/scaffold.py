@@ -21,6 +21,26 @@ from pathlib import Path
 
 from parbaked import __version__
 
+# Scaffold pin — DECOUPLED from ``__version__`` on purpose (#980).
+#
+# parbaked went private + tag-only on 2026-05-29 ([[parbaked-tag-only-private]]):
+# we stopped publishing to PyPI, so the live ``__version__`` (now advancing
+# a6/a7/… as a git tag) is NOT resolvable by ``uv``/``pip`` from PyPI. The
+# scaffolded project's ``pyproject.toml`` gets ``uv run``-resolved against
+# PyPI on every ``parbaked dev`` (cli/ops.py), so pinning it to the live
+# ``__version__`` makes a freshly-scaffolded app fail with
+# ``No solution found … no version of parbaked[mcp]==<live>`` and the dev
+# loop never boots (#980 repro).
+#
+# Fix: pin new scaffolds to the LAST version actually published to PyPI.
+# Newly-scaffolded apps run that version until/unless parbaked re-publishes
+# — an accepted tradeoff (Sam ruling, #980).
+#
+# *** WHEN YOU PUBLISH A NEW PyPI RELEASE, BUMP THIS CONSTANT. ***
+# It is intentionally NOT ``__version__`` — keep them decoupled until the
+# tag-only flow ends.
+_SCAFFOLD_PARBAKED_PIN = "1.4.1a5"
+
 
 def _starter_templates_dir() -> Path:
     """Return the directory containing starter templates (packaged data)."""
@@ -55,9 +75,14 @@ def _is_byte_compiled_artifact(path: Path) -> bool:
 def _parbaked_install_spec() -> str:
     """Return the dependency spec to pin in the scaffolded ``pyproject.toml``.
 
-    Default is ``parbaked[mcp]==<self-version>`` — pins the deployed
-    image to the same parbaked the CLI came from when that CLI was
-    installed from PyPI (#187).
+    Default is ``parbaked[mcp]==<_SCAFFOLD_PARBAKED_PIN>`` — pins the
+    scaffolded project to the last parbaked version actually published to
+    PyPI, NOT the live ``__version__`` (#980). Under the tag-only flow the
+    running ``__version__`` advances past PyPI and is unresolvable by
+    ``uv``/``pip``; pinning it would break ``parbaked dev`` (see the
+    module-level ``_SCAFFOLD_PARBAKED_PIN`` comment). Pre-#980 this pinned
+    ``==__version__`` to match the CLI's own install (#187), which only
+    worked while every version was on PyPI.
 
     When parbaked itself was installed from a git URL (e.g.
     ``uv tool install ... @ git+https://github.com/saml7n/parbaked.git@main``),
@@ -78,8 +103,9 @@ def _parbaked_install_spec() -> str:
     except importlib.metadata.PackageNotFoundError:
         # Running from a non-installed checkout (unusual, but possible
         # under ``python -m parbaked`` from a source tree). Fall back to
-        # the PyPI pin — the version string is still authoritative.
-        return f"parbaked[mcp]=={__version__}"
+        # the resolvable PyPI pin (#980) — the live ``__version__`` may
+        # not be on PyPI under the tag-only flow.
+        return f"parbaked[mcp]=={_SCAFFOLD_PARBAKED_PIN}"
 
     raw = dist.read_text("direct_url.json")
     if raw:
@@ -102,7 +128,7 @@ def _parbaked_install_spec() -> str:
                 )
                 return f"parbaked[mcp] @ git+{url}@{ref}"
 
-    return f"parbaked[mcp]=={__version__}"
+    return f"parbaked[mcp]=={_SCAFFOLD_PARBAKED_PIN}"
 
 
 def _render_template(content: str, app_name: str) -> str:
@@ -110,9 +136,12 @@ def _render_template(content: str, app_name: str) -> str:
         content.replace("{{APP_NAME}}", app_name)
         .replace("{{PARBAKED_DEP}}", _parbaked_install_spec())
         # ``{{PARBAKED_VERSION}}`` kept for any consumer template that
-        # wants the bare version string (e.g. README badges). The
-        # ``pyproject.toml`` dependency line uses ``{{PARBAKED_DEP}}``
-        # so #355's git-install pinning works.
+        # wants the bare version string (e.g. README badges). This is a
+        # DEV-VERSION site (#980): it reports *which* parbaked produced
+        # the scaffold, not a dependency pin, so it correctly stays on the
+        # live ``__version__``. The ``pyproject.toml`` dependency line uses
+        # ``{{PARBAKED_DEP}}`` (→ ``_SCAFFOLD_PARBAKED_PIN``, the resolvable
+        # PyPI pin per #980; with #355's git-install pinning on top).
         .replace("{{PARBAKED_VERSION}}", __version__)
     )
 

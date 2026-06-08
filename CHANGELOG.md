@@ -9,6 +9,10 @@ promises a CHANGELOG migration recipe for every breaking change.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`parbaked new` + `parbaked dev` no longer break under the tag-only flow (#980).** The scaffolder pinned the generated app's `pyproject.toml` to `parbaked[mcp]==<live __version__>`, but since the 2026-05-29 private/tag-only cutover that version isn't on PyPI — so `uv run` (which re-resolves the project on every `parbaked dev`) failed with `No solution found … no version of parbaked[mcp]==<live>` and the dev loop never booted. Introduced a dedicated `_SCAFFOLD_PARBAKED_PIN = "1.4.1a5"` constant in `operations/scaffold.py`, decoupled from the live `__version__`, so freshly-scaffolded apps pin the last *PyPI-published* version and resolve cleanly. The constant carries a `*** BUMP THIS ON THE NEXT PyPI RELEASE ***` marker. The `parbaked deploy` Dockerfile inherits the pin transitively (it `uv sync`s the consumer's `pyproject.toml` + `uv.lock` — no separate parbaked-version pin), so the same fix covers the deploy path. The git-install pinning (#355) and the `{{PARBAKED_VERSION}}` badge placeholder (which reports *which* parbaked produced the scaffold) are unchanged DEV-VERSION sites. Verified empirically: `parbaked new` + `uv lock` now resolves parbaked 1.4.1a5 from PyPI where the a6 pin reproduced the `No solution found` error.
+
 ## [1.4.1a6] — 2026-06-02
 
 Sixth alpha of the v1.4.1 hotfix cycle — the a5 FULL-SUITE Phase 8 findings (1 MED + 3 LOW + 1 doc) plus the #812 eject-scope clarification. **First release under the private-repo / tag-only flow** — `release.yml` + `publish-mcp.yml` + `codeql.yml` were removed (no PyPI publish, no MCP Registry, no GHAS); this version exists as a git tag only. The 68 existing PyPI releases (v1.4.0 chain + v1.4.1a1..a5) are untouched.

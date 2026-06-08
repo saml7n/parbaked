@@ -57,14 +57,16 @@ def test_scaffold_project_renders_app_name_placeholder(tmp_path: Path) -> None:
     assert "leaderboard" in toml
 
 
-def test_scaffold_project_renders_parbaked_version_placeholder(
+def test_scaffold_project_pins_resolvable_pypi_version(
     tmp_path: Path,
 ) -> None:
-    """``{{PARBAKED_VERSION}}`` in ``pyproject.toml.tpl`` must resolve to
-    the installed parbaked version — otherwise ``uv sync`` in the
-    generated project would float versions.
+    """#980: the generated ``pyproject.toml`` must pin parbaked to the
+    last PyPI-published version (``_SCAFFOLD_PARBAKED_PIN``), NOT the live
+    ``__version__`` — which advances past PyPI under the tag-only flow and
+    would make ``uv``/``parbaked dev`` fail with ``No solution found``.
     """
     from parbaked import __version__
+    from parbaked.operations.scaffold import _SCAFFOLD_PARBAKED_PIN
 
     target = tmp_path / "demo"
     target.mkdir()
@@ -72,8 +74,17 @@ def test_scaffold_project_renders_parbaked_version_placeholder(
     scaffold_project(target, "demo")
 
     pyproject = (target / "pyproject.toml").read_text()
+    assert "{{PARBAKED_DEP}}" not in pyproject
     assert "{{PARBAKED_VERSION}}" not in pyproject
-    assert __version__ in pyproject
+    # The dependency pin is the resolvable PyPI version…
+    assert f"parbaked[mcp]=={_SCAFFOLD_PARBAKED_PIN}" in pyproject
+    # …and the constant is hard-pinned to the last PyPI release (a5), so a
+    # bare regression to ``__version__`` (a6/a7/…) is caught here.
+    assert _SCAFFOLD_PARBAKED_PIN == "1.4.1a5"
+    # Decoupling guard: while the tag-only flow holds, the live dev
+    # version must NOT be what gets pinned into the consumer project.
+    if __version__ != _SCAFFOLD_PARBAKED_PIN:
+        assert f"parbaked[mcp]=={__version__}" not in pyproject
 
 
 def test_scaffold_project_skips_byte_compiled_artifacts(
@@ -220,13 +231,15 @@ def _patch_dist(monkeypatch: pytest.MonkeyPatch):
 
 def test_install_spec_falls_back_to_pypi_when_no_direct_url(_patch_dist) -> None:
     """No ``direct_url.json`` (classic ``pip install parbaked`` from
-    PyPI) → pin to ``parbaked[mcp]==<version>``. This is the pre-#355
-    behaviour and the default for the vast majority of users."""
-    from parbaked import __version__
+    PyPI) → pin to ``parbaked[mcp]==<_SCAFFOLD_PARBAKED_PIN>``. This is the
+    pre-#355 PyPI-pin path, now pinned to the last *published* version
+    rather than the live ``__version__`` (#980)."""
+    from parbaked.operations.scaffold import _SCAFFOLD_PARBAKED_PIN
 
     _patch_dist(None)
     assert (
-        scaffold_mod._parbaked_install_spec() == f"parbaked[mcp]=={__version__}"
+        scaffold_mod._parbaked_install_spec()
+        == f"parbaked[mcp]=={_SCAFFOLD_PARBAKED_PIN}"
     )
 
 
@@ -235,14 +248,15 @@ def test_install_spec_falls_back_to_pypi_for_editable_install(_patch_dist) -> No
     checkout install) → still pin to PyPI. We can't write the local
     path into a consumer's pyproject — it wouldn't resolve on their
     machine, let alone in the deployed Docker image."""
-    from parbaked import __version__
+    from parbaked.operations.scaffold import _SCAFFOLD_PARBAKED_PIN
 
     _patch_dist(json.dumps({
         "url": "file:///Users/dev/Projects/parbaked",
         "dir_info": {"editable": True},
     }))
     assert (
-        scaffold_mod._parbaked_install_spec() == f"parbaked[mcp]=={__version__}"
+        scaffold_mod._parbaked_install_spec()
+        == f"parbaked[mcp]=={_SCAFFOLD_PARBAKED_PIN}"
     )
 
 
@@ -305,11 +319,12 @@ def test_install_spec_ignores_malformed_direct_url(_patch_dist) -> None:
     """A truncated / non-JSON ``direct_url.json`` must not crash the
     scaffold — we fall back to the PyPI pin rather than propagating
     a ``json.JSONDecodeError`` out of a user-facing CLI command."""
-    from parbaked import __version__
+    from parbaked.operations.scaffold import _SCAFFOLD_PARBAKED_PIN
 
     _patch_dist("not-json {{")
     assert (
-        scaffold_mod._parbaked_install_spec() == f"parbaked[mcp]=={__version__}"
+        scaffold_mod._parbaked_install_spec()
+        == f"parbaked[mcp]=={_SCAFFOLD_PARBAKED_PIN}"
     )
 
 
