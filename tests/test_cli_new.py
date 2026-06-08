@@ -207,19 +207,30 @@ def test_new_models_py_is_empty_with_guidance(tmp_path: Path) -> None:
 
 
 def test_new_pyproject_pins_parbaked_to_cli_version(tmp_path: Path) -> None:
-    """The starter pyproject pins ``parbaked==<self-version>`` so the
-    deployed image installs exactly the parbaked the CLI came from.
-    Loose ``>=`` previously meant Docker pulled the latest STABLE
-    (e.g. 1.2.0) while the CLI was on the alpha track — the deployed
-    app crashed on ``cannot import name 'get_session'``."""
+    """The starter pyproject pins ``parbaked[mcp]==<_SCAFFOLD_PARBAKED_PIN>``
+    — an EXACT pin (never loose ``>=``, which pre-#187 made Docker pull the
+    latest STABLE while the CLI was on the alpha track, crashing the deploy
+    on ``cannot import name 'get_session'``).
+
+    #980: the pin is the last *PyPI-published* version (``_SCAFFOLD_PARBAKED_PIN``,
+    a5), NOT the live ``__version__`` (a6/a7/… under the tag-only flow, which
+    ``uv``/``parbaked dev`` can't resolve from PyPI). This is the CLI-surface
+    sibling of ``test_operations_scaffold``'s decoupling check.
+    """
     from parbaked import __version__
+    from parbaked.operations.scaffold import _SCAFFOLD_PARBAKED_PIN
 
     result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install"])
     assert result.exit_code == 0, result.output
     body = (tmp_path / "myapp" / "pyproject.toml").read_text()
     # #187: starter pins ``parbaked[mcp]`` so ``parbaked mcp`` works
     # out-of-the-box in a freshly scaffolded project (batteries-included).
-    assert f"parbaked[mcp]=={__version__}" in body, body
+    # #980: pinned to the resolvable PyPI version, decoupled from __version__.
+    assert f"parbaked[mcp]=={_SCAFFOLD_PARBAKED_PIN}" in body, body
+    # Decoupling guard: the live dev version must NOT leak into the pin
+    # while the tag-only flow holds (it isn't on PyPI).
+    if __version__ != _SCAFFOLD_PARBAKED_PIN:
+        assert f"parbaked[mcp]=={__version__}" not in body, body
     # The pre-v1.0 deps that have been removed
     for stale in ("uvicorn", "jinja2", "fastapi"):
         assert stale not in body.lower(), (
