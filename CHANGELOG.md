@@ -7,7 +7,18 @@ release tag must add a section here — the
 [stability contract](docs/data-format-guarantees.md#versioning-policy)
 promises a CHANGELOG migration recipe for every breaking change.
 
-## [Unreleased]
+## [1.4.1a7] — 2026-06-08
+
+Seventh alpha of the v1.4.1 hotfix cycle — the a6 FULL-SUITE findings: one
+BLOCKER (#980, the scaffold pinned the live dev `__version__` which is
+unresolvable under the new private/tag-only flow, breaking `parbaked new` /
+`parbaked dev`), plus the third email-input surface gap (#981, HTTP admin API
+adopts the shared `_email_shape` helper), migrate-status migrated-vs-current
+reporting (#982), and CLI/MCP surrogate-email error-text parity (#983). Git tag
+only — no PyPI publish (private-repo / tag-only flow). The 68 existing PyPI
+releases (v1.4.0 chain + v1.4.1a1..a5) are untouched. Milestone v1.4.1 is empty
+after this cut. TESTER fires the FULL 11-phase suite via local-wheel-build off
+the v1.4.1a7 tag; 0 findings → STABLE-READY → Sam-approved cut → tag v1.4.1.
 
 ### Fixed
 
