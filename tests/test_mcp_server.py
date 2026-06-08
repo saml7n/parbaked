@@ -2737,7 +2737,7 @@ def test_965_users_issue_reset_rejects_invalid_email_shape(
     Sibling tests for the other 3 MCP tools live above
     (``test_934_users_show_*`` / ``approve`` / ``reject``); the full
     cross-surface matrix lives in
-    ``tests/test_email_shape_parity_cli_mcp.py``.
+    ``tests/test_email_shape_parity_all_surfaces.py``.
     """
     _make_project(tmp_path)
     monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
@@ -5167,13 +5167,19 @@ def test_starter_scaffold_pyproject_includes_mcp_extra(tmp_path: Path) -> None:
 
     from parbaked import __version__
     from parbaked.cli.main import app as cli_app
+    from parbaked.operations.scaffold import _SCAFFOLD_PARBAKED_PIN
 
     result = CliRunner().invoke(
         cli_app, ["new", "demoapp", "--parent", str(tmp_path), "--no-install"]
     )
     assert result.exit_code == 0, result.output
     body = (tmp_path / "demoapp" / "pyproject.toml").read_text()
-    assert f"parbaked[mcp]=={__version__}" in body, body
+    # #980: the ``[mcp]`` extra is still pinned exactly, but to the last
+    # PyPI-published version (``_SCAFFOLD_PARBAKED_PIN``), decoupled from
+    # the live ``__version__`` which isn't on PyPI under the tag-only flow.
+    assert f"parbaked[mcp]=={_SCAFFOLD_PARBAKED_PIN}" in body, body
+    if __version__ != _SCAFFOLD_PARBAKED_PIN:
+        assert f"parbaked[mcp]=={__version__}" not in body, body
 
 
 def test_mcp_server_reports_parbaked_version() -> None:

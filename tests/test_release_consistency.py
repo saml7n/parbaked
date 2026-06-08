@@ -90,10 +90,13 @@ def test_examples_pin_current_version() -> None:
     per-example assertion but in a single flat list so a drifted release
     fails one test, not six.
 
-    The starter ``pyproject.toml.tpl`` uses ``{{PARBAKED_VERSION}}``
-    substitution and pins to the live CLI version on scaffold, so
-    keeping the in-tree examples in lockstep with ``__version__`` is the
-    contract the user-visible scaffolder mirrors."""
+    These in-tree examples are dev-repo fixtures bumped in lockstep with
+    each release (a DEV-VERSION pin — "this release's version"). NOTE:
+    post-#980 the user-visible scaffolder no longer mirrors this — it pins
+    the last *PyPI-published* version (``_SCAFFOLD_PARBAKED_PIN``) so a
+    freshly-scaffolded app resolves under the tag-only flow. The examples
+    are validated via local-build-from-tag, so tracking ``__version__``
+    here stays correct."""
     expected = f"parbaked=={__version__}"
     drifted: list[str] = []
     for pyproject in _iter_example_pyprojects():

@@ -20,7 +20,7 @@ CLI/MCP parity contract the surfaces' docstrings explicitly assert.
 The fix is structural per [[feedback-structural-over-spot-fix]]: hoist
 the predicate and the envelope helper into one shared module that
 BOTH surfaces consume. The accompanying parity regression test
-(``test_email_shape_parity_cli_mcp.py``) asserts every email-arg verb
+(``test_email_shape_parity_all_surfaces.py``) asserts every email-arg verb
 across both surfaces produces an equivalent rejection envelope on the
 same malformed input, locking the contract against future drift.
 
@@ -163,7 +163,7 @@ def email_shape_error_envelope(email: str) -> dict[str, Any] | None:
       a third consumer of this same helper.
 
     Canonical messages (the parity contract — see
-    ``test_email_shape_parity_cli_mcp.py``):
+    ``test_email_shape_parity_all_surfaces.py``):
 
     - lone-surrogate input → :data:`SURROGATE_EMAIL_ERROR`
       (``"email contains surrogate codepoints (not valid UTF-8)"``).

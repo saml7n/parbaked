@@ -292,14 +292,19 @@ def migrate(
     ``sqlite:///./parbaked.db`` in cwd and reported "schema is up to
     date" against an empty new DB. Tester caught the gap.
 
-    ``--json`` emits ``{"ok": true, "status": "up_to_date",
-    "schema_version": <int>, "database_url": "<...>"}`` on stdout so
-    scripts and agents can branch on the result without parsing the
-    human banner. Outside-project / load errors emit the standard
-    ``{"ok": false, "error": "..."}`` envelope to stderr with exit
-    1 — same shape every other ``--json`` command on this CLI
-    uses (``status --json``, ``admin signin --json``, …). ANSI styling
-    is suppressed in JSON mode.
+    ``--json`` emits ``{"ok": true, "status": <str>, "from_version":
+    <int>, "to_version": <int>, "applied": <int>, "schema_version":
+    <int>, "database_url": "<...>"}`` on stdout so scripts and agents can
+    branch on the result without parsing the human banner. ``status`` is
+    ``"migrated"`` when forward steps actually ran (with ``applied`` > 0
+    and ``from_version`` < ``to_version``) and ``"up_to_date"`` when the
+    DB was already current (``applied`` == 0) — so a deploy script can
+    tell "the schema changed" from "nothing to do". ``schema_version``
+    is retained (== ``to_version``) for back-compat. Outside-project /
+    load errors emit the standard ``{"ok": false, "error": "..."}``
+    envelope to stderr with exit 1 — same shape every other ``--json``
+    command on this CLI uses (``status --json``, ``admin signin --json``,
+    …). ANSI styling is suppressed in JSON mode.
     """
     if as_json:
         import json as _json
@@ -326,7 +331,7 @@ def migrate(
         try:
             config = load_config(as_json=True)
             engine = open_engine(as_json=True)
-            apply_migrations(engine)
+            result = apply_migrations(engine)
         except typer.Exit:
             # ``load_config``/``open_engine`` with ``as_json=True`` already
             # printed the standard ``{"ok": false, "error": "..."}``
@@ -376,9 +381,18 @@ def migrate(
             raise typer.Exit(1) from exc
 
         latest = LATEST_VERSION() if callable(LATEST_VERSION) else LATEST_VERSION
+        # #982 — derive the status string from the before/after delta the
+        # runner reports rather than hardcoding ``up_to_date``. A genuine
+        # forward migration (e.g. 6→11) now reports ``migrated`` with the
+        # version delta + applied count; an already-current DB keeps
+        # ``up_to_date`` with ``applied: 0``. ``schema_version`` (==
+        # ``to_version``) is retained for back-compat.
         payload = {
             "ok": True,
-            "status": "up_to_date",
+            "status": "migrated" if result.migrated else "up_to_date",
+            "from_version": int(result.from_version),
+            "to_version": int(result.to_version),
+            "applied": int(result.applied),
             "schema_version": int(latest),
             "database_url": config.database_url,
         }
@@ -399,11 +413,21 @@ def migrate(
     engine = open_engine(as_json=False)
     info(f"Running migrations against {config.database_url}…")
     try:
-        apply_migrations(engine)
+        result = apply_migrations(engine)
     except MigrationStateCorrupt as exc:
         # #807 STABLE-BLOCKER — surface the friendly error + recovery
         # steps that the exception message already carries, NOT a raw
         # Python traceback. Mirrors the ``--json`` branch above.
         error(f"schema_version corruption: {exc}")
         raise typer.Exit(1) from exc
-    success("schema is up to date")
+    # #982 — mirror the ``--json`` distinction in the human banner so the
+    # operator can tell "applied N steps" from "already current" instead
+    # of always seeing "schema is up to date".
+    if result.migrated:
+        steps = "step" if result.applied == 1 else "steps"
+        success(
+            f"applied {result.applied} migration {steps} "
+            f"(schema {result.from_version} → {result.to_version})"
+        )
+    else:
+        success("schema is up to date")
