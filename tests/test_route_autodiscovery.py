@@ -560,6 +560,33 @@ def test_scaffold_routes_example_self_documents_load_bearing_rules() -> None:
     )
 
 
+def test_scaffold_routes_example_references_no_phantom_cli_verbs() -> None:
+    """The scaffold template must not point agents at CLI verbs that
+    don't exist (#1003).
+
+    ``_example.py`` told first-run agents to try ``parbaked add-route``
+    — but route-adding is MCP-only (``tool_add_route``); the CLI has no
+    such verb, so an agent following the docstring hits a typer
+    "No such command" error on its first route. The scaffold is the
+    agent-native first-run surface; every command it names must
+    actually resolve. Negative pin so the phantom can't return.
+    """
+    from parbaked.operations.scaffold import _starter_templates_dir
+
+    example = _starter_templates_dir() / "routes" / "_example.py"
+    body = example.read_text()
+    assert "parbaked add-route" not in body, (
+        "scaffold routes/_example.py references the nonexistent "
+        "`parbaked add-route` CLI verb — route-adding is MCP-only "
+        "(tool_add_route) (#1003)"
+    )
+    # The MCP form stays — that IS the supported route-adding surface.
+    assert "tool_add_route" in body, (
+        "scaffold routes/_example.py must keep naming the MCP "
+        "tool_add_route surface for the hyphen-rejection rule (#1003)"
+    )
+
+
 def test_scaffold_routes_example_ratelimit_snippet_declares_request() -> None:
     """The ``@ratelimit`` snippet in ``routes/_example.py`` must show
     the ``request: Request`` parameter + its import (#995).

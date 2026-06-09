@@ -50,6 +50,11 @@ findings: 2 MED + 2 LOW, all surfaced by the exhaustive Phase 2A CLI sweep
 
 ### Changed
 
+- **Scaffold `_example.py` no longer references the nonexistent
+  `parbaked add-route` CLI verb (#1003).** Route-adding is MCP-only
+  (`tool_add_route`); an agent following the old docstring hit a "No such
+  command" error on its first route. The template now says so explicitly, and
+  a negative pin keeps phantom CLI verbs out of the scaffold.
 - **`jobs purge --older-than` integer-parse error shows varied unit examples
   (#1000).** `--older-than bogus` lands in the integer branch (the trailing
   `s` of "bogus" is a valid suffix) and the examples echoed that accidental
