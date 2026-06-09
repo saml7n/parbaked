@@ -560,6 +560,41 @@ def test_scaffold_routes_example_self_documents_load_bearing_rules() -> None:
     )
 
 
+def test_scaffold_routes_example_ratelimit_snippet_declares_request() -> None:
+    """The ``@ratelimit`` snippet in ``routes/_example.py`` must show
+    the ``request: Request`` parameter + its import (#995).
+
+    slowapi keys the rate-limit bucket off the client IP it reads from
+    the ``Request`` object, and a decorated handler WITHOUT the
+    parameter fails at startup — so a snippet that omits it teaches a
+    first-run boot stumble (the a7 Phase-4B finding). Pin the
+    load-bearing lines, same shape as the #874/#905 pins above. The
+    runtime "scaffolded example actually boots" check lives in the
+    integration suite's scaffold-boot phase; this pin keeps the
+    shipped documentation from regressing at authoring time.
+    """
+    from parbaked.operations.scaffold import _starter_templates_dir
+
+    example = _starter_templates_dir() / "routes" / "_example.py"
+    body = example.read_text()
+
+    assert "from fastapi import Request" in body, (
+        "scaffold routes/_example.py ratelimit snippet must show the "
+        "`from fastapi import Request` import (#995)"
+    )
+    assert "def submit(request: Request" in body, (
+        "scaffold routes/_example.py ratelimit snippet must declare "
+        "`request: Request` on the decorated handler — slowapi reads "
+        "the client IP off it and the route fails to start without "
+        "it (#995)"
+    )
+    assert "slowapi reads the client IP off it" in body, (
+        "scaffold routes/_example.py must explain WHY the handler "
+        "needs `request: Request` (slowapi keys the bucket off the "
+        "client IP it reads from the Request), not just show it (#995)"
+    )
+
+
 def _clear_consumer_tables_874() -> None:
     """Strip non-parbaked tables from ``SQLModel.metadata`` so the
     #874 pair of tests can each define a fresh model class without
