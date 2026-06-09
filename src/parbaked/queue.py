@@ -1572,12 +1572,14 @@ class JobWorker:
             try:
                 processed = self._tick()
             except _CORRUPT_ROW_EXC as exc:
-                # #937 — off-band ``_parbaked_jobs`` row corruption.
-                # The poll-loop can't make progress until the operator
-                # fixes the row; emit a one-shot recovery hint per
-                # signature (rather than ``logger.exception`` every
-                # poll, which floods the log with identical tracebacks)
-                # and back off.
+                # #937 / #996 — defence-in-depth. Since #996,
+                # :meth:`_pick_eligible_job` skips corrupt pending rows
+                # in-band (so a corrupt row no longer wedges the queue),
+                # which means this catch should rarely fire — but a
+                # corruption surfacing elsewhere in the tick (e.g. the
+                # ``_claim`` round-trip) still gets the one-shot
+                # rate-limited recovery hint here rather than a
+                # ``logger.exception`` traceback flood every poll.
                 self._warn_corrupt_row(exc)
                 processed = False
             except Exception:  # noqa: BLE001 — see docstring
@@ -1683,27 +1685,67 @@ class JobWorker:
         # pathological hand-edited row with ``attempts=10_000_000``
         # from looping forever.
         sql_ceiling = max(self.max_attempts, _SQL_ATTEMPTS_CEILING)
+        # #996: a single off-band-corrupt pending row (raw-sqlite tamper /
+        # hand-edit leaving e.g. ``enqueued_at='NOT-A-TIMESTAMP'``) must
+        # not stall the whole queue. The ORM
+        # ``select(JobRecord)...order_by(enqueued_at).all()`` path decodes
+        # the corrupt timestamp INSIDE ``.all()`` and raises before we can
+        # iterate — so the corrupt row, being oldest/pending, sat at the
+        # head of every batch forever and blocked all rows behind it
+        # (head-of-line stall), while the poll loop logged a misleading
+        # "skipping" WARN it never actually acted on. Fix mirrors the #968
+        # raw-walk: pull ``(id, enqueued_at)`` via raw SQL (no datetime
+        # decode), validate each sort key in Python, SKIP corrupt rows
+        # (with the rate-limited recovery WARN — now accurate), then
+        # materialise only the good candidates by id so one bad row can't
+        # abort the batch.
         with Session(self.engine) as session:
-            rows = session.exec(
-                select(JobRecord)
-                .where(JobRecord.status == "pending")
-                .where(JobRecord.attempts < sql_ceiling)
-                .order_by(JobRecord.enqueued_at)
-                .limit(10)
+            id_rows = session.execute(
+                text(
+                    "SELECT id, enqueued_at FROM _parbaked_jobs "
+                    "WHERE status = 'pending' AND attempts < :ceiling"
+                ),
+                {"ceiling": sql_ceiling},
             ).all()
-            for row in rows:
-                # Force every column to load while the session is
-                # still open — otherwise the eligibility check below
-                # would lazy-load and crash on the detached row. The
-                # ``policy_json`` column is included so the per-row
-                # backoff math has it after expunge.
-                _ = (
-                    row.id, row.started_at, row.attempts,
-                    row.run_after, row.policy_json,
-                )
-            for row in rows:
-                session.expunge(row)
-        for row in rows:
+        candidates: list[tuple[str, Any]] = []
+        for row_id, enqueued_raw in id_rows:
+            try:
+                # Validate the sort key parses. A corrupt ``enqueued_at``
+                # is the row that used to wedge the queue; skip it.
+                if not isinstance(enqueued_raw, datetime):
+                    datetime.fromisoformat(enqueued_raw)
+            except _CORRUPT_ROW_EXC as exc:
+                self._warn_corrupt_row(exc)
+                continue
+            # Sort by the raw ISO string — matches the SQL
+            # ``ORDER BY enqueued_at`` the ORM path used (SQLite TEXT
+            # affinity sorts ISO-8601 chronologically).
+            candidates.append((str(enqueued_raw), row_id))
+        candidates.sort(key=lambda c: c[0])
+        for _enqueued_raw, row_id in candidates[:10]:
+            try:
+                with Session(self.engine) as session:
+                    row = session.exec(
+                        select(JobRecord).where(JobRecord.id == row_id)
+                    ).first()
+                    if row is None:
+                        # Claimed/deleted by a peer between the id scan
+                        # and now — just move on.
+                        continue
+                    # Force every column to load while the session is
+                    # still open — otherwise the eligibility check below
+                    # would lazy-load and crash on the detached row.
+                    _ = (
+                        row.id, row.started_at, row.attempts,
+                        row.run_after, row.policy_json,
+                    )
+                    session.expunge(row)
+            except _CORRUPT_ROW_EXC as exc:
+                # A different column on this row (``started_at`` /
+                # ``run_after``) is corrupt — skip it too rather than
+                # let it wedge the batch.
+                self._warn_corrupt_row(exc)
+                continue
             policy = JobPolicy.from_json(row.policy_json)
             if row.attempts >= policy.max_attempts:
                 # Defence-in-depth — shouldn't normally happen because

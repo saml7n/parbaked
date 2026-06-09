@@ -188,6 +188,50 @@ def test_shared_helper_is_single_source_of_truth() -> None:
     assert "email_shape_error_envelope" in admin_src
 
 
+def test_no_surface_reflects_caller_email_raw() -> None:
+    """Source-level lock for the #965 → #981 → #994 missed-sibling chain.
+
+    Each link in that chain fixed one raw ``{email}`` reflection and
+    missed a sibling of the SAME invariant (#994 — the admin-API 404
+    branch — was the third). The behavioural tests in this module pin
+    the sites we already know about; this pin catches the NEXT one at
+    authoring time: every f-string across the three error-emitting
+    surface modules that interpolates the caller-supplied ``email``
+    parameter must repr-escape it (``{email!r}``), so a malformed or
+    control-character payload can never be reflected verbatim.
+
+    The pin walks the AST rather than grepping text so it can't be
+    fooled by comments, docstrings, or route-template strings like
+    ``"/users/{email}"`` (not f-strings). DB-validated values
+    (``{user.email}`` in CLI success output) are deliberately exempt —
+    they are not caller-controlled reflection; the invariant is scoped
+    to the bare ``email`` parameter name every surface binds the
+    caller's input to.
+    """
+    import ast
+    import inspect
+
+    from parbaked import admin_api
+    from parbaked.cli import users as cli_users
+    from parbaked.mcp.tools import users as mcp_users
+
+    offenders: list[str] = []
+    for mod in (admin_api, cli_users, mcp_users):
+        tree = ast.parse(inspect.getsource(mod))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.FormattedValue)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "email"
+                and node.conversion != ord("r")
+            ):
+                offenders.append(f"{mod.__name__}:{node.lineno}")
+    assert not offenders, (
+        "caller-supplied {email} reflected without !r (the #994 invariant) at: "
+        + ", ".join(offenders)
+    )
+
+
 # -------------------- MCP parity (4 tools × N payloads) --------------------
 
 
