@@ -1520,6 +1520,31 @@ def eject(
             warnings_out.append(msg)
 
     output_dir = output_dir.resolve()
+    # #999: path-containment lives HERE, at the operation layer, so
+    # every surface gates through one check — CLI human mode, CLI
+    # ``--json`` (via ``tool_eject``), MCP, and direct Python callers.
+    # Pre-#999 the strict-subdirectory guard lived only in
+    # ``tool_eject`` (#285/#280), so ``parbaked eject -o /tmp/outside``
+    # in HUMAN mode wrote the export (including .env.example and the
+    # data dumps) outside the project with RC=0 — a mode-asymmetric
+    # guard, the same family as #765. ``tool_eject`` keeps its own
+    # pre-check as defence-in-depth (it answers before config-load and
+    # owns the MCP envelope wording); the wording here matches it
+    # byte-for-byte so the rejection text is surface-independent.
+    cwd = Path.cwd().resolve()
+    if output_dir == cwd:
+        raise EjectError(
+            "eject target_dir must be a STRICT subdirectory of the "
+            "current working directory — pointing at cwd itself would "
+            "scatter export files across the project tree."
+        )
+    if not output_dir.is_relative_to(cwd):
+        raise EjectError(
+            "eject target_dir must be a STRICT subdirectory of the "
+            "current working directory — the resolved target "
+            f"({output_dir}) is outside the current working directory "
+            f"({cwd})."
+        )
     _gate_output_dir(output_dir, force=force)
 
     # Capture the prior export's table list BEFORE we overwrite the

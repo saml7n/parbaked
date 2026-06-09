@@ -7,6 +7,55 @@ release tag must add a section here — the
 [stability contract](docs/data-format-guarantees.md#versioning-policy)
 promises a CHANGELOG migration recipe for every breaking change.
 
+## [1.4.1a9] — 2026-06-09
+
+Ninth alpha of the v1.4.1 hotfix cycle — the a8 authoritative FULL-SUITE
+findings: 2 MED + 2 LOW, all surfaced by the exhaustive Phase 2A CLI sweep
+(the a8 fixes themselves verified clean). Git tag only — no PyPI
+(private-repo / tag-only flow).
+
+### Security
+
+- **`parbaked eject -o <outside-cwd>` human mode wrote the export outside the
+  project (#999).** The strict-subdirectory path-containment guard lived only
+  in `tool_eject` (the MCP layer), which the CLI reaches solely via `--json`
+  delegation — human mode called the eject machinery directly and exported
+  `.env.example` + the data dumps to an arbitrary path with RC=0. The
+  containment check now lives in the eject **operation**
+  (`parbaked.eject.eject`), so CLI human, CLI `--json`, MCP, and direct Python
+  callers all gate through one rule; `tool_eject` keeps its envelope-level
+  pre-check as defence-in-depth. Both CLI modes are pinned side-by-side in
+  `test_eject.py`.
+
+### Fixed
+
+- **`parbaked email test` validated nothing about the recipient (#998).** The
+  5th email-arg CLI verb — and the one the #965→#981→#994 email-shape family
+  kept missing because it isn't a `users` verb. A lone-surrogate recipient
+  crashed the rich-console echo with a raw `UnicodeEncodeError` traceback;
+  any malformed shape was round-tripped to Resend just to be rejected
+  remotely. The shared guard (`parbaked.cli._email_guard`, hoisted out of
+  `cli/users.py`) now runs before config/key resolution and any outbound
+  call, in both output modes. The #994 AST source-lock and the parity matrix
+  both grew to cover the email surface, so a 6th email-taking verb fails at
+  authoring time.
+- **Whitespace-padded emails missed the lookup on every surface (#1001).**
+  Pydantic's `EmailStr` accepts `'alice@x.com '` and validates the *stripped*
+  form — but the CLI `users` verbs, the MCP `tool_users_*` tools, and the
+  HTTP admin `{email}` handlers all kept the raw padded string for the DB
+  lookup, surfacing a confusing `no user with email` miss for a valid
+  address. New shared `normalize_email` (in `parbaked.auth._email_shape`)
+  now strips at every boundary before validation + lookup; padded-but-valid
+  addresses resolve on all three surfaces (parity-tested).
+
+### Changed
+
+- **`jobs purge --older-than` integer-parse error shows varied unit examples
+  (#1000).** `--older-than bogus` lands in the integer branch (the trailing
+  `s` of "bogus" is a valid suffix) and the examples echoed that accidental
+  suffix twice (`'7s', '24s'`) — reading as "only seconds are valid". The
+  examples now show the full `'7d', '24h', '30m', '60s'` spread.
+
 ## [1.4.1a8] — 2026-06-08
 
 Eighth alpha of the v1.4.1 hotfix cycle — the a7 authoritative FULL-SUITE

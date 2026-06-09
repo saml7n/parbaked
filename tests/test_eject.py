@@ -2088,3 +2088,70 @@ def test_cli_eject_json_outside_project_rc1(tmp_path: Path) -> None:
     assert result.stdout.strip() == "", result.stdout
     payload = _json.loads(result.stderr.strip())
     assert payload["ok"] is False
+
+
+# ==================== path containment, all surfaces (#999) ====================
+#
+# Pre-#999 the strict-subdirectory guard lived ONLY in ``tool_eject``
+# (the MCP layer), which the CLI reaches solely via ``--json``
+# delegation — so ``parbaked eject -o /tmp/outside`` in HUMAN mode
+# wrote the full export (including .env.example and the data dumps)
+# outside the project with RC=0. A mode-asymmetric guard, same family
+# as #765. The check now lives in the eject OPERATION
+# (``parbaked.eject.eject``) so every surface — CLI human, CLI
+# ``--json``, MCP, direct Python callers — gates through one
+# containment rule; these tests pin the operation layer AND both CLI
+# output modes explicitly.
+
+
+def test_eject_op_layer_rejects_target_outside_cwd(tmp_path: Path) -> None:
+    from parbaked.exceptions import EjectError
+
+    config = _seed_db(tmp_path)
+    outside = tmp_path.parent / "outside-export-999"
+    with pytest.raises(EjectError, match="outside the current working directory"):
+        eject(outside, config=config)
+    # The guard fires before mkdir — nothing may be created outside.
+    assert not outside.exists()
+
+
+def test_eject_op_layer_rejects_cwd_itself(tmp_path: Path) -> None:
+    from parbaked.exceptions import EjectError
+
+    config = _seed_db(tmp_path)
+    with pytest.raises(EjectError, match="pointing at cwd itself"):
+        eject(tmp_path, config=config)
+
+
+def test_eject_cli_human_mode_rejects_outside_cwd(tmp_path: Path) -> None:
+    """The #999 headline repro: human-mode ``eject -o <outside-cwd>``
+    must refuse with RC=1 and write NOTHING — pre-fix it exported 12
+    entries to the outside path and exited 0.
+    """
+    _seed_db(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "x"\n')
+    outside = tmp_path.parent / "outside-export-999-human"
+    result = runner.invoke(cli_app, ["eject", "--output", str(outside)])
+    assert result.exit_code == 1, result.output
+    combined = result.output + (result.stderr or "")
+    assert "STRICT subdirectory" in combined, combined
+    assert not outside.exists()
+
+
+def test_eject_cli_json_mode_rejects_outside_cwd(tmp_path: Path) -> None:
+    """The ``--json`` twin, pinned side-by-side so the two modes can't
+    drift apart again: same refusal, envelope on stderr, RC=1, stdout
+    parse-clean, nothing written.
+    """
+    import json as _json
+
+    _seed_db(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "x"\n')
+    outside = tmp_path.parent / "outside-export-999-json"
+    result = runner.invoke(cli_app, ["eject", "--output", str(outside), "--json"])
+    assert result.exit_code == 1, result.output
+    envelope = _json.loads(result.stderr.strip().split("\n")[-1])
+    assert envelope["ok"] is False
+    assert "STRICT subdirectory" in envelope["error"], envelope
+    assert result.stdout.strip() == "", result.stdout
+    assert not outside.exists()

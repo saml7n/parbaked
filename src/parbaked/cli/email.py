@@ -206,6 +206,18 @@ def test(
     value is NEVER included in either surface. #769 sibling carry-over.
     """
     require_in_project("email test", as_json=as_json)
+    # #998: shape-validate (and #1001: whitespace-normalize) the
+    # recipient BEFORE the config load, the console echo, and the
+    # outbound Resend call. Pre-fix this was the 5th email-arg CLI
+    # verb and the only one with NO shape guard — a lone-surrogate
+    # recipient crashed the rich-console echo below with a raw
+    # ``UnicodeEncodeError`` traceback, and any malformed shape was
+    # round-tripped to Resend just to be rejected remotely. Same
+    # shared guard (canonical envelope, both output modes) the
+    # ``users`` verbs run — see ``parbaked.cli._email_guard``.
+    from parbaked.cli._email_guard import reject_invalid_email_shape
+
+    recipient = reject_invalid_email_shape(recipient, as_json=as_json)
     # #782: pre-flight ``_load_config_or_envelope`` so a bad ``PARBAKED_*``
     # env var (e.g. ``PARBAKED_ENV=prod`` typo) surfaces the standard
     # ``✗ PARBAKED_<UPPER>='val': reason`` envelope + ``typer.Exit(1)``
@@ -251,7 +263,7 @@ def test(
         ),
     )
     if not as_json:
-        info(f"→ sending test email to {recipient}...")
+        info(f"→ sending test email to {recipient!r}...")
     try:
         post_json(
             "https://api.resend.com/emails",
@@ -283,7 +295,7 @@ def test(
             })
         )
         return
-    success(f"sent. Check {recipient}'s inbox.")
+    success(f"sent. Check the inbox for {recipient!r}.")
 
 
 @email_app.command("status")

@@ -197,8 +197,16 @@ def _find_user_by_email(session: Session, email: str) -> User:
     + ``X-Content-Type-Options: nosniff`` so there is no HTML-render /
     XSS surface either way.
     """
-    from parbaked.auth._email_shape import email_shape_error_envelope
+    from parbaked.auth._email_shape import (
+        email_shape_error_envelope,
+        normalize_email,
+    )
 
+    # #1001: whitespace-normalize BEFORE validating — pydantic accepts
+    # a padded address and validates the stripped form, so without this
+    # rebind a ``/users/alice@x.com%20`` path-param passes the shape
+    # guard and then misses the lookup below as a confusing 404.
+    email = normalize_email(email)
     shape_error = email_shape_error_envelope(email)
     if shape_error is not None:
         raise HTTPException(
