@@ -2527,9 +2527,13 @@ def parse_older_than(value: str) -> int:
     try:
         amount = int(value[:-1])
     except ValueError as exc:
+        # #1000: vary the example units. Echoing the caller's suffix in
+        # BOTH examples read as "only '<suffix>' is valid" — misleading
+        # for inputs like ``bogus``, whose trailing 's' lands here by
+        # accident of being a real suffix.
         raise ValueError(
             f"--older-than {value!r}: the part before {suffix!r} must be an "
-            f"integer (e.g. '7{suffix}', '24{suffix}')."
+            "integer. Examples: '7d', '24h', '30m', '60s'."
         ) from exc
     if amount <= 0:
         raise ValueError(

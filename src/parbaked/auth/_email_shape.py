@@ -86,6 +86,30 @@ _EMAIL_VALIDATOR: Any = None
 SURROGATE_EMAIL_ERROR = "email contains surrogate codepoints (not valid UTF-8)"
 
 
+def normalize_email(value: str) -> str:
+    """Strip leading/trailing whitespace from a caller-supplied email.
+
+    #1001: pydantic's ``EmailStr`` validator ACCEPTS a whitespace-padded
+    address and validates the *stripped* form — but every surface that
+    used :func:`is_valid_email_shape` as a predicate kept the RAW
+    string for the DB lookup. ``'alice@x.com '`` (trailing space —
+    the classic copy-paste artifact) therefore sailed past shape
+    validation and surfaced as a confusing ``no user with email``
+    miss on the CLI ``users`` verbs, the MCP ``tool_users_*`` tools,
+    AND the HTTP admin ``{email}`` handlers alike.
+
+    Single owner of the normalization rule: every email-arg surface
+    calls this BEFORE shape validation + lookup, so the value that is
+    validated is byte-identical to the value that is looked up.
+    Interior whitespace is NOT touched — ``'a lice@x.com'`` stays a
+    shape-validation reject, not a silent mutation.
+
+    Callers are expected to have already type-guarded ``value`` as
+    ``str`` (the #661 guard each surface runs first).
+    """
+    return value.strip()
+
+
 def has_surrogate_codepoints(value: str) -> bool:
     """Return ``True`` iff ``value`` contains a lone Unicode surrogate.
 

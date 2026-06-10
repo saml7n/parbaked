@@ -205,29 +205,36 @@ def test_no_surface_reflects_caller_email_raw() -> None:
     ``"/users/{email}"`` (not f-strings). DB-validated values
     (``{user.email}`` in CLI success output) are deliberately exempt —
     they are not caller-controlled reflection; the invariant is scoped
-    to the bare ``email`` parameter name every surface binds the
-    caller's input to.
+    to the parameter names each surface binds the caller's input to
+    (``email`` on the users surfaces, ``recipient`` on ``email test``).
+
+    #998 grew the family to a 4th module (``parbaked.cli.email`` — the
+    ``email test`` verb). Per the PM ruling on that finding, this
+    module list MUST grow with the family: a 5th email-taking surface
+    that reflects its caller value raw fails here at authoring time.
     """
     import ast
     import inspect
 
     from parbaked import admin_api
+    from parbaked.cli import email as cli_email
     from parbaked.cli import users as cli_users
     from parbaked.mcp.tools import users as mcp_users
 
+    caller_email_names = {"email", "recipient"}
     offenders: list[str] = []
-    for mod in (admin_api, cli_users, mcp_users):
+    for mod in (admin_api, cli_users, cli_email, mcp_users):
         tree = ast.parse(inspect.getsource(mod))
         for node in ast.walk(tree):
             if (
                 isinstance(node, ast.FormattedValue)
                 and isinstance(node.value, ast.Name)
-                and node.value.id == "email"
+                and node.value.id in caller_email_names
                 and node.conversion != ord("r")
             ):
                 offenders.append(f"{mod.__name__}:{node.lineno}")
     assert not offenders, (
-        "caller-supplied {email} reflected without !r (the #994 invariant) at: "
+        "caller-supplied email value reflected without !r (the #994 invariant) at: "
         + ", ".join(offenders)
     )
 
@@ -649,3 +656,103 @@ def test_cli_plain_surrogate_email_matches_mcp_text(
     assert SURROGATE_EMAIL_ERROR in combined, (verb, combined)
     assert "invalid email format" not in combined, (verb, combined)
     assert "no user with email" not in combined, (verb, combined)
+
+
+# ==================== email-test surface (#998) ====================
+#
+# The 4th email-arg CLI verb — and the one #965/#981/#994 all missed,
+# because it isn't a ``users`` verb. Pre-#998 ``parbaked email test``
+# had NO shape guard: a lone-surrogate recipient crashed the rich-
+# console echo with a raw ``UnicodeEncodeError`` traceback, and any
+# malformed shape was round-tripped to Resend just to be rejected
+# remotely. #998 routes the recipient through the same shared guard
+# the ``users`` verbs use — these tests extend the parity matrix to
+# the new surface in both output modes.
+
+
+@pytest.mark.parametrize("mode_tail", [[], ["--json"]], ids=["plain", "json"])
+@pytest.mark.parametrize("payload", MALFORMED_PAYLOADS)
+def test_cli_email_test_rejects_malformed_email_shape(
+    project_dir: Path, payload: str, mode_tail: list[str]
+) -> None:
+    """``email test`` rejects a malformed recipient with the SAME
+    canonical message every other email-arg surface emits, in both
+    output modes, BEFORE any config/key resolution or outbound call.
+
+    No ``PARBAKED_RESEND_KEY`` is set in this fixture — if the shape
+    guard fired after key resolution the error would be the ``no API
+    key`` message instead, so its absence pins the guard's position.
+    """
+    result = runner.invoke(cli_app, ["email", "test", payload, *mode_tail])
+    assert result.exit_code == 1, (payload, mode_tail, result.output)
+    combined = _strip_ansi(result.output + (result.stderr or ""))
+    assert f"invalid email format: {payload!r}" in combined, (payload, combined)
+    assert "no API key" not in combined, (payload, combined)
+
+
+@pytest.mark.parametrize("mode_tail", [[], ["--json"]], ids=["plain", "json"])
+def test_cli_email_test_surrogate_recipient_no_traceback(
+    project_dir: Path, mode_tail: list[str]
+) -> None:
+    """The #998 headline repro: a lone-surrogate recipient must produce
+    the diagnostic surrogate envelope — NOT the raw
+    ``UnicodeEncodeError`` traceback the unguarded console echo / JSON
+    encode raised pre-fix.
+    """
+    result = runner.invoke(cli_app, ["email", "test", _SURROGATE_EMAIL, *mode_tail])
+    assert result.exit_code == 1, (mode_tail, result.output)
+    # CliRunner records an uncaught exception on ``result.exception``;
+    # a clean rejection exits via typer.Exit → SystemExit only.
+    assert result.exception is None or isinstance(result.exception, SystemExit), (
+        repr(result.exception)
+    )
+    combined = _strip_ansi(result.output + (result.stderr or ""))
+    assert SURROGATE_EMAIL_ERROR in combined, combined
+    assert "UnicodeEncodeError" not in combined, combined
+    assert "Traceback" not in combined, combined
+
+
+# ==================== whitespace normalization (#1001) ====================
+#
+# Pydantic's ``EmailStr`` ACCEPTS a whitespace-padded address (it
+# validates the stripped form) — so pre-#1001 the padded raw string
+# passed every surface's shape guard and then MISSED the DB lookup as a
+# confusing ``no user with email`` error. The shared
+# ``normalize_email`` strip now runs before validation + lookup on all
+# three surfaces; a padded-but-valid address must resolve the seeded
+# user everywhere.
+
+_PADDED_VARIANTS = [
+    "alice@example.com ",
+    " alice@example.com",
+    "alice@example.com\t",
+]
+
+
+@pytest.mark.parametrize("padded", _PADDED_VARIANTS)
+def test_cli_padded_email_resolves_after_normalization(
+    project_dir: Path, padded: str
+) -> None:
+    result = runner.invoke(cli_app, ["users", "show", padded, "--json"])
+    assert result.exit_code == 0, (repr(padded), result.output, result.stderr)
+    combined = result.output + (result.stderr or "")
+    assert "no user with email" not in combined, (repr(padded), combined)
+    assert "alice@example.com" in combined, (repr(padded), combined)
+
+
+@pytest.mark.parametrize("padded", _PADDED_VARIANTS)
+def test_mcp_padded_email_resolves_after_normalization(
+    project_dir: Path, padded: str
+) -> None:
+    result = mcp.tool_users_show(padded)
+    assert result["ok"] is True, (repr(padded), result)
+    assert result["user"]["email"] == "alice@example.com", result
+
+
+def test_http_padded_email_resolves_after_normalization(http_admin) -> None:
+    """Trailing-space path-param (``%20``) resolves the seeded user on
+    the HTTP admin surface instead of the pre-#1001 confusing 404."""
+    client, headers = http_admin
+    r = client.get("/admin/api/users/alice@example.com%20", headers=headers)
+    assert r.status_code == 200, (r.status_code, r.text)
+    assert r.json()["user"]["email"] == "alice@example.com", r.json()

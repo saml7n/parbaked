@@ -13,8 +13,9 @@ import them by bare module name. See AGENTS.md "Routes" for the
 full rule.
 
 Route file names are Python identifiers, not URL slugs.
-``tool_add_route('/foo-bar')`` and ``parbaked add-route '/foo-bar'``
-both reject the hyphen with a 422-shaped error — use ``/foo_bar``
+``tool_add_route('/foo-bar')`` (the MCP tool — route-adding has no
+CLI verb; create files in ``routes/`` directly from the shell)
+rejects the hyphen with a 422-shaped error — use ``/foo_bar``
 instead. Route files autoload via Python module imports, so the
 name must be a valid identifier: lowercase letters, digits, and
 underscores; no hyphens, no dots, no leading digit.

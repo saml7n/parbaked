@@ -1419,6 +1419,20 @@ def test_parse_older_than_rejects_invalid_shapes() -> None:
         raise AssertionError(f"expected ValueError for {bad!r}")
 
 
+def test_parse_older_than_bogus_value_error_shows_varied_unit_examples() -> None:
+    """#1000: ``--older-than bogus`` lands in the integer-parse branch
+    (the trailing 's' of "bogus" IS a valid suffix), and the error's
+    examples used to echo that accidental suffix twice (``'7s', '24s'``)
+    — reading as "only seconds are valid". The examples must show the
+    full unit spread so the operator learns d/h/m/s are all accepted.
+    """
+    with pytest.raises(ValueError) as excinfo:
+        pq.parse_older_than("bogus")
+    msg = str(excinfo.value)
+    for example in ("'7d'", "'24h'", "'30m'", "'60s'"):
+        assert example in msg, msg
+
+
 def test_parse_older_than_accepts_minutes_and_seconds() -> None:
     """#506: ``m`` (minutes) and ``s`` (seconds) joined the existing
     ``h`` / ``d`` suffix set so operators and smoke tests can express

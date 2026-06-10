@@ -193,6 +193,14 @@ def tool_users_show(email: str) -> dict[str, Any]:
     # MCP-only inline pre-guard is gone — the helper owns both the
     # surrogate message and the generic shape message, identically for
     # CLI + MCP.
+    # #1001: whitespace-normalize BEFORE validating — pydantic accepts
+    # a padded address and validates the stripped form, so without
+    # this rebind the raw ``'alice@x.com '`` passes the shape guard
+    # and then misses the lookup below. Shared rule owner:
+    # ``parbaked.auth._email_shape.normalize_email``.
+    from parbaked.auth._email_shape import normalize_email
+
+    email = normalize_email(email)
     shape_error = _email_shape_error(email)
     if shape_error is not None:
         return shape_error
@@ -275,6 +283,14 @@ def tool_users_approve(email: str) -> dict[str, Any]:
     # #983: surrogate-codepoint rejection (#714) folded into this shared
     # helper, replacing the former MCP-only inline pre-guard so CLI + MCP
     # emit identical core text for a surrogate-bearing email.
+    # #1001: whitespace-normalize BEFORE validating — pydantic accepts
+    # a padded address and validates the stripped form, so without
+    # this rebind the raw ``'alice@x.com '`` passes the shape guard
+    # and then misses the lookup below. Shared rule owner:
+    # ``parbaked.auth._email_shape.normalize_email``.
+    from parbaked.auth._email_shape import normalize_email
+
+    email = normalize_email(email)
     shape_error = _email_shape_error(email)
     if shape_error is not None:
         return shape_error
@@ -389,6 +405,14 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
     # ``no user with email`` miss. #983: surrogate-codepoint rejection
     # (#714) folded into this shared helper, replacing the former
     # MCP-only inline pre-guard.
+    # #1001: whitespace-normalize BEFORE validating — pydantic accepts
+    # a padded address and validates the stripped form, so without
+    # this rebind the raw ``'alice@x.com '`` passes the shape guard
+    # and then misses the lookup below. Shared rule owner:
+    # ``parbaked.auth._email_shape.normalize_email``.
+    from parbaked.auth._email_shape import normalize_email
+
+    email = normalize_email(email)
     shape_error = _email_shape_error(email)
     if shape_error is not None:
         return shape_error
@@ -527,6 +551,14 @@ def tool_users_issue_reset(
     # contract pinned by ``test_email_shape_parity_all_surfaces.py``). #983:
     # surrogate-codepoint rejection (#727) folded into this shared helper,
     # replacing the former MCP-only inline pre-guard.
+    # #1001: whitespace-normalize BEFORE validating — pydantic accepts
+    # a padded address and validates the stripped form, so without
+    # this rebind the raw ``'alice@x.com '`` passes the shape guard
+    # and then misses the lookup below. Shared rule owner:
+    # ``parbaked.auth._email_shape.normalize_email``.
+    from parbaked.auth._email_shape import normalize_email
+
+    email = normalize_email(email)
     shape_error = _email_shape_error(email)
     if shape_error is not None:
         return shape_error
