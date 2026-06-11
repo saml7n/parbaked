@@ -756,3 +756,165 @@ def test_http_padded_email_resolves_after_normalization(http_admin) -> None:
     r = client.get("/admin/api/users/alice@example.com%20", headers=headers)
     assert r.status_code == 200, (r.status_code, r.text)
     assert r.json()["user"]["email"] == "alice@example.com", r.json()
+
+
+# ==================== --from sender surface (#1004) ====================
+#
+# Surface #5 of the #965→#981→#994→#998→#1004 family — and the one
+# #998's own sibling-checklist explicitly (and wrongly) disposed as
+# "deliberately not shape-validated". Two facts the a9 full suite
+# established: a surrogate ``--from`` crashed the PERSIST path
+# (``_write_env`` → ``write_text`` raises ``UnicodeEncodeError``
+# before any Resend semantics), and ``mail_from`` is bare-address-only
+# by contract — the display name is composed from ``app_name`` by
+# ``effective_mail_from_header()`` (``"{app_name} <{addr}>"``), so a
+# display-name value would nest into a malformed header. Both verbs'
+# explicit ``--from`` now routes through the shared guard.
+
+
+@pytest.mark.parametrize("mode_tail", [[], ["--json"]], ids=["plain", "json"])
+@pytest.mark.parametrize(
+    "argv_head",
+    [
+        ["email", "setup", "--key", "re_testkey123"],
+        ["email", "test", "ok@example.com", "--key", "re_testkey123"],
+    ],
+    ids=["setup", "test"],
+)
+def test_cli_from_option_rejects_malformed_sender(
+    project_dir: Path, argv_head: list[str], mode_tail: list[str]
+) -> None:
+    """Both email verbs reject a malformed ``--from`` with the
+    canonical message, in both modes, before persisting or sending
+    anything."""
+    result = runner.invoke(
+        cli_app, [*argv_head, "--from", "not-a-sender", *mode_tail]
+    )
+    assert result.exit_code == 1, (argv_head, mode_tail, result.output)
+    combined = _strip_ansi(result.output + (result.stderr or ""))
+    assert "invalid email format: 'not-a-sender'" in combined, combined
+    # Nothing persisted — the .env write happens after the guard.
+    env = project_dir / ".env"
+    if env.exists():
+        assert "not-a-sender" not in env.read_text()
+
+
+@pytest.mark.parametrize("mode_tail", [[], ["--json"]], ids=["plain", "json"])
+@pytest.mark.parametrize(
+    "argv_head",
+    [
+        ["email", "setup", "--key", "re_testkey123"],
+        ["email", "test", "ok@example.com", "--key", "re_testkey123"],
+    ],
+    ids=["setup", "test"],
+)
+def test_cli_from_option_surrogate_no_traceback_nothing_persisted(
+    project_dir: Path, argv_head: list[str], mode_tail: list[str]
+) -> None:
+    """The #1004 headline repro: a surrogate ``--from`` must produce
+    the diagnostic envelope — NOT the raw ``UnicodeEncodeError`` the
+    unguarded ``_write_env`` → ``write_text`` raised pre-fix — and
+    must persist nothing."""
+    result = runner.invoke(
+        cli_app, [*argv_head, "--from", _SURROGATE_EMAIL, *mode_tail]
+    )
+    assert result.exit_code == 1, (argv_head, mode_tail, result.output)
+    assert result.exception is None or isinstance(result.exception, SystemExit), (
+        repr(result.exception)
+    )
+    combined = _strip_ansi(result.output + (result.stderr or ""))
+    assert SURROGATE_EMAIL_ERROR in combined, combined
+    assert "UnicodeEncodeError" not in combined, combined
+    env = project_dir / ".env"
+    if env.exists():
+        assert "PARBAKED_MAIL_FROM" not in env.read_text()
+
+
+def test_cli_setup_valid_from_persists_normalized(project_dir: Path) -> None:
+    """Positive twin: a valid (whitespace-padded) ``--from`` persists
+    the NORMALIZED bare address — the guard validates and strips in
+    one pass (#1001 + #1004)."""
+    result = runner.invoke(
+        cli_app,
+        ["email", "setup", "--key", "re_testkey123", "--from", "hello@mydomain.com "],
+    )
+    assert result.exit_code == 0, result.output
+    env_text = (project_dir / ".env").read_text()
+    assert "PARBAKED_MAIL_FROM=hello@mydomain.com\n" in env_text, env_text
+
+
+# ==================== parameter-binding lock (#1004 meta-ruling) ====================
+
+
+def test_every_email_typed_param_routes_through_shared_guard() -> None:
+    """Enumeration lock for the whole email-typed parameter surface.
+
+    The #965→#981→#994→#998→#1004 family reached five surfaces because
+    each fix guarded the sites it knew about and the NEXT email-typed
+    parameter arrived unguarded. The reflection AST-lock above can't
+    see a ``write_text`` crash (it scans interpolations, not parameter
+    flow), so this lock works at the BINDING level: introspect every
+    CLI command and every MCP tool, and for every parameter whose name
+    says "this is an email" assert the function's source routes that
+    parameter through the shared guard.
+
+    A new email-taking CLI verb or MCP tool whose author forgets the
+    guard fails here at authoring time — surface #6 can't land
+    silently. (HTTP body fields are ``EmailStr``-typed and validated
+    natively by pydantic; the admin ``{email}`` path-params route
+    through ``_find_user_by_email`` — both pinned elsewhere in this
+    module.)
+    """
+    import inspect
+    import re as _re
+
+    EMAIL_PARAM_NAMES = {"email", "recipient", "mail_from", "sender", "to_addr"}
+
+    def _email_params(fn) -> set[str]:
+        return set(inspect.signature(fn).parameters) & EMAIL_PARAM_NAMES
+
+    offenders: list[str] = []
+
+    # --- CLI: walk every registered typer command, including sub-apps.
+    from parbaked.cli.main import app as root_app
+
+    def _walk(app):
+        for cmd in app.registered_commands:
+            yield cmd.callback
+        for grp in app.registered_groups:
+            yield from _walk(grp.typer_instance)
+
+    for fn in _walk(root_app):
+        if fn is None:
+            continue
+        params = _email_params(fn)
+        if not params:
+            continue
+        src = inspect.getsource(fn)
+        for p in params:
+            if not _re.search(rf"_?reject_invalid_email_shape\(\s*{p}\b", src):
+                offenders.append(f"cli:{fn.__name__}({p})")
+
+    # --- MCP: every tool_* callable on the server module.
+    from parbaked.mcp import server as mcp_server
+
+    for name in dir(mcp_server):
+        if not name.startswith("tool_"):
+            continue
+        fn = getattr(mcp_server, name)
+        if not callable(fn):
+            continue
+        params = _email_params(fn)
+        if not params:
+            continue
+        src = inspect.getsource(fn)
+        for p in params:
+            if not _re.search(
+                rf"(_email_shape_error|email_shape_error_envelope)\(\s*{p}\b", src
+            ):
+                offenders.append(f"mcp:{name}({p})")
+
+    assert not offenders, (
+        "email-typed parameters not routed through the shared guard "
+        "(the #1004 family invariant): " + ", ".join(offenders)
+    )

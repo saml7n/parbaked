@@ -107,6 +107,20 @@ def setup(
     # shared ``require_in_project`` helper (same path every other
     # ``--json`` verb already uses).
     require_in_project("email setup", as_json=as_json)
+    # #1004: shape-validate an explicit ``--from`` BEFORE anything is
+    # persisted. Pre-fix a surrogate value crashed ``_write_env`` →
+    # ``write_text`` with a raw ``UnicodeEncodeError`` (the persist
+    # path encodes before Resend semantics ever matter), and any
+    # malformed shape was silently written to ``.env``. ``mail_from``
+    # is bare-address-only by contract — the display name is composed
+    # separately from ``app_name`` by ``effective_mail_from_header()``
+    # (``"{app_name} <{addr}>"``), so a display-name ``--from`` would
+    # nest into a malformed header. Same shared guard as every other
+    # email-typed parameter (#965 family, surface #5).
+    if mail_from:
+        from parbaked.cli._email_guard import reject_invalid_email_shape
+
+        mail_from = reject_invalid_email_shape(mail_from, as_json=as_json)
     if key is None:
         if as_json:
             # No interactive prompt under ``--json`` — agents are the
@@ -218,6 +232,15 @@ def test(
     from parbaked.cli._email_guard import reject_invalid_email_shape
 
     recipient = reject_invalid_email_shape(recipient, as_json=as_json)
+    # #1004: an explicit ``--from`` is caller argv — validate it the
+    # same way (bare address only; see the ``setup`` twin above for
+    # the full reasoning). A CONFIG-sourced ``mail_from`` (the .env
+    # backfill below) is deliberately NOT re-validated here: it's
+    # operator-owned config — ``email setup`` is now the guarded write
+    # path, and a hand-edited bad value surfaces as Resend's rejection
+    # envelope at send time, not a crash.
+    if mail_from:
+        mail_from = reject_invalid_email_shape(mail_from, as_json=as_json)
     # #782: pre-flight ``_load_config_or_envelope`` so a bad ``PARBAKED_*``
     # env var (e.g. ``PARBAKED_ENV=prod`` typo) surfaces the standard
     # ``✗ PARBAKED_<UPPER>='val': reason`` envelope + ``typer.Exit(1)``

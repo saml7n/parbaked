@@ -1446,6 +1446,83 @@ def test_parse_older_than_accepts_minutes_and_seconds() -> None:
     assert pq.parse_older_than("1d") == 86400
 
 
+# -------------------- timestamp tz uniformity (#1005) --------------------
+
+
+def test_record_to_dict_emits_uniform_tz_aware_timestamps(engine) -> None:
+    """#1005: a single record must emit ALL timestamps tz-aware
+    (``+00:00``), regardless of which write path stored each column.
+
+    The stored text genuinely varies: ORM writes (``enqueued_at``
+    default, ``completed_at`` assignment) go through SQLAlchemy's
+    sqlite DATETIME bind processor which STRIPS the offset, while the
+    worker's raw ``conn.execute`` claim (``started_at``) hits the
+    sqlite3 driver adapter which KEEPS it. Pre-fix
+    ``jobs list --json`` / MCP therefore mixed
+    ``2026-...T..:..:..`` and ``2026-...T..:..:..+00:00`` inside one
+    record. This test reproduces the REAL mixed-path record (ORM
+    enqueue + raw-SQL claim + ORM complete) and pins the shared
+    projection — ``parbaked.cli.jobs.list_jobs`` and the MCP
+    ``tool_jobs_list`` both build their envelopes from
+    ``_record_to_dict``, so one pin covers both surfaces.
+    """
+    from sqlmodel import Session, select
+    from sqlmodel import text as _text
+
+    with Session(engine) as s:
+        row = pq.JobRecord(
+            function_ref="m.f",
+            args_json="{}",
+            run_after=datetime.now(UTC) + timedelta(hours=1),
+        )
+        s.add(row)
+        s.commit()
+        rid = row.id
+
+    # The worker's claim path verbatim: raw conn.execute, aware param.
+    with engine.begin() as conn:
+        conn.execute(
+            _text(
+                "UPDATE _parbaked_jobs SET status='running', "
+                "started_at=:now WHERE id=:id"
+            ),
+            {"id": rid, "now": datetime.now(UTC)},
+        )
+
+    with Session(engine) as s:
+        row = s.exec(select(pq.JobRecord).where(pq.JobRecord.id == rid)).one()
+        row.status = "done"
+        row.completed_at = datetime.now(UTC)
+        s.add(row)
+        s.commit()
+
+    with Session(engine) as s:
+        row = s.exec(select(pq.JobRecord).where(pq.JobRecord.id == rid)).one()
+        d = pq._record_to_dict(row)
+
+    for field in ("enqueued_at", "started_at", "completed_at", "run_after"):
+        assert d[field] is not None, field
+        assert d[field].endswith("+00:00"), (
+            f"{field} emitted without tz offset: {d[field]!r} — "
+            "intra-record tz inconsistency (#1005)"
+        )
+
+
+def test_jobs_list_surfaces_share_the_projection() -> None:
+    """Source-level pin that BOTH jobs-list surfaces build their
+    envelopes from ``_record_to_dict`` — the precondition that makes
+    the #1005 projection fix (and any future field change) reach CLI
+    ``--json`` and MCP simultaneously instead of drifting.
+    """
+    import inspect
+
+    from parbaked.cli import jobs as cli_jobs
+    from parbaked.mcp.tools import jobs as mcp_jobs
+
+    assert "_record_to_dict(row)" in inspect.getsource(cli_jobs.list_jobs)
+    assert "_record_to_dict(row)" in inspect.getsource(mcp_jobs.tool_jobs_list)
+
+
 # -------------------- JobRecord.__repr__ (#505) --------------------
 
 
