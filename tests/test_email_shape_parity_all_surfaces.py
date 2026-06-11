@@ -868,12 +868,50 @@ def test_every_email_typed_param_routes_through_shared_guard() -> None:
     import inspect
     import re as _re
 
+    # Tier 1 — names KNOWN to carry an email value. Every match must
+    # route through the shared guard, no exceptions.
     EMAIL_PARAM_NAMES = {"email", "recipient", "mail_from", "sender", "to_addr"}
 
-    def _email_params(fn) -> set[str]:
-        return set(inspect.signature(fn).parameters) & EMAIL_PARAM_NAMES
+    # Tier 2 — names that merely SMELL email-ish. A match must either
+    # be guarded (tier-1 treatment) or be explicitly classified below
+    # as not-an-address. This is the load-bearing part: a surface #6
+    # arriving under a NOVEL name (``from_addr``, ``cc``, ``address``)
+    # fails this test asking to be classified, instead of slipping the
+    # allowlist silently — the exact miss mode the #1004 meta-ruling
+    # targets.
+    EMAIL_SMELL = _re.compile(
+        r"email|mail|recip|sender|addr|^to$|^to_|_to$|^cc$|^bcc$|^from_|_from$"
+    )
+    #: ``(surface, function, param) -> why it is NOT an email address``.
+    #: Every entry must justify itself; an unjustifiable entry is a
+    #: review smell, not a loophole.
+    NOT_AN_ADDRESS = {
+        ("cli", "approve", "no_email"): "bool flag (skip the approval email)",
+        ("cli", "reject", "no_email"): "bool flag (skip the rejection email)",
+        ("mcp", "tool_users_reject", "no_email"): "bool flag (skip the email)",
+    }
 
     offenders: list[str] = []
+    unclassified: list[str] = []
+
+    def _check(surface: str, fname: str, fn, guard_patterns: list[str]) -> None:
+        try:
+            src = inspect.getsource(fn)
+        except (OSError, TypeError):
+            return
+        for p in inspect.signature(fn).parameters:
+            guarded = any(
+                _re.search(pat.format(param=p), src) for pat in guard_patterns
+            )
+            if p in EMAIL_PARAM_NAMES:
+                if not guarded:
+                    offenders.append(f"{surface}:{fname}({p})")
+            elif (
+                EMAIL_SMELL.search(p)
+                and not guarded
+                and (surface, fname, p) not in NOT_AN_ADDRESS
+            ):
+                unclassified.append(f"{surface}:{fname}({p})")
 
     # --- CLI: walk every registered typer command, including sub-apps.
     from parbaked.cli.main import app as root_app
@@ -884,37 +922,25 @@ def test_every_email_typed_param_routes_through_shared_guard() -> None:
         for grp in app.registered_groups:
             yield from _walk(grp.typer_instance)
 
+    cli_guards = [r"_?reject_invalid_email_shape\(\s*{param}\b"]
     for fn in _walk(root_app):
-        if fn is None:
-            continue
-        params = _email_params(fn)
-        if not params:
-            continue
-        src = inspect.getsource(fn)
-        for p in params:
-            if not _re.search(rf"_?reject_invalid_email_shape\(\s*{p}\b", src):
-                offenders.append(f"cli:{fn.__name__}({p})")
+        if fn is not None:
+            _check("cli", fn.__name__, fn, cli_guards)
 
     # --- MCP: every tool_* callable on the server module.
     from parbaked.mcp import server as mcp_server
 
+    mcp_guards = [r"(_email_shape_error|email_shape_error_envelope)\(\s*{param}\b"]
     for name in dir(mcp_server):
-        if not name.startswith("tool_"):
-            continue
-        fn = getattr(mcp_server, name)
-        if not callable(fn):
-            continue
-        params = _email_params(fn)
-        if not params:
-            continue
-        src = inspect.getsource(fn)
-        for p in params:
-            if not _re.search(
-                rf"(_email_shape_error|email_shape_error_envelope)\(\s*{p}\b", src
-            ):
-                offenders.append(f"mcp:{name}({p})")
+        if name.startswith("tool_") and callable(getattr(mcp_server, name)):
+            _check("mcp", name, getattr(mcp_server, name), mcp_guards)
 
     assert not offenders, (
         "email-typed parameters not routed through the shared guard "
         "(the #1004 family invariant): " + ", ".join(offenders)
+    )
+    assert not unclassified, (
+        "parameters with email-ish names that are neither guarded nor "
+        "classified in NOT_AN_ADDRESS — classify or guard them (don't "
+        "let surface #6 land silently): " + ", ".join(unclassified)
     )
