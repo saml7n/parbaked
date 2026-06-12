@@ -163,6 +163,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.exc import InvalidRequestError as _InvalidRequestError
 from sqlmodel import Field, Session, SQLModel, select
 
+# #1009 hoist: the canonical naive-is-UTC coercion moved to the
+# neutral ``parbaked._time`` module once the user-view projections
+# (admin API / MCP / CLI) needed the same rule the queue pioneered.
+# Imported under the historical name so the queue's call sites and
+# any pinned tests keep resolving unchanged.
+from parbaked._time import as_utc as _as_utc
+
 # Family of exceptions that fire when SQLAlchemy materialises a
 # ``_parbaked_jobs`` row whose on-disk data was corrupted off the normal
 # in-band write path (raw-sqlite ``INSERT`` / hand-edit). Mirrors
@@ -1805,8 +1812,15 @@ class JobWorker:
         if policy is None:
             policy = JobPolicy.from_json(row.policy_json)
         backoff_seconds = policy.backoff_seconds(row.attempts)
-        ready_at = row.started_at + _timedelta(seconds=backoff_seconds)
-        return ready_at <= now
+        # #1010: coerce both sides through ``_as_utc`` — the sibling
+        # ``_is_run_after_satisfied`` filter has done so since #446,
+        # but this one compared raw. A naive-but-parseable
+        # ``started_at`` (off-band edit / raw-SQL write) against the
+        # aware ``Clock.now()`` raised ``TypeError`` INSIDE the pickup
+        # loop — a head-of-line stall, the exact failure class #996
+        # closed for corrupt timestamps. Same invariant, last site.
+        ready_at = _as_utc(row.started_at) + _timedelta(seconds=backoff_seconds)
+        return ready_at <= _as_utc(now)
 
     def _is_run_after_satisfied(self, row: JobRecord, now: datetime) -> bool:
         """True if ``row.run_after`` is either unset or already past.
@@ -2141,20 +2155,6 @@ def _timedelta(*, seconds: float):
     return timedelta(seconds=seconds)
 
 
-def _as_utc(dt: datetime) -> datetime:
-    """Return ``dt`` as an aware UTC datetime.
-
-    SQLite's TIMESTAMP adapter drops ``tzinfo`` on round-trip through
-    the ORM, so a column written as an aware ``datetime.now(UTC)``
-    re-emerges naive. The queue is documented UTC-only on both ends,
-    so re-attaching ``UTC`` is the correct interpretation rather than
-    a guess. Used by the scheduling filter so a naive column value
-    can be compared against the aware ``Clock.now()`` without raising
-    ``TypeError("can't compare offset-naive and offset-aware datetimes")``.
-    """
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=UTC)
-    return dt
 
 
 # ---------------------------------------------------------------- operations

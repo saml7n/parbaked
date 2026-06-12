@@ -30,6 +30,8 @@ to key the bucket, and the route fails to start without it.
 
     from fastapi import Request
 
+    from parbaked import ratelimit
+
     @router.post("")
     @ratelimit("5/minute")  # 5/min per IP; the 6th in window → 429
     def submit(request: Request, ...): ...

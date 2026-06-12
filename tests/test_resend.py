@@ -590,3 +590,35 @@ def test_email_test_json_missing_key_returns_envelope(_project_dir: Path) -> Non
     payload = _json.loads(result.stderr)
     assert payload["ok"] is False
     assert "API key" in payload["error"] or "PARBAKED_RESEND_KEY" in payload["error"]
+
+
+def test_1008_http_error_detail_collapses_to_single_line(monkeypatch) -> None:
+    """#1008: a non-2xx upstream body containing newlines (an HTML 502
+    from a gateway, say) must be collapsed to ONE physical line before
+    it flows into the single-line WARN sinks (``email.send_failed`` in
+    resend.py, ``Email send failed`` in auth/service.py).
+    """
+    import io
+    import urllib.error
+    import urllib.request
+
+    from parbaked.email._http import HTTPEmailError, post_json
+
+    def _raise_502(req, timeout):  # noqa: ARG001 — urlopen signature
+        raise urllib.error.HTTPError(
+            url="https://api.resend.com/emails",
+            code=502,
+            msg="Bad Gateway",
+            hdrs=None,
+            fp=io.BytesIO(b"<html>\n<body>\r\n502 Bad Gateway\n</body>\n</html>"),
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _raise_502)
+    try:
+        post_json("https://api.resend.com/emails", {}, headers={})
+    except HTTPEmailError as exc:
+        msg = str(exc)
+        assert "\n" not in msg and "\r" not in msg, repr(msg)
+        assert "502 Bad Gateway" in msg, msg
+    else:
+        raise AssertionError("expected HTTPEmailError")

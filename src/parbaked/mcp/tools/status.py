@@ -228,24 +228,19 @@ def tool_admin_bearer(
     # ``OverflowError`` from the JWT ``exp`` claim. Reject ``bool``/
     # ``float`` explicitly — ``int(True)`` is ``1`` and ``int(0.5)`` is
     # ``0`` — same rubric as ``_coerce_port`` (#601).
-    if isinstance(ttl_hours, bool):
+    # #1007: REJECT non-int outright — no string coercion. The
+    # ``strict=True`` annotation declares the contract, and the jobs
+    # tools (``tool_jobs_retry`` / ``tool_jobs_cancel``) already reject
+    # the same shapes; pre-fix this tool silently accepted
+    # ``ttl_hours="12"`` via an ``int(...)`` fallback, an intra-MCP
+    # strict-int asymmetry (the #999/#765 surface-asymmetry family).
+    # ``bool`` is rejected explicitly so ``True``/``False`` don't
+    # silently coerce to ``1``/``0``.
+    if isinstance(ttl_hours, bool) or not isinstance(ttl_hours, int):
         return {
             "ok": False,
-            "error": f"ttl_hours must be an integer, got bool ({ttl_hours!r})",
+            "error": f"ttl_hours must be an int, got {type(ttl_hours).__name__}",
         }
-    if isinstance(ttl_hours, float):
-        return {
-            "ok": False,
-            "error": f"ttl_hours must be an integer, got float ({ttl_hours!r})",
-        }
-    if not isinstance(ttl_hours, int):
-        try:
-            ttl_hours = int(ttl_hours)  # type: ignore[arg-type]
-        except (TypeError, ValueError):
-            return {
-                "ok": False,
-                "error": f"ttl_hours must be an integer (got {ttl_hours!r})",
-            }
     # Cap at one week — anything longer and an agent-minted admin token
     # is a credential management problem, not a session. #936: this
     # lower bound (``>= 1``) is the canonical fix for the 0/-1 case
