@@ -7,6 +7,36 @@ release tag must add a section here — the
 [stability contract](docs/data-format-guarantees.md#versioning-policy)
 promises a CHANGELOG migration recipe for every breaking change.
 
+## [1.4.1a10] — 2026-06-11
+
+Tenth alpha of the v1.4.1 hotfix cycle — the a9 authoritative FULL-SUITE
+findings: 1 MED + 1 LOW. Git tag only — no PyPI (private-repo / tag-only
+flow).
+
+### Fixed
+
+- **`--from` sender was unguarded on both email verbs (#1004).** Surface #5 of
+  the #965→#981→#994→#998→#1004 email-shape family — and the one #998's own
+  sibling-checklist wrongly disposed as "deliberately not validated". A
+  surrogate `--from` crashed `email setup`'s persist path (`_write_env` →
+  `write_text` raises a raw `UnicodeEncodeError` before Resend semantics ever
+  matter) and any malformed shape was silently written to `.env`; `mail_from`
+  is bare-address-only by contract (the display name is composed from
+  `app_name` by `effective_mail_from_header()`). Both verbs' explicit
+  `--from` now routes through the shared guard before persisting/sending.
+  **Family closure by enumeration (PM meta-ruling):** the email-typed
+  parameter surface is now exhaustively enumerated, and a new
+  parameter-binding lock (`test_every_email_typed_param_routes_through_shared_guard`)
+  introspects every CLI command and MCP tool — an email-named parameter that
+  doesn't route through the shared guard fails at authoring time.
+- **`jobs list` mixed tz-naive and tz-aware timestamps in one record
+  (#1005).** ORM writes (`enqueued_at`, `completed_at`) strip the UTC offset
+  via SQLAlchemy's sqlite bind format while the worker's raw-SQL claim write
+  (`started_at`) keeps it, so a single record mixed `…T08:00:00` and
+  `…T08:00:00+00:00`. The shared CLI/MCP projection (`_record_to_dict`) now
+  coerces every timestamp through `_as_utc` — all four emit uniformly
+  tz-aware, on both surfaces, without touching stored rows.
+
 ## [1.4.1a9] — 2026-06-09
 
 Ninth alpha of the v1.4.1 hotfix cycle — the a8 authoritative FULL-SUITE

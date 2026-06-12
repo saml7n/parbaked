@@ -1312,6 +1312,18 @@ def _record_to_dict(job: JobRecord) -> dict[str, Any]:
     consumers parse those without a custom decoder. ``args_json``
     stays as the raw string the row stored — the consumer's job to
     ``json.loads`` it if they want the structured form.
+
+    #1005: every timestamp is coerced through :func:`_as_utc` before
+    ``isoformat`` so the emitted form is uniformly tz-aware
+    (``+00:00``). The stored text varies by write path — ORM writes
+    (``enqueued_at`` default, ``completed_at`` assignments) go through
+    SQLAlchemy's sqlite DATETIME bind processor which STRIPS the
+    offset, while the worker's raw ``conn.execute`` claim write
+    (``started_at``) hits the sqlite3 driver adapter which KEEPS it —
+    so a single record used to mix naive and aware strings. The queue
+    is documented UTC-only on both ends; normalizing at this shared
+    projection fixes both CLI ``--json`` and MCP at once without
+    touching stored rows.
     """
     return {
         "id": job.id,
@@ -1320,14 +1332,16 @@ def _record_to_dict(job: JobRecord) -> dict[str, Any]:
         "status": job.status,
         "attempts": job.attempts,
         "last_error": job.last_error,
-        "enqueued_at": job.enqueued_at.isoformat() if job.enqueued_at else None,
-        "started_at": job.started_at.isoformat() if job.started_at else None,
-        "completed_at": job.completed_at.isoformat() if job.completed_at else None,
+        "enqueued_at": _as_utc(job.enqueued_at).isoformat() if job.enqueued_at else None,
+        "started_at": _as_utc(job.started_at).isoformat() if job.started_at else None,
+        "completed_at": (
+            _as_utc(job.completed_at).isoformat() if job.completed_at else None
+        ),
         # Added in #446 alongside the scheduling work — emitted last
         # so existing consumers that read the dict positionally (none
         # ship today, but the discipline is cheap) aren't disturbed by
         # the column add.
-        "run_after": job.run_after.isoformat() if job.run_after else None,
+        "run_after": _as_utc(job.run_after).isoformat() if job.run_after else None,
         # Added in #447 (a5). Same discipline as ``run_after`` above —
         # append at the end so positional consumers stay happy. The
         # ``policy_json`` field is the raw JSON string from the row;

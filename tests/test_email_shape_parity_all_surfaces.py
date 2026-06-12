@@ -756,3 +756,191 @@ def test_http_padded_email_resolves_after_normalization(http_admin) -> None:
     r = client.get("/admin/api/users/alice@example.com%20", headers=headers)
     assert r.status_code == 200, (r.status_code, r.text)
     assert r.json()["user"]["email"] == "alice@example.com", r.json()
+
+
+# ==================== --from sender surface (#1004) ====================
+#
+# Surface #5 of the #965→#981→#994→#998→#1004 family — and the one
+# #998's own sibling-checklist explicitly (and wrongly) disposed as
+# "deliberately not shape-validated". Two facts the a9 full suite
+# established: a surrogate ``--from`` crashed the PERSIST path
+# (``_write_env`` → ``write_text`` raises ``UnicodeEncodeError``
+# before any Resend semantics), and ``mail_from`` is bare-address-only
+# by contract — the display name is composed from ``app_name`` by
+# ``effective_mail_from_header()`` (``"{app_name} <{addr}>"``), so a
+# display-name value would nest into a malformed header. Both verbs'
+# explicit ``--from`` now routes through the shared guard.
+
+
+@pytest.mark.parametrize("mode_tail", [[], ["--json"]], ids=["plain", "json"])
+@pytest.mark.parametrize(
+    "argv_head",
+    [
+        ["email", "setup", "--key", "re_testkey123"],
+        ["email", "test", "ok@example.com", "--key", "re_testkey123"],
+    ],
+    ids=["setup", "test"],
+)
+def test_cli_from_option_rejects_malformed_sender(
+    project_dir: Path, argv_head: list[str], mode_tail: list[str]
+) -> None:
+    """Both email verbs reject a malformed ``--from`` with the
+    canonical message, in both modes, before persisting or sending
+    anything."""
+    result = runner.invoke(
+        cli_app, [*argv_head, "--from", "not-a-sender", *mode_tail]
+    )
+    assert result.exit_code == 1, (argv_head, mode_tail, result.output)
+    combined = _strip_ansi(result.output + (result.stderr or ""))
+    assert "invalid email format: 'not-a-sender'" in combined, combined
+    # Nothing persisted — the .env write happens after the guard.
+    env = project_dir / ".env"
+    if env.exists():
+        assert "not-a-sender" not in env.read_text()
+
+
+@pytest.mark.parametrize("mode_tail", [[], ["--json"]], ids=["plain", "json"])
+@pytest.mark.parametrize(
+    "argv_head",
+    [
+        ["email", "setup", "--key", "re_testkey123"],
+        ["email", "test", "ok@example.com", "--key", "re_testkey123"],
+    ],
+    ids=["setup", "test"],
+)
+def test_cli_from_option_surrogate_no_traceback_nothing_persisted(
+    project_dir: Path, argv_head: list[str], mode_tail: list[str]
+) -> None:
+    """The #1004 headline repro: a surrogate ``--from`` must produce
+    the diagnostic envelope — NOT the raw ``UnicodeEncodeError`` the
+    unguarded ``_write_env`` → ``write_text`` raised pre-fix — and
+    must persist nothing."""
+    result = runner.invoke(
+        cli_app, [*argv_head, "--from", _SURROGATE_EMAIL, *mode_tail]
+    )
+    assert result.exit_code == 1, (argv_head, mode_tail, result.output)
+    assert result.exception is None or isinstance(result.exception, SystemExit), (
+        repr(result.exception)
+    )
+    combined = _strip_ansi(result.output + (result.stderr or ""))
+    assert SURROGATE_EMAIL_ERROR in combined, combined
+    assert "UnicodeEncodeError" not in combined, combined
+    env = project_dir / ".env"
+    if env.exists():
+        assert "PARBAKED_MAIL_FROM" not in env.read_text()
+
+
+def test_cli_setup_valid_from_persists_normalized(project_dir: Path) -> None:
+    """Positive twin: a valid (whitespace-padded) ``--from`` persists
+    the NORMALIZED bare address — the guard validates and strips in
+    one pass (#1001 + #1004)."""
+    result = runner.invoke(
+        cli_app,
+        ["email", "setup", "--key", "re_testkey123", "--from", "hello@mydomain.com "],
+    )
+    assert result.exit_code == 0, result.output
+    env_text = (project_dir / ".env").read_text()
+    assert "PARBAKED_MAIL_FROM=hello@mydomain.com\n" in env_text, env_text
+
+
+# ==================== parameter-binding lock (#1004 meta-ruling) ====================
+
+
+def test_every_email_typed_param_routes_through_shared_guard() -> None:
+    """Enumeration lock for the whole email-typed parameter surface.
+
+    The #965→#981→#994→#998→#1004 family reached five surfaces because
+    each fix guarded the sites it knew about and the NEXT email-typed
+    parameter arrived unguarded. The reflection AST-lock above can't
+    see a ``write_text`` crash (it scans interpolations, not parameter
+    flow), so this lock works at the BINDING level: introspect every
+    CLI command and every MCP tool, and for every parameter whose name
+    says "this is an email" assert the function's source routes that
+    parameter through the shared guard.
+
+    A new email-taking CLI verb or MCP tool whose author forgets the
+    guard fails here at authoring time — surface #6 can't land
+    silently. (HTTP body fields are ``EmailStr``-typed and validated
+    natively by pydantic; the admin ``{email}`` path-params route
+    through ``_find_user_by_email`` — both pinned elsewhere in this
+    module.)
+    """
+    import inspect
+    import re as _re
+
+    # Tier 1 — names KNOWN to carry an email value. Every match must
+    # route through the shared guard, no exceptions.
+    EMAIL_PARAM_NAMES = {"email", "recipient", "mail_from", "sender", "to_addr"}
+
+    # Tier 2 — names that merely SMELL email-ish. A match must either
+    # be guarded (tier-1 treatment) or be explicitly classified below
+    # as not-an-address. This is the load-bearing part: a surface #6
+    # arriving under a NOVEL name (``from_addr``, ``cc``, ``address``)
+    # fails this test asking to be classified, instead of slipping the
+    # allowlist silently — the exact miss mode the #1004 meta-ruling
+    # targets.
+    EMAIL_SMELL = _re.compile(
+        r"email|mail|recip|sender|addr|^to$|^to_|_to$|^cc$|^bcc$|^from_|_from$"
+    )
+    #: ``(surface, function, param) -> why it is NOT an email address``.
+    #: Every entry must justify itself; an unjustifiable entry is a
+    #: review smell, not a loophole.
+    NOT_AN_ADDRESS = {
+        ("cli", "approve", "no_email"): "bool flag (skip the approval email)",
+        ("cli", "reject", "no_email"): "bool flag (skip the rejection email)",
+        ("mcp", "tool_users_reject", "no_email"): "bool flag (skip the email)",
+    }
+
+    offenders: list[str] = []
+    unclassified: list[str] = []
+
+    def _check(surface: str, fname: str, fn, guard_patterns: list[str]) -> None:
+        try:
+            src = inspect.getsource(fn)
+        except (OSError, TypeError):
+            return
+        for p in inspect.signature(fn).parameters:
+            guarded = any(
+                _re.search(pat.format(param=p), src) for pat in guard_patterns
+            )
+            if p in EMAIL_PARAM_NAMES:
+                if not guarded:
+                    offenders.append(f"{surface}:{fname}({p})")
+            elif (
+                EMAIL_SMELL.search(p)
+                and not guarded
+                and (surface, fname, p) not in NOT_AN_ADDRESS
+            ):
+                unclassified.append(f"{surface}:{fname}({p})")
+
+    # --- CLI: walk every registered typer command, including sub-apps.
+    from parbaked.cli.main import app as root_app
+
+    def _walk(app):
+        for cmd in app.registered_commands:
+            yield cmd.callback
+        for grp in app.registered_groups:
+            yield from _walk(grp.typer_instance)
+
+    cli_guards = [r"_?reject_invalid_email_shape\(\s*{param}\b"]
+    for fn in _walk(root_app):
+        if fn is not None:
+            _check("cli", fn.__name__, fn, cli_guards)
+
+    # --- MCP: every tool_* callable on the server module.
+    from parbaked.mcp import server as mcp_server
+
+    mcp_guards = [r"(_email_shape_error|email_shape_error_envelope)\(\s*{param}\b"]
+    for name in dir(mcp_server):
+        if name.startswith("tool_") and callable(getattr(mcp_server, name)):
+            _check("mcp", name, getattr(mcp_server, name), mcp_guards)
+
+    assert not offenders, (
+        "email-typed parameters not routed through the shared guard "
+        "(the #1004 family invariant): " + ", ".join(offenders)
+    )
+    assert not unclassified, (
+        "parameters with email-ish names that are neither guarded nor "
+        "classified in NOT_AN_ADDRESS — classify or guard them (don't "
+        "let surface #6 land silently): " + ", ".join(unclassified)
+    )
