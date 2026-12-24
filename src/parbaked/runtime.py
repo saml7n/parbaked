@@ -1066,6 +1066,25 @@ def _autoload_consumer_models() -> list[str]:
     if not models_file.exists() and not models_pkg.is_dir():
         return []
     offender = models_file if models_file.exists() else models_pkg
+    offender_resolved = offender.resolve()
+    offender_sig: tuple[str, tuple[int, int] | None] = (
+        str(offender_resolved),
+        (
+            (offender_resolved.stat().st_mtime_ns, offender_resolved.stat().st_size)
+            if offender_resolved.is_file()
+            else None
+        ),
+    )
+    existing = sys.modules.get("models")
+    if (
+        existing is not None
+        and offender_sig[1] is not None
+        and getattr(existing, "__parbaked_autoload_sig__", None) == offender_sig
+    ):
+        return sorted(
+            name for name in SQLModel.metadata.tables if name not in _PARBAKED_OWNED_TABLES
+        )
+
     # Make cwd importable in case the consumer's project isn't an
     # installed package. Shared with the hooks autoload via
     # ``ensure_project_root_importable`` (#428) — both helpers need the
@@ -1076,13 +1095,21 @@ def _autoload_consumer_models() -> list[str]:
     # lifetime of the process (hook bodies fire later).
     cwd = _P.cwd()
     added = ensure_project_root_importable(cwd)
-    # Pop any cached models module from a different cwd (test/dev
-    # scenarios that boot multiple parbaked apps in one process).
-    # Production sees this branch on second-and-onwards reloads.
-    sys.modules.pop("models", None)
+    # Pop any cached models module from a different cwd or an edited
+    # models.py, and evict prior consumer tables from SQLModel.metadata
+    # before re-importing so SQLAlchemy does not raise a duplicate-table
+    # MetaData collision on repeated in-process loads (e.g. repeated
+    # MCP eject or reload after add_model).
+    for mod_name in [k for k in sys.modules if k == "models" or k.startswith("models.")]:
+        sys.modules.pop(mod_name, None)
+    for tbl_name in [
+        name for name in list(SQLModel.metadata.tables) if name not in _PARBAKED_OWNED_TABLES
+    ]:
+        SQLModel.metadata.remove(SQLModel.metadata.tables[tbl_name])
     before = set(SQLModel.metadata.tables)
     try:
-        importlib.import_module("models")
+        mod = importlib.import_module("models")
+        mod.__parbaked_autoload_sig__ = offender_sig  # type: ignore[attr-defined]
     except Exception as exc:
         raise RuntimeError(
             f"Failed to import models file {offender}: {exc!r}. "
