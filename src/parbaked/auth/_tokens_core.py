@@ -75,7 +75,7 @@ def mint(
     # fractional seconds) so a login immediately following a password reset
     # within the same wall-clock second strictly exceeds ``user.revoked_at``.
     payload["iat"] = now.timestamp()
-    payload["exp"] = now + expiry
+    payload["exp"] = (now + expiry).timestamp()
     return jwt.encode(payload, secret, algorithm="HS256")
 
 
