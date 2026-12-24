@@ -193,6 +193,7 @@ def test_dashboard_hides_and_blocks_erased_restore_but_restores_rejected(
         follow_redirects=False,
     )
     assert r_erased.status_code == 409, r_erased.text
+    assert r_erased.json()["detail"] == "Cannot restore an erased account"
     with Session(pb.engine) as session:
         assert session.get(User, erased_u.id).status == UserStatus.rejected
     assert hooks == []
@@ -235,6 +236,7 @@ def test_admin_api_blocks_erased_and_allows_rejected(tmp_path: Path) -> None:
         "/admin/api/users/erased-valid@example.com/approve", headers=headers
     )
     assert r_erased_valid.status_code == 409, r_erased_valid.text
+    assert r_erased_valid.json()["detail"] == "Cannot approve an erased account"
     with Session(pb.engine) as session:
         assert session.get(User, erased_u.id).status == UserStatus.rejected
     assert hooks == []
@@ -326,12 +328,12 @@ def test_cli_and_mcp_block_erased_and_allow_rejected(
     assert cli_erased_json.stdout.strip() == ""
     err_payload = json.loads(cli_erased_json.stderr)
     assert err_payload["ok"] is False
-    assert "erased" in err_payload["error"].lower()
+    assert err_payload["error"] == "cannot approve erased account erased-valid@example.com"
 
     # MCP rejects erased placeholder via ApproveOutcome.erased
     mcp_erased = mcp.tool_users_approve("erased-valid@example.com")
     assert mcp_erased["ok"] is False
-    assert "erased" in mcp_erased["error"].lower()
+    assert mcp_erased["error"] == "cannot approve erased account erased-valid@example.com"
     with Session(pb.engine) as session:
         assert session.get(User, erased_u.id).status == UserStatus.rejected
 
