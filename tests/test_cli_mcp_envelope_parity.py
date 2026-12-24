@@ -37,16 +37,14 @@ def _unexpected_resend(*args, **kwargs) -> None:
 def _setup_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Parbaked, TestClient]:
     db_url = f"sqlite:///{tmp_path / 'parbaked.db'}"
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("DATABASE_URL", db_url)
-    monkeypatch.setenv("PARBAKED_DATABASE_URL", db_url)
     for key in list(os.environ):
-        if key.casefold() in {
-            "parbaked_env",
-            "parbaked_resend_key",
-            "resend_api_key",
-            "parbaked_ratelimit_signup",
+        if key.casefold().startswith(("parbaked_", "resend_")) or key.casefold() in {
+            "database_url",
+            "web_concurrency",
         }:
             monkeypatch.delenv(key)
+    monkeypatch.setenv("DATABASE_URL", db_url)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", db_url)
     monkeypatch.setattr(resend, "post_json", _unexpected_resend)
     monkeypatch.setenv("PARBAKED_ADMIN_EMAIL", "admin@example.com")
     monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
