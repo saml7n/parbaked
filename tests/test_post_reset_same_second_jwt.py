@@ -10,11 +10,13 @@ from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlmodel import Session, select
 
 from parbaked.app import Parbaked
+from parbaked.auth import _tokens_core, service
 from parbaked.auth.jwt import decode_jwt
 from parbaked.auth.models import User, UserStatus
 from parbaked.auth.tokens import create_password_reset_token
@@ -36,7 +38,7 @@ def _bootstrap_app(tmp_path: Path):
 
 
 def test_same_second_post_reset_login_jwt_is_accepted_and_pre_reset_is_revoked(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pb, client = _bootstrap_app(tmp_path)
 
@@ -58,6 +60,19 @@ def test_same_second_post_reset_login_jwt_is_accepted_and_pre_reset_is_revoked(
         session.commit()
         user_id = user.id
 
+    issued_before = datetime.now(UTC).replace(microsecond=100_000)
+    revoked_at = issued_before.replace(microsecond=200_000)
+    issued_after = issued_before.replace(microsecond=300_000)
+    now = issued_before
+
+    class ControlledDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz is not None else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(_tokens_core, "datetime", ControlledDatetime)
+    monkeypatch.setattr(service, "datetime", ControlledDatetime)
+
     # 1. Mint a pre-reset session JWT
     r_login_before = client.post(
         "/auth/login",
@@ -65,6 +80,7 @@ def test_same_second_post_reset_login_jwt_is_accepted_and_pre_reset_is_revoked(
     )
     assert r_login_before.status_code == 200, r_login_before.text
     pre_reset_token = r_login_before.json()["access_token"]
+    assert decode_jwt(pre_reset_token, pb.config)["iat"] == issued_before.timestamp()
     assert (
         client.get("/auth/me", headers={"Authorization": f"Bearer {pre_reset_token}"}).status_code
         == 200
@@ -76,13 +92,19 @@ def test_same_second_post_reset_login_jwt_is_accepted_and_pre_reset_is_revoked(
         assert user is not None
         reset_token = create_password_reset_token(user.id, user.password_hash, pb.config)
 
+    now = revoked_at
     r_reset = client.post(
         f"/auth/reset/{reset_token}",
         data={"password": "newpassword456", "confirm": "newpassword456"},
     )
     assert r_reset.status_code == 200, r_reset.text
+    with Session(pb.engine) as session:
+        user = session.get(User, user_id)
+        assert user is not None and user.revoked_at is not None
+        assert user.revoked_at.replace(tzinfo=UTC) == revoked_at
 
     # 3. Immediately log in within the same wall-clock second
+    now = issued_after
     r_login_after = client.post(
         "/auth/login",
         json={"email": "resetuser@example.com", "password": "newpassword456"},
@@ -100,3 +122,4 @@ def test_same_second_post_reset_login_jwt_is_accepted_and_pre_reset_is_revoked(
     assert r_me_after.json()["email"] == "resetuser@example.com"
     claims = decode_jwt(post_reset_token, pb.config)
     assert set(claims.keys()) == {"sub", "iat", "exp", "iss"}
+    assert claims["iat"] == issued_after.timestamp()
