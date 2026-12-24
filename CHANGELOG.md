@@ -7,11 +7,11 @@ release tag must add a section here — the
 [stability contract](docs/data-format-guarantees.md#versioning-policy)
 promises a CHANGELOG migration recipe for every breaking change.
 
-## [1.4.1a11] — 2026-06-12
+## [1.4.1a11] — 2026-12-24
 
 Eleventh alpha of the v1.4.1 hotfix cycle — the a10 authoritative FULL-SUITE
 findings, all six folded per the PM all-six ruling (1 MED + 4 pre-existing
-LOWs + 1 cosmetic). Git tag only — no PyPI (private-repo / tag-only flow).
+LOWs + 1 cosmetic). Public Git tag only. No PyPI or MCP Registry release.
 
 ### Security
 
