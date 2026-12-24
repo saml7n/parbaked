@@ -71,11 +71,10 @@ def mint(
     if audience is not None:
         payload["aud"] = audience
     payload["iss"] = _issuer(config)
-    # Preserve sub-second precision on ``iat`` (RFC 7519 NumericDate allows
-    # fractional seconds) so a login immediately following a password reset
-    # within the same wall-clock second strictly exceeds ``user.revoked_at``.
-    payload["iat"] = now.timestamp()
-    payload["exp"] = (now + expiry).timestamp()
+    # Session revocation needs fractional iat. Audienced tokens keep whole
+    # seconds for their exact exp - iat TTL; PyJWT validates exp as an int.
+    payload["iat"] = now.timestamp() if audience is None else int(now.timestamp())
+    payload["exp"] = int((now + expiry).timestamp())
     return jwt.encode(payload, secret, algorithm="HS256")
 
 

@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
 
+import jwt.api_jwt
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -123,3 +124,12 @@ def test_same_second_post_reset_login_jwt_is_accepted_and_pre_reset_is_revoked(
     claims = decode_jwt(post_reset_token, pb.config)
     assert set(claims.keys()) == {"sub", "iat", "exp", "iss"}
     assert claims["iat"] == issued_after.timestamp()
+
+    monkeypatch.setattr(jwt.api_jwt, "datetime", ControlledDatetime)
+    headers = {"Authorization": f"Bearer {post_reset_token}"}
+    now = datetime.fromtimestamp(claims["exp"] - 0.125, UTC)
+    before_expiry = client.get("/auth/me", headers=headers)
+    assert before_expiry.status_code == 200, before_expiry.text
+    now = datetime.fromtimestamp(claims["exp"], UTC)
+    at_expiry = client.get("/auth/me", headers=headers)
+    assert at_expiry.status_code == 401, at_expiry.text
