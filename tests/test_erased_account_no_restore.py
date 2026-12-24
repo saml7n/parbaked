@@ -33,9 +33,9 @@ from parbaked.operations.users import ApproveOutcome, approve_user, is_erased_us
 
 
 @pytest.fixture(autouse=True)
-def _clear_admin_email(monkeypatch: pytest.MonkeyPatch) -> None:
+def _clear_ambient_email_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in list(os.environ):
-        if key.casefold() == "parbaked_admin_email":
+        if key.casefold() == "parbaked_admin_email" or "resend" in key.casefold():
             monkeypatch.delenv(key)
 
 
@@ -289,8 +289,6 @@ def test_cli_and_mcp_block_erased_and_allow_rejected(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DATABASE_URL", db_url)
     monkeypatch.setenv("PARBAKED_DATABASE_URL", db_url)
-    monkeypatch.delenv("PARBAKED_RESEND_KEY", raising=False)
-    monkeypatch.delenv("RESEND_API_KEY", raising=False)
     monkeypatch.setenv("PARBAKED_ADMIN_EMAIL", "admin@example.com")
     monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
     monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
@@ -300,7 +298,7 @@ def test_cli_and_mcp_block_erased_and_allow_rejected(
     _app, pb, client, _email_buf, _hooks = _bootstrap_app(tmp_path)
     erased_u, rejected_u = _create_erased_and_rejected_users(pb, client)
 
-    sub_env = os.environ.copy()
+    sub_env = {key: value for key, value in os.environ.items() if "resend" not in key.casefold()}
 
     def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -349,5 +347,21 @@ def test_cli_and_mcp_block_erased_and_allow_rejected(
     assert mcp_rejected["ok"] is True
     assert mcp_rejected["status"] == "active"
     assert mcp_rejected["changed"] is True
+    with Session(pb.engine) as session:
+        restored = session.get(User, rejected_u.id)
+        assert restored is not None
+        assert restored.status == UserStatus.active
+        restored.status = UserStatus.rejected
+        session.add(restored)
+        session.commit()
+
+    cli_rejected = _run_cli("users", "approve", rejected_u.email, "--json")
+    assert cli_rejected.returncode == 0, cli_rejected.stdout + cli_rejected.stderr
+    assert json.loads(cli_rejected.stdout) == {
+        "ok": True,
+        "email": rejected_u.email,
+        "status": "active",
+        "changed": True,
+    }
     with Session(pb.engine) as session:
         assert session.get(User, rejected_u.id).status == UserStatus.active
