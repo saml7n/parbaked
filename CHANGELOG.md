@@ -30,6 +30,10 @@ LOWs + 1 cosmetic). Git tag only — no PyPI (private-repo / tag-only flow).
 
 ### Fixed
 
+- **Fresh installs selected incompatible FastAPI and MCP releases.** Cap
+  FastAPI below 0.137 and MCP below 2 in the package and generated projects
+  to preserve routing and MCP server compatibility. The scaffold's parbaked
+  pin and Git override are unchanged.
 - **`_is_eligible` lacked the `_as_utc` coercion its sibling filter has had
   since #446 (#1010).** A naive-but-valid `started_at` (off-band write) raised
   `TypeError` inside the pickup loop — a head-of-line stall, the same failure

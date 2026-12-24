@@ -9,6 +9,7 @@ runtime — no main.py needed.
 
 from __future__ import annotations
 
+import tomllib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -232,10 +233,13 @@ def test_new_pyproject_pins_parbaked_to_cli_version(tmp_path: Path) -> None:
     if __version__ != _SCAFFOLD_PARBAKED_PIN:
         assert f"parbaked[mcp]=={__version__}" not in body, body
     # The pre-v1.0 deps that have been removed
-    for stale in ("uvicorn", "jinja2", "fastapi"):
+    for stale in ("uvicorn", "jinja2"):
         assert stale not in body.lower(), (
             f"starter pyproject shouldn't list {stale} directly — comes via parbaked"
         )
+    dependencies = tomllib.loads(body)["project"]["dependencies"]
+    assert "fastapi>=0.110,<0.137" in dependencies
+    assert "mcp>=1.0,<2" in dependencies
 
 
 def test_new_readme_is_terse(tmp_path: Path) -> None:
