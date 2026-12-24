@@ -17,6 +17,16 @@ bots that scan for it) have a documented contribution stance.
   private reporting flow in [SECURITY.md](SECURITY.md) (and the mirror
   at [`/.well-known/security.txt`](src/parbaked/_static/.well-known/security.txt)).
 
+Consumer apps do not serve that mirror. To enable an app-owned
+`/.well-known/security.txt` fallback, set both `PARBAKED_SECURITY_TXT_CONTACT`
+(a public contact URI such as `mailto:security@example.com`) and
+`PARBAKED_SECURITY_TXT_EXPIRES` (an RFC 3339 timestamp). Optional settings are
+`PARBAKED_SECURITY_TXT_POLICY`, `PARBAKED_SECURITY_TXT_CANONICAL` (the URL of
+your app's file), and `PARBAKED_SECURITY_TXT_PREFERRED_LANGUAGES` (defaults
+to `en`; set it to an empty string to omit). The corresponding lowercase
+keys also work in `parbaked.toml`. An app's own route or frontend file at
+that path takes precedence.
+
 ## Pull request policy
 
 parbaked applies a strict drive-by-PR policy. The precedent here is

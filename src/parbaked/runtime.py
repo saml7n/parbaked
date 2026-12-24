@@ -39,8 +39,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi.responses import PlainTextResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.staticfiles import StaticFiles
 from sqlmodel import Session
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from parbaked._kernel_routes import ClaimKind, ClaimResult, claim_check
 from parbaked._path_utils import ensure_project_root_importable
@@ -904,7 +907,11 @@ def _create_app_inner(
     # routes; this pass does it once, here, for the whole app.
     _add_trailing_slash_aliases(app)
 
-    _mount_frontend(app, config)
+    frontend = _build_frontend(config)
+    _mount_security_txt(app, config, frontend)
+    if frontend is not None:
+        app.mount("/", frontend, name="frontend")
+        logger.info("Mounted frontend from %s at /", frontend.directory)
 
     # Durable job worker (#308 part 1 / #445) — start a background
     # polling thread iff the consumer has registered any
@@ -1246,8 +1253,42 @@ def _autoload_consumer_hooks(project_root: Path) -> dict[str, Any]:
     return discovered
 
 
-def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
-    """Mount the user's frontend at ``/`` if a ``[frontend]`` block is
+def _mount_security_txt(app: FastAPI, config: ParbakedConfig, frontend: StaticFiles | None) -> None:
+    """Serve the app's disclosure settings only as a fallback."""
+    path = "/.well-known/security.txt"
+    if not (config.security_txt_contact and config.security_txt_expires):
+        return
+    if any(getattr(route, "path", None) == path for route in app.routes):
+        return
+    fields = (
+        ("Contact", config.security_txt_contact),
+        ("Expires", config.security_txt_expires),
+        ("Policy", config.security_txt_policy),
+        ("Canonical", config.security_txt_canonical),
+        ("Preferred-Languages", config.security_txt_preferred_languages),
+    )
+    body = "".join(f"{field}: {value}\n" for field, value in fields if value).encode("utf-8")
+
+    @app.api_route(path, methods=["GET", "HEAD"], include_in_schema=False)
+    @app.state.limiter.exempt
+    async def security_txt(request: Request) -> Response:
+        if frontend is not None:
+            try:
+                static_response = await frontend.get_response(path.lstrip("/"), request.scope)
+            except StarletteHTTPException as exc:
+                if exc.status_code != 404:
+                    raise
+            else:
+                if static_response.status_code != 404:
+                    return static_response
+        return PlainTextResponse(
+            b"" if request.method == "HEAD" else body,
+            headers={"Content-Length": str(len(body))},
+        )
+
+
+def _build_frontend(config: ParbakedConfig) -> StaticFiles | None:
+    """Build the user's frontend for ``/`` if a ``[frontend]`` block is
     configured (#115).
 
     When ``build_command`` is set, the runtime image holds the build
@@ -1271,11 +1312,9 @@ def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
     "Replacing the starter — what you take on" for the full list (#316).
     """
     if not config.frontend or not config.frontend.source_dir:
-        return
+        return None
     from fastapi import HTTPException
     from fastapi.responses import HTMLResponse
-    from fastapi.staticfiles import StaticFiles
-    from starlette.exceptions import HTTPException as StarletteHTTPException
     from starlette.responses import FileResponse
 
     from parbaked.security_headers import CSP_NONCE_PLACEHOLDER
@@ -1290,7 +1329,7 @@ def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
             "block if you don't want a frontend mounted.",
             serve_root,
         )
-        return
+        return None
     # Directory exists but index.html is missing → StaticFiles would still
     # mount, but the SPA fallback (html=True) plus the SPAStaticFiles 404
     # rewrite would just return 404s with no diagnostic. Warn loudly so a
@@ -1554,12 +1593,7 @@ def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
                     raise
             return self._stamp_csp_nonce(response, scope)
 
-    app.mount(
-        "/",
-        SPAStaticFiles(directory=str(serve_root), html=True),
-        name="frontend",
-    )
-    logger.info("Mounted frontend from %s at /", serve_root)
+    return SPAStaticFiles(directory=str(serve_root), html=True)
 
 
 def _reset_for_tests() -> None:

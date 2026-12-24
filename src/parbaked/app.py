@@ -676,27 +676,6 @@ class Parbaked:
                 )
             return JSONResponse({"status": "ok", "db": "ok"})
 
-        # RFC 9116 security.txt (#820) — serve the bundled static file so
-        # deployed consumer apps expose /.well-known/security.txt as documented.
-        from importlib import resources as _resources
-
-        from fastapi.responses import PlainTextResponse
-
-        _security_txt = (
-            _resources.files("parbaked._static")
-            .joinpath(".well-known/security.txt")
-            .read_text(encoding="utf-8")
-        )
-
-        @app.api_route(
-            "/.well-known/security.txt",
-            methods=["GET", "HEAD"],
-            include_in_schema=False,
-        )
-        @limiter.exempt
-        def _security_txt_route() -> PlainTextResponse:
-            return PlainTextResponse(_security_txt, media_type="text/plain; charset=utf-8")
-
         self._installed = True
         if banner:
             self._print_banner()

@@ -474,6 +474,26 @@ class ParbakedConfig(BaseSettings):
         ),
     )
 
+    # ---- Security disclosure ---------------------------------------------
+    security_txt_contact: str | None = None
+    security_txt_expires: str | None = None
+    security_txt_policy: str | None = None
+    security_txt_canonical: str | None = None
+    security_txt_preferred_languages: str = "en"
+
+    @field_validator(
+        "security_txt_contact",
+        "security_txt_expires",
+        "security_txt_policy",
+        "security_txt_canonical",
+        "security_txt_preferred_languages",
+    )
+    @classmethod
+    def _validate_security_txt_line(cls, value: str | None) -> str | None:
+        if value is not None and len(value.splitlines(keepends=True)) > 1:
+            raise ValueError("security.txt field values must be on one line")
+        return value.strip() if value is not None else None
+
     # ---- Auth secrets ---------------------------------------------------
     jwt_secret: str = Field(
         default="",
