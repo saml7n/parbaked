@@ -21,6 +21,7 @@ def test_mcp_only_tools_outside_project_do_not_reference_nonexistent_cli_command
     ]
     for tool_name, call in cases:
         res = call()
+        assert res.keys() == {"ok", "error"}
         assert res["ok"] is False
         err = res["error"]
         assert "No parbaked.toml found" in err

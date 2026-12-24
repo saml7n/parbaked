@@ -3630,6 +3630,7 @@ def test_admin_bearer_outside_project_uses_canonical_envelope(
     """Pin the canonical outside-project envelope for the MCP-only admin tool."""
     monkeypatch.chdir(tmp_path)
     result = mcp.tool_admin_bearer()
+    assert result.keys() == {"ok", "error"}
     expected = mcp._outside_project("admin_bearer", mcp_only=True)
     assert result == expected, (
         f"tool_admin_bearer outside-project envelope drifted from the "
