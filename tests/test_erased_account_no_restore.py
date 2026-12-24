@@ -32,6 +32,13 @@ from parbaked.mcp import server as mcp
 from parbaked.operations.users import ApproveOutcome, approve_user, is_erased_user
 
 
+@pytest.fixture(autouse=True)
+def _clear_admin_email(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in list(os.environ):
+        if key.casefold() == "parbaked_admin_email":
+            monkeypatch.delenv(key)
+
+
 def _bootstrap_app(tmp_path: Path):
     """Create a fresh Parbaked app with hook + email recorders."""
     email_buf = StringIO()
