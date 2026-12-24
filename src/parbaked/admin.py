@@ -52,7 +52,7 @@ from parbaked.email.templates import Templates
 from parbaked.hooks import Hooks
 from parbaked.logging import log_event
 from parbaked.operations.admin import admin_signin_request
-from parbaked.operations.users import approve_user, reject_user
+from parbaked.operations.users import ApproveOutcome, approve_user, is_erased_user, reject_user
 
 _COOKIE_NAME = "parbaked_admin_session"
 _CSRF_COOKIE = "parbaked_admin_csrf"
@@ -1048,7 +1048,7 @@ def build_admin_router(
                     actions_prefix,
                     csrf,
                     when=(u.revoked_at or u.created_at).strftime("%Y-%m-%d %H:%M"),
-                    actions=[("approve", "approve", "Restore")],
+                    actions=[] if is_erased_user(u) else [("approve", "approve", "Restore")],
                 )
                 for u in rejected
             ],
@@ -1088,11 +1088,16 @@ def build_admin_router(
         user = session.get(User, user_id)
         if user is None:
             raise HTTPException(status_code=404, detail="User not found")
-        approve_user(
+        outcome = approve_user(
             user, session,
             config=config, email=email, templates=templates, hooks=hooks,
             via="dashboard", ip=client_ip(request, config),
         )
+        if outcome is ApproveOutcome.erased:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot restore an erased account",
+            )
         return RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
 
     @router.post("/{user_id}/reject", dependencies=[Depends(_require_admin)])

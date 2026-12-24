@@ -420,6 +420,13 @@ def approve(
             changed = outcome is ApproveOutcome.approved
     except OperationalError as exc:
         _translate_no_such_table(exc, as_json=as_json)
+    if outcome is ApproveOutcome.erased:
+        msg = f"cannot approve erased account {user.email}"
+        if as_json:
+            print(_json.dumps({"ok": False, "error": msg}))
+        else:
+            error(msg)
+        raise typer.Exit(1)
     if as_json:
         # Match ``tool_users_approve``'s envelope byte-for-byte: ok,
         # canonical email (lower-cased), status, changed. CLI / MCP
