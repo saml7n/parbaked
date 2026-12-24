@@ -10,9 +10,11 @@ restorable across every surface.
 
 from __future__ import annotations
 
-import inspect
 import json
+import os
 import re
+import subprocess
+import sys
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
@@ -21,25 +23,13 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlmodel import Session, select
-from typer.testing import CliRunner
 
 from parbaked.app import Parbaked
 from parbaked.auth.models import User, UserStatus
 from parbaked.auth.tokens import create_admin_session_token, create_approval_token
-from parbaked.cli.main import app as cli_app
 from parbaked.email import ConsoleEmail
 from parbaked.mcp import server as mcp
 from parbaked.operations.users import ApproveOutcome, approve_user, is_erased_user
-
-
-def _make_cli_runner() -> CliRunner:
-    """Return a CliRunner with split stderr across Click 8.1 and Click 8.2+."""
-    if "mix_stderr" in inspect.signature(CliRunner.__init__).parameters:
-        return CliRunner(mix_stderr=False)
-    return CliRunner()
-
-
-runner = _make_cli_runner()
 
 
 def _bootstrap_app(tmp_path: Path):
@@ -301,12 +291,25 @@ def test_cli_and_mcp_block_erased_and_allow_rejected(
     _app, pb, client, _email_buf, _hooks = _bootstrap_app(tmp_path)
     erased_u, rejected_u = _create_erased_and_rejected_users(pb, client)
 
+    sub_env = os.environ.copy()
+
+    def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-c", "from parbaked.cli.main import app; app()", *args],
+            cwd=tmp_path,
+            env=sub_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
     # CLI plain + --json reject the scrubbed .invalid address
-    cli_plain = runner.invoke(cli_app, ["users", "approve", erased_u.email, "--no-email"])
-    assert cli_plain.exit_code == 1, cli_plain.output
-    cli_json = runner.invoke(cli_app, ["users", "approve", erased_u.email, "--no-email", "--json"])
-    assert cli_json.exit_code == 1, cli_json.output
-    assert json.loads(cli_json.output)["ok"] is False
+    cli_plain = _run_cli("users", "approve", erased_u.email, "--no-email")
+    assert cli_plain.returncode == 1, cli_plain.stdout + cli_plain.stderr
+    cli_json = _run_cli("users", "approve", erased_u.email, "--no-email", "--json")
+    assert cli_json.returncode == 1, cli_json.stdout + cli_json.stderr
+    assert cli_json.stdout.strip() == ""
+    assert json.loads(cli_json.stderr)["ok"] is False
 
     # Also exercise the post-lookup ApproveOutcome.erased branch directly on CLI and MCP
     with Session(pb.engine) as session:
@@ -316,10 +319,10 @@ def test_cli_and_mcp_block_erased_and_allow_rejected(
         session.add(row)
         session.commit()
 
-    cli_erased_json = runner.invoke(
-        cli_app, ["users", "approve", "erased-valid@example.com", "--no-email", "--json"]
+    cli_erased_json = _run_cli(
+        "users", "approve", "erased-valid@example.com", "--no-email", "--json"
     )
-    assert cli_erased_json.exit_code == 1, cli_erased_json.output
+    assert cli_erased_json.returncode == 1, cli_erased_json.stdout + cli_erased_json.stderr
     assert cli_erased_json.stdout.strip() == ""
     err_payload = json.loads(cli_erased_json.stderr)
     assert err_payload["ok"] is False
