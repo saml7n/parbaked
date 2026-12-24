@@ -110,7 +110,7 @@ def test_pending_back_and_signup_clear_status_and_invalidate_inflight_refresh(
     assert "$('pending-refresh').disabled = false" in signup_block
 
 
-def test_pending_refresh_click_reflects_auth_status(tmp_path: Path) -> None:
+def _run_pending_script(tmp_path: Path, fetch_mock: str, scenario: str) -> None:
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is required to execute the scaffold's JavaScript")
@@ -130,9 +130,12 @@ const document = {
         textContent: '',
         disabled: false,
         classList: { add: c => classes.add(c), remove: c => classes.delete(c),
+                     toggle: (c, enabled) => enabled ? classes.add(c) : classes.delete(c),
                      contains: c => classes.has(c) },
+        setAttribute: () => {},
         addEventListener: (event, handler) => handlers.set(event, handler),
-        click: () => handlers.get('click')(),
+        click: (event) => handlers.get('click')(event),
+        submit: (event) => handlers.get('submit')(event),
       });
     }
     return elements.get(id);
@@ -142,6 +145,20 @@ const storage = new Map();
 const localStorage = { getItem: key => storage.get(key) ?? null,
                        removeItem: key => storage.delete(key) };
 const requests = [];
+"""
+    result = subprocess.run(
+        [node, "-"],
+        input=dom + fetch_mock + script.group(1) + scenario,
+        encoding="utf-8",
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_pending_refresh_click_reflects_auth_status(tmp_path: Path) -> None:
+    fetch_mock = """
 let response = { ok: false, status: 401 };
 const fetch = async (url, options) => {
   requests.push([url, options]);
@@ -206,12 +223,4 @@ const fetch = async (url, options) => {
   process.exitCode = 1;
 });
 """
-    result = subprocess.run(
-        [node, "-"],
-        input=dom + script.group(1) + scenario,
-        encoding="utf-8",
-        capture_output=True,
-        timeout=10,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
+    _run_pending_script(tmp_path, fetch_mock, scenario)
