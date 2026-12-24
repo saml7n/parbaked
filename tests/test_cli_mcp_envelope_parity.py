@@ -122,8 +122,9 @@ def test_cli_and_mcp_user_envelopes_preserve_core_parity_and_data_minimization(
     mcp_reset_default = mcp.tool_users_issue_reset("mcp-user@example.com")
     assert cli_reset["ok"] is True
     assert "token" not in cli_reset
-    assert {"ok", "email", "url", "valid_for_hours"}.issubset(cli_reset.keys())
+    assert set(cli_reset.keys()) == {"ok", "email", "url", "valid_for_hours"}
     assert mcp_reset_default["ok"] is True
+    assert set(mcp_reset_default.keys()) == {"ok", "email", "token_issued", "valid_for_hours"}
     assert mcp_reset_default["token_issued"] is True
     assert cli_reset["valid_for_hours"] == mcp_reset_default["valid_for_hours"]
     assert "url" not in mcp_reset_default
