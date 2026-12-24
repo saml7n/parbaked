@@ -160,11 +160,14 @@ jobs:
           uv pip install --python "${VENV_PY}" "${DIST_DIR}/${EXPECTED_WHEEL}[dev]"
           uv pip freeze --python "${VENV_PY}" > "${RESULTS_DIR}/freeze.txt"
 
-          # Verify site-packages import path, CLI, and scaffold outside checkout
+          # Verify site-packages import path, CLI, MCP startup, and scaffold outside checkout
+          mkdir -p "${RUNNER_TEMP}/scaffold-check"
           (
             cd "${RUNNER_TEMP}"
             "${VENV_CLI}" --version
             "${VENV_CLI}" --help > /dev/null
+            "${VENV_CLI}" mcp --help > /dev/null
+            "${VENV_PY}" -c "from parbaked.mcp.server import build_server; srv = build_server(); assert srv is not None"
             "${VENV_CLI}" new smoketest --parent "${RUNNER_TEMP}/scaffold-check" --no-install
           )
 
@@ -178,6 +181,7 @@ jobs:
             "${GITHUB_WORKSPACE}/tests/test_create_app_stable.py"
             "${GITHUB_WORKSPACE}/tests/test_reserved_paths.py"
             "${GITHUB_WORKSPACE}/tests/test_resend.py"
+            "${GITHUB_WORKSPACE}/tests/test_route_autodiscovery.py"
           )
           set +e
           (
