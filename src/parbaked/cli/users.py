@@ -387,15 +387,7 @@ def approve(
     # so there's no risk of bleeding the override into a long-lived
     # ``config`` reused across requests.
     config.app_url = resolved_localhost_base_url(config)
-    from io import StringIO
-
-    from parbaked.email.console import ConsoleEmail
-
     transport = make_email_transport(config)
-    preview_buffer: StringIO | None = None
-    if as_json and not no_email and isinstance(transport, ConsoleEmail):
-        preview_buffer = StringIO()
-        transport = ConsoleEmail(buffer=preview_buffer)
     session = next(open_session(as_json=as_json))
     user = _find_user(session, email, as_json=as_json)
 
@@ -430,23 +422,14 @@ def approve(
         _translate_no_such_table(exc, as_json=as_json)
     if as_json:
         # Match ``tool_users_approve``'s envelope byte-for-byte: ok,
-        # canonical email (lower-cased), status, changed, plus optional
-        # email_preview when ConsoleEmail rendered a message. CLI / MCP
+        # canonical email (lower-cased), status, changed. CLI / MCP
         # parity per #515.
-        envelope: dict = {
+        print(_json.dumps({
             "ok": True,
             "email": user.email,
             "status": "active",
             "changed": changed,
-        }
-        if preview_buffer is not None:
-            raw_preview = preview_buffer.getvalue()
-            if raw_preview:
-                _sys.stderr.write(raw_preview)
-            preview = raw_preview.strip()
-            if preview:
-                envelope["email_preview"] = preview
-        print(_json.dumps(envelope))
+        }))
         return
     if not changed:
         # ``·`` bullet has no color semantic — render as plain info.
@@ -542,16 +525,13 @@ def issue_reset(
     ambiguous = not _user_set_app_url() and _read_dev_port() is None
 
     if as_json:
-        # Match ``tool_users_issue_reset(include_url=True)``'s envelope
-        # byte-for-byte (#515): ok, email, token_issued, valid_for_hours,
-        # url, token, optional warning.
+        # Match ``tool_users_issue_reset``'s envelope byte-for-byte
+        # (#515): ok, email, url, valid_for_hours, optional warning.
         envelope: dict = {
             "ok": True,
             "email": user.email,
-            "token_issued": True,
-            "valid_for_hours": hours,
             "url": reset_url,
-            "token": reset_token,
+            "valid_for_hours": hours,
         }
         if ambiguous:
             envelope["warning"] = (
@@ -632,15 +612,7 @@ def reject(
     # the same boundary on both surfaces. Cheap to apply
     # symmetrically; bug-prone to apply on approve only.
     config.app_url = resolved_localhost_base_url(config)
-    from io import StringIO
-
-    from parbaked.email.console import ConsoleEmail
-
     transport = make_email_transport(config)
-    preview_buffer: StringIO | None = None
-    if as_json and not no_email and isinstance(transport, ConsoleEmail):
-        preview_buffer = StringIO()
-        transport = ConsoleEmail(buffer=preview_buffer)
     session = next(open_session(as_json=as_json))
     user = _find_user(session, email, as_json=as_json)
 
@@ -667,23 +639,13 @@ def reject(
     except OperationalError as exc:
         _translate_no_such_table(exc, as_json=as_json)
     if as_json:
-        # Match ``tool_users_reject``'s envelope byte-for-byte (including
-        # optional email_preview when ConsoleEmail rendered a message).
-        # CLI / MCP parity per #515.
-        envelope: dict = {
+        # Match ``tool_users_reject``'s envelope. CLI / MCP parity per #515.
+        print(_json.dumps({
             "ok": True,
             "email": user.email,
             "status": "rejected",
             "changed": changed,
-        }
-        if preview_buffer is not None:
-            raw_preview = preview_buffer.getvalue()
-            if raw_preview:
-                _sys.stderr.write(raw_preview)
-            preview = raw_preview.strip()
-            if preview:
-                envelope["email_preview"] = preview
-        print(_json.dumps(envelope))
+        }))
         return
     if not changed:
         info(f"  · {user.email} is already rejected")

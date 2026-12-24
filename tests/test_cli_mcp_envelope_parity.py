@@ -1,9 +1,15 @@
-"""Regression tests for CLI ``--json`` and MCP envelope parity.
+"""Contract tests for CLI ``--json`` and MCP user-management envelopes.
 
-Verifies that ``parbaked users approve --json``, ``parbaked users reject --json``,
-and ``parbaked users issue-reset --json`` emit the same envelope keys as their
-MCP counterparts (``tool_users_approve``, ``tool_users_reject``, and
-``tool_users_issue_reset(include_url=True)``).
+Verifies shared core envelope fields AND preserves intentional transport /
+data-minimization differences between CLI stdout and MCP responses:
+
+- ``users approve --json`` / ``users reject --json`` (#627): CLI stdout emits
+  minimal JSON (``ok``, ``email``, ``status``, ``changed``) with no email body
+  (console email renders to stderr), whereas MCP includes ``email_preview``
+  because MCP has no separate stderr stream.
+- ``users issue-reset --json`` / ``tool_users_issue_reset`` (#841): CLI stdout
+  does not add a raw ``token`` field, and MCP defaults to ``include_url=False``
+  (emitting ``token_issued=True`` without ``url`` or ``token``).
 """
 
 from __future__ import annotations
@@ -53,7 +59,7 @@ def _setup_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Par
     return pb, client
 
 
-def _run_cli_json(tmp_path: Path, *args: str) -> dict:
+def _run_cli_json(tmp_path: Path, *args: str) -> tuple[dict, str]:
     res = subprocess.run(
         [sys.executable, "-c", "from parbaked.cli.main import app; app()", *args, "--json"],
         cwd=tmp_path,
@@ -63,35 +69,41 @@ def _run_cli_json(tmp_path: Path, *args: str) -> dict:
         check=False,
     )
     assert res.returncode == 0, res.stdout + res.stderr
-    return json.loads(res.stdout)
+    return json.loads(res.stdout), res.stderr
 
 
-def test_users_approve_reject_and_issue_reset_cli_mcp_envelope_parity(
+def test_cli_and_mcp_user_envelopes_preserve_core_parity_and_data_minimization(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _setup_project(tmp_path, monkeypatch)
 
-    # 1. users_approve: CLI --json and MCP return the same keys (including email_preview)
-    cli_approve = _run_cli_json(tmp_path, "users", "approve", "cli-user@example.com")
+    # 1. users_approve: shared core keys; CLI keeps email body off stdout (#627)
+    cli_approve, cli_approve_err = _run_cli_json(
+        tmp_path, "users", "approve", "cli-user@example.com"
+    )
     mcp_approve = mcp.tool_users_approve("mcp-user@example.com")
-    assert cli_approve["ok"] is True
-    assert mcp_approve["ok"] is True
-    assert set(cli_approve.keys()) == set(mcp_approve.keys())
-    assert "email_preview" in cli_approve
+    assert set(cli_approve.keys()) == {"ok", "email", "status", "changed"}
+    assert "email_preview" not in cli_approve
+    assert "Subject:" in cli_approve_err
+    assert {"ok", "email", "status", "changed"}.issubset(mcp_approve.keys())
+    assert "email_preview" in mcp_approve
 
-    # 2. users_issue_reset: CLI --json matches tool_users_issue_reset(include_url=True)
-    cli_reset = _run_cli_json(tmp_path, "users", "issue-reset", "cli-user@example.com")
-    mcp_reset = mcp.tool_users_issue_reset("mcp-user@example.com", include_url=True)
+    # 2. users_issue_reset: CLI omits raw `token`; MCP defaults to no url/token (#841)
+    cli_reset, _ = _run_cli_json(tmp_path, "users", "issue-reset", "cli-user@example.com")
+    mcp_reset_default = mcp.tool_users_issue_reset("mcp-user@example.com")
     assert cli_reset["ok"] is True
-    assert mcp_reset["ok"] is True
-    assert cli_reset["token_issued"] is True
-    assert isinstance(cli_reset["token"], str) and len(cli_reset["token"]) > 10
-    assert set(cli_reset.keys()) == set(mcp_reset.keys())
+    assert "token" not in cli_reset
+    assert {"ok", "email", "url", "valid_for_hours"}.issubset(cli_reset.keys())
+    assert mcp_reset_default["ok"] is True
+    assert mcp_reset_default["token_issued"] is True
+    assert "url" not in mcp_reset_default
+    assert "token" not in mcp_reset_default
 
-    # 3. users_reject: CLI --json and MCP return the same keys (including email_preview)
-    cli_reject = _run_cli_json(tmp_path, "users", "reject", "cli-user@example.com")
+    # 3. users_reject: shared core keys; CLI keeps email body off stdout (#627)
+    cli_reject, cli_reject_err = _run_cli_json(tmp_path, "users", "reject", "cli-user@example.com")
     mcp_reject = mcp.tool_users_reject("mcp-user@example.com")
-    assert cli_reject["ok"] is True
-    assert mcp_reject["ok"] is True
-    assert set(cli_reject.keys()) == set(mcp_reject.keys())
-    assert "email_preview" in cli_reject
+    assert set(cli_reject.keys()) == {"ok", "email", "status", "changed"}
+    assert "email_preview" not in cli_reject
+    assert "Subject:" in cli_reject_err
+    assert {"ok", "email", "status", "changed"}.issubset(mcp_reject.keys())
+    assert "email_preview" in mcp_reject
