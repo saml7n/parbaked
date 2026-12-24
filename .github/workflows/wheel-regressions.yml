@@ -1,0 +1,87 @@
+name: Installed wheel regressions
+
+on:
+  pull_request:
+    paths:
+      - ".github/wheel/**"
+      - ".github/workflows/wheel-regressions.yml"
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regressions:
+    name: Installed wheel regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+      - name: Select the package revision
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          target="$GITHUB_SHA"
+          # A harness-only PR can verify the unchanged base package directly.
+          if [[ -n "$BASE_SHA" ]] && git diff --quiet "$BASE_SHA" HEAD -- . \
+            ':(exclude).github/wheel/**' ':(exclude).github/workflows/wheel-regressions.yml'; then
+            target="$BASE_SHA"
+          fi
+          echo "TARGET_SHA=$target" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/subject"
+          git archive "$target" | tar -x -C "$RUNNER_TEMP/subject"
+      - name: Build and install in a fresh Python environment
+        run: |
+          set -euo pipefail
+          uv venv --python 3.12 "$RUNNER_TEMP/venv"
+          uv build --wheel "$RUNNER_TEMP/subject" --out-dir "$RUNNER_TEMP/dist"
+          wheels=("$RUNNER_TEMP"/dist/*.whl)
+          [[ ${#wheels[@]} -eq 1 && -f "${wheels[0]}" ]]
+          uv pip install --python "$RUNNER_TEMP/venv/bin/python" "${wheels[0]}[dev]" pyyaml
+          uv pip check --python "$RUNNER_TEMP/venv/bin/python"
+      - name: Check out the v1.4.0 consumer baseline
+        uses: actions/checkout@v6
+        with:
+          ref: bfb7986dc9fd299250a05eadae54916b0b782d7e
+          path: baseline
+          persist-credentials: false
+      - name: Upgrade the per-user example and restart against the same SQLite database
+        run: |
+          set -euo pipefail
+          uv venv --python 3.12 "$RUNNER_TEMP/previous"
+          uv build --wheel baseline --out-dir "$RUNNER_TEMP/previous-dist"
+          # Constrain the old release to the compatible framework and protocol versions.
+          uv pip install --python "$RUNNER_TEMP/previous/bin/python" \
+            "$RUNNER_TEMP"/previous-dist/*.whl 'fastapi<0.137' 'mcp<2' httpx
+          cp -R baseline/examples/per_user_data "$RUNNER_TEMP/consumer"
+          cd "$RUNNER_TEMP/consumer"
+          export PARBAKED_VERBOSITY=quiet
+          script="$GITHUB_WORKSPACE/.github/wheel/upgrade.py"
+          python="$RUNNER_TEMP/venv/bin/python"
+          version=$("$python" -I -c 'import parbaked; print(parbaked.__version__)')
+          "$RUNNER_TEMP/previous/bin/python" -I "$script" seed 1.4.0
+          "$python" -I "$script" upgrade "$version"
+          "$python" -I "$script" restart "$version"
+          echo "Per-user example upgraded from 1.4.0 to $version and restarted" >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify the installed wheel and record test outcomes
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/venv/bin:$PATH"
+          cd "$RUNNER_TEMP/subject"
+          test ! -e tests/test_wheel_surfaces.py
+          cp "$GITHUB_WORKSPACE/.github/wheel/test_surfaces.py" tests/test_wheel_surfaces.py
+          python -I "$GITHUB_WORKSPACE/.github/wheel/verify.py" "$RUNNER_TEMP"/dist/*.whl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wheel-regressions-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/wheel-results.json
+          if-no-files-found: error
+          retention-days: 30
