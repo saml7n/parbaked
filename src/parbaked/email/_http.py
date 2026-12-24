@@ -53,9 +53,7 @@ def post_json(url: str, payload: dict, *, headers: dict[str, str], timeout: floa
         # in resend.py, ``Email send failed`` in auth/service.py) — an
         # HTML 502 from a gateway carries newlines that otherwise break
         # single-line log parsing. ``\r`` handled too (CRLF bodies).
-        detail = " ".join(
-            exc.read().decode(errors="replace")[:500].split()
-        )
+        detail = " ".join(exc.read().decode(errors="replace")[:500].split())
         raise HTTPEmailError(f"{url} returned {exc.code}: {detail}") from exc
     except urllib.error.URLError as exc:
         raise HTTPEmailError(f"{url} unreachable: {exc.reason}") from exc

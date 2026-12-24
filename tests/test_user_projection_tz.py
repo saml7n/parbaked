@@ -62,7 +62,12 @@ def test_user_list_item_dict_is_the_view_dict_subset() -> None:
     view = user_view_dict(user)
     item = user_list_item_dict(user)
     assert set(item) == {
-        "id", "email", "name", "status", "email_verified", "created_at",
+        "id",
+        "email",
+        "name",
+        "status",
+        "email_verified",
+        "created_at",
     }
     for k, v in item.items():
         assert view[k] == v, k
@@ -92,6 +97,5 @@ def test_all_six_sites_consume_the_shared_projection() -> None:
         for fname in fns:
             src = inspect.getsource(getattr(mod, fname))
             assert "_user_list_item_dict(" in src or "_user_view_dict(" in src, (
-                f"{mod.__name__}.{fname} no longer consumes the shared "
-                "user projection (#1009)"
+                f"{mod.__name__}.{fname} no longer consumes the shared user projection (#1009)"
             )
