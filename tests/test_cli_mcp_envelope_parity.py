@@ -39,7 +39,7 @@ def _setup_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Par
     monkeypatch.setenv("DATABASE_URL", db_url)
     monkeypatch.setenv("PARBAKED_DATABASE_URL", db_url)
     for key in list(os.environ):
-        if key.casefold() in {"parbaked_resend_key", "resend_api_key"}:
+        if key.casefold() in {"parbaked_resend_key", "resend_api_key", "parbaked_ratelimit_signup"}:
             monkeypatch.delenv(key)
     monkeypatch.setattr(resend, "post_json", _unexpected_resend)
     monkeypatch.setenv("PARBAKED_ADMIN_EMAIL", "admin@example.com")
@@ -80,6 +80,7 @@ with patch("parbaked.email.resend.post_json", side_effect=SystemExit("unexpected
         env=os.environ.copy(),
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     assert res.returncode == 0, res.stdout + res.stderr
