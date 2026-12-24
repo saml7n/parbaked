@@ -3624,23 +3624,13 @@ def test_admin_bearer_outside_project_fails(tmp_path: Path) -> None:
 
 
 def test_admin_bearer_outside_project_uses_canonical_envelope(
-    tmp_path: Path, monkeypatch,
+    tmp_path: Path,
+    monkeypatch,
 ) -> None:
-    """WATCH-2C-1 (a31 LOWs) — every MCP tool's outside-project envelope
-    must route through the canonical post-#550 helper so the wording is
-    byte-identical across the surface. Pre-fix, ``tool_admin_bearer``
-    inlined the legacy ``"not in a parbaked project (no parbaked.toml)"``
-    string while every other tool produced the post-#550
-    ``"No parbaked.toml found. Run `parbaked <cmd>` at your project
-    root."`` form. The drift was load-bearing: agents grepping for the
-    canonical string to detect the condition silently missed
-    ``tool_admin_bearer``. Pin parity here so a future regression that
-    re-inlines the string trips this test."""
-    from parbaked.cli._project import outside_project_envelope
-
+    """Pin the canonical outside-project envelope for the MCP-only admin tool."""
     monkeypatch.chdir(tmp_path)
     result = mcp.tool_admin_bearer()
-    expected = outside_project_envelope("admin bearer")
+    expected = mcp._outside_project("admin_bearer", mcp_only=True)
     assert result == expected, (
         f"tool_admin_bearer outside-project envelope drifted from the "
         f"canonical helper.\n  got:      {result!r}\n  expected: {expected!r}"
@@ -3648,7 +3638,9 @@ def test_admin_bearer_outside_project_uses_canonical_envelope(
     # Belt-and-braces: assert the canonical phrasing explicitly so a
     # future helper rename can't silently both-sides the assertion.
     assert "No parbaked.toml found" in result["error"]
-    assert "parbaked admin bearer" in result["error"]
+    assert result["error"] == (
+        "No parbaked.toml found. Run the `admin_bearer` MCP tool from your parbaked project root."
+    )
     # And explicitly assert the LEGACY string is gone — that's the
     # whole point of the fix.
     assert "not in a parbaked project" not in result["error"]

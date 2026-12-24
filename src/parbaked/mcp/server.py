@@ -66,7 +66,7 @@ def _outside_project(cmd_name: str, *, mcp_only: bool = False) -> dict[str, Any]
     surface emit byte-identical strings for the same ``cmd_name``.
 
     For MCP-only tools that have no corresponding CLI subcommand
-    (``add_route``, ``add_model``, ``admin_bearer``, ``deploy_status``),
+    (``add_route``, ``add_model``, ``admin_bearer``),
     pass ``mcp_only=True`` so the remediation hint references the MCP
     tool name rather than a nonexistent ``parbaked <cmd>`` CLI command.
     """

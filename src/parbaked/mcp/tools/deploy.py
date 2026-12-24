@@ -25,7 +25,7 @@ def tool_deploy_status() -> dict[str, Any]:
     from parbaked.mcp import server as _srv
 
     if not _srv._in_parbaked_project():
-        return _srv._outside_project("deploy_status", mcp_only=True)
+        return _srv._outside_project('deploy status')
     state_path = Path(".parbaked/deploy.json")
     if not state_path.exists():
         return {"ok": True, "deployed": False}
