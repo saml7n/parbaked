@@ -1041,6 +1041,12 @@ _BACKEND_EXACT = frozenset(
 )
 
 
+#: Table names registered by the most recent ``_autoload_consumer_models`` call.
+#: Scoped eviction removes only these tables on reload so unrelated user tables
+#: already present in ``SQLModel.metadata`` are never touched.
+_AUTOLOADED_MODEL_TABLES: set[str] = set()
+
+
 def _autoload_consumer_models() -> list[str]:
     """Import ``models`` from cwd if it exists, so consumer SQLModel
     tables register with metadata before Parbaked's create_all runs.
@@ -1082,7 +1088,7 @@ def _autoload_consumer_models() -> list[str]:
         and getattr(existing, "__parbaked_autoload_sig__", None) == offender_sig
     ):
         return sorted(
-            name for name in SQLModel.metadata.tables if name not in _PARBAKED_OWNED_TABLES
+            name for name in _AUTOLOADED_MODEL_TABLES if name in SQLModel.metadata.tables
         )
 
     # Make cwd importable in case the consumer's project isn't an
@@ -1095,22 +1101,33 @@ def _autoload_consumer_models() -> list[str]:
     # lifetime of the process (hook bodies fire later).
     cwd = _P.cwd()
     added = ensure_project_root_importable(cwd)
-    # Pop any cached models module from a different cwd or an edited
-    # models.py, and evict prior consumer tables from SQLModel.metadata
-    # before re-importing so SQLAlchemy does not raise a duplicate-table
-    # MetaData collision on repeated in-process loads (e.g. repeated
-    # MCP eject or reload after add_model).
-    for mod_name in [k for k in sys.modules if k == "models" or k.startswith("models.")]:
-        sys.modules.pop(mod_name, None)
-    for tbl_name in [
-        name for name in list(SQLModel.metadata.tables) if name not in _PARBAKED_OWNED_TABLES
-    ]:
-        SQLModel.metadata.remove(SQLModel.metadata.tables[tbl_name])
+    # Snapshot prior autoload-owned modules and tables so we evict ONLY
+    # tables registered by a previous autoload (never unrelated user tables
+    # already in SQLModel.metadata) and can restore them if reload fails.
+    saved_modules = {
+        k: sys.modules.pop(k)
+        for k in [k for k in sys.modules if k == "models" or k.startswith("models.")]
+    }
+    saved_tables = {
+        name: SQLModel.metadata.tables[name]
+        for name in list(_AUTOLOADED_MODEL_TABLES)
+        if name in SQLModel.metadata.tables and name not in _PARBAKED_OWNED_TABLES
+    }
+    for tbl in saved_tables.values():
+        SQLModel.metadata.remove(tbl)
     before = set(SQLModel.metadata.tables)
     try:
         mod = importlib.import_module("models")
         mod.__parbaked_autoload_sig__ = offender_sig  # type: ignore[attr-defined]
     except Exception as exc:
+        # Roll back any partially-registered tables from the failed import
+        # and restore the prior autoload's tables/modules intact.
+        for partial_name in set(SQLModel.metadata.tables) - before:
+            if partial_name not in _PARBAKED_OWNED_TABLES:
+                SQLModel.metadata.remove(SQLModel.metadata.tables[partial_name])
+        for tbl in saved_tables.values():
+            SQLModel.metadata._add_table(tbl.name, tbl.schema, tbl)
+        sys.modules.update(saved_modules)
         raise RuntimeError(
             f"Failed to import models file {offender}: {exc!r}. "
             "Fix the import error above — leaving it in place would "
@@ -1122,28 +1139,14 @@ def _autoload_consumer_models() -> list[str]:
         if added:
             with contextlib.suppress(ValueError):
                 sys.path.remove(str(cwd.resolve()))
-    # Compute consumer-side additions: tables registered during the
-    # import that aren't parbaked-owned. Subtracting the ``before`` set
-    # too means a test that imports ``models.py`` twice in one process
-    # still reports the tables on the second boot — the second import
-    # is a no-op for sys.modules but the metadata snapshot already
-    # contains them. (Tests that need a fresh snapshot pop the cached
-    # module from sys.modules; see test_models_autoload.)
     after = set(SQLModel.metadata.tables)
     new_consumer = sorted(
         name for name in after
         if name not in _PARBAKED_OWNED_TABLES and name not in before
     )
-    if new_consumer:
-        return new_consumer
-    # Second-boot case: ``models`` is already in sys.modules from a
-    # prior call in the same process, ``before`` already contained the
-    # tables, so the subtraction-against-before came up empty. Fall
-    # back to "everything in metadata that isn't parbaked-owned" so the
-    # banner still reflects what the consumer has declared.
-    return sorted(
-        name for name in after if name not in _PARBAKED_OWNED_TABLES
-    )
+    _AUTOLOADED_MODEL_TABLES.clear()
+    _AUTOLOADED_MODEL_TABLES.update(new_consumer)
+    return new_consumer
 
 
 #: Lifecycle hook names auto-discovered from ``hooks.py`` (#288). Mirrors

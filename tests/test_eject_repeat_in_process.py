@@ -96,3 +96,65 @@ def test_eject_database_succeeds_repeatedly_in_same_process(
     r2 = eject(project_dir / "direct_2")
     assert (r1 / "data" / "note.csv").is_file()
     assert (r2 / "data" / "note.csv").is_file()
+
+
+def test_autoload_preserves_unrelated_tables_and_restores_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy import Column, Integer, Table
+
+    project_dir, _db_url = _init_project(tmp_path, monkeypatch)
+
+    # Register an unrelated user table directly on SQLModel.metadata
+    unrelated_name = "unrelated_external_table"
+    unrelated_tbl = Table(
+        unrelated_name,
+        SQLModel.metadata,
+        Column("id", Integer, primary_key=True),
+    )
+    try:
+        # Unchanged second load returns the exact same list as first load and
+        # leaves unrelated_external_table untouched
+        first = _autoload_consumer_models()
+        second = _autoload_consumer_models()
+        assert first == ["note"]
+        assert second == ["note"]
+        assert unrelated_name in SQLModel.metadata.tables
+
+        # Broken models.py edit fails with RuntimeError but restores prior
+        # autoloaded metadata AND preserves unrelated_external_table
+        (project_dir / "models.py").write_text(
+            "from sqlmodel import Field, SQLModel\n"
+            "\n"
+            "class Partial(SQLModel, table=True):\n"
+            "    id: int | None = Field(default=None, primary_key=True)\n"
+            "\n"
+            "raise ValueError('boom during reload')\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(RuntimeError, match="Failed to import models file"):
+            _autoload_consumer_models()
+
+        assert "note" in SQLModel.metadata.tables
+        assert "partial" not in SQLModel.metadata.tables
+        assert unrelated_name in SQLModel.metadata.tables
+
+        # Valid edit reloads cleanly and still preserves unrelated_external_table
+        (project_dir / "models.py").write_text(
+            "from sqlmodel import Field, SQLModel\n"
+            "\n"
+            "class Note(SQLModel, table=True):\n"
+            "    id: int | None = Field(default=None, primary_key=True)\n"
+            "    body: str\n"
+            "\n"
+            "class Task(SQLModel, table=True):\n"
+            "    id: int | None = Field(default=None, primary_key=True)\n"
+            "    title: str\n",
+            encoding="utf-8",
+        )
+        reloaded = _autoload_consumer_models()
+        assert reloaded == ["note", "task"]
+        assert unrelated_name in SQLModel.metadata.tables
+    finally:
+        if unrelated_name in SQLModel.metadata.tables:
+            SQLModel.metadata.remove(unrelated_tbl)
