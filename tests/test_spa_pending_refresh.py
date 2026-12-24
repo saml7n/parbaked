@@ -51,17 +51,26 @@ def test_pending_refresh_calls_auth_me_and_stays_on_pending_when_unapproved(
     assert "await refresh()" not in handler
 
     # Must transition to #me on 200 and keep the user on #pending (never #anon)
-    # on 403 / 401 / network error.
+    # on 403 / 401 / 5xx / network error, with distinct status messages.
     assert "show('me')" in handler
     assert "show('pending')" in handler
     assert "show('anon')" not in handler
     assert "r.status === 403" in handler
+    assert "r.status === 401" in handler
+    assert "Could not check status right now" in handler
+    assert "Not signed in yet" in handler
+    assert "pendingRefreshGen" in handler
+    assert "classList.contains('hidden')" in handler
     assert "btn.disabled = true" in handler
     assert "btn.disabled = false" in handler
 
 
-def test_pending_back_remains_explicit_escape_to_login(tmp_path: Path) -> None:
+def test_pending_back_and_signup_clear_status_and_invalidate_inflight_refresh(
+    tmp_path: Path,
+) -> None:
     html = _render_index(tmp_path)
+
+    # #pending-back increments pendingRefreshGen, clears #pending-status, and transitions to #anon
     m = re.search(
         r"\$\(['\"]pending-back['\"]\)\.addEventListener\(['\"]click['\"],.*?\n\}\);",
         html,
@@ -69,5 +78,18 @@ def test_pending_back_remains_explicit_escape_to_login(tmp_path: Path) -> None:
     )
     assert m is not None
     block = m.group(0)
+    assert "pendingRefreshGen += 1" in block
+    assert "$('pending-status').textContent = ''" in block
     assert "showAuthTab('login')" in block
     assert "show('anon')" in block
+
+    # Entering #pending from signup also clears stale #pending-status
+    signup_m = re.search(
+        r"\$\(['\"]signup-form['\"]\)\.addEventListener\(['\"]submit['\"],.*?\n\}\);",
+        html,
+        re.DOTALL,
+    )
+    assert signup_m is not None
+    signup_block = signup_m.group(0)
+    assert "$('pending-status').textContent = ''" in signup_block
+    assert "pendingRefreshGen += 1" in signup_block

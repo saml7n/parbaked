@@ -264,6 +264,8 @@ $('signup-form').addEventListener('submit', async (e) => {
       $('pending-msg').textContent = emailSent
         ? "Check your inbox to verify your email. Once you do, an admin will review your account."
         : "Your account is awaiting admin approval.";
+      pendingRefreshGen += 1;
+      $('pending-status').textContent = '';
       show('pending');
       return;
     }
@@ -334,22 +336,28 @@ $('forgot-link').addEventListener('click', (e) => {
   $('forgot-link').parentElement.classList.add('hidden');
 });
 
+let pendingRefreshGen = 0;
+
 // Pending-screen affordances (#296). Refresh probes /auth/me directly
 // (passing the stored Bearer token when present, or relying on cookies)
 // so an approved user transitions to #me without a reload, while a
-// still-pending (403) or not-yet-signed-in (401) user stays on #pending
-// with inline status feedback instead of being dropped onto #anon.
-// Back-to-sign-in is the explicit escape hatch to #anon (login tab).
+// still-pending (403), not-yet-signed-in (401), or server/network error
+// stays on #pending with inline status feedback instead of being dropped
+// onto #anon. A generation guard ignores late responses if the user
+// navigated away via #pending-back or started a new signup.
 $('pending-refresh').addEventListener('click', async () => {
   const btn = $('pending-refresh');
+  const gen = ++pendingRefreshGen;
   btn.disabled = true;
   $('pending-status').textContent = '';
   try {
     const token = localStorage.getItem('parbaked_token');
     const opts = token ? { headers: { Authorization: 'Bearer ' + token } } : {};
     const r = await fetch('/auth/me', opts);
+    if (gen !== pendingRefreshGen || $('pending').classList.contains('hidden')) return;
     if (r.ok) {
       const u = await r.json();
+      if (gen !== pendingRefreshGen || $('pending').classList.contains('hidden')) return;
       $('me-name').textContent = u.name;
       $('me-email').textContent = u.email;
       $('me-since').textContent = new Date().toLocaleString();
@@ -359,22 +367,33 @@ $('pending-refresh').addEventListener('click', async () => {
     if (r.status === 403) {
       let detail = 'Still awaiting admin approval.';
       try { detail = formatDetail((await r.json()).detail, detail); } catch (_) { /* non-JSON body */ }
+      if (gen !== pendingRefreshGen || $('pending').classList.contains('hidden')) return;
       $('pending-status').textContent = detail;
       show('pending');
       return;
     }
+    if (r.status === 401) {
+      $('pending-status').textContent =
+        'Not signed in yet — once an admin approves your account, use Back to sign in.';
+      show('pending');
+      return;
+    }
     $('pending-status').textContent =
-      'Not signed in yet — once an admin approves your account, use Back to sign in.';
+      'Could not check status right now — please try again.';
     show('pending');
   } catch (_) {
+    if (gen !== pendingRefreshGen || $('pending').classList.contains('hidden')) return;
     $('pending-status').textContent = 'Could not check status — try again.';
     show('pending');
   } finally {
-    btn.disabled = false;
+    if (gen === pendingRefreshGen) btn.disabled = false;
   }
 });
 $('pending-back').addEventListener('click', (e) => {
   e.preventDefault();
+  pendingRefreshGen += 1;
+  $('pending-status').textContent = '';
+  $('pending-refresh').disabled = false;
   showAuthTab('login');
   show('anon');
 });
