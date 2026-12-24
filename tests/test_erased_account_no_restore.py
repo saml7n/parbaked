@@ -277,8 +277,12 @@ def test_magic_link_blocks_erased_without_activating(tmp_path: Path) -> None:
 def test_cli_and_mcp_block_erased_and_allow_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    db_url = f"sqlite:///{tmp_path / 'parbaked.db'}"
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'parbaked.db'}")
+    monkeypatch.setenv("DATABASE_URL", db_url)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", db_url)
+    monkeypatch.delenv("PARBAKED_RESEND_KEY", raising=False)
+    monkeypatch.delenv("RESEND_API_KEY", raising=False)
     monkeypatch.setenv("PARBAKED_ADMIN_EMAIL", "admin@example.com")
     monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
     monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
@@ -288,16 +292,33 @@ def test_cli_and_mcp_block_erased_and_allow_rejected(
     _app, pb, client, _email_buf, _hooks = _bootstrap_app(tmp_path)
     erased_u, rejected_u = _create_erased_and_rejected_users(pb, client)
 
-    # CLI plain + --json both reject erased placeholder
+    # CLI plain + --json reject the scrubbed .invalid address
     cli_plain = runner.invoke(cli_app, ["users", "approve", erased_u.email, "--no-email"])
     assert cli_plain.exit_code == 1, cli_plain.output
     cli_json = runner.invoke(cli_app, ["users", "approve", erased_u.email, "--no-email", "--json"])
     assert cli_json.exit_code == 1, cli_json.output
     assert json.loads(cli_json.output)["ok"] is False
 
-    # MCP rejects erased placeholder
-    mcp_erased = mcp.tool_users_approve(erased_u.email)
+    # Also exercise the post-lookup ApproveOutcome.erased branch directly on CLI and MCP
+    with Session(pb.engine) as session:
+        row = session.get(User, erased_u.id)
+        assert row is not None
+        row.email = "erased-valid@example.com"
+        session.add(row)
+        session.commit()
+
+    cli_erased_json = runner.invoke(
+        cli_app, ["users", "approve", "erased-valid@example.com", "--no-email", "--json"]
+    )
+    assert cli_erased_json.exit_code == 1, cli_erased_json.output
+    err_payload = json.loads(cli_erased_json.stderr)
+    assert err_payload["ok"] is False
+    assert "erased" in err_payload["error"].lower()
+
+    # MCP rejects erased placeholder via ApproveOutcome.erased
+    mcp_erased = mcp.tool_users_approve("erased-valid@example.com")
     assert mcp_erased["ok"] is False
+    assert "erased" in mcp_erased["error"].lower()
     with Session(pb.engine) as session:
         assert session.get(User, erased_u.id).status == UserStatus.rejected
 

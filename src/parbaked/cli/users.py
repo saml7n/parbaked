@@ -423,7 +423,7 @@ def approve(
     if outcome is ApproveOutcome.erased:
         msg = f"cannot approve erased account {user.email}"
         if as_json:
-            print(_json.dumps({"ok": False, "error": msg}))
+            print(_json.dumps({"ok": False, "error": msg}), file=_sys.stderr)
         else:
             error(msg)
         raise typer.Exit(1)
