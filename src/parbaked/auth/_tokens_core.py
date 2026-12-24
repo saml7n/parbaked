@@ -71,7 +71,10 @@ def mint(
     if audience is not None:
         payload["aud"] = audience
     payload["iss"] = _issuer(config)
-    payload["iat"] = now
+    # Preserve sub-second precision on ``iat`` (RFC 7519 NumericDate allows
+    # fractional seconds) so a login immediately following a password reset
+    # within the same wall-clock second strictly exceeds ``user.revoked_at``.
+    payload["iat"] = now.timestamp()
     payload["exp"] = now + expiry
     return jwt.encode(payload, secret, algorithm="HS256")
 
