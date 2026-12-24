@@ -178,6 +178,7 @@ _KERNEL_OWNED_PREFIXES: tuple[str, ...] = (
 _KERNEL_EXACT_PATHS: frozenset[str] = frozenset({
     "/health",
     "/healthz",
+    "/.well-known/security.txt",
 })
 
 #: FastAPI-owned EXACT paths the consumer can't claim (#929 lift —
