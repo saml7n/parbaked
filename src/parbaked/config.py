@@ -20,8 +20,10 @@ import os
 import re
 import tomllib
 import unicodedata
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
@@ -369,6 +371,17 @@ class _EmailConfig(BaseModel):
     subjects: EmailSubjects = Field(default_factory=EmailSubjects)
 
 
+_SECURITY_TXT_URI_CHAR = r"(?:[a-zA-Z0-9._~!$&'()*+,;=:@-]|%[a-fA-F0-9]{2})"
+_SECURITY_TXT_URI_RE = re.compile(
+    rf"[a-zA-Z][a-zA-Z0-9+.-]*:(?://(?:{_SECURITY_TXT_URI_CHAR}|\[|\])*)?"
+    rf"(?:{_SECURITY_TXT_URI_CHAR}|/)*(?:\?(?:{_SECURITY_TXT_URI_CHAR}|[/?])*)?"
+    rf"(?:#(?:{_SECURITY_TXT_URI_CHAR}|[/?])*)?"
+)
+_SECURITY_TXT_EXPIRES_RE = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]+)?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
+
 _RATELIMIT_RE = re.compile(r"^\d+/(second|seconds|minute|minutes|hour|hours|day|days)$")
 """Strict slowapi ``<count>/<period>`` shape (#622).
 
@@ -490,9 +503,47 @@ class ParbakedConfig(BaseSettings):
     )
     @classmethod
     def _validate_security_txt_line(cls, value: str | None) -> str | None:
-        if value is not None and len(value.splitlines(keepends=True)) > 1:
+        if value and value.splitlines() != [value]:
             raise ValueError("security.txt field values must be on one line")
         return value.strip() if value is not None else None
+
+    @field_validator("security_txt_expires", mode="before")
+    @classmethod
+    def _format_security_txt_expires(cls, value: Any) -> Any:
+        if isinstance(value, datetime):
+            stamp = value.isoformat()
+            return stamp[:-6] + "Z" if stamp.endswith("+00:00") else stamp
+        return value
+
+    @model_validator(mode="after")
+    def _validate_security_txt_disclosure(self) -> ParbakedConfig:
+        contact = self.security_txt_contact
+        expires = self.security_txt_expires
+        if not (contact and expires):
+            return self
+        try:
+            if not _SECURITY_TXT_URI_RE.fullmatch(contact):
+                raise ValueError
+            uri = urlsplit(contact)
+            if uri.scheme in {"http", "https"}:
+                if not uri.hostname:
+                    raise ValueError
+                _ = uri.port
+            if uri.scheme == "mailto" and not uri.path:
+                raise ValueError
+            if not (uri.netloc or uri.path or uri.query):
+                raise ValueError
+        except ValueError:
+            raise ValueError("security.txt Contact must be a valid URI with a scheme") from None
+        try:
+            if not _SECURITY_TXT_EXPIRES_RE.fullmatch(expires):
+                raise ValueError
+            datetime.fromisoformat(expires.upper())
+        except ValueError:
+            raise ValueError(
+                "security.txt Expires must be an RFC 3339 timestamp with timezone"
+            ) from None
+        return self
 
     # ---- Auth secrets ---------------------------------------------------
     jwt_secret: str = Field(

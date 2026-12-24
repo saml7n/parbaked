@@ -84,6 +84,42 @@ def test_security_txt_rejects_multiline_field_values() -> None:
         ParbakedConfig(security_txt_contact=f"{CONTACT}\nPolicy: https://example.com/policy")
 
 
+@pytest.mark.parametrize(
+    "contact", ["security@example.com", "https://", "mailto:security @example.com", "mailto:a%ZZ"]
+)
+def test_security_txt_rejects_invalid_contact(contact: str) -> None:
+    with pytest.raises(ValidationError, match="Contact must be a valid URI with a scheme"):
+        ParbakedConfig(security_txt_contact=contact, security_txt_expires=EXPIRES)
+
+
+@pytest.mark.parametrize(
+    "expires",
+    ["tomorrow", "2035-01-01T00:00:00", "2035-02-30T00:00:00Z", "2035-01-01T00:00:00+01:60"],
+)
+def test_security_txt_rejects_invalid_expires(expires: str) -> None:
+    with pytest.raises(
+        ValidationError, match="Expires must be an RFC 3339 timestamp with timezone"
+    ):
+        ParbakedConfig(security_txt_contact=CONTACT, security_txt_expires=expires)
+
+
+@pytest.mark.parametrize("expires", ["2027-12-31T23:59:59Z", "2027-12-31T23:59:59+05:30"])
+def test_security_txt_renders_unquoted_toml_expires(tmp_path: Path, expires: str) -> None:
+    (tmp_path / "parbaked.toml").write_text(
+        f'security_txt_contact = "https://example.com/disclosure"\n'
+        f"security_txt_expires = {expires}\n",
+        encoding="utf-8",
+    )
+    with _client(tmp_path) as client:
+        response = client.get(SECURITY_TXT_PATH)
+        assert response.status_code == 200
+        assert response.text.splitlines() == [
+            "Contact: https://example.com/disclosure",
+            f"Expires: {expires}",
+            "Preferred-Languages: en",
+        ]
+
+
 def test_frontend_file_takes_precedence_over_configured_fallback(tmp_path: Path) -> None:
     dist = tmp_path / "web" / "dist"
     (dist / ".well-known").mkdir(parents=True)
