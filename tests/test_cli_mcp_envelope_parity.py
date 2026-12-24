@@ -25,7 +25,12 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from parbaked.app import Parbaked
+from parbaked.email import resend
 from parbaked.mcp import server as mcp
+
+
+def _unexpected_resend(*args, **kwargs) -> None:
+    pytest.fail("envelope contract tests must not use Resend")
 
 
 def _setup_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Parbaked, TestClient]:
@@ -33,8 +38,10 @@ def _setup_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Par
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DATABASE_URL", db_url)
     monkeypatch.setenv("PARBAKED_DATABASE_URL", db_url)
-    monkeypatch.delenv("PARBAKED_RESEND_KEY", raising=False)
-    monkeypatch.delenv("RESEND_API_KEY", raising=False)
+    for key in list(os.environ):
+        if key.casefold() in {"parbaked_resend_key", "resend_api_key"}:
+            monkeypatch.delenv(key)
+    monkeypatch.setattr(resend, "post_json", _unexpected_resend)
     monkeypatch.setenv("PARBAKED_ADMIN_EMAIL", "admin@example.com")
     monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
     monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
@@ -60,8 +67,15 @@ def _setup_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Par
 
 
 def _run_cli_json(tmp_path: Path, *args: str) -> tuple[dict, str]:
+    cli_with_blocked_resend = """
+from unittest.mock import patch
+from parbaked.cli.main import app
+
+with patch("parbaked.email.resend.post_json", side_effect=SystemExit("unexpected Resend call")):
+    app()
+"""
     res = subprocess.run(
-        [sys.executable, "-c", "from parbaked.cli.main import app; app()", *args, "--json"],
+        [sys.executable, "-c", cli_with_blocked_resend, *args, "--json"],
         cwd=tmp_path,
         env=os.environ.copy(),
         capture_output=True,
@@ -86,6 +100,9 @@ def test_cli_and_mcp_user_envelopes_preserve_core_parity_and_data_minimization(
     assert "email_preview" not in cli_approve
     assert "Subject:" in cli_approve_err
     assert {"ok", "email", "status", "changed"}.issubset(mcp_approve.keys())
+    assert cli_approve["ok"] is mcp_approve["ok"] is True
+    assert cli_approve["status"] == mcp_approve["status"] == "active"
+    assert cli_approve["changed"] is mcp_approve["changed"] is True
     assert "email_preview" in mcp_approve
 
     # 2. users_issue_reset: CLI omits raw `token`; MCP defaults to no url/token (#841)
@@ -96,6 +113,7 @@ def test_cli_and_mcp_user_envelopes_preserve_core_parity_and_data_minimization(
     assert {"ok", "email", "url", "valid_for_hours"}.issubset(cli_reset.keys())
     assert mcp_reset_default["ok"] is True
     assert mcp_reset_default["token_issued"] is True
+    assert cli_reset["valid_for_hours"] == mcp_reset_default["valid_for_hours"]
     assert "url" not in mcp_reset_default
     assert "token" not in mcp_reset_default
 
@@ -106,4 +124,7 @@ def test_cli_and_mcp_user_envelopes_preserve_core_parity_and_data_minimization(
     assert "email_preview" not in cli_reject
     assert "Subject:" in cli_reject_err
     assert {"ok", "email", "status", "changed"}.issubset(mcp_reject.keys())
+    assert cli_reject["ok"] is mcp_reject["ok"] is True
+    assert cli_reject["status"] == mcp_reject["status"] == "rejected"
+    assert cli_reject["changed"] is mcp_reject["changed"] is True
     assert "email_preview" in mcp_reject
