@@ -1,0 +1,73 @@
+"""Regression tests for starter SPA pending-screen "Refresh status" (#296).
+
+Verifies that clicking ``#pending-refresh`` actually calls ``/auth/me`` and
+reflects the current approval state (transitioning to ``#me`` on 200, or
+staying on ``#pending`` with inline status feedback on 401/403/network error)
+instead of dropping the user onto ``#anon``.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from typer.testing import CliRunner
+
+from parbaked.cli.main import app as cli_app
+
+runner = CliRunner()
+
+
+def _render_index(tmp_path: Path) -> str:
+    result = runner.invoke(
+        cli_app, ["new", "spa-pending-app", "--parent", str(tmp_path), "--no-install"]
+    )
+    assert result.exit_code == 0, result.output
+    return (tmp_path / "spa-pending-app" / "web" / "index.html").read_text(encoding="utf-8")
+
+
+def _extract_pending_refresh_handler(html: str) -> str:
+    m = re.search(
+        r"\$\(['\"]pending-refresh['\"]\)\.addEventListener\(['\"]click['\"],\s*async\s*\(\)\s*=>\s*\{(.*?)\n\}\);",
+        html,
+        re.DOTALL,
+    )
+    assert m is not None, "pending-refresh click handler not found"
+    return m.group(1)
+
+
+def test_pending_refresh_calls_auth_me_and_stays_on_pending_when_unapproved(
+    tmp_path: Path,
+) -> None:
+    html = _render_index(tmp_path)
+    handler = _extract_pending_refresh_handler(html)
+
+    # Must render an inline status element inside #pending
+    assert 'id="pending-status"' in html
+
+    # Must probe /auth/me directly rather than delegating to refresh() which
+    # short-circuits to show('anon') when localStorage has no token.
+    assert "fetch('/auth/me'" in handler
+    assert "await refresh()" not in handler
+
+    # Must transition to #me on 200 and keep the user on #pending (never #anon)
+    # on 403 / 401 / network error.
+    assert "show('me')" in handler
+    assert "show('pending')" in handler
+    assert "show('anon')" not in handler
+    assert "r.status === 403" in handler
+    assert "btn.disabled = true" in handler
+    assert "btn.disabled = false" in handler
+
+
+def test_pending_back_remains_explicit_escape_to_login(tmp_path: Path) -> None:
+    html = _render_index(tmp_path)
+    m = re.search(
+        r"\$\(['\"]pending-back['\"]\)\.addEventListener\(['\"]click['\"],.*?\n\}\);",
+        html,
+        re.DOTALL,
+    )
+    assert m is not None
+    block = m.group(0)
+    assert "showAuthTab('login')" in block
+    assert "show('anon')" in block

@@ -135,12 +135,12 @@
   <p id="pending-msg">Your account is pending approval. You'll be able to sign in once
   an admin has approved it.</p>
 
-  <!-- Refresh: re-runs the same /auth/me check refresh() uses on page
-       load. If an admin approved the user in another channel since the
-       pending screen rendered, this transitions them to #me without a
-       reload. If the user has no token (the common case — signup
-       doesn't issue one), the call drops them on #anon. Either way
-       beats a dead-end (#296). -->
+  <!-- Refresh: calls /auth/me directly so a user who was approved
+       out-of-band (Bearer token or cookie session) transitions to #me
+       without a reload, while an unauthenticated or still-pending user
+       stays on #pending with inline status feedback instead of being
+       dropped onto #anon (#296). -->
+  <p id="pending-status" role="status" aria-live="polite" style="font-size: 0.875rem;"></p>
   <p style="margin-top: 1.5rem;">
     <button id="pending-refresh" class="secondary" type="button">Refresh status</button>
   </p>
@@ -334,22 +334,43 @@ $('forgot-link').addEventListener('click', (e) => {
   $('forgot-link').parentElement.classList.add('hidden');
 });
 
-// Pending-screen affordances (#296). Refresh re-runs the same /auth/me
-// probe the page-load path uses — if an admin approved the user since
-// the pending screen rendered, refresh() transitions them to #me.
-// Back-to-sign-in is the escape hatch for a stale tab: drops the user
-// on the anon view with the login tab active so they can re-enter the
-// flow without a browser reload.
+// Pending-screen affordances (#296). Refresh probes /auth/me directly
+// (passing the stored Bearer token when present, or relying on cookies)
+// so an approved user transitions to #me without a reload, while a
+// still-pending (403) or not-yet-signed-in (401) user stays on #pending
+// with inline status feedback instead of being dropped onto #anon.
+// Back-to-sign-in is the explicit escape hatch to #anon (login tab).
 $('pending-refresh').addEventListener('click', async () => {
-  // Mirror the login/signup/forgot-password handlers in this file:
-  // any failed fetch (network down, CORS) is caught so the user sees
-  // no console-only error. The button is informational — silent
-  // best-effort on failure is the right shape here (#296 Devin).
+  const btn = $('pending-refresh');
+  btn.disabled = true;
+  $('pending-status').textContent = '';
   try {
-    await refresh();
-  } catch {
-    // Intentionally swallow: refresh() is best-effort; a transient
-    // network blip shouldn't surface as an unhandled-rejection.
+    const token = localStorage.getItem('parbaked_token');
+    const opts = token ? { headers: { Authorization: 'Bearer ' + token } } : {};
+    const r = await fetch('/auth/me', opts);
+    if (r.ok) {
+      const u = await r.json();
+      $('me-name').textContent = u.name;
+      $('me-email').textContent = u.email;
+      $('me-since').textContent = new Date().toLocaleString();
+      show('me');
+      return;
+    }
+    if (r.status === 403) {
+      let detail = 'Still awaiting admin approval.';
+      try { detail = formatDetail((await r.json()).detail, detail); } catch (_) { /* non-JSON body */ }
+      $('pending-status').textContent = detail;
+      show('pending');
+      return;
+    }
+    $('pending-status').textContent =
+      'Not signed in yet — once an admin approves your account, use Back to sign in.';
+    show('pending');
+  } catch (_) {
+    $('pending-status').textContent = 'Could not check status — try again.';
+    show('pending');
+  } finally {
+    btn.disabled = false;
   }
 });
 $('pending-back').addEventListener('click', (e) => {
