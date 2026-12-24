@@ -29,7 +29,9 @@ multiple parbaked apps in the same process stay isolated (#793 Lift 6).
 
 from __future__ import annotations
 
+import ast
 import contextlib
+import hashlib
 import importlib.util
 import inspect
 import logging
@@ -1041,6 +1043,143 @@ _BACKEND_EXACT = frozenset(
 )
 
 
+def _is_static_sqlmodel_source(source: bytes) -> bool:
+    """Accept only a small, side-effect-free declarative models.py subset."""
+    try:
+        body = ast.parse(source).body
+    except (SyntaxError, ValueError):
+        return False
+
+    imports = {
+        "__future__": {"annotations"},
+        "datetime": {"date", "datetime", "time", "timedelta"},
+        "decimal": {"Decimal"},
+        "sqlmodel": {"Field", "SQLModel"},
+        "typing": {"Optional", "Union"},
+        "uuid": {"UUID"},
+    }
+    imported: set[str] = set()
+    types = {"bool", "bytes", "dict", "float", "frozenset", "int", "list", "set", "str", "tuple"}
+    generics = {"dict", "frozenset", "list", "Optional", "set", "tuple", "Union"}
+
+    def literal(node: ast.AST) -> bool:
+        if isinstance(node, ast.Constant):
+            return True
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            return all(literal(item) for item in node.elts)
+        if isinstance(node, ast.Dict):
+            return all(key is not None and literal(key) for key in node.keys) and all(
+                literal(value) for value in node.values
+            )
+        return (
+            isinstance(node, ast.UnaryOp)
+            and isinstance(node.op, (ast.USub, ast.UAdd))
+            and isinstance(node.operand, ast.Constant)
+            and type(node.operand.value) in {int, float, complex}
+        )
+
+    def annotation(node: ast.AST) -> bool:
+        if isinstance(node, ast.Name):
+            return node.id in types or node.id in imported - {"Field", "SQLModel", "annotations"}
+        if isinstance(node, ast.Constant):
+            return node.value is None or node.value is Ellipsis
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            return annotation(node.left) and annotation(node.right)
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            args = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+            return (
+                node.value.id in generics
+                and annotation(node.value)
+                and all(annotation(arg) for arg in args)
+            )
+        return False
+
+    def assignment(node: ast.stmt) -> tuple[str, ast.expr] | None:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and literal(node.value)
+        ):
+            return node.targets[0].id, node.value
+        return None
+
+    def docstring(node: ast.stmt) -> bool:
+        return (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        )
+
+    def static_field(node: ast.stmt) -> bool:
+        if docstring(node) or isinstance(node, ast.Pass):
+            return True
+        target = assignment(node)
+        if target is not None:
+            name, value = target
+            return (
+                name == "__tablename__"
+                and isinstance(value, ast.Constant)
+                and isinstance(value.value, str)
+            ) or (name == "model_config" and isinstance(value, ast.Dict))
+        if not (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and not node.target.id.startswith("_")
+            and node.target.id not in imported | types
+            and annotation(node.annotation)
+        ):
+            return False
+        value = node.value
+        return (
+            value is None
+            or literal(value)
+            or (
+                isinstance(value, ast.Call)
+                and isinstance(value.func, ast.Name)
+                and value.func.id == "Field"
+                and "Field" in imported
+                and all(literal(arg) for arg in value.args)
+                and all(kw.arg is not None and literal(kw.value) for kw in value.keywords)
+            )
+        )
+
+    models: set[str] = set()
+    for node in body:
+        if docstring(node):
+            continue
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module in imports:
+            allowed = imports[node.module]
+            if not all(name.asname is None and name.name in allowed for name in node.names):
+                return False
+            if models:
+                return False
+            imported.update(name.name for name in node.names)
+            continue
+        target = assignment(node)
+        if target is not None and target[0].isupper() and target[0] not in imported | models:
+            continue
+        if not (
+            isinstance(node, ast.ClassDef)
+            and not node.decorator_list
+            and not getattr(node, "type_params", ())
+            and len(node.bases) == 1
+            and isinstance(node.bases[0], ast.Name)
+            and node.bases[0].id == "SQLModel"
+            and "SQLModel" in imported
+            and node.name not in types | imported | models
+            and not node.name.startswith("_")
+            and all(
+                kw.arg == "table" and isinstance(kw.value, ast.Constant) and kw.value.value is True
+                for kw in node.keywords
+            )
+            and all(static_field(field) for field in node.body)
+        ):
+            return False
+        models.add(node.name)
+    return bool(models)
+
+
 def _autoload_consumer_models(*, reuse_unchanged: bool = False) -> list[str]:
     """Import ``models`` from cwd if it exists, so consumer SQLModel
     tables register with metadata before Parbaked's create_all runs.
@@ -1060,6 +1199,7 @@ def _autoload_consumer_models(*, reuse_unchanged: bool = False) -> list[str]:
     still registered. Startup always takes the normal import path.
     """
     import importlib
+    from importlib.machinery import SourceFileLoader
     from pathlib import Path as _P
     from types import ModuleType
 
@@ -1072,11 +1212,12 @@ def _autoload_consumer_models(*, reuse_unchanged: bool = False) -> list[str]:
     offender = models_file if models_file.exists() else models_pkg
     cwd = _P.cwd()
     source = None
+    source_bytes = None
     if offender == models_file and not models_pkg.is_dir():
         with contextlib.suppress(OSError, RuntimeError):
             path = models_file.resolve()
-            stat = path.stat()
-            source = (cwd, path, stat.st_mtime_ns, stat.st_size)
+            source_bytes = path.read_bytes()
+            source = (cwd, path, hashlib.sha256(source_bytes).digest())
 
     def matches_source(module: ModuleType) -> bool:
         if source is None:
@@ -1087,6 +1228,7 @@ def _autoload_consumer_models(*, reuse_unchanged: bool = False) -> list[str]:
                 return _P(file).resolve() == source[1]
         return False
 
+    source_changed = False
     existing = sys.modules.get("models")
     if reuse_unchanged and existing is not None and matches_source(existing):
         cached = vars(existing).get("__parbaked_autoload__")
@@ -1096,6 +1238,7 @@ def _autoload_consumer_models(*, reuse_unchanged: bool = False) -> list[str]:
                 SQLModel.metadata.tables.get(name) is table for name, table in tables.items()
             ):
                 return sorted(tables)
+            source_changed = cached_source[:2] == source[:2] and cached_source != source
 
     # Make cwd importable in case the consumer's project isn't an
     # installed package. Shared with the hooks autoload via
@@ -1111,8 +1254,28 @@ def _autoload_consumer_models(*, reuse_unchanged: bool = False) -> list[str]:
     # Production sees this branch on second-and-onwards reloads.
     sys.modules.pop("models", None)
     before = set(SQLModel.metadata.tables)
+    loaded_from_source = False
     try:
-        mod = importlib.import_module("models")
+        spec = importlib.util.find_spec("models") if source_changed else None
+        if (
+            spec is not None
+            and type(spec.loader) is SourceFileLoader
+            and spec.origin is not None
+            and source_bytes is not None
+            and source is not None
+            and _P(spec.origin).resolve() == source[1]
+        ):
+            # Timestamp-based bytecode can remain valid after a same-size edit.
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["models"] = mod
+            try:
+                exec(compile(source_bytes, spec.origin, "exec", dont_inherit=True), vars(mod))
+            except BaseException:
+                sys.modules.pop("models", None)
+                raise
+            loaded_from_source = True
+        else:
+            mod = importlib.import_module("models")
     except Exception as exc:
         raise RuntimeError(
             f"Failed to import models file {offender}: {exc!r}. "
@@ -1133,11 +1296,22 @@ def _autoload_consumer_models(*, reuse_unchanged: bool = False) -> list[str]:
         if name not in _PARBAKED_OWNED_TABLES and name not in before
     )
     if new_consumer:
-        if matches_source(mod):
-            vars(mod)["__parbaked_autoload__"] = (
-                source,
-                {name: SQLModel.metadata.tables[name] for name in new_consumer},
-            )
+        if (
+            source_bytes is not None
+            and matches_source(mod)
+            and _is_static_sqlmodel_source(source_bytes)
+        ):
+            loader = mod.__loader__
+            with contextlib.suppress(ImportError, OSError, SyntaxError, ValueError):
+                if loaded_from_source or (
+                    type(loader) is SourceFileLoader
+                    and loader.get_code("models")
+                    == compile(source_bytes, loader.path, "exec", dont_inherit=True)
+                ):
+                    vars(mod)["__parbaked_autoload__"] = (
+                        source,
+                        {name: SQLModel.metadata.tables[name] for name in new_consumer},
+                    )
         return new_consumer
     # If no tables were added, the banner still reflects all
     # consumer-side tables already in metadata.
