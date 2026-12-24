@@ -80,6 +80,21 @@ from parbaked.operations.users import (
     reject_user,
 )
 
+# #1009: the user-view projections moved to
+# ``parbaked.operations.users`` — the docstring contract was always
+# "field names + value types in lock-step with the MCP / CLI surfaces",
+# but the three surfaces each carried their OWN copy, and all three
+# emitted tz-NAIVE timestamps (the missed sibling of the #1005 jobs-
+# projection fix). One shared, ``as_utc``-coercing projection now
+# serves all six sites; bound under the historical names so the route
+# code below (and any pinned tests) read unchanged.
+from parbaked.operations.users import (
+    user_list_item_dict as _user_list_item_dict,
+)
+from parbaked.operations.users import (
+    user_view_dict as _user_view_dict,
+)
+
 # Bearer credential extractor. ``auto_error=False`` so we can produce
 # the parbaked-standard 401 detail string instead of FastAPI's default
 # ``Not authenticated`` with the ``WWW-Authenticate`` header dance.
@@ -121,45 +136,6 @@ class _NullTransport:
 
     def send(self, message) -> None:  # noqa: ARG002 — protocol stub
         return None
-
-
-def _user_view_dict(user: User) -> dict:
-    """Project a :class:`User` row into the API JSON shape.
-
-    Centralised so adding a field in the model is a one-line change to
-    every endpoint that returns a user, and so the field names + value
-    types stay in lock-step with the MCP / CLI surfaces' shapes (which
-    project off the same field set — see ``tool_users_show`` and the
-    CLI's ``users show --json``).
-    """
-    return {
-        "id": str(user.id),
-        "email": user.email,
-        "name": user.name,
-        "status": user.status.value,
-        "email_verified": user.email_verified_at is not None,
-        "email_verified_at": (
-            user.email_verified_at.isoformat() if user.email_verified_at is not None else None
-        ),
-        "created_at": user.created_at.isoformat(),
-        "approved_at": (user.approved_at.isoformat() if user.approved_at is not None else None),
-        "revoked_at": (user.revoked_at.isoformat() if user.revoked_at is not None else None),
-    }
-
-
-def _user_list_item_dict(user: User) -> dict:
-    """Trimmed projection for the list endpoint — same field names as
-    :func:`_user_view_dict` but only the six fields ``tool_users_list``
-    and the CLI's ``users list --json`` emit.
-    """
-    return {
-        "id": str(user.id),
-        "email": user.email,
-        "name": user.name,
-        "status": user.status.value,
-        "email_verified": user.email_verified_at is not None,
-        "created_at": user.created_at.isoformat(),
-    }
 
 
 def _find_user_by_email(session: Session, email: str) -> User:

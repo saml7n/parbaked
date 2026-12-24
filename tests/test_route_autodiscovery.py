@@ -620,6 +620,15 @@ def test_scaffold_routes_example_ratelimit_snippet_declares_request() -> None:
         "needs `request: Request` (slowapi keys the bucket off the "
         "client IP it reads from the Request), not just show it (#995)"
     )
+    # #1012: the snippet must also show where ``ratelimit`` itself
+    # comes from — verbatim copy-paste hit ImportError without it
+    # (the require_admin example below always showed its import;
+    # same agent-native first-touch class as #1003).
+    assert "from parbaked import ratelimit" in body, (
+        "scaffold routes/_example.py ratelimit snippet must show the "
+        "`from parbaked import ratelimit` import so a verbatim copy "
+        "runs (#1012)"
+    )
 
 
 def _clear_consumer_tables_874() -> None:

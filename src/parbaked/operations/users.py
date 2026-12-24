@@ -289,3 +289,51 @@ def request_password_reset(
         ip=ip,
     )
     return True
+
+
+# ---------------------------------------------------------------- projection
+#
+# #1009: the user-view JSON shape used to be built inline at SIX sites
+# (admin API view + list-item, MCP show + list, CLI show + list) — all
+# byte-identical by docstring contract, none tz-coercing, so every
+# surface emitted naive ``created_at``/``approved_at``/``revoked_at``
+# while the jobs surface had just been fixed (#1005). Same cure as
+# #1005: ONE projection, ``as_utc``-coerced, consumed everywhere — a
+# field add or format change now reaches all three surfaces by
+# construction instead of by six-way copy discipline.
+
+
+def _iso_utc(dt: datetime | None) -> str | None:
+    """ISO-8601, tz-aware (``+00:00``), or ``None`` — the #1005/#1009
+    timestamp emission contract."""
+    from parbaked._time import as_utc
+
+    return as_utc(dt).isoformat() if dt is not None else None
+
+
+def user_list_item_dict(user: User) -> dict:
+    """Trimmed six-field projection for the list surfaces — same field
+    names + value types on CLI ``users list --json``, MCP
+    ``tool_users_list``, and ``GET /admin/api/users``.
+    """
+    return {
+        "id": str(user.id),
+        "email": user.email,
+        "name": user.name,
+        "status": user.status.value,
+        "email_verified": user.email_verified_at is not None,
+        "created_at": _iso_utc(user.created_at),
+    }
+
+
+def user_view_dict(user: User) -> dict:
+    """Full single-user projection — the list-item fields plus the
+    lifecycle timestamps (#279). Shared by CLI ``users show --json``,
+    MCP ``tool_users_show``, and the admin API user view.
+    """
+    return {
+        **user_list_item_dict(user),
+        "email_verified_at": _iso_utc(user.email_verified_at),
+        "approved_at": _iso_utc(user.approved_at),
+        "revoked_at": _iso_utc(user.revoked_at),
+    }

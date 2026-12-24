@@ -52,6 +52,7 @@ import re
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from fastapi import FastAPI
@@ -683,7 +684,9 @@ def test_cli_email_test_rejects_malformed_email_shape(
     guard fired after key resolution the error would be the ``no API
     key`` message instead, so its absence pins the guard's position.
     """
-    result = runner.invoke(cli_app, ["email", "test", payload, *mode_tail])
+    with patch("parbaked.cli.email.post_json") as mock_post:
+        result = runner.invoke(cli_app, ["email", "test", payload, *mode_tail])
+    mock_post.assert_not_called()
     assert result.exit_code == 1, (payload, mode_tail, result.output)
     combined = _strip_ansi(result.output + (result.stderr or ""))
     assert f"invalid email format: {payload!r}" in combined, (payload, combined)
@@ -699,7 +702,9 @@ def test_cli_email_test_surrogate_recipient_no_traceback(
     ``UnicodeEncodeError`` traceback the unguarded console echo / JSON
     encode raised pre-fix.
     """
-    result = runner.invoke(cli_app, ["email", "test", _SURROGATE_EMAIL, *mode_tail])
+    with patch("parbaked.cli.email.post_json") as mock_post:
+        result = runner.invoke(cli_app, ["email", "test", _SURROGATE_EMAIL, *mode_tail])
+    mock_post.assert_not_called()
     assert result.exit_code == 1, (mode_tail, result.output)
     # CliRunner records an uncaught exception on ``result.exception``;
     # a clean rejection exits via typer.Exit → SystemExit only.
@@ -787,9 +792,11 @@ def test_cli_from_option_rejects_malformed_sender(
     """Both email verbs reject a malformed ``--from`` with the
     canonical message, in both modes, before persisting or sending
     anything."""
-    result = runner.invoke(
-        cli_app, [*argv_head, "--from", "not-a-sender", *mode_tail]
-    )
+    with patch("parbaked.cli.email.post_json") as mock_post:
+        result = runner.invoke(
+            cli_app, [*argv_head, "--from", "not-a-sender", *mode_tail]
+        )
+    mock_post.assert_not_called()
     assert result.exit_code == 1, (argv_head, mode_tail, result.output)
     combined = _strip_ansi(result.output + (result.stderr or ""))
     assert "invalid email format: 'not-a-sender'" in combined, combined
@@ -815,9 +822,11 @@ def test_cli_from_option_surrogate_no_traceback_nothing_persisted(
     the diagnostic envelope — NOT the raw ``UnicodeEncodeError`` the
     unguarded ``_write_env`` → ``write_text`` raised pre-fix — and
     must persist nothing."""
-    result = runner.invoke(
-        cli_app, [*argv_head, "--from", _SURROGATE_EMAIL, *mode_tail]
-    )
+    with patch("parbaked.cli.email.post_json") as mock_post:
+        result = runner.invoke(
+            cli_app, [*argv_head, "--from", _SURROGATE_EMAIL, *mode_tail]
+        )
+    mock_post.assert_not_called()
     assert result.exit_code == 1, (argv_head, mode_tail, result.output)
     assert result.exception is None or isinstance(result.exception, SystemExit), (
         repr(result.exception)
@@ -944,3 +953,133 @@ def test_every_email_typed_param_routes_through_shared_guard() -> None:
         "classified in NOT_AN_ADDRESS — classify or guard them (don't "
         "let surface #6 land silently): " + ", ".join(unclassified)
     )
+
+
+# ==================== bare-address-only (#1011) ====================
+#
+# Surface-#5's completeness gap: pydantic's EmailStr EXTRACTS the
+# addr-spec from RFC 5322 name-addr form ("Spoof <attacker@evil.com>"
+# validates, returning "attacker@evil.com"), so the #1004 guard let
+# the RAW display-name string flow on — on the --from path nesting
+# into a spoofable '"{app_name} <Spoof <attacker@evil.com>>"' header.
+# The shared predicate is now valid-AND-bare (structural angle-bracket
+# reject — RFC name-addr REQUIRES the brackets; round-trip equality
+# would false-reject case/IDN-normalized bare addresses). These cases
+# pin the reject side AND the positive side (the #1001 × #1011
+# interaction: uppercase-domain + padded bare addresses MUST keep
+# being accepted).
+
+_DISPLAY_NAME_PAYLOADS = [
+    "Spoof <attacker@evil.com>",
+    "<a@b.com>",
+    "Nested <Spoof <attacker@evil.com>>",
+]
+
+
+@pytest.mark.parametrize("payload", _DISPLAY_NAME_PAYLOADS)
+def test_helper_rejects_display_name_forms(payload: str) -> None:
+    from parbaked.auth._email_shape import (
+        DISPLAY_NAME_EMAIL_ERROR,
+        is_valid_email_shape,
+    )
+
+    assert not is_valid_email_shape(payload), payload
+    envelope = email_shape_error_envelope(payload)
+    assert envelope is not None, payload
+    # The nested form fails pydantic outright → generic message is
+    # fine; the parseable forms get the diagnostic.
+    if envelope["error"] != f"invalid email format: {payload!r}":
+        assert envelope["error"] == DISPLAY_NAME_EMAIL_ERROR, envelope
+
+
+@pytest.mark.parametrize("bare", ["A@B.com", "a@b.com", "weird+tag@sub.example.io"])
+def test_helper_accepts_bare_addresses_case_preserved(bare: str) -> None:
+    """The #1011 tighten must NOT regress bare addresses pydantic
+    case-folds during extraction — `A@B.com` is bare and stays valid
+    (parbaked preserves case at storage, COLLATE NOCASE at lookup)."""
+    from parbaked.auth._email_shape import is_valid_email_shape
+
+    assert is_valid_email_shape(bare), bare
+    assert email_shape_error_envelope(bare) is None, bare
+
+
+@pytest.mark.parametrize("mode_tail", [[], ["--json"]], ids=["plain", "json"])
+@pytest.mark.parametrize(
+    "argv_head",
+    [
+        ["email", "setup", "--key", "re_testkey123"],
+        ["email", "test", "ok@example.com", "--key", "re_testkey123"],
+    ],
+    ids=["setup", "test"],
+)
+def test_cli_from_option_rejects_display_name_form(
+    project_dir: Path, argv_head: list[str], mode_tail: list[str]
+) -> None:
+    """The #1011 headline repro: a display-name ``--from`` must be
+    refused with the diagnostic message and persist NOTHING — pre-fix
+    ``email setup --from 'Spoof <attacker@evil.com>'`` returned ok and
+    persisted the spoofable sender to .env."""
+    from parbaked.auth._email_shape import DISPLAY_NAME_EMAIL_ERROR
+
+    payload = "Spoof <attacker@evil.com>"
+    with patch("parbaked.cli.email.post_json") as mock_post:
+        result = runner.invoke(cli_app, [*argv_head, "--from", payload, *mode_tail])
+    mock_post.assert_not_called()
+    assert result.exit_code == 1, (argv_head, mode_tail, result.output)
+    combined = _strip_ansi(result.output + (result.stderr or ""))
+    assert DISPLAY_NAME_EMAIL_ERROR in combined, combined
+    env = project_dir / ".env"
+    if env.exists():
+        assert "attacker@evil.com" not in env.read_text()
+
+
+@pytest.mark.parametrize("verb", ["show", "issue-reset"])
+def test_cli_users_verbs_reject_display_name_form(
+    project_dir: Path, verb: str
+) -> None:
+    """The shared-helper tighten reaches the users verbs too — a
+    name-addr argument is an argv shape error, not a 'no user' miss."""
+    from parbaked.auth._email_shape import DISPLAY_NAME_EMAIL_ERROR
+
+    result = runner.invoke(
+        cli_app, ["users", verb, "Alice <alice@example.com>", "--json"]
+    )
+    assert result.exit_code == 1, (verb, result.output)
+    last_stderr_line = _strip_ansi(result.stderr).strip().split("\n")[-1]
+    payload_dict = json.loads(last_stderr_line)
+    assert payload_dict == {"ok": False, "error": DISPLAY_NAME_EMAIL_ERROR}, (
+        verb,
+        payload_dict,
+    )
+
+
+def test_http_admin_api_rejects_display_name_form(http_admin) -> None:
+    from parbaked.auth._email_shape import DISPLAY_NAME_EMAIL_ERROR
+
+    client, headers = http_admin
+    r = client.get("/admin/api/users/Alice <alice@example.com>", headers=headers)
+    assert r.status_code == 400, (r.status_code, r.text)
+    assert r.json()["detail"] == DISPLAY_NAME_EMAIL_ERROR, r.json()
+
+
+def test_mcp_rejects_display_name_form(project_dir: Path) -> None:
+    from parbaked.auth._email_shape import DISPLAY_NAME_EMAIL_ERROR
+
+    result = mcp.tool_users_show("Alice <alice@example.com>")
+    assert result == {"ok": False, "error": DISPLAY_NAME_EMAIL_ERROR}, result
+
+
+def test_effective_mail_from_header_composes_cleanly_from_bare_address() -> None:
+    """The positive twin the PM ruling asked for: parbaked COMPOSES the
+    display-name form itself — a bare validated address produces
+    exactly one well-formed name-addr header, no nesting."""
+    config = ParbakedConfig(
+        app_name="myapp",
+        app_url="http://testserver",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 32,
+        mail_from="hello@mydomain.com",
+    )
+    header = config.effective_mail_from_header()
+    assert header == "myapp <hello@mydomain.com>", header
+    assert header.count("<") == 1 and header.count(">") == 1, header

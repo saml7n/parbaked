@@ -7,6 +7,57 @@ release tag must add a section here — the
 [stability contract](docs/data-format-guarantees.md#versioning-policy)
 promises a CHANGELOG migration recipe for every breaking change.
 
+## [1.4.1a11] — 2026-12-24
+
+Eleventh alpha of the v1.4.1 hotfix cycle — the a10 authoritative FULL-SUITE
+findings, all six folded per the PM all-six ruling (1 MED + 4 pre-existing
+LOWs + 1 cosmetic). Public Git tag only. No PyPI or MCP Registry release.
+
+### Security
+
+- **Display-name senders slipped the #1004 `--from` guard (#1011).** Pydantic's
+  `EmailStr` EXTRACTS the addr-spec from RFC 5322 name-addr form
+  (`"Spoof <attacker@evil.com>"` validates), so the guard's predicate passed
+  while the raw display-name string persisted to `.env` — nesting into a
+  spoofable `"{app_name} <Spoof <attacker@evil.com>>"` header on every
+  outbound email. The shared predicate is now *valid AND bare* (structural
+  angle-bracket reject — RFC name-addr requires the brackets; round-trip
+  equality would false-reject case/IDN-normalized bare addresses). One change
+  tightens every consumer (CLI users/email verbs, 4 MCP tools, HTTP admin
+  path-params) with a new distinct diagnostic message; uppercase-domain and
+  padded bare addresses are pinned as still-accepted (the #1001 × #1011
+  interaction).
+
+### Fixed
+
+- **Fresh installs selected incompatible FastAPI and MCP releases.** Cap
+  FastAPI below 0.137 and MCP below 2 in the package and generated projects
+  to preserve routing and MCP server compatibility. The scaffold's parbaked
+  pin and Git override are unchanged.
+- **`_is_eligible` lacked the `_as_utc` coercion its sibling filter has had
+  since #446 (#1010).** A naive-but-valid `started_at` (off-band write) raised
+  `TypeError` inside the pickup loop — a head-of-line stall, the same failure
+  class #996 closed for corrupt timestamps. Same invariant, last site.
+- **All three user-view surfaces emitted tz-naive timestamps (#1009).** The
+  missed sibling of the #1005 jobs fix: the user projection was built inline
+  at six sites (admin API, MCP, CLI × view/list), none coercing. Now ONE
+  shared `as_utc`-coercing projection in `parbaked.operations.users` serves
+  all six (source-pinned); the canonical `as_utc` helper moved to neutral
+  `parbaked._time` (queue re-imports under its historical name).
+- **`tool_admin_bearer` coerced string `ttl_hours` despite `strict=True`
+  (#1007).** Now rejects non-ints outright with the same wording the jobs
+  tools use — closes the intra-MCP strict-int asymmetry (#999/#765 family).
+- **Upstream HTTP error bodies flowed multi-line into single-line WARNs
+  (#1008).** `post_json` collapses the (truncated) body to one physical line
+  before composing `HTTPEmailError`.
+
+### Changed
+
+- **Scaffold `_example.py` @ratelimit snippet now shows its own import
+  (#1012).** Verbatim copy hit `ImportError` (`from parbaked import
+  ratelimit` was missing while the require_admin example showed its import) —
+  same agent-native first-touch class as #1003; template pin extended.
+
 ## [1.4.1a10] — 2026-06-11
 
 Tenth alpha of the v1.4.1 hotfix cycle — the a9 authoritative FULL-SUITE

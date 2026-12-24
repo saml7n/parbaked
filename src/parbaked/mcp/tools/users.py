@@ -18,6 +18,16 @@ from typing import Any
 
 from parbaked.mcp._shared import no_such_table_response, with_config_error_envelope
 
+# #1009: user projections are shared (one as_utc-coercing owner) —
+# see ``parbaked.operations.users``; the admin API + CLI consume the
+# same two functions.
+from parbaked.operations.users import (
+    user_list_item_dict as _user_list_item_dict,
+)
+from parbaked.operations.users import (
+    user_view_dict as _user_view_dict,
+)
+
 
 def _email_shape_error(email: str) -> dict[str, Any] | None:
     """Return an MCP error envelope if ``email`` doesn't parse as a valid
@@ -147,14 +157,9 @@ def tool_users_list() -> dict[str, Any]:
     return {
         "ok": True,
         "users": [
-            {
-                "id": str(u.id),
-                "email": u.email,
-                "name": u.name,
-                "status": u.status.value,
-                "email_verified": u.email_verified_at is not None,
-                "created_at": u.created_at.isoformat(),
-            }
+            # #1009: shared as_utc-coercing projection — see
+            # ``parbaked.operations.users.user_list_item_dict``.
+            _user_list_item_dict(u)
             for u in rows
         ],
     }
@@ -233,23 +238,9 @@ def tool_users_show(email: str) -> dict[str, Any]:
     return {
         "ok": True,
         "user": {
-            "id": str(user.id),
-            "email": user.email,
-            "name": user.name,
-            "status": user.status.value,
-            "email_verified": user.email_verified_at is not None,
-            "email_verified_at": (
-                user.email_verified_at.isoformat()
-                if user.email_verified_at is not None
-                else None
-            ),
-            "created_at": user.created_at.isoformat(),
-            "approved_at": (
-                user.approved_at.isoformat() if user.approved_at is not None else None
-            ),
-            "revoked_at": (
-                user.revoked_at.isoformat() if user.revoked_at is not None else None
-            ),
+            # #1009: shared as_utc-coercing projection — see
+            # ``parbaked.operations.users.user_view_dict``.
+            **_user_view_dict(user),
         },
     }
 

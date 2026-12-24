@@ -2192,3 +2192,28 @@ def test_worker_recover_orphan_running_friendly_warn_on_corrupt_row(
     assert len(warnings) == 1, (
         f"expected one corruption WARNING at boot; got {warnings!r}"
     )
+
+
+def test_is_eligible_handles_naive_started_at_without_typeerror() -> None:
+    """#1010: a naive-but-VALID ``started_at`` (off-band edit / raw-SQL
+    write) must not crash the eligibility check. The sibling
+    ``_is_run_after_satisfied`` filter has coerced through ``_as_utc``
+    since #446; ``_is_eligible`` compared raw, so naive-vs-aware raised
+    ``TypeError`` INSIDE the pickup loop — a head-of-line stall, the
+    same failure class #996 closed for corrupt timestamps. Same
+    invariant, last site.
+    """
+    from datetime import UTC as _UTC
+
+    worker = pq.JobWorker.__new__(pq.JobWorker)  # no engine needed
+    row = pq.JobRecord(
+        function_ref="m.f",
+        args_json="{}",
+        attempts=1,
+        started_at=datetime(2020, 1, 1, 0, 0, 0),  # NAIVE on purpose
+    )
+    now = datetime.now(_UTC)
+    # Pre-#1010 this raised TypeError("can't compare offset-naive and
+    # offset-aware datetimes"); the backoff window from 2020 has long
+    # elapsed, so the row must simply be eligible.
+    assert worker._is_eligible(row, now) is True

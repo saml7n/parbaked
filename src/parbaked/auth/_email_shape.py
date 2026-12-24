@@ -85,6 +85,19 @@ _EMAIL_VALIDATOR: Any = None
 # substring) in lockstep.
 SURROGATE_EMAIL_ERROR = "email contains surrogate codepoints (not valid UTF-8)"
 
+#: #1011: name-addr / angle-bracket forms get their own diagnostic —
+#: the value LOOKS acceptable to a human ("Spoof <a@b.com>" contains a
+#: perfectly valid address), so the generic ``invalid email format``
+#: would read as a false rejection. Same precedent as the surrogate
+#: branch: a distinct message for a distinct failure mechanism.
+# NOTE: ASCII-only on purpose — the string rides inside JSON envelopes
+# (``ensure_ascii`` escapes non-ASCII to ``\uXXXX``), and consumers /
+# the parity tests substring-match the literal text across surfaces.
+DISPLAY_NAME_EMAIL_ERROR = (
+    "email must be a bare address - display-name forms "
+    "(Name <addr>) are composed by parbaked, not passed in"
+)
+
 
 def normalize_email(value: str) -> str:
     """Strip leading/trailing whitespace from a caller-supplied email.
@@ -143,30 +156,69 @@ def _get_validator() -> Any:
     return _EMAIL_VALIDATOR
 
 
+def _validated_or_none(value: str) -> str | None:
+    """Run pydantic's ``EmailStr`` validator; return the validated
+    (extracted + domain-lowercased) address, or ``None`` on rejection.
+
+    ValidationError is the only thing pydantic's validate_python
+    raises on a malformed shape; any other exception is a genuine
+    bug we want to surface.
+    """
+    from pydantic import ValidationError
+
+    if len(value) > _EMAIL_MAX_LENGTH:
+        return None
+    try:
+        return _get_validator().validate_python(value)
+    except ValidationError:
+        return None
+
+
 def is_valid_email_shape(value: str) -> bool:
-    """Return ``True`` iff ``value`` parses as ``EmailStr`` and is <= 254 chars.
+    """Return ``True`` iff ``value`` IS a bare, <= 254-char address.
 
     Single source of truth shared by the HTTP boundary
     (:func:`parbaked.auth.tokens.verify_email_change_token` defense-in-
-    depth), the CLI ``users`` verbs, and the MCP ``tool_users_*`` tools.
+    depth), the CLI ``users`` / ``email`` verbs, and the MCP
+    ``tool_users_*`` tools.
+
+    #1011: "parses as ``EmailStr``" alone is NOT the invariant the
+    consumers rely on. Pydantic's validator EXTRACTS the addr-spec
+    from RFC 5322 name-addr form — ``"Spoof <attacker@evil.com>"``
+    validates (returning ``"attacker@evil.com"``) — so a pure
+    parse-check let the RAW display-name string flow on to the
+    persist / lookup paths. On the ``--from`` path that nested into a
+    spoofable ``"{app_name} <Spoof <attacker@evil.com>>"`` header.
+
+    The predicate is therefore *valid AND bare*. "Bare" is detected
+    STRUCTURALLY — no angle bracket in the value — rather than by
+    round-trip-comparing pydantic's extracted form against the input:
+    pydantic also case-folds the domain (``A@B.com`` → ``A@b.com``)
+    and can normalize IDN domains, so an equality round-trip would
+    falsely reject legitimately bare addresses parbaked preserves
+    verbatim (case-preserving storage + ``COLLATE NOCASE`` lookup).
+    RFC 5322 name-addr form REQUIRES the angle brackets, so the
+    structural check is exact for the threat. Display-name forms get
+    the diagnostic :data:`DISPLAY_NAME_EMAIL_ERROR` from
+    :func:`email_shape_error_envelope`.
 
     Callers are expected to have already type-guarded ``value`` as
     ``str`` — passing a non-str (raises ``AttributeError`` somewhere
     deep in pydantic) is a programming error this helper does not
     paper over.
     """
-    # ValidationError is the only thing pydantic's validate_python
-    # raises on a malformed shape; any other exception is a genuine
-    # bug we want to surface.
-    from pydantic import ValidationError
+    return _validated_or_none(value) is not None and not _has_angle_bracket(value)
 
-    if len(value) > _EMAIL_MAX_LENGTH:
-        return False
-    try:
-        _get_validator().validate_python(value)
-    except ValidationError:
-        return False
-    return True
+
+def _has_angle_bracket(value: str) -> bool:
+    return "<" in value or ">" in value
+
+
+def is_display_name_form(value: str) -> bool:
+    """``True`` iff pydantic accepts ``value`` but only by extracting
+    an embedded addr-spec from name-addr / angle-bracket form — i.e.
+    NOT a bare address (#1011)."""
+    return _validated_or_none(value) is not None and _has_angle_bracket(value)
 
 
 def email_shape_error_envelope(email: str) -> dict[str, Any] | None:
@@ -220,6 +272,16 @@ def email_shape_error_envelope(email: str) -> dict[str, Any] | None:
         return {
             "ok": False,
             "error": SURROGATE_EMAIL_ERROR,
+        }
+    # #1011: name-addr form gets its own diagnostic BEFORE the generic
+    # message — the embedded address is valid, so "invalid email
+    # format" would read as a false rejection; the actual problem is
+    # the display-name wrapper, which parbaked composes itself
+    # (``effective_mail_from_header()``) and must never be passed in.
+    if is_display_name_form(email):
+        return {
+            "ok": False,
+            "error": DISPLAY_NAME_EMAIL_ERROR,
         }
     if not is_valid_email_shape(email):
         return {

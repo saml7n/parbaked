@@ -3476,6 +3476,29 @@ def test_admin_bearer_custom_ttl(tmp_path: Path, monkeypatch) -> None:
     assert result["valid_hours"] == 1
 
 
+def test_1007_admin_bearer_rejects_string_ttl_no_coercion(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """#1007: ``ttl_hours="12"`` must be REJECTED, not silently
+    ``int()``-coerced — the parameter is annotated ``strict=True`` and
+    the jobs tools (``tool_jobs_retry`` / ``tool_jobs_cancel``) already
+    reject the same shapes. Pre-fix this tool carried an ``int(...)``
+    fallback, an intra-MCP strict-int asymmetry (the #999/#765
+    surface-asymmetry family).
+    """
+    _make_project(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+
+    for bad in ("12", 1.5, True, None, [12]):
+        result = mcp.tool_admin_bearer(ttl_hours=bad)
+        assert result["ok"] is False, (bad, result)
+        assert result["error"] == (
+            f"ttl_hours must be an int, got {type(bad).__name__}"
+        ), (bad, result)
+
+
 def test_admin_bearer_rejects_nonpositive_ttl(tmp_path: Path, monkeypatch) -> None:
     """0/negative ``ttl_hours`` would mint an instantly-expired token —
     surface a structured error instead."""
@@ -3540,7 +3563,9 @@ def test_admin_bearer_rejects_non_int_ttl_with_envelope(
 ) -> None:
     """#598: ``ttl_hours="abc"`` used to let the raw ``TypeError`` from
     the downstream comparison / JWT exp arithmetic escape. Return a
-    structured envelope instead."""
+    structured envelope instead. (#1007 retightened the guard to a
+    strict reject — no ``int()`` coercion of numeric strings — and
+    aligned the wording with the jobs tools' ``must be an int``.)"""
     _make_project(tmp_path)
     monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
     monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
@@ -3548,8 +3573,7 @@ def test_admin_bearer_rejects_non_int_ttl_with_envelope(
 
     result = mcp.tool_admin_bearer(ttl_hours="abc")
     assert result["ok"] is False
-    assert "ttl_hours" in result["error"]
-    assert "integer" in result["error"]
+    assert result["error"] == "ttl_hours must be an int, got str"
 
 
 def test_admin_bearer_rejects_overflow_ttl_with_envelope(

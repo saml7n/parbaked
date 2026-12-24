@@ -48,7 +48,12 @@ def post_json(url: str, payload: dict, *, headers: dict[str, str], timeout: floa
         with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 — trusted URLs
             return resp.read()
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode(errors="replace")[:500]
+        # #1008: collapse the upstream body to ONE physical line before
+        # it flows into the single-line WARN sinks (``email.send_failed``
+        # in resend.py, ``Email send failed`` in auth/service.py) — an
+        # HTML 502 from a gateway carries newlines that otherwise break
+        # single-line log parsing. ``\r`` handled too (CRLF bodies).
+        detail = " ".join(exc.read().decode(errors="replace")[:500].split())
         raise HTTPEmailError(f"{url} returned {exc.code}: {detail}") from exc
     except urllib.error.URLError as exc:
         raise HTTPEmailError(f"{url} unreachable: {exc.reason}") from exc
