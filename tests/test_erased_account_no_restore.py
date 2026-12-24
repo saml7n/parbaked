@@ -10,6 +10,7 @@ restorable across every surface.
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 from datetime import UTC, datetime
@@ -30,7 +31,15 @@ from parbaked.email import ConsoleEmail
 from parbaked.mcp import server as mcp
 from parbaked.operations.users import ApproveOutcome, approve_user, is_erased_user
 
-runner = CliRunner()
+
+def _make_cli_runner() -> CliRunner:
+    """Return a CliRunner with split stderr across Click 8.1 and Click 8.2+."""
+    if "mix_stderr" in inspect.signature(CliRunner.__init__).parameters:
+        return CliRunner(mix_stderr=False)
+    return CliRunner()
+
+
+runner = _make_cli_runner()
 
 
 def _bootstrap_app(tmp_path: Path):
@@ -311,6 +320,7 @@ def test_cli_and_mcp_block_erased_and_allow_rejected(
         cli_app, ["users", "approve", "erased-valid@example.com", "--no-email", "--json"]
     )
     assert cli_erased_json.exit_code == 1, cli_erased_json.output
+    assert cli_erased_json.stdout.strip() == ""
     err_payload = json.loads(cli_erased_json.stderr)
     assert err_payload["ok"] is False
     assert "erased" in err_payload["error"].lower()
