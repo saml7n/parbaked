@@ -8,6 +8,7 @@ does not trigger a SQLAlchemy ``MetaData`` duplicate-table collision on
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -18,7 +19,19 @@ from parbaked.auth.models import (  # noqa: F401 - register parbaked tables
 )
 from parbaked.eject import eject
 from parbaked.mcp import server as mcp
-from parbaked.runtime import _autoload_consumer_models
+from parbaked.runtime import _AUTOLOADED_MODEL_TABLES, _autoload_consumer_models
+
+
+@pytest.fixture(autouse=True)
+def _clean_autoloaded_models():
+    yield
+    for mod_name in [k for k in sys.modules if k == "models" or k.startswith("models.")]:
+        sys.modules.pop(mod_name, None)
+    for tbl_name in list(_AUTOLOADED_MODEL_TABLES):
+        tbl = SQLModel.metadata.tables.get(tbl_name)
+        if tbl is not None:
+            SQLModel.metadata.remove(tbl)
+    _AUTOLOADED_MODEL_TABLES.clear()
 
 
 def _init_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, str]:
