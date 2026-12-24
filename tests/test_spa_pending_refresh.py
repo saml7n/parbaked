@@ -110,7 +110,7 @@ def test_pending_back_and_signup_clear_status_and_invalidate_inflight_refresh(
     assert "$('pending-refresh').disabled = false" in signup_block
 
 
-def test_pending_refresh_click_displays_unauthorized_feedback(tmp_path: Path) -> None:
+def test_pending_refresh_click_reflects_auth_status(tmp_path: Path) -> None:
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is required to execute the scaffold's JavaScript")
@@ -142,9 +142,10 @@ const storage = new Map();
 const localStorage = { getItem: key => storage.get(key) ?? null,
                        removeItem: key => storage.delete(key) };
 const requests = [];
+let response = { ok: false, status: 401 };
 const fetch = async (url, options) => {
   requests.push([url, options]);
-  return { ok: false, status: 401 };
+  return response;
 };
 """
     scenario = """
@@ -167,6 +168,38 @@ const fetch = async (url, options) => {
   assert.equal($('pending').classList.contains('hidden'), false);
   assert.equal($('pending-status').textContent,
     'Not signed in yet — once an admin approves your account, use Back to sign in.');
+  assert.equal($('pending-refresh').disabled, false);
+
+  storage.set('parbaked_token', 'pending-token');
+  const authenticatedRequest = ['/auth/me', {headers: {Authorization: 'Bearer pending-token'}}];
+  const retryCases = [
+    [{ok: false, status: 403, json: async () => ({detail: 'Approval still pending.'})},
+     'Approval still pending.'],
+    [{ok: false, status: 503}, 'Could not check status right now — please try again.'],
+  ];
+  for (const [reply, message] of retryCases) {
+    response = reply;
+    requests.length = 0;
+    await $('pending-refresh').click();
+    assert.deepEqual(requests, [authenticatedRequest]);
+    assert.equal($('pending').classList.contains('hidden'), false);
+    assert.equal($('anon').classList.contains('hidden'), true);
+    assert.equal($('me').classList.contains('hidden'), true);
+    assert.equal($('pending-status').textContent, message);
+    assert.equal(localStorage.getItem('parbaked_token'), 'pending-token');
+    assert.equal($('pending-refresh').disabled, false);
+  }
+
+  response = {ok: true, status: 200,
+              json: async () => ({name: 'Approved User', email: 'approved@example.com'})};
+  requests.length = 0;
+  await $('pending-refresh').click();
+  assert.deepEqual(requests, [authenticatedRequest]);
+  assert.equal($('me').classList.contains('hidden'), false);
+  assert.equal($('pending').classList.contains('hidden'), true);
+  assert.equal($('anon').classList.contains('hidden'), true);
+  assert.equal($('me-name').textContent, 'Approved User');
+  assert.equal($('me-email').textContent, 'approved@example.com');
   assert.equal($('pending-refresh').disabled, false);
 })().catch(error => {
   console.error(error);
