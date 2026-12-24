@@ -159,6 +159,15 @@ const fetch = async (url, options) => {
     'Not signed in yet — once an admin approves your account, use Back to sign in.');
   assert.equal(localStorage.getItem('parbaked_token'), null);
   assert.equal($('pending-refresh').disabled, false);
+
+  requests.length = 0;
+  $('pending-status').textContent = '';
+  await $('pending-refresh').click();
+  assert.deepEqual(requests, [['/auth/me', {}]]);
+  assert.equal($('pending').classList.contains('hidden'), false);
+  assert.equal($('pending-status').textContent,
+    'Not signed in yet — once an admin approves your account, use Back to sign in.');
+  assert.equal($('pending-refresh').disabled, false);
 })().catch(error => {
   console.error(error);
   process.exitCode = 1;
