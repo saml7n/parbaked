@@ -1508,7 +1508,7 @@ def eject(
     from parbaked.runtime import _autoload_consumer_models
 
     try:
-        _autoload_consumer_models()
+        _autoload_consumer_models(reuse_unchanged=True)
     except RuntimeError as exc:
         msg = (
             f"Consumer tables not exported: {exc}. The parbaked-owned "
