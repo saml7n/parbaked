@@ -1,0 +1,274 @@
+name: wheel-smoke
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wheel-smoke-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-wheel:
+    runs-on: ubuntu-latest
+    outputs:
+      wheel_name: ${{ steps.manifest.outputs.wheel_name }}
+      wheel_sha256: ${{ steps.manifest.outputs.wheel_sha256 }}
+      package_version: ${{ steps.manifest.outputs.package_version }}
+      git_sha: ${{ steps.manifest.outputs.git_sha }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Build pure wheel
+        run: uv build --wheel --out-dir dist
+
+      - name: Record wheel manifest and SHA-256
+        id: manifest
+        run: |
+          uv run --no-project --python 3.12 python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import tomllib
+          from pathlib import Path
+
+          wheels = sorted(Path("dist").glob("*.whl"))
+          assert len(wheels) == 1, f"Expected exactly 1 wheel, found: {wheels}"
+          wheel = wheels[0]
+          digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+          version = tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"]
+          git_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+
+          manifest = {
+              "git_sha": git_sha,
+              "package_version": version,
+              "wheel_name": wheel.name,
+              "wheel_sha256": digest,
+          }
+          Path("dist/wheel-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              for k, v in manifest.items():
+                  fh.write(f"{k}={v}\n")
+
+          summary = (
+              "### Built Wheel\n\n"
+              "| Field | Value |\n|---|---|\n"
+              f"| Commit | `{git_sha}` |\n"
+              f"| Version | `{version}` |\n"
+              f"| Wheel | `{wheel.name}` |\n"
+              f"| SHA-256 | `{digest}` |\n"
+          )
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write(summary)
+          print(json.dumps(manifest, indent=2))
+          PY
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: parbaked-wheel
+          path: |
+            dist/*.whl
+            dist/wheel-manifest.json
+          if-no-files-found: error
+
+  verify-wheel:
+    needs: build-wheel
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: macos-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.12"
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Download wheel artifact outside checkout
+        uses: actions/download-artifact@v4
+        with:
+          name: parbaked-wheel
+          path: ${{ runner.temp }}/wheel-dist
+
+      - name: Verify digest, clean install outside checkout, CLI, and portable smoke tests
+        shell: bash
+        env:
+          EXPECTED_SHA256: ${{ needs.build-wheel.outputs.wheel_sha256 }}
+          EXPECTED_VERSION: ${{ needs.build-wheel.outputs.package_version }}
+          EXPECTED_WHEEL: ${{ needs.build-wheel.outputs.wheel_name }}
+          EXPECTED_GIT_SHA: ${{ needs.build-wheel.outputs.git_sha }}
+          MATRIX_OS: ${{ matrix.os }}
+          MATRIX_PYTHON: ${{ matrix.python-version }}
+        run: |
+          set -euo pipefail
+          RESULTS_DIR="${RUNNER_TEMP}/results"
+          VENV_DIR="${RUNNER_TEMP}/wheel-venv"
+          DIST_DIR="${RUNNER_TEMP}/wheel-dist"
+          mkdir -p "${RESULTS_DIR}"
+
+          uv venv --python "${MATRIX_PYTHON}" "${VENV_DIR}"
+          if [ -x "${VENV_DIR}/bin/python" ]; then
+            VENV_PY="${VENV_DIR}/bin/python"
+            VENV_CLI="${VENV_DIR}/bin/parbaked"
+          else
+            VENV_PY="${VENV_DIR}/Scripts/python.exe"
+            VENV_CLI="${VENV_DIR}/Scripts/parbaked.exe"
+          fi
+
+          # Independently verify wheel SHA-256 against manifest and build-wheel output
+          "${VENV_PY}" - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+
+          dist = Path(os.environ["RUNNER_TEMP"]) / "wheel-dist"
+          wheel = dist / os.environ["EXPECTED_WHEEL"]
+          manifest = json.loads((dist / "wheel-manifest.json").read_text(encoding="utf-8"))
+          actual = hashlib.sha256(wheel.read_bytes()).hexdigest()
+          expected = os.environ["EXPECTED_SHA256"]
+          assert actual == expected, f"SHA-256 mismatch: {actual} != {expected}"
+          assert manifest["wheel_sha256"] == actual, "Manifest SHA-256 mismatch"
+          print(f"Verified wheel SHA-256: {actual}")
+          PY
+
+          # Clean install from wheel outside checkout
+          uv pip install --python "${VENV_PY}" "${DIST_DIR}/${EXPECTED_WHEEL}[dev]"
+          uv pip freeze --python "${VENV_PY}" > "${RESULTS_DIR}/freeze.txt"
+
+          # Verify site-packages import path, CLI, and scaffold outside checkout
+          (
+            cd "${RUNNER_TEMP}"
+            "${VENV_CLI}" --version
+            "${VENV_CLI}" --help > /dev/null
+            "${VENV_CLI}" new smoketest --parent "${RUNNER_TEMP}/scaffold-check" --no-install
+          )
+
+          # Run portable smoke/regression tests against installed wheel from outside checkout
+          TEST_FILES=(
+            "${GITHUB_WORKSPACE}/tests/test_dependency_bounds.py"
+            "${GITHUB_WORKSPACE}/tests/test_user_projection_tz.py"
+            "${GITHUB_WORKSPACE}/tests/test_trailing_slash_get.py"
+            "${GITHUB_WORKSPACE}/tests/test_trailing_slash_post.py"
+            "${GITHUB_WORKSPACE}/tests/test_trailing_slash_head.py"
+            "${GITHUB_WORKSPACE}/tests/test_create_app_stable.py"
+            "${GITHUB_WORKSPACE}/tests/test_reserved_paths.py"
+            "${GITHUB_WORKSPACE}/tests/test_resend.py"
+          )
+          set +e
+          (
+            cd "${RUNNER_TEMP}"
+            "${VENV_PY}" -m pytest "${TEST_FILES[@]}" --junitxml="${RESULTS_DIR}/junit.xml" -q
+          )
+          PYTEST_RC=$?
+          set -e
+
+          # Emit machine-readable JSON result and step summary
+          PYTEST_RC="${PYTEST_RC}" "${VENV_PY}" - <<'PY'
+          import importlib.metadata as md
+          import json
+          import os
+          import platform
+          import tomllib
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          import parbaked
+
+          workspace = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          parbaked_file = Path(parbaked.__file__).resolve()
+          in_site_packages = "site-packages" in parbaked_file.parts and not str(parbaked_file).startswith(str(workspace))
+          assert in_site_packages, f"parbaked imported from unexpected path: {parbaked_file}"
+          assert parbaked.__version__ == os.environ["EXPECTED_VERSION"], (
+              f"Version mismatch: {parbaked.__version__} != {os.environ['EXPECTED_VERSION']}"
+          )
+
+          scaffold_toml = Path(os.environ["RUNNER_TEMP"]) / "scaffold-check" / "smoketest" / "pyproject.toml"
+          scaffold_deps = tomllib.loads(scaffold_toml.read_text(encoding="utf-8"))["project"]["dependencies"]
+
+          junit_path = Path(os.environ["RUNNER_TEMP"]) / "results" / "junit.xml"
+          suite = ET.parse(junit_path).getroot().find("testsuite")
+          if suite is None:
+              suite = ET.parse(junit_path).getroot()
+          pytest_summary = {
+              "exit_code": int(os.environ["PYTEST_RC"]),
+              "tests": int(suite.attrib.get("tests", 0)),
+              "failures": int(suite.attrib.get("failures", 0)),
+              "errors": int(suite.attrib.get("errors", 0)),
+              "skipped": int(suite.attrib.get("skipped", 0)),
+          }
+
+          key_deps = {}
+          for pkg in ("parbaked", "fastapi", "mcp", "starlette"):
+              try:
+                  key_deps[pkg] = md.version(pkg)
+              except md.PackageNotFoundError:
+                  key_deps[pkg] = None
+
+          result = {
+              "git_sha": os.environ["EXPECTED_GIT_SHA"],
+              "package_version": parbaked.__version__,
+              "wheel_name": os.environ["EXPECTED_WHEEL"],
+              "wheel_sha256": os.environ["EXPECTED_SHA256"],
+              "digest_verified": True,
+              "os": os.environ["MATRIX_OS"],
+              "python_matrix": os.environ["MATRIX_PYTHON"],
+              "python_version": platform.python_version(),
+              "parbaked_file": str(parbaked_file),
+              "in_site_packages": in_site_packages,
+              "key_deps": key_deps,
+              "scaffold_deps": scaffold_deps,
+              "pytest": pytest_summary,
+              "status": "passed" if pytest_summary["exit_code"] == 0 else "failed",
+          }
+
+          out_file = Path(os.environ["RUNNER_TEMP"]) / "results" / f"result-{os.environ['MATRIX_OS']}-py{os.environ['MATRIX_PYTHON']}.json"
+          out_file.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(result, indent=2))
+
+          summary = (
+              f"### {result['os']} / Python {result['python_version']}\n\n"
+              f"- Status: **{result['status']}** ({pytest_summary['tests']} tests, "
+              f"{pytest_summary['failures']} failures, {pytest_summary['errors']} errors, {pytest_summary['skipped']} skipped)\n"
+              f"- Wheel SHA-256: `{result['wheel_sha256']}` (verified)\n"
+              f"- Import path: `{result['parbaked_file']}`\n"
+              f"- Key deps: `parbaked=={key_deps['parbaked']}`, `fastapi=={key_deps['fastapi']}`, "
+              f"`mcp=={key_deps['mcp']}`, `starlette=={key_deps['starlette']}`\n"
+          )
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write(summary)
+
+          if pytest_summary["exit_code"] != 0:
+              raise SystemExit(pytest_summary["exit_code"])
+          PY
+
+      - name: Upload machine-readable results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-smoke-results-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: ${{ runner.temp }}/results/
