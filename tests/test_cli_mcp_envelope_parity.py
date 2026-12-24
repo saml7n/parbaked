@@ -14,6 +14,7 @@ data-minimization differences between CLI stdout and MCP responses:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
@@ -39,7 +40,12 @@ def _setup_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Par
     monkeypatch.setenv("DATABASE_URL", db_url)
     monkeypatch.setenv("PARBAKED_DATABASE_URL", db_url)
     for key in list(os.environ):
-        if key.casefold() in {"parbaked_resend_key", "resend_api_key", "parbaked_ratelimit_signup"}:
+        if key.casefold() in {
+            "parbaked_env",
+            "parbaked_resend_key",
+            "resend_api_key",
+            "parbaked_ratelimit_signup",
+        }:
             monkeypatch.delenv(key)
     monkeypatch.setattr(resend, "post_json", _unexpected_resend)
     monkeypatch.setenv("PARBAKED_ADMIN_EMAIL", "admin@example.com")
@@ -85,6 +91,11 @@ with patch("parbaked.email.resend.post_json", side_effect=SystemExit("unexpected
     )
     assert res.returncode == 0, res.stdout + res.stderr
     return json.loads(res.stdout), res.stderr
+
+
+def test_mcp_user_parity_tools_are_registered() -> None:
+    tools = asyncio.run(mcp.build_server().list_tools())
+    assert {"users_issue_reset", "users_approve", "users_reject"} <= {tool.name for tool in tools}
 
 
 def test_cli_and_mcp_user_envelopes_preserve_core_parity_and_data_minimization(
