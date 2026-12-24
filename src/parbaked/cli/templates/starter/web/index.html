@@ -266,6 +266,7 @@ $('signup-form').addEventListener('submit', async (e) => {
         : "Your account is awaiting admin approval.";
       pendingRefreshGen += 1;
       $('pending-status').textContent = '';
+      $('pending-refresh').disabled = false;
       show('pending');
       return;
     }
@@ -373,6 +374,9 @@ $('pending-refresh').addEventListener('click', async () => {
       return;
     }
     if (r.status === 401) {
+      if (token && localStorage.getItem('parbaked_token') === token) {
+        localStorage.removeItem('parbaked_token');
+      }
       $('pending-status').textContent =
         'Not signed in yet — once an admin approves your account, use Back to sign in.';
       show('pending');

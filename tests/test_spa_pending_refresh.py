@@ -44,6 +44,8 @@ def test_pending_refresh_calls_auth_me_and_stays_on_pending_when_unapproved(
 
     # Must render an inline status element inside #pending
     assert 'id="pending-status"' in html
+    pending = html.split('id="pending"', 1)[1].split('id="me"', 1)[0]
+    assert '<p id="pending-status" role="status" aria-live="polite"' in pending
 
     # Must probe /auth/me directly rather than delegating to refresh() which
     # short-circuits to show('anon') when localStorage has no token.
@@ -59,6 +61,14 @@ def test_pending_refresh_calls_auth_me_and_stays_on_pending_when_unapproved(
     assert "r.status === 401" in handler
     assert "Could not check status right now" in handler
     assert "Not signed in yet" in handler
+    rejected = handler.split("if (r.status === 401) {", 1)[1].split("return;", 1)[0]
+    assert "localStorage.removeItem('parbaked_token')" in rejected
+    assert (
+        "$('pending-status').textContent =\n"
+        "        'Not signed in yet — once an admin approves your account, use Back to sign in.'"
+        in rejected
+    )
+    assert "show('pending')" in rejected
     assert "pendingRefreshGen" in handler
     assert "classList.contains('hidden')" in handler
     assert "btn.disabled = true" in handler
@@ -80,6 +90,7 @@ def test_pending_back_and_signup_clear_status_and_invalidate_inflight_refresh(
     block = m.group(0)
     assert "pendingRefreshGen += 1" in block
     assert "$('pending-status').textContent = ''" in block
+    assert "$('pending-refresh').disabled = false" in block
     assert "showAuthTab('login')" in block
     assert "show('anon')" in block
 
@@ -93,3 +104,4 @@ def test_pending_back_and_signup_clear_status_and_invalidate_inflight_refresh(
     signup_block = signup_m.group(0)
     assert "$('pending-status').textContent = ''" in signup_block
     assert "pendingRefreshGen += 1" in signup_block
+    assert "$('pending-refresh').disabled = false" in signup_block
