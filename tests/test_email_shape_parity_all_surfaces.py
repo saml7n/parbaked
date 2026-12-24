@@ -52,6 +52,7 @@ import re
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from fastapi import FastAPI
@@ -683,7 +684,9 @@ def test_cli_email_test_rejects_malformed_email_shape(
     guard fired after key resolution the error would be the ``no API
     key`` message instead, so its absence pins the guard's position.
     """
-    result = runner.invoke(cli_app, ["email", "test", payload, *mode_tail])
+    with patch("parbaked.cli.email.post_json") as mock_post:
+        result = runner.invoke(cli_app, ["email", "test", payload, *mode_tail])
+    mock_post.assert_not_called()
     assert result.exit_code == 1, (payload, mode_tail, result.output)
     combined = _strip_ansi(result.output + (result.stderr or ""))
     assert f"invalid email format: {payload!r}" in combined, (payload, combined)
@@ -699,7 +702,9 @@ def test_cli_email_test_surrogate_recipient_no_traceback(
     ``UnicodeEncodeError`` traceback the unguarded console echo / JSON
     encode raised pre-fix.
     """
-    result = runner.invoke(cli_app, ["email", "test", _SURROGATE_EMAIL, *mode_tail])
+    with patch("parbaked.cli.email.post_json") as mock_post:
+        result = runner.invoke(cli_app, ["email", "test", _SURROGATE_EMAIL, *mode_tail])
+    mock_post.assert_not_called()
     assert result.exit_code == 1, (mode_tail, result.output)
     # CliRunner records an uncaught exception on ``result.exception``;
     # a clean rejection exits via typer.Exit → SystemExit only.
@@ -787,9 +792,11 @@ def test_cli_from_option_rejects_malformed_sender(
     """Both email verbs reject a malformed ``--from`` with the
     canonical message, in both modes, before persisting or sending
     anything."""
-    result = runner.invoke(
-        cli_app, [*argv_head, "--from", "not-a-sender", *mode_tail]
-    )
+    with patch("parbaked.cli.email.post_json") as mock_post:
+        result = runner.invoke(
+            cli_app, [*argv_head, "--from", "not-a-sender", *mode_tail]
+        )
+    mock_post.assert_not_called()
     assert result.exit_code == 1, (argv_head, mode_tail, result.output)
     combined = _strip_ansi(result.output + (result.stderr or ""))
     assert "invalid email format: 'not-a-sender'" in combined, combined
@@ -815,9 +822,11 @@ def test_cli_from_option_surrogate_no_traceback_nothing_persisted(
     the diagnostic envelope — NOT the raw ``UnicodeEncodeError`` the
     unguarded ``_write_env`` → ``write_text`` raised pre-fix — and
     must persist nothing."""
-    result = runner.invoke(
-        cli_app, [*argv_head, "--from", _SURROGATE_EMAIL, *mode_tail]
-    )
+    with patch("parbaked.cli.email.post_json") as mock_post:
+        result = runner.invoke(
+            cli_app, [*argv_head, "--from", _SURROGATE_EMAIL, *mode_tail]
+        )
+    mock_post.assert_not_called()
     assert result.exit_code == 1, (argv_head, mode_tail, result.output)
     assert result.exception is None or isinstance(result.exception, SystemExit), (
         repr(result.exception)
@@ -1013,7 +1022,9 @@ def test_cli_from_option_rejects_display_name_form(
     from parbaked.auth._email_shape import DISPLAY_NAME_EMAIL_ERROR
 
     payload = "Spoof <attacker@evil.com>"
-    result = runner.invoke(cli_app, [*argv_head, "--from", payload, *mode_tail])
+    with patch("parbaked.cli.email.post_json") as mock_post:
+        result = runner.invoke(cli_app, [*argv_head, "--from", payload, *mode_tail])
+    mock_post.assert_not_called()
     assert result.exit_code == 1, (argv_head, mode_tail, result.output)
     combined = _strip_ansi(result.output + (result.stderr or ""))
     assert DISPLAY_NAME_EMAIL_ERROR in combined, combined
