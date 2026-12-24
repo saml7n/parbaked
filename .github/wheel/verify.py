@@ -77,6 +77,9 @@ def main():
         raise SystemExit("Imported version differs from the source distribution")
     if os.getenv("GITHUB_REF_TYPE") == "tag" and os.environ["GITHUB_REF_NAME"] != "v" + expected:
         raise SystemExit("Tag differs from wheel version")
+    stages = json.loads((Path(os.environ["RUNNER_TEMP"]) / "example-upgrade.json").read_text())
+    if stages != {"seed": "1.4.0", "upgrade": expected, "restart": expected}:
+        raise SystemExit("Missing example upgrade or restart evidence")
     results = Results()
     targets = [f"tests/test_{name}.py" for name in MODULES] + ["tests/test_wheel_surfaces.py"]
     code = pytest.main(["-q", "--tb=short", "--disable-warnings", *targets], plugins=[results])
@@ -90,7 +93,8 @@ def main():
             raise SystemExit("Duplicate test identifier")
         ids[node] = status
     data = {
-        "schema": 1,
+        "schema": 2,
+        "example_upgrade": stages,
         "repository": os.environ["GITHUB_REPOSITORY"],
         "run_id": os.environ["GITHUB_RUN_ID"],
         "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],

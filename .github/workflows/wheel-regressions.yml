@@ -46,6 +46,30 @@ jobs:
           [[ ${#wheels[@]} -eq 1 && -f "${wheels[0]}" ]]
           uv pip install --python "$RUNNER_TEMP/venv/bin/python" "${wheels[0]}[dev]" pyyaml
           uv pip check --python "$RUNNER_TEMP/venv/bin/python"
+      - name: Check out the v1.4.0 consumer baseline
+        uses: actions/checkout@v6
+        with:
+          ref: bfb7986dc9fd299250a05eadae54916b0b782d7e
+          path: baseline
+          persist-credentials: false
+      - name: Upgrade the per-user example and restart against the same SQLite database
+        run: |
+          set -euo pipefail
+          uv venv --python 3.12 "$RUNNER_TEMP/previous"
+          uv build --wheel baseline --out-dir "$RUNNER_TEMP/previous-dist"
+          # Constrain the old release to the compatible framework and protocol versions.
+          uv pip install --python "$RUNNER_TEMP/previous/bin/python" \
+            "$RUNNER_TEMP"/previous-dist/*.whl 'fastapi<0.137' 'mcp<2' httpx
+          cp -R baseline/examples/per_user_data "$RUNNER_TEMP/consumer"
+          cd "$RUNNER_TEMP/consumer"
+          export PARBAKED_VERBOSITY=quiet
+          script="$GITHUB_WORKSPACE/.github/wheel/upgrade.py"
+          python="$RUNNER_TEMP/venv/bin/python"
+          version=$("$python" -I -c 'import parbaked; print(parbaked.__version__)')
+          "$RUNNER_TEMP/previous/bin/python" -I "$script" seed 1.4.0
+          "$python" -I "$script" upgrade "$version"
+          "$python" -I "$script" restart "$version"
+          echo "Per-user example upgraded from 1.4.0 to $version and restarted" >> "$GITHUB_STEP_SUMMARY"
       - name: Verify the installed wheel and record test outcomes
         run: |
           set -euo pipefail
