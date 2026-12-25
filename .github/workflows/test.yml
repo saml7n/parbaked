@@ -104,6 +104,15 @@ jobs:
 
           base = os.environ["BASE_SHA"]
           head = os.environ["HEAD_SHA"]
+          is_merge = (
+              subprocess.call(
+                  ["git", "rev-parse", "--verify", "-q", "HEAD^2"],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              )
+              == 0
+          )
+          diff_range = "HEAD^1..HEAD" if is_merge else f"{base}...{head}"
           raw = subprocess.check_output(
               [
                   "git",
@@ -111,7 +120,7 @@ jobs:
                   "--name-only",
                   "-z",
                   "--diff-filter=ACMR",
-                  f"{base}...{head}",
+                  diff_range,
                   "--",
                   "*.py",
               ]
