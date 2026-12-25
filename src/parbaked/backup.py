@@ -241,7 +241,9 @@ def backup_schema_version(path: Path) -> int:
 
 
 def lock_path(db_path: Path) -> Path:
-    return db_path.with_name(db_path.name + LOCK_SUFFIX)
+    # Keyed on the real file so a symlinked path and its target share a lock.
+    real = db_path.resolve()
+    return real.with_name(real.name + LOCK_SUFFIX)
 
 
 def _try_lock(fh: IO[str]) -> bool:
@@ -283,12 +285,15 @@ class ServerLock:
     def __init__(self, db_path: Path) -> None:
         self.path = lock_path(db_path)
         self._fh: IO[str] | None = None
+        #: True when the lock file itself can't be created (e.g. read-only dir).
+        self.unavailable = False
 
     def acquire(self) -> bool:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fh = self.path.open("a+")
         except OSError:
+            self.unavailable = True
             return False
         if not _try_lock(fh):
             fh.close()
@@ -400,8 +405,8 @@ def restore_backup(
     # for the whole restore, so no server or second restore can start mid-way.
     lock = ServerLock(db_path)
     # A lock file that can't be created (read-only dir) can't be held by a
-    # server either, so only a lock another process holds refuses here.
-    if not lock.acquire() and server_running(db_path):
+    # server either; any other failure means another process holds it.
+    if not lock.acquire() and not lock.unavailable:
         raise BackupError(
             "A parbaked server is running against this database. Stop it "
             "(`parbaked dev` / the deployed app) before restoring."
@@ -446,14 +451,22 @@ def _restore_snapshot(
             f"Backup is at schema version {version} but this parbaked install only "
             f"knows up to version {latest_version}. Upgrade parbaked before restoring."
         )
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     if not db_path.exists():
-        # Nothing to preserve: move the snapshot into place (no second copy).
+        # Nothing to preserve but orphaned WAL/journal files, which SQLite
+        # would otherwise apply to the restored data: move them aside first.
+        orphans = pre_restore_dir / f"orphaned-{stamp}.db"
+        for suffix in ("-wal", "-shm", "-journal"):
+            side = db_path.with_name(db_path.name + suffix)
+            if side.exists():
+                pre_restore_dir.mkdir(parents=True, exist_ok=True)
+                shutil.move(side, orphans.with_name(orphans.name + suffix))
+        # Move the snapshot into place (no second copy).
         os.replace(snapshot, db_path)
         return _restore_result(backup_path, db_path, version, None)
     pre_restore: Path | None = None
     live_readable = True
     if db_path.exists():
-        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
         pre_restore = pre_restore_dir / f"pre-restore-{stamp}.db"
         try:
             create_backup(db_path, pre_restore)

@@ -786,3 +786,45 @@ def test_symlinked_corrupt_db_pre_restore_keeps_target_wal(tmp_path: Path) -> No
     assert pre.with_name(pre.name + "-wal").read_bytes() == b"target wal"
     assert _marker(real) == "from-backup"
     assert result["database"] == str(link)
+
+
+def test_restore_into_missing_db_moves_orphaned_journal_aside(tmp_path: Path) -> None:
+    db = tmp_path / "app.db"
+    (tmp_path / "app.db-journal").write_bytes(b"stale journal")
+    backup = _make_db(tmp_path / "backup.db", "from-backup")
+    restore_backup(backup, db, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path / "bk")
+    assert not (tmp_path / "app.db-journal").exists()
+    (kept,) = (tmp_path / "bk").glob("orphaned-*.db-journal")
+    assert kept.read_bytes() == b"stale journal"
+    assert _marker(db) == "from-backup"
+
+
+def test_restore_refuses_whenever_lock_is_held_elsewhere(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import parbaked.backup as backup_mod
+
+    db = _make_db(tmp_path / "app.db", "before")
+    backup = _make_db(tmp_path / "backup.db", "b")
+    # The holder releases between our failed acquire and any later probe.
+    monkeypatch.setattr(backup_mod.ServerLock, "acquire", lambda self: False)
+    monkeypatch.setattr(backup_mod, "server_running", lambda p: False)
+    with pytest.raises(BackupError, match="server is running"):
+        restore_backup(backup, db, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path)
+    assert _marker(db) == "before"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_symlink_and_target_share_server_lock(tmp_path: Path) -> None:
+    real = _make_db(tmp_path / "real.db")
+    link = tmp_path / "link.db"
+    link.symlink_to("real.db")  # relative symlink
+    lock = ServerLock(real)
+    assert lock.acquire()
+    try:
+        assert server_running(link)
+        backup = _make_db(tmp_path / "backup.db", "b")
+        with pytest.raises(BackupError, match="server is running"):
+            restore_backup(backup, link, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path)
+    finally:
+        lock.release()
