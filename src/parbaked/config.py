@@ -385,6 +385,43 @@ _SECURITY_TXT_EXPIRES_RE = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}"
     r"(?:\.[0-9]+)?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
 )
+_SECURITY_TXT_LANGTAG_RE = re.compile(
+    r"(?:[a-z]{2,3}(?:-[a-z]{3}){0,3}|[a-z]{4,8})(?:-[a-z]{4})?(?:-[a-z]{2}|-[0-9]{3})?"
+    r"(?P<variants>(?:-[a-z0-9]{5,8}|-[0-9][a-z0-9]{3})*)"
+    r"(?P<extensions>(?:-[0-9a-wy-z](?:-[a-z0-9]{2,8})+)*)"
+    r"(?:-x(?:-[a-z0-9]{1,8})+)?|x(?:-[a-z0-9]{1,8})+",
+    re.ASCII,
+)
+_GRANDFATHERED_LANGUAGE_TAGS = frozenset(
+    {
+        "art-lojban",
+        "cel-gaulish",
+        "en-gb-oed",
+        "i-ami",
+        "i-bnn",
+        "i-default",
+        "i-enochian",
+        "i-hak",
+        "i-klingon",
+        "i-lux",
+        "i-mingo",
+        "i-navajo",
+        "i-pwn",
+        "i-tao",
+        "i-tay",
+        "i-tsu",
+        "no-bok",
+        "no-nyn",
+        "sgn-be-fr",
+        "sgn-be-nl",
+        "sgn-ch-de",
+        "zh-guoyu",
+        "zh-hakka",
+        "zh-min",
+        "zh-min-nan",
+        "zh-xiang",
+    }
+)
 
 _RATELIMIT_RE = re.compile(r"^\d+/(second|seconds|minute|minutes|hour|hours|day|days)$")
 """Strict slowapi ``<count>/<period>`` shape (#622).
@@ -409,6 +446,20 @@ def _parse_security_txt_uri(value: str) -> SplitResult:
             raise ValueError
         _ = uri.port
     return uri
+
+
+def _is_language_tag(value: str) -> bool:
+    if not value.isascii():
+        return False
+    tag = value.lower()
+    if tag in _GRANDFATHERED_LANGUAGE_TAGS:
+        return True
+    match = _SECURITY_TXT_LANGTAG_RE.fullmatch(tag)
+    if match is None:
+        return False
+    variants = (match["variants"] or "").split("-")[1:]
+    extensions = [part for part in (match["extensions"] or "").split("-") if len(part) == 1]
+    return len(variants) == len(set(variants)) and len(extensions) == len(set(extensions))
 
 
 class ParbakedConfig(BaseSettings):
@@ -554,6 +605,8 @@ class ParbakedConfig(BaseSettings):
             raise ValueError("security.txt Contact must be a valid URI with a scheme") from None
         if uri.scheme == "http":
             raise ValueError("security.txt Contact web URIs must use HTTPS")
+        if uri.scheme not in {"https", "mailto", "tel"}:
+            raise ValueError("security.txt Contact scheme must be HTTPS, mailto, or tel")
         try:
             if not _SECURITY_TXT_EXPIRES_RE.fullmatch(expires):
                 raise ValueError
@@ -570,6 +623,13 @@ class ParbakedConfig(BaseSettings):
                         raise ValueError
                 except ValueError:
                     raise ValueError(f"security.txt {field} must be a valid HTTPS URI") from None
+        languages = fields["Preferred-Languages"]
+        if languages and not all(
+            _is_language_tag(tag.strip(" \t")) for tag in languages.split(",")
+        ):
+            raise ValueError(
+                "security.txt Preferred-Languages must be comma-separated language tags"
+            )
         return "".join(f"{field}: {value}\n" for field, value in fields.items() if value).encode()
 
     # ---- Auth secrets ---------------------------------------------------

@@ -108,6 +108,42 @@ def test_security_txt_rejects_http_contact(tmp_path: Path) -> None:
         _client(tmp_path, config)
 
 
+def test_security_txt_rejects_ftp_contact(tmp_path: Path) -> None:
+    config = ParbakedConfig(
+        security_txt_contact="ftp://example.com/security", security_txt_expires=EXPIRES
+    )
+    with pytest.raises(ValueError, match="Contact scheme must be HTTPS, mailto, or tel"):
+        _client(tmp_path, config)
+
+
+@pytest.mark.parametrize(
+    "languages", ["en fr", "en,,fr", "en,", "en_US", "en-x", "en-u-ca-u-nu", "sl-rozaj-rozaj"]
+)
+def test_security_txt_rejects_invalid_preferred_languages(tmp_path: Path, languages: str) -> None:
+    config = ParbakedConfig(
+        security_txt_contact=CONTACT,
+        security_txt_expires=EXPIRES,
+        security_txt_preferred_languages=languages,
+    )
+    with pytest.raises(
+        ValueError, match="Preferred-Languages must be comma-separated language tags"
+    ):
+        _client(tmp_path, config)
+
+
+@pytest.mark.parametrize("languages", ["en, fr-CA", "en-US, zh-Hans, i-klingon, x-private"])
+def test_security_txt_renders_preferred_language_tags(tmp_path: Path, languages: str) -> None:
+    config = ParbakedConfig(
+        security_txt_contact="tel:+1-202-555-0100",
+        security_txt_expires=EXPIRES,
+        security_txt_preferred_languages=languages,
+    )
+    with _client(tmp_path, config) as client:
+        response = client.get(SECURITY_TXT_PATH)
+        assert response.status_code == 200
+        assert f"Preferred-Languages: {languages}" in response.text.splitlines()
+
+
 @pytest.mark.parametrize(
     "expires",
     ["tomorrow", "2035-01-01T00:00:00", "2035-02-30T00:00:00Z", "2035-01-01T00:00:00+01:60"],
@@ -268,18 +304,24 @@ def test_consumer_route_takes_precedence_without_startup_collision(
         assert client.head(SECURITY_TXT_PATH).status_code == 405
 
 
-@pytest.mark.parametrize("owner", [None, "route", "frontend"])
+@pytest.mark.parametrize("owner", [None, "unrelated_route", "route", "frontend"])
 def test_mcp_dev_checks_active_disclosure_before_spawn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: str | None
 ) -> None:
     toml = f'security_txt_contact = "{CONTACT}"\nsecurity_txt_expires = "tomorrow"\n'
-    if owner == "route":
-        routes = tmp_path / "routes"
-        routes.mkdir()
-        (routes / "index.py").write_text(
+    if owner in {"route", "unrelated_route"}:
+        project_site = tmp_path / "project-site"
+        project_site.mkdir()
+        (project_site / "synthetic_disclosure_dependency.py").write_text(
+            'DISCLOSURE = "app disclosure"\n', encoding="utf-8"
+        )
+        route_file = tmp_path / "routes" / ("index.py" if owner == "route" else "api.py")
+        route_file.parent.mkdir()
+        route_file.write_text(
             "from fastapi import APIRouter\n"
+            "from synthetic_disclosure_dependency import DISCLOSURE\n"
             "router = APIRouter()\n"
-            f"router.add_api_route({SECURITY_TXT_PATH!r}, lambda: 'app disclosure')\n",
+            f"router.add_api_route({SECURITY_TXT_PATH!r}, lambda: DISCLOSURE)\n",
             encoding="utf-8",
         )
     elif owner == "frontend":
@@ -301,10 +343,16 @@ def test_mcp_dev_checks_active_disclosure_before_spawn(
     monkeypatch.setattr(mcp, "_port_in_use", lambda _port: False)
     monkeypatch.setattr(mcp.subprocess, "Popen", popen)
     result = mcp.tool_dev()
-    if owner is None:
+    if owner in {None, "unrelated_route"}:
         assert result["ok"] is False
         assert "Expires must be an RFC 3339 timestamp with timezone" in result["error"]
         assert not launches
     else:
         assert result["ok"] is True, result
         assert len(launches) == 1
+    if owner == "route":
+        monkeypatch.syspath_prepend(str(project_site))
+        with _client(tmp_path) as client:
+            disclosure = client.get(SECURITY_TXT_PATH)
+            assert disclosure.status_code == 200
+            assert disclosure.json() == "app disclosure"

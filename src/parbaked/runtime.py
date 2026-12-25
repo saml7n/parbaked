@@ -1277,18 +1277,14 @@ def _validate_security_txt_preflight(config: ParbakedConfig) -> None:
     try:
         config._render_security_txt()
     except ValueError as exc:
-        app = FastAPI()
-        project_root = Path.cwd()
-        added = ensure_project_root_importable(project_root)
-        try:
-            _discover_routes(app, Path(config.routes_dir))
-        except RuntimeError as route_error:
-            raise ParbakedConfigError(str(route_error)) from route_error
-        finally:
-            if added:
-                sys.path.remove(str(project_root.resolve()))
-        if _has_security_txt_route(app):
-            return
+        routes_dir = Path(config.routes_dir)
+        # Only the project interpreter can resolve a possible consumer route safely.
+        for route_file in routes_dir.rglob("*.py"):
+            if route_file.name.startswith("_"):
+                continue
+            prefix = _path_to_prefix(route_file.relative_to(routes_dir))
+            if prefix == _SECURITY_TXT_PATH or _SECURITY_TXT_PATH.startswith(prefix + "/"):
+                return
         if _lookup_security_txt_file(_build_frontend(config)) is not None:
             return
         raise ParbakedConfigError(str(exc)) from exc

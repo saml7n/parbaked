@@ -19,11 +19,12 @@ bots that scan for it) have a documented contribution stance.
 
 Consumer apps do not serve that mirror. To enable an app-owned
 `/.well-known/security.txt` fallback, set both `PARBAKED_SECURITY_TXT_CONTACT`
-(a public contact URI such as `mailto:security@example.com`) and
+(an `https:`, `mailto:`, or `tel:` URI) and
 `PARBAKED_SECURITY_TXT_EXPIRES` (an RFC 3339 timestamp). Optional settings are
 `PARBAKED_SECURITY_TXT_POLICY`, `PARBAKED_SECURITY_TXT_CANONICAL` (the URL of
-your app's file), and `PARBAKED_SECURITY_TXT_PREFERRED_LANGUAGES` (defaults
-to `en`; set it to an empty string to omit). The corresponding lowercase
+your app's file), and `PARBAKED_SECURITY_TXT_PREFERRED_LANGUAGES` (comma-separated
+language tags such as `en, fr-CA`; defaults to `en`, or set it to an empty string
+to omit). The corresponding lowercase
 keys also work in `parbaked.toml`. An app's own route or frontend file at
 that path takes precedence.
 
