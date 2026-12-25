@@ -27,3 +27,14 @@ def up(conn: Connection) -> None:
             "WHERE password_changed_at = '1970-01-01 00:00:00'"
         )
     )
+    # SQLite ADD COLUMN needs a constant default on existing tables.
+    conn.execute(
+        text(
+            "CREATE TRIGGER IF NOT EXISTS users_password_changed_at_default "
+            "AFTER INSERT ON users FOR EACH ROW "
+            "WHEN NEW.password_changed_at = '1970-01-01 00:00:00' "
+            "BEGIN "
+            "UPDATE users SET password_changed_at = CURRENT_TIMESTAMP WHERE id = NEW.id; "
+            "END"
+        )
+    )

@@ -7,9 +7,11 @@ from io import StringIO
 from uuid import UUID
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
-from sqlalchemy import text
+from pydantic import ValidationError
+from sqlalchemy import event, text
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, create_engine
 from typer.testing import CliRunner
@@ -152,6 +154,63 @@ def test_lockout_is_per_account_opaque_and_does_not_extend(app_setup, member, mo
     assert _lock_state(pb, member) == (0, None)
 
 
+@pytest.mark.parametrize("threshold", [0, 1])
+def test_failed_login_works_without_sqlite_update_returning(app_setup, member, threshold):
+    client, pb, mail = app_setup
+    pb.config.login_failure_threshold = threshold
+
+    @event.listens_for(pb.engine, "before_cursor_execute")
+    def reject_update_returning(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith("UPDATE"):
+            assert "RETURNING" not in statement.upper()
+
+    failed = _login(client, "Incorrect-Password-2")
+    assert (failed.status_code, failed.json()) == (401, INVALID)
+    attempts, deadline = _lock_state(pb, member)
+    assert attempts == 1
+    assert (deadline is not None) == bool(threshold)
+    assert len(mail.sent) == threshold
+
+
+@pytest.mark.parametrize("path", ["/auth/login", "/auth/login/"])
+def test_login_failure_runs_custom_http_exception_handler(app_setup, member, path):
+    client, pb, mail = app_setup
+    pb.config.login_failure_threshold = 1
+    seen = []
+
+    @client.app.exception_handler(HTTPException)
+    async def custom_handler(request: Request, exc: HTTPException):
+        seen.append((request.url.path, exc.detail, len(mail.sent)))
+        return JSONResponse({"custom_detail": exc.detail}, status_code=exc.status_code)
+
+    failed = client.post(path, json={"email": EMAIL, "password": "Incorrect-Password-2"})
+    assert (failed.status_code, failed.json()) == (401, {"custom_detail": "Invalid credentials"})
+    assert seen == [(path, "Invalid credentials", 0)]
+    assert len(mail.sent) == 1
+
+
+def test_lockout_duration_has_a_safe_upper_bound():
+    assert ParbakedConfig(
+        login_lockout_duration_minutes=525_600
+    ).login_lockout_duration_minutes == (525_600)
+    with pytest.raises(ValidationError, match="login_lockout_duration_minutes"):
+        ParbakedConfig(login_lockout_duration_minutes=10**18)
+
+
+def test_disabled_lockout_does_not_compute_a_deadline(app_setup, member, monkeypatch):
+    client, pb, mail = app_setup
+    pb.config.login_failure_threshold = 0
+
+    def unexpected_timedelta(*args, **kwargs):
+        pytest.fail("Lockout is disabled, so no deadline should be computed")
+
+    monkeypatch.setattr(service, "timedelta", unexpected_timedelta)
+    failed = _login(client, "Incorrect-Password-2")
+    assert (failed.status_code, failed.json()) == (401, INVALID)
+    assert _lock_state(pb, member) == (1, None)
+    assert mail.sent == []
+
+
 def test_unverified_member_locks_without_email(app_setup, member):
     client, pb, mail = app_setup
     with Session(pb.engine) as session:
@@ -257,6 +316,24 @@ def test_password_reset_revokes_old_generation_in_same_second(app_setup, member,
     assert _me(client, fresh).status_code == 200
 
 
+def test_password_reset_unlocks_account(app_setup, member):
+    client, pb, _ = app_setup
+    for _ in range(2):
+        assert _login(client, "Incorrect-Password-2").status_code == 401
+    assert _login(client).status_code == 401
+    with Session(pb.engine) as session:
+        user = session.get(User, member)
+        reset = create_password_reset_token(member, user.password_hash, pb.config)
+
+    new_password = "Sunlit-Thistle-79"
+    response = client.post(
+        f"/auth/reset/{reset}", data={"password": new_password, "confirm": new_password}
+    )
+    assert response.status_code == 200
+    assert _lock_state(pb, member) == (0, None)
+    assert _login(client, new_password).status_code == 200
+
+
 @pytest.mark.parametrize("as_json", [False, True])
 def test_operator_revokes_sessions_without_changing_password(app_setup, member, as_json):
     client, pb, _ = app_setup
@@ -300,3 +377,22 @@ def test_migration_013_enforces_not_null_and_backfills(tmp_path):
         with pytest.raises(IntegrityError):
             conn.execute(text("UPDATE users SET password_changed_at = NULL WHERE id = 1"))
     assert apply_migrations(engine).applied == 0
+
+
+def test_upgraded_database_stamps_raw_inserts(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'upgraded.db'}")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE users (id INTEGER PRIMARY KEY, created_at DATETIME)"))
+        up(conn)
+        before = conn.execute(text("SELECT CURRENT_TIMESTAMP")).scalar_one()
+        conn.execute(text("INSERT INTO users (id) VALUES (1)"))
+        conn.execute(
+            text("INSERT INTO users (id, password_changed_at) VALUES (2, '2024-03-12 04:00:00')")
+        )
+        timestamps = conn.execute(
+            text("SELECT password_changed_at, CURRENT_TIMESTAMP FROM users ORDER BY id")
+        ).all()
+        assert before <= timestamps[0][0] <= timestamps[0][1]
+        assert timestamps[1][0] == "2024-03-12 04:00:00"
+        with pytest.raises(IntegrityError):
+            conn.execute(text("INSERT INTO users (id, password_changed_at) VALUES (3, NULL)"))

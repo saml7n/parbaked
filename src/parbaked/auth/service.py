@@ -919,22 +919,22 @@ def authenticate_user(
     if not password_ok:
         attempts = User.failed_login_attempts + 1
         threshold = config.login_failure_threshold
-        deadline = now + timedelta(minutes=config.login_lockout_duration_minutes)
-        locked_until = (
-            case((attempts >= threshold, literal(deadline, type_=DateTime())))
-            if threshold
-            else None
+        locked_until = None
+        if threshold > 0:
+            deadline = now + timedelta(minutes=config.login_lockout_duration_minutes)
+            locked_until = case((attempts >= threshold, literal(deadline, type_=DateTime())))
+        failed = session.exec(
+            eligible.values(failed_login_attempts=attempts, locked_until=locked_until)
         )
-        count = session.exec(
-            eligible.values(failed_login_attempts=attempts, locked_until=locked_until).returning(
-                User.failed_login_attempts
-            )
-        ).scalar_one_or_none()
+        locked_now = (
+            threshold > 0
+            and failed.rowcount == 1
+            and session.exec(select(User.failed_login_attempts).where(User.id == user.id)).one()
+            >= threshold
+        )
         session.commit()
         if (
-            threshold
-            and count is not None
-            and count >= threshold
+            locked_now
             and user.email_verified_at is not None
             and config.email_enabled
             and email_transport is not None
@@ -1105,6 +1105,8 @@ def complete_password_reset(
 
     user.password_hash = hash_password(password)
     user.magic_link_nonce = ""
+    user.failed_login_attempts = 0
+    user.locked_until = None
     # Forgot-password is the canonical "I think my account is compromised"
     # signal. Revoke every existing session at the same time we rotate
     # the password (#37) so the attacker holding a stolen JWT is kicked.

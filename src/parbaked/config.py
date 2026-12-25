@@ -549,7 +549,7 @@ class ParbakedConfig(BaseSettings):
     magic_link_expiry_minutes: int = Field(default=15, ge=1, le=1440)
     invite_token_expiry_hours: int = Field(default=168, ge=1, le=720)
     login_failure_threshold: int = Field(default=5, ge=0, description="0 disables new lockouts.")
-    login_lockout_duration_minutes: int = Field(default=15, ge=1)
+    login_lockout_duration_minutes: int = Field(default=15, ge=1, le=525_600)
     email_subject_magic_link: str | None = Field(
         default=None, description="Override the magic-link login email subject."
     )
