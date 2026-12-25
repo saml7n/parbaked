@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from datetime import date, timedelta
 from io import StringIO
 from pathlib import Path
@@ -270,9 +271,12 @@ def test_create_app_holds_lock_and_takes_scheduled_backup(tmp_path: Path) -> Non
     app = create_app(config_path=tmp_path / "parbaked.toml")
     try:
         assert server_running(db)
-        sched = app.state.parbaked_backup_scheduler
-        sched.stop()
-        sched.tick()
+        assert app.state.parbaked_backup_scheduler is not None
+        # The scheduler's own boot tick writes the snapshot; nothing here calls tick().
+        deadline = time.monotonic() + 10
+        while not list_backups(tmp_path / ".parbaked" / "backups"):
+            assert time.monotonic() < deadline, "boot-time backup never ran"
+            time.sleep(0.05)
         assert len(list_backups(tmp_path / ".parbaked" / "backups")) == 1
     finally:
         with TestClient(app):
@@ -694,3 +698,91 @@ def test_subdaily_scheduler_refreshes_todays_snapshot(tmp_path: Path) -> None:
         conn.execute("UPDATE marker SET v = 'third'")
     assert daily.tick() is None
     assert _marker(list_backups(tmp_path / "bk2")[0].path) == "second"
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+def test_create_backup_refuses_live_sidecar_out(tmp_path: Path, suffix: str) -> None:
+    db = _make_db(tmp_path / "app.db")
+    with pytest.raises(BackupError, match="must differ"):
+        create_backup(db, tmp_path / f"app.db{suffix}")
+
+
+def test_restore_into_missing_db_moves_snapshot(tmp_path: Path) -> None:
+    db = tmp_path / "new" / "app.db"
+    backup = _make_db(tmp_path / "backup.db", "from-backup")
+    result = restore_backup(
+        backup, db, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path / "bk"
+    )
+    assert _marker(db) == "from-backup"
+    assert result["pre_restore_backup"] is None
+    assert [p.name for p in db.parent.iterdir()] == ["app.db"]
+
+
+def test_restore_holds_server_lock_throughout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import parbaked.backup as backup_mod
+
+    db = _make_db(tmp_path / "app.db", "before")
+    backup = _make_db(tmp_path / "backup.db", "b")
+    seen: list[bool] = []
+    real = backup_mod._restore_snapshot
+
+    def spy(*args, **kwargs):
+        seen.append(server_running(db))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(backup_mod, "_restore_snapshot", spy)
+    restore_backup(backup, db, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path / "bk")
+    assert seen == [True]
+    assert not server_running(db)
+
+
+def test_partial_sidecar_move_failure_restores_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import parbaked.backup as backup_mod
+
+    db = tmp_path / "app.db"
+    db.write_bytes(b"SQLite format 3\x00" + b"\xff" * 4000)
+    (tmp_path / "app.db-wal").write_bytes(b"wal")
+    (tmp_path / "app.db-shm").write_bytes(b"shm")
+    backup = _make_db(tmp_path / "backup.db", "from-backup")
+    real_replace = os.replace
+
+    def failing_replace(src, dst):
+        if Path(src).name == "app.db-shm":
+            raise OSError("rename failed")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(backup_mod.os, "replace", failing_replace)
+    with pytest.raises(OSError, match="rename failed"):
+        restore_backup(backup, db, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path / "bk")
+    assert (tmp_path / "app.db-wal").read_bytes() == b"wal"
+    assert (tmp_path / "app.db-shm").exists()
+    assert not [p for p in tmp_path.iterdir() if ".restore-" in p.name]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_symlinked_corrupt_db_pre_restore_keeps_target_wal(tmp_path: Path) -> None:
+    volume = tmp_path / "volume"
+    volume.mkdir()
+    real = volume / "app.db"
+    real.write_bytes(b"SQLite format 3\x00" + b"\xff" * 4000)
+    (volume / "app.db-wal").write_bytes(b"target wal")
+    link_dir = tmp_path / "links"
+    link_dir.mkdir()
+    link = link_dir / "app.db"
+    link.symlink_to(real)
+    backup = _make_db(tmp_path / "backup.db", "from-backup")
+    link_dir.chmod(0o555)  # staging must happen beside the target, not the link
+    try:
+        result = restore_backup(
+            backup, link, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path / "bk"
+        )
+    finally:
+        link_dir.chmod(0o755)
+    pre = Path(result["pre_restore_backup"])
+    assert pre.with_name(pre.name + "-wal").read_bytes() == b"target wal"
+    assert _marker(real) == "from-backup"
+    assert result["database"] == str(link)

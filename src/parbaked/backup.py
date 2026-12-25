@@ -94,8 +94,10 @@ def create_backup(db_path: Path, out_path: Path) -> BackupInfo:
         raise BackupError(f"Database file not found: {db_path}")
     if out_path.exists() and out_path.is_dir():
         raise BackupError(f"Backup output path is a directory: {out_path}")
-    if out_path.resolve() == db_path.resolve():
-        raise BackupError("Backup output path must differ from the live database.")
+    live = db_path.resolve()
+    reserved = {live} | {live.with_name(live.name + s) for s in ("-wal", "-shm", "-journal")}
+    if out_path.resolve() in reserved:
+        raise BackupError("Backup output path must differ from the live database and its files.")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_name(f".{out_path.name}.tmp-{os.getpid()}")
     with contextlib.suppress(FileNotFoundError):
@@ -358,15 +360,15 @@ def _replace_db_file(backup_path: Path, db_path: Path) -> None:
         create_backup(backup_path, tmp)
         # Set the old WAL/journal aside rather than deleting them, so a failed
         # swap can put them back without losing committed transactions.
-        for side in sides:
-            if side.exists():
-                aside = side.with_name(f".{side.name}.restore-{os.getpid()}")
-                os.replace(side, aside)
-                moved.append((side, aside))
         try:
+            for side in sides:
+                if side.exists():
+                    aside = side.with_name(f".{side.name}.restore-{os.getpid()}")
+                    os.replace(side, aside)
+                    moved.append((side, aside))
             os.replace(tmp, db_path)
         except OSError:
-            for side, aside in moved:
+            for side, aside in reversed(moved):
                 os.replace(aside, side)
             moved.clear()
             raise
@@ -394,22 +396,37 @@ def restore_backup(
     if backup_path.resolve() == db_path.resolve():
         raise BackupError("Backup path is the live database; choose a backup file.")
     backup_schema_version(backup_path)  # clear errors for the operator's file
+    # Hold the server lock (keyed on the configured path, like the server)
+    # for the whole restore, so no server or second restore can start mid-way.
+    lock = ServerLock(db_path)
+    # A lock file that can't be created (read-only dir) can't be held by a
+    # server either, so only a lock another process holds refuses here.
+    if not lock.acquire() and server_running(db_path):
+        raise BackupError(
+            "A parbaked server is running against this database. Stop it "
+            "(`parbaked dev` / the deployed app) before restoring."
+        )
+    # Work on the real file, not a symlink to it.
+    target = db_path.resolve()
     # Validate and restore from a private snapshot, so a backup file replaced
     # after validation can never be what lands in the live database.
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    snapshot = db_path.parent / f".{db_path.name}.incoming-{os.getpid()}"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    snapshot = target.parent / f".{target.name}.incoming-{os.getpid()}"
     try:
         create_backup(backup_path, snapshot)
-        return _restore_snapshot(
+        result = _restore_snapshot(
             snapshot,
             backup_path,
-            db_path,
+            target,
             latest_version=latest_version,
             pre_restore_dir=pre_restore_dir,
         )
+        result["database"] = str(db_path)
+        return result
     finally:
         with contextlib.suppress(FileNotFoundError):
             snapshot.unlink()
+        lock.release()
 
 
 def _restore_snapshot(
@@ -429,11 +446,10 @@ def _restore_snapshot(
             f"Backup is at schema version {version} but this parbaked install only "
             f"knows up to version {latest_version}. Upgrade parbaked before restoring."
         )
-    if server_running(db_path):
-        raise BackupError(
-            "A parbaked server is running against this database. Stop it "
-            "(`parbaked dev` / the deployed app) before restoring."
-        )
+    if not db_path.exists():
+        # Nothing to preserve: move the snapshot into place (no second copy).
+        os.replace(snapshot, db_path)
+        return _restore_result(backup_path, db_path, version, None)
     pre_restore: Path | None = None
     live_readable = True
     if db_path.exists():
