@@ -244,6 +244,7 @@ from parbaked.mcp.tools.add_route import (  # noqa: E402
 from parbaked.mcp.tools.admin import tool_admin_signin  # noqa: E402
 from parbaked.mcp.tools.deploy import tool_deploy, tool_deploy_status  # noqa: E402
 from parbaked.mcp.tools.dev import tool_dev  # noqa: E402
+from parbaked.mcp.tools.doctor import tool_doctor  # noqa: E402, F401
 from parbaked.mcp.tools.jobs import (  # noqa: E402
     _VALID_JOBS_LIST_STATUSES,  # noqa: F401
     tool_jobs_cancel,
@@ -334,6 +335,12 @@ TOOLS: dict[str, tuple[str, Callable[..., dict[str, Any]]]] = {
         "status, migration version, and the NAMES of secrets in "
         ".parbaked.json (never values). Mirrors `parbaked status` (#279).",
         tool_status,
+    ),
+    "doctor": (
+        "Run preflight health checks — SQLite integrity, model-vs-DB "
+        "schema drift, disk headroom, secrets, pending migrations, "
+        "email config, and Fly readiness. Mirrors `parbaked doctor --json` (#1026).",
+        tool_doctor,
     ),
     "users_list": ("Every parbaked user as structured JSON", tool_users_list),
     "users_show": (
