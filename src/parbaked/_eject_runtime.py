@@ -253,7 +253,8 @@ def _resolve_user(
             or (api_key.expires_at is not None and _as_utc(api_key.expires_at) <= now)
         ):
             raise _unauthenticated()
-        user = _find_user_by_id(session, api_key.user_id)
+        user_id = api_key.user_id
+        user = _find_user_by_id(session, user_id)
         if user is None or user.password_hash == _ERASED_HASH:
             raise _unauthenticated()
         if user.revoked_at is not None and _as_utc(api_key.created_at) <= _as_utc(user.revoked_at):
@@ -273,10 +274,13 @@ def _resolve_user(
         ):
             stamped = max(now, _as_utc(api_key.created_at))
             session.exec(
-                update(ApiKey).where(ApiKey.key_hash == digest).values(last_used_at=stamped)
+                update(ApiKey)
+                .where(ApiKey.key_hash == digest)
+                .values(last_used_at=stamped)
+                .execution_options(synchronize_session=False)
             )
             session.commit()
-            user = _find_user_by_id(session, api_key.user_id)
+            user = _find_user_by_id(session, user_id)
             if user is None:
                 raise _unauthenticated()
         return user

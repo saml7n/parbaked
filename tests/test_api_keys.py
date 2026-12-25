@@ -814,3 +814,98 @@ def test_review_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monkey
     )
     assert r_pad_admin.status_code == 201
     assert r_pad_admin.json()["api_key"]["name"] == "a" * 100
+
+
+def test_standalone_eject_csv_restore_first_api_key_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """First X-API-Key request after unchanged CSV restore must return 200, not 500."""
+    import csv
+    import os
+    import sqlite3
+
+    from parbaked.eject import eject
+
+    project = tmp_path / "proj"
+    routes_dir = project / "routes"
+    routes_dir.mkdir(parents=True)
+    (project / "parbaked.toml").write_text('app_name = "api-key-restore"\n', encoding="utf-8")
+    (routes_dir / "scoped.py").write_text(
+        "from fastapi import APIRouter, Depends\n"
+        "from parbaked import require_scopes\n"
+        "router = APIRouter()\n"
+        "@router.get('/')\n"
+        "def read_items(user=Depends(require_scopes('read:items'))):\n"
+        "    return {'email': user.email}\n"
+        "@router.get('/write')\n"
+        "def write_items(user=Depends(require_scopes('write:items'))):\n"
+        "    return {'email': user.email}\n",
+        encoding="utf-8",
+    )
+
+    db_path = project / "source.db"
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{db_path}")
+
+    app = FastAPI()
+    cfg = ParbakedConfig(
+        app_name="api-key-restore",
+        app_url="http://testserver",
+        database_url=f"sqlite:///{db_path}",
+    )
+    pb = Parbaked(app, config=cfg)
+    with Session(pb.engine) as session:
+        user = _make_user(session, "restored-key@example.com")
+        _, raw_key = create_api_key(
+            session, user, name="restored-script", scopes=["read:items"], config=cfg
+        )
+    pb.engine.dispose()
+
+    out = eject(project / "export", standalone=True)
+    runtime_db = out / "runtime.db"
+    with sqlite3.connect(runtime_db) as conn:
+        conn.executescript((out / "schema.sqlite.sql").read_text(encoding="utf-8"))
+        for table in ("users", "_parbaked_api_keys"):
+            with (out / "data" / f"{table}.csv").open(newline="", encoding="utf-8") as handle:
+                for row in csv.DictReader(handle):
+                    assert "-" in row["id"]
+                    values = [None if value == r"\N" else value for value in row.values()]
+                    placeholders = ", ".join("?" for _ in row)
+                    conn.execute(
+                        f"INSERT INTO {table} ({', '.join(row)}) VALUES ({placeholders})",
+                        values,
+                    )
+
+    runtime_check = f"""\
+from fastapi.testclient import TestClient
+from main import app
+with TestClient(app) as client:
+    first = client.get("/scoped/", headers={{"X-API-Key": {raw_key!r}}})
+    assert first.status_code == 200, first.text
+    assert first.json() == {{"email": "restored-key@example.com"}}
+    second = client.get("/scoped/", headers={{"X-API-Key": {raw_key!r}}})
+    assert second.status_code == 200, second.text
+    assert second.json() == {{"email": "restored-key@example.com"}}
+    denied = client.get("/scoped/write", headers={{"X-API-Key": {raw_key!r}}})
+    assert denied.status_code == 403, denied.text
+"""
+    env = {
+        **os.environ,
+        "PYTHONPATH": "",
+        "DATABASE_URL": "sqlite:///./runtime.db",
+        "ADMIN_PASSWORD": "test-admin-only",
+        "JWT_SECRET": "test-secret-only-at-least-32-bytes",
+        "ENV": "production",
+    }
+    proc = subprocess.run(
+        [sys.executable, "-c", runtime_check],
+        cwd=out,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    with sqlite3.connect(runtime_db) as conn:
+        last_used = conn.execute("SELECT last_used_at FROM _parbaked_api_keys").fetchone()
+        assert last_used is not None and last_used[0] is not None
