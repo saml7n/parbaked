@@ -465,6 +465,14 @@ def _persist_generated_secrets(pj: Path, stored: dict, freshly_generated: dict[s
         )
 
 
+def _abort_secrets_import(rc: int, source: str) -> None:
+    error(
+        f"fly secrets import {source} failed (exit code {rc}). "
+        "Deployment stopped. Fix the secret import error, then rerun `parbaked init`."
+    )
+    raise typer.Exit(code=130 if rc == 130 else 1)
+
+
 def _step_push_secrets(app_name: str) -> None:
     """Push the parbaked secrets to fly so the prod-safety check passes.
 
@@ -475,8 +483,8 @@ def _step_push_secrets(app_name: str) -> None:
 
     Sources, in priority order:
 
-    1. ``.env`` at project root — if present, ``fly secrets import``-ed
-       verbatim. Common case is a partial ``.env`` (e.g. just
+    1. ``.env`` at project root — if it contains assignments,
+       ``fly secrets import``-ed verbatim. Common case is a partial ``.env`` (e.g. just
        ``PARBAKED_ADMIN_EMAIL``) copied from ``.env.example``.
     2. **Top-up** for any parbaked-required key the ``.env`` didn't
        provide: pull from ``.parbaked.json`` (auto-generated dev
@@ -484,7 +492,7 @@ def _step_push_secrets(app_name: str) -> None:
        otherwise generate a fresh ``token_urlsafe(32)``. The top-up is
        pushed in a separate ``fly secrets import`` call via stdin (#135),
        NOT merged into the user's ``.env`` on disk.
-    3. If no ``.env`` at all, source the full required set from
+    3. If ``.env`` is absent or contains no assignments, source the full required set from
        ``.parbaked.json`` / freshly-generated values.
 
     Without step 2, a ``.env`` containing only ``PARBAKED_ADMIN_EMAIL``
@@ -510,14 +518,9 @@ def _step_push_secrets(app_name: str) -> None:
     required_env_names = {f"PARBAKED_{k.upper()}" for k in required_keys}
 
     env_file = Path(".env")
-    env_keys: set[str] = set()
-    if env_file.exists():
+    env_keys = _parse_env_keys(env_file.read_text()) if env_file.exists() else set()
+    if env_keys:
         info(f"Pushing {env_file} to fly secrets…")
-        try:
-            env_text = env_file.read_text()
-        except OSError:
-            env_text = ""
-        env_keys = _parse_env_keys(env_text)
         try:
             with env_file.open("rb") as fh:
                 rc = subprocess.run(
@@ -528,8 +531,7 @@ def _step_push_secrets(app_name: str) -> None:
         except KeyboardInterrupt:
             rc = 130
         if rc != 0:
-            warn("fly secrets import failed — continuing without it.")
-            return
+            _abort_secrets_import(rc, "from .env")
         success("secrets pushed from .env")
 
     # Identify the parbaked-required secrets the .env didn't provide.
@@ -572,11 +574,7 @@ def _step_push_secrets(app_name: str) -> None:
 
     rc = _push_secrets_via_stdin(app_name, pair_tuples)
     if rc != 0:
-        warn(
-            "fly secrets import failed — the deploy will fail prod-safety "
-            "boot check. Set manually with `fly secrets set PARBAKED_JWT_SECRET=...`"
-        )
-        return
+        _abort_secrets_import(rc, "for missing parbaked secrets")
     success(f"secrets pushed ({', '.join(name for name, _ in pair_tuples)})")
 
     # Persist any freshly-generated values to .parbaked.json so the
@@ -743,9 +741,7 @@ def run_wizard(
     # name's already claimed), so retries continue cleanly from the
     # interrupted step.
     #
-    # ``first_deploy_at`` is set only on success below so
-    # ``already_onboarded()`` doesn't lie about a failed first run.
-    _save_state({"fly_app_name": app_name})
+    _save_state({**_load_state(), "fly_app_name": app_name})
 
     _step_push_secrets(app_name)
 

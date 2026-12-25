@@ -11,21 +11,25 @@ from pathlib import Path
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlmodel import Session, create_engine
+from typer.testing import CliRunner
 
+from parbaked import ParbakedConfig, User
 from parbaked.app import Parbaked
+from parbaked.cli.main import app as cli_app
 from parbaked.email import ConsoleEmail
+from parbaked.logging import log_event
+from parbaked.migrations import apply_migrations
 
 
-@pytest.fixture
-def setup(tmp_path: Path):
-    from parbaked import ParbakedConfig
-
+def _make_app(tmp_path: Path, **config_overrides: bool) -> tuple[TestClient, StringIO, Parbaked]:
     buf = StringIO()
     config = ParbakedConfig(
         admin_email="admin@example.com",
         app_url="http://testserver",
         jwt_secret="x" * 32,
         approval_token_secret="x" * 32,
+        **config_overrides,
     )
     app = FastAPI()
     pb = Parbaked(
@@ -38,6 +42,11 @@ def setup(tmp_path: Path):
         banner=False,
     )
     return TestClient(app), buf, pb
+
+
+@pytest.fixture
+def setup(tmp_path: Path):
+    return _make_app(tmp_path)
 
 
 def _verify_path(buf: StringIO) -> str:
@@ -120,6 +129,7 @@ def test_login_success_emits_audit_event(setup, caplog) -> None:
     # admin_email is set, the login form is the email-mode magic-link form
     # (#130) and password-login won't work.
     from tests._admin_helpers import admin_force_session, admin_post
+
     admin_force_session(client, pb.config)
     body = buf.getvalue()
     user_id_match = re.search(r"/auth/admin/([0-9a-f-]{36})/approve", body)
@@ -169,6 +179,122 @@ def test_login_unverified_emits_typed_failure(setup, caplog) -> None:
     events = _events(caplog)
     assert events[-1]["event"] == "login.fail"
     assert events[-1]["reason"] == "unverified"
+
+
+@pytest.mark.parametrize(
+    ("env_value", "expected_email", "has_ip"),
+    [
+        (None, "nobody@example.com", True),
+        ("false", "nobody@example.com", True),
+        ("true", "sha256:e788ea2014693dcd", False),
+    ],
+)
+def test_audit_redaction_from_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    env_value: str | None,
+    expected_email: str,
+    has_ip: bool,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    if env_value is not None:
+        monkeypatch.setenv("PARBAKED_LOG_REDACT_PII", env_value)
+    client, _, _ = _make_app(tmp_path)
+
+    with caplog.at_level(logging.INFO, logger="parbaked.audit"):
+        response = client.post(
+            "/auth/login",
+            json={"email": "nobody@example.com", "password": "longenoughpassword"},
+        )
+
+    assert response.status_code == 401
+    (event,) = _events(caplog)
+    assert event["event"] == "login.fail"
+    assert event["email"] == expected_email
+    if has_ip:
+        assert event["ip"] == "testclient"
+    else:
+        assert "ip" not in event
+    assert event["reason"] == "invalid_credentials"
+
+
+def test_audit_redaction_is_per_app(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    private_dir = tmp_path / "private"
+    private_dir.mkdir()
+    private, _, _ = _make_app(private_dir, log_redact_pii=True)
+    plain, _, _ = _make_app(tmp_path, log_redact_pii=False)
+
+    with caplog.at_level(logging.INFO, logger="parbaked.audit"):
+        for client in (private, plain, private):
+            response = client.post(
+                "/auth/login",
+                json={"email": "nobody@example.com", "password": "longenoughpassword"},
+            )
+            assert response.status_code == 401
+
+    events = _events(caplog)
+    assert [event["email"] for event in events] == [
+        "sha256:e788ea2014693dcd",
+        "nobody@example.com",
+        "sha256:e788ea2014693dcd",
+    ]
+    assert ["ip" in event for event in events] == [False, True, False]
+
+
+def test_audit_redaction_applies_after_merging_extras(caplog: pytest.LogCaptureFixture) -> None:
+    extra = {
+        "old_email": " Old@Example.com ",
+        "new_email": " NEW@Example.com ",
+        "email": " A@Example.com ",
+        "ip": "192.0.2.20",
+        "via": "test",
+    }
+    with caplog.at_level(logging.INFO, logger="parbaked.audit"):
+        log_event("user.email_changed", redact_pii=True, user_id="abc", extra=extra)
+    (event,) = _events(caplog)
+    assert event["email"] == "sha256:08168cd80dfd534a"
+    assert event["old_email"] == "sha256:7eaa9a1d93cc8e36"
+    assert event["new_email"] == "sha256:f003050102332743"
+    assert "ip" not in event
+    assert event["user_id"] == "abc"
+    assert event["via"] == "test"
+    assert extra["old_email"] == " Old@Example.com "
+
+
+def test_audit_redaction_allows_absent_pii(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.INFO, logger="parbaked.audit"):
+        log_event("admin.logout", redact_pii=True)
+        log_event("user.email_changed", redact_pii=True, extra={"old_email": "", "new_email": None})
+    logout, email_change = _events(caplog)
+    assert not {"email", "old_email", "new_email", "ip"}.intersection(logout)
+    assert email_change["old_email"] == ""
+    assert email_change["new_email"] is None
+
+
+def test_cli_audit_redaction_reads_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    db_url = f"sqlite:///{tmp_path / 'test.db'}"
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", db_url)
+    monkeypatch.setenv("PARBAKED_LOG_REDACT_PII", "true")
+    (tmp_path / "parbaked.toml").write_text('app_name = "testapp"\n')
+    engine = create_engine(db_url)
+    apply_migrations(engine)
+    with Session(engine) as session:
+        session.add(User(email="a@example.com", name="A", password_hash="unused"))
+        session.commit()
+    engine.dispose()
+
+    with caplog.at_level(logging.INFO, logger="parbaked.audit"):
+        result = CliRunner().invoke(cli_app, ["users", "approve", "a@example.com", "--no-email"])
+    assert result.exit_code == 0, result.output
+    (event,) = _events(caplog)
+    assert event["event"] == "approve"
+    assert event["via"] == "cli"
+    assert event["email"] == "sha256:08168cd80dfd534a"
+    assert "ip" not in event
 
 
 # -------------------- JSON formatter --------------------

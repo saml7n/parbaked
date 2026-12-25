@@ -67,9 +67,7 @@ def admin_signin_request(
     from parbaked.auth.service import safe_send
 
     submitted = (submitted_email or "").strip().lower()
-    expected = (
-        str(config.admin_email).strip().lower() if config.admin_email else ""
-    )
+    expected = str(config.admin_email).strip().lower() if config.admin_email else ""
     matched = bool(expected) and _secrets.compare_digest(submitted, expected)
     if matched:
         token = create_admin_signin_token(config, session)
@@ -82,6 +80,7 @@ def admin_signin_request(
         sent = safe_send(email_transport, templates.admin_signin(signin_url, config))
         log_event(
             "admin.signin.request",
+            redact_pii=config.log_redact_pii,
             ip=ip,
             success=sent,
             extra={"matched": True, "email_sent": sent},
@@ -92,6 +91,7 @@ def admin_signin_request(
         # baked into config gets messages.
         log_event(
             "admin.signin.request",
+            redact_pii=config.log_redact_pii,
             ip=ip,
             success=False,
             extra={"reason": "no_match"},

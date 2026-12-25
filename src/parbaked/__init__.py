@@ -69,6 +69,7 @@ from parbaked.exceptions import (
     ParbakedDeployError,
     ParbakedError,
 )
+from parbaked.queue import JobPolicy
 from parbaked.runtime import create_app, current_user, get_session, send_email, session_scope
 from parbaked.webhook import verify_hmac, webhook
 
@@ -90,6 +91,7 @@ from parbaked.auth.ratelimit import ratelimit
 
 __all__ = [
     "BackgroundTasks",
+    "JobPolicy",
     "ParbakedConfig",
     "ParbakedConfigError",
     "ParbakedDeployError",

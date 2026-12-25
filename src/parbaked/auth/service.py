@@ -408,6 +408,7 @@ def signup_user(
         )
         log_event(
             "signup.duplicate_suppressed",
+            redact_pii=config.log_redact_pii,
             user_id=str(existing.id),
             email=existing.email,
             ip=ip,
@@ -489,6 +490,7 @@ def signup_user(
             )
             log_event(
                 "signup.duplicate_suppressed",
+                redact_pii=config.log_redact_pii,
                 user_id=str(winner.id),
                 email=winner.email,
                 ip=ip,
@@ -542,6 +544,7 @@ def signup_user(
 
     log_event(
         "signup",
+        redact_pii=config.log_redact_pii,
         user_id=str(user.id),
         email=user.email,
         ip=ip,
@@ -649,8 +652,20 @@ def redeem_invite_signup(
     if hooks is not None:
         hooks.fire("signup", user)
         hooks.fire("approve", user)
-    log_event("signup", user_id=str(user.id), email=user.email, extra={"via": "invite"})
-    log_event("approve", user_id=str(user.id), email=user.email, extra={"via": "invite"})
+    log_event(
+        "signup",
+        redact_pii=config.log_redact_pii,
+        user_id=str(user.id),
+        email=user.email,
+        extra={"via": "invite"},
+    )
+    log_event(
+        "approve",
+        redact_pii=config.log_redact_pii,
+        user_id=str(user.id),
+        email=user.email,
+        extra={"via": "invite"},
+    )
     return user, access_token
 
 
@@ -727,7 +742,13 @@ def verify_magic_link(
         raise InvalidMagicLinkToken("Invalid or expired sign-in link.")
     access_token = create_jwt(user_id, config, pwd_iat=_password_generation(user))
     session.commit()
-    log_event("login.success", user_id=str(user_id), email=user.email, ip=ip)
+    log_event(
+        "login.success",
+        redact_pii=config.log_redact_pii,
+        user_id=str(user_id),
+        email=user.email,
+        ip=ip,
+    )
     return access_token
 
 
@@ -776,6 +797,7 @@ def verify_email(
         logger.info("verify rejected: %s", exc)
         log_event(
             "verify.fail",
+            redact_pii=config.log_redact_pii,
             ip=ip,
             success=False,
             extra={"reason": "invalid_token", "detail": str(exc)},
@@ -815,7 +837,13 @@ def verify_email(
             templates.admin_approval_request(user, approve_url, reject_url, config),
         )
 
-    log_event("verify", user_id=str(user.id), email=user.email, ip=ip)
+    log_event(
+        "verify",
+        redact_pii=config.log_redact_pii,
+        user_id=str(user.id),
+        email=user.email,
+        ip=ip,
+    )
     hooks.fire("verify", user)
     return VerifyOutcome.verified, user
 
@@ -902,6 +930,7 @@ def authenticate_user(
     def invalid_credentials() -> tuple[AuthenticateOutcome, None, None]:
         log_event(
             "login.fail",
+            redact_pii=config.log_redact_pii,
             email=email,
             ip=ip,
             success=False,
@@ -968,6 +997,7 @@ def authenticate_user(
     if user.email_verified_at is None:
         log_event(
             "login.fail",
+            redact_pii=config.log_redact_pii,
             user_id=str(user.id),
             email=user.email,
             ip=ip,
@@ -978,6 +1008,7 @@ def authenticate_user(
     if user.status == UserStatus.pending:
         log_event(
             "login.fail",
+            redact_pii=config.log_redact_pii,
             user_id=str(user.id),
             email=user.email,
             ip=ip,
@@ -988,6 +1019,7 @@ def authenticate_user(
     if user.status == UserStatus.rejected:
         log_event(
             "login.fail",
+            redact_pii=config.log_redact_pii,
             user_id=str(user.id),
             email=user.email,
             ip=ip,
@@ -1008,7 +1040,13 @@ def authenticate_user(
     token = create_jwt(user.id, config, pwd_iat=generation)
     session.commit()
     session.refresh(user)
-    log_event("login.success", user_id=str(user.id), email=user.email, ip=ip)
+    log_event(
+        "login.success",
+        redact_pii=config.log_redact_pii,
+        user_id=str(user.id),
+        email=user.email,
+        ip=ip,
+    )
     return AuthenticateOutcome.success, user, token
 
 
@@ -1058,6 +1096,7 @@ def complete_password_reset(
     if user is None:
         log_event(
             "password_reset.fail",
+            redact_pii=config.log_redact_pii,
             ip=ip,
             success=False,
             extra={"reason": "unknown_user"},
@@ -1069,6 +1108,7 @@ def complete_password_reset(
     except InvalidPasswordResetToken as exc:
         log_event(
             "password_reset.fail",
+            redact_pii=config.log_redact_pii,
             user_id=str(user.id),
             email=user.email,
             ip=ip,
@@ -1101,6 +1141,7 @@ def complete_password_reset(
     if is_pwned_password(password):
         log_event(
             "password_reset.fail",
+            redact_pii=config.log_redact_pii,
             user_id=str(user.id),
             email=user.email,
             ip=ip,
@@ -1126,6 +1167,7 @@ def complete_password_reset(
 
     log_event(
         "password_reset.success",
+        redact_pii=config.log_redact_pii,
         user_id=str(user.id),
         email=user.email,
         ip=ip,
@@ -1186,7 +1228,7 @@ def delete_user(
     user: User,
     *,
     session: Session,
-    config: ParbakedConfig,  # noqa: ARG001 — kept for symmetry + future config hooks
+    config: ParbakedConfig,
     hooks: Hooks,
     ip: str | None = None,
 ) -> tuple[DeleteOutcome, User]:
@@ -1246,6 +1288,7 @@ def delete_user(
 
     log_event(
         "user.deleted",
+        redact_pii=config.log_redact_pii,
         user_id=str(user.id),
         ip=ip,
     )
@@ -1336,6 +1379,7 @@ def request_email_change(
         # API lie about a "verify_sent" status when nothing was sent.
         log_event(
             "user.email_change.request",
+            redact_pii=config.log_redact_pii,
             user_id=str(user.id),
             email=user.email,
             ip=ip,
@@ -1348,6 +1392,7 @@ def request_email_change(
     if normalised == user.email.lower():
         log_event(
             "user.email_change.request",
+            redact_pii=config.log_redact_pii,
             user_id=str(user.id),
             email=user.email,
             ip=ip,
@@ -1363,6 +1408,7 @@ def request_email_change(
     if collision is not None:
         log_event(
             "user.email_change.request",
+            redact_pii=config.log_redact_pii,
             user_id=str(user.id),
             email=user.email,
             ip=ip,
@@ -1402,6 +1448,7 @@ def request_email_change(
 
     log_event(
         "user.email_change.request",
+        redact_pii=config.log_redact_pii,
         user_id=str(user.id),
         email=user.email,
         ip=ip,
@@ -1472,6 +1519,7 @@ def complete_email_change(
     if user is None:
         log_event(
             "user.email_change.fail",
+            redact_pii=config.log_redact_pii,
             ip=ip,
             success=False,
             extra={"reason": "unknown_user"},
@@ -1485,6 +1533,7 @@ def complete_email_change(
     except InvalidEmailChangeToken as exc:
         log_event(
             "user.email_change.fail",
+            redact_pii=config.log_redact_pii,
             user_id=str(user.id),
             email=user.email,
             ip=ip,
@@ -1508,6 +1557,7 @@ def complete_email_change(
     if claimed_nonce != user.email_change_nonce:
         log_event(
             "user.email_change.fail",
+            redact_pii=config.log_redact_pii,
             user_id=str(user.id),
             email=user.email,
             ip=ip,
@@ -1527,6 +1577,7 @@ def complete_email_change(
     if not _is_valid_email_shape(claimed_new_email):
         log_event(
             "user.email_change.fail",
+            redact_pii=config.log_redact_pii,
             user_id=str(user.id),
             email=user.email,
             ip=ip,
@@ -1543,6 +1594,7 @@ def complete_email_change(
     if user.email.lower() == normalised_new:
         log_event(
             "user.email_change.fail",
+            redact_pii=config.log_redact_pii,
             user_id=str(user.id),
             email=user.email,
             ip=ip,
@@ -1559,6 +1611,7 @@ def complete_email_change(
     if collision is not None and collision.id != user.id:
         log_event(
             "user.email_change.fail",
+            redact_pii=config.log_redact_pii,
             user_id=str(user.id),
             email=user.email,
             ip=ip,
@@ -1586,6 +1639,7 @@ def complete_email_change(
         session.rollback()
         log_event(
             "user.email_change.fail",
+            redact_pii=config.log_redact_pii,
             user_id=str(user.id),
             email=old_email,
             ip=ip,
@@ -1614,6 +1668,7 @@ def complete_email_change(
 
     log_event(
         "user.email_changed",
+        redact_pii=config.log_redact_pii,
         user_id=str(user.id),
         email=user.email,
         ip=ip,

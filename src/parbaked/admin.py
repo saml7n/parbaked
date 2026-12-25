@@ -73,8 +73,7 @@ _COOKIE_TTL_HOURS = 12
 # Collapse every InvalidAdminSigninToken branch to one byte-identical
 # opaque 400 page; audit logs still differentiate via the
 # ``admin.signin.fail`` ``detail`` field.
-_ADMIN_SIGNIN_OPAQUE_BODY = (
-    """\
+_ADMIN_SIGNIN_OPAQUE_BODY = """\
 <!doctype html>
 <html lang="en">
 <head>
@@ -102,7 +101,6 @@ _ADMIN_SIGNIN_OPAQUE_BODY = (
 </body>
 </html>
 """
-)
 
 
 def _admin_signin_opaque_page() -> HTMLResponse:
@@ -117,6 +115,7 @@ def _admin_signin_opaque_page() -> HTMLResponse:
         _ADMIN_SIGNIN_OPAQUE_BODY,
         status_code=status.HTTP_400_BAD_REQUEST,
     )
+
 
 # Persistent revocation set for admin session JWTs (#200, persisted in
 # #424). Backed by the ``_parbaked_admin_revocations`` SQLite table
@@ -137,9 +136,7 @@ def _admin_signin_opaque_page() -> HTMLResponse:
 # lookups on SQLite. Pruning on every check keeps it tighter.
 
 
-def _prune_expired_revocations(
-    session: Session, *, now: float | None = None
-) -> None:
+def _prune_expired_revocations(session: Session, *, now: float | None = None) -> None:
     """Drop rows whose token would have already expired anyway.
 
     Called from :func:`_is_revoked` on every admin request so the table
@@ -149,9 +146,7 @@ def _prune_expired_revocations(
     """
     cutoff = now if now is not None else time.time()
     session.exec(
-        text(
-            "DELETE FROM _parbaked_admin_revocations WHERE exp <= :now"
-        ).bindparams(now=cutoff)
+        text("DELETE FROM _parbaked_admin_revocations WHERE exp <= :now").bindparams(now=cutoff)
     )
     session.commit()
 
@@ -165,8 +160,7 @@ def _revoke_jti(session: Session, jti: str, exp_unix: float) -> None:
     """
     session.exec(
         text(
-            "INSERT OR REPLACE INTO _parbaked_admin_revocations (jti, exp) "
-            "VALUES (:jti, :exp)"
+            "INSERT OR REPLACE INTO _parbaked_admin_revocations (jti, exp) VALUES (:jti, :exp)"
         ).bindparams(jti=jti, exp=float(exp_unix))
     )
     session.commit()
@@ -189,9 +183,7 @@ def _is_revoked(session: Session, jti: str, *, now: float | None = None) -> bool
     if _random.random() < 0.01:
         _prune_expired_revocations(session, now=now)
     row = session.exec(
-        text(
-            "SELECT 1 FROM _parbaked_admin_revocations WHERE jti = :jti"
-        ).bindparams(jti=jti)
+        text("SELECT 1 FROM _parbaked_admin_revocations WHERE jti = :jti").bindparams(jti=jti)
     ).first()
     return row is not None
 
@@ -291,9 +283,7 @@ _LOGIN_FORM_HTML = (
 )
 
 
-def _render_password_login_form(
-    action_url: str, csrf: str, error: str | None = None
-) -> str:
+def _render_password_login_form(action_url: str, csrf: str, error: str | None = None) -> str:
     """No-email mode: form asks for the shared admin password."""
     message_html = f'<p class="err">{escape(error)}</p>' if error else ""
     return _LOGIN_FORM_HTML.format(
@@ -367,7 +357,7 @@ def _render_action_row(
         f'<form method="post" action="{safe_prefix}/{user.id}/{path}" style="display: inline">\n'
         f'            <input type="hidden" name="_csrf" value="{safe_csrf}">\n'
         f'            <button class="{cls}" type="submit">{label}</button>\n'
-        f'          </form>'
+        f"          </form>"
         for path, cls, label in actions
     )
     return f"""\
@@ -479,7 +469,12 @@ _JOBS_DASHBOARD_HTML = """\
 # Status filter is locked to this whitelist; ``all`` means no filter.
 # Order is what's rendered as the chip row.
 _JOBS_DASHBOARD_FILTERS: tuple[str, ...] = (
-    "all", "pending", "running", "done", "failed", "cancelled",
+    "all",
+    "pending",
+    "running",
+    "done",
+    "failed",
+    "cancelled",
 )
 
 # Hardcoded page size per the spec (#446). 50 rows is the sweet spot —
@@ -573,9 +568,7 @@ def _render_jobs_dashboard(
         logger.error("Admin jobs dashboard could not load job rows (%s)", type(exc).__name__)
         body = _JOBS_DASHBOARD_HTML.format(
             app_name=escape(config.app_name),
-            summary=escape(
-                f"{total} job(s) — error loading rows"
-            ),
+            summary=escape(f"{total} job(s) — error loading rows"),
             users_href=escape(prefix, quote=True),
             jobs_href=escape(f"{prefix}/jobs", quote=True),
             filter_chips="",
@@ -596,9 +589,7 @@ def _render_jobs_dashboard(
     for name in _JOBS_DASHBOARD_FILTERS:
         cls = "chip active" if name == status_filter else "chip"
         href = base_href if name == "all" else f"{base_href}?status={name}"
-        chip_links.append(
-            f'<a class="{cls}" href="{escape(href, quote=True)}">{escape(name)}</a>'
-        )
+        chip_links.append(f'<a class="{cls}" href="{escape(href, quote=True)}">{escape(name)}</a>')
     filter_chips_html = "\n    ".join(chip_links)
 
     # ---- table ------------------------------------------------------
@@ -666,18 +657,18 @@ def _render_job_row(row) -> str:
     email signature, a snippet of HTML), and we mustn't render it
     verbatim into the page.
     """
-    badge_class = row.status if row.status in {
-        "pending", "running", "done", "failed", "cancelled"
-    } else "pending"
+    badge_class = (
+        row.status
+        if row.status in {"pending", "running", "done", "failed", "cancelled"}
+        else "pending"
+    )
     enqueued = row.enqueued_at.strftime("%Y-%m-%d %H:%M") if row.enqueued_at else "—"
     if row.status == "failed" and row.last_error:
         last_activity = f'<span class="error-line">{escape((row.last_error or "")[:60])}</span>'
     elif row.completed_at:
         last_activity = row.completed_at.strftime("%Y-%m-%d %H:%M")
     elif row.started_at:
-        last_activity = (
-            f"started {row.started_at.strftime('%Y-%m-%d %H:%M')}"
-        )
+        last_activity = f"started {row.started_at.strftime('%Y-%m-%d %H:%M')}"
     else:
         last_activity = "—"
 
@@ -756,11 +747,7 @@ def build_admin_router(
         doesn't (older browsers, top-level form navigation, etc.).
         """
         cookie = request.cookies.get(_CSRF_COOKIE)
-        if (
-            not cookie
-            or not form_csrf
-            or not _secrets.compare_digest(cookie, form_csrf)
-        ):
+        if not cookie or not form_csrf or not _secrets.compare_digest(cookie, form_csrf):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="CSRF token missing or invalid — refresh the page and retry.",
@@ -867,18 +854,20 @@ def build_admin_router(
             # matched-flag returned by the service is for the audit
             # log; we deliberately don't surface it in the response.
             admin_signin_request(
-                email_addr, session,
-                config=config, email_transport=email, templates=templates,
-                signin_url_prefix=prefix, ip=ip,
+                email_addr,
+                session,
+                config=config,
+                email_transport=email,
+                templates=templates,
+                signin_url_prefix=prefix,
+                ip=ip,
             )
             csrf = _mint_csrf()
             response = HTMLResponse(
                 _render_email_login_form(
                     login_url,
                     csrf,
-                    info=(
-                        "If that's the admin address, a sign-in link is on its way."
-                    ),
+                    info=("If that's the admin address, a sign-in link is on its way."),
                 )
             )
             _set_csrf_cookie(response, csrf)
@@ -888,6 +877,7 @@ def build_admin_router(
         if not password or not _secrets.compare_digest(password, admin_password):
             log_event(
                 "admin.login.fail",
+                redact_pii=config.log_redact_pii,
                 ip=ip,
                 success=False,
                 extra={"reason": "bad_password"},
@@ -896,16 +886,19 @@ def build_admin_router(
             # has a fresh value (matches the cookie we're about to set).
             csrf = _mint_csrf()
             response = HTMLResponse(
-                _render_password_login_form(
-                    login_url, csrf, error="Incorrect password."
-                ),
+                _render_password_login_form(login_url, csrf, error="Incorrect password."),
                 status_code=status.HTTP_401_UNAUTHORIZED,
             )
             _set_csrf_cookie(response, csrf)
             return response
         response = RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
         _set_session_cookie(response)
-        log_event("admin.login.success", ip=ip, success=True)
+        log_event(
+            "admin.login.success",
+            redact_pii=config.log_redact_pii,
+            ip=ip,
+            success=True,
+        )
         return response
 
     # #730: per-IP rate-limit on the admin magic-link click path. Same
@@ -944,6 +937,7 @@ def build_admin_router(
         except InvalidAdminSigninToken as exc:
             log_event(
                 "admin.signin.fail",
+                redact_pii=config.log_redact_pii,
                 ip=ip,
                 success=False,
                 extra={"reason": "invalid_token", "detail": str(exc)},
@@ -952,7 +946,12 @@ def build_admin_router(
 
         response = RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
         _set_session_cookie(response)
-        log_event("admin.signin.success", ip=ip, success=True)
+        log_event(
+            "admin.signin.success",
+            redact_pii=config.log_redact_pii,
+            ip=ip,
+            success=True,
+        )
         return response
 
     @router.post("/logout")
@@ -990,7 +989,12 @@ def build_admin_router(
         # widened on the write side either.
         response.delete_cookie(key=_COOKIE_NAME, path="/")
         response.delete_cookie(key=_CSRF_COOKIE, path=prefix)
-        log_event("admin.logout", ip=client_ip(request, config), success=True)
+        log_event(
+            "admin.logout",
+            redact_pii=config.log_redact_pii,
+            ip=client_ip(request, config),
+            success=True,
+        )
         return response
 
     @router.get("", response_class=HTMLResponse, dependencies=[Depends(_require_admin)])
@@ -1000,12 +1004,12 @@ def build_admin_router(
         # Unverified signups are deliberately hidden — they haven't proven they
         # own the email yet, so they're filed under "noise" until then.
         verified_pending = [
-            u for u in all_users
+            u
+            for u in all_users
             if u.status == UserStatus.pending and u.email_verified_at is not None
         ]
         unverified_count = sum(
-            1 for u in all_users
-            if u.status == UserStatus.pending and u.email_verified_at is None
+            1 for u in all_users if u.status == UserStatus.pending and u.email_verified_at is None
         )
         active = [u for u in all_users if u.status == UserStatus.active]
         rejected = [u for u in all_users if u.status == UserStatus.rejected]
@@ -1053,9 +1057,7 @@ def build_admin_router(
             ["Name", "Email", "Rejected at", ""],
         )
 
-        unverified_note = (
-            f" · {unverified_count} unverified (hidden)" if unverified_count else ""
-        )
+        unverified_note = f" · {unverified_count} unverified (hidden)" if unverified_count else ""
         response = HTMLResponse(
             _DASHBOARD_HTML.format(
                 app_name=escape(config.app_name),
@@ -1087,9 +1089,14 @@ def build_admin_router(
         if user is None:
             raise HTTPException(status_code=404, detail="User not found")
         outcome = approve_user(
-            user, session,
-            config=config, email=email, templates=templates, hooks=hooks,
-            via="dashboard", ip=client_ip(request, config),
+            user,
+            session,
+            config=config,
+            email=email,
+            templates=templates,
+            hooks=hooks,
+            via="dashboard",
+            ip=client_ip(request, config),
         )
         if outcome is ApproveOutcome.erased:
             raise HTTPException(
@@ -1110,9 +1117,14 @@ def build_admin_router(
         if user is None:
             raise HTTPException(status_code=404, detail="User not found")
         reject_user(
-            user, session,
-            config=config, email=email, templates=templates, hooks=hooks,
-            via="dashboard", ip=client_ip(request, config),
+            user,
+            session,
+            config=config,
+            email=email,
+            templates=templates,
+            hooks=hooks,
+            via="dashboard",
+            ip=client_ip(request, config),
         )
         return RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
 

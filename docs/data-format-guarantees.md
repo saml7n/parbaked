@@ -126,6 +126,18 @@ parbaked emits one audit event per auth-lifecycle action via the `parbaked.audit
 
 The list above is the complete set — `tests/test_data_format_guarantees.py` asserts strict parity with the `log_event(...)` calls in `src/parbaked/`, so adding a new event without updating this list (or vice versa) fails the test suite.
 
+**PII and retention.** By default, auth and admin audit records include raw email
+addresses and client IPs when available. Restrict access and configure retention
+and redaction in any log aggregator that receives these records. Set
+`PARBAKED_LOG_REDACT_PII=true` to remove `ip` before the record reaches any
+logging handler and replace non-empty `email`, `old_email` and `new_email`
+values with `sha256:<16 lowercase hex digits>`. The digits are the first 16 of
+the SHA-256 hex digest of the stripped, lowercased email encoded as UTF-8.
+Missing fields stay missing. This is pseudonymization, not anonymization:
+hashes still correlate events, and other audit fields (including `user_id`)
+are unchanged. The setting only applies to parbaked audit events, not to
+access logs, consumer logs, or historical records.
+
 Reference: [`parbaked.logging`](../src/parbaked/logging.py).
 
 ## Schema version
