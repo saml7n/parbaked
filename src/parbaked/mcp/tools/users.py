@@ -326,6 +326,11 @@ def tool_users_approve(email: str) -> dict[str, Any]:
             config=config, email=transport,
             templates=Templates(), hooks=load_consumer_hooks(), via="mcp",
         )
+        if outcome is ApproveOutcome.erased:
+            return {
+                "ok": False,
+                "error": f"cannot approve erased account {user.email}",
+            }
         changed = outcome is ApproveOutcome.approved
     response: dict[str, Any] = {
         "ok": True,
