@@ -45,6 +45,14 @@ LATEST_VERSION = _LATEST()
 pytestmark = pytest.mark.usefixtures("hermetic_parbaked_env")
 
 
+def _symlink(link: Path, target: Path | str) -> None:
+    """Create a symlink, skipping where the OS doesn't allow it (unprivileged Windows)."""
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+
+
 def _make_db(path: Path, marker: str = "original") -> Path:
     engine = create_engine(f"sqlite:///{path}")
     apply_migrations(engine)
@@ -605,7 +613,7 @@ def test_restore_corrupt_db_through_symlink_keeps_link(tmp_path: Path) -> None:
     real = volume / "app.db"
     real.write_bytes(b"SQLite format 3\x00" + b"\xff" * 4000)
     link = tmp_path / "app.db"
-    link.symlink_to(real)
+    _symlink(link, real)
     backup = _make_db(tmp_path / "backup.db", "from-backup")
     restore_backup(backup, link, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path / "bk")
     assert link.is_symlink()
@@ -775,7 +783,7 @@ def test_symlinked_corrupt_db_pre_restore_keeps_target_wal(tmp_path: Path) -> No
     link_dir = tmp_path / "links"
     link_dir.mkdir()
     link = link_dir / "app.db"
-    link.symlink_to(real)
+    _symlink(link, real)
     backup = _make_db(tmp_path / "backup.db", "from-backup")
     link_dir.chmod(0o555)  # staging must happen beside the target, not the link
     try:
@@ -820,7 +828,7 @@ def test_restore_refuses_whenever_lock_is_held_elsewhere(
 def test_symlink_and_target_share_server_lock(tmp_path: Path) -> None:
     real = _make_db(tmp_path / "real.db")
     link = tmp_path / "link.db"
-    link.symlink_to("real.db")  # relative symlink
+    _symlink(link, "real.db")  # relative symlink
     lock = ServerLock(real)
     assert lock.acquire()
     try:
@@ -999,7 +1007,7 @@ def test_list_backups_hides_symlink_to_locked_live_db(tmp_path: Path) -> None:
     live = _make_db(tmp_path / "app.db", "live")
     bk = tmp_path / "bk"
     bk.mkdir()
-    (bk / "pre-restore-link.db").symlink_to(live)
+    _symlink(bk / "pre-restore-link.db", live)
     lock = ServerLock(live)
     assert lock.acquire()
     try:
@@ -1020,8 +1028,8 @@ def test_admin_backups_hides_locked_pre_restore_named_db(admin_client) -> None:
 
 def test_list_backups_tolerates_symlink_loop(tmp_path: Path) -> None:
     (tmp_path / "parbaked-2026-01-01.db").write_bytes(b"ok")
-    (tmp_path / "loop-a.db").symlink_to("loop-b.db")
-    (tmp_path / "loop-b.db").symlink_to("loop-a.db")
+    _symlink(tmp_path / "loop-a.db", "loop-b.db")
+    _symlink(tmp_path / "loop-b.db", "loop-a.db")
     names = [b.name for b in list_backups(tmp_path, live=tmp_path / "loop-a.db")]
     assert names == ["parbaked-2026-01-01.db"]
 
@@ -1167,7 +1175,7 @@ def test_server_lock_rejects_unlinked_inode(tmp_path: Path) -> None:
 @pytest.mark.skipif(os.name == "nt", reason="symlink loops")
 def test_cli_symlink_loop_returns_json_error(project: Path) -> None:
     loop = project / "loop.db"
-    loop.symlink_to(loop)
+    _symlink(loop, loop)
     r = _cli(project, "backup", "--out", "loop.db", "--json")
     assert r.returncode == 1
     assert json.loads(r.stderr)["ok"] is False

@@ -323,7 +323,7 @@ def _apply_retention(directory: Path, daily: int, weekly: int, protect: Path | N
         keep.add(path)
     removed = []
     for _, path in dated:
-        if path not in keep:
+        if path not in keep and not _locked(path):  # recheck: a server may have just started
             with contextlib.suppress(FileNotFoundError):
                 path.unlink()
             removed.append(path)
