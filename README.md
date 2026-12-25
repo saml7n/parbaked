@@ -86,7 +86,14 @@ parbaked init
 parbaked deploy
 ```
 
-That regenerates `Dockerfile` + `fly.toml` into `.parbaked/build/` from your `parbaked.toml`, creates the SQLite volume if it doesn't exist, and runs `fly deploy` against the cached app. The generated `fly.toml` ships with cost-protection defaults — `auto_stop_machines = "stop"`, `min_machines_running = 0`, `max_machines_running = 2` — so an idle deploy costs nothing and a traffic spike can't autoscale you into a bill.
+That regenerates `Dockerfile` + `fly.toml` into `.parbaked/build/` from your `parbaked.toml`, creates the SQLite volume if it doesn't exist, and runs `fly deploy` against the cached app. The generated `fly.toml` ships with cost-protection defaults — `auto_stop_machines = "stop"`, `min_machines_running = 0`, `max_machines_running = 2` — so idle machines stop automatically (reducing compute spend, though the SQLite volume is still billed) and a traffic spike can't autoscale you into a surprise bill.
+
+### What does it cost to run?
+
+- **Fly.io billing (as of early 2026):** pay-as-you-go from the first machine. There is no ongoing free tier for new orgs, and volume snapshots are billable.
+- **Typical minimal parbaked app:** 1 `shared-cpu-1x` machine, 1GB SQLite volume, and ~5GB egress runs roughly **$3–5/month**.
+- **New-account trial:** Fly.io offers a 2-hour trial or a $5 / 30-day one-time credit (whichever comes first).
+- See [Fly.io Resource Pricing](https://fly.io/docs/about/pricing/) for current rates.
 
 Other helpers:
 
