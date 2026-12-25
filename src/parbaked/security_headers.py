@@ -140,7 +140,5 @@ def add_security_headers(app: FastAPI, *, production: bool = False) -> None:
         # cargo-cult noise on a JSON / binary response body.
         content_type = response.headers.get("content-type", "")
         if content_type.lower().startswith("text/html"):
-            response.headers.setdefault(
-                "Content-Security-Policy", _build_csp(nonce)
-            )
+            response.headers.setdefault("Content-Security-Policy", _build_csp(nonce))
         return response

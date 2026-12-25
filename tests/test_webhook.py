@@ -152,12 +152,7 @@ def test_verify_hmac_separate_timestamp_header_enforces_replay_window() -> None:
     body = b"hello"
     sig = _github_sign(body, "k")  # signature is over body only
     old_ts = str(int(time.time()) - 3600)
-    assert (
-        verify_hmac(
-            body, sig, "k", timestamp_header_value=old_ts, max_age_seconds=300
-        )
-        is False
-    )
+    assert verify_hmac(body, sig, "k", timestamp_header_value=old_ts, max_age_seconds=300) is False
 
 
 # ---- decorator: 401 / 200 paths ----
@@ -213,9 +208,7 @@ def test_decorator_returns_200_on_valid_signature(
 
     client = _build_app_with_route(handler)
     sig = _github_sign(body, "supersecret")
-    r = client.post(
-        "/wh", content=body, headers={"X-Hub-Signature-256": sig}
-    )
+    r = client.post("/wh", content=body, headers={"X-Hub-Signature-256": sig})
     assert r.status_code == 200, r.text
     assert r.json() == {"received": "Practicality beats purity."}
 
@@ -310,9 +303,7 @@ def test_decorator_handles_stripe_style_header(
 
     client = _build_app_with_route(handler)
     sig = _stripe_sign(body, "whsec_test", ts)
-    r = client.post(
-        "/wh", content=body, headers={"Stripe-Signature": sig}
-    )
+    r = client.post("/wh", content=body, headers={"Stripe-Signature": sig})
     assert r.status_code == 200, r.text
 
 
@@ -334,9 +325,7 @@ def test_decorator_rejects_replayed_stripe_signature(
 
     client = _build_app_with_route(handler)
     sig = _stripe_sign(body, "whsec_test", old_ts)
-    r = client.post(
-        "/wh", content=body, headers={"Stripe-Signature": sig}
-    )
+    r = client.post("/wh", content=body, headers={"Stripe-Signature": sig})
     assert r.status_code == 401
 
 

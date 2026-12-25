@@ -154,9 +154,7 @@ def _validate_frontend_mount_containment(config: ParbakedConfig) -> None:
     # ignored at mount time, so we ignore it here too: matching the
     # runtime's effective-path logic keeps the guard predictable.
     if config.frontend.build_command:
-        effective_resolved = (
-            source_resolved / config.frontend.dist_subpath
-        ).resolve()
+        effective_resolved = (source_resolved / config.frontend.dist_subpath).resolve()
     else:
         effective_resolved = source_resolved
 
@@ -169,7 +167,7 @@ def _validate_frontend_mount_containment(config: ParbakedConfig) -> None:
             f".parbaked.json (JWT secret), .env, parbaked.db, and every "
             f"source file to anyone who can reach the dev server.\n\n"
             f"Set {field} to a subdirectory strictly inside the project "
-            f"root (e.g. ``source_dir = \"web\"``, the documented "
+            f'root (e.g. ``source_dir = "web"``, the documented '
             f"default), or remove the [frontend] block if you don't want "
             f"a frontend mounted. Same containment ``parbaked deploy`` "
             f"already enforces at build time (#121)."
@@ -196,8 +194,7 @@ def _validate_frontend_mount_containment(config: ParbakedConfig) -> None:
             "dist_subpath",
             config.frontend.dist_subpath,
             effective_resolved,
-            "combined source_dir/dist_subpath escapes the project root "
-            "(containment violation)",
+            "combined source_dir/dist_subpath escapes the project root (containment violation)",
         )
     if effective_resolved == project_root:
         # ``source_dir = "web"`` + ``dist_subpath = ".."`` resolves
@@ -206,8 +203,7 @@ def _validate_frontend_mount_containment(config: ParbakedConfig) -> None:
             "dist_subpath",
             config.frontend.dist_subpath,
             effective_resolved,
-            "combined source_dir/dist_subpath resolves to the project "
-            "root (containment violation)",
+            "combined source_dir/dist_subpath resolves to the project root (containment violation)",
         )
 
 
@@ -319,9 +315,7 @@ class Parbaked:
         # Admin password: explicit arg > env > stored > generated
         env_admin = os.getenv("PARBAKED_ADMIN_PASSWORD")
         self.admin_password = (
-            admin_password
-            or env_admin
-            or self._resolve_secret("admin_password", stored, length=18)
+            admin_password or env_admin or self._resolve_secret("admin_password", stored, length=18)
         )
 
         self._save_secrets(stored)
@@ -366,9 +360,7 @@ class Parbaked:
             # Precedence: explicit kwarg > config.database_url
             # (TOML / .env / PARBAKED_DATABASE_URL) > built-in default.
             url = database_url or self.config.database_url
-            connect_args = (
-                {"check_same_thread": False} if url.startswith("sqlite") else {}
-            )
+            connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
             self.engine = create_engine(url, connect_args=connect_args)
         self.database_url = str(self.engine.url)
 
@@ -555,9 +547,9 @@ class Parbaked:
         # gets.
         install_validation_error_handler(app)
 
+        limiter = install_rate_limiting(app, self.config)
         add_security_headers(app, production=self.config.env == "production")
 
-        limiter = install_rate_limiting(app, self.config)
         # Bind the limiter on the Parbaked instance so the public
         # ``@ratelimit`` decorator (#916) can look it up via
         # ``request.app.state.parbaked.limiter`` at request time — same
@@ -753,6 +745,7 @@ class Parbaked:
         - ``app_url`` is plain http:// → log warning, the admin session
           cookie's ``Secure`` flag won't be set so the cookie is exposed
         """
+
         # In email mode (#130) the admin password is never read at
         # sign-in — the magic-link to ``admin_email`` is the credential.
         # An auto-generated value is fine; the trip-wire only matters
@@ -766,7 +759,8 @@ class Parbaked:
         if unsafe_generated:
             cmds = "\n".join(
                 f"  export {self._PROD_SECRET_HINTS[k]}=$(openssl rand -hex 32)"
-                for k in unsafe_generated if k in self._PROD_SECRET_HINTS
+                for k in unsafe_generated
+                if k in self._PROD_SECRET_HINTS
             )
             raise RuntimeError(
                 "parbaked refuses to start in production with auto-generated "
@@ -787,9 +781,7 @@ class Parbaked:
         unsafe_persisted = [k for k in self._from_disk if _is_unsafe(k)]
         if unsafe_persisted:
             envs = ", ".join(
-                self._PROD_SECRET_HINTS[k]
-                for k in unsafe_persisted
-                if k in self._PROD_SECRET_HINTS
+                self._PROD_SECRET_HINTS[k] for k in unsafe_persisted if k in self._PROD_SECRET_HINTS
             )
             raise RuntimeError(
                 "parbaked refuses to start in production with secrets read "
@@ -1008,9 +1000,7 @@ class Parbaked:
             # Per-subdir breakdown only when there are non-root buckets
             # to show. A flat ``routes/index.py`` + ``routes/dashboard.py``
             # layout would otherwise render "5 (/ × 5)" which is noise.
-            non_root = sorted(
-                (k, v) for k, v in route_breakdown.items() if k
-            )
+            non_root = sorted((k, v) for k, v in route_breakdown.items() if k)
             root_count = route_breakdown.get("", 0)
             if non_root:
                 parts = [f"/{name} × {count}" for name, count in non_root]
@@ -1025,9 +1015,7 @@ class Parbaked:
                 # original "/ × N" noise we wanted to avoid).
                 if root_count:
                     parts.append(f"/ × {root_count}")
-                rows.append(
-                    f"  {'routes':<{label_width}}{route_total} ({', '.join(parts)})"
-                )
+                rows.append(f"  {'routes':<{label_width}}{route_total} ({', '.join(parts)})")
             else:
                 rows.append(f"  {'routes':<{label_width}}{route_total}")
         return rows

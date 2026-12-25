@@ -211,16 +211,12 @@ def verify_hmac(
         # Defensive: a caller passing ``str`` would still verify if we
         # encoded it here, but silently re-encoding hides bugs in the
         # caller's request-body handling. Be explicit.
-        raise TypeError(
-            f"verify_hmac body must be bytes, got {type(body).__name__}"
-        )
+        raise TypeError(f"verify_hmac body must be bytes, got {type(body).__name__}")
 
     try:
         digestmod = getattr(hashlib, algorithm)
     except AttributeError as exc:
-        raise ValueError(
-            f"unsupported HMAC algorithm: {algorithm!r}"
-        ) from exc
+        raise ValueError(f"unsupported HMAC algorithm: {algorithm!r}") from exc
 
     sig_hex, inline_ts = _parse_signature_header(
         signature_header_value, expected_algorithm=algorithm
@@ -238,13 +234,9 @@ def verify_hmac(
     # (Twilio), we still only sign the body — Twilio's spec signs the
     # URL, not a timestamp-prefixed body, and supporting that is out of
     # scope here. For now the rule is simple: inline ``t=`` ⇒ prepend.
-    signed_payload = (
-        f"{inline_ts}.".encode() + body if inline_ts is not None else body
-    )
+    signed_payload = f"{inline_ts}.".encode() + body if inline_ts is not None else body
 
-    expected = hmac.new(
-        secret.encode("utf-8"), signed_payload, digestmod
-    ).hexdigest()
+    expected = hmac.new(secret.encode("utf-8"), signed_payload, digestmod).hexdigest()
 
     if not hmac.compare_digest(expected, sig_hex):
         return False
@@ -325,9 +317,7 @@ def webhook(
     try:
         getattr(hashlib, algorithm)
     except AttributeError as exc:
-        raise ValueError(
-            f"@webhook: unsupported HMAC algorithm {algorithm!r}"
-        ) from exc
+        raise ValueError(f"@webhook: unsupported HMAC algorithm {algorithm!r}") from exc
 
     if not os.environ.get(secret_env):
         raise RuntimeError(
@@ -366,15 +356,11 @@ def webhook(
             # a dict lookup.
             secret = os.environ.get(cfg.secret_env)
             if not secret:
-                raise HTTPException(
-                    status_code=401, detail=_INVALID_SIGNATURE_DETAIL
-                )
+                raise HTTPException(status_code=401, detail=_INVALID_SIGNATURE_DETAIL)
 
             sig = request.headers.get(cfg.signature_header)
             if not sig:
-                raise HTTPException(
-                    status_code=401, detail=_INVALID_SIGNATURE_DETAIL
-                )
+                raise HTTPException(status_code=401, detail=_INVALID_SIGNATURE_DETAIL)
 
             ts_value: str | None = None
             if cfg.timestamp_header:
@@ -390,9 +376,7 @@ def webhook(
                 max_age_seconds=cfg.max_age_seconds,
             )
             if not ok:
-                raise HTTPException(
-                    status_code=401, detail=_INVALID_SIGNATURE_DETAIL
-                )
+                raise HTTPException(status_code=401, detail=_INVALID_SIGNATURE_DETAIL)
 
             # Dispatch to the wrapped handler. Support both async and
             # sync handlers — sync ones are run in the same loop via
