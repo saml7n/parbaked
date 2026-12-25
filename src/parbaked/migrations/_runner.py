@@ -343,7 +343,6 @@ def _harden_sqlite_db_perms(engine: Engine) -> None:
 
 _RACE_ERROR_MARKERS = (
     "already exists",
-    "unique constraint",
     "database is locked",
     "database table is locked",
     "database schema is locked",
@@ -353,7 +352,12 @@ _RACE_ERROR_MARKERS = (
 
 def _is_migration_race_error(exc: BaseException) -> bool:
     message = str(exc).lower()
-    return any(marker in message for marker in _RACE_ERROR_MARKERS)
+    if any(marker in message for marker in _RACE_ERROR_MARKERS):
+        return True
+    # Only a PK collision on the schema-version table is a migration race;
+    # data-level UNIQUE failures (e.g. case-variant users.email in _003)
+    # must propagate unmodified.
+    return "unique constraint" in message and "_parbaked_schema_version" in message
 
 
 def _migration_race_error(exc: BaseException) -> MigrationStateCorrupt:

@@ -1261,3 +1261,45 @@ def test_apply_migrations_concurrent_race_zero_timeout_stress(
                 assert rows[0].version == latest
         finally:
             verify_engine.dispose()
+
+
+def test_apply_migrations_email_case_collision_propagates_integrity_error(
+    tmp_path: Path,
+) -> None:
+    """Data-level UNIQUE failures (e.g. case-variant emails in a legacy
+    pre-0003 DB) must propagate as ``IntegrityError``, not be misclassified
+    as a ``MigrationStateCorrupt`` migration race.
+    """
+    from sqlalchemy.exc import IntegrityError
+
+    from parbaked.migrations import MigrationStateCorrupt
+
+    db_path = tmp_path / "email_collision.db"
+    engine = create_engine(f"sqlite:///{db_path}")
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE users ("
+                " id VARCHAR PRIMARY KEY,"
+                " email VARCHAR UNIQUE NOT NULL,"
+                " name VARCHAR NOT NULL,"
+                " password_hash VARCHAR NOT NULL,"
+                " status VARCHAR NOT NULL,"
+                " email_verified_at TIMESTAMP,"
+                " created_at TIMESTAMP NOT NULL,"
+                " approved_at TIMESTAMP)"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO users (id, email, name, password_hash, status, "
+                "created_at) VALUES "
+                "('u1', 'Foo@Example.COM', 'Foo', 'h', 'active', '2026-01-01'),"
+                "('u2', 'foo@example.com', 'foo', 'h', 'active', '2026-01-02')"
+            )
+        )
+
+    with pytest.raises(IntegrityError) as exc_info:
+        apply_migrations(engine)
+    assert not isinstance(exc_info.value, MigrationStateCorrupt)
+    assert "migration race" not in str(exc_info.value)
