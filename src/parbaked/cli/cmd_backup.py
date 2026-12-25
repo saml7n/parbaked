@@ -36,6 +36,7 @@ def backup(
         BackupError,
         backup_dir,
         create_backup,
+        protect_manual_backup,
         scheduled_backup_name,
         sqlite_db_path,
     )
@@ -46,6 +47,8 @@ def backup(
         db_path = sqlite_db_path(config.database_url)
         target = out or backup_dir(config) / scheduled_backup_name(datetime.now(UTC).date())
         info = create_backup(db_path, target)
+        if out is not None:
+            protect_manual_backup(target, backup_dir(config))
     except (BackupError, OSError) as exc:
         raise _fail(str(exc), as_json=as_json) from None
     if as_json:

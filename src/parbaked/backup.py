@@ -27,6 +27,7 @@ logger = logging.getLogger("parbaked.backup")
 
 SCHEDULED_NAME_RE = re.compile(r"^parbaked-(\d{4}-\d{2}-\d{2})\.db$")
 LOCK_SUFFIX = ".server.lock"
+MANUAL_MANIFEST = ".manual-backups"
 
 
 class BackupError(Exception):
@@ -145,19 +146,31 @@ def _exists(path: Path) -> bool:
 def _looks_live(path: Path) -> bool:
     """A DB a server has open (lock file) or with uncheckpointed sidecars.
 
-    Pre-restore copies keep a WAL/journal for recovery and are never live."""
+    A server lock always means live, whatever the name. Without one,
+    pre-restore copies may keep a WAL/journal for recovery."""
+    try:
+        real = path.resolve()
+    except OSError:
+        real = path
+    if any(_exists(p.with_name(p.name + LOCK_SUFFIX)) for p in (path, real)):
+        return True
     if path.name.startswith("pre-restore-"):
         return False
-    return any(_exists(path.with_name(path.name + s)) for s in (LOCK_SUFFIX, "-wal", "-journal"))
+    return any(_exists(path.with_name(path.name + s)) for s in ("-wal", "-journal"))
 
 
-def list_backups(directory: Path) -> list[BackupInfo]:
-    """Return ``*.db`` files in ``directory``, newest first."""
+def list_backups(directory: Path, *, live: Path | None = None) -> list[BackupInfo]:
+    """Return ``*.db`` files in ``directory``, newest first.
+
+    ``live`` (the configured database) is never listed."""
     if not directory.is_dir():
         return []
+    live_real = live.resolve() if live is not None else None
     items = []
     for p in directory.iterdir():
         if p.suffix != ".db" or p.name.startswith(".") or _looks_live(p):
+            continue
+        if live_real is not None and p.resolve() == live_real:
             continue
         try:
             if p.is_file():
@@ -167,6 +180,28 @@ def list_backups(directory: Path) -> list[BackupInfo]:
     return sorted(items, key=lambda i: (i.modified_at, i.name), reverse=True)
 
 
+def _manual_names(directory: Path) -> set[str]:
+    try:
+        text = (directory / MANUAL_MANIFEST).read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError):
+        return set()
+    return {line.strip() for line in text.splitlines() if line.strip()}
+
+
+def protect_manual_backup(path: Path, directory: Path) -> None:
+    """Exempt a ``--out`` backup inside ``directory`` from retention when its
+    name matches the scheduled ``parbaked-YYYY-MM-DD.db`` pattern."""
+    if not SCHEDULED_NAME_RE.match(path.name):
+        return
+    if path.resolve().parent != directory.resolve():
+        return
+    names = _manual_names(directory) | {path.name}
+    manifest = directory / MANUAL_MANIFEST
+    tmp = manifest.with_name(f"{manifest.name}.tmp-{os.getpid()}")
+    tmp.write_text("".join(f"{n}\n" for n in sorted(names)), encoding="utf-8")
+    os.replace(tmp, manifest)
+
+
 def apply_retention(
     directory: Path, *, daily: int, weekly: int, protect: Path | None = None
 ) -> list[Path]:
@@ -174,15 +209,17 @@ def apply_retention(
 
     Keeps the newest ``daily`` dated files plus the newest file of each of
     the ``weekly`` most recent ISO weeks. Only ``parbaked-YYYY-MM-DD.db``
-    files are considered; manual ``--out`` and pre-restore files are kept.
-    ``protect`` (the live database) is never deleted.
+    files are considered; manual ``--out`` (see ``protect_manual_backup``)
+    and pre-restore files are kept. ``protect`` (the live database) is
+    never deleted.
     """
     if not directory.is_dir():
         return []
+    manual = _manual_names(directory)
     dated: list[tuple[date, Path]] = []
     for path in directory.iterdir():
         match = SCHEDULED_NAME_RE.match(path.name)
-        if not match or not path.is_file():
+        if not match or path.name in manual or not path.is_file():
             continue
         try:
             dated.append((date.fromisoformat(match.group(1)), path))
@@ -224,7 +261,8 @@ def run_scheduled_backup(
     when the interval is shorter than a day, so each tick captures new data).
     """
     target = directory / scheduled_backup_name(today or datetime.now(UTC).date())
-    info = None if target.exists() and not refresh else create_backup(db_path, target)
+    keep = target.exists() and (not refresh or target.name in _manual_names(directory))
+    info = None if keep else create_backup(db_path, target)
     apply_retention(directory, daily=daily, weekly=weekly, protect=db_path)
     return info
 
@@ -486,13 +524,22 @@ def _restore_snapshot(
         # Nothing to preserve but orphaned WAL/journal files, which SQLite
         # would otherwise apply to the restored data: move them aside first.
         orphans = pre_restore_dir / f"orphaned-{stamp}.db"
-        for suffix in ("-wal", "-shm", "-journal"):
-            side = db_path.with_name(db_path.name + suffix)
-            if side.exists():
-                pre_restore_dir.mkdir(parents=True, exist_ok=True)
-                _move_private(side, orphans.with_name(orphans.name + suffix))
-        # Move the snapshot into place (no second copy).
-        os.replace(snapshot, db_path)
+        moved: list[tuple[Path, Path]] = []
+        try:
+            for suffix in ("-wal", "-shm", "-journal"):
+                side = db_path.with_name(db_path.name + suffix)
+                if side.exists():
+                    pre_restore_dir.mkdir(parents=True, exist_ok=True)
+                    aside = orphans.with_name(orphans.name + suffix)
+                    _move_private(side, aside)
+                    moved.append((side, aside))
+            # Move the snapshot into place (no second copy).
+            os.replace(snapshot, db_path)
+        except OSError:
+            # Put the orphans back so a failed restore loses nothing.
+            for side, aside in reversed(moved):
+                _move_private(aside, side)
+            raise
         return _restore_result(backup_path, db_path, version, None)
     pre_restore: Path | None = None
     live_readable = True

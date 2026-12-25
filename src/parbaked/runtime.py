@@ -790,6 +790,7 @@ def _start_backup_services(
     db_path = Path(database)
     backups_path = _backup.backup_dir(config, project_root)
     app.state.parbaked_backup_dir = backups_path
+    app.state.parbaked_db_path = db_path
     lock = _backup.ServerLock(db_path)
     if lock.acquire():
         app.state.parbaked_server_lock = lock

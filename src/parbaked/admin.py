@@ -747,13 +747,25 @@ def _backups_directory(request: Request, config: ParbakedConfig) -> Path:
     return resolved if resolved is not None else backup_dir(config)
 
 
+def _live_db_path(request: Request, config: ParbakedConfig) -> Path | None:
+    from parbaked.backup import BackupError, sqlite_db_path
+
+    resolved = getattr(request.app.state, "parbaked_db_path", None)
+    if resolved is not None:
+        return resolved
+    try:
+        return sqlite_db_path(config.database_url)
+    except BackupError:
+        return None
+
+
 def _render_backups_dashboard(
-    *, config: ParbakedConfig, directory: Path, prefix: str
+    *, config: ParbakedConfig, directory: Path, prefix: str, live: Path | None = None
 ) -> HTMLResponse:
     """Render ``/auth/admin/backups`` (#704): name, size, timestamp, download."""
     from parbaked.backup import list_backups
 
-    items = list_backups(directory)
+    items = list_backups(directory, live=live)
     if not items:
         table_html = '<p class="empty">No backups yet.</p>'
     else:
@@ -1253,7 +1265,10 @@ def build_admin_router(
     )
     def backups_dashboard(request: Request) -> HTMLResponse:
         return _render_backups_dashboard(
-            config=config, directory=_backups_directory(request, config), prefix=prefix
+            config=config,
+            directory=_backups_directory(request, config),
+            prefix=prefix,
+            live=_live_db_path(request, config),
         )
 
     @router.get("/backups/{name}", dependencies=[Depends(_require_admin)])
@@ -1262,7 +1277,14 @@ def build_admin_router(
 
         # Only names from the listing are served — never a caller-built path.
         directory = _backups_directory(request, config)
-        match = next((item for item in list_backups(directory) if item.name == name), None)
+        match = next(
+            (
+                item
+                for item in list_backups(directory, live=_live_db_path(request, config))
+                if item.name == name
+            ),
+            None,
+        )
         if match is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Backup not found")
         return FileResponse(

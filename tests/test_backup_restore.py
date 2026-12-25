@@ -915,3 +915,102 @@ def test_server_lock_with_too_long_name_does_not_raise(tmp_path: Path) -> None:
     assert not lock.acquire()
     assert lock.unavailable
     lock.release()
+
+
+# ---- TESTER regressions -------------------------------------------------
+
+
+def test_restore_into_missing_db_puts_orphans_back_when_swap_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import parbaked.backup as backup_mod
+
+    db = tmp_path / "app.db"
+    (tmp_path / "app.db-wal").write_bytes(b"orphan wal")
+    (tmp_path / "app.db-journal").write_bytes(b"orphan journal")
+    backup = _make_db(tmp_path / "backup.db", "from-backup")
+    real_replace = os.replace
+
+    def failing_swap(src, dst):
+        if Path(dst) == db.resolve():
+            raise OSError(5, "I/O error")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(backup_mod.os, "replace", failing_swap)
+    with pytest.raises(OSError):
+        restore_backup(backup, db, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path / "bk")
+    assert (tmp_path / "app.db-wal").read_bytes() == b"orphan wal"
+    assert (tmp_path / "app.db-journal").read_bytes() == b"orphan journal"
+    assert not list((tmp_path / "bk").glob("orphaned-*"))
+    assert not db.exists()
+
+
+def test_retention_keeps_manual_out_backup_with_scheduled_name(project: Path) -> None:
+    bk = project / ".parbaked" / "backups"
+    r = _cli(project, "backup", "--out", ".parbaked/backups/parbaked-2020-01-01.db")
+    assert r.returncode == 0, r.stderr
+    manual = bk / "parbaked-2020-01-01.db"
+    for i in range(10):
+        (bk / scheduled_backup_name(date(2026, 1, 1) + timedelta(days=i))).write_bytes(b"x")
+    removed = apply_retention(bk, daily=1, weekly=0)
+    assert manual not in removed and manual.exists()
+    assert _marker(manual) == "live"
+    assert len(removed) == 9
+
+
+def test_scheduled_refresh_does_not_overwrite_manual_backup(tmp_path: Path) -> None:
+    from parbaked.backup import protect_manual_backup
+
+    bk = tmp_path / "bk"
+    db = _make_db(tmp_path / "app.db", "later")
+    manual = bk / scheduled_backup_name(date(2026, 3, 1))
+    create_backup(_make_db(tmp_path / "old.db", "manual"), manual)
+    protect_manual_backup(manual, bk)
+    run_scheduled_backup(db, bk, daily=1, weekly=0, today=date(2026, 3, 1), refresh=True)
+    assert _marker(manual) == "manual"
+
+
+def test_protect_manual_backup_ignores_other_names_and_dirs(tmp_path: Path) -> None:
+    from parbaked.backup import MANUAL_MANIFEST, protect_manual_backup
+
+    bk = tmp_path / "bk"
+    bk.mkdir()
+    protect_manual_backup(bk / "snap.db", bk)
+    protect_manual_backup(tmp_path / "parbaked-2026-01-01.db", bk)
+    assert not (bk / MANUAL_MANIFEST).exists()
+
+
+def test_list_backups_hides_live_db_named_pre_restore(tmp_path: Path) -> None:
+    live = _make_db(tmp_path / "pre-restore-live.db", "live")
+    lock = ServerLock(live)
+    assert lock.acquire()
+    try:
+        assert list_backups(tmp_path) == []
+    finally:
+        lock.release()
+    (tmp_path / "pre-restore-live.db-wal").write_bytes(b"wal")
+    assert list_backups(tmp_path, live=live) == []
+    assert [b.name for b in list_backups(tmp_path)] == ["pre-restore-live.db"]
+
+
+def test_list_backups_hides_symlink_to_locked_live_db(tmp_path: Path) -> None:
+    live = _make_db(tmp_path / "app.db", "live")
+    bk = tmp_path / "bk"
+    bk.mkdir()
+    (bk / "pre-restore-link.db").symlink_to(live)
+    lock = ServerLock(live)
+    assert lock.acquire()
+    try:
+        assert list_backups(bk) == []
+    finally:
+        lock.release()
+
+
+def test_admin_backups_hides_locked_pre_restore_named_db(admin_client) -> None:
+    client, bk = admin_client
+    bk.mkdir()
+    (bk / "pre-restore-live.db").write_bytes(b"live-bytes")
+    (bk / "pre-restore-live.db.server.lock").write_text("1\n")
+    assert admin_login(client, "testadminpass").status_code == 303
+    assert "pre-restore-live.db" not in client.get("/auth/admin/backups").text
+    assert client.get("/auth/admin/backups/pre-restore-live.db").status_code == 404

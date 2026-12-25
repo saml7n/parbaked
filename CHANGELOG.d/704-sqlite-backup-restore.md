@@ -2,7 +2,7 @@
 
 - `parbaked backup [--out PATH]` writes a consistent copy of the SQLite database using SQLite's online backup API (default `.parbaked/backups/parbaked-YYYY-MM-DD.db`), with `--json` output (#704).
 - `parbaked restore PATH --yes` restores a backup after checking it is a parbaked SQLite database whose schema version is not newer than the installed parbaked; it refuses without `--yes` or while a server holds the database's `<db>.server.lock`, and saves a `pre-restore-*.db` copy first (#704).
-- The app takes a scheduled backup on boot (`parbaked dev` and production) and every 24 hours, keeping the last 7 daily and 4 weekly backups. Configure with the `[backups]` block in `parbaked.toml` (`enabled`, `dir`, `daily`, `weekly`, `hours`) or `PARBAKED_BACKUPS_*` env vars (#704).
+- The app takes a scheduled backup on boot (`parbaked dev` and production) and every 24 hours, keeping the last 7 daily and 4 weekly backups; `--out` backups are never pruned, even when named like a scheduled one. Configure with the `[backups]` block in `parbaked.toml` (`enabled`, `dir`, `daily`, `weekly`, `hours`) or `PARBAKED_BACKUPS_*` env vars (#704).
 - `/auth/admin/backups` lists backups with size and timestamp and serves downloads to signed-in admins; only files from the listing can be downloaded (#704).
 
 ### Changed
