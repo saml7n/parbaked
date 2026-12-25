@@ -20,6 +20,7 @@ import os
 import re
 import tomllib
 import unicodedata
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Literal
 
@@ -42,6 +43,10 @@ logger = logging.getLogger("parbaked.config")
 
 Environment = Literal["development", "production"]
 
+_toml_file_override: ContextVar[Path | None] = ContextVar(
+    "_parbaked_toml_file_override", default=None
+)
+
 
 class _StrictTomlConfigSettingsSource(TomlConfigSettingsSource):
     """TOML source that rejects unknown top-level keys (#191).
@@ -58,7 +63,11 @@ class _StrictTomlConfigSettingsSource(TomlConfigSettingsSource):
     """
 
     def __init__(self, settings_cls: type[BaseSettings]) -> None:
-        super().__init__(settings_cls)
+        override = _toml_file_override.get()
+        if override is not None:
+            super().__init__(settings_cls, toml_file=override)
+        else:
+            super().__init__(settings_cls)
         self._reject_unknown_keys(settings_cls, self.toml_data)
 
     def _read_file(self, file_path: Path) -> dict[str, Any]:
@@ -414,6 +423,21 @@ class ParbakedConfig(BaseSettings):
         extra="ignore",
         case_sensitive=False,
     )
+
+    @classmethod
+    def from_project_root(
+        cls,
+        project_root: Path | str,
+        **kwargs: Any,
+    ) -> ParbakedConfig:
+        """Load config from ``project_root`` (``.env`` and ``parbaked.toml``)
+        without mutating the process-global working directory (#801)."""
+        root = Path(project_root).resolve()
+        token = _toml_file_override.set(root / "parbaked.toml")
+        try:
+            return cls(_env_file=root / ".env", **kwargs)
+        finally:
+            _toml_file_override.reset(token)
 
     @classmethod
     def settings_customise_sources(
