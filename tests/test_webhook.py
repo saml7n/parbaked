@@ -152,12 +152,7 @@ def test_verify_hmac_separate_timestamp_header_enforces_replay_window() -> None:
     body = b"hello"
     sig = _github_sign(body, "k")  # signature is over body only
     old_ts = str(int(time.time()) - 3600)
-    assert (
-        verify_hmac(
-            body, sig, "k", timestamp_header_value=old_ts, max_age_seconds=300
-        )
-        is False
-    )
+    assert verify_hmac(body, sig, "k", timestamp_header_value=old_ts, max_age_seconds=300) is False
 
 
 # ---- decorator: 401 / 200 paths ----
@@ -213,9 +208,7 @@ def test_decorator_returns_200_on_valid_signature(
 
     client = _build_app_with_route(handler)
     sig = _github_sign(body, "supersecret")
-    r = client.post(
-        "/wh", content=body, headers={"X-Hub-Signature-256": sig}
-    )
+    r = client.post("/wh", content=body, headers={"X-Hub-Signature-256": sig})
     assert r.status_code == 200, r.text
     assert r.json() == {"received": "Practicality beats purity."}
 
@@ -310,9 +303,7 @@ def test_decorator_handles_stripe_style_header(
 
     client = _build_app_with_route(handler)
     sig = _stripe_sign(body, "whsec_test", ts)
-    r = client.post(
-        "/wh", content=body, headers={"Stripe-Signature": sig}
-    )
+    r = client.post("/wh", content=body, headers={"Stripe-Signature": sig})
     assert r.status_code == 200, r.text
 
 
@@ -334,9 +325,7 @@ def test_decorator_rejects_replayed_stripe_signature(
 
     client = _build_app_with_route(handler)
     sig = _stripe_sign(body, "whsec_test", old_ts)
-    r = client.post(
-        "/wh", content=body, headers={"Stripe-Signature": sig}
-    )
+    r = client.post("/wh", content=body, headers={"Stripe-Signature": sig})
     assert r.status_code == 401
 
 
@@ -459,6 +448,43 @@ def test_verify_hmac_stripe_v1_still_treated_as_sha256() -> None:
     digest = hmac.new(b"k", f"{ts}.".encode() + body, hashlib.sha256).hexdigest()
     sig = f"t={ts},v1={digest}"
     assert verify_hmac(body, sig, "k", algorithm="sha256") is True
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+@pytest.mark.parametrize(
+    ("algorithm", "signature_format", "status"),
+    [
+        ("sha256", "md5={digest}", 401),
+        ("sha256", "sha256={digest}", 200),
+        ("sha256", "SHA256={digest}", 200),
+        ("sha256", "{digest}", 200),
+        ("sha256", "t={ts},v1={digest}", 200),
+        ("sha256", "", 401),
+        ("sha512", "sha512={digest}", 200),
+        ("sha512", "sha256={digest}", 401),
+        ("sha512", "t={ts},v1={digest}", 401),
+    ],
+)
+def test_decorator_binds_signature_tag_to_configured_algorithm(
+    monkeypatch: pytest.MonkeyPatch, algorithm: str, signature_format: str, status: int
+) -> None:
+    secret = "webhook-test-secret"
+    monkeypatch.setenv("WH_SECRET", secret)
+    body = b"payload"
+    ts = int(time.time())
+    signed_body = f"{ts}.".encode() + body if "{ts}" in signature_format else body
+    digest = hmac.new(secret.encode(), signed_body, algorithm).hexdigest()
+    signature = signature_format.format(ts=ts, digest=digest)
+
+    @webhook(secret_env="WH_SECRET", signature_header="X-Sig", algorithm=algorithm)
+    async def handler(request: Request) -> dict[str, bool]:
+        return {"ok": True}
+
+    response = _build_app_with_route(handler).post(
+        "/wh", content=body, headers={"X-Sig": signature}
+    )
+    assert response.status_code == status
+    assert response.json() == ({"ok": True} if status == 200 else {"detail": "invalid signature"})
 
 
 # ---- #900: empty algo-tag (=<hex>) sibling of #3a ----
