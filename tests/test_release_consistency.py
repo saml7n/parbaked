@@ -311,9 +311,6 @@ def test_server_json_lockstep_with_prior_stable_tag() -> None:
     ``registryType``, ``runtimeArguments``) must stay in lockstep with the
     most recent prior stable tag that ships ``server.json`` (#461).
     """
-    if not SERVER_JSON.is_file():
-        pytest.skip("server.json not present in checkout")
-
     try:
         tag_result = subprocess.run(
             ["git", "tag", "--list", "v*"],
@@ -354,6 +351,12 @@ def test_server_json_lockstep_with_prior_stable_tag() -> None:
 
     if prior_tag is None or prior_data is None:
         pytest.skip("No prior stable tag contains server.json")
+
+    assert SERVER_JSON.is_file(), (
+        f"server.json is missing in current checkout, but prior stable tag "
+        f"{prior_tag} ships server.json. Restore server.json or sync the "
+        f"removal across release lines."
+    )
 
     current_data = json.loads(SERVER_JSON.read_text())
     drifts = _check_server_json_lockstep(current_data, prior_data, prior_tag)

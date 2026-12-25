@@ -4,11 +4,9 @@ name: cut-release
 # after verifying the version input against the four-file + server.json
 # release-consistency lockstep and running the full test suite (#375).
 #
-# Note on downstream publishing: GitHub Actions intentionally does not
-# trigger `on: push: tags` workflows (such as release.yml) from tag pushes
-# made with the default GITHUB_TOKEN. When publishing to PyPI is desired,
-# trigger `.github/workflows/release.yml` manually via workflow_dispatch
-# with `tag: vX.Y.Z`.
+# Tag-only workflow: GitHub Actions does not trigger `on: push: tags`
+# workflows from tag pushes made with the default GITHUB_TOKEN, so this
+# workflow only creates the Git tag and does not publish packages.
 
 on:
   workflow_dispatch:
@@ -42,7 +40,7 @@ jobs:
           import sys
           import tomllib
 
-          version = os.environ["INPUT_VERSION"].strip()
+          version = os.environ["INPUT_VERSION"]
           if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
               sys.exit(
                   f"Invalid version {version!r}: pass an unprefixed X.Y.Z "
