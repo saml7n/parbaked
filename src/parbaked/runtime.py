@@ -912,7 +912,8 @@ def _create_app_inner(
 
     merged_kwargs.setdefault("project_root", project_root)
     try:
-        pb = Parbaked(app, config=config, banner=False, **merged_kwargs)
+        spa_root = _resolve_frontend_root(config, project_root=project_root)
+        pb = Parbaked(app, config=config, banner=False, _spa_root=spa_root, **merged_kwargs)
     except _NoSuchModuleError_pb as exc:
         from parbaked.cli._db import _format_no_such_module
 
@@ -960,8 +961,6 @@ def _create_app_inner(
     # pattern in ``auth/router.py``) doesn't reach admin or consumer
     # routes; this pass does it once, here, for the whole app.
     _add_trailing_slash_aliases(app)
-
-    _mount_frontend(app, config, project_root=project_root)
 
     # Durable job worker (#308 part 1 / #445) — start a background
     # polling thread iff the consumer has registered any
@@ -1305,45 +1304,16 @@ def _autoload_consumer_hooks(project_root: Path) -> dict[str, Any]:
     return discovered
 
 
-def _mount_frontend(
-    app: FastAPI,
+def _resolve_frontend_root(
     config: ParbakedConfig,
     *,
     project_root: Path | None = None,
-) -> None:
-    """Mount the user's frontend at ``/`` if a ``[frontend]`` block is
-    configured (#115).
-
-    When ``build_command`` is set, the runtime image holds the build
-    output at ``source_dir/dist_subpath`` (see ``deploy_gen``); we
-    serve that. Otherwise the raw ``source_dir`` is the static root.
-
-    Skipped silently when the directory doesn't exist — that way a
-    dev who hasn't run their frontend build yet can still hit the API
-    while iterating.
-
-    ``html=True`` gives SPA fallback: any unmatched path (that the
-    earlier auth/user routers also didn't claim) serves ``index.html``
-    so HTML5 history routing works for React Router / Vue Router /
-    etc. without server changes.
-
-    Replacing the starter ``web/index.html`` with your own framework?
-    The starter quietly satisfies a contract with the auth API (CSP
-    nonce on inline scripts, label-for pairing, ``autocomplete=``
-    tokens password managers expect, 422 detail array rendering, the
-    three-state ``/auth/me`` machine, etc.). See AGENTS.md →
-    "Replacing the starter — what you take on" for the full list (#316).
+) -> Path | None:
+    """Resolve and validate the frontend static root directory, or return
+    ``None`` when no frontend is configured or the directory is absent.
     """
     if not config.frontend or not config.frontend.source_dir:
-        return
-    from fastapi import HTTPException
-    from fastapi.responses import HTMLResponse
-    from fastapi.staticfiles import StaticFiles
-    from starlette.exceptions import HTTPException as StarletteHTTPException
-    from starlette.responses import FileResponse
-
-    from parbaked.security_headers import CSP_NONCE_PLACEHOLDER
-
+        return None
     raw_source = Path(config.frontend.source_dir)
     if not raw_source.is_absolute() and project_root is not None:
         serve_root = project_root / raw_source
@@ -1358,12 +1328,7 @@ def _mount_frontend(
             "block if you don't want a frontend mounted.",
             serve_root,
         )
-        return
-    # Directory exists but index.html is missing → StaticFiles would still
-    # mount, but the SPA fallback (html=True) plus the SPAStaticFiles 404
-    # rewrite would just return 404s with no diagnostic. Warn loudly so a
-    # vibe-coder who emptied web/ by accident doesn't burn 20 minutes
-    # chasing a phantom routing bug (#171).
+        return None
     if not (serve_root / "index.html").is_file():
         logger.warning(
             "frontend mount: %s/index.html not found — frontend will 404. "
@@ -1372,258 +1337,290 @@ def _mount_frontend(
             serve_root,
             serve_root,
         )
+    return serve_root
 
-    class SPAStaticFiles(StaticFiles):
-        """``StaticFiles`` with SPA history-routing fallback.
 
-        Starlette's ``html=True`` serves ``index.html`` for directory
-        roots but 404s for arbitrary unmatched paths like
-        ``/dashboard/settings``. SPAs that use HTML5 history routing
-        (React Router, Vue Router) need those to serve ``index.html``
-        too so the client-side router can pick up the path. Catch the
-        404 and rewrite.
+class SPAFallbackMiddleware:
+    """Dedicated ASGI middleware for serving a static SPA with history-routing
+    fallback (#797).
 
-        Gate the rewrite on the ``Accept`` header so that JSON-explicit
-        API clients (``Accept: application/json``) still get a 404
-        instead of being silently handed an HTML body. Browsers send
-        ``Accept: text/html,...`` (or ``*/*``) and continue to get the
-        SPA fallback. Missing ``Accept`` is treated as ``*/*`` because
-        that's what most clients default to. (#132)
+    Decouples three concerns previously coupled inside ``SPAStaticFiles``:
+    1. Scope-type discrimination (HTTP vs WebSocket vs lifespan) without
+       inheriting Starlette ``StaticFiles``'s HTTP-only ``AssertionError``.
+    2. Backend-vs-frontend route discrimination (``backend_prefixes`` and
+       ``backend_exact`` owned as instance configuration).
+    3. Static file serving (delegated to a plain Starlette ``StaticFiles``
+       so MIME types, ETags, and range handling remain Starlette-standard).
+    """
 
-        Also gate on the request *path*: a request for any path that
-        ends in a non-``.html`` file extension (``/favicon.ico``,
-        ``/robots.txt``, ``/apple-touch-icon.png``, ``/manifest.json``,
-        ``/static/main.js``) is the browser asking for a specific
-        asset — if it isn't on disk, the honest answer is 404.
-        Returning ``index.html``'s body for ``GET /favicon.ico``
-        (#304) is actively misleading: the browser tries to render
-        10KB of HTML as an icon, silently fails, and the developer's
-        Network tab shows ``favicon.ico`` served as ``text/html`` with
-        no console error. Paths with no extension (``/dashboard``,
-        ``/profile``) are still treated as client-side routes and
-        fall back to ``index.html``.
+    def __init__(
+        self,
+        app: Any,
+        *,
+        spa_root: Path | str,
+        backend_prefixes: tuple[str, ...] = _BACKEND_PREFIXES,
+        backend_exact: frozenset[str] = _BACKEND_EXACT,
+    ) -> None:
+        from fastapi.staticfiles import StaticFiles
+
+        self.app = app
+        self._spa_root = Path(spa_root)
+        self._static = StaticFiles(directory=str(self._spa_root), html=True)
+        self._prefixes = backend_prefixes
+        self._exact = backend_exact
+
+    @staticmethod
+    def _path_looks_like_static_asset(path: str) -> bool:
+        """True if ``path`` ends in a non-HTML file extension (#304)."""
+        last_segment = path.rsplit("/", 1)[-1]
+        if "." not in last_segment:
+            return False
+        ext = last_segment.rsplit(".", 1)[-1].lower()
+        if not ext:
+            return False
+        return ext not in ("html", "htm")
+
+    def _path_is_backend_reserved(self, scope: dict[str, Any]) -> bool:
+        """True if ``scope["path"]`` targets a backend-reserved prefix or exact
+        path (#331, #576, #650, #664).
         """
+        url_path = scope.get("path", "") or ""
+        if "\x00" in url_path or "%00" in url_path.lower():
+            return True
+        url_path = re.sub(r"/+", "/", url_path).lower()
+        if len(url_path) > 1 and url_path.endswith("/"):
+            url_path = url_path.rstrip("/")
+        if url_path in self._exact:
+            return True
+        return any(url_path.startswith(p) for p in self._prefixes)
 
-        async def __call__(self, scope, receive, send):
-            # Starlette's ``StaticFiles.__call__`` asserts
-            # ``scope["type"] == "http"`` (starlette/staticfiles.py:91).
-            # parbaked declares no ``@router.websocket(...)`` endpoints
-            # in v1.4, but uvicorn still routes WS upgrades through the
-            # catch-all ``/`` mount — without this short-circuit every
-            # WS upgrade tripped the assertion, returned a 500 with
-            # ~30 lines of Rich traceback, and crashed BEFORE reaching
-            # slowapi's ``@_limit`` decorators. Net result pre-fix
-            # (#737): (1) ~150x log-volume amplification per malicious
-            # WS probe, (2) brute-force buckets on ``/auth/login`` etc.
-            # stayed fresh because the limiter never saw the upgrades,
-            # (3) the raw ``AssertionError`` leaked the starlette
-            # internal path to the client.
-            #
-            # NEW family — sibling of #722 (uvicorn-layer XFF rewrite):
-            # both are scope/transport-layer confusions where the wrong
-            # ASGI surface handles a request shape it was never built
-            # for.
-            if scope["type"] != "http":
-                if scope["type"] == "websocket":
-                    # Policy-violation close code (1008): the SPA mount
-                    # is HTTP-only and the upgrade is refused.
-                    await send({"type": "websocket.close", "code": 1008})
+    @staticmethod
+    def _accepts_html(scope: dict[str, Any]) -> bool:
+        """True if the request accepts HTML (or omits ``Accept``) (#132)."""
+        accept = ""
+        for raw_key, raw_value in scope.get("headers", []):
+            if raw_key.lower() == b"accept":
+                accept = raw_value.decode("latin-1")
+                break
+        if not accept:
+            return True
+        tokens = [tok.split(";", 1)[0].strip().lower() for tok in accept.split(",")]
+        return "text/html" in tokens or "*/*" in tokens or "text/*" in tokens
+
+    @staticmethod
+    def _stamp_csp_nonce(response: Any, scope: dict[str, Any]) -> Any:
+        """Substitute ``CSP_NONCE_PLACEHOLDER`` in HTML ``FileResponse`` bodies
+        with the per-request nonce from ``scope["state"]["csp_nonce"]`` (#262).
+        """
+        from fastapi.responses import HTMLResponse
+        from starlette.responses import FileResponse
+
+        from parbaked.security_headers import CSP_NONCE_PLACEHOLDER
+
+        if not isinstance(response, FileResponse):
+            return response
+        media_type = (response.media_type or "").lower()
+        if not media_type.startswith("text/html"):
+            return response
+        state = scope.get("state") or {}
+        nonce = state.get("csp_nonce")
+        if not nonce:
+            return response
+        file_path = getattr(response, "path", None)
+        if file_path is None:
+            return response
+        try:
+            body = Path(file_path).read_bytes()
+        except OSError:
+            return response
+        if body is None or CSP_NONCE_PLACEHOLDER.encode() not in body:
+            return response
+        rewritten = body.replace(CSP_NONCE_PLACEHOLDER.encode(), nonce.encode())
+        html_response = HTMLResponse(rewritten, status_code=response.status_code)
+        html_response.headers["cache-control"] = "no-store"
+        return html_response
+
+    async def _get_static_response(self, scope: dict[str, Any]) -> Any | None:
+        """Resolve a static file or SPA ``index.html`` fallback, or return
+        ``None`` when the request should keep the downstream 404.
+        """
+        from fastapi import HTTPException
+        from starlette.exceptions import HTTPException as StarletteHTTPException
+
+        rel_path = self._static.get_path(scope)
+        try:
+            response = await self._static.get_response(rel_path, scope)
+        except (HTTPException, StarletteHTTPException) as exc:
+            if (
+                exc.status_code == 404
+                and self._accepts_html(scope)
+                and not self._path_looks_like_static_asset(rel_path)
+            ):
+                try:
+                    response = await self._static.get_response("index.html", scope)
+                except (HTTPException, StarletteHTTPException):
+                    return None
+            else:
+                return None
+        return self._stamp_csp_nonce(response, scope)
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        # Non-HTTP scopes (WebSocket, lifespan, etc.) pass straight through
+        # to the downstream ASGI app — never into Starlette's ``StaticFiles``
+        # which asserts ``scope["type"] == "http"`` (#737, #797).
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        # Only GET/HEAD can be served from static files or SPA fallback;
+        # backend-reserved paths always belong to the downstream app.
+        method = (scope.get("method") or "").upper()
+        if method not in ("GET", "HEAD") or self._path_is_backend_reserved(scope):
+            await self.app(scope, receive, send)
+            return
+
+        # Let downstream FastAPI routes (consumer routes, kernel routes) run
+        # first. If no route matched (``scope.get("route") is None``) and
+        # downstream returned 404 or 405 (e.g. a POST-only consumer route at
+        # the same path as an SPA page), intercept and try static / SPA
+        # fallback; otherwise stream or replay the downstream response
+        # untouched (so a matched route returning 404 keeps its own 404).
+        buffered: list[dict[str, Any]] = []
+        intercepted = False
+
+        async def _intercept_send(message: dict[str, Any]) -> None:
+            nonlocal intercepted
+            if message["type"] == "http.response.start":
+                status = message.get("status")
+                route = scope.get("route")
+                route_methods = getattr(route, "methods", None) if route is not None else None
+                method_matched = route is not None and (
+                    route_methods is None
+                    or method in route_methods
+                    or (method == "HEAD" and "GET" in route_methods)
+                )
+                if status in (404, 405) and not method_matched:
+                    intercepted = True
+                    buffered.append(message)
                     return
-                # ``lifespan`` and any other ASGI scope: silent
-                # passthrough. Raising would break startup/shutdown
-                # of any parent ASGI app that delegates lifespan here.
+                await send(message)
                 return
-            return await super().__call__(scope, receive, send)
+            if intercepted:
+                buffered.append(message)
+                return
+            await send(message)
 
-        @staticmethod
-        def _path_looks_like_static_asset(path: str) -> bool:
-            """True if ``path`` ends in a non-HTML file extension —
-            i.e. the browser is asking for a specific static asset,
-            not a client-side SPA route.
+        await self.app(scope, receive, _intercept_send)
 
-            ``.html`` / ``.htm`` (and the empty extension) are
-            deliberately excluded: a hand-typed ``/about.html`` from a
-            developer mid-migration should still fall back to the SPA
-            (the SPA is itself HTML — the fallback isn't lying about
-            the content type), and a bare path like ``/dashboard`` is
-            unambiguously a route.
+        if not intercepted:
+            return
 
-            We don't bother with an explicit allowlist of asset
-            extensions (.ico/.png/.js/.css/...). Any extension that
-            isn't ``.html``/``.htm`` is, by convention, a file the
-            browser expects to receive verbatim. New asset types
-            (.avif, .webmanifest, .woff3) get covered for free.
-            """
-            last_segment = path.rsplit("/", 1)[-1]
-            if "." not in last_segment:
-                return False
-            ext = last_segment.rsplit(".", 1)[-1].lower()
-            # An empty extension (``foo.``) isn't an asset request.
-            if not ext:
-                return False
-            return ext not in ("html", "htm")
+        spa_response = await self._get_static_response(scope)
+        if spa_response is not None:
+            await spa_response(scope, receive, send)
+            return
 
-        @staticmethod
-        def _path_is_backend_reserved(scope) -> bool:
-            """True if the request URL targets a documented backend
-            surface — anything under ``/auth/``, ``/api/``, ``/webhooks/``
-            or the exact ``/health`` route (#331).
+        # No static file and SPA fallback declined (e.g. JSON Accept or
+        # missing static asset): replay the original downstream 404/405.
+        for msg in buffered:
+            await send(msg)
 
-            The SPA fallback must refuse to rewrite 404s for these
-            paths: ``/auth/loginz`` is a typo'd parbaked auth route,
-            ``/api/userz`` is a typo'd consumer API route, and the
-            JSON consumer that issued the request expects a 4xx JSON
-            body — handing them ``index.html`` and a 200 silently
-            corrupts the API contract.
 
-            We read the URL path off the scope rather than the
-            normalised ``path`` argument ``StaticFiles`` produces
-            (which has stripped its leading ``/`` and applied OS
-            separators). Keeping the prefix list in real-URL shape
-            (``"/auth/"``) keeps it greppable next to the docs.
-
-            Before the membership check, normalise the scope path
-            (#576): uvicorn does not collapse leading double-slashes,
-            so ``//health`` / ``///admin/api`` / ``/Auth/login`` /
-            ``/health%00`` all reach this helper verbatim and would
-            silently fall through to the SPA. JS consumers building
-            URLs via ``new URL("/admin/api/users", baseURL)`` with a
-            trailing-slash baseURL produce ``//admin/api/users``,
-            which is the exact shape that breaks on ``JSON.parse`` of
-            an HTML 200. The normalisation is local to this check —
-            we don't mutate ``scope["path"]`` because other consumers
-            (logging, routing) want the raw form.
-
-            Trailing slash is also collapsed (#650): monitoring
-            scrapers hitting ``GET /health/`` (curl/requests/wget with
-            default ``Accept: */*``) used to fall through to the SPA
-            and receive 200 HTML. ``/openapi.json/`` and
-            ``/admin/api/users/`` had the same shape. a13's #618 added
-            a framework-level POST trailing-slash alias but GET stayed
-            shadowed. Strip a single trailing ``/`` so ``/health/``
-            normalises to ``/health`` and the backend handler runs.
-            Guard ``len > 1`` so the root path ``/`` (the SPA's own
-            entry point) is left alone.
-            """
-            url_path = scope.get("path", "") or ""
-            # NUL byte / %00 in the URL is never a legitimate parbaked
-            # path. Treat as reserved so the SPA fallback refuses it
-            # and the underlying 404 propagates.
-            if "\x00" in url_path or "%00" in url_path.lower():
-                return True
-            # Collapse runs of ``/`` into a single ``/`` and lowercase
-            # for the comparison — parbaked-owned paths are lowercase
-            # by convention, so ``/Auth/login`` must not bypass.
-            url_path = re.sub(r"/+", "/", url_path).lower()
-            # Strip a single trailing ``/`` so ``/health/`` normalises
-            # to ``/health`` (#650). Keep the root ``/`` intact.
-            if len(url_path) > 1 and url_path.endswith("/"):
-                url_path = url_path.rstrip("/")
-            if url_path in _BACKEND_EXACT:
-                return True
-            return any(url_path.startswith(p) for p in _BACKEND_PREFIXES)
-
-        @staticmethod
-        def _accepts_html(scope) -> bool:
-            accept = ""
-            for raw_key, raw_value in scope.get("headers", []):
-                # ASGI guarantees lower-case header names, but be
-                # defensive: some test clients are sloppy.
-                if raw_key.lower() == b"accept":
-                    accept = raw_value.decode("latin-1")
-                    break
-            if not accept:
-                # No Accept header → treat as */* (curl, most stdlib
-                # clients). Serve the SPA so a copy-pasted URL still
-                # works.
-                return True
-            tokens = [tok.split(";", 1)[0].strip().lower() for tok in accept.split(",")]
-            return "text/html" in tokens or "*/*" in tokens or "text/*" in tokens
-
-        @staticmethod
-        def _stamp_csp_nonce(response, scope):
-            """If ``response`` is an HTML ``FileResponse`` carrying the
-            CSP-nonce placeholder, read its body, substitute the real
-            per-request nonce, and return an :class:`HTMLResponse` with
-            the rewritten body. Non-HTML / non-FileResponse responses
-            (and HTML responses without the placeholder) pass through.
-
-            The nonce lives on ``scope["state"]["csp_nonce"]`` — the
-            ``SecurityHeadersMiddleware`` mints it per request before
-            the static mount runs (#262).
-            """
-            if not isinstance(response, FileResponse):
-                return response
-            media_type = (response.media_type or "").lower()
-            if not media_type.startswith("text/html"):
-                return response
-            # ``request.state`` lives at ``scope["state"]`` in Starlette.
-            state = scope.get("state") or {}
-            nonce = state.get("csp_nonce")
-            if not nonce:
-                # No nonce on the scope (security middleware not wired,
-                # or this path bypasses it). Leave the placeholder
-                # in-place rather than ship broken HTML — the route is
-                # already broken and silent substitution would mask it.
-                return response
-            file_path = getattr(response, "path", None)
-            if file_path is None:
-                return response
-            try:
-                body = Path(file_path).read_bytes()
-            except OSError:
-                return response
-            if body is None or CSP_NONCE_PLACEHOLDER.encode() not in body:
-                return response
-            rewritten = body.replace(CSP_NONCE_PLACEHOLDER.encode(), nonce.encode())
-            html_response = HTMLResponse(rewritten, status_code=response.status_code)
-            # The body changes on every response because the substituted
-            # nonce is per-request. The FileResponse's ETag /
-            # Last-Modified are stat-derived (inode, mtime, size) and
-            # would tell the browser "the response hasn't changed" —
-            # triggering a 304 on conditional requests and pinning the
-            # nonce to whatever was minted at first fetch. That would
-            # collapse per-request rotation back to a static value,
-            # making the nonce equivalent to ``'unsafe-inline'`` for
-            # return visitors (#262, Devin). Force ``no-store`` so the
-            # browser always re-fetches and gets a fresh nonce.
-            html_response.headers["cache-control"] = "no-store"
-            return html_response
-
-        async def get_response(self, path, scope):
-            try:
-                response = await super().get_response(path, scope)
-            except (HTTPException, StarletteHTTPException) as exc:
-                # SPA fallback fires only when ALL of these hold:
-                #   - it's a 404 (other errors propagate verbatim)
-                #   - the client accepts HTML (#132 — JSON consumers
-                #     get the honest 404)
-                #   - the path doesn't look like a static-asset
-                #     request (#304 — a missing /favicon.ico should
-                #     404, not get handed index.html and rendered as a
-                #     broken icon)
-                #   - the URL path isn't under a documented backend
-                #     prefix (#331 — a typo'd /auth/loginz or
-                #     /api/userz must surface as 404 JSON, not get
-                #     rewritten to a 200 + index.html and silently
-                #     break the JSON-API contract for consumers)
-                if (
-                    exc.status_code == 404
-                    and self._accepts_html(scope)
-                    and not self._path_looks_like_static_asset(path)
-                    and not self._path_is_backend_reserved(scope)
-                ):
-                    response = await super().get_response("index.html", scope)
-                else:
-                    raise
-            return self._stamp_csp_nonce(response, scope)
-
-    app.mount(
-        "/",
-        SPAStaticFiles(directory=str(serve_root), html=True),
-        name="frontend",
+def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
+    """Mount the user's frontend via :class:`SPAFallbackMiddleware` if a
+    ``[frontend]`` block is configured (#115, #797).
+    """
+    serve_root = _resolve_frontend_root(config)
+    if serve_root is None:
+        return
+    app.add_middleware(
+        SPAFallbackMiddleware,
+        spa_root=serve_root,
+        backend_prefixes=_BACKEND_PREFIXES,
+        backend_exact=_BACKEND_EXACT,
     )
     logger.info("Mounted frontend from %s at /", serve_root)
+
+
+def _spa_fallback_kwargs(config: ParbakedConfig, spa_root: Path | None) -> dict[str, Any] | None:
+    if spa_root is None:
+        return None
+    return {
+        "spa_root": spa_root,
+        "backend_prefixes": _BACKEND_PREFIXES,
+        "backend_exact": _BACKEND_EXACT,
+    }
+
+
+def _body_size_limit_kwargs(config: ParbakedConfig, spa_root: Path | None) -> dict[str, Any]:
+    return {"max_bytes": config.max_body_kb * 1024}
+
+
+def _build_middleware_stack() -> tuple[tuple[type, Any, bool], ...]:
+    """Build the canonical ordered kernel middleware stack (#837).
+
+    Entries are ``(middleware_class, init_kwargs_or_factory, mandatory)``
+    in Starlette ``add_middleware`` registration order (innermost first,
+    outermost last; Starlette ``add_middleware`` is LIFO).
+
+    Request execution order (outermost → innermost):
+      1. ``SecurityHeadersMiddleware`` (mandatory)
+      2. ``_RateLimitPolicyHeaderMiddleware`` (mandatory)
+      3. ``_PreHandlerRateLimitMiddleware`` (mandatory)
+      4. ``ContentTypeGuardMiddleware`` (mandatory)
+      5. ``BodySizeLimitMiddleware`` (mandatory)
+      6. ``SPAFallbackMiddleware`` (optional — only when ``spa_root`` exists)
+    """
+    from parbaked.body_limit import BodySizeLimitMiddleware
+    from parbaked.content_type_guard import ContentTypeGuardMiddleware
+    from parbaked.ratelimit import (
+        _PreHandlerRateLimitMiddleware,
+        _RateLimitPolicyHeaderMiddleware,
+    )
+    from parbaked.security_headers import SecurityHeadersMiddleware
+
+    def _security_headers_kwargs(config: ParbakedConfig, _spa_root: Path | None) -> dict[str, Any]:
+        return {"production": config.env == "production"}
+
+    return (
+        (SPAFallbackMiddleware, _spa_fallback_kwargs, False),
+        (BodySizeLimitMiddleware, _body_size_limit_kwargs, True),
+        (ContentTypeGuardMiddleware, {}, True),
+        (_PreHandlerRateLimitMiddleware, {}, True),
+        (_RateLimitPolicyHeaderMiddleware, {}, True),
+        (SecurityHeadersMiddleware, _security_headers_kwargs, True),
+    )
+
+
+#: Canonical ordered kernel middleware stack (#837).
+#: Each entry is ``(middleware_class, init_kwargs_or_factory, mandatory)``
+#: in Starlette ``add_middleware`` registration order (innermost → outermost).
+#: See ``docs/middleware-ownership.md`` for ordering rationale and invariants.
+_MIDDLEWARE_STACK: tuple[tuple[type, Any, bool], ...] = _build_middleware_stack()
+
+
+def _install_middleware_stack(
+    app: FastAPI,
+    config: ParbakedConfig,
+    *,
+    spa_root: Path | None = None,
+) -> None:
+    """Walk :data:`_MIDDLEWARE_STACK` in order and register each middleware
+    onto ``app`` (#837).
+
+    Mandatory middlewares are always registered and cannot be skipped by
+    consumer configuration. Optional middlewares are registered when their
+    kwargs factory returns a dict (skipped when it returns ``None``).
+    """
+    for mw_cls, kwargs_spec, mandatory in _MIDDLEWARE_STACK:
+        kwargs = kwargs_spec(config, spa_root) if callable(kwargs_spec) else dict(kwargs_spec)
+        if kwargs is None:
+            if mandatory:
+                raise RuntimeError(f"Mandatory middleware {mw_cls.__name__} cannot be disabled")
+            continue
+        app.add_middleware(mw_cls, **kwargs)
+        if mw_cls is SPAFallbackMiddleware and spa_root is not None:
+            logger.info("Mounted frontend from %s at /", spa_root)
 
 
 def _reset_for_tests() -> None:
