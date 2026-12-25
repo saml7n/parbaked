@@ -227,11 +227,16 @@ class TestDoctorSecrets:
         assert prod_payload["ok"] is False
         assert secret_val not in json.dumps(prod_payload)
 
-        # In production with valid jwt_secret but persisted .parbaked.json, secrets check fails.
+        # In production with persisted approval_token_secret in .parbaked.json, secrets check fails.
         monkeypatch.setenv("PARBAKED_JWT_SECRET", "s" * 40)
-        (tmp_path / ".parbaked.json").write_text('{"jwt_secret": "persisted"}', encoding="utf-8")
+        monkeypatch.delenv("PARBAKED_APPROVAL_TOKEN_SECRET", raising=False)
+        (tmp_path / ".parbaked.json").write_text(
+            json.dumps({"approval_token_secret": "persisted" + "x" * 32}),
+            encoding="utf-8",
+        )
         prod_persisted = mcp.tool_doctor()
         assert prod_persisted["ok"] is False
+        assert ".parbaked.json" in _checks_by_name(prod_persisted)["secrets"]["message"]
         assert "persisted" not in json.dumps(prod_persisted)
 
 

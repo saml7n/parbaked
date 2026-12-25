@@ -342,14 +342,13 @@ def _check_secrets(config: ParbakedConfig, project_root: Path) -> DoctorCheck:
             dotenv_vals = dotenv_values(dotenv_file)
 
     def _has_env_secret(env_key: str) -> bool:
-        return bool(os.environ.get(env_key) or dotenv_vals.get(env_key))
+        if env_key in os.environ:
+            return bool(os.environ[env_key])
+        return bool(dotenv_vals.get(env_key))
 
     if is_prod and not config.admin_email:
-        admin_pw = (
-            getattr(config, "admin_password", None)
-            or os.environ.get("PARBAKED_ADMIN_PASSWORD", "")
-            or dotenv_vals.get("PARBAKED_ADMIN_PASSWORD")
-            or ""
+        admin_pw = getattr(config, "admin_password", None) or os.environ.get(
+            "PARBAKED_ADMIN_PASSWORD", ""
         )
         if not admin_pw:
             fails.append("PARBAKED_ADMIN_PASSWORD is missing in password mode")
@@ -505,9 +504,8 @@ def _check_email(config: ParbakedConfig) -> DoctorCheck:
 
 def _check_fly_readiness(project_root: Path) -> DoctorCheck:
     deploy_json = project_root / ".parbaked" / "deploy.json"
-    fly_toml_exists = (project_root / "fly.toml").exists() or (
-        project_root / ".parbaked" / "build" / "fly.toml"
-    ).exists()
+    root_fly_toml = (project_root / "fly.toml").exists()
+    fly_toml_exists = root_fly_toml or (project_root / ".parbaked" / "build" / "fly.toml").exists()
     fly_app_name: str | None = None
     if deploy_json.exists():
         with contextlib.suppress(OSError, ValueError):
@@ -517,7 +515,7 @@ def _check_fly_readiness(project_root: Path) -> DoctorCheck:
                 if isinstance(raw, str) and raw.strip():
                     fly_app_name = raw.strip()
 
-    if fly_app_name or fly_toml_exists:
+    if fly_app_name or root_fly_toml:
         label = f" ({fly_app_name})" if fly_app_name else " (custom fly.toml)"
         return DoctorCheck(
             name="fly_readiness",
