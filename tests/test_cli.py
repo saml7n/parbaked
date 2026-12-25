@@ -3086,7 +3086,7 @@ def test_dev_writes_and_removes_dev_port_file(tmp_path: Path, monkeypatch) -> No
 
     with _patch("parbaked.cli.ops.socket.socket", _FreePortSocket), \
          _patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         _patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+         _patch("parbaked.cli.ops._run_uvicorn_child", side_effect=fake_run):
         result = runner.invoke(cli_app, ["dev", "--port", "8765"])
     assert result.exit_code == 0, result.output
 

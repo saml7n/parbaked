@@ -208,7 +208,7 @@ def test_dev_builds_uvicorn_argv(runner, tmp_path, monkeypatch) -> None:
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", side_effect=fake_which), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=fake_run):
         result = runner.invoke(
             app, ["dev", "--port", "9000", "--host", "0.0.0.0"]
         )
@@ -242,7 +242,7 @@ def test_dev_passes_no_proxy_headers_to_uvicorn(runner, tmp_path, monkeypatch) -
     _kernel_project(tmp_path)
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0
     assert "--no-proxy-headers" in captured["cmd"], (
@@ -269,7 +269,7 @@ def test_dev_disables_reload_when_no_reload_passed(runner, tmp_path, monkeypatch
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=fake_run):
         result = runner.invoke(app, ["dev", "--no-reload"])
     assert result.exit_code == 0
     assert "--reload" not in captured["cmd"]
@@ -282,7 +282,7 @@ def test_dev_reload_includes_py_and_parbaked_toml(runner, tmp_path, monkeypatch)
     _kernel_project(tmp_path)
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0
     cmd = captured["cmd"]
@@ -303,7 +303,7 @@ def test_dev_reload_excludes_log_and_artifact_files(runner, tmp_path, monkeypatc
     _kernel_project(tmp_path)
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0
     cmd = captured["cmd"]
@@ -345,7 +345,7 @@ def test_dev_falls_back_to_uv_run_when_uvicorn_not_on_path(runner, tmp_path, mon
         return _R()
 
     with patch("parbaked.cli.ops.shutil.which", side_effect=fake_which), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=fake_run):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0
     assert captured["cmd"][:3] == ["uv", "run", "uvicorn"]
@@ -593,7 +593,7 @@ def test_dev_port_free_proceeds_to_uvicorn(runner, tmp_path, monkeypatch) -> Non
 
     with patch("parbaked.cli.ops.socket.socket", _fake_socket(61)), \
          patch("parbaked.cli.ops.shutil.which", side_effect=fake_which), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=fake_run):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0, result.output
     # uvicorn argv was built — pre-flight didn't short-circuit.
@@ -645,7 +645,7 @@ def test_dev_accepts_boundary_ports(
     _kernel_project(tmp_path)
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["dev", "--port", boundary_port])
     assert result.exit_code == 0, result.output
     assert "--port" in captured["cmd"]
@@ -669,7 +669,7 @@ def test_dev_uses_parbaked_dev_port_env_when_no_cli_flag(
     monkeypatch.setenv("PARBAKED_DEV_PORT", "9876")
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0, result.output
     cmd = captured["cmd"]
@@ -687,7 +687,7 @@ def test_dev_cli_port_beats_parbaked_dev_port_env(
     monkeypatch.setenv("PARBAKED_DEV_PORT", "9876")
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["dev", "--port", "5000"])
     assert result.exit_code == 0, result.output
     cmd = captured["cmd"]
@@ -704,7 +704,7 @@ def test_dev_uses_parbaked_dev_host_env_when_no_cli_flag(
     monkeypatch.setenv("PARBAKED_DEV_HOST", "0.0.0.0")
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0, result.output
     cmd = captured["cmd"]
@@ -738,7 +738,7 @@ def test_dev_default_port_when_no_cli_and_no_env(
     monkeypatch.delenv("PARBAKED_DEV_PORT", raising=False)
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0, result.output
     cmd = captured["cmd"]
@@ -786,7 +786,7 @@ def test_dev_uses_kernel_runtime_when_signals_present(
     _kernel_project(tmp_path)
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0
     assert "parbaked.runtime:create_app" in captured["cmd"]
@@ -891,7 +891,7 @@ def test_dev_injects_app_url_with_default_port(runner, tmp_path, monkeypatch) ->
     monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0
     assert captured["env"]["PARBAKED_APP_URL"] == "http://localhost:8000"
@@ -903,7 +903,7 @@ def test_dev_injects_app_url_with_custom_port(runner, tmp_path, monkeypatch) -> 
     monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["dev", "--port", "8765"])
     assert result.exit_code == 0
     assert captured["env"]["PARBAKED_APP_URL"] == "http://localhost:8765"
@@ -918,7 +918,7 @@ def test_dev_normalises_lan_host_to_localhost(runner, tmp_path, monkeypatch) -> 
     monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["dev", "--host", "0.0.0.0"])
     assert result.exit_code == 0
     assert captured["env"]["PARBAKED_APP_URL"] == "http://localhost:8000"
@@ -930,7 +930,7 @@ def test_dev_respects_existing_env_var(runner, tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("PARBAKED_APP_URL", "https://prod.example.com")
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["dev", "--port", "9000"])
     assert result.exit_code == 0
     # User's value passes through untouched.
@@ -956,7 +956,7 @@ def test_dev_respects_dotenv_with_export_prefix(runner, tmp_path, monkeypatch) -
     )
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["dev", "--port", "9000"])
     assert result.exit_code == 0
     # The .env value flows through to the uvicorn child via os.environ
@@ -981,7 +981,7 @@ def test_dev_respects_dotenv_file(runner, tmp_path, monkeypatch) -> None:
     )
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["dev", "--port", "9000"])
     assert result.exit_code == 0
     # The .env value flows through to the uvicorn child via os.environ
@@ -1003,7 +1003,7 @@ def test_dev_respects_parbaked_toml(runner, tmp_path, monkeypatch) -> None:
     )
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["dev", "--port", "9000"])
     assert result.exit_code == 0
     assert "PARBAKED_APP_URL" not in captured["env"]
@@ -1018,7 +1018,7 @@ def test_dev_dotenv_without_app_url_does_not_block_injection(runner, tmp_path, m
     (tmp_path / ".env").write_text("PARBAKED_RESEND_KEY=re_xxx\n")
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["dev", "--port", "9000"])
     assert result.exit_code == 0
     assert captured["env"]["PARBAKED_APP_URL"] == "http://localhost:9000"
@@ -1049,7 +1049,7 @@ def test_dev_loads_dotenv_into_os_environ(runner, tmp_path, monkeypatch) -> None
     )
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run({})):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run({})):
         result = runner.invoke(app, ["dev"])
 
     assert result.exit_code == 0, result.output
@@ -1075,7 +1075,7 @@ def test_dev_propagates_dotenv_to_uvicorn_child(runner, tmp_path, monkeypatch) -
 
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["dev"])
 
     assert result.exit_code == 0, result.output
@@ -1097,7 +1097,7 @@ def test_dev_dotenv_does_not_override_preset_env(runner, tmp_path, monkeypatch) 
 
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["dev"])
 
     assert result.exit_code == 0, result.output
@@ -1118,7 +1118,7 @@ def test_dev_no_dotenv_file_is_a_noop(runner, tmp_path, monkeypatch) -> None:
     snapshot = dict(_os.environ)
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run({})):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run({})):
         result = runner.invoke(app, ["dev"])
 
     assert result.exit_code == 0, result.output
@@ -1155,7 +1155,7 @@ def test_dev_dotenv_parses_comments_blank_lines_and_quotes(
     )
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run({})):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run({})):
         result = runner.invoke(app, ["dev"])
 
     assert result.exit_code == 0, result.output
@@ -1177,7 +1177,7 @@ def test_dev_dotenv_export_prefix_strips(runner, tmp_path, monkeypatch) -> None:
     (tmp_path / ".env").write_text("export EXPORTED_SECRET=value-here\n")
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run({})):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run({})):
         result = runner.invoke(app, ["dev"])
 
     assert result.exit_code == 0, result.output
@@ -1219,7 +1219,7 @@ def test_dev_module_level_os_environ_read_in_route_does_not_crash(
 
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["dev"])
 
     assert result.exit_code == 0, result.output
@@ -1249,7 +1249,7 @@ def test_dev_malformed_toml_surfaces_in_parent(runner, tmp_path, monkeypatch) ->
     (tmp_path / "parbaked.toml").write_text("this is = not valid toml = at all\n")
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code != 0, result.output
     # uvicorn never spawned — the bad TOML stopped the parent.
@@ -1482,7 +1482,7 @@ def test_dev_tunnel_wires_app_url_and_trust_proxy(runner, tmp_path, monkeypatch)
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
          patch("parbaked.cli.ops._start_cloudflared", side_effect=fake_start), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=fake_run):
         result = runner.invoke(app, ["dev", "--tunnel"])
     assert result.exit_code == 0, result.output
     assert captured["env"]["PARBAKED_APP_URL"] == "https://example-tunnel.trycloudflare.com"
@@ -1517,7 +1517,7 @@ def test_dev_tunnel_uses_custom_port(runner, tmp_path, monkeypatch) -> None:
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
          patch("parbaked.cli.ops._start_cloudflared", side_effect=fake_start), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=fake_run):
         result = runner.invoke(app, ["dev", "--tunnel", "--port", "9000"])
     assert result.exit_code == 0, result.output
     assert captured["cloudflared_port"] == 9000
@@ -1556,7 +1556,7 @@ def test_dev_without_tunnel_skips_cloudflared(runner, tmp_path, monkeypatch) -> 
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/uvicorn"), \
          patch("parbaked.cli.ops._start_cloudflared", side_effect=fake_start), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=fake_run):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0
     assert cloudflared_called["n"] == 0
@@ -1613,7 +1613,7 @@ def test_dev_tunnel_tears_down_cloudflared_on_uvicorn_failure(
 
     with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
          patch("parbaked.cli.ops._start_cloudflared", side_effect=fake_start), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=fake_run):
         result = runner.invoke(app, ["dev", "--tunnel"])
     assert result.exit_code == 7
     assert captured["terminated"] is True
@@ -1646,7 +1646,7 @@ def test_dev_quiet_passes_log_level_warning_to_uvicorn(
     _kernel_project(tmp_path)
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["--quiet", "dev", "--port", "8786"])
     assert result.exit_code == 0, result.output
     # Tokens accepted in either ``--log-level warning`` (two-token) or a
@@ -1677,7 +1677,7 @@ def test_dev_verbose_passes_log_level_debug_to_uvicorn(
     _kernel_project(tmp_path)
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["--verbose", "dev"])
     assert result.exit_code == 0, result.output
     assert "--log-level" in captured["cmd"]
@@ -1696,7 +1696,7 @@ def test_dev_default_verbosity_preserves_pre_387_uvicorn_argv(
     _kernel_project(tmp_path)
     captured: dict = {}
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=_capture_run(captured)):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0, result.output
     assert "--log-level" not in captured["cmd"]
