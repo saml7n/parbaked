@@ -14,6 +14,7 @@ import os
 import sys
 from pathlib import Path
 from subprocess import CompletedProcess
+from typing import BinaryIO
 from unittest.mock import patch
 
 import pytest
@@ -974,6 +975,43 @@ def test_wizard_pushes_env_when_present(tmp_path: Path, monkeypatch) -> None:
     cmd = secret_cmds[0]
     assert "import" in cmd
     assert "--app" in cmd and "myapp" in cmd
+
+
+@pytest.mark.parametrize(
+    "dotenv", ["", "# PARBAKED_ADMIN_EMAIL=admin@example.com\n\n"], ids=["empty", "comment-only"]
+)
+def test_wizard_skips_dotenv_with_no_assignments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dotenv: str
+) -> None:
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    monkeypatch.setattr(deploy_wizard.secrets, "token_urlsafe", lambda _: "test-secret")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    (tmp_path / ".env").write_text(dotenv)
+    payloads = []
+
+    def fake_run(
+        cmd: list[str], *, stdin: BinaryIO | None = None, **kwargs: object
+    ) -> CompletedProcess[str]:
+        if cmd[:3] == ["fly", "secrets", "import"]:
+            assert stdin is not None
+            payload = stdin.read().decode()
+            payloads.append(payload)
+            if payload == dotenv:
+                return CompletedProcess(cmd, 1, "", "no secrets to import")
+        return CompletedProcess(cmd, 0, "user@example.com", "")
+
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
+
+    with patch("parbaked.cli.ops.deploy") as mock_deploy:
+        deploy_wizard.run_wizard("myapp", yes=True)
+
+    (top_up,) = payloads
+    assert set(top_up.splitlines()) == {
+        "PARBAKED_JWT_SECRET=test-secret",
+        "PARBAKED_APPROVAL_TOKEN_SECRET=test-secret",
+        "PARBAKED_ADMIN_PASSWORD=test-secret",
+    }
+    mock_deploy.assert_called_once_with()
 
 
 def test_wizard_pushes_generated_secrets_when_no_env(tmp_path: Path, monkeypatch) -> None:
