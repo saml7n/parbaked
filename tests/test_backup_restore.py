@@ -571,3 +571,126 @@ def test_admin_backups_use_project_dir_when_cwd_differs(
         d = client.get("/auth/admin/backups/parbaked-2026-01-01.db")
         assert d.status_code == 200
         assert d.content == b"project-backup"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_raw_pre_restore_copy_is_private_and_keeps_journal(tmp_path: Path) -> None:
+    db = tmp_path / "app.db"
+    db.write_bytes(b"SQLite format 3\x00" + b"\xff" * 4000)
+    (tmp_path / "app.db-journal").write_bytes(b"hot journal")
+    backup = _make_db(tmp_path / "backup.db", "from-backup")
+    old = os.umask(0o022)
+    try:
+        result = restore_backup(
+            backup, db, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path / "bk"
+        )
+    finally:
+        os.umask(old)
+    pre = Path(result["pre_restore_backup"])
+    journal = pre.with_name(pre.name + "-journal")
+    assert journal.read_bytes() == b"hot journal"
+    assert pre.stat().st_mode & 0o777 == 0o600
+    assert journal.stat().st_mode & 0o777 == 0o600
+    assert not (tmp_path / "app.db-journal").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_restore_corrupt_db_through_symlink_keeps_link(tmp_path: Path) -> None:
+    volume = tmp_path / "volume"
+    volume.mkdir()
+    real = volume / "app.db"
+    real.write_bytes(b"SQLite format 3\x00" + b"\xff" * 4000)
+    link = tmp_path / "app.db"
+    link.symlink_to(real)
+    backup = _make_db(tmp_path / "backup.db", "from-backup")
+    restore_backup(backup, link, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path / "bk")
+    assert link.is_symlink()
+    assert _marker(real) == "from-backup"
+
+
+def test_failed_swap_keeps_live_wal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import parbaked.backup as backup_mod
+
+    db = tmp_path / "app.db"
+    db.write_bytes(b"SQLite format 3\x00" + b"\xff" * 4000)
+    wal = tmp_path / "app.db-wal"
+    wal.write_bytes(b"committed frames")
+    backup = _make_db(tmp_path / "backup.db", "from-backup")
+    real_replace = os.replace
+
+    def failing_replace(src, dst):
+        if Path(dst) == db.resolve():
+            raise OSError("disk full")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(backup_mod.os, "replace", failing_replace)
+    with pytest.raises(OSError, match="disk full"):
+        restore_backup(backup, db, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path / "bk")
+    assert wal.read_bytes() == b"committed frames"
+    assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith(".")) == []
+
+
+def test_restore_uses_validated_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import parbaked.backup as backup_mod
+
+    db = _make_db(tmp_path / "app.db", "before")
+    backup = _make_db(tmp_path / "backup.db", "good")
+    newer = _make_db(tmp_path / "newer.db", "newer")
+    _set_version(newer, LATEST_VERSION + 1)
+    real_create = backup_mod.create_backup
+
+    def swap_after_snapshot(src: Path, dst: Path):
+        info = real_create(src, dst)
+        if src == backup:
+            os.replace(newer, backup)  # attacker swaps the file after the copy
+        return info
+
+    monkeypatch.setattr(backup_mod, "create_backup", swap_after_snapshot)
+    result = restore_backup(
+        backup, db, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path / "bk"
+    )
+    assert _marker(db) == "good"
+    assert result["schema_version"] == LATEST_VERSION
+
+
+def test_restore_rejects_newer_snapshot_swapped_before_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import parbaked.backup as backup_mod
+
+    db = _make_db(tmp_path / "app.db", "before")
+    backup = _make_db(tmp_path / "backup.db", "good")
+    newer = _make_db(tmp_path / "newer.db", "newer")
+    _set_version(newer, LATEST_VERSION + 1)
+    real_version = backup_mod.backup_schema_version
+    calls = []
+
+    def swap_after_first_check(path: Path) -> int:
+        v = real_version(path)
+        calls.append(path)
+        if len(calls) == 1:
+            os.replace(newer, backup)
+        return v
+
+    monkeypatch.setattr(backup_mod, "backup_schema_version", swap_after_first_check)
+    with pytest.raises(BackupError, match="Upgrade parbaked"):
+        restore_backup(backup, db, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path)
+    assert _marker(db) == "before"
+
+
+def test_subdaily_scheduler_refreshes_todays_snapshot(tmp_path: Path) -> None:
+    db = _make_db(tmp_path / "app.db", "first")
+    bk = tmp_path / "bk"
+    sched = BackupScheduler(db, bk, daily=7, weekly=4, hours=1)
+    sched.tick()
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE marker SET v = 'second'")
+    sched.tick()
+    (only,) = list_backups(bk)
+    assert _marker(only.path) == "second"
+    daily = BackupScheduler(db, tmp_path / "bk2", daily=7, weekly=4, hours=24)
+    daily.tick()
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE marker SET v = 'third'")
+    assert daily.tick() is None
+    assert _marker(list_backups(tmp_path / "bk2")[0].path) == "second"

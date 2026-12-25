@@ -187,11 +187,21 @@ def apply_retention(
 
 
 def run_scheduled_backup(
-    db_path: Path, directory: Path, *, daily: int, weekly: int, today: date | None = None
+    db_path: Path,
+    directory: Path,
+    *,
+    daily: int,
+    weekly: int,
+    today: date | None = None,
+    refresh: bool = False,
 ) -> BackupInfo | None:
-    """Create today's scheduled backup if missing, then apply retention."""
+    """Create today's scheduled backup, then apply retention.
+
+    An existing snapshot for today is kept unless ``refresh`` is set (used
+    when the interval is shorter than a day, so each tick captures new data).
+    """
     target = directory / scheduled_backup_name(today or datetime.now(UTC).date())
-    info = None if target.exists() else create_backup(db_path, target)
+    info = None if target.exists() and not refresh else create_backup(db_path, target)
     apply_retention(directory, daily=daily, weekly=weekly, protect=db_path)
     return info
 
@@ -316,27 +326,53 @@ def server_running(db_path: Path) -> bool:
         fh.close()
 
 
+def _private_copy(src: Path, dst: Path) -> None:
+    """Copy ``src`` to ``dst``, creating ``dst`` as 0600 before any byte lands."""
+    with contextlib.suppress(FileNotFoundError):
+        dst.unlink()
+    fd = os.open(dst, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "wb") as out, src.open("rb") as inp:
+        shutil.copyfileobj(inp, out)
+
+
 def _raw_copy(db_path: Path, out_path: Path) -> None:
+    """Keep the raw bytes of a DB SQLite cannot read, with its WAL or hot
+    rollback journal so the previous committed state stays recoverable."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(db_path, out_path)
-    wal = db_path.with_name(db_path.name + "-wal")
-    if wal.is_file():
-        shutil.copy2(wal, out_path.with_name(out_path.name + "-wal"))
-    with contextlib.suppress(OSError):
-        os.chmod(out_path, 0o600)
+    _private_copy(db_path, out_path)
+    for suffix in ("-wal", "-journal"):
+        side = db_path.with_name(db_path.name + suffix)
+        if side.is_file():
+            _private_copy(side, out_path.with_name(out_path.name + suffix))
 
 
 def _replace_db_file(backup_path: Path, db_path: Path) -> None:
     """Swap the live file for a copy of ``backup_path`` when SQLite cannot
     write into it (e.g. the live file is corrupt). Only safe with no server
     running, which the caller has checked."""
+    db_path = db_path.resolve()  # replace a symlink's target, not the link
     tmp = db_path.with_name(f".{db_path.name}.restore-{os.getpid()}")
+    sides = [db_path.with_name(db_path.name + s) for s in ("-wal", "-shm", "-journal")]
+    moved: list[tuple[Path, Path]] = []
     try:
         create_backup(backup_path, tmp)
-        for suffix in ("-wal", "-shm"):
+        # Set the old WAL/journal aside rather than deleting them, so a failed
+        # swap can put them back without losing committed transactions.
+        for side in sides:
+            if side.exists():
+                aside = side.with_name(f".{side.name}.restore-{os.getpid()}")
+                os.replace(side, aside)
+                moved.append((side, aside))
+        try:
+            os.replace(tmp, db_path)
+        except OSError:
+            for side, aside in moved:
+                os.replace(aside, side)
+            moved.clear()
+            raise
+        for _, aside in moved:
             with contextlib.suppress(FileNotFoundError):
-                db_path.with_name(db_path.name + suffix).unlink()
-        os.replace(tmp, db_path)
+                aside.unlink()
     finally:
         with contextlib.suppress(FileNotFoundError):
             tmp.unlink()
@@ -357,7 +393,37 @@ def restore_backup(
     """
     if backup_path.resolve() == db_path.resolve():
         raise BackupError("Backup path is the live database; choose a backup file.")
-    version = backup_schema_version(backup_path)
+    backup_schema_version(backup_path)  # clear errors for the operator's file
+    # Validate and restore from a private snapshot, so a backup file replaced
+    # after validation can never be what lands in the live database.
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    snapshot = db_path.parent / f".{db_path.name}.incoming-{os.getpid()}"
+    try:
+        create_backup(backup_path, snapshot)
+        return _restore_snapshot(
+            snapshot,
+            backup_path,
+            db_path,
+            latest_version=latest_version,
+            pre_restore_dir=pre_restore_dir,
+        )
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            snapshot.unlink()
+
+
+def _restore_snapshot(
+    snapshot: Path,
+    backup_path: Path,
+    db_path: Path,
+    *,
+    latest_version: int,
+    pre_restore_dir: Path,
+) -> dict[str, Any]:
+    try:
+        version = backup_schema_version(snapshot)
+    except BackupError as exc:
+        raise BackupError(str(exc).replace(str(snapshot), str(backup_path))) from None
     if version > latest_version:
         raise BackupError(
             f"Backup is at schema version {version} but this parbaked install only "
@@ -369,6 +435,7 @@ def restore_backup(
             "(`parbaked dev` / the deployed app) before restoring."
         )
     pre_restore: Path | None = None
+    live_readable = True
     if db_path.exists():
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
         pre_restore = pre_restore_dir / f"pre-restore-{stamp}.db"
@@ -377,9 +444,13 @@ def restore_backup(
         except BackupError:
             # Live DB unreadable by SQLite (corrupt): keep its raw bytes.
             _raw_copy(db_path, pre_restore)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+            live_readable = False
+    if not live_readable:
+        # Don't let SQLite open the corrupt file: it may discard its WAL.
+        _replace_db_file(snapshot, db_path)
+        return _restore_result(backup_path, db_path, version, pre_restore)
     try:
-        src = _connect_ro(backup_path)
+        src = _connect_ro(snapshot)
         try:
             dst = sqlite3.connect(db_path)
             try:
@@ -389,9 +460,15 @@ def restore_backup(
         finally:
             src.close()
     except sqlite3.DatabaseError:
-        _replace_db_file(backup_path, db_path)
+        _replace_db_file(snapshot, db_path)
     except sqlite3.Error as exc:
         raise BackupError(f"SQLite restore failed: {exc}") from exc
+    return _restore_result(backup_path, db_path, version, pre_restore)
+
+
+def _restore_result(
+    backup_path: Path, db_path: Path, version: int, pre_restore: Path | None
+) -> dict[str, Any]:
     return {
         "restored_from": str(backup_path),
         "database": str(db_path),
@@ -417,7 +494,11 @@ class BackupScheduler:
     def tick(self) -> BackupInfo | None:
         try:
             return run_scheduled_backup(
-                self.db_path, self.directory, daily=self.daily, weekly=self.weekly
+                self.db_path,
+                self.directory,
+                daily=self.daily,
+                weekly=self.weekly,
+                refresh=self.interval < 24 * 3600,
             )
         except (BackupError, OSError) as exc:
             logger.error("Scheduled backup failed: %s", exc)
