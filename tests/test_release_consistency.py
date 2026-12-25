@@ -23,10 +23,12 @@ heading.
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -35,6 +37,7 @@ from parbaked import __version__
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PYPROJECT = REPO_ROOT / "pyproject.toml"
 CHANGELOG = REPO_ROOT / "CHANGELOG.md"
+SERVER_JSON = REPO_ROOT / "server.json"
 EXAMPLES_DIR = REPO_ROOT / "examples"
 
 # Versions with these substrings are pre-release / dev — they're allowed
@@ -104,14 +107,11 @@ def test_examples_pin_current_version() -> None:
         deps = data.get("project", {}).get("dependencies", [])
         pinned = [d for d in deps if d.startswith("parbaked==")]
         if not pinned:
-            drifted.append(
-                f"{pyproject.relative_to(REPO_ROOT)} has no parbaked== pin"
-            )
+            drifted.append(f"{pyproject.relative_to(REPO_ROOT)} has no parbaked== pin")
             continue
         if pinned[0] != expected:
             drifted.append(
-                f"{pyproject.relative_to(REPO_ROOT)} pins {pinned[0]!r}, "
-                f"expected {expected!r}"
+                f"{pyproject.relative_to(REPO_ROOT)} pins {pinned[0]!r}, expected {expected!r}"
             )
     assert not drifted, "examples drifted from __version__:\n  " + "\n  ".join(drifted)
 
@@ -127,8 +127,7 @@ def test_changelog_has_heading_for_current_version() -> None:
     keyboard doesn't fail the check on a typographic mismatch."""
     if _is_prerelease(__version__):
         pytest.skip(
-            f"__version__ {__version__!r} is a pre-release — CHANGELOG "
-            "heading not required."
+            f"__version__ {__version__!r} is a pre-release — CHANGELOG heading not required."
         )
     text = CHANGELOG.read_text()
     pattern = re.compile(
@@ -204,16 +203,203 @@ def test_post_release_has_no_behavioural_diff_vs_parent_stable() -> None:
     }
     # examples/*/pyproject.toml — six per repo, all version-pin-only files.
     allowed |= {
-        str(p.relative_to(REPO_ROOT))
-        for p in (REPO_ROOT / "examples").glob("*/pyproject.toml")
+        str(p.relative_to(REPO_ROOT)) for p in (REPO_ROOT / "examples").glob("*/pyproject.toml")
     }
 
     extraneous = changed - allowed
     assert not extraneous, (
         f"Post-release {__version__} has unexpected diffs vs parent "
-        f"stable tag {parent}:\n  " + "\n  ".join(sorted(extraneous))
+        f"stable tag {parent}:\n  "
+        + "\n  ".join(sorted(extraneous))
         + f"\n\nPEP 440 post-releases must be metadata-only off the "
         f"parent stable. Cut from a hotfix branch off {parent}, NOT "
         f"off main. See feedback_post_releases_branch_off_tag.md and "
         f"#441."
     )
+
+
+# Stable and PEP 440 post-release tags: ``v1.4.0`` -> (1, 4, 0, 0),
+# ``v1.3.2.post2`` -> (1, 3, 2, 2). Pre-release tags (a/b/rc/dev) do not match.
+_STABLE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:\.post(\d+))?$")
+_VERSION_PREFIX_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:\.post(\d+))?")
+
+
+def _parse_stable_tag(tag: str) -> tuple[int, int, int, int] | None:
+    m = _STABLE_TAG_RE.match(tag.strip())
+    if not m:
+        return None
+    return (
+        int(m.group(1)),
+        int(m.group(2)),
+        int(m.group(3)),
+        int(m.group(4)) if m.group(4) is not None else 0,
+    )
+
+
+def _candidate_prior_stable_tags(tags: list[str], current_version: str) -> list[str]:
+    """Return prior stable/post-release tags ordered newest-first.
+
+    Excludes ``v<current_version>`` and any tag >= the current version tuple.
+    Returns an empty list for the first release of a new minor line (``X.Y.0``
+    with no prior ``vX.Y.*`` tag) so a new minor line can bootstrap cleanly
+    (#461).
+    """
+    m = _VERSION_PREFIX_RE.match(current_version)
+    if not m:
+        return []
+    cur_major, cur_minor, cur_patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    cur_post = int(m.group(4)) if m.group(4) is not None else 0
+    cur_is_prerelease = _is_prerelease(current_version)
+    current_tag = f"v{current_version}"
+
+    parsed: list[tuple[tuple[int, int, int, int], str]] = []
+    for tag in tags:
+        if tag == current_tag:
+            continue
+        key = _parse_stable_tag(tag)
+        if key is None:
+            continue
+        if not cur_is_prerelease and key >= (cur_major, cur_minor, cur_patch, cur_post):
+            continue
+        if cur_is_prerelease and key >= (cur_major, cur_minor, cur_patch, 0):
+            continue
+        parsed.append((key, tag))
+
+    parsed.sort(key=lambda item: item[0], reverse=True)
+
+    # First release of a new minor line (X.Y.0) with no prior vX.Y.* tag:
+    # allow bootstrap without failing against the previous minor line.
+    if not cur_is_prerelease and cur_patch == 0 and cur_post == 0:
+        has_same_minor = any(key[0] == cur_major and key[1] == cur_minor for key, _ in parsed)
+        if not has_same_minor:
+            return []
+
+    return [tag for _, tag in parsed]
+
+
+def _check_server_json_lockstep(
+    current: dict[str, Any],
+    prior: dict[str, Any],
+    prior_tag: str,
+) -> list[str]:
+    """Compare ``packages[0]`` invariants between current and prior ``server.json``."""
+    cur_pkgs = current.get("packages") or []
+    prior_pkgs = prior.get("packages") or []
+    if not cur_pkgs or not prior_pkgs:
+        return [
+            f"server.json packages[0] missing (prior {prior_tag}: "
+            f"{len(prior_pkgs)} pkg(s), current: {len(cur_pkgs)} pkg(s))."
+        ]
+
+    cur_pkg = cur_pkgs[0]
+    prior_pkg = prior_pkgs[0]
+    drifts: list[str] = []
+    for field in ("identifier", "registryType", "runtimeArguments"):
+        cur_val = cur_pkg.get(field)
+        prior_val = prior_pkg.get(field)
+        if cur_val != prior_val:
+            drifts.append(
+                f"server.json packages[0].{field} drifted vs {prior_tag}: "
+                f"prior={prior_val!r}, current={cur_val!r}. "
+                f"If intentional, cherry-pick/sync the change across release lines."
+            )
+    return drifts
+
+
+def test_server_json_lockstep_with_prior_stable_tag() -> None:
+    """``server.json`` registry metadata (``packages[0].identifier``,
+    ``registryType``, ``runtimeArguments``) must stay in lockstep with the
+    most recent prior stable tag that ships ``server.json`` (#461).
+    """
+    if not SERVER_JSON.is_file():
+        pytest.skip("server.json not present in checkout")
+
+    try:
+        tag_result = subprocess.run(
+            ["git", "tag", "--list", "v*"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError) as exc:
+        pytest.skip(f"Could not list git tags for server.json lockstep check: {exc}")
+
+    tags = [line.strip() for line in tag_result.stdout.splitlines() if line.strip()]
+    candidates = _candidate_prior_stable_tags(tags, __version__)
+    if not candidates:
+        pytest.skip(
+            f"No prior stable baseline tag for {__version__!r} "
+            "(first release of minor line or shallow clone without tags)."
+        )
+
+    prior_tag: str | None = None
+    prior_data: dict[str, Any] | None = None
+    for tag in candidates:
+        try:
+            show = subprocess.run(
+                ["git", "show", f"{tag}:server.json"],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except (subprocess.TimeoutExpired, FileNotFoundError):
+            pytest.skip(f"git show timed out or unavailable while inspecting {tag}")
+        if show.returncode == 0:
+            prior_tag = tag
+            prior_data = json.loads(show.stdout)
+            break
+
+    if prior_tag is None or prior_data is None:
+        pytest.skip("No prior stable tag contains server.json")
+
+    current_data = json.loads(SERVER_JSON.read_text())
+    drifts = _check_server_json_lockstep(current_data, prior_data, prior_tag)
+    assert not drifts, "\n".join(drifts)
+
+
+def test_candidate_prior_stable_tags_handles_post_releases_and_bootstrap() -> None:
+    tags = ["v1.3.2", "v1.3.2.post1", "v1.3.2.post2", "v1.4.0a1", "v1.4.0", "v1.4.1"]
+    assert _candidate_prior_stable_tags(tags, "1.4.1") == [
+        "v1.4.0",
+        "v1.3.2.post2",
+        "v1.3.2.post1",
+        "v1.3.2",
+    ]
+    assert _candidate_prior_stable_tags(tags, "1.4.0") == []
+    assert _candidate_prior_stable_tags(["v1.3.2", "v1.3.2.post2"], "1.3.3") == [
+        "v1.3.2.post2",
+        "v1.3.2",
+    ]
+
+
+def test_check_server_json_lockstep_reports_drift() -> None:
+    baseline = {
+        "packages": [
+            {
+                "registryType": "pypi",
+                "identifier": "parbaked",
+                "runtimeArguments": [
+                    {"type": "positional", "value": "mcp", "valueHint": "subcommand"}
+                ],
+            }
+        ]
+    }
+    assert _check_server_json_lockstep(baseline, baseline, "v1.4.0") == []
+
+    drifted = {
+        "packages": [
+            {
+                "registryType": "npm",
+                "identifier": "parbaked-mcp",
+                "runtimeArguments": [{"type": "positional", "value": "serve"}],
+            }
+        ]
+    }
+    drifts = _check_server_json_lockstep(drifted, baseline, "v1.4.0")
+    assert len(drifts) == 3
+    assert any("identifier" in d and "v1.4.0" in d and "cherry-pick" in d for d in drifts)
+    assert any("registryType" in d and "pypi" in d and "npm" in d for d in drifts)
+    assert any("runtimeArguments" in d for d in drifts)
