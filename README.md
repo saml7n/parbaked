@@ -90,10 +90,9 @@ That regenerates `Dockerfile` + `fly.toml` into `.parbaked/build/` from your `pa
 
 ### What does it cost to run?
 
-- **Fly.io billing (as of early 2026):** pay-as-you-go from the first machine. There is no ongoing free tier for new orgs, and volume snapshots are billable.
-- **Typical minimal parbaked app:** 1 `shared-cpu-1x` machine, 1GB SQLite volume, and ~5GB egress runs roughly **$3–5/month**.
-- **New-account trial:** Fly.io offers a 2-hour trial or a $5 / 30-day one-time credit (whichever comes first).
-- See [Fly.io Resource Pricing](https://fly.io/docs/about/pricing/) for current rates.
+- **Fly.io billing:** pay-as-you-go resource pricing, with a [Free Plan](https://fly.io/docs/about/free-plan/) allowance for new personal orgs ($1 for 7 days without a card, or $5/month after adding a card; 10 GB/month of volume snapshots free).
+- **Typical minimal parbaked app:** 1 `shared-cpu-1x` machine, 1GB SQLite volume, and ~5GB egress runs roughly **$3–5/month** (estimate before allowances).
+- See [Fly.io Resource Pricing](https://fly.io/docs/about/pricing/) and the [Fly.io Free Plan](https://fly.io/docs/about/free-plan/) for current rates and allowances.
 
 Other helpers:
 

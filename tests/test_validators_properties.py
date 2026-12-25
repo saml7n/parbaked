@@ -46,7 +46,7 @@ def _has_cf_or_cc(text: str) -> bool:
 # 1. validate_host -----------------------------------------------------------
 
 
-@settings(deadline=_DEADLINE_MS)
+@settings(deadline=_DEADLINE_MS, derandomize=False)
 @given(value=st.text())
 def test_validate_host_properties(value: str) -> None:
     result = validate_host(value)
@@ -70,7 +70,7 @@ def test_validate_host_properties(value: str) -> None:
             )
 
 
-@settings(deadline=_DEADLINE_MS)
+@settings(deadline=_DEADLINE_MS, derandomize=False)
 @given(addr=st.ip_addresses().map(str))
 def test_validate_host_accepts_valid_ips(addr: str) -> None:
     assert validate_host(addr) is None
@@ -79,7 +79,7 @@ def test_validate_host_accepts_valid_ips(addr: str) -> None:
 # 2. validate_path_arg -------------------------------------------------------
 
 
-@settings(deadline=_DEADLINE_MS)
+@settings(deadline=_DEADLINE_MS, derandomize=False)
 @given(value=_ALL_UNICODE_TEXT, field=st.text(min_size=1, max_size=20))
 def test_validate_path_arg_properties(value: str, field: str) -> None:
     result = validate_path_arg(value, field)
@@ -89,7 +89,7 @@ def test_validate_path_arg_properties(value: str, field: str) -> None:
         assert result is not None
 
 
-@settings(deadline=_DEADLINE_MS)
+@settings(deadline=_DEADLINE_MS, derandomize=False)
 @given(
     value=_ALL_UNICODE_TEXT.filter(bool),
     max_total=st.integers(min_value=1, max_value=32),
@@ -111,7 +111,7 @@ def test_validate_path_arg_length_caps(value: str, max_total: int, max_seg: int)
 # 3. _validate_app_name (config + CLI scaffold) ------------------------------
 
 
-@settings(deadline=_DEADLINE_MS)
+@settings(deadline=_DEADLINE_MS, derandomize=False)
 @given(value=st.text())
 def test_config_validate_app_name_properties(value: str) -> None:
     try:
@@ -126,7 +126,7 @@ def test_config_validate_app_name_properties(value: str) -> None:
     assert not _has_cf_or_cc(value)
 
 
-@settings(deadline=_DEADLINE_MS)
+@settings(deadline=_DEADLINE_MS, derandomize=False)
 @given(name=st.text())
 def test_cli_validate_app_name_properties(name: str) -> None:
     try:
@@ -145,7 +145,7 @@ def test_cli_validate_app_name_properties(name: str) -> None:
 # 4. decode_jwt --------------------------------------------------------------
 
 
-@settings(deadline=_DEADLINE_MS)
+@settings(deadline=_DEADLINE_MS, derandomize=False)
 @given(token=st.text())
 def test_decode_jwt_arbitrary_text_never_crashes(token: str) -> None:
     config = ParbakedConfig(
@@ -162,7 +162,7 @@ def test_decode_jwt_arbitrary_text_never_crashes(token: str) -> None:
 # 5. tool_add_model annotation parser ---------------------------------------
 
 
-@settings(deadline=_DEADLINE_MS)
+@settings(deadline=_DEADLINE_MS, derandomize=False)
 @given(annotation=st.text())
 def test_add_model_annotation_validators_never_crash(annotation: str) -> None:
     safe = _is_safe_annotation(annotation)
@@ -179,7 +179,7 @@ def test_add_model_annotation_validators_never_crash(annotation: str) -> None:
 # 6. _is_valid_email_shape ---------------------------------------------------
 
 
-@settings(deadline=_DEADLINE_MS)
+@settings(deadline=_DEADLINE_MS, derandomize=False)
 @given(email=st.text())
 def test_email_shape_validator_properties(email: str) -> None:
     valid = _is_valid_email_shape(email)
