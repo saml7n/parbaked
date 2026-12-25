@@ -10,6 +10,8 @@ from email.headerregistry import Address
 from email.message import EmailMessage as MIMEMessage
 from email.utils import formataddr, formatdate
 
+import idna
+
 from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailMessage
 from parbaked.exceptions import ParbakedConfigError
@@ -22,7 +24,8 @@ _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 def _smtp_address(address: str) -> str:
     local, separator, domain = address.rpartition("@")
     if separator and not domain.isascii():
-        return f"{local}@{domain.encode('idna').decode('ascii')}"
+        ascii_domain = idna.encode(domain, uts46=True).decode("ascii")
+        return f"{local}@{ascii_domain}"
     return address
 
 

@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, call
 
 import pytest
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from typer.testing import CliRunner
 
@@ -260,6 +261,39 @@ def test_smtp_preserves_international_local_parts(smtp: MagicMock) -> None:
     sent = smtp.smtp.return_value.send_message.call_args
     assert sent.args[0]["From"].addresses[0].addr_spec == address
     assert sent.kwargs["from_addr"] == address
+
+
+@pytest.mark.parametrize("domain", ["straße.example.com", "xn--strae-oqa.example.com"])
+def test_signup_sends_to_idna2008_domain(tmp_path: Path, smtp: MagicMock, domain: str) -> None:
+    app = FastAPI()
+    Parbaked(
+        app,
+        config=ParbakedConfig(smtp_host=HOST, from_email=f"sender@{domain}"),
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'signup.db'}",
+        banner=False,
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/auth/signup",
+            json={
+                "email": f"user@{domain}",
+                "name": "User",
+                "password": "longenoughpassword",
+            },
+        )
+
+    assert response.status_code == 201, response.text
+    assert response.json()["email_sent"] is True
+    server = smtp.smtp.return_value
+    server.send_message.assert_called_once()
+    sent = server.send_message.call_args
+    outgoing = sent.args[0]
+    to_addr = "user@xn--strae-oqa.example.com"
+    from_addr = "sender@xn--strae-oqa.example.com"
+    assert outgoing["To"].addresses[0].addr_spec == to_addr
+    assert outgoing["From"].addresses[0].addr_spec == from_addr
+    assert sent.kwargs == {"from_addr": from_addr, "to_addrs": [to_addr]}
 
 
 def test_unicode_body_and_html_are_seven_bit_safe(smtp: MagicMock) -> None:
