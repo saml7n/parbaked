@@ -1456,30 +1456,32 @@ class SPAFallbackMiddleware:
             return
 
         # Let downstream FastAPI routes (consumer routes, kernel routes) run
-        # first. If downstream returns 404, intercept and try static / SPA
-        # fallback; otherwise stream the downstream response untouched.
+        # first. If no route matched (``scope.get("route") is None``) and
+        # downstream returned 404 or 405 (e.g. a POST-only consumer route at
+        # the same path as an SPA page), intercept and try static / SPA
+        # fallback; otherwise stream or replay the downstream response
+        # untouched (so a matched route returning 404 keeps its own 404).
         buffered: list[dict[str, Any]] = []
-        is_404 = False
-        started = False
+        intercepted = False
 
         async def _intercept_send(message: dict[str, Any]) -> None:
-            nonlocal is_404, started
+            nonlocal intercepted
             if message["type"] == "http.response.start":
-                started = True
-                if message.get("status") == 404:
-                    is_404 = True
+                status = message.get("status")
+                if (status == 404 and scope.get("route") is None) or status == 405:
+                    intercepted = True
                     buffered.append(message)
                     return
                 await send(message)
                 return
-            if is_404:
+            if intercepted:
                 buffered.append(message)
                 return
             await send(message)
 
         await self.app(scope, receive, _intercept_send)
 
-        if not is_404:
+        if not intercepted:
             return
 
         spa_response = await self._get_static_response(scope)
@@ -1488,7 +1490,7 @@ class SPAFallbackMiddleware:
             return
 
         # No static file and SPA fallback declined (e.g. JSON Accept or
-        # missing static asset): replay the original downstream 404.
+        # missing static asset): replay the original downstream 404/405.
         for msg in buffered:
             await send(msg)
 

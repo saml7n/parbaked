@@ -234,3 +234,41 @@ def test_spa_fallback_middleware_stamps_csp_nonce_and_consumer_route_wins(
     assert CSP_NONCE_PLACEHOLDER not in r_spa.text
     assert "nonce-" in r_spa.headers.get("content-security-policy", "")
     assert r_spa.headers.get("cache-control") == "no-store"
+
+
+def test_spa_fallback_preserves_matched_route_404_and_serves_get_over_post_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#797: a matched GET route returning 404 must keep its 404 response
+    (not be rewritten to 200 index.html), while a GET to a path that only
+    has a POST route must still fall back to the SPA page."""
+    monkeypatch.chdir(tmp_path)
+    routes_dir = tmp_path / "routes"
+    routes_dir.mkdir()
+    (routes_dir / "items.py").write_text(
+        "from fastapi import APIRouter, HTTPException\n"
+        "router = APIRouter()\n"
+        "@router.get('/{item_id}')\n"
+        "def get_item(item_id: str):\n"
+        "    raise HTTPException(status_code=404, detail='item not found')\n"
+    )
+    (routes_dir / "contact.py").write_text(
+        "from fastapi import APIRouter\n"
+        "router = APIRouter()\n"
+        "@router.post('')\n"
+        "def submit_contact():\n"
+        "    return {'ok': True}\n"
+    )
+    cfg = _make_config(tmp_path, with_frontend=True)
+    app = create_app(config=cfg, routes_dir=routes_dir, banner=False)
+    client = TestClient(app)
+
+    # Matched GET route returning 404 must NOT be rewritten to 200 SPA HTML.
+    r_missing = client.get("/items/999", headers={"Accept": "text/html"})
+    assert r_missing.status_code == 404
+    assert r_missing.json() == {"detail": "item not found"}
+
+    # GET to a path with only a POST route must still serve the SPA page.
+    r_contact = client.get("/contact", headers={"Accept": "text/html"})
+    assert r_contact.status_code == 200
+    assert "<h1>SPA</h1>" in r_contact.text
