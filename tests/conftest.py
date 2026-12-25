@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from io import StringIO
 
@@ -17,6 +18,25 @@ from parbaked.auth.validators import install_validation_error_handler
 from parbaked.content_type_guard import ContentTypeGuardMiddleware
 from parbaked.email import ConsoleEmail
 from parbaked.ratelimit import install_rate_limiting
+
+_HERMETIC_ENV_PREFIXES = ("parbaked_", "resend_")
+
+
+def clear_parbaked_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Clear all PARBAKED_* and RESEND_* env vars (case-insensitively) and ensure UTF-8."""
+    for key in list(os.environ):
+        if key.casefold().startswith(_HERMETIC_ENV_PREFIXES):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("PYTHONUTF8", "1")
+    monkeypatch.setenv("PYTHONIOENCODING", "utf-8")
+
+
+@pytest.fixture(autouse=True)
+def hermetic_parbaked_env() -> Iterator[None]:
+    """Isolate tests from ambient PARBAKED_* / RESEND_* env vars and non-UTF-8 locales."""
+    with pytest.MonkeyPatch.context() as mp:
+        clear_parbaked_env(mp)
+        yield
 
 
 @pytest.fixture
@@ -77,9 +97,7 @@ def app(config: ParbakedConfig, session_factory, email: ConsoleEmail) -> FastAPI
     # POSTs MUST see the 415-reject the production app issues.
     install_validation_error_handler(app)
     app.add_middleware(ContentTypeGuardMiddleware)
-    app.include_router(
-        build_auth_router(config, session_factory, email, limiter=limiter)
-    )
+    app.include_router(build_auth_router(config, session_factory, email, limiter=limiter))
     return app
 
 
