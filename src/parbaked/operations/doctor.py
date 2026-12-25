@@ -494,18 +494,12 @@ def _check_fly_readiness(project_root: Path) -> DoctorCheck:
                 if isinstance(raw, str) and raw.strip():
                     fly_app_name = raw.strip()
 
-    if fly_app_name and fly_toml_exists:
+    if fly_app_name or fly_toml_exists:
+        label = f" ({fly_app_name})" if fly_app_name else " (custom fly.toml)"
         return DoctorCheck(
             name="fly_readiness",
             status="pass",
-            message=f"Fly.io deploy configured ({fly_app_name}).",
-            detail={"fly_app_name": fly_app_name, "fly_toml": True},
-        )
-    if fly_app_name or fly_toml_exists:
-        return DoctorCheck(
-            name="fly_readiness",
-            status="warn",
-            message="Partial Fly.io deploy configuration; run `parbaked init` to complete.",
+            message=f"Fly.io deploy configured{label}.",
             detail={"fly_app_name": fly_app_name, "fly_toml": fly_toml_exists},
         )
     return DoctorCheck(
