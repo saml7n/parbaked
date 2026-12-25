@@ -73,6 +73,15 @@ def test_background_tasks_is_re_exported_at_top_level() -> None:
     assert "BackgroundTasks" in parbaked.__all__
 
 
+def test_job_policy_is_reexported_at_top_level() -> None:
+    import parbaked
+    from parbaked import JobPolicy
+    from parbaked.queue import JobPolicy as CanonicalJobPolicy
+
+    assert JobPolicy is CanonicalJobPolicy
+    assert "JobPolicy" in parbaked.__all__
+
+
 def test_test_api_surface_is_pinned() -> None:
     """#232: ``Parbaked`` (the class behind ``create_app()``) and
     ``SchemaVersion`` (the migration marker) are the **test API** —

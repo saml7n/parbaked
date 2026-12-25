@@ -13,6 +13,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from subprocess import CompletedProcess
 from unittest.mock import patch
 
 import pytest
@@ -187,6 +188,56 @@ def test_wizard_happy_path_caches_state(tmp_path: Path, monkeypatch) -> None:
     state = json.loads(deploy_wizard.STATE_FILE.read_text())
     assert state["fly_app_name"] == "myapp"
     assert "first_deploy_at" in state
+
+
+@pytest.mark.parametrize(
+    ("dotenv", "failed_import"),
+    [(True, 1), (True, 2), (False, 1)],
+    ids=["dotenv", "top-up", "generated"],
+)
+@pytest.mark.parametrize("interrupted", [False, True], ids=["failure", "ctrl-c"])
+def test_wizard_stops_on_secrets_import_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    dotenv: bool,
+    failed_import: int,
+    interrupted: bool,
+) -> None:
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    if dotenv:
+        (tmp_path / ".env").write_text("PARBAKED_ADMIN_EMAIL=admin@example.com\n")
+
+    imports = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> CompletedProcess[str]:
+        if cmd[:3] == ["fly", "secrets", "import"]:
+            assert json.loads(deploy_wizard.STATE_FILE.read_text()) == {"fly_app_name": "myapp"}
+            imports.append(cmd)
+            if len(imports) == failed_import:
+                if interrupted:
+                    raise KeyboardInterrupt
+                return CompletedProcess(cmd, 42, "", "")
+        return CompletedProcess(cmd, 0, "user@example.com", "")
+
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
+
+    with (
+        patch("parbaked.cli.ops.deploy") as mock_deploy,
+        pytest.raises(typer.Exit) as exc,
+    ):
+        deploy_wizard.run_wizard("myapp", yes=True)
+
+    assert exc.value.exit_code == (130 if interrupted else 1)
+    assert len(imports) == failed_import
+    mock_deploy.assert_not_called()
+    assert json.loads(deploy_wizard.STATE_FILE.read_text()) == {"fly_app_name": "myapp"}
+    assert not (tmp_path / ".parbaked.json").exists()
+    diagnostic = capsys.readouterr().err
+    assert "fly secrets import" in diagnostic
+    assert "parbaked init" in diagnostic
+    assert "parbaked deploy" not in diagnostic
 
 
 def test_wizard_writes_state_before_deploy_step(tmp_path: Path, monkeypatch) -> None:

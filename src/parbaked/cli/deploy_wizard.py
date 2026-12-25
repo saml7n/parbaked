@@ -469,6 +469,14 @@ def _persist_generated_secrets(
         )
 
 
+def _abort_secrets_import(rc: int, source: str) -> None:
+    error(
+        f"fly secrets import {source} failed (exit code {rc}). "
+        "Deployment stopped. Fix the secret import error, then rerun `parbaked init`."
+    )
+    raise typer.Exit(code=130 if rc == 130 else 1)
+
+
 def _step_push_secrets(app_name: str) -> None:
     """Push the parbaked secrets to fly so the prod-safety check passes.
 
@@ -532,8 +540,7 @@ def _step_push_secrets(app_name: str) -> None:
         except KeyboardInterrupt:
             rc = 130
         if rc != 0:
-            warn("fly secrets import failed — continuing without it.")
-            return
+            _abort_secrets_import(rc, "from .env")
         success("secrets pushed from .env")
 
     # Identify the parbaked-required secrets the .env didn't provide.
@@ -579,11 +586,7 @@ def _step_push_secrets(app_name: str) -> None:
 
     rc = _push_secrets_via_stdin(app_name, pair_tuples)
     if rc != 0:
-        warn(
-            "fly secrets import failed — the deploy will fail prod-safety "
-            "boot check. Set manually with `fly secrets set PARBAKED_JWT_SECRET=...`"
-        )
-        return
+        _abort_secrets_import(rc, "for missing parbaked secrets")
     success(f"secrets pushed ({', '.join(name for name, _ in pair_tuples)})")
 
     # Persist any freshly-generated values to .parbaked.json so the

@@ -82,6 +82,7 @@ def admin_signin_request(
         sent = safe_send(email_transport, templates.admin_signin(signin_url, config))
         log_event(
             "admin.signin.request",
+            redact_pii=config.log_redact_pii,
             ip=ip,
             success=sent,
             extra={"matched": True, "email_sent": sent},
@@ -92,6 +93,7 @@ def admin_signin_request(
         # baked into config gets messages.
         log_event(
             "admin.signin.request",
+            redact_pii=config.log_redact_pii,
             ip=ip,
             success=False,
             extra={"reason": "no_match"},

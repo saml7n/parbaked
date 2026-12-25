@@ -405,7 +405,12 @@ def build_admin_api_router(
                 detail="Invalid or expired admin token",
             )
         _revoke_jti(session, str(jti), float(exp))
-        log_event("admin.logout", ip=client_ip(request, config), success=True)
+        log_event(
+            "admin.logout",
+            redact_pii=config.log_redact_pii,
+            ip=client_ip(request, config),
+            success=True,
+        )
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     # ----- GET /users ------------------------------------------------

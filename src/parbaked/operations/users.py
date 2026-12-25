@@ -218,6 +218,7 @@ def approve_user(
 
     log_event(
         "approve",
+        redact_pii=config.log_redact_pii,
         user_id=str(user.id),
         email=user.email,
         ip=ip,
@@ -294,6 +295,7 @@ def reject_user(
 
     log_event(
         "reject",
+        redact_pii=config.log_redact_pii,
         user_id=str(user.id),
         email=user.email,
         ip=ip,
@@ -338,6 +340,7 @@ def request_password_reset(
         # "check your inbox" gaslighting.
         log_event(
             "password_reset.request",
+            redact_pii=config.log_redact_pii,
             email=email,
             ip=ip,
             success=False,
@@ -350,6 +353,7 @@ def request_password_reset(
     if user is None:
         log_event(
             "password_reset.request",
+            redact_pii=config.log_redact_pii,
             email=email,
             ip=ip,
             success=False,
@@ -362,6 +366,7 @@ def request_password_reset(
     safe_send(email_transport, templates.password_reset(user, reset_url, config))
     log_event(
         "password_reset.request",
+        redact_pii=config.log_redact_pii,
         user_id=str(user.id),
         email=user.email,
         ip=ip,

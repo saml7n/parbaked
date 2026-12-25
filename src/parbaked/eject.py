@@ -986,6 +986,7 @@ _ENV_FIELD_METADATA: dict[str, _EnvFieldMeta] = {
     "routes_dir": _EnvFieldMeta("scalar"),
     # ---- Logging --------------------------------------------------------
     "log_format": _EnvFieldMeta("scalar"),
+    "log_redact_pii": _EnvFieldMeta("scalar"),
     # ---- Networking / proxy ---------------------------------------------
     "trust_proxy_headers": _EnvFieldMeta("scalar"),
     # ---- fly.io deploy --------------------------------------------------

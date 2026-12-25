@@ -677,6 +677,13 @@ class ParbakedConfig(BaseSettings):
             "``PARBAKED_LOG_FORMAT``."
         ),
     )
+    log_redact_pii: bool = Field(
+        default=False,
+        description=(
+            "Hash email addresses and omit IP addresses in audit events. "
+            "Env var: ``PARBAKED_LOG_REDACT_PII``."
+        ),
+    )
 
     # ---- Networking / proxy ---------------------------------------------
     trust_proxy_headers: bool = Field(

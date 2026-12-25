@@ -7,7 +7,7 @@ login success / login failure) to the ``parbaked`` logger. Two output formats:
 - **JSON one-line-per-event** — gated by ``PARBAKED_LOG_FORMAT=json``; pipe
   into your aggregator (CloudWatch, Datadog, Logflare, fly.io's log shipper)
 
-Each event carries: event name, user_id, email, IP, timestamp.
+Events can carry a user ID, email and IP. Email and IP can be redacted.
 
 To customise:
 - Replace handlers on the ``parbaked`` logger to send elsewhere
@@ -21,6 +21,7 @@ import json
 import logging
 import sys
 from datetime import UTC, datetime
+from hashlib import sha256
 from typing import Any
 
 _PARBAKED_LOGGER_NAME = "parbaked"
@@ -112,6 +113,7 @@ def log_event(
     ip: str | None = None,
     success: bool = True,
     extra: dict[str, Any] | None = None,
+    redact_pii: bool = False,
 ) -> None:
     """Emit one structured audit event.
 
@@ -128,4 +130,11 @@ def log_event(
         payload["ip"] = ip
     if extra:
         payload.update(extra)
+    if redact_pii:
+        payload.pop("ip", None)
+        for key in ("email", "old_email", "new_email"):
+            value = payload.get(key)
+            if isinstance(value, str) and value:
+                digest = sha256(value.strip().lower().encode("utf-8")).hexdigest()
+                payload[key] = f"sha256:{digest[:16]}"
     audit_logger().info(event, extra=payload)

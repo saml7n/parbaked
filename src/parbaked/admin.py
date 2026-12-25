@@ -888,6 +888,7 @@ def build_admin_router(
         if not password or not _secrets.compare_digest(password, admin_password):
             log_event(
                 "admin.login.fail",
+                redact_pii=config.log_redact_pii,
                 ip=ip,
                 success=False,
                 extra={"reason": "bad_password"},
@@ -905,7 +906,12 @@ def build_admin_router(
             return response
         response = RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
         _set_session_cookie(response)
-        log_event("admin.login.success", ip=ip, success=True)
+        log_event(
+            "admin.login.success",
+            redact_pii=config.log_redact_pii,
+            ip=ip,
+            success=True,
+        )
         return response
 
     # #730: per-IP rate-limit on the admin magic-link click path. Same
@@ -944,6 +950,7 @@ def build_admin_router(
         except InvalidAdminSigninToken as exc:
             log_event(
                 "admin.signin.fail",
+                redact_pii=config.log_redact_pii,
                 ip=ip,
                 success=False,
                 extra={"reason": "invalid_token", "detail": str(exc)},
@@ -952,7 +959,12 @@ def build_admin_router(
 
         response = RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
         _set_session_cookie(response)
-        log_event("admin.signin.success", ip=ip, success=True)
+        log_event(
+            "admin.signin.success",
+            redact_pii=config.log_redact_pii,
+            ip=ip,
+            success=True,
+        )
         return response
 
     @router.post("/logout")
@@ -990,7 +1002,12 @@ def build_admin_router(
         # widened on the write side either.
         response.delete_cookie(key=_COOKIE_NAME, path="/")
         response.delete_cookie(key=_CSRF_COOKIE, path=prefix)
-        log_event("admin.logout", ip=client_ip(request, config), success=True)
+        log_event(
+            "admin.logout",
+            redact_pii=config.log_redact_pii,
+            ip=client_ip(request, config),
+            success=True,
+        )
         return response
 
     @router.get("", response_class=HTMLResponse, dependencies=[Depends(_require_admin)])
