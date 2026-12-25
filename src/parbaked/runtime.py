@@ -1101,7 +1101,9 @@ _BACKEND_EXACT = frozenset(
 )
 
 
-def _autoload_consumer_models(project_root: Path | None = None) -> list[str]:
+def _autoload_consumer_models(
+    project_root: Path | None = None, *, force_reload: bool = False
+) -> list[str]:
     """Import ``models`` from ``project_root`` (or cwd) if it exists, so
     consumer SQLModel tables register with metadata before Parbaked's
     create_all runs.
@@ -1114,8 +1116,9 @@ def _autoload_consumer_models(project_root: Path | None = None) -> list[str]:
     files (#181).
 
     Returns the sorted list of consumer-side tables for the boot banner
-    (#306). Reuse an import from the same project so SQLModel table
-    declarations are not executed twice in one process.
+    (#306). Reuse an unchanged import from the same project. If the
+    models have changed, clear the old consumer declarations before
+    re-importing. Doctor can also explicitly refresh the metadata.
     """
     import importlib
 
@@ -1127,27 +1130,45 @@ def _autoload_consumer_models(project_root: Path | None = None) -> list[str]:
     if not models_file.exists() and not models_pkg.is_dir():
         return []
     offender = models_file if models_file.exists() else models_pkg
-    cached_file = getattr(sys.modules.get("models"), "__file__", None)
-    if cached_file:
-        cached_path = Path(cached_file).resolve()
-        if cached_path in {models_file.resolve(), (models_pkg / "__init__.py").resolve()}:
+
+    added = False
+    try:
+        sources = {}
+        for path in [models_file, *models_pkg.rglob("*.py")]:
+            if path.is_file():
+                stat = path.stat()
+                sources[path] = (stat.st_mtime_ns, stat.st_size)
+        cached = sys.modules.get("models")
+        cached_file = getattr(cached, "__file__", None)
+        same_project = cached_file is not None and Path(cached_file).resolve() in {
+            models_file.resolve(),
+            (models_pkg / "__init__.py").resolve(),
+        }
+        previous = getattr(cached, "__parbaked_model_sources__", None) if same_project else None
+        if not force_reload and same_project and (previous is None or previous == sources):
+            cached.__parbaked_model_sources__ = sources
             return sorted(
                 name for name in SQLModel.metadata.tables if name not in _PARBAKED_OWNED_TABLES
             )
-    # Make project_root importable in case the consumer's project isn't an
-    # installed package. Shared with the hooks autoload via
-    # ``ensure_project_root_importable`` (#428) — both helpers need the
-    # same sys.path scaffolding, and growing it in two places is what
-    # made #356 possible. The models branch *removes* the entry once
-    # tables are registered (single-shot import; sibling lookups
-    # already resolved); the hooks branch leaves it behind for the
-    # lifetime of the process (hook bodies fire later).
-    added = ensure_project_root_importable(root)
-    # Discard a cached models module from a different project.
-    sys.modules.pop("models", None)
-    before = set(SQLModel.metadata.tables)
-    try:
-        importlib.import_module("models")
+
+        if force_reload or same_project:
+            for name, table in list(SQLModel.metadata.tables.items()):
+                if name not in _PARBAKED_OWNED_TABLES:
+                    SQLModel.metadata.remove(table)
+        if previous is not None:
+            for path, signature in sources.items():
+                if previous.get(path) != signature:
+                    # Timestamp-based bytecode uses whole seconds.
+                    with contextlib.suppress(OSError):
+                        Path(importlib.util.cache_from_source(str(path))).unlink()
+        importlib.invalidate_caches()
+        for name in tuple(sys.modules):
+            if name == "models" or name.startswith("models."):
+                sys.modules.pop(name, None)
+        added = ensure_project_root_importable(root)
+        before = set(SQLModel.metadata.tables)
+        module = importlib.import_module("models")
+        module.__parbaked_model_sources__ = sources
     except Exception as exc:
         raise RuntimeError(
             f"Failed to import models file {offender}: {exc!r}. "

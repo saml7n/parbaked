@@ -1,6 +1,8 @@
 """Regression coverage for MCP eject, MCP approval, and HTTP signup."""
 
 import csv
+import os
+import subprocess
 import sys
 import textwrap
 from datetime import UTC, datetime
@@ -32,7 +34,8 @@ def test_mcp_eject_exports_previously_imported_consumer_tables(
     monkeypatch.delitem(sys.modules, "models", raising=False)
     if package:
         (project / "models").mkdir()
-        model_file = project / "models/__init__.py"
+        (project / "models/__init__.py").write_text("from .notes import ExportParityNote\n")
+        model_file = project / "models/notes.py"
     else:
         model_file = project / "models.py"
     model_file.write_text(
@@ -66,33 +69,68 @@ def test_mcp_eject_exports_previously_imported_consumer_tables(
                 "CREATE TABLE exportparitynote"
                 in (project / f"second/schema.{dialect}.sql").read_text()
             )
+
+        with model_file.open("a") as source:
+            source.write(
+                "\nclass ExportParityTag(SQLModel, table=True):\n"
+                "    id: int = Field(primary_key=True)\n"
+                "    label: str\n"
+            )
+        engine = create_engine(f"sqlite:///{project / 'source.db'}")
+        try:
+            with engine.begin() as connection:
+                connection.exec_driver_sql(
+                    "CREATE TABLE exportparitytag (id INTEGER PRIMARY KEY, label TEXT NOT NULL)"
+                )
+                connection.exec_driver_sql("INSERT INTO exportparitytag VALUES (2, 'new')")
+        finally:
+            engine.dispose()
+
+        after_edit = tool_eject("after_edit")
+        assert after_edit["ok"] and not after_edit["warnings"], after_edit
+        assert after_edit["skipped_tables"] == []
+        assert {"data/exportparitynote.csv", "data/exportparitytag.csv"} <= set(after_edit["files"])
+        with (project / "after_edit/data/exportparitytag.csv").open(newline="") as dump:
+            assert list(csv.DictReader(dump)) == [{"id": "2", "label": "new"}]
     finally:
-        sys.modules.pop("models", None)
-        table = SQLModel.metadata.tables.get("exportparitynote")
-        if table is not None:
-            SQLModel.metadata.remove(table)
+        for name in ("models", "models.notes"):
+            sys.modules.pop(name, None)
+        for name in ("exportparitynote", "exportparitytag"):
+            if (table := SQLModel.metadata.tables.get(name)) is not None:
+                SQLModel.metadata.remove(table)
 
 
 @pytest.mark.parametrize(
-    ("app_url", "running", "expected"),
+    ("url_setting", "marker", "running", "expected"),
     [
-        (None, True, "http://localhost:8765"),
-        ("https://app.example.com/", True, "https://app.example.com"),
-        (None, False, "http://localhost:8000"),
+        (None, "8765", True, "http://localhost:8765"),
+        ("PARBAKED_APP_URL", "8765", True, "https://app.example.com"),
+        ("parbaked_app_url", "8765", True, "https://app.example.com"),
+        (None, "8765", False, "http://localhost:8000"),
+        (None, "²", False, "http://localhost:8000"),
+        (None, "9" * 5000, False, "http://localhost:8000"),
     ],
-    ids=["dev-port", "explicit-base-url", "stale-port"],
+    ids=[
+        "dev-port",
+        "explicit-base-url",
+        "lowercase-base-url",
+        "stale-port",
+        "non-ascii-port",
+        "oversized-port",
+    ],
 )
 def test_mcp_approve_uses_resolved_base_url(
     project: Path,
     monkeypatch: pytest.MonkeyPatch,
-    app_url: str | None,
+    url_setting: str | None,
+    marker: str,
     running: bool,
     expected: str,
 ) -> None:
-    if app_url:
-        monkeypatch.setenv("PARBAKED_APP_URL", app_url)
+    if url_setting:
+        monkeypatch.setenv(url_setting, "https://app.example.com/")
     (project / ".parbaked").mkdir()
-    (project / ".parbaked/dev_port").write_text("8765\n")
+    (project / ".parbaked/dev_port").write_text(f"{marker}\n", encoding="utf-8")
     monkeypatch.setattr(
         "parbaked.cli.ops._port_in_use", lambda host, port: running and port == 8765
     )
@@ -137,3 +175,32 @@ def test_http_signup_rejects_display_name_email(
     with Session(engine) as session:
         assert session.exec(select(User)).first() is None
     assert email_buffer.getvalue() == ""
+
+
+def test_ejected_standalone_signup_requires_bare_email(project: Path) -> None:
+    out = tool_eject("standalone", standalone=True)
+    assert out["ok"], out
+    check = """
+import sys
+from fastapi.testclient import TestClient
+from main import app
+
+payload = {"email": "Alice <alice@example.com>", "name": "Alice", "password": "test-password"}
+with TestClient(app) as client:
+    rejected = client.post("/auth/signup", json=payload)
+    assert rejected.status_code == 422, rejected.text
+    detail = rejected.json()["detail"][0]
+    assert detail["loc"] == ["body", "email"], detail
+    assert sys.argv[1] in detail["msg"], detail
+    accepted = client.post("/auth/signup", json={**payload, "email": "alice@example.com"})
+    assert accepted.status_code == 201, accepted.text
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", check, DISPLAY_NAME_EMAIL_ERROR],
+        cwd=project / "standalone",
+        env={**os.environ, "ENV": "test", "PARBAKED_DATABASE_URL": "sqlite://", "PYTHONPATH": ""},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

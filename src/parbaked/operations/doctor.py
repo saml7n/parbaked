@@ -19,14 +19,12 @@ Checks:
 from __future__ import annotations
 
 import contextlib
-import importlib
 import io
 import json
 import os
 import shutil
 import sqlite3
 import stat
-import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -194,44 +192,17 @@ def _check_schema_drift(config: ParbakedConfig, project_root: Path) -> DoctorChe
     # Ensure core parbaked tables are registered in SQLModel.metadata.
     import parbaked.auth.models  # noqa: F401
     import parbaked.queue  # noqa: F401
-    from parbaked.runtime import (
-        _PARBAKED_OWNED_TABLES,
-        ensure_project_root_importable,
-    )
+    from parbaked.runtime import _autoload_consumer_models
 
-    models_file = project_root / "models.py"
-    models_pkg = project_root / "models"
-    has_models = models_file.exists() or models_pkg.is_dir()
-
-    # Clear any previously-imported consumer tables from SQLModel.metadata
-    # so re-importing an edited models.py in the same process picks up new
-    # columns without raising SQLAlchemy "Table already defined" errors.
-    if has_models:
-        stale = [
-            table
-            for name, table in list(SQLModel.metadata.tables.items())
-            if name not in _PARBAKED_OWNED_TABLES
-        ]
-        for table in stale:
-            SQLModel.metadata.remove(table)
-        for mod_name in [
-            name for name in list(sys.modules) if name == "models" or name.startswith("models.")
-        ]:
-            sys.modules.pop(mod_name, None)
-        added = ensure_project_root_importable(project_root)
-        try:
-            with contextlib.redirect_stdout(io.StringIO()):
-                importlib.import_module("models")
-        except Exception as exc:
-            return DoctorCheck(
-                name="schema_drift",
-                status="fail",
-                message=f"Failed to import models.py: {exc!r}",
-            )
-        finally:
-            if added:
-                with contextlib.suppress(ValueError):
-                    sys.path.remove(str(project_root.resolve()))
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            _autoload_consumer_models(project_root, force_reload=True)
+    except RuntimeError as exc:
+        return DoctorCheck(
+            name="schema_drift",
+            status="fail",
+            message=f"Failed to import models.py: {exc.__cause__!r}",
+        )
 
     try:
         engine = _create_doctor_engine(config, db_path)
