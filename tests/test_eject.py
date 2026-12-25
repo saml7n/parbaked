@@ -124,20 +124,27 @@ def test_eject_includes_parbaked_jobs_in_schema_and_data(tmp_path: Path) -> None
     # preserved.
     eng = create_engine(config.database_url)
     with Session(eng) as session:
-        session.add(JobRecord(
-            function_ref="m.fn", args_json='{"k":"v"}', status="pending",
-        ))
-        session.add(JobRecord(
-            function_ref="m.fn", args_json="{}", status="done", attempts=1,
-        ))
+        session.add(
+            JobRecord(
+                function_ref="m.fn",
+                args_json='{"k":"v"}',
+                status="pending",
+            )
+        )
+        session.add(
+            JobRecord(
+                function_ref="m.fn",
+                args_json="{}",
+                status="done",
+                attempts=1,
+            )
+        )
         session.commit()
 
     out = eject(tmp_path / "export", config=config)
 
     schema = (out / "schema.sql").read_text()
-    assert "_parbaked_jobs" in schema, (
-        "schema.sql must contain the _parbaked_jobs DDL (#504)"
-    )
+    assert "_parbaked_jobs" in schema, "schema.sql must contain the _parbaked_jobs DDL (#504)"
 
     jobs_csv = out / "data" / "_parbaked_jobs.csv"
     assert jobs_csv.exists(), "data/_parbaked_jobs.csv must be written (#504)"
@@ -191,9 +198,7 @@ def test_eject_includes_admin_tables_in_schema_and_data(tmp_path: Path) -> None:
     )
 
     revocations_csv = out / "data" / "_parbaked_admin_revocations.csv"
-    assert revocations_csv.exists(), (
-        "data/_parbaked_admin_revocations.csv must be written (#535)"
-    )
+    assert revocations_csv.exists(), "data/_parbaked_admin_revocations.csv must be written (#535)"
     rev_rows = list(csv.reader(revocations_csv.open()))
     # Header + 1 data row.
     assert len(rev_rows) == 2, rev_rows
@@ -202,9 +207,7 @@ def test_eject_includes_admin_tables_in_schema_and_data(tmp_path: Path) -> None:
     assert "test-jti" in rev_rows[1]
 
     nonce_csv = out / "data" / "_parbaked_admin_signin_nonce.csv"
-    assert nonce_csv.exists(), (
-        "data/_parbaked_admin_signin_nonce.csv must be written (#535)"
-    )
+    assert nonce_csv.exists(), "data/_parbaked_admin_signin_nonce.csv must be written (#535)"
     nonce_rows = list(csv.reader(nonce_csv.open()))
     # Header + 1 data row.
     assert len(nonce_rows) == 2, nonce_rows
@@ -327,9 +330,7 @@ def test_schema_sql_emits_create_type_before_referencing_table(
     ddl = (out / "schema.postgres.sql").read_text()
 
     # The CREATE TYPE line itself.
-    create_type_match = re.search(
-        r"CREATE TYPE userstatus AS ENUM \(([^)]*)\);", ddl
-    )
+    create_type_match = re.search(r"CREATE TYPE userstatus AS ENUM \(([^)]*)\);", ddl)
     assert create_type_match, f"missing CREATE TYPE userstatus in:\n{ddl}"
 
     # Every UserStatus value is present in the enum literal list.
@@ -485,9 +486,7 @@ def test_schema_sql_back_compat_copy_matches_live_engine(tmp_path: Path) -> None
     ``schema.sql`` must equal ``schema.sqlite.sql``."""
     config = _seed_db(tmp_path)
     out = eject(tmp_path / "export", config=config)
-    assert (out / "schema.sql").read_text() == (
-        out / "schema.sqlite.sql"
-    ).read_text()
+    assert (out / "schema.sql").read_text() == (out / "schema.sqlite.sql").read_text()
 
 
 def test_manifest_documents_both_dialect_schema_files(tmp_path: Path) -> None:
@@ -564,17 +563,13 @@ def test_env_example_non_secret_fields_with_password_in_name_not_flagged(
     """
     lines = _env_example_lines(tmp_path)
 
-    pwd_expiry = [
-        line for line in lines if "PARBAKED_PASSWORD_RESET_EXPIRY_HOURS=" in line
-    ]
+    pwd_expiry = [line for line in lines if "PARBAKED_PASSWORD_RESET_EXPIRY_HOURS=" in line]
     assert pwd_expiry, "password_reset_expiry_hours line missing"
     assert "secret" not in pwd_expiry[0].lower(), pwd_expiry[0]
     # The numeric default (1 hour) must be visible.
     assert "=1" in pwd_expiry[0], pwd_expiry[0]
 
-    ratelimit = [
-        line for line in lines if "PARBAKED_RATELIMIT_PASSWORD_RESET=" in line
-    ]
+    ratelimit = [line for line in lines if "PARBAKED_RATELIMIT_PASSWORD_RESET=" in line]
     assert ratelimit, "ratelimit_password_reset line missing"
     assert "secret" not in ratelimit[0].lower(), ratelimit[0]
     # The slowapi rate-limit default must be visible.
@@ -648,13 +643,9 @@ def test_env_example_nested_frontend_uses_json_shape(tmp_path: Path) -> None:
     cfg = _seed_db(tmp_path)
     assert cfg.frontend is None
     lines = _env_example_lines(tmp_path, cfg)
-    frontend_line = next(
-        (line for line in lines if line.startswith("# PARBAKED_FRONTEND=")), None
-    )
+    frontend_line = next((line for line in lines if line.startswith("# PARBAKED_FRONTEND=")), None)
     assert frontend_line is not None
-    assert "source_dir=" not in frontend_line, (
-        "repr leaked into FRONTEND line: " + frontend_line
-    )
+    assert "source_dir=" not in frontend_line, "repr leaked into FRONTEND line: " + frontend_line
     assert "FrontendConfig(" not in frontend_line, frontend_line
     assert "JSON" in frontend_line or "json" in frontend_line, frontend_line
 
@@ -668,15 +659,13 @@ def test_env_example_nested_frontend_uses_json_shape(tmp_path: Path) -> None:
         build_image="node:18",
     )
     lines = _env_example_lines(tmp_path, cfg)
-    frontend_line = next(
-        (line for line in lines if line.startswith("# PARBAKED_FRONTEND=")), None
-    )
+    frontend_line = next((line for line in lines if line.startswith("# PARBAKED_FRONTEND=")), None)
     assert frontend_line is not None
     # The value after `=` must be a JSON object, not a repr.
     import json as _json
 
     # Strip the comment suffix to isolate the JSON payload.
-    value_part = frontend_line[len("# PARBAKED_FRONTEND="):].split("  #", 1)[0]
+    value_part = frontend_line[len("# PARBAKED_FRONTEND=") :].split("  #", 1)[0]
     parsed = _json.loads(value_part)
     assert parsed["source_dir"] == "my-web"
     assert parsed["build_command"] == "npm run build"
@@ -706,9 +695,7 @@ def test_env_example_every_line_is_well_formed(tmp_path: Path) -> None:
         assert "FrontendConfig(" not in line, line
 
 
-def test_env_example_round_trips_via_pydantic_settings(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_env_example_round_trips_via_pydantic_settings(tmp_path: Path, monkeypatch) -> None:
     """End-to-end: uncomment a representative subset of emitted lines,
     feed them back as env vars, and pin that pydantic-settings parses
     them into the expected shapes. This is the closest we get to the
@@ -729,6 +716,12 @@ def test_env_example_round_trips_via_pydantic_settings(
     assert cfg.password_reset_expiry_hours == 1
     assert cfg.frontend is not None
     assert cfg.frontend.source_dir == "web"
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+def test_env_example_preserves_queue_pending_limit(tmp_path: Path) -> None:
+    lines = _env_example_lines(tmp_path, config=ParbakedConfig(queue_max_pending=0))
+    assert "# PARBAKED_QUEUE_MAX_PENDING=0  # was in use" in lines
 
 
 def test_env_example_metadata_covers_every_config_field(tmp_path: Path) -> None:
@@ -768,6 +761,7 @@ def test_manifest_documents_format_details(tmp_path: Path) -> None:
     assert "iss" in manifest
     # parbaked version stamped
     from parbaked import __version__
+
     assert __version__ in manifest
     # Points at the public Data Format Guarantees doc
     assert "data-format-guarantees.md" in manifest
@@ -1049,9 +1043,7 @@ def test_cli_eject_warns_on_broken_models_py(tmp_path: Path, caplog) -> None:
 
     _seed_db(tmp_path)
     # A models.py that explodes on import.
-    (tmp_path / "models.py").write_text(
-        "raise ImportError('intentional test breakage')\n"
-    )
+    (tmp_path / "models.py").write_text("raise ImportError('intentional test breakage')\n")
     (tmp_path / "parbaked.toml").write_text('app_name = "x"\n')
 
     with caplog.at_level(logging.WARNING, logger="parbaked.eject"):
@@ -1065,8 +1057,7 @@ def test_cli_eject_warns_on_broken_models_py(tmp_path: Path, caplog) -> None:
 
     # Operator gets a warning naming the problem.
     warning_text = " ".join(
-        record.getMessage() for record in caplog.records
-        if record.levelno >= logging.WARNING
+        record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING
     )
     assert "Consumer tables not exported" in warning_text, warning_text
     assert "models.py" in warning_text
@@ -1204,7 +1195,7 @@ def test_safe_csv_cell_prefixes_formula_triggers() -> None:
 
     # Every OWASP-listed prefix is rewritten.
     for prefix in _CSV_FORMULA_PREFIXES:
-        cell = f"{prefix}HYPERLINK(\"http://evil\")"
+        cell = f'{prefix}HYPERLINK("http://evil")'
         assert _safe_csv_cell(cell) == "'" + cell, (
             f"formula-trigger {prefix!r} not prefixed: {_safe_csv_cell(cell)!r}"
         )
@@ -1259,7 +1250,7 @@ def test_serialize_cell_preserves_numeric_values_without_apostrophe() -> None:
     assert _serialize_cell(False) == 0
 
     # String-shaped cells still get the OWASP prefix on formula chars.
-    assert _serialize_cell("=HYPERLINK(\"x\")") == "'=HYPERLINK(\"x\")"
+    assert _serialize_cell('=HYPERLINK("x")') == '\'=HYPERLINK("x")'
     assert _serialize_cell("Alice") == "Alice"
 
 
@@ -1461,14 +1452,14 @@ def test_eject_csv_formula_prefix_roundtrips_through_csv_reader(tmp_path: Path) 
         banner=False,
     )
     client = TestClient(app)
-    _signup(client, "=HYPERLINK(\"http://evil.example.com\")", "csv@example.com")
+    _signup(client, '=HYPERLINK("http://evil.example.com")', "csv@example.com")
 
     out = eject(tmp_path / "export", config=pb.config)
     with (out / "data" / "users.csv").open(newline="") as fh:
         rows = list(csv.DictReader(fh))
     # The csv reader receives the apostrophe-prefixed string — that's
     # the contract a future restore-pipeline relies on.
-    assert rows[0]["name"] == "'=HYPERLINK(\"http://evil.example.com\")"
+    assert rows[0]["name"] == '\'=HYPERLINK("http://evil.example.com")'
 
 
 # ---------------------------------------------------------------------------
@@ -1537,10 +1528,7 @@ def test_eject_rejects_rlo_in_output(tmp_path: Path) -> None:
     # specifically (per ``_validate_path_arg``).
     assert "format" in result.output or "U+202E" in result.output
     # No directory landed under the spoofed name.
-    assert not any(
-        p.name != "parbaked.toml" and "‮" in p.name
-        for p in tmp_path.iterdir()
-    )
+    assert not any(p.name != "parbaked.toml" and "‮" in p.name for p in tmp_path.iterdir())
 
 
 def test_eject_rejects_bel_in_output(tmp_path: Path) -> None:
@@ -1569,14 +1557,10 @@ def test_eject_rejects_other_cfcc_chars(tmp_path: Path) -> None:
             ["eject", "--output", bad],
         )
         assert result.exit_code != 0, f"{bad!r}: {result.output}"
-        assert "format" in result.output or "control" in result.output, (
-            f"{bad!r}: {result.output}"
-        )
+        assert "format" in result.output or "control" in result.output, f"{bad!r}: {result.output}"
 
 
-def test_eject_friendly_error_on_readonly_parent(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_eject_friendly_error_on_readonly_parent(tmp_path: Path, monkeypatch) -> None:
     """``--output`` pointing at a path the OS refuses to write to
     (read-only fs, permission-denied) surfaces as the friendly
     ``✗ cannot create '<target>': <reason>`` line + exit 1, not a
@@ -1605,9 +1589,7 @@ def test_eject_friendly_error_on_readonly_parent(
     assert "PermissionError" not in result.output
 
 
-def test_eject_friendly_error_on_nonexistent_parent(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_eject_friendly_error_on_nonexistent_parent(tmp_path: Path, monkeypatch) -> None:
     """``--output`` pointing at a path the OS can't create (parent
     chain unwritable, vanishing parent) surfaces as the friendly
     ``✗ cannot create ...`` line + exit 1 (#744)."""
@@ -1706,8 +1688,7 @@ def test_eject_schema_sql_includes_users_email_unique_index(
         # (or accidental downgrade to a non-unique index) fails this
         # test loudly.
         assert "ix_users_email" in body, (
-            f"{schema_file} must contain ix_users_email DDL (#840). "
-            f"Got:\n{body}"
+            f"{schema_file} must contain ix_users_email DDL (#840). Got:\n{body}"
         )
         # Case-insensitive check for "UNIQUE" — Postgres / SQLite emit
         # ``CREATE UNIQUE INDEX`` (uppercase) but pin the contract not
@@ -1717,8 +1698,7 @@ def test_eject_schema_sql_includes_users_email_unique_index(
             None,
         )
         assert index_line is not None and "UNIQUE" in index_line.upper(), (
-            f"{schema_file}'s ix_users_email index must be UNIQUE (#840). "
-            f"Got line: {index_line!r}"
+            f"{schema_file}'s ix_users_email index must be UNIQUE (#840). Got line: {index_line!r}"
         )
 
 
@@ -1808,7 +1788,7 @@ def test_eject_schema_includes_all_table_indexes(tmp_path: Path) -> None:
     # The live DB the seed produced.
     db_url = config.database_url
     assert db_url.startswith("sqlite:///"), db_url
-    db_path = db_url[len("sqlite:///"):]
+    db_path = db_url[len("sqlite:///") :]
 
     con = sqlite3.connect(db_path)
     try:
@@ -1839,26 +1819,23 @@ def test_eject_schema_includes_all_table_indexes(tmp_path: Path) -> None:
 
         live_indexes_to_check: list[tuple[str, str, str]] = []
         for tbl_name, idx_name, sql in con.execute(
-            "SELECT tbl_name, name, sql FROM sqlite_master "
-            "WHERE type = 'index' AND sql IS NOT NULL"
+            "SELECT tbl_name, name, sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL"
         ):
             if tbl_name not in emitted_tables:
                 continue
             # Mirror the orphan-column filter in ``_live_sqlite_indexes``:
             # only check indexes whose columns are all present in the
             # emitted CREATE TABLE.
-            ix_cols = {
-                row[2] for row in con.execute(f"PRAGMA index_info({idx_name!r})")
-            }
+            ix_cols = {row[2] for row in con.execute(f"PRAGMA index_info({idx_name!r})")}
             if not ix_cols.issubset(emitted_tables[tbl_name]):
                 continue
             live_indexes_to_check.append((tbl_name, idx_name, sql))
 
         # The seed DB at minimum has ``ix_users_email`` — guard
         # against a silent regression where the filter eats everything.
-        assert any(
-            idx == "ix_users_email" for _t, idx, _s in live_indexes_to_check
-        ), "test fixture must include ix_users_email in the live DB"
+        assert any(idx == "ix_users_email" for _t, idx, _s in live_indexes_to_check), (
+            "test fixture must include ix_users_email in the live DB"
+        )
 
         for tbl_name, idx_name, _sql in live_indexes_to_check:
             assert idx_name in schema, (
@@ -1884,18 +1861,14 @@ def test_eject_schema_postgres_includes_metadata_indexes(tmp_path: Path) -> None
     pg = (out / "schema.postgres.sql").read_text()
 
     assert "CREATE UNIQUE INDEX ix_users_email" in pg, (
-        f"schema.postgres.sql must declare ix_users_email as UNIQUE "
-        f"(#840). Got:\n{pg}"
+        f"schema.postgres.sql must declare ix_users_email as UNIQUE (#840). Got:\n{pg}"
     )
     # The Postgres rendering of a metadata-only index doesn't carry
     # the SQLite ``COLLATE NOCASE`` clause — that's a per-dialect
     # decision baked into _live_sqlite_indexes vs _metadata_indexes_for.
-    pg_email_line = next(
-        line for line in pg.splitlines() if "ix_users_email" in line
-    )
+    pg_email_line = next(line for line in pg.splitlines() if "ix_users_email" in line)
     assert "COLLATE NOCASE" not in pg_email_line, (
-        f"Postgres dialect must not carry SQLite-specific COLLATE NOCASE: "
-        f"{pg_email_line!r}"
+        f"Postgres dialect must not carry SQLite-specific COLLATE NOCASE: {pg_email_line!r}"
     )
 
 

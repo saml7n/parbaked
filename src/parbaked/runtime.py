@@ -55,7 +55,7 @@ from parbaked._path_utils import ensure_project_root_importable
 from parbaked._reserved_paths import is_reserved_path  # noqa: F401
 from parbaked.app import Parbaked
 from parbaked.config import ParbakedConfig
-from parbaked.email.base import EmailMessage
+from parbaked.email.base import EmailMessage, EmailTransport
 
 if TYPE_CHECKING:
     from parbaked.auth.models import User
@@ -155,28 +155,52 @@ class _CliActiveProxy:
     process aren't affected.
     """
 
-    __slots__ = ("engine",)
+    __slots__ = ("engine", "config", "email")
 
-    def __init__(self, engine: Any) -> None:
+    def __init__(
+        self,
+        engine: Any,
+        config: ParbakedConfig | None = None,
+        email: EmailTransport | None = None,
+    ) -> None:
         self.engine = engine
+        self.config = config
+        self.email = email
 
 
 @contextlib.contextmanager
-def _cli_active_scope(engine: Any):
+def _cli_active_scope(
+    engine: Any,
+    *,
+    replace_engine: bool = False,
+    job_services: tuple[ParbakedConfig | None, EmailTransport | None] | None = None,
+):
     """Temporarily install a :class:`_CliActiveProxy` as the module-level
     active instance so :func:`session_scope` works inside hooks fired
     from CLI / MCP commands (#663). Restores the previous value on
-    exit, including on exceptions.
+    exit, including on exceptions. A forked job can use its own engine
+    without losing the inherited instance's other services. A spawned
+    job supplies its parent's settings and transport explicitly.
     """
     global _active
-    if _active is not None:
+    if _active is not None and job_services is None:
         # A real Parbaked is already installed (HTTP test sharing the
         # process, or a wrapping command that already set one up).
         # Leave it alone — that engine is the authoritative one.
-        yield
+        if replace_engine:
+            active = _active
+            previous_engine = active.engine
+            active.engine = engine
+            try:
+                yield
+            finally:
+                active.engine = previous_engine
+        else:
+            yield
         return
     previous = _active
-    _active = _CliActiveProxy(engine)  # type: ignore[assignment]
+    config, email = job_services if job_services is not None else (None, None)
+    _active = _CliActiveProxy(engine, config, email)  # type: ignore[assignment]
     try:
         yield
     finally:

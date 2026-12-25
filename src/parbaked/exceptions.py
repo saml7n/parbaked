@@ -76,6 +76,10 @@ class ParbakedDeployError(ParbakedError, ValueError):
     """
 
 
+class QueueFullError(ParbakedError):
+    """Raised when enqueue would exceed the configured pending job limit."""
+
+
 class EjectError(ParbakedError):
     """Raised when ``parbaked eject`` refuses to write into the output dir.
 

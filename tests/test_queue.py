@@ -90,13 +90,11 @@ def _clean_registry() -> Iterator[None]:
 
 
 @pytest.fixture
-def patched_active(monkeypatch, engine):
+def patched_active(monkeypatch, engine, config):
     """Monkeypatch ``parbaked.runtime._get_active`` so :func:`enqueue`
     works in tests without going through the full ``create_app`` boot.
 
-    Mints a tiny stub object exposing the one attribute ``enqueue``
-    reads (``engine``) — much lighter than building a Parbaked
-    instance, and the only thing the queue surface depends on.
+    Exposes the engine and configuration without building a Parbaked instance.
     """
 
     class _Stub:
@@ -104,6 +102,7 @@ def patched_active(monkeypatch, engine):
 
     stub = _Stub()
     stub.engine = engine
+    stub.config = config
     from parbaked import runtime as _rt
 
     monkeypatch.setattr(_rt, "_active", stub)
@@ -822,9 +821,7 @@ def test_concurrent_threaded_workers_dont_double_execute(tmp_path) -> None:
     while _time.time() < deadline:
         with Session(eng) as session:
             done_count = len(
-                session.exec(
-                    select(JobRecord).where(JobRecord.status == "done")
-                ).all()
+                session.exec(select(JobRecord).where(JobRecord.status == "done")).all()
             )
         if done_count == 10:
             break
@@ -981,7 +978,9 @@ def test_record_to_dict_includes_run_after(engine) -> None:
     deferred. ``None`` rounds-trips as JSON ``null``."""
     when = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
     row_scheduled = JobRecord(
-        function_ref="m.fn", args_json="{}", run_after=when,
+        function_ref="m.fn",
+        args_json="{}",
+        run_after=when,
     )
     row_default = JobRecord(function_ref="m.fn", args_json="{}")
     assert _record_to_dict(row_scheduled)["run_after"] == when.isoformat()
@@ -1062,7 +1061,9 @@ def test_retry_job_idempotent_on_pending(engine) -> None:
     return ``changed=False`` rather than touching it."""
     with Session(engine) as session:
         row = JobRecord(
-            function_ref="m.fn", args_json="{}", status="pending",
+            function_ref="m.fn",
+            args_json="{}",
+            status="pending",
         )
         session.add(row)
         session.commit()
@@ -1088,11 +1089,15 @@ def test_retry_job_handles_done_and_cancelled(engine) -> None:
     terminal but not in-flight, so resetting them is safe."""
     with Session(engine) as session:
         done_row = JobRecord(
-            function_ref="m.fn", args_json="{}", status="done",
+            function_ref="m.fn",
+            args_json="{}",
+            status="done",
             completed_at=datetime(2026, 6, 1, tzinfo=UTC),
         )
         cancelled_row = JobRecord(
-            function_ref="m.fn", args_json="{}", status="cancelled",
+            function_ref="m.fn",
+            args_json="{}",
+            status="cancelled",
             completed_at=datetime(2026, 6, 1, tzinfo=UTC),
         )
         session.add(done_row)
@@ -1116,7 +1121,9 @@ def test_cancel_job_flips_pending_to_cancelled(engine) -> None:
     ``completed_at`` stamped so a future purge sweep can find it."""
     with Session(engine) as session:
         row = JobRecord(
-            function_ref="m.fn", args_json="{}", status="pending",
+            function_ref="m.fn",
+            args_json="{}",
+            status="pending",
         )
         session.add(row)
         session.commit()
@@ -1176,14 +1183,20 @@ def test_worker_skips_cancelled_rows(engine) -> None:
         ran.append(i)
 
     with Session(engine) as session:
-        session.add(JobRecord(
-            function_ref=f"{fn.__module__}.{fn.__qualname__}",
-            args_json='{"i": 1}', status="cancelled",
-        ))
-        session.add(JobRecord(
-            function_ref=f"{fn.__module__}.{fn.__qualname__}",
-            args_json='{"i": 2}', status="pending",
-        ))
+        session.add(
+            JobRecord(
+                function_ref=f"{fn.__module__}.{fn.__qualname__}",
+                args_json='{"i": 1}',
+                status="cancelled",
+            )
+        )
+        session.add(
+            JobRecord(
+                function_ref=f"{fn.__module__}.{fn.__qualname__}",
+                args_json='{"i": 2}',
+                status="pending",
+            )
+        )
         session.commit()
 
     worker = JobWorker(engine, clock=FakeClock())
@@ -1197,23 +1210,33 @@ def test_purge_jobs_deletes_terminal_rows_older_than_cutoff(engine) -> None:
     rows whose ``completed_at`` is more than 7 days old."""
     now = datetime.now(UTC)
     old_done = JobRecord(
-        function_ref="m.fn", args_json="{}", status="done",
+        function_ref="m.fn",
+        args_json="{}",
+        status="done",
         completed_at=now - timedelta(days=14),
     )
     fresh_done = JobRecord(
-        function_ref="m.fn", args_json="{}", status="done",
+        function_ref="m.fn",
+        args_json="{}",
+        status="done",
         completed_at=now - timedelta(hours=1),
     )
     old_failed = JobRecord(
-        function_ref="m.fn", args_json="{}", status="failed",
+        function_ref="m.fn",
+        args_json="{}",
+        status="failed",
         completed_at=now - timedelta(days=30),
     )
     old_cancelled = JobRecord(
-        function_ref="m.fn", args_json="{}", status="cancelled",
+        function_ref="m.fn",
+        args_json="{}",
+        status="cancelled",
         completed_at=now - timedelta(days=30),
     )
     old_pending = JobRecord(
-        function_ref="m.fn", args_json="{}", status="pending",
+        function_ref="m.fn",
+        args_json="{}",
+        status="pending",
     )
     with Session(engine) as session:
         for row in (old_done, fresh_done, old_failed, old_cancelled, old_pending):
@@ -1240,10 +1263,14 @@ def test_purge_jobs_explicit_cancelled_status_deletes_cancelled(engine) -> None:
     in to sweeping cancelled rows too."""
     now = datetime.now(UTC)
     with Session(engine) as session:
-        session.add(JobRecord(
-            function_ref="m.fn", args_json="{}", status="cancelled",
-            completed_at=now - timedelta(days=30),
-        ))
+        session.add(
+            JobRecord(
+                function_ref="m.fn",
+                args_json="{}",
+                status="cancelled",
+                completed_at=now - timedelta(days=30),
+            )
+        )
         session.commit()
 
     out = pq.purge_jobs(engine, statuses=frozenset({"cancelled"}))
@@ -1263,10 +1290,14 @@ def test_purge_jobs_skips_rows_inside_cutoff(engine) -> None:
     """A row in a terminal status but younger than the cutoff stays."""
     now = datetime.now(UTC)
     with Session(engine) as session:
-        session.add(JobRecord(
-            function_ref="m.fn", args_json="{}", status="done",
-            completed_at=now - timedelta(hours=1),
-        ))
+        session.add(
+            JobRecord(
+                function_ref="m.fn",
+                args_json="{}",
+                status="done",
+                completed_at=now - timedelta(hours=1),
+            )
+        )
         session.commit()
 
     out = pq.purge_jobs(engine, older_than_seconds=86400)
@@ -1316,10 +1347,14 @@ def test_purge_jobs_surfaces_corrupt_timestamp_rows(engine) -> None:
     # Healthy old row (should be deleted) + corrupt-timestamp row (should
     # be skipped and surfaced).
     with Session(engine) as session:
-        session.add(JobRecord(
-            function_ref="m.fn", args_json="{}", status="done",
-            completed_at=now - timedelta(days=30),
-        ))
+        session.add(
+            JobRecord(
+                function_ref="m.fn",
+                args_json="{}",
+                status="done",
+                completed_at=now - timedelta(days=30),
+            )
+        )
         session.commit()
     corrupt_id = _seed_corrupt_completed_at(engine)
 
@@ -1330,9 +1365,7 @@ def test_purge_jobs_surfaces_corrupt_timestamp_rows(engine) -> None:
     assert out["corrupt_deleted"] == 0
     # The corrupt row survives in the table — operator must opt in.
     with engine.connect() as conn:
-        survivors = conn.execute(
-            pq.text("SELECT id FROM _parbaked_jobs")
-        ).all()
+        survivors = conn.execute(pq.text("SELECT id FROM _parbaked_jobs")).all()
     assert [r[0] for r in survivors] == [corrupt_id]
 
 
@@ -1351,9 +1384,7 @@ def test_purge_jobs_include_corrupt_deletes_corrupt_rows(engine) -> None:
     # "purged N row(s)" line stays correct.
     assert out["deleted"] == 2
     with engine.connect() as conn:
-        survivors = conn.execute(
-            pq.text("SELECT id FROM _parbaked_jobs")
-        ).all()
+        survivors = conn.execute(pq.text("SELECT id FROM _parbaked_jobs")).all()
     assert survivors == []
 
 
@@ -1385,10 +1416,14 @@ def test_purge_jobs_corrupt_completed_at_does_not_block_eligible_sweep(
     now = datetime.now(UTC)
     with Session(engine) as session:
         for _ in range(3):
-            session.add(JobRecord(
-                function_ref="m.fn", args_json="{}", status="done",
-                completed_at=now - timedelta(days=30),
-            ))
+            session.add(
+                JobRecord(
+                    function_ref="m.fn",
+                    args_json="{}",
+                    status="done",
+                    completed_at=now - timedelta(days=30),
+                )
+            )
         session.commit()
     _seed_corrupt_completed_at(engine)
 
@@ -1482,10 +1517,7 @@ def test_record_to_dict_emits_uniform_tz_aware_timestamps(engine) -> None:
     # The worker's claim path verbatim: raw conn.execute, aware param.
     with engine.begin() as conn:
         conn.execute(
-            _text(
-                "UPDATE _parbaked_jobs SET status='running', "
-                "started_at=:now WHERE id=:id"
-            ),
+            _text("UPDATE _parbaked_jobs SET status='running', started_at=:now WHERE id=:id"),
             {"id": rid, "now": datetime.now(UTC)},
         )
 
@@ -1570,6 +1602,7 @@ def test_jobrecord_repr_does_not_truncate_short_args_json() -> None:
     assert '{"k": "v"}' in r
     assert "..." not in r
 
+
 # --------------------------------------------------------------- #10: script-bootstrap
 
 
@@ -1638,9 +1671,7 @@ def test_enqueue_canonicalises_hooks_to_autoloaded_module_name(
     assert job.function_ref == "parbaked_consumer_hooks.send_followup"
 
 
-def test_enqueue_refuses_hooks_path_when_no_autoload_alias(
-    patched_active, monkeypatch
-) -> None:
+def test_enqueue_refuses_hooks_path_when_no_autoload_alias(patched_active, monkeypatch) -> None:
     """#10: a script that imports ``hooks`` BEFORE ``create_app`` autoloads
     ``parbaked_consumer_hooks`` will register ``hooks.fn`` only. The
     naive enqueue would write that path and the worker would never find
@@ -1683,9 +1714,7 @@ def test_enqueue_does_not_canonicalise_unrelated_hooks_module(
             """
         )
     )
-    spec = importlib.util.spec_from_file_location(
-        "parbaked_consumer_hooks", autoload_src
-    )
+    spec = importlib.util.spec_from_file_location("parbaked_consumer_hooks", autoload_src)
     assert spec is not None and spec.loader is not None
     autoload_mod = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, "parbaked_consumer_hooks", autoload_mod)
@@ -1853,11 +1882,11 @@ def test_canonicalise_under_mixed_case_co_filename_apfs_ntfs(
         # reflects the differing cases. ``code.replace`` is the
         # documented way to mutate co_filename without rebuilding the
         # code object byte-by-byte.
-        hooks_mod.send_followup.__code__ = (
-            hooks_mod.send_followup.__code__.replace(co_filename=caps_path)
+        hooks_mod.send_followup.__code__ = hooks_mod.send_followup.__code__.replace(
+            co_filename=caps_path
         )
-        autoload_mod.send_followup.__code__ = (
-            autoload_mod.send_followup.__code__.replace(co_filename=lower_path)
+        autoload_mod.send_followup.__code__ = autoload_mod.send_followup.__code__.replace(
+            co_filename=lower_path
         )
         assert (
             hooks_mod.send_followup.__code__.co_filename
@@ -1965,9 +1994,7 @@ def test_canonicalise_negative_control_genuinely_different_files(
             """
         )
     )
-    spec = importlib.util.spec_from_file_location(
-        "parbaked_consumer_hooks", autoload_src
-    )
+    spec = importlib.util.spec_from_file_location("parbaked_consumer_hooks", autoload_src)
     assert spec is not None and spec.loader is not None
     autoload_mod = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, "parbaked_consumer_hooks", autoload_mod)
@@ -2023,7 +2050,8 @@ def _seed_corrupt_worker_row(engine, sql: str) -> None:
 
 
 def test_worker_run_corrupt_row_emits_single_warning_not_traceback(
-    engine, caplog,
+    engine,
+    caplog,
 ) -> None:
     """#937 + #996: a corrupt row emits one ``logger.warning(...)`` line
     and does NOT call ``logger.exception`` (no traceback in the log).
@@ -2054,21 +2082,18 @@ def test_worker_run_corrupt_row_emits_single_warning_not_traceback(
     )
 
     warnings = [
-        rec for rec in caplog.records
-        if rec.levelno == _logging.WARNING
-        and "corrupt" in rec.getMessage().lower()
+        rec
+        for rec in caplog.records
+        if rec.levelno == _logging.WARNING and "corrupt" in rec.getMessage().lower()
     ]
-    assert len(warnings) == 1, (
-        f"expected exactly one corruption WARNING; got {warnings!r}"
-    )
+    assert len(warnings) == 1, f"expected exactly one corruption WARNING; got {warnings!r}"
     # Recovery hint mirrors the CLI envelope shape.
     msg = warnings[0].getMessage()
     assert "_parbaked_jobs" in msg
     assert "sqlite3" in msg
     # No exception payload attached (would produce a traceback render).
     assert warnings[0].exc_info is None, (
-        f"corrupt-row WARNING must not carry exc_info (no traceback); "
-        f"got {warnings[0].exc_info!r}"
+        f"corrupt-row WARNING must not carry exc_info (no traceback); got {warnings[0].exc_info!r}"
     )
 
 
@@ -2095,9 +2120,9 @@ def test_worker_corrupt_row_warning_is_rate_limited(engine, caplog) -> None:
                 worker._warn_corrupt_row(exc)
 
     warnings = [
-        rec for rec in caplog.records
-        if rec.levelno == _logging.WARNING
-        and "corrupt" in rec.getMessage().lower()
+        rec
+        for rec in caplog.records
+        if rec.levelno == _logging.WARNING and "corrupt" in rec.getMessage().lower()
     ]
     assert len(warnings) == 1, (
         f"expected rate-limited to exactly ONE WARNING across 5 hits "
@@ -2106,7 +2131,8 @@ def test_worker_corrupt_row_warning_is_rate_limited(engine, caplog) -> None:
 
 
 def test_worker_corrupt_head_row_does_not_block_subsequent_jobs(
-    engine, caplog,
+    engine,
+    caplog,
 ) -> None:
     """#996: a corrupt pending row at the HEAD of the queue (oldest
     ``enqueued_at``) must not stall the worker.
@@ -2143,27 +2169,25 @@ def test_worker_corrupt_head_row_does_not_block_subsequent_jobs(
         picked = worker._pick_eligible_job()
 
     assert picked is not None, (
-        "corrupt head row must not block the queue — a good row is "
-        "behind it and should be returned"
+        "corrupt head row must not block the queue — a good row is behind it and should be returned"
     )
     assert picked.function_ref == "m.good", (
-        f"expected the good row to be picked past the corrupt head; "
-        f"got {picked.function_ref!r}"
+        f"expected the good row to be picked past the corrupt head; got {picked.function_ref!r}"
     )
     # The skip-past still surfaces exactly one recovery WARN.
     warnings = [
-        rec for rec in caplog.records
-        if rec.levelno == _logging.WARNING
-        and "corrupt" in rec.getMessage().lower()
+        rec
+        for rec in caplog.records
+        if rec.levelno == _logging.WARNING and "corrupt" in rec.getMessage().lower()
     ]
     assert len(warnings) == 1, (
-        f"expected one recovery WARN for the skipped corrupt row; "
-        f"got {len(warnings)}: {warnings!r}"
+        f"expected one recovery WARN for the skipped corrupt row; got {len(warnings)}: {warnings!r}"
     )
 
 
 def test_worker_recover_orphan_running_friendly_warn_on_corrupt_row(
-    engine, caplog,
+    engine,
+    caplog,
 ) -> None:
     """#937 sibling: boot-time corrupt ``running`` row used to crash
     worker startup (``JobWorker.start`` → ``_recover_orphan_running``
@@ -2185,13 +2209,11 @@ def test_worker_recover_orphan_running_friendly_warn_on_corrupt_row(
         worker._recover_orphan_running()
 
     warnings = [
-        rec for rec in caplog.records
-        if rec.levelno == _logging.WARNING
-        and "corrupt" in rec.getMessage().lower()
+        rec
+        for rec in caplog.records
+        if rec.levelno == _logging.WARNING and "corrupt" in rec.getMessage().lower()
     ]
-    assert len(warnings) == 1, (
-        f"expected one corruption WARNING at boot; got {warnings!r}"
-    )
+    assert len(warnings) == 1, f"expected one corruption WARNING at boot; got {warnings!r}"
 
 
 def test_is_eligible_handles_naive_started_at_without_typeerror() -> None:
