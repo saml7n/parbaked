@@ -52,7 +52,7 @@ from sqlmodel.pool import StaticPool
 from parbaked import queue as pq
 from parbaked.config import ParbakedConfig
 from parbaked.queue import JobPolicy, JobRecord, JobWorker, _record_to_dict
-from parbaked.runtime import _cli_active_scope, session_scope
+from parbaked.runtime import _cli_active_scope, send_email, session_scope
 
 # --------------------------------------------------------------- fixtures
 #
@@ -631,6 +631,44 @@ def test_spawned_job_can_use_session_scope(patched_active_file, file_engine) -> 
 
 
 @pytest.mark.usefixtures("hermetic_parbaked_env")
+def test_in_memory_job_can_write_through_session_scope(patched_active, engine) -> None:
+    with engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE job_effects (value INTEGER)")
+    fn = pq.register(timeout=10)(_write_through_session_scope)
+    job = pq.enqueue(fn)
+    assert JobWorker(engine, clock=FakeClock())._tick()
+    with Session(engine) as session:
+        assert session.get(JobRecord, job.id).status == "done"
+        assert session.exec(text("SELECT value FROM job_effects")).scalar_one() == 42
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires fork")
+def test_forked_job_keeps_active_email_transport(patched_active_file, file_engine) -> None:
+    with file_engine.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE job_effects (value INTEGER)")
+
+    class Transport:
+        def send(self, message):
+            assert message.subject == "queue test"
+            assert patched_active_file.engine is not file_engine
+            _write_through_session_scope()
+
+    patched_active_file.email = Transport()
+
+    @pq.register(timeout=10)
+    def fn() -> None:
+        send_email("test@example.com", "queue test", "message")
+
+    job = pq.enqueue(fn)
+    assert JobWorker(file_engine, clock=FakeClock())._tick()
+    assert patched_active_file.engine is file_engine
+    with Session(file_engine) as session:
+        assert session.get(JobRecord, job.id).status == "done"
+        assert session.exec(text("SELECT value FROM job_effects")).scalar_one() == 42
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
 def test_worker_stop_kills_active_child_and_leaves_job_recoverable(
     patched_active_file, file_engine, tmp_path
 ) -> None:
@@ -658,15 +696,15 @@ def test_worker_stop_kills_active_child_and_leaves_job_recoverable(
 
 @pytest.mark.usefixtures("hermetic_parbaked_env")
 def test_timeout_kills_spawned_job_before_late_side_effect(
-    patched_active, engine, tmp_path
+    patched_active_file, file_engine, tmp_path
 ) -> None:
     fn = pq.register(timeout=2, max_attempts=3)(_sleep_before_side_effect)
     started, completed = tmp_path / "started", tmp_path / "completed"
     job = pq.enqueue(fn, started=str(started), completed=str(completed))
-    worker = JobWorker(engine, clock=FakeClock())
+    worker = JobWorker(file_engine, clock=FakeClock())
     assert worker._tick()
     assert started.exists()
-    with Session(engine) as session:
+    with Session(file_engine) as session:
         row = session.get(JobRecord, job.id)
         assert (row.status, row.attempts) == ("failed", 1)
         assert "timed out" in row.last_error
@@ -676,20 +714,22 @@ def test_timeout_kills_spawned_job_before_late_side_effect(
 
 
 @pytest.mark.usefixtures("hermetic_parbaked_env")
-def test_timeout_bearing_job_retries_child_exception(patched_active, engine, tmp_path) -> None:
+def test_timeout_bearing_job_retries_child_exception(
+    patched_active_file, file_engine, tmp_path
+) -> None:
     fn = pq.register(timeout=10, max_attempts=2)(_fail_once)
     job = pq.enqueue(fn, attempt_marker=str(tmp_path / "attempt"))
     clock = FakeClock()
-    worker = JobWorker(engine, clock=clock)
+    worker = JobWorker(file_engine, clock=clock)
     assert worker._tick()
-    with Session(engine) as session:
+    with Session(file_engine) as session:
         row = session.get(JobRecord, job.id)
         assert (row.status, row.attempts) == ("pending", 1)
         assert row.last_error == "ValueError('retry me')"
     assert not worker._tick()
     clock.advance(2)
     assert worker._tick()
-    with Session(engine) as session:
+    with Session(file_engine) as session:
         assert session.get(JobRecord, job.id).status == "done"
 
 
@@ -698,7 +738,7 @@ def test_timeout_marks_row_failed_with_timeout_error(
     engine,
 ) -> None:
     """``@register(timeout=0.1)`` + a function that sleeps 0.5s → the
-    worker's process-join-with-timeout fires, ``last_error`` mentions
+    worker's in-memory thread fallback times out, ``last_error`` mentions
     "timed out", row goes to ``failed`` after the budget is exhausted.
 
     Uses a real ``time.sleep`` rather than the FakeClock because the
@@ -709,7 +749,7 @@ def test_timeout_marks_row_failed_with_timeout_error(
     """
 
     # ``timeout`` is documented as ``int | None`` but the worker
-    # passes the value directly to ``Process.join(timeout=...)`` which
+    # passes the value directly to ``Thread.join(timeout=...)`` which
     # accepts floats. We construct via JobPolicy.from_json so the
     # round-trip lets a sub-second float through; the public
     # @register API would reject the float at type-check time but the

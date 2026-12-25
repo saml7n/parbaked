@@ -82,7 +82,7 @@ The four knobs:
 - ``backoff_base: int = 2`` — base for exponential, multiplier for
   linear, fixed-interval for fixed.
 - ``timeout: int | None = None`` — wall-clock ceiling. The worker
-  terminates the job process when time expires and marks the row failed.
+  marks the row failed and terminates the job if it runs in a process.
 
 Policy is **snapshotted at enqueue time** into
 ``JobRecord.policy_json``. Changing ``@register(max_attempts=...)``
@@ -884,11 +884,12 @@ def register(
     in ``pending`` forever because its ``max_attempts=0`` policy made
     every pickup ineligible.
 
-    Timeout-bearing jobs run in a separate process. Timing out does
+    Timeout-bearing jobs normally run in a separate process. Timing out does
     not undo side effects the job already completed. Design jobs to be
     idempotent if an operator retries them after a timeout. Use importable
     functions for portability; on platforms without fork, unimportable
-    functions fall back to a thread that cannot be stopped.
+    functions fall back to a thread that cannot be stopped. In-memory SQLite
+    jobs also use a thread so they can access the same database as the worker.
     """
     policy = JobPolicy(
         max_attempts=max_attempts,
@@ -994,7 +995,7 @@ def _run_job_process(
             else:
                 engine = create_engine(database_url)
                 _install_sqlite_fk_pragma(engine)
-                with _cli_active_scope(engine, replace=True):
+                with _cli_active_scope(engine, replace_engine=True):
                     fn(**kwargs)
         except BaseException as exc:  # noqa: BLE001 — report consumer failures to the worker
             # Keep the payload within pipe capacity while the parent joins.
@@ -2032,6 +2033,14 @@ class JobWorker:
         function_ref: str,
     ) -> None:
         """Stop timed-out children before returning to the poll loop."""
+        url = self.engine.url
+        if self.engine.dialect.name == "sqlite" and (
+            url.database in (None, "", ":memory:", "file::memory:")
+            or url.query.get("mode") == "memory"
+        ):
+            self._run_with_thread_timeout(fn, kwargs, timeout, function_ref)
+            return
+
         method = "spawn"
         module = getattr(fn, "__module__", "")
         try:
@@ -2048,12 +2057,7 @@ class JobWorker:
 
         ctx = multiprocessing.get_context(method)
         receiver, sender = ctx.Pipe(duplex=False)
-        url = self.engine.url
-        memory_db = url.get_backend_name() == "sqlite" and (
-            url.database in (None, "", ":memory:", "file::memory:")
-            or url.query.get("mode") == "memory"
-        )
-        database_url = None if memory_db else url.render_as_string(hide_password=False)
+        database_url = url.render_as_string(hide_password=False)
         with receiver, sender:
             deadline = time.monotonic() + timeout
             proc = ctx.Process(

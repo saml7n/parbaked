@@ -162,19 +162,28 @@ class _CliActiveProxy:
 
 
 @contextlib.contextmanager
-def _cli_active_scope(engine: Any, *, replace: bool = False):
+def _cli_active_scope(engine: Any, *, replace_engine: bool = False):
     """Temporarily install a :class:`_CliActiveProxy` as the module-level
     active instance so :func:`session_scope` works inside hooks fired
     from CLI / MCP commands (#663). Restores the previous value on
-    exit, including on exceptions. A forked job can replace the inherited
-    instance so all DB access goes through the child's own engine.
+    exit, including on exceptions. A forked job can use its own engine
+    without losing the inherited instance's other services.
     """
     global _active
-    if _active is not None and not replace:
+    if _active is not None:
         # A real Parbaked is already installed (HTTP test sharing the
         # process, or a wrapping command that already set one up).
         # Leave it alone — that engine is the authoritative one.
-        yield
+        if replace_engine:
+            active = _active
+            previous_engine = active.engine
+            active.engine = engine
+            try:
+                yield
+            finally:
+                active.engine = previous_engine
+        else:
+            yield
         return
     previous = _active
     _active = _CliActiveProxy(engine)  # type: ignore[assignment]
