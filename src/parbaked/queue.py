@@ -181,7 +181,9 @@ from parbaked._time import as_utc as _as_utc
 # verification of the three exception types under sqlalchemy 2.0 +
 # pydantic 2.13.
 _CORRUPT_ROW_EXC: tuple[type[Exception], ...] = (
-    ValueError, _PydValidationError, _InvalidRequestError,
+    ValueError,
+    _PydValidationError,
+    _InvalidRequestError,
 )
 
 logger = logging.getLogger("parbaked.queue")
@@ -279,9 +281,7 @@ class JobPolicy:
         eligibility filter trivially-true and the worker burns CPU on a
         constantly-failing row. Reject at construction time.
         """
-        if not isinstance(self.max_attempts, int) or isinstance(
-            self.max_attempts, bool
-        ):
+        if not isinstance(self.max_attempts, int) or isinstance(self.max_attempts, bool):
             # ``bool`` is a subclass of ``int`` in Python, so an
             # accidental ``max_attempts=True`` would pass an
             # ``isinstance(..., int)`` check. Reject it: True/False as a
@@ -299,9 +299,7 @@ class JobPolicy:
                 "budget, and attempts starts at 0. Use max_attempts=1 "
                 "for 'try once, then give up'."
             )
-        if not isinstance(self.backoff_base, int) or isinstance(
-            self.backoff_base, bool
-        ):
+        if not isinstance(self.backoff_base, int) or isinstance(self.backoff_base, bool):
             raise ValueError(
                 f"backoff_base must be an int (got {type(self.backoff_base).__name__}); "
                 "the backoff schedule is integer-valued, not a boolean."
@@ -400,17 +398,14 @@ class JobPolicy:
         # and >= 1 (#475 (2): zero or negative budgets strand the row).
         raw_max = data.get("max_attempts")
         if raw_max is not None:
-            if (
-                isinstance(raw_max, int)
-                and not isinstance(raw_max, bool)
-                and raw_max >= 1
-            ):
+            if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max >= 1:
                 kwargs["max_attempts"] = raw_max
             else:
                 logger.warning(
                     "policy_json: ignoring invalid max_attempts=%r "
                     "(must be int >= 1); falling back to default %d",
-                    raw_max, cls.__dataclass_fields__["max_attempts"].default,
+                    raw_max,
+                    cls.__dataclass_fields__["max_attempts"].default,
                 )
         backoff = data.get("backoff")
         if backoff in ("exponential", "linear", "fixed"):
@@ -422,17 +417,14 @@ class JobPolicy:
         # row.
         raw_base = data.get("backoff_base")
         if raw_base is not None:
-            if (
-                isinstance(raw_base, int)
-                and not isinstance(raw_base, bool)
-                and raw_base > 0
-            ):
+            if isinstance(raw_base, int) and not isinstance(raw_base, bool) and raw_base > 0:
                 kwargs["backoff_base"] = raw_base
             else:
                 logger.warning(
                     "policy_json: ignoring invalid backoff_base=%r "
                     "(must be int > 0); falling back to default %d",
-                    raw_base, cls.__dataclass_fields__["backoff_base"].default,
+                    raw_base,
+                    cls.__dataclass_fields__["backoff_base"].default,
                 )
         timeout = data.get("timeout")
         # Type hint is ``int | None`` but JSON has no int/float
@@ -675,6 +667,28 @@ class JobRecord(SQLModel, table=True):
 _REGISTRY: dict[str, Callable[..., Any]] = {}
 
 
+def _resolve_registered_function(function_ref: str) -> Callable[..., Any] | None:
+    """Look up ``function_ref`` in ``_REGISTRY``, with a backwards-compatible
+    fallback for legacy ``parbaked_routes.<module>.<func>`` refs persisted
+    before route-module isolation (#802)."""
+    fn = _REGISTRY.get(function_ref)
+    if fn is not None:
+        return fn
+    legacy_prefix = "parbaked_routes."
+    if function_ref.startswith(legacy_prefix):
+        suffix = "." + function_ref[len(legacy_prefix) :]
+        matches = [
+            registered_fn
+            for key, registered_fn in _REGISTRY.items()
+            if key.startswith("parbaked_routes_")
+            and key.endswith(suffix)
+            and "." not in key[: -len(suffix)]
+        ]
+        if len(matches) == 1:
+            return matches[0]
+    return None
+
+
 def _dotted_path(fn: Callable[..., Any]) -> str:
     """Return the canonical ``<module>.<qualname>`` for ``fn``.
 
@@ -776,8 +790,10 @@ def _canonicalise_dotted_path(fn: Callable[..., Any]) -> str:
             return raw
     fn_filename = getattr(getattr(fn, "__code__", None), "co_filename", None)
     cand_filename = getattr(getattr(candidate, "__code__", None), "co_filename", None)
-    if fn_filename is not None and cand_filename is not None and _same_source_file(
-        fn_filename, cand_filename
+    if (
+        fn_filename is not None
+        and cand_filename is not None
+        and _same_source_file(fn_filename, cand_filename)
     ):
         return f"{_AUTOLOADED_HOOKS_MODULE}.{qualname}"
     return raw
@@ -895,9 +911,7 @@ def register(
 
     def _wrap(target: Callable[..., Any]) -> Callable[..., Any]:
         if not callable(target):
-            raise TypeError(
-                f"register() requires a callable; got {type(target).__name__}."
-            )
+            raise TypeError(f"register() requires a callable; got {type(target).__name__}.")
         path = _dotted_path(target)
         # Policy is set on every decoration — the latest decoration wins
         # for future enqueues. Already-enqueued rows keep their snapshot.
@@ -1196,7 +1210,10 @@ def enqueue(
             if existing is not None:
                 logger.debug(
                     "enqueue dedupe hit: job %s (%s, key=%r) already %s",
-                    existing.id, path, idempotency_key, existing.status,
+                    existing.id,
+                    path,
+                    idempotency_key,
+                    existing.status,
                 )
                 return existing
 
@@ -1240,7 +1257,9 @@ def enqueue(
             logger.info(
                 "enqueue race resolved via UNIQUE constraint: job %s "
                 "(%s, key=%r) won; the loser observed the winner.",
-                existing.id, path, idempotency_key,
+                existing.id,
+                path,
+                idempotency_key,
             )
             return existing
         session.refresh(job)
@@ -1341,9 +1360,7 @@ def _record_to_dict(job: JobRecord) -> dict[str, Any]:
         "last_error": job.last_error,
         "enqueued_at": _as_utc(job.enqueued_at).isoformat() if job.enqueued_at else None,
         "started_at": _as_utc(job.started_at).isoformat() if job.started_at else None,
-        "completed_at": (
-            _as_utc(job.completed_at).isoformat() if job.completed_at else None
-        ),
+        "completed_at": (_as_utc(job.completed_at).isoformat() if job.completed_at else None),
         # Added in #446 alongside the scheduling work — emitted last
         # so existing consumers that read the dict positionally (none
         # ship today, but the discipline is cheap) aren't disturbed by
@@ -1513,9 +1530,7 @@ class JobWorker:
         """
         with Session(self.engine) as session:
             try:
-                stuck = session.exec(
-                    select(JobRecord).where(JobRecord.status == "running")
-                ).all()
+                stuck = session.exec(select(JobRecord).where(JobRecord.status == "running")).all()
             except _CORRUPT_ROW_EXC as exc:
                 # #937 sibling — boot-time corrupt-row gap. Pre-fix, a
                 # raw-sqlite-tampered ``running`` row leaked the same
@@ -1640,8 +1655,8 @@ class JobWorker:
         logger.warning(
             "Job worker skipping corrupt _parbaked_jobs row(s) — likely "
             "off-band row corruption (hand-edited DB or raw SQL write). "
-            "Inspect via `sqlite3 parbaked.db \"SELECT * FROM "
-            "_parbaked_jobs\"`. Underlying error: %s: %s",
+            'Inspect via `sqlite3 parbaked.db "SELECT * FROM '
+            '_parbaked_jobs"`. Underlying error: %s: %s',
             type(exc).__name__,
             exc,
         )
@@ -1746,9 +1761,7 @@ class JobWorker:
         for _enqueued_raw, row_id in candidates[:10]:
             try:
                 with Session(self.engine) as session:
-                    row = session.exec(
-                        select(JobRecord).where(JobRecord.id == row_id)
-                    ).first()
+                    row = session.exec(select(JobRecord).where(JobRecord.id == row_id)).first()
                     if row is None:
                         # Claimed/deleted by a peer between the id scan
                         # and now — just move on.
@@ -1757,8 +1770,11 @@ class JobWorker:
                     # still open — otherwise the eligibility check below
                     # would lazy-load and crash on the detached row.
                     _ = (
-                        row.id, row.started_at, row.attempts,
-                        row.run_after, row.policy_json,
+                        row.id,
+                        row.started_at,
+                        row.attempts,
+                        row.run_after,
+                        row.policy_json,
                     )
                     session.expunge(row)
             except _CORRUPT_ROW_EXC as exc:
@@ -1782,7 +1798,10 @@ class JobWorker:
         return None
 
     def _is_eligible(
-        self, row: JobRecord, now: datetime, policy: JobPolicy | None = None,
+        self,
+        row: JobRecord,
+        now: datetime,
+        policy: JobPolicy | None = None,
     ) -> bool:
         """True if ``row``'s backoff window has elapsed.
 
@@ -1908,11 +1927,9 @@ class JobWorker:
                 # if another path deleted the row mid-flight.
                 # parbaked itself doesn't, so this is operator
                 # tooling; log and move on.
-                logger.warning(
-                    "Job %s disappeared between claim and execute", job_id
-                )
+                logger.warning("Job %s disappeared between claim and execute", job_id)
                 return
-            fn = _REGISTRY.get(row.function_ref)
+            fn = _resolve_registered_function(row.function_ref)
             if fn is None:
                 row.status = "failed"
                 row.last_error = (
@@ -1924,7 +1941,8 @@ class JobWorker:
                 session.commit()
                 logger.error(
                     "Job %s: function_ref %s not registered; marking failed",
-                    job_id, row.function_ref,
+                    job_id,
+                    row.function_ref,
                 )
                 return
 
@@ -2137,12 +2155,12 @@ class JobWorker:
         if is_timeout:
             logger.warning(
                 "Job %s timed out on attempt %s (non-retryable, marked failed): %r",
-                job_id, attempts_now, exc,
+                job_id,
+                attempts_now,
+                exc,
             )
         else:
-            logger.warning(
-                "Job %s failed on attempt %s: %r", job_id, attempts_now, exc
-            )
+            logger.warning("Job %s failed on attempt %s: %r", job_id, attempts_now, exc)
 
 
 # datetime.timedelta is imported lazily inside ``_is_eligible`` so the
@@ -2153,8 +2171,6 @@ def _timedelta(*, seconds: float):
     from datetime import timedelta
 
     return timedelta(seconds=seconds)
-
-
 
 
 # ---------------------------------------------------------------- operations
@@ -2274,12 +2290,15 @@ def retry_job(job_id: int, engine: Engine) -> dict[str, Any]:
             session.rollback()
             # Look up the active duplicate so the error message can
             # name it — operators want to know which row is in the way.
-            active = _lookup_idempotent_row(
-                session, row.function_ref, row.idempotency_key
-            ) if row.idempotency_key else None
+            active = (
+                _lookup_idempotent_row(session, row.function_ref, row.idempotency_key)
+                if row.idempotency_key
+                else None
+            )
             blocker_msg = (
-                f" Active row blocking the retry: id={active.id} "
-                f"(status={active.status!r})." if active is not None else ""
+                f" Active row blocking the retry: id={active.id} (status={active.status!r})."
+                if active is not None
+                else ""
             )
             return {
                 "ok": False,
@@ -2482,9 +2501,7 @@ def purge_jobs(
             id_placeholders = ", ".join(f":d{i}" for i in range(len(to_delete)))
             del_params = {f"d{i}": rid for i, rid in enumerate(to_delete)}
             conn.execute(
-                text(
-                    f"DELETE FROM _parbaked_jobs WHERE id IN ({id_placeholders})"
-                ),
+                text(f"DELETE FROM _parbaked_jobs WHERE id IN ({id_placeholders})"),
                 del_params,
             )
             conn.commit()
@@ -2492,10 +2509,12 @@ def purge_jobs(
     corrupt_skipped = 0 if include_corrupt else len(corrupt_ids)
     corrupt_deleted = len(corrupt_ids) if include_corrupt else 0
     logger.info(
-        "purged %d job row(s) older than %s (statuses=%s, "
-        "corrupt_skipped=%d, corrupt_deleted=%d)",
-        deleted, cutoff.isoformat(), status_list,
-        corrupt_skipped, corrupt_deleted,
+        "purged %d job row(s) older than %s (statuses=%s, corrupt_skipped=%d, corrupt_deleted=%d)",
+        deleted,
+        cutoff.isoformat(),
+        status_list,
+        corrupt_skipped,
+        corrupt_deleted,
     )
     return {
         "ok": True,
@@ -2528,9 +2547,7 @@ def parse_older_than(value: str) -> int:
     of the operations follow.
     """
     if not value:
-        raise ValueError(
-            "--older-than must be a non-empty value like '7d', '24h', '30m' or '60s'"
-        )
+        raise ValueError("--older-than must be a non-empty value like '7d', '24h', '30m' or '60s'")
     suffix = value[-1].lower()
     if suffix not in _OLDER_THAN_SUFFIXES:
         raise ValueError(
@@ -2550,7 +2567,5 @@ def parse_older_than(value: str) -> int:
             "integer. Examples: '7d', '24h', '30m', '60s'."
         ) from exc
     if amount <= 0:
-        raise ValueError(
-            f"--older-than {value!r}: amount must be positive."
-        )
+        raise ValueError(f"--older-than {value!r}: amount must be positive.")
     return amount * _OLDER_THAN_SUFFIXES[suffix]

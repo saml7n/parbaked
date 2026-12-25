@@ -503,9 +503,26 @@ The kernel runtime mounts these without you doing anything:
 - `POST /auth/admin/logout` — clears the cookie.
 - `GET /health` (and `GET /healthz`, the k8s-idiomatic alias mounted on the same handler, #898) — uptime probe. Returns `200 {"status": "ok", "db": "ok"}` when the request loop is alive and a one-shot `SELECT 1` against the configured database succeeds; `503 {"status": "fail", "db": "fail", "error": "<ExceptionClassName>"}` when the DB ping raises (#419). The two-key healthy body shape and three-key failure body shape are public contract — added under #943 to pin what `/healthz` already returned in v1.4.0+ but was previously unspecified in #912's acceptance. Body MUST NOT carry the raw exception repr / DSN / driver text — only the sanitised exception class name.
 
-### Admin JSON+Bearer API (`/admin/api/*`) — hidden from `/openapi.json` (#570)
+### Admin JSON+Bearer API (`/admin/api/*`)
 
-The JSON+Bearer admin tree (`POST /admin/api/users/{email}/approve`, `.../reject`, `.../reset-password`, `GET /admin/api/users`, `GET /admin/api/users/{email}`) mounts at boot but is intentionally `include_in_schema=False`. The HTML admin tree (`/auth/admin*`) is hidden on the same principle: generic OpenAPI-shaped clients pointed at consumer apps shouldn't discover admin endpoints by spec-scrape. AI agents driving parbaked: read the route docstrings in [`src/parbaked/admin_api.py`](src/parbaked/admin_api.py) directly, or use the MCP tools that wrap them (`tool_users_approve`, `tool_users_reject`, `tool_users_issue_reset`, etc.). To mint an admin Bearer programmatically, call the `admin_bearer` MCP tool — same admin-session JWT the cookie carries, ready for `Authorization: Bearer <…>` (#562).
+The JSON admin routes are published in `/openapi.json`; the HTML admin routes under `/auth/admin` remain hidden. Use the `admin_bearer` MCP tool to mint an admin session JWT and send it as `Authorization: Bearer <token>`. The API requires a Bearer header; a session cookie alone is not enough.
+
+| Endpoint | Success response |
+| --- | --- |
+| `GET /admin/api/users` | `{ok, users, next_cursor}` |
+| `GET /admin/api/users/{email}` | `{ok, user}` |
+| `POST /admin/api/users/{email}/approve` | `{ok, user, fired_hooks}` |
+| `POST /admin/api/users/{email}/reject` | `{ok, user, fired_hooks}` |
+| `POST /admin/api/users/{email}/reset-password` | `{ok, email, token_issued, valid_for_hours}`; `?include_url=true` also includes `reset_url` and `token` |
+| `POST /admin/api/users/invite` | `{ok, jti, email, invite_url, expires_at}` |
+| `DELETE /admin/api/users/invite/{jti}` | `{ok, jti, email, revoked}` |
+| `POST /admin/api/logout` | `204 No Content`; revokes the presented token until expiry. Reuse, including a second logout, returns `401`. |
+
+User lists are ordered by ascending user ID. `limit` defaults to 100, must be at least 1, and is clamped to 1000. Omit `cursor` or pass an empty string for the first page. Pass the returned `next_cursor` as `cursor` with the same filters to continue; `null` means the list is exhausted. The cursor is a base64-encoded user UUID. `status_filter` accepts `pending`, `active`, or `rejected`; soft-deleted users are excluded unless `include_deleted=true`. Filters apply before pagination.
+
+Errors: `400` for invalid cursor, status filter, or user email path; `401` for missing, invalid, expired, or revoked credentials; `403` for a valid non-admin token; `404` for an unknown user or invite; `409` for a state conflict (such as approval of an erased user or revocation of a used invite); `422` for malformed JSON or request validation errors; `429` when rate-limited.
+
+List, show, approve, reject, and logout use `ratelimit_admin_login` (default 5/minute). Reset-password and invite creation/revocation use the tighter `ratelimit_admin_reset` (default 10/hour).
 
 ## Admin
 
