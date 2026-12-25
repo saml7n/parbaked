@@ -475,12 +475,11 @@ def _port_bindable(host: str, port: int) -> bool:
     probe_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            # Intentionally NOT setting SO_REUSEADDR — we want the bind to
-            # fail loudly if anyone else holds the port, which is exactly
-            # the race-detection signal we need. SO_REUSEADDR would let
-            # the bind silently succeed under TIME_WAIT and on some
-            # platforms when another process holds the port, defeating
-            # the whole point of this probe.
+            # Match uvicorn so a port in TIME_WAIT isn't reported as in
+            # use. POSIX only: on Windows SO_REUSEADDR lets the bind
+            # succeed while another process is listening.
+            if os.name == "posix":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind((probe_host, port))
             return True
     except OSError:

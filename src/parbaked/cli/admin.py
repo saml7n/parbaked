@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import secrets as _secrets
 from pathlib import Path
 
@@ -36,8 +38,8 @@ def reset_password(
         "--json",
         help=(
             "Emit a structured JSON envelope on stdout instead of the "
-            "human banner — ``{\"ok\": true, \"secrets_file\": \"...\"}`` "
-            "on success, ``{\"ok\": false, \"error\": \"...\"}`` on "
+            'human banner — ``{"ok": true, "secrets_file": "..."}`` '
+            'on success, ``{"ok": false, "error": "..."}`` on '
             "failure. The new password is NEVER included in either "
             "surface."
         ),
@@ -125,7 +127,11 @@ def reset_password(
 
     new_password = _secrets.token_urlsafe(18)
     data["admin_password"] = new_password
-    secrets_file.write_text(json.dumps(data, indent=2) + "\n")
+    fd = os.open(secrets_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        with contextlib.suppress(OSError):
+            os.chmod(secrets_file, 0o600)
+        handle.write(json.dumps(data, indent=2) + "\n")
 
     # Do NOT print ``new_password`` here, ever — neither in the human
     # banner nor in the JSON envelope. The whole point of #337 was that
@@ -275,8 +281,8 @@ def migrate(
         "--json",
         help=(
             "Emit a structured JSON envelope on stdout instead of the "
-            "human banner — same ``{\"ok\": true, ...}`` / ``{\"ok\": "
-            "false, \"error\": \"...\"}`` shape the other ``--json`` "
+            'human banner — same ``{"ok": true, ...}`` / ``{"ok": '
+            'false, "error": "..."}`` shape the other ``--json`` '
             "commands use."
         ),
     ),
