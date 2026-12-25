@@ -30,6 +30,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import unquote
 
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.engine import make_url
@@ -107,12 +108,23 @@ def _resolve_sqlite_path(database_url: str, project_root: Path) -> Path | None:
         return None
     if db.startswith("file:"):
         db = db[len("file:") :].split("?", 1)[0]
+        if db.startswith("//"):
+            db = "/" + db[2:].split("/", 1)[1] if "/" in db[2:] else ""
+        db = unquote(db)
         if not db or db == ":memory:":
             return None
     path = Path(db)
     if not path.is_absolute():
         path = (project_root / path).resolve()
     return path
+
+
+def _create_doctor_engine(config: ParbakedConfig, db_path: Path | None) -> Any:
+    """Create a SQLAlchemy engine for doctor checks, using read-only URI for SQLite files."""
+    if db_path is not None:
+        ro_uri = f"{db_path.as_uri()}?mode=ro"
+        return create_engine("sqlite://", creator=lambda: sqlite3.connect(ro_uri, uri=True))
+    return create_engine(config.database_url)
 
 
 def _check_sqlite_integrity(config: ParbakedConfig, project_root: Path) -> DoctorCheck:
@@ -222,7 +234,7 @@ def _check_schema_drift(config: ParbakedConfig, project_root: Path) -> DoctorChe
                     sys.path.remove(str(project_root.resolve()))
 
     try:
-        engine = create_engine(config.database_url)
+        engine = _create_doctor_engine(config, db_path)
         try:
             inspector = sa_inspect(engine)
             db_tables = set(inspector.get_table_names())
@@ -423,7 +435,7 @@ def _check_migrations(config: ParbakedConfig, project_root: Path) -> DoctorCheck
 
     latest = LATEST_VERSION() if callable(LATEST_VERSION) else LATEST_VERSION
     try:
-        engine = create_engine(config.database_url)
+        engine = _create_doctor_engine(config, db_path)
         try:
             inspector = sa_inspect(engine)
             if not inspector.has_table("_parbaked_schema_version"):

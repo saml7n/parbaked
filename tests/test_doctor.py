@@ -366,6 +366,64 @@ class TestDoctorEdgeCases:
         uri_payload = mcp.tool_doctor()
         assert _checks_by_name(uri_payload)["sqlite_integrity"]["status"] == "pass"
 
+    def test_percent_encoded_sqlite_file_uri_catches_drift_and_pending_migration(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        hermetic_parbaked_env: None,
+    ) -> None:
+        db_dir = tmp_path / "dir with space#1"
+        db_dir.mkdir()
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "parbaked.toml").write_text(
+            'app_name = "docapp"\napp_url = "http://localhost:8000"\n',
+            encoding="utf-8",
+        )
+        db_file = db_dir / "app.db"
+        monkeypatch.setenv("PARBAKED_JWT_SECRET", "s" * 40)
+        monkeypatch.setenv("PARBAKED_ENV", "development")
+
+        import parbaked.auth.models  # noqa: F401
+        import parbaked.queue  # noqa: F401
+
+        engine = create_engine(f"sqlite:///{db_file}")
+        try:
+            SQLModel.metadata.create_all(engine)
+            apply_migrations(engine)
+        finally:
+            engine.dispose()
+
+        # Introduce both a pending migration and a missing model column.
+        latest = LATEST_VERSION() if callable(LATEST_VERSION) else LATEST_VERSION
+        conn = sqlite3.connect(db_file)
+        try:
+            conn.execute("UPDATE _parbaked_schema_version SET version = ?", (latest - 1,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        (tmp_path / "models.py").write_text(
+            "from sqlmodel import Field, SQLModel\n\n"
+            "class UriDriftItem(SQLModel, table=True):\n"
+            "    id: int | None = Field(default=None, primary_key=True)\n"
+            "    title: str\n",
+            encoding="utf-8",
+        )
+
+        # Percent-encoded relative SQLite file: URI matching SQLite URI syntax.
+        monkeypatch.setenv(
+            "PARBAKED_DATABASE_URL",
+            "sqlite:///file:dir%20with%20space%231/app.db?mode=ro&uri=true",
+        )
+
+        res = runner.invoke(app, ["doctor", "--json"])
+        assert res.exit_code == 1, res.output
+        payload = json.loads(res.stdout)
+        checks = _checks_by_name(payload)
+        assert checks["sqlite_integrity"]["status"] == "pass"
+        assert checks["schema_drift"]["status"] == "fail"
+        assert checks["migrations"]["status"] == "fail"
+
     def test_fly_readiness_with_build_dir_fly_toml(
         self,
         tmp_path: Path,
