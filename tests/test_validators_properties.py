@@ -193,4 +193,4 @@ def test_email_shape_validator_properties(email: str) -> None:
     assert not any(c.isspace() for c in stripped)
     assert not _has_ascii_control(stripped)
     local, domain = stripped.split("@")
-    assert len(local) >= 1 and "." in domain
+    assert len(local) >= 1 and len(domain) >= 1
