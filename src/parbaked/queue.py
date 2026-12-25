@@ -2287,9 +2287,8 @@ def retry_job(job_id: int, engine: Engine) -> dict[str, Any]:
       from "it was already pending".
     - ``running`` → rejected with a clear error envelope. The worker
       is holding the row; resetting under it would race the in-flight
-      execution. Operator should ``parbaked jobs cancel`` first (once
-      the worker finishes the current attempt) or wait for the row
-      to land in a terminal state on its own.
+      execution. It can't be cancelled either, so the operator waits
+      for the current attempt to finish.
     - Missing id → ``{"ok": False, "error": "no job with id N"}``.
     """
     with Session(engine) as session:
@@ -2301,9 +2300,10 @@ def retry_job(job_id: int, engine: Engine) -> dict[str, Any]:
             return {
                 "ok": False,
                 "error": (
-                    f"job {job_id} is currently running — wait for it to "
-                    "finish (or cancel it once it lands in a terminal "
-                    "state) before retrying."
+                    f"job {job_id} is currently running and cannot be "
+                    "retried or cancelled — wait for this attempt to "
+                    "finish. If it ends done or failed, retry it then; if "
+                    "it returns to pending, it will run again automatically."
                 ),
                 "id": job_id,
                 "status": previous,

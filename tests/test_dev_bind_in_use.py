@@ -44,6 +44,8 @@ just without the framework's thread-unsafety.
 from __future__ import annotations
 
 import errno
+import os
+import socket
 from pathlib import Path
 from unittest.mock import patch
 
@@ -51,6 +53,7 @@ import pytest
 from typer.testing import CliRunner
 
 from parbaked.cli.main import app
+from parbaked.cli.ops import _port_bindable
 
 # ---------- helpers (mirror test_cli_dev.py / test_cli_ops.py shape) ----------
 
@@ -67,6 +70,7 @@ def _isolate_environ_keys(monkeypatch) -> None:
     """Clear inherited ``PARBAKED_*`` env vars so the test sees a clean
     baseline (matches the pattern in test_cli_dev.py)."""
     import os as _os
+
     for key in list(_os.environ):
         if key.startswith("PARBAKED_"):
             monkeypatch.delenv(key, raising=False)
@@ -116,6 +120,9 @@ class _FakeSocketFree:
     def connect_ex(self, _addr) -> int:
         return 1  # non-zero = port free
 
+    def setsockopt(self, *_args) -> None:
+        pass
+
     def bind(self, _addr) -> None:
         return None  # succeed — port is bindable
 
@@ -144,6 +151,9 @@ class _FakeSocketBindFails:
     def connect_ex(self, _addr) -> int:
         return 1  # non-zero = port free (race winner hasn't bound yet)
 
+    def setsockopt(self, *_args) -> None:
+        pass
+
     def bind(self, _addr) -> None:
         raise OSError(errno.EADDRINUSE, "Address already in use")
 
@@ -171,12 +181,16 @@ class _FakeSocketAlreadyListening:
     def connect_ex(self, _addr) -> int:
         return 0  # zero = listener present
 
+    def setsockopt(self, *_args) -> None:
+        pass
+
     def bind(self, _addr) -> None:
         raise OSError(errno.EADDRINUSE, "Address already in use")
 
 
 def _capture_run(captured: dict):
     """Stub ``subprocess.run`` so uvicorn never actually exec's."""
+
     def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
         captured["env"] = env
@@ -194,9 +208,7 @@ def _capture_run(captured: dict):
 # ---------- Mechanism (a): pre-flight bind-check tightening ----------
 
 
-def test_dev_preflight_bind_check_catches_race_loser(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_dev_preflight_bind_check_catches_race_loser(runner, tmp_path, monkeypatch) -> None:
     """#876 mechanism (a): the bind probe catches the concurrent-dev
     race that the connect probe misses.
 
@@ -213,12 +225,14 @@ def test_dev_preflight_bind_check_catches_race_loser(
     _isolate_environ_keys(monkeypatch)
 
     captured: dict = {}
-    with patch("parbaked.cli.ops.socket.socket", _FakeSocketBindFails), \
-         patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch(
-             "parbaked.cli.ops.subprocess.run",
-             side_effect=_capture_run(captured),
-         ):
+    with (
+        patch("parbaked.cli.ops.socket.socket", _FakeSocketBindFails),
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch(
+            "parbaked.cli.ops.subprocess.run",
+            side_effect=_capture_run(captured),
+        ),
+    ):
         result = runner.invoke(app, ["dev", "--port", "8765"])
     assert result.exit_code == 1, result.output
     # Friendly envelope shape — same as the #315 pre-flight branch.
@@ -232,14 +246,11 @@ def test_dev_preflight_bind_check_catches_race_loser(
     # we see is for lsof identifying the holder; the uvicorn argv must
     # never land in ``captured["cmd"]``.
     assert "cmd" not in captured or captured["cmd"][0] == "lsof", (
-        f"uvicorn was spawned despite bind-check failure: "
-        f"cmd={captured.get('cmd')!r}"
+        f"uvicorn was spawned despite bind-check failure: cmd={captured.get('cmd')!r}"
     )
 
 
-def test_dev_preflight_passes_when_bind_succeeds(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_dev_preflight_passes_when_bind_succeeds(runner, tmp_path, monkeypatch) -> None:
     """#876 happy path: when BOTH probes report free, uvicorn spawns
     normally. Without this regression-pin, an over-eager bind probe
     that always returned False would break ``parbaked dev`` outright.
@@ -249,12 +260,14 @@ def test_dev_preflight_passes_when_bind_succeeds(
     _isolate_environ_keys(monkeypatch)
 
     captured: dict = {}
-    with patch("parbaked.cli.ops.socket.socket", _FakeSocketFree), \
-         patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch(
-             "parbaked.cli.ops.subprocess.run",
-             side_effect=_capture_run(captured),
-         ):
+    with (
+        patch("parbaked.cli.ops.socket.socket", _FakeSocketFree),
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch(
+            "parbaked.cli.ops.subprocess.run",
+            side_effect=_capture_run(captured),
+        ),
+    ):
         result = runner.invoke(app, ["dev", "--port", "8765"])
     assert result.exit_code == 0, result.output
     # uvicorn IS spawned with the expected argv.
@@ -263,9 +276,7 @@ def test_dev_preflight_passes_when_bind_succeeds(
     assert "parbaked.runtime:create_app" in captured["cmd"]
 
 
-def test_dev_preflight_existing_315_path_still_works(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_dev_preflight_existing_315_path_still_works(runner, tmp_path, monkeypatch) -> None:
     """Regression pin: the existing #315 connect-probe-catches-stale-
     listener path is unchanged by the #876 bind-check tightening.
 
@@ -294,9 +305,11 @@ def test_dev_preflight_existing_315_path_still_works(
 
         return _R()
 
-    with patch("parbaked.cli.ops.socket.socket", _FakeSocketAlreadyListening), \
-         patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_lsof_run):
+    with (
+        patch("parbaked.cli.ops.socket.socket", _FakeSocketAlreadyListening),
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_lsof_run),
+    ):
         result = runner.invoke(app, ["dev", "--port", "8765"])
     assert result.exit_code == 1, result.output
     assert "Port 8765 is already in use" in result.output
@@ -316,9 +329,7 @@ def test_dev_preflight_existing_315_path_still_works(
 # traceback) when matched.
 
 
-def test_dev_bootflight_catches_uvicorn_bind_failure(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_dev_bootflight_catches_uvicorn_bind_failure(runner, tmp_path, monkeypatch) -> None:
     """Mechanism (b): uvicorn's bind fails AFTER both pre-flight
     probes passed (race winner grabbed the port in the microsecond
     window). We translate uvicorn's stderr into the friendly
@@ -352,6 +363,7 @@ def test_dev_bootflight_catches_uvicorn_bind_failure(
         # also patched here — return the uvicorn-failure shape for ALL
         # calls so the test pins the path without colour from lsof noise).
         if cmd[0] == "lsof":
+
             class _Lsof:
                 returncode = 0
                 stdout = ""  # no holder identified — minimal-image branch
@@ -372,12 +384,14 @@ def test_dev_bootflight_catches_uvicorn_bind_failure(
 
         return _R()
 
-    with patch("parbaked.cli.ops.socket.socket", _FakeSocketFree), \
-         patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch(
-             "parbaked.cli.ops.subprocess.run",
-             side_effect=fake_uvicorn_run,
-         ):
+    with (
+        patch("parbaked.cli.ops.socket.socket", _FakeSocketFree),
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch(
+            "parbaked.cli.ops.subprocess.run",
+            side_effect=fake_uvicorn_run,
+        ),
+    ):
         result = runner.invoke(app, ["dev", "--port", "8765"])
     # RC normalised to 1 (the friendly-envelope contract), NOT uvicorn's
     # raw 3.
@@ -395,9 +409,7 @@ def test_dev_bootflight_catches_uvicorn_bind_failure(
     assert "[Errno 48]" not in result.output
 
 
-def test_dev_bootflight_catches_linux_errno_98(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_dev_bootflight_catches_linux_errno_98(runner, tmp_path, monkeypatch) -> None:
     """Cross-platform: Linux uses ``[Errno 98]`` (vs macOS' ``[Errno 48]``)
     for EADDRINUSE. The marker list must cover both — without this, the
     fix that works on the developer's Mac would silently regress on
@@ -417,6 +429,7 @@ def test_dev_bootflight_catches_linux_errno_98(
 
     def fake_run(cmd, *args, stderr=None, **kwargs):
         if cmd[0] == "lsof":
+
             class _Lsof:
                 returncode = 0
                 stdout = ""
@@ -435,9 +448,11 @@ def test_dev_bootflight_catches_linux_errno_98(
 
         return _R()
 
-    with patch("parbaked.cli.ops.socket.socket", _FakeSocketFree), \
-         patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.socket.socket", _FakeSocketFree),
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["dev", "--port", "8765"])
     assert result.exit_code == 1, result.output
     assert "Port 8765 is already in use" in result.output
@@ -480,9 +495,11 @@ def test_dev_bootflight_passes_through_non_bind_uvicorn_errors(
 
         return _R()
 
-    with patch("parbaked.cli.ops.socket.socket", _FakeSocketFree), \
-         patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.socket.socket", _FakeSocketFree),
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["dev", "--port", "8765"])
     # RC passes through (uvicorn's 1, not normalised — the
     # bind-failure-only normalisation must NOT apply here).
@@ -497,9 +514,7 @@ def test_dev_bootflight_passes_through_non_bind_uvicorn_errors(
 # ---------- Race simulation: the original a32 Phase 2D scenario ----------
 
 
-def test_concurrent_dev_invocations_loser_surfaces_envelope(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_concurrent_dev_invocations_loser_surfaces_envelope(runner, tmp_path, monkeypatch) -> None:
     """Race simulation: the second of two concurrent ``parbaked dev``
     invocations surfaces the friendly envelope rather than a raw
     traceback.
@@ -540,17 +555,17 @@ def test_concurrent_dev_invocations_loser_surfaces_envelope(
     # "free" (no listener bound yet on a fresh runner), bind-probe
     # succeeds (no other holder), uvicorn spawns.
     captured_a: dict = {}
-    with patch("parbaked.cli.ops.socket.socket", _FakeSocketFree), \
-         patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch(
-             "parbaked.cli.ops.subprocess.run",
-             side_effect=_capture_run(captured_a),
-         ):
+    with (
+        patch("parbaked.cli.ops.socket.socket", _FakeSocketFree),
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch(
+            "parbaked.cli.ops.subprocess.run",
+            side_effect=_capture_run(captured_a),
+        ),
+    ):
         result_a = CliRunner().invoke(app, ["dev", "--port", "8765"])
     assert result_a.exit_code == 0, result_a.output
-    assert "cmd" in captured_a, (
-        "terminal A: uvicorn should have spawned"
-    )
+    assert "cmd" in captured_a, "terminal A: uvicorn should have spawned"
 
     # Phase 2: terminal B's invocation racing against A. Connect-probe
     # ALSO says "free" — this is the a32 Phase 2D signal that the
@@ -558,12 +573,14 @@ def test_concurrent_dev_invocations_loser_surfaces_envelope(
     # to kernel arbitration (terminal A holds the port). The bind
     # probe returns False → ``_emit_port_in_use`` → typer.Exit(1).
     captured_b: dict = {}
-    with patch("parbaked.cli.ops.socket.socket", _FakeSocketBindFails), \
-         patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch(
-             "parbaked.cli.ops.subprocess.run",
-             side_effect=_capture_run(captured_b),
-         ):
+    with (
+        patch("parbaked.cli.ops.socket.socket", _FakeSocketBindFails),
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch(
+            "parbaked.cli.ops.subprocess.run",
+            side_effect=_capture_run(captured_b),
+        ),
+    ):
         result_b = CliRunner().invoke(app, ["dev", "--port", "8765"])
     assert result_b.exit_code == 1, result_b.output
     # Friendly envelope: the loser's stderr/output carries the
@@ -574,20 +591,15 @@ def test_concurrent_dev_invocations_loser_surfaces_envelope(
     assert "Traceback" not in result_b.output, (
         f"loser leaked Python traceback:\n{result_b.output!r}"
     )
-    assert "Errno 48" not in result_b.output, (
-        f"loser leaked raw errno text:\n{result_b.output!r}"
-    )
+    assert "Errno 48" not in result_b.output, f"loser leaked raw errno text:\n{result_b.output!r}"
     # uvicorn must NOT have spawned for terminal B — the whole point of
     # mechanism (a) is to catch the collision pre-spawn.
     assert "cmd" not in captured_b or captured_b["cmd"][0] == "lsof", (
-        f"terminal B: uvicorn was spawned despite race-loser: "
-        f"cmd={captured_b.get('cmd')!r}"
+        f"terminal B: uvicorn was spawned despite race-loser: cmd={captured_b.get('cmd')!r}"
     )
 
 
-def test_kernel_bind_arbitration_against_real_socket(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_kernel_bind_arbitration_against_real_socket(runner, tmp_path, monkeypatch) -> None:
     """Race simulation against a REAL OS bind lock — not a thread-based
     fake. We hold a real loopback socket on a high random port, then
     invoke ``parbaked dev --port <held-port>``. The pre-flight
@@ -628,6 +640,7 @@ def test_kernel_bind_arbitration_against_real_socket(
             # collision.
             captured.setdefault("calls", []).append(cmd)
             if cmd[0] == "lsof":
+
                 class _Lsof:
                     returncode = 0
                     # Returns empty so we degrade to the no-PID
@@ -648,11 +661,11 @@ def test_kernel_bind_arbitration_against_real_socket(
         # Pass through socket.socket — we want the REAL kernel
         # arbitration here, not the FakeSocket mock. Only patch
         # ``subprocess.run`` (so uvicorn doesn't actually exec).
-        with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-             patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
-            result = CliRunner().invoke(
-                app, ["dev", "--port", str(held_port)]
-            )
+        with (
+            patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+            patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+        ):
+            result = CliRunner().invoke(app, ["dev", "--port", str(held_port)])
 
         assert result.exit_code == 1, result.output
         assert f"Port {held_port} is already in use" in result.output, (
@@ -663,12 +676,9 @@ def test_kernel_bind_arbitration_against_real_socket(
         assert "Errno 48" not in result.output
         # uvicorn MUST NOT have spawned (mechanism (a) caught it
         # pre-spawn). Only lsof calls allowed.
-        uvicorn_calls = [
-            c for c in captured.get("calls", []) if c[0] != "lsof"
-        ]
+        uvicorn_calls = [c for c in captured.get("calls", []) if c[0] != "lsof"]
         assert not uvicorn_calls, (
-            f"uvicorn was spawned despite real-kernel race-loser: "
-            f"calls={uvicorn_calls!r}"
+            f"uvicorn was spawned despite real-kernel race-loser: calls={uvicorn_calls!r}"
         )
     finally:
         holder_sock.close()
@@ -703,6 +713,7 @@ def test_dev_friendly_envelope_includes_kill_hint_when_lsof_finds_pid(
 
     def fake_run(cmd, *args, stderr=None, **kwargs):
         if cmd[0] == "lsof":
+
             class _Lsof:
                 returncode = 0
                 stdout = lsof_stdout
@@ -721,11 +732,43 @@ def test_dev_friendly_envelope_includes_kill_hint_when_lsof_finds_pid(
 
         return _R()
 
-    with patch("parbaked.cli.ops.socket.socket", _FakeSocketFree), \
-         patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.socket.socket", _FakeSocketFree),
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["dev", "--port", "8765"])
     assert result.exit_code == 1
     assert "Port 8765 is already in use by Python (pid 9999)" in result.output
     assert "kill 9999" in result.output
     assert "--port 8766" in result.output
+
+
+# ---------- TIME_WAIT ----------
+
+
+@pytest.mark.skipif(os.name != "posix", reason="SO_REUSEADDR is POSIX-only here")
+def test_port_bindable_accepts_time_wait_port(hermetic_parbaked_env: None) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+        with socket.create_connection(("127.0.0.1", port)) as client:
+            conn, _ = server.accept()
+            # Closing the server side first leaves the port in TIME_WAIT.
+            conn.close()
+            assert client.recv(1) == b""
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as plain:
+        with pytest.raises(OSError) as excinfo:
+            plain.bind(("127.0.0.1", port))
+        assert excinfo.value.errno == errno.EADDRINUSE
+    assert _port_bindable("127.0.0.1", port) is True
+
+
+def test_port_bindable_rejects_active_listener(hermetic_parbaked_env: None) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        assert _port_bindable("127.0.0.1", server.getsockname()[1]) is False
