@@ -137,6 +137,7 @@ def test_cli_invite_signup_bypasses_approval_and_runs_hooks(boot):
         invite = session.get(InviteLink, jti)
         user = session.get(User, invite.used_by_user_id)
         assert invite.used_at and user.email_verified_at and user.approved_at
+        assert user.created_at == user.email_verified_at == user.approved_at
     assert client.post("/auth/signup", json={**SIGNUP, "invite_token": token}).status_code == 400
     normal = client.post("/auth/signup", json={**SIGNUP, "email": "pending@example.com"})
     assert normal.status_code == 201
@@ -287,8 +288,9 @@ def test_magic_link_anti_enumeration_console_delivery_and_single_use(boot, monke
     )
 
 
-def test_magic_link_get_does_not_burn_token_and_form_respects_prefix(boot):
-    client, pb, mail = boot(magic=True, root_path="/prefix")
+@pytest.mark.parametrize("root_path", ["", "/prefix"])
+def test_magic_link_get_does_not_burn_token_and_form_posts_to_current_url(boot, root_path):
+    client, pb, mail = boot(magic=True, root_path=root_path)
     _activate(client, pb)
     _request_link(client)
     old = _mailed_url(mail)
@@ -302,11 +304,11 @@ def test_magic_link_get_does_not_burn_token_and_form_respects_prefix(boot):
 
     _request_link(client)
     token = _mailed_url(mail).rsplit("/", 1)[1]
-    action = f"/prefix/auth/magic-link/{token}"
+    action = f"{root_path}/auth/magic-link/{token}"
     for _ in range(2):
         confirmation = client.get(action)
         assert confirmation.status_code == 200
-        assert f'<form method="post" action="{action}"' in confirmation.text
+        assert '<form method="post" class="card">' in confirmation.text
         assert "Confirm sign-in" in confirmation.text
         assert "data-token" not in confirmation.text
         assert confirmation.headers["cache-control"] == "no-store"
@@ -314,7 +316,7 @@ def test_magic_link_get_does_not_burn_token_and_form_respects_prefix(boot):
     html = client.post(action, headers={"Content-Type": "application/x-www-form-urlencoded"})
     assert html.status_code == 200 and html.headers["content-type"].startswith("text/html")
     assert "Continue to app" in html.text
-    assert 'data-destination="/prefix/"' in html.text
+    assert f'data-destination="{root_path}/"' in html.text
     nonce = re.search(r"<script nonce=\"([^\"]+)\"", html.text).group(1)
     assert f"'nonce-{nonce}'" in html.headers["content-security-policy"]
     assert html.headers["referrer-policy"] == "no-referrer"

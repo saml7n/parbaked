@@ -605,6 +605,7 @@ def redeem_invite_signup(
         name=name,
         password_hash=hash_password(password),
         status=UserStatus.active,
+        created_at=now,
         approved_at=now,
         email_verified_at=now,
     )

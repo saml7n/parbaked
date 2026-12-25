@@ -103,9 +103,7 @@ class _StrictTomlConfigSettingsSource(TomlConfigSettingsSource):
             ) from exc
 
     @staticmethod
-    def _reject_unknown_keys(
-        settings_cls: type[BaseSettings], data: dict[str, Any] | None
-    ) -> None:
+    def _reject_unknown_keys(settings_cls: type[BaseSettings], data: dict[str, Any] | None) -> None:
         if not data:
             return
         allowed = set(settings_cls.model_fields.keys())
@@ -244,7 +242,7 @@ class FrontendConfig(BaseModel):
             raise ValueError(
                 f"frontend.{field} = {value!r} is an absolute path. "
                 f"frontend.{field} is documented as project-root-"
-                f"relative (e.g. ``\"web\"``, ``\"apps/web\"``). "
+                f'relative (e.g. ``"web"``, ``"apps/web"``). '
                 f"Absolute paths bypass the project-root containment "
                 f"check (#528) and don't survive ``parbaked deploy`` — "
                 f"the generated Dockerfile can't ``COPY`` from outside "
@@ -261,7 +259,7 @@ class FrontendConfig(BaseModel):
                 f"frontend.{field} = {value!r} contains a ``..`` "
                 f"segment — that's a containment-escape vector (#528). "
                 f"Set a path that strictly stays inside the project "
-                f"root (e.g. ``\"web\"``, ``\"apps/web\"``)."
+                f'root (e.g. ``"web"``, ``"apps/web"``).'
             )
         return value
 
@@ -309,9 +307,7 @@ class EmailSubjects(BaseModel):
     # placeholder, or the typo-warning will misfire.
     _KNOWN_PLACEHOLDERS: dict[str, frozenset[str]] = {
         "user_verify": frozenset({"app_name", "user_name"}),
-        "admin_approval_request": frozenset(
-            {"app_name", "user_name", "user_email"}
-        ),
+        "admin_approval_request": frozenset({"app_name", "user_name", "user_email"}),
         "user_approved": frozenset({"app_name", "user_name"}),
         "user_rejected": frozenset({"app_name", "user_name"}),
         "password_reset": frozenset({"app_name", "user_name"}),
@@ -1020,7 +1016,7 @@ class ParbakedConfig(BaseSettings):
                     "PARBAKED_JWT_SECRET (or fly secrets / equivalent). "
                     "The auto-generated dev secrets use ~43 chars of "
                     "base64url for the same reason — short or "
-                    "placeholder values like \"secret\" / \" \" / "
+                    'placeholder values like "secret" / " " / '
                     "32 spaces have near-zero entropy and are trivial "
                     "to brute-force against issued tokens."
                 )

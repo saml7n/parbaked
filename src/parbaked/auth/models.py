@@ -23,7 +23,7 @@ class UserStatus(StrEnum):
     """
 
     pending = "pending"  # signed up, awaiting admin approval
-    active = "active"    # approved, can log in
+    active = "active"  # approved, can log in
     rejected = "rejected"  # admin rejected — cannot log in
 
 

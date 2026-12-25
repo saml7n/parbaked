@@ -580,8 +580,8 @@ def _dump_table_csv(engine, model, csv_path: Path) -> int:
                 f"{model.__tablename__} row failed to deserialise during "
                 "eject — likely off-band row corruption (hand-edited DB "
                 f"or raw SQL write). Open the DB directly to inspect: "
-                f"`sqlite3 parbaked.db \"SELECT * FROM "
-                f"{model.__tablename__}\"`. Underlying error: "
+                f'`sqlite3 parbaked.db "SELECT * FROM '
+                f'{model.__tablename__}"`. Underlying error: '
                 f"{type(exc).__name__}: {exc}"
             ) from exc
         with csv_path.open("w", newline="", encoding="utf-8") as fh:

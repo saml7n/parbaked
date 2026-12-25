@@ -72,9 +72,7 @@ def _build(tmp_path: Path):
 # -------------------- absent block --------------------
 
 
-def test_banner_omits_discovered_block_with_no_overrides(
-    tmp_path: Path, capsys
-) -> None:
+def test_banner_omits_discovered_block_with_no_overrides(tmp_path: Path, capsys) -> None:
     """Fresh project, no ``models.py`` / ``hooks.py`` / ``routes/`` →
     the "Discovered:" block is omitted entirely. We don't want to
     spend banner real estate on empty rows for the common case (#306
@@ -87,9 +85,7 @@ def test_banner_omits_discovered_block_with_no_overrides(
     )
 
 
-def test_banner_omits_discovered_block_when_routes_dir_empty(
-    tmp_path: Path, capsys
-) -> None:
+def test_banner_omits_discovered_block_when_routes_dir_empty(tmp_path: Path, capsys) -> None:
     """``routes/`` exists but has no usable route files → still
     suppress the block. An empty directory is the same shape as no
     directory at all from the consumer's POV."""
@@ -105,13 +101,15 @@ def test_banner_omits_discovered_block_when_routes_dir_empty(
 def test_banner_lists_consumer_models(tmp_path: Path, capsys) -> None:
     """A ``models.py`` declaring a SQLModel table → "Discovered:" block
     surfaces it. Collapses the "did my model autoload" debug loop."""
-    (tmp_path / "models.py").write_text(textwrap.dedent("""
+    (tmp_path / "models.py").write_text(
+        textwrap.dedent("""
         from sqlmodel import Field, SQLModel
 
         class Note(SQLModel, table=True):
             id: int | None = Field(default=None, primary_key=True)
             title: str
-    """))
+    """)
+    )
     _build(tmp_path)
     out = capsys.readouterr().out
     assert "Discovered:" in out
@@ -125,13 +123,15 @@ def test_banner_lists_hooks(tmp_path: Path, capsys) -> None:
     """A ``hooks.py`` exposing recognised hook names → "Discovered:"
     block names them. Collapses the "did my hook actually wire up?"
     debug loop from #306."""
-    (tmp_path / "hooks.py").write_text(textwrap.dedent("""
+    (tmp_path / "hooks.py").write_text(
+        textwrap.dedent("""
         def on_signup(user):
             return None
 
         def on_delete(user):
             return None
-    """))
+    """)
+    )
     _build(tmp_path)
     out = capsys.readouterr().out
     assert "Discovered:" in out
@@ -140,33 +140,35 @@ def test_banner_lists_hooks(tmp_path: Path, capsys) -> None:
     assert "on_delete" in out
 
 
-def test_banner_reports_routes_with_subdir_breakdown(
-    tmp_path: Path, capsys
-) -> None:
+def test_banner_reports_routes_with_subdir_breakdown(tmp_path: Path, capsys) -> None:
     """Routes split across ``routes/api/`` and ``routes/webhooks/`` →
     each subdirectory shows up in the breakdown with its count, so a
     consumer can confirm ``routes/webhooks/foo.py`` got mounted (the
     third failure mode in #306)."""
     api_dir = tmp_path / "routes" / "api"
     api_dir.mkdir(parents=True)
-    (api_dir / "users.py").write_text(textwrap.dedent("""
+    (api_dir / "users.py").write_text(
+        textwrap.dedent("""
         from fastapi import APIRouter
         router = APIRouter()
 
         @router.get("")
         def list_users():
             return []
-    """))
+    """)
+    )
     webhooks_dir = tmp_path / "routes" / "webhooks"
     webhooks_dir.mkdir(parents=True)
-    (webhooks_dir / "github.py").write_text(textwrap.dedent("""
+    (webhooks_dir / "github.py").write_text(
+        textwrap.dedent("""
         from fastapi import APIRouter
         router = APIRouter()
 
         @router.post("")
         def gh():
             return {"ok": True}
-    """))
+    """)
+    )
     _build(tmp_path)
     out = capsys.readouterr().out
     assert "Discovered:" in out
@@ -177,32 +179,29 @@ def test_banner_reports_routes_with_subdir_breakdown(
     assert "/webhooks" in out
 
 
-def test_banner_box_stays_rectangular_with_discovered_block(
-    tmp_path: Path, capsys
-) -> None:
+def test_banner_box_stays_rectangular_with_discovered_block(tmp_path: Path, capsys) -> None:
     """Adding the Discovered: rows must not break the box border —
     same width invariant as test_banner_width.py."""
     (tmp_path / "hooks.py").write_text("def on_signup(user):\n    return None\n")
-    (tmp_path / "models.py").write_text(textwrap.dedent("""
+    (tmp_path / "models.py").write_text(
+        textwrap.dedent("""
         from sqlmodel import Field, SQLModel
 
         class Tag(SQLModel, table=True):
             id: int | None = Field(default=None, primary_key=True)
             name: str
-    """))
+    """)
+    )
     _build(tmp_path)
     out = capsys.readouterr().out
     box = _banner_lines(out)
     widths = {len(line) for line in box}
     assert len(widths) == 1, (
-        f"banner box is jagged with Discovered: block: {widths=}\n"
-        + "\n".join(box)
+        f"banner box is jagged with Discovered: block: {widths=}\n" + "\n".join(box)
     )
 
 
-def test_banner_routes_breakdown_accounts_for_flat_files(
-    tmp_path: Path, capsys
-) -> None:
+def test_banner_routes_breakdown_accounts_for_flat_files(tmp_path: Path, capsys) -> None:
     """4B-LOW2 (a31 LOWs) — when both subdir files
     (``routes/api/x.py``) and flat files (``routes/pin.py``) are
     mounted, the displayed total and the per-bucket breakdown must
@@ -215,23 +214,27 @@ def test_banner_routes_breakdown_accounts_for_flat_files(
     api_dir = tmp_path / "routes" / "api"
     api_dir.mkdir(parents=True)
     for name in ("users", "links", "items"):
-        (api_dir / f"{name}.py").write_text(textwrap.dedent("""
+        (api_dir / f"{name}.py").write_text(
+            textwrap.dedent("""
             from fastapi import APIRouter
             router = APIRouter()
 
             @router.get("")
             def handler():
                 return []
-        """))
+        """)
+        )
     # Flat file directly under routes/ — the bucket pre-fix dropped.
-    (tmp_path / "routes" / "pin.py").write_text(textwrap.dedent("""
+    (tmp_path / "routes" / "pin.py").write_text(
+        textwrap.dedent("""
         from fastapi import APIRouter
         router = APIRouter()
 
         @router.get("")
         def pin():
             return {"ok": True}
-    """))
+    """)
+    )
     _build(tmp_path)
     out = capsys.readouterr().out
     assert "Discovered:" in out
@@ -246,20 +249,17 @@ def test_banner_routes_breakdown_accounts_for_flat_files(
     # routes row (the ``║`` border tokens are unique to the banner;
     # log lines have no border).
     routes_line = next(
-        line for line in out.splitlines()
+        line
+        for line in out.splitlines()
         if line.startswith("║") and "routes" in line and "(" in line
     )
     # ``/ × 1`` (with spaces) is the documented shape. Don't pin the
     # exact unicode multiplication sign in case it ever switches —
     # match on the "/ ×" sub-token only.
-    assert "/ ×" in routes_line, (
-        f"flat-bucket missing from breakdown: {routes_line!r}"
-    )
+    assert "/ ×" in routes_line, f"flat-bucket missing from breakdown: {routes_line!r}"
 
 
-def test_banner_routes_breakdown_all_flat_still_compact(
-    tmp_path: Path, capsys
-) -> None:
+def test_banner_routes_breakdown_all_flat_still_compact(tmp_path: Path, capsys) -> None:
     """Sanity — the 4B-LOW2 fix preserves the original suppression
     when ALL routes are flat (``routes/index.py`` +
     ``routes/dashboard.py``). The original comment in the banner
@@ -273,21 +273,22 @@ def test_banner_routes_breakdown_all_flat_still_compact(
     # still bucket under ``""`` in the breakdown — that's what the
     # all-flat case looks like in practice.
     for name in ("dashboard", "settings"):
-        (routes_dir / f"{name}.py").write_text(textwrap.dedent("""
+        (routes_dir / f"{name}.py").write_text(
+            textwrap.dedent("""
             from fastapi import APIRouter
             router = APIRouter()
 
             @router.get("")
             def handler():
                 return {}
-        """))
+        """)
+        )
     _build(tmp_path)
     out = capsys.readouterr().out
     # Count appears.
     assert "Discovered:" in out
     routes_line = next(
-        line for line in out.splitlines()
-        if line.startswith("║") and "routes" in line
+        line for line in out.splitlines() if line.startswith("║") and "routes" in line
     )
     # All-flat case suppresses the breakdown — no parentheses on the
     # routes line.

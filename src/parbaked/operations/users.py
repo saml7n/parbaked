@@ -272,7 +272,6 @@ def reject_user(
 
 
 def request_password_reset(
-
     email: str,
     *,
     session: Session,

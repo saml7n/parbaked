@@ -83,12 +83,14 @@ def test_hooks_py_on_signup_is_wired(tmp_path: Path) -> None:
     # without smuggling state through globals (which the autoload
     # module-name machinery makes awkward across tests).
     sentinel = tmp_path / "signup_fired.txt"
-    (tmp_path / "hooks.py").write_text(textwrap.dedent(f"""
+    (tmp_path / "hooks.py").write_text(
+        textwrap.dedent(f"""
         from pathlib import Path
 
         def on_signup(user):
             Path({str(sentinel)!r}).write_text(user.email)
-    """).lstrip())
+    """).lstrip()
+    )
 
     app = _build_app(tmp_path)
     client = TestClient(app)
@@ -109,7 +111,8 @@ def test_hooks_py_with_no_recognised_symbols_is_a_no_op(tmp_path: Path) -> None:
     """A ``hooks.py`` that exists but defines only helper functions /
     unrelated names must boot cleanly. Only the five known hook names
     are wired; everything else is ignored."""
-    (tmp_path / "hooks.py").write_text(textwrap.dedent("""
+    (tmp_path / "hooks.py").write_text(
+        textwrap.dedent("""
         # No recognised hook names here — just some helpers.
 
         SOME_CONSTANT = 42
@@ -119,7 +122,8 @@ def test_hooks_py_with_no_recognised_symbols_is_a_no_op(tmp_path: Path) -> None:
 
         def on_something_unknown(user):
             raise RuntimeError("must not fire — not a recognised hook name")
-    """).lstrip())
+    """).lstrip()
+    )
 
     app = _build_app(tmp_path)
     client = TestClient(app)
@@ -134,12 +138,14 @@ def test_explicit_kwarg_overrides_hooks_py(tmp_path: Path) -> None:
     # The hooks.py one would write "from-disk"; the explicit kwarg
     # writes "from-kwarg". The latter must win.
     sentinel = tmp_path / "winner.txt"
-    (tmp_path / "hooks.py").write_text(textwrap.dedent(f"""
+    (tmp_path / "hooks.py").write_text(
+        textwrap.dedent(f"""
         from pathlib import Path
 
         def on_signup(user):
             Path({str(sentinel)!r}).write_text("from-disk")
-    """).lstrip())
+    """).lstrip()
+    )
 
     def explicit_on_signup(user) -> None:
         sentinel.write_text("from-kwarg")
@@ -165,13 +171,15 @@ def test_non_callable_hook_logs_warning_and_boots(tmp_path: Path, caplog) -> Non
     """A ``hooks.py`` that exposes ``on_signup = "not callable"`` must
     NOT crash boot — the module imported fine, the typo is recoverable.
     Log a clear WARNING naming the offending symbol and skip it."""
-    (tmp_path / "hooks.py").write_text(textwrap.dedent("""
+    (tmp_path / "hooks.py").write_text(
+        textwrap.dedent("""
         # Common mistake — meant to assign a function but assigned a string.
         on_signup = "I am not a function"
 
         def on_approve(user):
             pass
-    """).lstrip())
+    """).lstrip()
+    )
 
     with caplog.at_level(logging.WARNING, logger="parbaked.runtime"):
         app = _build_app(tmp_path)
@@ -183,8 +191,7 @@ def test_non_callable_hook_logs_warning_and_boots(tmp_path: Path, caplog) -> Non
     # And a clear warning fired, naming on_signup so the dev can find it
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert any(
-        "on_signup" in r.getMessage() and "not callable" in r.getMessage()
-        for r in warnings
+        "on_signup" in r.getMessage() and "not callable" in r.getMessage() for r in warnings
     ), (
         "expected a WARNING naming on_signup as not-callable; "
         f"got: {[r.getMessage() for r in warnings]}"
@@ -209,12 +216,14 @@ def test_async_hook_emits_warning_at_load(tmp_path: Path, caplog) -> None:
     hooks are not supported in v1.4 (#800). Pre-fix, the autoload
     accepted the coroutine function silently and the v1.4 sync hook
     runner dropped the unawaited coroutine on the floor."""
-    (tmp_path / "hooks.py").write_text(textwrap.dedent("""
+    (tmp_path / "hooks.py").write_text(
+        textwrap.dedent("""
         async def on_signup(user):
             # A real consumer would `await` something here; under v1.4
             # this coroutine would just be created and dropped.
             return user
-    """).lstrip())
+    """).lstrip()
+    )
 
     with caplog.at_level(logging.WARNING, logger="parbaked.runtime"):
         app = _build_app(tmp_path)
@@ -225,8 +234,7 @@ def test_async_hook_emits_warning_at_load(tmp_path: Path, caplog) -> None:
 
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert any(
-        "on_signup" in r.getMessage() and "async" in r.getMessage().lower()
-        for r in warnings
+        "on_signup" in r.getMessage() and "async" in r.getMessage().lower() for r in warnings
     ), (
         "expected a WARNING naming on_signup and mentioning 'async'; "
         f"got: {[r.getMessage() for r in warnings]}"
@@ -253,7 +261,8 @@ def test_async_hook_does_not_register(tmp_path: Path) -> None:
     and that signup still succeeds end-to-end (the hook is absent, not
     raising)."""
     sentinel = tmp_path / "async_signup_fired.txt"
-    (tmp_path / "hooks.py").write_text(textwrap.dedent(f"""
+    (tmp_path / "hooks.py").write_text(
+        textwrap.dedent(f"""
         from pathlib import Path
 
         async def on_signup(user):
@@ -261,7 +270,8 @@ def test_async_hook_does_not_register(tmp_path: Path) -> None:
             # nobody awaits), the file would not be written — so the
             # sentinel doubles as a smoke check.
             Path({str(sentinel)!r}).write_text(user.email)
-    """).lstrip())
+    """).lstrip()
+    )
 
     # Direct autoload check: the async hook must be skipped, not
     # registered.
@@ -296,12 +306,14 @@ def test_sync_hook_still_registers_and_runs(tmp_path: Path) -> None:
     happy-path: a plain ``def on_signup(...)`` (sync) still registers
     and fires on signup, exactly like before."""
     sentinel = tmp_path / "sync_signup_fired.txt"
-    (tmp_path / "hooks.py").write_text(textwrap.dedent(f"""
+    (tmp_path / "hooks.py").write_text(
+        textwrap.dedent(f"""
         from pathlib import Path
 
         def on_signup(user):
             Path({str(sentinel)!r}).write_text(user.email)
-    """).lstrip())
+    """).lstrip()
+    )
 
     discovered = runtime._autoload_consumer_hooks(tmp_path)
     assert "on_signup" in discovered, (
@@ -356,18 +368,14 @@ def test_hooks_py_import_error_names_the_file(tmp_path: Path) -> None:
     """``hooks.py`` that imports a missing dep must abort boot with a
     diagnostic naming the file. Mirrors the models-autoload contract for
     a different failure mode (ModuleNotFoundError vs SyntaxError)."""
-    (tmp_path / "hooks.py").write_text(
-        "import this_module_definitely_does_not_exist_xyz_42\n"
-    )
+    (tmp_path / "hooks.py").write_text("import this_module_definitely_does_not_exist_xyz_42\n")
 
     with pytest.raises(RuntimeError) as exc_info:
         _build_app(tmp_path)
 
     msg = str(exc_info.value)
     assert "hooks.py" in msg
-    assert (
-        "ModuleNotFoundError" in msg or "this_module_definitely_does_not_exist" in msg
-    ), msg
+    assert "ModuleNotFoundError" in msg or "this_module_definitely_does_not_exist" in msg, msg
 
 
 # -------------------- sibling-module imports inside hooks.py (#409) --------
@@ -408,16 +416,20 @@ def test_hooks_py_top_level_sibling_import_resolves(tmp_path: Path) -> None:
     project = _isolated_project_root(tmp_path)
     assert str(project.resolve()) not in sys.path  # belt-and-braces
 
-    (project / "utils.py").write_text(textwrap.dedent("""
+    (project / "utils.py").write_text(
+        textwrap.dedent("""
         def slack_ping(email):
             return f"pinged {email}"
-    """).lstrip())
-    (project / "hooks.py").write_text(textwrap.dedent("""
+    """).lstrip()
+    )
+    (project / "hooks.py").write_text(
+        textwrap.dedent("""
         from utils import slack_ping
 
         def on_approve(user):
             slack_ping(user.email)
-    """).lstrip())
+    """).lstrip()
+    )
 
     discovered = runtime._autoload_consumer_hooks(project)
     assert "on_approve" in discovered, (
@@ -442,12 +454,15 @@ def test_hooks_py_lazy_sibling_import_resolves_at_fire_time(
     # already on the path from another test run / from the parbaked
     # source tree itself.
     helper_name = "lazy_409_helper"
-    (project / f"{helper_name}.py").write_text(textwrap.dedent("""
+    (project / f"{helper_name}.py").write_text(
+        textwrap.dedent("""
         def slack_ping(email):
             return f"pinged {email}"
-    """).lstrip())
+    """).lstrip()
+    )
     sentinel = project / "lazy_fired.txt"
-    (project / "hooks.py").write_text(textwrap.dedent(f"""
+    (project / "hooks.py").write_text(
+        textwrap.dedent(f"""
         from pathlib import Path
 
         def on_approve(user):
@@ -456,7 +471,8 @@ def test_hooks_py_lazy_sibling_import_resolves_at_fire_time(
             # project-root sibling at call time.
             from {helper_name} import slack_ping
             Path({str(sentinel)!r}).write_text(slack_ping(user.email))
-    """).lstrip())
+    """).lstrip()
+    )
 
     discovered = runtime._autoload_consumer_hooks(project)
     on_approve = discovered["on_approve"]

@@ -89,9 +89,7 @@ _TOKEN_PATH_RE = re.compile(
 #: just the token, leaving the header name + scheme intact so
 #: operators can see "an Authorization header was sent" without seeing
 #: the bearer value.
-_BEARER_TOKEN_RE = re.compile(
-    r"(?i)(?P<scheme>Bearer)\s+(?P<token>[A-Za-z0-9._\-+/=]+)"
-)
+_BEARER_TOKEN_RE = re.compile(r"(?i)(?P<scheme>Bearer)\s+(?P<token>[A-Za-z0-9._\-+/=]+)")
 
 #: The literal we substitute in place of any matched token. Bracketed
 #: so it's visually distinct from a real token in log output.
@@ -143,8 +141,7 @@ class AccessLogRedactionFilter(logging.Filter):
         if record.args:
             if isinstance(record.args, tuple):
                 record.args = tuple(
-                    redact_token_paths(a) if isinstance(a, str) else a
-                    for a in record.args
+                    redact_token_paths(a) if isinstance(a, str) else a for a in record.args
                 )
             elif isinstance(record.args, dict):
                 record.args = {

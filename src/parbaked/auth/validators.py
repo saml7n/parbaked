@@ -109,8 +109,7 @@ def reject_lone_surrogates(v: Any) -> Any:
         # input back in the ValueError message — the same encoding
         # problem would re-trip on the way out otherwise.
         raise ValueError(
-            "contains characters that cannot be encoded as UTF-8 "
-            "(lone surrogate)"
+            "contains characters that cannot be encoded as UTF-8 (lone surrogate)"
         ) from exc
     return v
 
@@ -173,8 +172,7 @@ def reject_format_category_unicode(v: Any) -> Any:
     for ch in v:
         if unicodedata.category(ch).startswith("Cf"):
             raise ValueError(
-                "Name contains invisible or formatting characters "
-                "that aren't allowed."
+                "Name contains invisible or formatting characters that aren't allowed."
             )
     return v
 
@@ -218,10 +216,7 @@ def _scrub_for_json(obj: Any) -> Any:
         try:
             obj.encode("utf-8")
         except UnicodeEncodeError:
-            return "".join(
-                "�" if "\ud800" <= ch <= "\udfff" else ch
-                for ch in obj
-            )
+            return "".join("�" if "\ud800" <= ch <= "\udfff" else ch for ch in obj)
         return obj
     if isinstance(obj, bool):
         # ``bool`` is a subclass of ``int`` in Python; without this

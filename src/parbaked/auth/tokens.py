@@ -510,9 +510,7 @@ def verify_password_reset_token(token: str, password_hash: str, config: Parbaked
         payload = verify(token, secret=secret, audience=_PASSWORD_RESET_AUDIENCE, config=config)
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
         raise InvalidPasswordResetToken(str(exc)) from exc
-    if not hmac.compare_digest(
-        payload.get("fp", ""), _hash_fingerprint(password_hash, secret)
-    ):
+    if not hmac.compare_digest(payload.get("fp", ""), _hash_fingerprint(password_hash, secret)):
         raise InvalidPasswordResetToken("Token already used or password changed.")
     try:
         return UUID(payload["sub"])
@@ -636,9 +634,7 @@ def verify_email_change_token(
         payload = verify(token, secret=secret, audience=_EMAIL_CHANGE_AUDIENCE, config=config)
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
         raise InvalidEmailChangeToken(str(exc)) from exc
-    if not hmac.compare_digest(
-        payload.get("fp", ""), _hash_fingerprint(password_hash, secret)
-    ):
+    if not hmac.compare_digest(payload.get("fp", ""), _hash_fingerprint(password_hash, secret)):
         raise InvalidEmailChangeToken("Token already used or password changed.")
     new_email = payload.get("new_email")
     if not isinstance(new_email, str) or not new_email:

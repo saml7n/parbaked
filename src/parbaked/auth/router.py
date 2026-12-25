@@ -519,12 +519,12 @@ def _sign_in_page(
     )
 
 
-def _magic_link_confirmation(action: str) -> HTMLResponse:
+def _magic_link_confirmation() -> HTMLResponse:
     return HTMLResponse(
         '<!doctype html><html lang="en"><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         f"<title>Sign in</title><style>{_FORM_CSS}</style>"
-        f'<form method="post" action="{escape(action, quote=True)}" class="card">'
+        '<form method="post" class="card">'
         '<h1>Sign in</h1><button type="submit">Confirm sign-in</button></form></html>',
         headers=_LINK_HEADERS,
     )
@@ -792,7 +792,7 @@ def build_auth_router(
         @router.get("/magic-link/{token}", response_class=HTMLResponse)
         @_limit(config.ratelimit_reset_token)
         def magic_link_get(
-            request: Request,
+            request: Request,  # noqa: ARG001 — slowapi key
             token: str,
             session: Session = Depends(get_session),
         ) -> HTMLResponse:
@@ -800,7 +800,7 @@ def build_auth_router(
                 validate_magic_link(session, config, token=token)
             except InvalidMagicLinkToken as exc:
                 return _link_page(_err_page("Invalid sign-in link", str(exc)))
-            return _magic_link_confirmation(request.url_for("magic_link_submit", token=token).path)
+            return _magic_link_confirmation()
 
         @router.post("/magic-link/{token}", response_class=HTMLResponse)
         @_limit(config.ratelimit_reset_token)

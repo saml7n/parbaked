@@ -86,10 +86,7 @@ def _translate_no_such_table(exc: OperationalError, *, as_json: bool) -> None:
     """
     if "no such table" not in str(exc).lower():
         raise exc
-    msg = (
-        "users table not initialized — run `parbaked dev` once "
-        "to apply migrations."
-    )
+    msg = "users table not initialized — run `parbaked dev` once to apply migrations."
     if as_json:
         print(_json.dumps({"ok": False, "error": msg}), file=_sys.stderr)
         raise typer.Exit(1) from exc
@@ -321,9 +318,7 @@ def show_user(
 @users_app.command("approve")
 def approve(
     email: str = typer.Argument(..., help="Email of the user to approve"),
-    no_email: bool = typer.Option(
-        False, "--no-email", help="Skip the welcome email"
-    ),
+    no_email: bool = typer.Option(False, "--no-email", help="Skip the welcome email"),
     as_json: bool = typer.Option(
         False,
         "--json",
@@ -411,12 +406,17 @@ def approve(
     # (the #636 contract) actually gets a session instead of
     # RuntimeError. #663.
     from parbaked.runtime import _cli_active_scope
+
     try:
         with _stdout_guard, _cli_active_scope(session.bind):
             outcome = approve_user(
-                user, session,
-                config=config, email=recorder,
-                templates=Templates(), hooks=_load_consumer_hooks(), via="cli",
+                user,
+                session,
+                config=config,
+                email=recorder,
+                templates=Templates(),
+                hooks=_load_consumer_hooks(),
+                via="cli",
             )
             changed = outcome is ApproveOutcome.approved
     except OperationalError as exc:
@@ -432,12 +432,16 @@ def approve(
         # Match ``tool_users_approve``'s envelope byte-for-byte: ok,
         # canonical email (lower-cased), status, changed. CLI / MCP
         # parity per #515.
-        print(_json.dumps({
-            "ok": True,
-            "email": user.email,
-            "status": "active",
-            "changed": changed,
-        }))
+        print(
+            _json.dumps(
+                {
+                    "ok": True,
+                    "email": user.email,
+                    "status": "active",
+                    "changed": changed,
+                }
+            )
+        )
         return
     if not changed:
         # ``·`` bullet has no color semantic — render as plain info.
@@ -548,9 +552,7 @@ def issue_reset(
     # #627 / #643. Surface the error message via the standard envelope
     # contract (success on stdout, error on stderr, exit 1).
     try:
-        reset_token = create_password_reset_token(
-            user.id, user.password_hash, config
-        )
+        reset_token = create_password_reset_token(user.id, user.password_hash, config)
     except (RuntimeError, ValueError) as exc:
         if as_json:
             print(
@@ -675,24 +677,33 @@ def reject(
     # ``on_reject`` hook calling ``session_scope()`` would hit
     # "no active instance" on the CLI path.
     from parbaked.runtime import _cli_active_scope
+
     try:
         with _stdout_guard, _cli_active_scope(session.bind):
             outcome = reject_user(
-                user, session,
-                config=config, email=recorder,
-                templates=Templates(), hooks=_load_consumer_hooks(), via="cli",
+                user,
+                session,
+                config=config,
+                email=recorder,
+                templates=Templates(),
+                hooks=_load_consumer_hooks(),
+                via="cli",
             )
             changed = outcome is RejectOutcome.rejected
     except OperationalError as exc:
         _translate_no_such_table(exc, as_json=as_json)
     if as_json:
         # Match ``tool_users_reject``'s envelope. CLI / MCP parity per #515.
-        print(_json.dumps({
-            "ok": True,
-            "email": user.email,
-            "status": "rejected",
-            "changed": changed,
-        }))
+        print(
+            _json.dumps(
+                {
+                    "ok": True,
+                    "email": user.email,
+                    "status": "rejected",
+                    "changed": changed,
+                }
+            )
+        )
         return
     if not changed:
         info(f"  · {user.email} is already rejected")
