@@ -499,11 +499,11 @@ def _check_email(config: ParbakedConfig) -> DoctorCheck:
             ),
             detail=detail,
         )
-    if config.env == "production" and status.mode != "resend":
+    if config.env == "production" and status.mode not in {"resend", "smtp"}:
         return DoctorCheck(
             name="email",
             status="warn",
-            message=f"Production env is using email mode '{status.mode}' instead of Resend.",
+            message=f"Production email mode '{status.mode}' is not Resend or SMTP.",
             detail=detail,
         )
     return DoctorCheck(

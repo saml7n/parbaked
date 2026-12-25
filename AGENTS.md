@@ -577,7 +577,7 @@ Use `parbaked.toml` for non-secret config (app_name, app_url, rate-limit tuning,
 | `PARBAKED_APP_NAME` | `"My App"` | Used in email subjects. |
 | `PARBAKED_RESEND_KEY` | — | Sends via Resend and takes precedence over SMTP. |
 | `PARBAKED_SMTP_HOST` | — | Uses this SMTP server when no Resend key is set. If neither is set, email uses ConsoleEmail (stdout). |
-| `PARBAKED_SMTP_PORT` | `587` | SMTP port. Port 465 uses implicit TLS; port 587 requires STARTTLS. Other ports use STARTTLS when advertised. |
+| `PARBAKED_SMTP_PORT` | `587` | SMTP port. Port 465 uses implicit TLS; other ports require STARTTLS except for unauthenticated loopback relays (`localhost`, `127.0.0.1`, `::1`). |
 | `PARBAKED_SMTP_USER`, `PARBAKED_SMTP_PASS` | — | Optional SMTP credentials. SMTP authentication requires TLS. |
 | `PARBAKED_MAIL_FROM`, `PARBAKED_FROM_EMAIL` | `onboarding@resend.dev` | From address, with `PARBAKED_MAIL_FROM` taking precedence if both are set. Set an address authorized by your SMTP provider when using SMTP. |
 | `PARBAKED_RATELIMIT_SIGNUP` | `5/minute` | Per-IP signup limit (slowapi syntax). |

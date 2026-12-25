@@ -6,6 +6,7 @@ import json
 import logging
 import smtplib
 import ssl
+from email.utils import parsedate_tz
 from pathlib import Path
 from unittest.mock import MagicMock, call
 
@@ -22,6 +23,7 @@ from parbaked.cli.main import app as cli_app
 from parbaked.eject import _render_env_example
 from parbaked.email import ConsoleEmail, EmailMessage, EmailTransport, ResendEmail, SmtpEmail
 from parbaked.exceptions import ParbakedConfigError
+from parbaked.operations.doctor import run_doctor
 from parbaked.operations.email_status import EmailStatus, email_status_dict, get_email_status
 
 pytestmark = pytest.mark.usefixtures("hermetic_parbaked_env")
@@ -38,7 +40,7 @@ def smtp(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     monkeypatch.setattr(smtplib, "SMTP", connections.smtp)
     monkeypatch.setattr(smtplib, "SMTP_SSL", connections.smtp_ssl)
     for connection in (connections.smtp, connections.smtp_ssl):
-        connection.return_value.__enter__.return_value.has_extn.return_value = False
+        connection.return_value.has_extn.return_value = True
     return connections
 
 
@@ -99,7 +101,7 @@ def test_starttls_with_plain_text_and_auth(
 
     smtp.smtp.assert_called_once_with(HOST, 587, timeout=30)
     smtp.smtp_ssl.assert_not_called()
-    server = smtp.smtp.return_value.__enter__.return_value
+    server = smtp.smtp.return_value
     outgoing = server.send_message.call_args.args[0]
     assert outgoing["From"] == f"SMTP example <{SENDER}>"
     assert outgoing["To"] == MESSAGE.to
@@ -111,11 +113,13 @@ def test_starttls_with_plain_text_and_auth(
     assert context.verify_mode == ssl.CERT_REQUIRED
     assert server.method_calls == [
         call.ehlo_or_helo_if_needed(),
+        call.has_extn("starttls"),
         call.starttls(context=context),
         call.login("smtp-user", PASSWORD),
-        call.send_message(outgoing),
+        call.send_message(outgoing, from_addr=SENDER, to_addrs=[MESSAGE.to]),
+        call.quit(),
+        call.close(),
     ]
-    smtp.smtp.return_value.__exit__.assert_called_once_with(None, None, None)
     assert (logging.INFO, "email.sent provider=smtp") in [
         (record.levelno, record.message) for record in caplog.records
     ]
@@ -136,7 +140,7 @@ def test_implicit_tls_with_html_and_no_auth(
     context = smtp.smtp_ssl.call_args.kwargs["context"]
     assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
     smtp.smtp_ssl.assert_called_once_with(HOST, 465, timeout=30, context=context)
-    server = smtp.smtp_ssl.return_value.__enter__.return_value
+    server = smtp.smtp_ssl.return_value
     server.starttls.assert_not_called()
     server.login.assert_not_called()
     outgoing = server.send_message.call_args.args[0]
@@ -150,21 +154,40 @@ def test_implicit_tls_with_html_and_no_auth(
     assert (html_part.get_content_type(), html_part.get_content()) == ("text/html", f"{html}\n")
 
 
-@pytest.mark.parametrize("advertises_starttls", [True, False])
-def test_custom_port_without_credentials(smtp: MagicMock, advertises_starttls: bool) -> None:
-    server = smtp.smtp.return_value.__enter__.return_value
+@pytest.mark.parametrize(
+    ("host", "advertises_starttls"),
+    [(HOST, True), ("LOCALHOST", False), ("127.0.0.1", False), ("::1", False)],
+)
+def test_custom_port_without_credentials(
+    smtp: MagicMock, host: str, advertises_starttls: bool
+) -> None:
+    server = smtp.smtp.return_value
     server.has_extn.return_value = advertises_starttls
-    SmtpEmail(ParbakedConfig(smtp_host=HOST, smtp_port=2525)).send(MESSAGE)
-    smtp.smtp.assert_called_once_with(HOST, 2525, timeout=30)
+    SmtpEmail(ParbakedConfig(smtp_host=host, smtp_port=2525)).send(MESSAGE)
+    smtp.smtp.assert_called_once_with(host, 2525, timeout=30)
     server.has_extn.assert_called_once_with("starttls")
     assert server.starttls.called is advertises_starttls
     server.login.assert_not_called()
     server.send_message.assert_called_once()
 
 
+@pytest.mark.parametrize("port", [587, 2525])
+def test_remote_relay_without_starttls_is_rejected(smtp: MagicMock, port: int) -> None:
+    server = smtp.smtp.return_value
+    server.has_extn.return_value = False
+    transport = SmtpEmail(ParbakedConfig(smtp_host=HOST, smtp_port=port))
+    with pytest.raises(smtplib.SMTPNotSupportedError, match="does not support STARTTLS"):
+        transport.send(MESSAGE)
+    server.starttls.assert_not_called()
+    server.login.assert_not_called()
+    server.send_message.assert_not_called()
+    server.close.assert_called_once_with()
+
+
 def test_does_not_send_credentials_without_tls(smtp: MagicMock) -> None:
-    server = smtp.smtp.return_value.__enter__.return_value
-    transport = SmtpEmail(ParbakedConfig(smtp_host=HOST, smtp_port=2525, smtp_pass=PASSWORD))
+    server = smtp.smtp.return_value
+    server.has_extn.return_value = False
+    transport = SmtpEmail(ParbakedConfig(smtp_host="localhost", smtp_port=2525, smtp_pass=PASSWORD))
     with pytest.raises(smtplib.SMTPNotSupportedError, match="requires TLS"):
         transport.send(MESSAGE)
     server.login.assert_not_called()
@@ -172,7 +195,7 @@ def test_does_not_send_credentials_without_tls(smtp: MagicMock) -> None:
 
 
 def test_does_not_fall_back_if_starttls_fails(smtp: MagicMock) -> None:
-    server = smtp.smtp.return_value.__enter__.return_value
+    server = smtp.smtp.return_value
     server.starttls.side_effect = smtplib.SMTPNotSupportedError("STARTTLS unavailable")
     transport = SmtpEmail(ParbakedConfig(smtp_host=HOST))
     with pytest.raises(smtplib.SMTPNotSupportedError):
@@ -184,13 +207,14 @@ def test_does_not_fall_back_if_starttls_fails(smtp: MagicMock) -> None:
 def test_send_failure_is_logged_without_sensitive_details(
     smtp: MagicMock, caplog: pytest.LogCaptureFixture, error_type: type[OSError]
 ) -> None:
-    server = smtp.smtp.return_value.__enter__.return_value
+    server = smtp.smtp.return_value
     failure = error_type(f"{PASSWORD} {MESSAGE.body}")
     server.send_message.side_effect = failure
     transport = SmtpEmail(ParbakedConfig(smtp_host=HOST, smtp_pass=PASSWORD))
     with pytest.raises(error_type) as exc:
         transport.send(MESSAGE)
     assert exc.value is failure
+    server.close.assert_called_once_with()
     assert (
         logging.WARNING,
         f"email.send_failed provider=smtp error_type={error_type.__name__}",
@@ -202,7 +226,7 @@ def test_send_failure_is_logged_without_sensitive_details(
 def test_safe_send_does_not_log_smtp_replies(
     smtp: MagicMock, caplog: pytest.LogCaptureFixture
 ) -> None:
-    server = smtp.smtp.return_value.__enter__.return_value
+    server = smtp.smtp.return_value
     server.send_message.side_effect = smtplib.SMTPDataError(
         554, f"{PASSWORD} {MESSAGE.body}".encode()
     )
@@ -210,6 +234,78 @@ def test_safe_send_does_not_log_smtp_replies(
     assert "Email send failed: SMTPDataError" in caplog.text
     assert PASSWORD not in caplog.text
     assert MESSAGE.body not in caplog.text
+
+
+def test_smtp_address_headers_envelope_and_date(smtp: MagicMock) -> None:
+    app_name = 'Tea, "Coffee"; & More'
+    transport = SmtpEmail(
+        ParbakedConfig(app_name=app_name, smtp_host=HOST, from_email="sender@bücher.example")
+    )
+    transport.send(EmailMessage("recipient@café.example", MESSAGE.subject, MESSAGE.body))
+    sent = smtp.smtp.return_value.send_message.call_args
+    outgoing = sent.args[0]
+    from_addr = "sender@xn--bcher-kva.example"
+    to_addr = "recipient@xn--caf-dma.example"
+    assert outgoing["From"].addresses[0].display_name == app_name
+    assert outgoing["From"].addresses[0].addr_spec == from_addr
+    assert outgoing["To"].addresses[0].addr_spec == to_addr
+    assert sent.kwargs == {"from_addr": from_addr, "to_addrs": [to_addr]}
+    date = parsedate_tz(str(outgoing["Date"]))
+    assert date is not None and date[-1] == 0
+
+
+def test_smtp_preserves_international_local_parts(smtp: MagicMock) -> None:
+    address = "müller@example.com"
+    SmtpEmail(ParbakedConfig(smtp_host=HOST, from_email=address)).send(MESSAGE)
+    sent = smtp.smtp.return_value.send_message.call_args
+    assert sent.args[0]["From"].addresses[0].addr_spec == address
+    assert sent.kwargs["from_addr"] == address
+
+
+def test_unicode_body_and_html_are_seven_bit_safe(smtp: MagicMock) -> None:
+    body, html = "Café 🍵", "<p>Café 🍵</p>"
+    transport = SmtpEmail(ParbakedConfig(smtp_host=HOST))
+    transport.send(EmailMessage(MESSAGE.to, MESSAGE.subject, body, html))
+
+    outgoing = smtp.smtp.return_value.send_message.call_args.args[0]
+    assert outgoing.as_bytes().isascii()
+    plain_part, html_part = outgoing.iter_parts()
+    assert plain_part["Content-Transfer-Encoding"] == "quoted-printable"
+    assert html_part["Content-Transfer-Encoding"] == "quoted-printable"
+    assert plain_part.get_content() == f"{body}\n"
+    assert html_part.get_content() == f"{html}\n"
+
+
+@pytest.mark.parametrize("error", [smtplib.SMTPResponseException(421, b"Closing"), OSError()])
+def test_failed_quit_or_close_does_not_undo_accepted_mail(
+    smtp: MagicMock, caplog: pytest.LogCaptureFixture, error: OSError
+) -> None:
+    server = smtp.smtp.return_value
+    server.quit.side_effect = error
+    server.close.side_effect = OSError()
+    with caplog.at_level(logging.INFO, logger="parbaked.email"):
+        SmtpEmail(ParbakedConfig(smtp_host=HOST)).send(MESSAGE)
+    server.send_message.assert_called_once()
+    server.quit.assert_called_once_with()
+    server.close.assert_called_once_with()
+    assert "email.sent provider=smtp" in caplog.messages
+    assert "email.send_failed" not in caplog.text
+
+
+def test_production_doctor_recognises_smtp(tmp_path: Path, smtp: MagicMock) -> None:
+    config = ParbakedConfig(
+        env="production",
+        app_url="https://app.example.com",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 48,
+        smtp_host=HOST,
+        from_email=SENDER,
+    )
+    report = run_doctor(config, tmp_path)
+    check = next(check for check in report.checks if check.name == "email")
+    assert check.status == "pass"
+    assert check.detail["mode"] == "smtp"
+    assert smtp.mock_calls == []
 
 
 @pytest.mark.parametrize(

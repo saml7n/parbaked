@@ -133,7 +133,7 @@ def tool_users_list() -> dict[str, Any]:
     from parbaked.mcp import server as _srv
 
     if not _srv._in_parbaked_project():
-        return _srv._outside_project('users list')
+        return _srv._outside_project("users list")
     from sqlalchemy.exc import OperationalError
 
     from parbaked.cli._db import open_session
@@ -149,8 +149,7 @@ def tool_users_list() -> dict[str, Any]:
             return {
                 "ok": False,
                 "error": (
-                    "users table not initialized — run `parbaked dev` once "
-                    "to apply migrations"
+                    "users table not initialized — run `parbaked dev` once to apply migrations"
                 ),
             }
         raise
@@ -181,7 +180,7 @@ def tool_users_show(email: str) -> dict[str, Any]:
     from parbaked.mcp import server as _srv
 
     if not _srv._in_parbaked_project():
-        return _srv._outside_project('users show')
+        return _srv._outside_project("users show")
     # #661: type-guard ``email`` up front. Pre-fix, a non-str argument
     # leaked raw ``AttributeError`` from ``email.lower()`` instead of
     # the standard envelope (same #642 family).
@@ -228,8 +227,7 @@ def tool_users_show(email: str) -> dict[str, Any]:
             return {
                 "ok": False,
                 "error": (
-                    "users table not initialized — run `parbaked dev` once "
-                    "to apply migrations"
+                    "users table not initialized — run `parbaked dev` once to apply migrations"
                 ),
             }
         raise
@@ -258,7 +256,7 @@ def tool_users_approve(email: str) -> dict[str, Any]:
     from parbaked.mcp import server as _srv
 
     if not _srv._in_parbaked_project():
-        return _srv._outside_project('users approve')
+        return _srv._outside_project("users approve")
     # #661: type-guard ``email`` up front. Pre-fix, a non-str argument
     # leaked raw ``AttributeError`` from ``email.lower()`` instead of
     # the standard envelope (same #642 family).
@@ -319,11 +317,16 @@ def tool_users_approve(email: str) -> dict[str, Any]:
     # consumer hooks calling ``session_scope()`` (the #636 contract)
     # don't hit "no active instance" on the MCP path. #663.
     from parbaked.runtime import _cli_active_scope
+
     with _cli_active_scope(session.bind):
         outcome = approve_user(
-            user, session,
-            config=config, email=transport,
-            templates=Templates(), hooks=load_consumer_hooks(), via="mcp",
+            user,
+            session,
+            config=config,
+            email=transport,
+            templates=Templates(),
+            hooks=load_consumer_hooks(),
+            via="mcp",
         )
         if outcome is ApproveOutcome.erased:
             return {
@@ -372,7 +375,7 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
     from parbaked.mcp import server as _srv
 
     if not _srv._in_parbaked_project():
-        return _srv._outside_project('users reject')
+        return _srv._outside_project("users reject")
     # #661: type-guard ``email`` up front. Pre-fix, a non-str argument
     # leaked raw ``AttributeError`` from ``email.lower()`` instead of
     # the standard envelope (same #642 family).
@@ -389,9 +392,7 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
     if not isinstance(no_email, bool):
         return {
             "ok": False,
-            "error": (
-                f"no_email must be a bool, got {type(no_email).__name__}"
-            ),
+            "error": (f"no_email must be a bool, got {type(no_email).__name__}"),
         }
     # #934: shape-validate the address at the tool boundary, mirroring
     # ``tool_users_approve`` / ``tool_users_show``. An invalid argv
@@ -454,11 +455,16 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
     # MCP path too — symmetric with the approve fix above (#356).
     # ``_cli_active_scope``: same #663 rationale as ``tool_users_approve``.
     from parbaked.runtime import _cli_active_scope
+
     with _cli_active_scope(session.bind):
         outcome = reject_user(
-            user, session,
-            config=config, email=transport,
-            templates=Templates(), hooks=load_consumer_hooks(), via="mcp",
+            user,
+            session,
+            config=config,
+            email=transport,
+            templates=Templates(),
+            hooks=load_consumer_hooks(),
+            via="mcp",
         )
         changed = outcome is RejectOutcome.rejected
     response: dict[str, Any] = {
@@ -477,9 +483,7 @@ def tool_users_reject(email: str, *, no_email: bool = False) -> dict[str, Any]:
 
 
 @with_config_error_envelope
-def tool_users_issue_reset(
-    email: str, *, include_url: bool = False
-) -> dict[str, Any]:
+def tool_users_issue_reset(email: str, *, include_url: bool = False) -> dict[str, Any]:
     """Mint a one-shot password-reset token for a user. Mirrors
     ``parbaked users issue-reset`` (#280) and the HTTP admin API's
     ``POST /admin/api/users/{email}/reset-password`` (#790).
@@ -514,7 +518,7 @@ def tool_users_issue_reset(
     from parbaked.mcp import server as _srv
 
     if not _srv._in_parbaked_project():
-        return _srv._outside_project('users issue-reset')
+        return _srv._outside_project("users issue-reset")
     # #661: type-guard ``email`` up front. Pre-fix, a non-str argument
     # leaked raw ``AttributeError`` from ``email.lower()`` instead of
     # the standard envelope (same #642 family).
@@ -530,9 +534,7 @@ def tool_users_issue_reset(
     if not isinstance(include_url, bool):
         return {
             "ok": False,
-            "error": (
-                f"include_url must be a bool, got {type(include_url).__name__}"
-            ),
+            "error": (f"include_url must be a bool, got {type(include_url).__name__}"),
         }
     # #965: shape-validate the address at the tool boundary, mirroring
     # the three sibling ``tool_users_*`` tools (#934 / PR #957) — which
