@@ -304,7 +304,9 @@ def test_consumer_route_takes_precedence_without_startup_collision(
         assert client.head(SECURITY_TXT_PATH).status_code == 405
 
 
-@pytest.mark.parametrize("owner", [None, "unrelated_route", "route", "frontend"])
+@pytest.mark.parametrize(
+    "owner", [None, "unrelated_route", "unrelated_index", "route", "prefixed_route", "frontend"]
+)
 def test_mcp_dev_checks_active_disclosure_before_spawn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: str | None
 ) -> None:
@@ -322,6 +324,20 @@ def test_mcp_dev_checks_active_disclosure_before_spawn(
             "from synthetic_disclosure_dependency import DISCLOSURE\n"
             "router = APIRouter()\n"
             f"router.add_api_route({SECURITY_TXT_PATH!r}, lambda: DISCLOSURE)\n",
+            encoding="utf-8",
+        )
+    elif owner in {"unrelated_index", "prefixed_route"}:
+        routes = tmp_path / "routes"
+        routes.mkdir()
+        route_file = routes / ("index.py" if owner == "unrelated_index" else ".well-known.py")
+        path = "/" if owner == "unrelated_index" else "/security.txt"
+        route_file.write_text(
+            "from fastapi import APIRouter\n"
+            f"DISCLOSURE_PATH = {SECURITY_TXT_PATH!r}\n"
+            "router = APIRouter()\n"
+            f"@router.get(path={path!r})\n"
+            "def view():\n"
+            "    return 'app disclosure'\n",
             encoding="utf-8",
         )
     elif owner == "frontend":
@@ -343,7 +359,7 @@ def test_mcp_dev_checks_active_disclosure_before_spawn(
     monkeypatch.setattr(mcp, "_port_in_use", lambda _port: False)
     monkeypatch.setattr(mcp.subprocess, "Popen", popen)
     result = mcp.tool_dev()
-    if owner in {None, "unrelated_route"}:
+    if owner in {None, "unrelated_route", "unrelated_index"}:
         assert result["ok"] is False
         assert "Expires must be an RFC 3339 timestamp with timezone" in result["error"]
         assert not launches
@@ -352,6 +368,7 @@ def test_mcp_dev_checks_active_disclosure_before_spawn(
         assert len(launches) == 1
     if owner == "route":
         monkeypatch.syspath_prepend(str(project_site))
+    if owner in {"route", "prefixed_route"}:
         with _client(tmp_path) as client:
             disclosure = client.get(SECURITY_TXT_PATH)
             assert disclosure.status_code == 200

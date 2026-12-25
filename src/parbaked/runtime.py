@@ -29,6 +29,7 @@ multiple parbaked apps in the same process stay isolated (#793 Lift 6).
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import importlib.util
 import inspect
@@ -1273,17 +1274,63 @@ def _lookup_security_txt_file(frontend: StaticFiles | None) -> tuple[str, stat_r
     return None
 
 
+def _declares_security_txt_route(route_file: Path, prefix: str) -> bool:
+    try:
+        tree = ast.parse(route_file.read_bytes(), filename=str(route_file))
+    except (OSError, SyntaxError, ValueError):
+        return False
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        receiver = node.func.value
+        if not isinstance(receiver, ast.Name) or receiver.id != "router":
+            continue
+        if node.func.attr not in {
+            "get",
+            "head",
+            "post",
+            "put",
+            "patch",
+            "delete",
+            "options",
+            "trace",
+            "api_route",
+            "add_api_route",
+            "route",
+            "add_route",
+            "websocket",
+            "add_websocket_route",
+            "websocket_route",
+            "add_api_websocket_route",
+        }:
+            continue
+        path = (
+            node.args[0]
+            if node.args
+            else next((keyword.value for keyword in node.keywords if keyword.arg == "path"), None)
+        )
+        if (
+            isinstance(path, ast.Constant)
+            and isinstance(path.value, str)
+            and prefix + path.value == _SECURITY_TXT_PATH
+        ):
+            return True
+    return False
+
+
 def _validate_security_txt_preflight(config: ParbakedConfig) -> None:
     try:
         config._render_security_txt()
     except ValueError as exc:
         routes_dir = Path(config.routes_dir)
-        # Only the project interpreter can resolve a possible consumer route safely.
         for route_file in routes_dir.rglob("*.py"):
             if route_file.name.startswith("_"):
                 continue
             prefix = _path_to_prefix(route_file.relative_to(routes_dir))
-            if prefix == _SECURITY_TXT_PATH or _SECURITY_TXT_PATH.startswith(prefix + "/"):
+            if (
+                prefix == _SECURITY_TXT_PATH or _SECURITY_TXT_PATH.startswith(prefix + "/")
+            ) and _declares_security_txt_route(route_file, prefix):
                 return
         if _lookup_security_txt_file(_build_frontend(config)) is not None:
             return
