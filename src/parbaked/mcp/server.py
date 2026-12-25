@@ -59,24 +59,25 @@ def _in_parbaked_project() -> bool:
     return Path("parbaked.toml").exists()
 
 
-def _outside_project(cmd_name: str) -> dict[str, Any]:
+def _outside_project(cmd_name: str, *, mcp_only: bool = False) -> dict[str, Any]:
     """Build the canonical outside-project error envelope (#550).
 
     Single chokepoint so the MCP tool surface and the CLI ``--json``
     surface emit byte-identical strings for the same ``cmd_name``.
-    Pre-#550 every MCP tool inlined ``"not in a parbaked project (no
-    parbaked.toml)"`` while the CLI helper said ``"No parbaked.toml
-    found. Run `parbaked X` at your project root."`` — same condition,
-    two strings, depending on which surface the agent ran. Now both
-    surfaces route through :func:`parbaked.cli._project.outside_project_envelope`
-    so the wording is drift-free by construction.
 
-    The MCP-only tools (``tool_add_route`` / ``tool_add_model``) use
-    a tool-name remediation hint (the rendered string reads
-    ``Run `parbaked add_route` at your project root``) — even though
-    that's not a literal CLI command, the format conveys the same
-    "be in a parbaked project root" signal as every other surface.
+    For MCP-only tools that have no corresponding CLI subcommand
+    (``add_route``, ``add_model``, ``admin_bearer``),
+    pass ``mcp_only=True`` so the remediation hint references the MCP
+    tool name rather than a nonexistent ``parbaked <cmd>`` CLI command.
     """
+    if mcp_only:
+        return {
+            "ok": False,
+            "error": (
+                f"No parbaked.toml found. Run the `{cmd_name}` MCP tool "
+                "from your parbaked project root."
+            ),
+        }
     from parbaked.cli._project import outside_project_envelope
 
     return outside_project_envelope(cmd_name)

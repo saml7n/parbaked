@@ -211,7 +211,7 @@ def tool_admin_bearer(
         # outside-project envelope helper so every MCP tool emits the
         # byte-identical "No parbaked.toml found. Run `parbaked <cmd>` at
         # your project root." string instead of the legacy inline copy.
-        return _srv._outside_project("admin bearer")
+        return _srv._outside_project("admin_bearer", mcp_only=True)
 
     from parbaked.auth.tokens import create_admin_session_token
     from parbaked.cli._db import load_config

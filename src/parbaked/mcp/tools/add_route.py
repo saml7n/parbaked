@@ -171,7 +171,7 @@ def tool_add_route(
     from parbaked.mcp import server as _srv
 
     if not _srv._in_parbaked_project():
-        return _srv._outside_project('add_route')
+        return _srv._outside_project("add_route", mcp_only=True)
     # #924: surface a broken ``parbaked.toml`` BEFORE writing any
     # ``routes/*.py`` file. Pre-fix, ``tool_add_route('/foo')`` against
     # a malformed parbaked.toml returned ``ok: True`` and wrote the

@@ -571,7 +571,7 @@ def tool_add_model(
     from parbaked.mcp import server as _srv
 
     if not _srv._in_parbaked_project():
-        return _srv._outside_project('add_model')
+        return _srv._outside_project("add_model", mcp_only=True)
     # #924: surface a broken ``parbaked.toml`` BEFORE writing to
     # ``models.py``. Pre-fix, ``tool_add_model('Note', {...})`` against
     # a malformed parbaked.toml returned ``ok: True`` and appended the
