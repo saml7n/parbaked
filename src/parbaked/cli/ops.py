@@ -7,16 +7,19 @@ ship on Windows by default, so we don't use it anywhere — the same
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
 import shutil
+import signal
 import socket  # noqa: E501 — used by ``_port_bindable`` (#876); also the patch target for tests asserting against ``_port_in_use`` after the #428 lift into ``parbaked._net`` (the patch ``parbaked.cli.ops.socket.socket`` targets the global socket module by reference, this import keeps the reference path live)
 import subprocess
 import threading
 import time
 import tomllib
 from pathlib import Path
+from typing import TextIO
 
 import typer
 
@@ -546,16 +549,82 @@ def _emit_port_in_use(port: int) -> None:
         )
 
 
+_UVICORN_SHUTDOWN_TIMEOUT = 15.0
+
+
+def _stop_uvicorn(proc: subprocess.Popen, *, process_group: bool) -> int:
+    if not process_group:
+        proc.terminate()
+        try:
+            proc.wait(timeout=_UVICORN_SHUTDOWN_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            error("Uvicorn did not shut down in time and was killed.")
+            return 1
+        return 0
+
+    deadline = time.monotonic() + _UVICORN_SHUTDOWN_TIMEOUT
+    forced = False
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGTERM)
+        while time.monotonic() < deadline:
+            proc.poll()
+            os.killpg(proc.pid, 0)
+            time.sleep(0.05)
+        os.killpg(proc.pid, signal.SIGKILL)
+        forced = True
+    proc.wait()
+    if forced:
+        error("Uvicorn did not shut down in time and was killed.")
+    return int(forced)
+
+
+def _run_uvicorn_child(
+    cmd: list[str], *, env: dict[str, str], stderr: TextIO
+) -> subprocess.CompletedProcess:
+    stopping = False
+
+    def request_stop(_signum, _frame) -> None:
+        nonlocal stopping
+        stopping = True
+
+    handlers = {}
+    process_group = os.name == "posix"
+    try:
+        if threading.current_thread() is threading.main_thread():
+            signals = [signal.SIGINT, signal.SIGTERM]
+            if process_group:
+                signals.append(signal.SIGHUP)
+            for signum in signals:
+                handlers[signum] = signal.signal(signum, request_stop)
+
+        # Keep uv and the reload worker in a group we can stop together.
+        proc = subprocess.Popen(cmd, env=env, stderr=stderr, start_new_session=process_group)
+        try:
+            while not stopping:
+                try:
+                    rc = proc.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    continue
+                if not stopping:
+                    return subprocess.CompletedProcess(cmd, rc)
+        except KeyboardInterrupt:
+            pass
+        rc = _stop_uvicorn(proc, process_group=process_group)
+        return subprocess.CompletedProcess(cmd, rc)
+    finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+
+
 def _run_uvicorn_with_bind_check(
     cmd: list[str], *, env: dict[str, str], port: int
 ) -> int:
     """Run the uvicorn subprocess; translate a bind failure into the friendly envelope (#876).
 
-    Uses ``subprocess.run`` as the syscall boundary so existing test
-    mocks (``patch("parbaked.cli.ops.subprocess.run", ...)``) — the
-    seam everywhere else in this module uses — keep working with no
-    churn. uvicorn's stderr is piped through a temp file that a
-    background thread tails in real time, so:
+    Uvicorn's stderr goes through a temp file that a background thread
+    tails in real time, so:
 
     1. **Live streaming** — the operator sees uvicorn's startup
        banner (``INFO: Uvicorn running on …``) as it's written, not
@@ -578,17 +647,14 @@ def _run_uvicorn_with_bind_check(
     window; this wrapper covers the residual microseconds-wide sliver
     between our ``bind()`` close and uvicorn's ``bind()`` open.
 
-    ``KeyboardInterrupt`` mirrors ``_run``'s contract — Ctrl-C is a
-    clean exit, RC=0, no traceback.
+    SIGINT, SIGTERM and POSIX SIGHUP stop the child before exiting.
     """
     import tempfile
 
     # Spool stderr to a temp file. The parent tails it in real time
     # via a daemon thread — this gives us live streaming AND the
     # ability to scan for bind-failure markers without losing the
-    # interactive UX. Using a file (rather than a Popen PIPE) keeps
-    # ``subprocess.run`` as the syscall boundary, which is what the
-    # existing test suite mocks; the file fd is just passed through.
+    # interactive UX.
     stderr_buf = tempfile.NamedTemporaryFile(  # noqa: SIM115
         mode="w+", suffix=".uvicorn-stderr", delete=False, encoding="utf-8"
     )
@@ -670,16 +736,7 @@ def _run_uvicorn_with_bind_check(
     tail_thread.start()
 
     try:
-        try:
-            result = subprocess.run(
-                cmd,
-                env=env,
-                check=False,
-                stderr=stderr_buf,
-            )
-            rc = result.returncode
-        except KeyboardInterrupt:
-            rc = 0
+        rc = _run_uvicorn_child(cmd, env=env, stderr=stderr_buf).returncode
     finally:
         # Stop the tail thread, drain remaining bytes, clean up.
         tail_stop.set()
@@ -1138,7 +1195,7 @@ def dev(
         port_file = _write_dev_port(port)
 
     try:
-        # #876 — wrap subprocess.run so a bind-failure at uvicorn boot
+        # #876 — wrap the subprocess so a bind-failure at uvicorn boot
         # (race winner of the close→bind window the pre-flight can't
         # fully eliminate) surfaces the same friendly envelope shape as
         # the pre-flight branch instead of dumping a raw ``[Errno 48]``

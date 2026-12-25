@@ -218,8 +218,9 @@ def test_dev_preflight_bind_check_catches_race_loser(
          patch(
              "parbaked.cli.ops.subprocess.run",
              side_effect=_capture_run(captured),
-         ):
+         ), patch("parbaked.cli.ops._run_uvicorn_child") as launch:
         result = runner.invoke(app, ["dev", "--port", "8765"])
+    launch.assert_not_called()
     assert result.exit_code == 1, result.output
     # Friendly envelope shape — same as the #315 pre-flight branch.
     assert "Port 8765 is already in use" in result.output
@@ -252,7 +253,7 @@ def test_dev_preflight_passes_when_bind_succeeds(
     with patch("parbaked.cli.ops.socket.socket", _FakeSocketFree), \
          patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
          patch(
-             "parbaked.cli.ops.subprocess.run",
+             "parbaked.cli.ops._run_uvicorn_child",
              side_effect=_capture_run(captured),
          ):
         result = runner.invoke(app, ["dev", "--port", "8765"])
@@ -296,8 +297,10 @@ def test_dev_preflight_existing_315_path_still_works(
 
     with patch("parbaked.cli.ops.socket.socket", _FakeSocketAlreadyListening), \
          patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_lsof_run):
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_lsof_run), \
+         patch("parbaked.cli.ops._run_uvicorn_child") as launch:
         result = runner.invoke(app, ["dev", "--port", "8765"])
+    launch.assert_not_called()
     assert result.exit_code == 1, result.output
     assert "Port 8765 is already in use" in result.output
     assert "4823" in result.output  # PID from lsof
@@ -377,6 +380,10 @@ def test_dev_bootflight_catches_uvicorn_bind_failure(
          patch(
              "parbaked.cli.ops.subprocess.run",
              side_effect=fake_uvicorn_run,
+         ), \
+         patch(
+             "parbaked.cli.ops._run_uvicorn_child",
+             side_effect=fake_uvicorn_run,
          ):
         result = runner.invoke(app, ["dev", "--port", "8765"])
     # RC normalised to 1 (the friendly-envelope contract), NOT uvicorn's
@@ -437,7 +444,8 @@ def test_dev_bootflight_catches_linux_errno_98(
 
     with patch("parbaked.cli.ops.socket.socket", _FakeSocketFree), \
          patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run), \
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=fake_run):
         result = runner.invoke(app, ["dev", "--port", "8765"])
     assert result.exit_code == 1, result.output
     assert "Port 8765 is already in use" in result.output
@@ -482,7 +490,7 @@ def test_dev_bootflight_passes_through_non_bind_uvicorn_errors(
 
     with patch("parbaked.cli.ops.socket.socket", _FakeSocketFree), \
          patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=fake_run):
         result = runner.invoke(app, ["dev", "--port", "8765"])
     # RC passes through (uvicorn's 1, not normalised — the
     # bind-failure-only normalisation must NOT apply here).
@@ -543,7 +551,7 @@ def test_concurrent_dev_invocations_loser_surfaces_envelope(
     with patch("parbaked.cli.ops.socket.socket", _FakeSocketFree), \
          patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
          patch(
-             "parbaked.cli.ops.subprocess.run",
+             "parbaked.cli.ops._run_uvicorn_child",
              side_effect=_capture_run(captured_a),
          ):
         result_a = CliRunner().invoke(app, ["dev", "--port", "8765"])
@@ -563,8 +571,9 @@ def test_concurrent_dev_invocations_loser_surfaces_envelope(
          patch(
              "parbaked.cli.ops.subprocess.run",
              side_effect=_capture_run(captured_b),
-         ):
+         ), patch("parbaked.cli.ops._run_uvicorn_child") as launch:
         result_b = CliRunner().invoke(app, ["dev", "--port", "8765"])
+    launch.assert_not_called()
     assert result_b.exit_code == 1, result_b.output
     # Friendly envelope: the loser's stderr/output carries the
     # parbaked message, NOT a Python traceback.
@@ -649,10 +658,12 @@ def test_kernel_bind_arbitration_against_real_socket(
         # arbitration here, not the FakeSocket mock. Only patch
         # ``subprocess.run`` (so uvicorn doesn't actually exec).
         with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-             patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+             patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run), \
+             patch("parbaked.cli.ops._run_uvicorn_child") as launch:
             result = CliRunner().invoke(
                 app, ["dev", "--port", str(held_port)]
             )
+        launch.assert_not_called()
 
         assert result.exit_code == 1, result.output
         assert f"Port {held_port} is already in use" in result.output, (
@@ -723,7 +734,8 @@ def test_dev_friendly_envelope_includes_kill_hint_when_lsof_finds_pid(
 
     with patch("parbaked.cli.ops.socket.socket", _FakeSocketFree), \
          patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run), \
+         patch("parbaked.cli.ops._run_uvicorn_child", side_effect=fake_run):
         result = runner.invoke(app, ["dev", "--port", "8765"])
     assert result.exit_code == 1
     assert "Port 8765 is already in use by Python (pid 9999)" in result.output
