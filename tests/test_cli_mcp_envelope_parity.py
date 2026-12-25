@@ -72,11 +72,13 @@ def _setup_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Par
 
 def _run_cli_json(tmp_path: Path, *args: str) -> tuple[dict, str]:
     cli_with_blocked_resend = """
+import sys
 from unittest.mock import patch
-from parbaked.cli.main import app
+from parbaked.cli.main import cli_entry
 
+sys.argv[0] = "parbaked"
 with patch("parbaked.email.resend.post_json", side_effect=SystemExit("unexpected Resend call")):
-    app()
+    cli_entry()
 """
     res = subprocess.run(
         [sys.executable, "-c", cli_with_blocked_resend, *args, "--json"],
