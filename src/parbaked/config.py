@@ -519,6 +519,11 @@ class ParbakedConfig(BaseSettings):
         return value
 
     def _render_security_txt(self) -> bytes | None:
+        if any(
+            value is None or (isinstance(value, str) and not value.strip())
+            for value in (self.security_txt_contact, self.security_txt_expires)
+        ):
+            return None
         fields = {
             "Contact": self.security_txt_contact,
             "Expires": self.security_txt_expires,
@@ -538,8 +543,7 @@ class ParbakedConfig(BaseSettings):
 
         contact = fields["Contact"]
         expires = fields["Expires"]
-        if not (contact and expires):
-            return None
+        assert contact is not None and expires is not None
         try:
             uri = _parse_security_txt_uri(contact)
             if uri.scheme == "mailto" and (uri.netloc or not (uri.path or uri.query)):
@@ -548,6 +552,8 @@ class ParbakedConfig(BaseSettings):
                 raise ValueError
         except ValueError:
             raise ValueError("security.txt Contact must be a valid URI with a scheme") from None
+        if uri.scheme == "http":
+            raise ValueError("security.txt Contact web URIs must use HTTPS")
         try:
             if not _SECURITY_TXT_EXPIRES_RE.fullmatch(expires):
                 raise ValueError

@@ -5,13 +5,16 @@ from __future__ import annotations
 import os
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from fastapi.staticfiles import StaticFiles
 from fastapi.testclient import TestClient
 
 from parbaked import ParbakedConfig, runtime
 from parbaked.config import FrontendConfig
 from parbaked.email import ConsoleEmail
+from parbaked.mcp import server as mcp
 
 SECURITY_TXT_PATH = "/.well-known/security.txt"
 CONTACT = "mailto:security@example.com"
@@ -41,7 +44,10 @@ def _client(tmp_path: Path, config: ParbakedConfig | None = None) -> TestClient:
     return TestClient(app)
 
 
-@pytest.mark.parametrize(("contact", "expires"), [(None, None), (CONTACT, None), (" ", EXPIRES)])
+@pytest.mark.parametrize(
+    ("contact", "expires"),
+    [(None, None), (CONTACT, None), (" ", EXPIRES), ("malformed\ncontact", None)],
+)
 def test_security_txt_defaults_off(
     tmp_path: Path, contact: str | None, expires: str | None
 ) -> None:
@@ -80,7 +86,7 @@ def test_security_txt_serves_only_app_settings_on_get_and_head(
 
 @pytest.mark.parametrize("suffix", ["\nPolicy: https://example.com/policy", "\n\n"])
 def test_security_txt_rejects_multiline_field_values(tmp_path: Path, suffix: str) -> None:
-    config = ParbakedConfig(security_txt_contact=CONTACT + suffix)
+    config = ParbakedConfig(security_txt_contact=CONTACT + suffix, security_txt_expires=EXPIRES)
     with pytest.raises(ValueError, match="security.txt field values must be on one line"):
         _client(tmp_path, config)
 
@@ -91,6 +97,14 @@ def test_security_txt_rejects_multiline_field_values(tmp_path: Path, suffix: str
 def test_security_txt_rejects_invalid_contact(tmp_path: Path, contact: str) -> None:
     config = ParbakedConfig(security_txt_contact=contact, security_txt_expires=EXPIRES)
     with pytest.raises(ValueError, match="Contact must be a valid URI with a scheme"):
+        _client(tmp_path, config)
+
+
+def test_security_txt_rejects_http_contact(tmp_path: Path) -> None:
+    config = ParbakedConfig(
+        security_txt_contact="http://example.com/contact", security_txt_expires=EXPIRES
+    )
+    with pytest.raises(ValueError, match="Contact web URIs must use HTTPS"):
         _client(tmp_path, config)
 
 
@@ -191,6 +205,30 @@ def test_startup_with_frontend_file_ignores_invalid_fallback(tmp_path: Path) -> 
         assert response.text == content
 
 
+@pytest.mark.parametrize("opted_in", [False, True])
+def test_frontend_permission_error_remains_unauthorized(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, opted_in: bool
+) -> None:
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "index.html").write_text("<h1>Home</h1>", encoding="utf-8")
+    original_lookup = StaticFiles.lookup_path
+
+    def lookup_path(static: StaticFiles, path: str):
+        if Path(path).as_posix() == SECURITY_TXT_PATH.lstrip("/"):
+            raise PermissionError(path)
+        return original_lookup(static, path)
+
+    monkeypatch.setattr(StaticFiles, "lookup_path", lookup_path)
+    config = ParbakedConfig(
+        frontend=FrontendConfig(source_dir="web"),
+        security_txt_contact=CONTACT if opted_in else None,
+        security_txt_expires=EXPIRES if opted_in else None,
+    )
+    with _client(tmp_path, config) as client:
+        assert client.get(SECURITY_TXT_PATH).status_code == 401
+
+
 def test_frontend_directory_cannot_override_configured_fallback(tmp_path: Path) -> None:
     web = tmp_path / "web"
     directory = web / ".well-known" / "security.txt"
@@ -228,3 +266,45 @@ def test_consumer_route_takes_precedence_without_startup_collision(
         assert response.status_code == 200
         assert response.json() == {"owner": "consumer"}
         assert client.head(SECURITY_TXT_PATH).status_code == 405
+
+
+@pytest.mark.parametrize("owner", [None, "route", "frontend"])
+def test_mcp_dev_checks_active_disclosure_before_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner: str | None
+) -> None:
+    toml = f'security_txt_contact = "{CONTACT}"\nsecurity_txt_expires = "tomorrow"\n'
+    if owner == "route":
+        routes = tmp_path / "routes"
+        routes.mkdir()
+        (routes / "index.py").write_text(
+            "from fastapi import APIRouter\n"
+            "router = APIRouter()\n"
+            f"router.add_api_route({SECURITY_TXT_PATH!r}, lambda: 'app disclosure')\n",
+            encoding="utf-8",
+        )
+    elif owner == "frontend":
+        web = tmp_path / "web"
+        (web / ".well-known").mkdir(parents=True)
+        (web / "index.html").write_text("<h1>Home</h1>", encoding="utf-8")
+        (web / ".well-known" / "security.txt").write_text("App disclosure", encoding="utf-8")
+        toml += '[frontend]\nsource_dir = "web"\n'
+    (tmp_path / "parbaked.toml").write_text(toml, encoding="utf-8")
+
+    launches = []
+
+    def popen(*args, **kwargs):
+        launches.append(args)
+        kwargs["stdout"].close()
+        return SimpleNamespace(pid=123)
+
+    monkeypatch.setattr(mcp, "_port_bindable", lambda _port: True)
+    monkeypatch.setattr(mcp, "_port_in_use", lambda _port: False)
+    monkeypatch.setattr(mcp.subprocess, "Popen", popen)
+    result = mcp.tool_dev()
+    if owner is None:
+        assert result["ok"] is False
+        assert "Expires must be an RFC 3339 timestamp with timezone" in result["error"]
+        assert not launches
+    else:
+        assert result["ok"] is True, result
+        assert len(launches) == 1

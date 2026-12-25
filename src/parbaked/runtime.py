@@ -61,6 +61,7 @@ from parbaked._path_utils import ensure_project_root_importable
 from parbaked._reserved_paths import is_reserved_path  # noqa: F401
 from parbaked.app import Parbaked
 from parbaked.config import ParbakedConfig
+from parbaked.exceptions import ParbakedConfigError
 
 if TYPE_CHECKING:
     from parbaked.auth.models import User
@@ -1256,34 +1257,67 @@ def _autoload_consumer_hooks(project_root: Path) -> dict[str, Any]:
     return discovered
 
 
+_SECURITY_TXT_PATH = "/.well-known/security.txt"
+
+
+def _has_security_txt_route(app: FastAPI) -> bool:
+    return any(getattr(route, "path", None) == _SECURITY_TXT_PATH for route in app.routes)
+
+
+def _lookup_security_txt_file(frontend: StaticFiles | None) -> tuple[str, stat_result] | None:
+    if frontend is None:
+        return None
+    full_path, result = frontend.lookup_path(_SECURITY_TXT_PATH.lstrip("/"))
+    if result is not None and stat.S_ISREG(result.st_mode):
+        return full_path, result
+    return None
+
+
+def _validate_security_txt_preflight(config: ParbakedConfig) -> None:
+    try:
+        config._render_security_txt()
+    except ValueError as exc:
+        app = FastAPI()
+        project_root = Path.cwd()
+        added = ensure_project_root_importable(project_root)
+        try:
+            _discover_routes(app, Path(config.routes_dir))
+        except RuntimeError as route_error:
+            raise ParbakedConfigError(str(route_error)) from route_error
+        finally:
+            if added:
+                sys.path.remove(str(project_root.resolve()))
+        if _has_security_txt_route(app):
+            return
+        if _lookup_security_txt_file(_build_frontend(config)) is not None:
+            return
+        raise ParbakedConfigError(str(exc)) from exc
+
+
 def _mount_security_txt(app: FastAPI, config: ParbakedConfig, frontend: StaticFiles | None) -> None:
     """Serve the app's disclosure settings only as a fallback."""
-    path = "/.well-known/security.txt"
-    if any(getattr(route, "path", None) == path for route in app.routes):
+    if _has_security_txt_route(app):
         return
-
-    def lookup_static_file() -> tuple[str, stat_result] | None:
-        if frontend is None:
-            return None
-        full_path, result = frontend.lookup_path(path.lstrip("/"))
-        if result is not None and stat.S_ISREG(result.st_mode):
-            return full_path, result
-        return None
 
     try:
         body = config._render_security_txt()
     except ValueError:
-        if lookup_static_file() is not None:
+        if _lookup_security_txt_file(frontend) is not None:
             return
         raise
     if body is None:
         return
 
-    @app.api_route(path, methods=["GET", "HEAD"], include_in_schema=False)
+    @app.api_route(_SECURITY_TXT_PATH, methods=["GET", "HEAD"], include_in_schema=False)
     @app.state.limiter.exempt
     async def security_txt(request: Request) -> Response:
-        if frontend is not None and (found := await run_in_threadpool(lookup_static_file)):
-            return frontend.file_response(*found, request.scope)
+        if frontend is not None:
+            try:
+                found = await run_in_threadpool(_lookup_security_txt_file, frontend)
+            except PermissionError as exc:
+                raise StarletteHTTPException(status_code=401) from exc
+            if found is not None:
+                return frontend.file_response(*found, request.scope)
         return PlainTextResponse(
             b"" if request.method == "HEAD" else body,
             headers={"Content-Length": str(len(body))},
