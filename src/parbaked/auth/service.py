@@ -24,15 +24,17 @@ import hmac
 import logging
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import bcrypt
 import jwt
-from sqlalchemy import update
+from sqlalchemy import DateTime, String, case, cast, literal, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import Session, select
 
+from parbaked._time import as_utc
 from parbaked.auth.jwt import create_jwt
 from parbaked.auth.models import InviteLink, User, UserStatus
 from parbaked.auth.passwords import (
@@ -92,6 +94,16 @@ _BCRYPT_MAX_BYTES = 72
 @functools.cache
 def _dummy_password_hash() -> str:
     return bcrypt.hashpw(b"x", bcrypt.gensalt()).decode()
+
+
+def _password_generation(user: User) -> int:
+    return int(as_utc(user.password_changed_at).timestamp())
+
+
+def revoke_user_sessions(user: User) -> None:
+    now = datetime.now(UTC)
+    user.revoked_at = now
+    user.password_changed_at = max(now, datetime.fromtimestamp(_password_generation(user) + 1, UTC))
 
 
 def _password_too_long_for_bcrypt(password: str) -> bool:
@@ -606,10 +618,11 @@ def redeem_invite_signup(
         password_hash=hash_password(password),
         status=UserStatus.active,
         created_at=now,
+        password_changed_at=now,
         approved_at=now,
         email_verified_at=now,
     )
-    access_token = create_jwt(user.id, config)
+    access_token = create_jwt(user.id, config, pwd_iat=_password_generation(user))
     claimed = session.exec(
         update(InviteLink)
         .where(
@@ -712,7 +725,7 @@ def verify_magic_link(
     if consumed.rowcount != 1:
         session.rollback()
         raise InvalidMagicLinkToken("Invalid or expired sign-in link.")
-    access_token = create_jwt(user_id, config)
+    access_token = create_jwt(user_id, config, pwd_iat=_password_generation(user))
     session.commit()
     log_event("login.success", user_id=str(user_id), email=user.email, ip=ip)
     return access_token
@@ -845,6 +858,9 @@ def authenticate_user(
     *,
     session: Session,
     config: ParbakedConfig,
+    email_transport: EmailTransport | None = None,
+    templates: Templates | None = None,
+    dispatch: Callable[[Callable[[], None]], None] | None = None,
     ip: str | None = None,
 ) -> tuple[AuthenticateOutcome, User | None, str | None]:
     """Authenticate an email + password.
@@ -857,10 +873,6 @@ def authenticate_user(
     (since the row may not exist) and populated for the post-credential
     branches (``not_verified``, ``not_active``).
 
-    The hooks/email/templates dependencies aren't taken because login
-    has no side-effects beyond the audit log and the JWT mint — a
-    successful login doesn't email anyone or fire a hook.
-
     Pre-#425 this function raised :class:`fastapi.HTTPException` (401
     for invalid_credentials, 403 for not_verified / not_active). The
     outcome enum carries the same information without forcing CLI /
@@ -871,14 +883,23 @@ def authenticate_user(
     # Lookup is case-insensitive — emails are stored lower-cased at
     # signup (#164) so "Foo@X.com" and "foo@x.com" resolve to the same
     # account.
-    user = session.exec(select(User).where(User.email == email.lower())).first()
+    lock_text = cast(User.locked_until, String)
+    account = session.exec(
+        select(User, lock_text.label("stored_lock")).where(User.email == email.lower())
+    ).first()
+    user, stored_lock = account if account is not None else (None, None)
     # Same response for "no user" and "wrong password" to avoid
     # enumeration. When the email is unknown we still run bcrypt against
     # a fixed dummy hash so the response time matches the wrong-password
     # path — otherwise a timing side channel reveals which emails are
     # registered (#133).
-    if user is None:
-        verify_password(password, _dummy_password_hash())  # constant-time burn
+    now = datetime.now(UTC)
+    password_ok = verify_password(
+        password, user.password_hash if user is not None else _dummy_password_hash()
+    )
+    locked = user is not None and user.locked_until is not None and as_utc(user.locked_until) > now
+
+    def invalid_credentials() -> tuple[AuthenticateOutcome, None, None]:
         log_event(
             "login.fail",
             email=email,
@@ -887,15 +908,53 @@ def authenticate_user(
             extra={"reason": "invalid_credentials"},
         )
         return AuthenticateOutcome.invalid_credentials, None, None
-    if not verify_password(password, user.password_hash):
-        log_event(
-            "login.fail",
-            email=email,
-            ip=ip,
-            success=False,
-            extra={"reason": "invalid_credentials"},
+
+    if user is None or locked:
+        return invalid_credentials()
+
+    eligible = (
+        update(User)
+        .where(
+            User.id == user.id,
+            User.password_hash == user.password_hash,
+            # Expiry is checked above; here only check that the stored lock did not change.
+            lock_text.is_not_distinct_from(stored_lock),
         )
-        return AuthenticateOutcome.invalid_credentials, None, None
+        .execution_options(synchronize_session=False)
+    )
+    if not password_ok:
+        attempts = User.failed_login_attempts + 1
+        threshold = config.login_failure_threshold
+        locked_until = None
+        if threshold > 0:
+            deadline = now + timedelta(minutes=config.login_lockout_duration_minutes)
+            locked_until = case((attempts >= threshold, literal(deadline, type_=DateTime())))
+        failed = session.exec(
+            eligible.values(failed_login_attempts=attempts, locked_until=locked_until)
+        )
+        locked_now = (
+            threshold > 0
+            and failed.rowcount == 1
+            and session.exec(select(User.failed_login_attempts).where(User.id == user.id)).one()
+            >= threshold
+        )
+        session.commit()
+        if (
+            locked_now
+            and user.email_verified_at is not None
+            and config.email_enabled
+            and email_transport is not None
+        ):
+            message = (templates or Templates()).account_locked(user, config)
+
+            def send_notice() -> None:
+                safe_send(email_transport, message)
+
+            if dispatch is None:
+                send_notice()
+            else:
+                dispatch(send_notice)
+        return invalid_credentials()
     # Account-state branches below run only on a correct-password request,
     # which means the caller already proved they own the account — so
     # surfacing "unverified" vs "not active" doesn't help an enumerator.
@@ -937,7 +996,18 @@ def authenticate_user(
         )
         return AuthenticateOutcome.not_active, user, None
 
-    token = create_jwt(user.id, config)
+    generation = _password_generation(user)
+    cleared = session.exec(
+        eligible.where(User.status == UserStatus.active).values(
+            failed_login_attempts=0, locked_until=None
+        )
+    )
+    if cleared.rowcount != 1:
+        session.rollback()
+        return invalid_credentials()
+    token = create_jwt(user.id, config, pwd_iat=generation)
+    session.commit()
+    session.refresh(user)
     log_event("login.success", user_id=str(user.id), email=user.email, ip=ip)
     return AuthenticateOutcome.success, user, token
 
@@ -1041,10 +1111,14 @@ def complete_password_reset(
 
     user.password_hash = hash_password(password)
     user.magic_link_nonce = ""
+    user.failed_login_attempts = 0
+    user.locked_until = None
+    flag_modified(user, "failed_login_attempts")
+    flag_modified(user, "locked_until")
     # Forgot-password is the canonical "I think my account is compromised"
     # signal. Revoke every existing session at the same time we rotate
     # the password (#37) so the attacker holding a stolen JWT is kicked.
-    user.revoked_at = datetime.now(UTC)
+    revoke_user_sessions(user)
     session.add(user)
     session.commit()
     # Rotating the hash invalidates this token and any other outstanding

@@ -117,13 +117,14 @@ def test_same_second_post_reset_login_jwt_is_accepted_and_pre_reset_is_revoked(
     r_me_before = client.get("/auth/me", headers={"Authorization": f"Bearer {pre_reset_token}"})
     assert r_me_before.status_code == 401, r_me_before.text
 
-    # Post-reset JWT is accepted (200) and keeps the exact {sub, iat, exp, iss} claim set
+    # The post-reset JWT is accepted (200) with a newer password generation.
     r_me_after = client.get("/auth/me", headers={"Authorization": f"Bearer {post_reset_token}"})
     assert r_me_after.status_code == 200, r_me_after.text
     assert r_me_after.json()["email"] == "resetuser@example.com"
     claims = decode_jwt(post_reset_token, pb.config)
-    assert set(claims.keys()) == {"sub", "iat", "exp", "iss"}
+    assert set(claims.keys()) == {"sub", "iat", "exp", "iss", "pwd_iat"}
     assert claims["iat"] == issued_after.timestamp()
+    assert claims["pwd_iat"] > decode_jwt(pre_reset_token, pb.config)["pwd_iat"]
 
     monkeypatch.setattr(jwt.api_jwt, "datetime", ControlledDatetime)
     headers = {"Authorization": f"Bearer {post_reset_token}"}

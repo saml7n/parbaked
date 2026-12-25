@@ -91,7 +91,7 @@ class _StrictTomlConfigSettingsSource(TomlConfigSettingsSource):
         traceback either.
         """
         try:
-            return super()._read_file(file_path)
+            data = super()._read_file(file_path)
         except tomllib.TOMLDecodeError as exc:
             from parbaked.exceptions import ParbakedConfigError
 
@@ -110,6 +110,21 @@ class _StrictTomlConfigSettingsSource(TomlConfigSettingsSource):
                 "would let boot succeed with default config and silently "
                 "miss your app_name, ratelimits, and [frontend] block."
             ) from exc
+
+        if "auth" in data:
+            auth = data.pop("auth")
+            if not isinstance(auth, dict) or auth.keys() - {
+                "login_failure_threshold",
+                "login_lockout_duration_minutes",
+            }:
+                from parbaked.exceptions import ParbakedConfigError
+
+                raise ParbakedConfigError(
+                    "parbaked.toml [auth] accepts login_failure_threshold and "
+                    "login_lockout_duration_minutes."
+                )
+            data.update(auth)
+        return data
 
     @staticmethod
     def _reject_unknown_keys(settings_cls: type[BaseSettings], data: dict[str, Any] | None) -> None:
@@ -557,6 +572,8 @@ class ParbakedConfig(BaseSettings):
     )
     magic_link_expiry_minutes: int = Field(default=15, ge=1, le=1440)
     invite_token_expiry_hours: int = Field(default=168, ge=1, le=720)
+    login_failure_threshold: int = Field(default=5, ge=0, description="0 disables new lockouts.")
+    login_lockout_duration_minutes: int = Field(default=15, ge=1, le=525_600)
     email_subject_magic_link: str | None = Field(
         default=None, description="Override the magic-link login email subject."
     )

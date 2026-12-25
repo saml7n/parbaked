@@ -452,6 +452,27 @@ def render_user_rejected(user: User, config: ParbakedConfig) -> EmailMessage:
     return EmailMessage(to=user.email, subject=subject, body=body, html=html)
 
 
+def render_account_locked(user: User, config: ParbakedConfig) -> EmailMessage:
+    notice = (
+        f"Your account was locked for {config.login_lockout_duration_minutes} minutes "
+        "after repeated failed sign-in attempts. You can try signing in again when "
+        "the lock expires. If you didn't make these attempts, consider resetting "
+        "your password."
+    )
+    subject = f"Your {config.app_name} account was locked"
+    return EmailMessage(
+        to=user.email,
+        subject=subject,
+        body=f"Hi {user.name},\n\n{notice}\n",
+        html=_shell(
+            title=escape(subject),
+            heading="Account locked",
+            app_name=escape(config.app_name),
+            content=f"<p>Hi {escape(user.name)},</p><p>{escape(notice)}</p>",
+        ),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Templates bundle — override individual renderers if you want custom copy
 # ---------------------------------------------------------------------------
@@ -485,4 +506,7 @@ class Templates:
     )
     magic_link: Callable[[User, str, ParbakedConfig], EmailMessage] = field(
         default=render_magic_link_email
+    )
+    account_locked: Callable[[User, ParbakedConfig], EmailMessage] = field(
+        default=render_account_locked
     )

@@ -962,6 +962,8 @@ _ENV_FIELD_METADATA: dict[str, _EnvFieldMeta] = {
     # #925: NOT a secret — duration knob. Was substring-matched as "password".
     "password_reset_expiry_hours": _EnvFieldMeta("scalar"),
     "magic_link_login_enabled": _EnvFieldMeta("scalar"),
+    "login_failure_threshold": _EnvFieldMeta("scalar"),
+    "login_lockout_duration_minutes": _EnvFieldMeta("scalar"),
     "magic_link_expiry_minutes": _EnvFieldMeta("scalar"),
     "invite_token_expiry_hours": _EnvFieldMeta("scalar"),
     # ---- Admin ----------------------------------------------------------

@@ -66,9 +66,7 @@ def test_signup_with_duplicate_email_returns_same_shape_as_fresh_signup(
     caplog.set_level(logging.INFO, logger="parbaked.audit")
 
     first = _signup(client)
-    pre_duplicate_records = [
-        rec.event for rec in caplog.records if rec.name == "parbaked.audit"
-    ]
+    pre_duplicate_records = [rec.event for rec in caplog.records if rec.name == "parbaked.audit"]
     assert pre_duplicate_records == ["signup"], (
         f"unexpected baseline audit state: {pre_duplicate_records}"
     )
@@ -92,6 +90,7 @@ def test_signup_with_duplicate_email_returns_same_shape_as_fresh_signup(
     # was reversed: the response leaked the persistent row id to an
     # attacker probing ``/auth/signup`` with known addresses.
     import uuid as _uuid
+
     _uuid.UUID(body["user_id"])  # parses as a UUID
     assert body["user_id"] != first["user_id"], (
         "duplicate-signup must NOT echo the existing row's id (#636)"
@@ -122,18 +121,14 @@ def test_signup_with_duplicate_email_returns_same_shape_as_fresh_signup(
         if rec.name == "parbaked.audit"
     ]
     signup_count = sum(1 for ev, _ in post_records if ev == "signup")
-    assert signup_count == 1, (
-        f"duplicate signup emitted a second 'signup' event: {post_records}"
-    )
-    new_events = post_records[len(pre_duplicate_records):]
+    assert signup_count == 1, f"duplicate signup emitted a second 'signup' event: {post_records}"
+    new_events = post_records[len(pre_duplicate_records) :]
     assert new_events == [
         ("signup.duplicate_suppressed", "pre_check_pending_resend"),
     ], f"unexpected audit events from duplicate branch: {new_events}"
 
 
-def test_signup_duplicate_against_pending_user_resends_verify_email(
-    client, email_buffer
-) -> None:
+def test_signup_duplicate_against_pending_user_resends_verify_email(client, email_buffer) -> None:
     """#314: a duplicate signup against a still-pending + unverified user
     re-mints + re-sends the verify link, fixing the "forgot I signed up,
     retry, see 'Check your inbox' with no email" wart.
@@ -238,9 +233,7 @@ def test_signup_duplicate_against_rejected_user_does_not_resend_verify(
 
     _signup(client, email="rejected@example.com", name="Rejected")
     with Session(engine) as s:
-        u = s.exec(
-            select(User).where(User.email == "rejected@example.com")
-        ).first()
+        u = s.exec(select(User).where(User.email == "rejected@example.com")).first()
         u.status = UserStatus.rejected
         s.add(u)
         s.commit()
@@ -299,9 +292,7 @@ def test_signup_duplicate_against_verified_pending_user_does_not_resend(
     )
 
 
-def test_signup_duplicate_resend_uses_background_tasks(
-    client, monkeypatch
-) -> None:
+def test_signup_duplicate_resend_uses_background_tasks(client, monkeypatch) -> None:
     """#314 + #179: the duplicate-pending resend must ride the SAME
     BackgroundTasks queue as the fresh-signup verify dispatch. A
     synchronous Resend call on the duplicate hot path would push its
@@ -381,11 +372,11 @@ def test_signup_duplicate_resend_response_byte_identical_to_fresh(client) -> Non
     assert fresh_body["status"] == dup_body["status"]
     assert fresh_body["email_sent"] == dup_body["email_sent"]
     import uuid as _uuid
+
     _uuid.UUID(fresh_body["user_id"])
     _uuid.UUID(dup_body["user_id"])
     assert dup_body["user_id"] != fresh_body["user_id"], (
-        "duplicate-signup must mint a fresh uuid4() (#636), not echo "
-        "the existing row's id."
+        "duplicate-signup must mint a fresh uuid4() (#636), not echo the existing row's id."
     )
 
 
@@ -406,15 +397,11 @@ def test_signup_with_duplicate_email_always_returns_pending_status(client, engin
     _signup(client, email="rejected-user@example.com", name="Rejected")
 
     with Session(engine) as s:
-        active = s.exec(
-            select(User).where(User.email == "active-user@example.com")
-        ).first()
+        active = s.exec(select(User).where(User.email == "active-user@example.com")).first()
         active.email_verified_at = datetime.now(UTC)
         active.status = UserStatus.active
         s.add(active)
-        rejected = s.exec(
-            select(User).where(User.email == "rejected-user@example.com")
-        ).first()
+        rejected = s.exec(select(User).where(User.email == "rejected-user@example.com")).first()
         rejected.status = UserStatus.rejected
         s.add(rejected)
         s.commit()
@@ -427,14 +414,10 @@ def test_signup_with_duplicate_email_always_returns_pending_status(client, engin
             json={"email": email, "name": "X", "password": "correcthorsebatterystaple"},
         )
         assert r.status_code == 201, r.text
-        assert r.json()["status"] == "pending", (
-            f"signup against {email} leaked status: {r.json()}"
-        )
+        assert r.json()["status"] == "pending", f"signup against {email} leaked status: {r.json()}"
 
 
-def test_signup_duplicate_branch_burns_bcrypt_to_equalize_timing(
-    client, monkeypatch
-) -> None:
+def test_signup_duplicate_branch_burns_bcrypt_to_equalize_timing(client, monkeypatch) -> None:
     """#179 (Devin BUG #2): the fresh-signup path spends ~100ms in bcrypt
     (``hash_password``); the duplicate-email path must spend the same so an
     attacker can't enumerate registered emails by measuring response time.
@@ -487,6 +470,7 @@ def test_signup_rejects_case_variant_of_existing_email(client) -> None:
     # a fresh uuid4(), NOT the existing row id. Pin the no-leak shape:
     # parses as UUID, disagrees with the first response.
     import uuid as _uuid
+
     _uuid.UUID(body["user_id"])
     assert body["user_id"] != first["user_id"], (
         "case-variant duplicate-signup must NOT echo the existing row's id (#636)"
@@ -494,9 +478,7 @@ def test_signup_rejects_case_variant_of_existing_email(client) -> None:
     assert body["email_sent"] is True
 
 
-def test_signup_concurrent_duplicate_returns_no_enumeration_response(
-    client, monkeypatch
-) -> None:
+def test_signup_concurrent_duplicate_returns_no_enumeration_response(client, monkeypatch) -> None:
     """#179 + #189: an IntegrityError at INSERT time (two concurrent
     signups with the same email both pass the pre-check) converts to the
     same no-enumeration 201 + SignupResponse the pre-check path returns —
@@ -522,9 +504,7 @@ def test_signup_concurrent_duplicate_returns_no_enumeration_response(
         # that, restore so the rollback path's own session work succeeds.
         if raised["count"] == 0:
             raised["count"] += 1
-            raise IntegrityError(
-                "INSERT", {}, Exception("UNIQUE constraint failed: users.email")
-            )
+            raise IntegrityError("INSERT", {}, Exception("UNIQUE constraint failed: users.email"))
         return original_commit(self)
 
     monkeypatch.setattr(_SqlmodelSession, "commit", fake_commit)
@@ -547,6 +527,7 @@ def test_signup_concurrent_duplicate_returns_no_enumeration_response(
     # winner's persistent id (#636, same defense-in-depth as the
     # pre-check duplicate branch).
     import uuid as _uuid
+
     _uuid.UUID(body["user_id"])
     assert body["user_id"] != winner["user_id"], (
         "race-loser duplicate-signup must NOT echo the winner's row id (#636)"
@@ -921,9 +902,7 @@ def test_approve_link_is_one_shot_after_first_click(client, email_buffer) -> Non
     assert "alice@example.com" not in second.text
 
 
-def test_approve_reject_error_branches_return_byte_identical_body(
-    client, email_buffer
-) -> None:
+def test_approve_reject_error_branches_return_byte_identical_body(client, email_buffer) -> None:
     """#665 (same family as #653): collapse every error branch of
     ``/auth/approve`` and ``/auth/reject`` to the SAME response body so
     an attacker can't enumerate user-existence ("User not found") or
@@ -944,8 +923,8 @@ def test_approve_reject_error_branches_return_byte_identical_body(
     reject_url = _extract_link(email_buffer, "reject")
     # Burn the nonce by approving.
     assert client.get(approve_url).status_code == 200
-    burned_peer_reject = client.get(reject_url)        # peer link
-    burned_same_approve = client.get(approve_url)      # same-link replay
+    burned_peer_reject = client.get(reject_url)  # peer link
+    burned_same_approve = client.get(approve_url)  # same-link replay
 
     bodies = [
         invalid_approve,
@@ -959,9 +938,7 @@ def test_approve_reject_error_branches_return_byte_identical_body(
     # re-open the enumeration channel #665 closes.
     first = bodies[0].text
     for r in bodies[1:]:
-        assert r.text == first, (
-            "approve/reject error body diverged — enumeration channel #665"
-        )
+        assert r.text == first, "approve/reject error body diverged — enumeration channel #665"
     # Sanity: the user's email must NOT appear in ANY error body.
     for r in bodies:
         assert "alice@example.com" not in r.text
@@ -979,9 +956,7 @@ def test_approve_reject_error_body_matches_spec(client) -> None:
     assert "Decision link has already been used or is invalid." in r.text
 
 
-def test_approve_first_click_success_page_still_reveals_identity(
-    client, email_buffer
-) -> None:
+def test_approve_first_click_success_page_still_reveals_identity(client, email_buffer) -> None:
     """The legit first-click success page MUST remain differentiated —
     it's the admin's own browser viewing their own success. Pin the
     contract so a future opacity-tightening pass doesn't also flatten
@@ -997,9 +972,7 @@ def test_approve_first_click_success_page_still_reveals_identity(
     assert "alice@example.com" in r.text
 
 
-def test_reject_first_click_success_page_still_reveals_identity(
-    client, email_buffer
-) -> None:
+def test_reject_first_click_success_page_still_reveals_identity(client, email_buffer) -> None:
     """Mirror of the approve-success contract."""
     _signup_and_verify(client, email_buffer)
     reject_url = _extract_link(email_buffer, "reject")
@@ -1030,11 +1003,9 @@ def test_me_returns_user_for_valid_jwt(client, email_buffer) -> None:
     assert r.json()["email"] == "alice@example.com"
 
 
-def test_login_jwt_omits_email_and_name_yet_me_still_resolves_them(
-    client, email_buffer
-) -> None:
+def test_login_jwt_omits_email_and_name_yet_me_still_resolves_them(client, email_buffer) -> None:
     """End-to-end pin for #198/#537: the login JWT carries ONLY the documented
-    claim set (``sub``, ``iat``, ``exp``, ``iss``) — no ``email`` or ``name`` —
+    claim set (``sub``, ``iat``, ``exp``, ``iss``, ``pwd_iat``) — no ``email`` or ``name`` —
     yet ``GET /auth/me`` still returns the user's email and name, proving
     the user-lookup path works without the JWT smuggling PII."""
     import jwt as jwt_lib
@@ -1050,7 +1021,7 @@ def test_login_jwt_omits_email_and_name_yet_me_still_resolves_them(
     # Decode without verification — we just want to inspect what a third
     # party would see if they peeked at the bearer token.
     payload = jwt_lib.decode(token, options={"verify_signature": False})
-    assert set(payload.keys()) == {"sub", "iat", "exp", "iss"}, (
+    assert set(payload.keys()) == {"sub", "iat", "exp", "iss", "pwd_iat"}, (
         f"login JWT claim set drifted: {sorted(payload.keys())}"
     )
     assert "email" not in payload

@@ -99,16 +99,18 @@ def _bring_up_parbaked(tmp_path: Path) -> ParbakedConfig:
     )
     engine = create_engine(pb.config.database_url)
     with Session(engine) as session:
-        session.add(User(
-            id=uuid4(),
-            email="alice@example.com",
-            name="Alice",
-            password_hash="$2b$12$" + "x" * 53,
-            status=UserStatus.pending,
-            email_verified_at=None,
-            approved_at=None,
-            revoked_at=None,
-        ))
+        session.add(
+            User(
+                id=uuid4(),
+                email="alice@example.com",
+                name="Alice",
+                password_hash="$2b$12$" + "x" * 53,
+                status=UserStatus.pending,
+                email_verified_at=None,
+                approved_at=None,
+                revoked_at=None,
+            )
+        )
         session.commit()
     return pb.config
 
@@ -128,17 +130,13 @@ def _scaffold_consumer_project(tmp_path: Path) -> None:
     (tmp_path / "parbaked.toml").write_text("# test scaffold\n")
 
     (tmp_path / "hooks.py").write_text(
-        "# consumer hooks scaffold — #812 fixture\n"
-        "def on_signup(user):\n"
-        "    pass\n"
+        "# consumer hooks scaffold — #812 fixture\ndef on_signup(user):\n    pass\n"
     )
     (tmp_path / "models.py").write_text(
         "# consumer models scaffold — #812 fixture\n"
         "# (intentionally no SQLModel decls so we don't pollute metadata)\n"
     )
-    (tmp_path / "pyproject.toml").write_text(
-        '[project]\nname = "myapp"\nversion = "0.1.0"\n'
-    )
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "myapp"\nversion = "0.1.0"\n')
     routes = tmp_path / "routes"
     routes.mkdir()
     (routes / "__init__.py").write_text("")
@@ -153,6 +151,7 @@ def _scaffold_consumer_project(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------- #811
+
 
 def test_csv_round_trip_byte_identical_for_empty_datetime(tmp_path: Path) -> None:
     """The #811 byte-identical round-trip: eject the project, read the
@@ -183,8 +182,12 @@ def test_csv_round_trip_byte_identical_for_empty_datetime(tmp_path: Path) -> Non
     rebuilt = [header]
     for row in rows[1:]:
         rebuilt_row = []
-        for cell in row:
+        for column, cell in zip(header, row, strict=True):
             decoded = _deserialize_cell(cell)
+            # The CSV reader yields strings; restore the new integer column
+            # as a typed import would before writing with QUOTE_NONNUMERIC.
+            if column == "failed_login_attempts":
+                decoded = int(decoded)
             rebuilt_row.append(_serialize_cell(decoded))
         rebuilt.append(rebuilt_row)
 
@@ -198,7 +201,7 @@ def test_csv_round_trip_byte_identical_for_empty_datetime(tmp_path: Path) -> Non
 
     assert csv_bytes_before == csv_bytes_after, (
         "CSV round-trip is not byte-identical for empty-datetime rows. "
-        "Pre-#811 the unset datetime cell wrote as \"\" and re-emitted as \\N "
+        'Pre-#811 the unset datetime cell wrote as "" and re-emitted as \\N '
         "(or vice versa); this test pins the contract that the marker "
         "survives a full read/write cycle unchanged."
     )
@@ -231,6 +234,7 @@ def test_csv_empty_datetime_decodes_to_python_none(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------- #812
+
 
 def test_eject_copies_consumer_hooks_py(tmp_path: Path) -> None:
     """``hooks.py`` at the project root must land in the export
@@ -329,6 +333,7 @@ def test_eject_skips_missing_whitelist_entries(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------- whitelist guard
+
 
 def test_eject_does_not_copy_dot_env(tmp_path: Path) -> None:
     """``.env`` is the canonical place consumers put production
@@ -471,6 +476,7 @@ def test_whitelist_constants_are_intentionally_narrow() -> None:
 
 
 # ---------------------------------------------------------------- combined
+
 
 def test_eject_complete_round_trip(tmp_path: Path) -> None:
     """Headline contract: a fully-scaffolded consumer project ejects

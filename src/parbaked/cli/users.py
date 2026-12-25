@@ -20,6 +20,7 @@ from sqlalchemy.exc import OperationalError
 from sqlmodel import select
 
 from parbaked.auth.models import User
+from parbaked.auth.service import revoke_user_sessions
 from parbaked.cli._console import console, error, info, stderr_console
 from parbaked.cli._db import load_config, make_email_transport, open_session
 
@@ -526,6 +527,45 @@ def revoke_invite(
         print(_json.dumps({"ok": True, **result}))
     else:
         info(f"Invite {result['jti']} revoked.")
+
+
+@users_app.command("unlock")
+def unlock(
+    email: str = typer.Argument(..., help="Email of the user to unlock"),
+    as_json: bool = typer.Option(False, "--json", help="Emit a JSON result."),
+) -> None:
+    """Clear a user's password login lockout and failed attempts."""
+    require_in_project("users unlock", as_json=as_json)
+    email = _reject_invalid_email_shape(email, as_json=as_json)
+    with _contextlib.closing(open_session(as_json=as_json)) as sessions:
+        session = next(sessions)
+        user = _find_user(session, email, as_json=as_json)
+        user.failed_login_attempts = 0
+        user.locked_until = None
+        session.commit()
+    if as_json:
+        print(_json.dumps({"ok": True, "email": email.lower()}))
+    else:
+        info(f"Unlocked {email.lower()}.")
+
+
+@users_app.command("revoke-sessions")
+def revoke_sessions(
+    email: str = typer.Argument(..., help="Email of the user whose sessions to revoke"),
+    as_json: bool = typer.Option(False, "--json", help="Emit a JSON result."),
+) -> None:
+    """Revoke every session for a user without changing their password."""
+    require_in_project("users revoke-sessions", as_json=as_json)
+    email = _reject_invalid_email_shape(email, as_json=as_json)
+    with _contextlib.closing(open_session(as_json=as_json)) as sessions:
+        session = next(sessions)
+        user = _find_user(session, email, as_json=as_json)
+        revoke_user_sessions(user)
+        session.commit()
+    if as_json:
+        print(_json.dumps({"ok": True, "email": email.lower()}))
+    else:
+        info(f"Revoked sessions for {email.lower()}.")
 
 
 @users_app.command("issue-reset")
