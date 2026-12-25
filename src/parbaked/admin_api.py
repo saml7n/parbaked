@@ -18,7 +18,7 @@ CSRF token out of a follow-up GET. Neither pattern survives contact
 with real test automation. The JSON+Bearer surface is the third leg
 the existing CLI / MCP / HTTP triad implied — same operations layer
 (``parbaked.auth.service`` for the state transitions,
-``parbaked.operations.users`` for the read paths) so audit events,
+``parbaked.operations.users`` for the user projections) so audit events,
 hook firings, and idempotency guarantees are byte-for-byte identical
 to the other two surfaces (the three-surface parity pinned by #332 +
 #356).
@@ -46,13 +46,15 @@ table (``_parbaked_admin_revocations``), one TTL knob.
 
 from __future__ import annotations
 
+from base64 import b64decode, urlsafe_b64encode
 from collections.abc import Callable
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from slowapi import Limiter
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from parbaked._clientip import client_ip
 
@@ -61,9 +63,9 @@ from parbaked._clientip import client_ip
 # logout endpoint use. The leading underscore is a soft "internal"
 # signal but it's load-bearing for the security contract; importing
 # from the canonical location keeps the two surfaces consistent.
-from parbaked.admin import _is_revoked
+from parbaked.admin import _is_revoked, _revoke_jti
 from parbaked.auth.jwt import InvalidTokenError, decode_jwt
-from parbaked.auth.models import User
+from parbaked.auth.models import User, UserStatus
 from parbaked.auth.tokens import (
     InvalidAdminSession,
     create_password_reset_token,
@@ -73,6 +75,7 @@ from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailTransport
 from parbaked.email.templates import Templates
 from parbaked.hooks import Hooks
+from parbaked.logging import log_event
 from parbaked.operations.users import (
     ApproveOutcome,
     InviteLinkAlreadyUsedError,
@@ -102,7 +105,11 @@ from parbaked.operations.users import (
 # Bearer credential extractor. ``auto_error=False`` so we can produce
 # the parbaked-standard 401 detail string instead of FastAPI's default
 # ``Not authenticated`` with the ``WWW-Authenticate`` header dance.
-_bearer = HTTPBearer(auto_error=False)
+_bearer = HTTPBearer(
+    scheme_name="AdminBearer",
+    description="Admin session JWT (from admin_bearer or /auth/admin/login).",
+    auto_error=False,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -131,6 +138,37 @@ class _ApproveRejectBody(BaseModel):
 class _InviteBody(BaseModel):
     email: str | None = Field(default=None, max_length=254)
     expires_hours: int | None = Field(default=None, ge=1, le=720)
+
+
+class _UserListItem(BaseModel):
+    id: str
+    email: str
+    name: str
+    status: UserStatus
+    email_verified: bool
+    created_at: str | None
+
+
+class _UserListPage(BaseModel):
+    ok: bool
+    users: list[_UserListItem]
+    next_cursor: str | None = Field(
+        description="Pass as cursor for the next page; null on the last page."
+    )
+
+
+def _decode_user_cursor(cursor: str) -> UUID:
+    try:
+        decoded = b64decode(cursor, altchars=b"-_", validate=True).decode("ascii")
+        user_id = UUID(decoded)
+        if str(user_id) != decoded.lower():
+            raise ValueError
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid cursor: expected a base64-encoded user UUID",
+        ) from exc
+    return user_id
 
 
 class _NullTransport:
@@ -216,7 +254,7 @@ def _find_user_by_email(session: Session, email: str) -> User:
 def _make_admin_bearer(
     config: ParbakedConfig,
     get_session: Callable[..., Session],
-) -> Callable[..., None]:
+) -> Callable[..., dict]:
     """Build the FastAPI dependency that authorises an admin Bearer token.
 
     Two failure modes, deliberately distinguished by status code:
@@ -236,7 +274,7 @@ def _make_admin_bearer(
     def _require_admin_bearer(
         creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
         session: Session = Depends(get_session),
-    ) -> None:
+    ) -> dict:
         if creds is None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -260,7 +298,7 @@ def _make_admin_bearer(
             payload = verify_admin_session_token(token, config)
             jti = payload.get("jti")
             if not jti or not _is_revoked(session, str(jti)):
-                return
+                return payload
             # Falls through to the 401 path below — revoked token is
             # functionally indistinguishable from an expired one from
             # the caller's perspective.
@@ -316,34 +354,22 @@ def build_admin_api_router(
 
     Mounted at ``/admin/api`` by default so it sits beside the existing
     ``/auth/admin`` HTML form surface without overlapping it. The
-    operations layer (``parbaked.auth.service`` for approve / reject,
-    ``parbaked.operations.users`` for the read path,
-    ``parbaked.auth.tokens`` for the reset token) is reused unchanged —
-    this router is intentionally thin so audit events, hook firings,
-    and idempotency guarantees stay identical to the CLI / MCP / HTML
-    surfaces (the three-surface parity pinned by #332 + #356).
+    JSON routes are published in OpenAPI; the HTML routes stay hidden.
+    User transitions and projections are shared with the other admin
+    surfaces so audit events, hook firings, and field shapes stay aligned.
     """
     hooks = hooks or Hooks()
     router = APIRouter(
         prefix=prefix,
         tags=["admin-api"],
-        # Intentionally hidden from ``GET /openapi.json`` (#570). The
-        # HTML admin tree is already ``include_in_schema=False`` and
-        # the JSON surface inherits the same posture: we don't want
-        # generic OpenAPI-shaped clients pointed at consumer apps to
-        # discover the admin endpoints by spec-scrape. The canonical
-        # shape lives in AGENTS.md ("Admin API at ``/admin/api/*``")
-        # plus the docstrings on this module's route handlers. AI
-        # agents driving parbaked: read the docstrings here directly,
-        # not the OpenAPI dump.
-        include_in_schema=False,
+        include_in_schema=True,
     )
 
     require_admin = _make_admin_bearer(config, get_session)
 
     # slowapi requires the decorator at definition time, so we resolve
     # to a no-op when no limiter is provided (tests, framework-internal
-    # callers). Approve / reject / list / show share ``ratelimit_admin_login``
+    # callers). Approve / reject / list / show / logout use ``ratelimit_admin_login``
     # (default 5/minute) — a leaked Bearer token shouldn't be able to
     # fire approve / reject faster than the HTML form would. Reset-password
     # is special: its response body carries a full account-takeover URL,
@@ -363,10 +389,31 @@ def build_admin_api_router(
             return _NullTransport()  # type: ignore[return-value]
         return email_transport
 
+    @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
+    @_limit(config.ratelimit_admin_login)
+    def logout_route(
+        request: Request,
+        claims: dict = Depends(require_admin),
+        session: Session = Depends(get_session),
+    ) -> Response:
+        """Revoke the presented admin Bearer token until its expiry."""
+        jti = claims.get("jti")
+        exp = claims.get("exp")
+        if not jti or exp is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or expired admin token",
+            )
+        _revoke_jti(session, str(jti), float(exp))
+        log_event("admin.logout", ip=client_ip(request, config), success=True)
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
     # ----- GET /users ------------------------------------------------
     @router.get(
         "/users",
         dependencies=[Depends(require_admin)],
+        response_model=_UserListPage,
+        responses={400: {"description": "Invalid cursor or status_filter"}},
     )
     @_limit(config.ratelimit_admin_login)
     def list_users_route(
@@ -374,15 +421,15 @@ def build_admin_api_router(
         response: Response,  # noqa: ARG001 — slowapi injects rate-limit headers
         status_filter: str | None = None,
         include_deleted: bool = False,
+        limit: int = Query(default=100, ge=1, description="Page size; clamped to 1000."),
+        cursor: str | None = Query(
+            default=None, description="Cursor from the previous page; omit or leave empty to start."
+        ),
         session: Session = Depends(get_session),
     ) -> dict:
-        """List users. Optional ``status_filter`` query (pending / active
-        / rejected) and ``include_deleted`` flag.
-
-        Wraps :func:`parbaked.operations.users.list_users` — the same
-        function the CLI's ``parbaked users list --json`` and the MCP's
-        ``tool_users_list`` call into (#228). Envelope shape matches
-        those surfaces byte-for-byte: ``{"ok": true, "users": [...]}``.
+        """List users in ascending ID order. Pass ``next_cursor`` as
+        ``cursor`` to continue; null means there are no more rows.
+        The optional ``status_filter`` is pending, active, or rejected.
 
         Soft-deleted users (GDPR Article 17, #275) are filtered out of
         the default listing — their scrubbed rows are noise for the
@@ -393,29 +440,37 @@ def build_admin_api_router(
         returning the empty list — caller typos shouldn't masquerade as
         "no matching users" (#569).
         """
-        from parbaked.operations.users import list_users
-
-        _ALLOWED_STATUSES = {"pending", "active", "rejected"}
-        if status_filter is not None and status_filter not in _ALLOWED_STATUSES:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=(
-                    f"invalid status_filter {status_filter!r}; "
-                    f"expected one of {sorted(_ALLOWED_STATUSES)}"
-                ),
-            )
-
-        rows = list_users(session)
+        query = select(User)
+        if status_filter is not None:
+            try:
+                user_status = UserStatus(status_filter)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"invalid status_filter {status_filter!r}; "
+                        f"expected one of {sorted(s.value for s in UserStatus)}"
+                    ),
+                ) from exc
+            query = query.where(col(User.status) == user_status)
         if not include_deleted:
             # Soft-deleted rows are tombstoned with the poisoned
             # password_hash sentinel (see ``delete_user`` in
             # parbaked.auth.service).
-            rows = [u for u in rows if u.password_hash != "!deleted!"]
-        if status_filter is not None:
-            rows = [u for u in rows if u.status.value == status_filter]
+            query = query.where(col(User.password_hash) != "!deleted!")
+        if cursor:
+            query = query.where(col(User.id) > _decode_user_cursor(cursor))
+
+        effective_limit = min(limit, 1000)
+        rows = session.exec(query.order_by(col(User.id)).limit(effective_limit + 1)).all()
+        next_cursor = None
+        if len(rows) > effective_limit:
+            rows = rows[:effective_limit]
+            next_cursor = urlsafe_b64encode(str(rows[-1].id).encode("ascii")).decode("ascii")
         return {
             "ok": True,
             "users": [_user_list_item_dict(u) for u in rows],
+            "next_cursor": next_cursor,
         }
 
     # ----- GET /users/{email} ---------------------------------------
