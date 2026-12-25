@@ -77,11 +77,13 @@ def _toml_document(data: dict, path: tuple[str, ...] = ()) -> str:
     return "\n\n".join(filter(None, ["\n".join(heading + fields), *sections]))
 
 
-def standalone_project(output_dir: Path, app_name: str, *, copied: bool) -> tuple[str, list[str]]:
+def standalone_project(project_root: Path, app_name: str) -> tuple[str, list[str]]:
     """Replace kernel dependencies while retaining consumer project metadata."""
-    path = output_dir / "pyproject.toml"
+    path = project_root / "pyproject.toml"
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8")) if copied else {}
+        data = {}
+        if not path.is_symlink() and path.is_file():
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
         project = data.setdefault("project", {"name": app_name, "version": "0.1.0"})
         project.setdefault("requires-python", ">=3.11")
         project["dynamic"] = [
@@ -91,7 +93,12 @@ def standalone_project(output_dir: Path, app_name: str, *, copied: bool) -> tupl
             del project["dynamic"]
         dependencies = _remove_kernel(project.get("dependencies", []))
         supplied = {_dependency_name(dep) for dep in dependencies if ";" not in dep}
-        dependencies.extend(dep for dep in _DEPENDENCIES if _dependency_name(dep) not in supplied)
+        dependencies.extend(
+            dep
+            for dep in _DEPENDENCIES
+            if dep not in dependencies
+            and (_dependency_name(dep) == "fastapi" or _dependency_name(dep) not in supplied)
+        )
         project["dependencies"] = dependencies
         for groups in (project.get("optional-dependencies", {}), data.get("dependency-groups", {})):
             for name, group in groups.items():
@@ -165,3 +172,23 @@ def write_standalone(
         source_file = output_dir / relative
         if is_consumer_python and not source_file.is_symlink():
             _port_helpers(source_file)
+        if relative.parts == ("web", "index.html") and not source_file.is_symlink():
+            _port_starter_reset_form(source_file)
+
+
+def _port_starter_reset_form(source_file: Path) -> None:
+    contents = source_file.read_bytes()
+    marker = b"    // ForgotPasswordResponse.email_enabled (#74)"
+    if b"await fetch('/auth/forgot-password'" not in contents or marker not in contents:
+        return
+    guard = (
+        b"    if (!r.ok) {\n"
+        b"      $('forgot-err').textContent = (await r.json()).detail "
+        b"|| 'Password reset failed.';\n"
+        b"      return;\n"
+        b"    }\n"
+    )
+    if b"\r\n" in contents:
+        guard = guard.replace(b"\n", b"\r\n")
+    if guard + marker not in contents:
+        source_file.write_bytes(contents.replace(marker, guard + marker, 1))

@@ -19,7 +19,7 @@ import bcrypt
 import jwt
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
 from fastapi import BackgroundTasks as BackgroundTasks
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, EmailStr
@@ -27,15 +27,20 @@ from pydantic import Field as InputField
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
-from sqlalchemy import event, func
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import String, event, func, text, type_coerce, update
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Field, Session, SQLModel, create_engine, select
+from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.routing import Match, Mount
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 _ROOT = Path(__file__).resolve().parent
 _USER_AUDIENCE = "standalone-user"
 _ADMIN_AUDIENCE = "standalone-admin"
+_MAX_BODY_BYTES = 1024 * 1024
+_ERASED_HASH = "!deleted!"
 _logger = logging.getLogger(__name__)
 _bearer = HTTPBearer(auto_error=False)
 _limiter = Limiter(key_func=get_remote_address)
@@ -139,14 +144,21 @@ def _unauthenticated() -> HTTPException:
     )
 
 
+def _find_user_by_id(session: Session, user_id: UUID) -> User | None:
+    if session.get_bind().dialect.name != "sqlite":
+        return session.get(User, user_id)
+    stored_id = type_coerce(User.id, String)
+    return session.exec(select(User).where(stored_id.in_((user_id.hex, str(user_id))))).first()
+
+
 def current_user(request: Request, credential: _Credential, session: _Session) -> User:
     """Resolve the active user for a standalone Bearer token."""
     claims = _decode(request, credential, _USER_AUDIENCE)
     try:
-        user = session.get(User, UUID(claims["sub"]))
+        user = _find_user_by_id(session, UUID(claims["sub"]))
     except ValueError as exc:
         raise _unauthenticated() from exc
-    if user is None:
+    if user is None or user.password_hash == _ERASED_HASH:
         raise _unauthenticated()
     if user.revoked_at is not None:
         revoked_at = user.revoked_at
@@ -217,7 +229,11 @@ def _mount_accounts(app: FastAPI, hooks: ModuleType | None) -> None:
         user = _find_user(session, body.email)
         password = body.password.encode()
         password_hash = user.password_hash.encode() if user else app.state.dummy_hash
-        if len(password) > 72 or not bcrypt.checkpw(password, password_hash) or user is None:
+        try:
+            matches = len(password) <= 72 and bcrypt.checkpw(password, password_hash)
+        except ValueError:
+            matches = False
+        if not matches or user is None:
             raise HTTPException(401, "Invalid credentials")
         if user.status != UserStatus.active:
             raise HTTPException(403, "Account not active")
@@ -232,6 +248,10 @@ def _mount_accounts(app: FastAPI, hooks: ModuleType | None) -> None:
     @app.get("/auth/me")
     def me(user: Annotated[User, Depends(current_user)]) -> dict:
         return _user_view(user)
+
+    @app.post("/auth/forgot-password")
+    def forgot_password() -> None:
+        raise HTTPException(501, "Password reset is not available in this standalone app.")
 
     @app.post("/auth/admin/login", include_in_schema=False)
     @ratelimit("5/minute")
@@ -252,28 +272,40 @@ def _mount_accounts(app: FastAPI, hooks: ModuleType | None) -> None:
     )
 
     @admin.get("/users")
-    def list_users(session: _Session, status: UserStatus | None = None) -> dict:
+    def list_users(
+        session: _Session, status_filter: str | None = None, status: str | None = None
+    ) -> dict:
         query = select(User).order_by(User.created_at, User.id)
-        if status is not None:
-            query = query.where(User.status == status)
+        selected = status_filter if status_filter is not None else status
+        if selected is not None:
+            try:
+                query = query.where(User.status == UserStatus(selected))
+            except ValueError as exc:
+                raise HTTPException(400, f"Invalid status filter: {selected!r}") from exc
         return {"users": [_user_view(user) for user in session.exec(query)]}
 
     def decide(session: Session, user_id: str, status: UserStatus) -> dict:
         try:
-            user = session.get(User, UUID(user_id))
+            user = _find_user_by_id(session, UUID(user_id))
         except ValueError:
             user = _find_user(session, user_id)
         if user is None:
             raise HTTPException(404, "User not found")
+        if status == UserStatus.active and user.password_hash == _ERASED_HASH:
+            raise HTTPException(409, "Account has been erased")
         if user.status != status:
-            user.status = status
-            if status == UserStatus.active:
-                user.approved_at = _now()
-            else:
-                user.revoked_at = _now()
-            session.add(user)
+            timestamp_field = "approved_at" if status == UserStatus.active else "revoked_at"
+            email = user.email
+            session.exec(
+                update(User)
+                .where(User.email == email)
+                .values(status=status, **{timestamp_field: _now()})
+                .execution_options(synchronize_session=False)
+            )
             session.commit()
-            session.refresh(user)
+            user = _find_user(session, email)
+            if user is None:
+                raise HTTPException(404, "User not found")
             _hook(hooks, "on_approve" if status == UserStatus.active else "on_reject", user)
         return _user_view(user)
 
@@ -310,7 +342,10 @@ def _mount_routes(app: FastAPI) -> None:
             prefix_parts = parts[:-1] if parts[-1] == "index" else parts
             prefix = "/" + "/".join(prefix_parts) if prefix_parts else ""
             for route in router.routes:
-                path = (prefix + route.path).rstrip("/")
+                route_path = getattr(route, "path", None)
+                if route_path is None:
+                    continue
+                path = (prefix + route_path).rstrip("/")
                 if path in {"/health", "/docs", "/openapi.json", "/redoc"} or any(
                     path == base or path.startswith(base + "/") for base in ("/auth", "/admin/api")
                 ):
@@ -318,16 +353,29 @@ def _mount_routes(app: FastAPI) -> None:
             app.include_router(router, prefix=prefix)
 
 
+class _WebMount(Mount):
+    def matches(self, scope: Scope) -> tuple[Match, Scope]:
+        if scope["type"] != "http" or scope["method"] not in {"GET", "HEAD"}:
+            return Match.NONE, {}
+        path = scope["path"]
+        root = scope.get("root_path", "")
+        if root and (path == root or path.startswith(root + "/")):
+            path = path[len(root) :]
+        if any(
+            path == base or path.startswith(base + "/") for base in ("/auth", "/admin", "/health")
+        ):
+            return Match.NONE, {}
+        return super().matches(scope)
+
+
 class _Web(StaticFiles):
     async def get_response(self, path: str, scope: dict) -> Response:
         try:
             response = await super().get_response(path, scope)
         except StarletteHTTPException as exc:
-            reserved = ("auth", "admin/api")
             if (
                 exc.status_code != 404
                 or Path(path).suffix
-                or any(path == base or path.startswith(base + "/") for base in reserved)
                 or "text/html" not in Request(scope).headers.get("accept", "")
             ):
                 raise
@@ -336,6 +384,40 @@ class _Web(StaticFiles):
             html = Path(response.path).read_text(encoding="utf-8")
             return HTMLResponse(html.replace("{{__CSP_NONCE__}}", scope["state"]["csp_nonce"]))
         return response
+
+
+class _BodySizeLimit:
+    def __init__(self, app: ASGIApp, max_bytes: int = _MAX_BODY_BYTES) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["method"] not in {"POST", "PUT", "PATCH"}:
+            await self.app(scope, receive, send)
+            return
+        content_length = Headers(scope=scope).get("content-length")
+        if content_length is not None:
+            try:
+                declared = int(content_length)
+            except ValueError:
+                await JSONResponse({"detail": "Invalid Content-Length"}, 400)(scope, receive, send)
+                return
+            if declared > self.max_bytes:
+                await JSONResponse({"detail": "Request body too large"}, 413)(scope, receive, send)
+                return
+
+        received = 0
+
+        async def limited_receive() -> Message:
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > self.max_bytes:
+                    raise HTTPException(413, "Request body too large")
+            return message
+
+        await self.app(scope, limited_receive, send)
 
 
 def create_app() -> FastAPI:
@@ -377,6 +459,7 @@ def create_app() -> FastAPI:
     app.state.admin_password = admin_password
     app.state.limiter = _limiter
     app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+    app.add_middleware(_BodySizeLimit)
 
     @app.middleware("http")
     async def security_headers(
@@ -394,9 +477,14 @@ def create_app() -> FastAPI:
             )
         return response
 
-    @app.get("/health", include_in_schema=False)
-    def health() -> dict:
-        return {"status": "ok"}
+    @app.api_route("/health", methods=["GET", "HEAD"], include_in_schema=False)
+    def health() -> Response:
+        try:
+            with app.state.engine.connect() as connection:
+                connection.execute(text("SELECT 1"))
+        except SQLAlchemyError:
+            return JSONResponse({"status": "degraded", "db": "error"}, 503)
+        return JSONResponse({"status": "ok", "db": "ok"})
 
     if (_ROOT / "models.py").is_file() or (_ROOT / "models" / "__init__.py").is_file():
         import_module("models")
@@ -405,7 +493,7 @@ def create_app() -> FastAPI:
     _mount_routes(app)
     web = _ROOT / "web"
     if web.is_dir():
-        app.mount("/", _Web(directory=web, html=True), name="web")
+        app.router.routes.append(_WebMount("/", app=_Web(directory=web, html=True), name="web"))
     return app
 
 

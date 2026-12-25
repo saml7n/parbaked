@@ -1,21 +1,28 @@
 """Standalone eject surfaces and PostgreSQL idempotency constraints."""
 
 import ast
+import csv
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from uuid import uuid4
 
+import bcrypt
 import pytest
-from sqlmodel import SQLModel
+from sqlmodel import Session, SQLModel, create_engine
 from typer.testing import CliRunner
 
+from parbaked.auth.models import User, UserStatus
 from parbaked.cli.main import app as cli_app
 from parbaked.eject import eject
 from parbaked.exceptions import EjectError
 from parbaked.mcp.server import tool_eject
+from parbaked.migrations._009_jobs_idem_unique import up as migrate_job_index
+from parbaked.queue import JobRecord
 
 pytestmark = pytest.mark.usefixtures("hermetic_parbaked_env")
 
@@ -47,6 +54,36 @@ def test_postgres_export_has_partial_unique_job_index(project: Path) -> None:
     assert not (out / "main.py").exists()
     assert not (out / "requirements.txt").exists()
     assert "parbaked.runtime:create_app" in (out / "Dockerfile").read_text()
+
+
+def test_postgres_export_omits_unique_job_index_after_sqlite_migration_conflict(project: Path):
+    eject(project / "bootstrap")
+    engine = create_engine(f"sqlite:///{project / 'source.db'}")
+    with engine.begin() as connection:
+        connection.exec_driver_sql("DROP INDEX idx_jobs_idem_unique")
+    with Session(engine) as session:
+        for status in ("pending", "done"):
+            session.add(
+                JobRecord(
+                    function_ref="worker.task",
+                    args_json="{}",
+                    idempotency_key="shared",
+                    status=status,
+                )
+            )
+        session.commit()
+    with engine.begin() as connection:
+        migrate_job_index(connection)
+    engine.dispose()
+
+    warnings = []
+    out = eject(project / "export", warnings_out=warnings)
+    assert (
+        "CREATE UNIQUE INDEX idx_jobs_idem_unique" not in (out / "schema.postgres.sql").read_text()
+    )
+    assert "CREATE UNIQUE INDEX idx_jobs_idem_unique" not in (out / "schema.sqlite.sql").read_text()
+    assert len((out / "data/_parbaked_jobs.csv").read_text().splitlines()) == 3
+    assert any("Omitting idx_jobs_idem_unique" in warning for warning in warnings)
 
 
 @pytest.mark.parametrize("surface", ["python", "mcp", "cli", "json"])
@@ -113,6 +150,10 @@ def test_standalone_rejects_invalid_consumer_toml(project: Path) -> None:
     (project / "pyproject.toml").write_text("[project")
     with pytest.raises(EjectError, match="Cannot convert pyproject.toml"):
         eject(project / "export", standalone=True)
+    assert not (project / "export").exists()
+    assert not (project / "source.db").exists()
+    (project / "pyproject.toml").write_text('[project]\nname = "fixed"\nversion = "1.0"\n')
+    assert (eject(project / "export", standalone=True) / "main.py").is_file()
 
 
 def test_standalone_retains_consumer_dependencies_and_metadata(project: Path) -> None:
@@ -146,6 +187,7 @@ parbaked = {path = "../kernel"}
     assert package["authors"] == [{"name": "Consumer"}]
     assert package["dependencies"] == (out / "requirements.txt").read_text().splitlines()
     assert package["dependencies"][:2] == ["fastapi>=0.130", "httpx>=0.27"]
+    assert "fastapi>=0.110,<0.137" in package["dependencies"]
     assert package["optional-dependencies"] == {"extra": ["rich~=13.0"]}
     assert metadata["dependency-groups"] == {"dev": [{"include-group": "test"}], "test": ["pytest"]}
     assert metadata["tool"]["uv"]["sources"] == {}
@@ -154,6 +196,7 @@ parbaked = {path = "../kernel"}
 
 
 _RUNTIME_CHECK = """\
+import asyncio
 import importlib.abc
 import sqlite3
 import sys
@@ -166,16 +209,35 @@ class NoKernel(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, NoKernel())
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy.exc import OperationalError
+from unittest.mock import patch
 from main import app
+
+async def check_streamed_size():
+    async def chunks():
+        for _ in range(3):
+            yield b" " * (512 * 1024)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        response = await http.post(
+            "/auth/login", headers={"Content-Type": "application/json"}, content=chunks()
+        )
+    assert response.status_code == 413, response.text
 
 account = {"email": "reader@example.com", "name": "Reader", "password": "local-test-pass"}
 with TestClient(app) as client:
     health = client.get("/health")
-    assert health.json() == {"status": "ok"}
+    assert health.json() == {"status": "ok", "db": "ok"}
+    with patch.object(app.state.engine, "connect", side_effect=OperationalError("", [], None)):
+        unavailable = client.get("/health")
+        assert unavailable.status_code == 503
+        assert unavailable.json() == {"status": "degraded", "db": "error"}
     assert health.headers["x-content-type-options"] == "nosniff"
     assert app.title == "Independent"
     assert client.get("/").json() == {"home": True}
     assert client.get("/status/").json() == {"ready": True}
+    assert client.get("/status/nested").json() == {"nested": True}
     assert client.get("/_hidden/").status_code == 404
     assert client.get("/api/profile/").status_code == 401
     page = client.get("/frontend/page", headers={"Accept": "text/html"})
@@ -183,6 +245,15 @@ with TestClient(app) as client:
     nonce = page.text.split('nonce="')[1].split('"')[0]
     assert f"'nonce-{nonce}'" in page.headers["content-security-policy"]
     assert client.get("/auth/unknown", headers={"Accept": "text/html"}).status_code == 404
+    for reserved in ("/auth", "/admin", "/admin/unknown", "/health/unknown"):
+        assert client.get(reserved, headers={"Accept": "text/html"}).status_code == 404
+        assert client.head(reserved, headers={"Accept": "text/html"}).status_code == 404
+    reset = client.post("/auth/forgot-password", json={"email": account["email"]})
+    assert reset.status_code == 501 and "not available" in reset.json()["detail"]
+    for endpoint in ("/auth/signup", "/auth/login", "/auth/admin/login"):
+        oversized = client.post(endpoint, headers={"Content-Length": str((1024 * 1024) + 1)})
+        assert oversized.status_code == 413, oversized.text
+    asyncio.run(check_streamed_size())
     assert client.get("/admin/api/users").status_code == 401
     assert client.post("/auth/admin/login", json={"password": "wrong"}).status_code == 401
     with sqlite3.connect("standalone.db") as conn:
@@ -194,7 +265,7 @@ with TestClient(app) as client:
     assert client.get("/admin/api/users", headers=admin_auth).json() == {"users": []}
     assert client.post("/admin/api/users/missing/approve", headers=admin_auth).status_code == 404
 
-    signup = client.post("/auth/signup", json=account)
+    signup = client.post("/auth/signup/", json=account)
     assert signup.status_code == 201, signup.text
     user_id = signup.json()["user_id"]
     assert signup.json() == {"user_id": user_id, "status": "pending", "email_sent": False}
@@ -207,7 +278,13 @@ with TestClient(app) as client:
     ] == user_id
     approved = client.post(f"/admin/api/users/{user_id}/approve", headers=admin_auth)
     assert approved.json()["status"] == "active"
-    signed_in = client.post("/auth/login", json=login)
+    assert client.get("/admin/api/users?status_filter=pending", headers=admin_auth).json() == {
+        "users": []
+    }
+    active = client.get("/admin/api/users?status_filter=active", headers=admin_auth)
+    assert active.json()["users"][0]["id"] == user_id
+    assert client.get("/admin/api/users?status_filter=typo", headers=admin_auth).status_code == 400
+    signed_in = client.post("/auth/login/", json=login)
     assert signed_in.status_code == 200, signed_in.text
     user_auth = {"Authorization": "Bearer " + signed_in.json()["access_token"]}
     assert client.get("/auth/me", headers=user_auth).json()["email"] == account["email"]
@@ -238,6 +315,9 @@ def test_ejected_runtime_boots_with_kernel_imports_blocked(
     (project / "routes/status.py").write_text(
         "from fastapi import APIRouter\nrouter = APIRouter()\n"
         '@router.get("/")\ndef status():\n    return {"ready": True}\n'
+        'nested = APIRouter()\n@nested.get("/nested")\ndef inner():\n'
+        '    return {"nested": True}\n'
+        "router.include_router(nested)\nrouter.routes.append(object())\n"
     )
     (project / "routes/api/profile.py").write_text(
         "from fastapi import APIRouter, Depends\n"
@@ -287,5 +367,99 @@ def test_ejected_runtime_boots_with_kernel_imports_blocked(
     env.pop("ADMIN_PASSWORD", None)
     proc = subprocess.run(
         [sys.executable, "-c", _RUNTIME_CHECK], cwd=out, env=env, capture_output=True, text=True
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_standalone_ports_starter_reset_error_handling(project: Path) -> None:
+    starter = (
+        Path(__file__).resolve().parents[1] / "src/parbaked/cli/templates/starter/web/index.html"
+    )
+    (project / "web").mkdir()
+    original = starter.read_text(encoding="utf-8")
+    (project / "web/index.html").write_text(original, encoding="utf-8")
+    out = eject(project / "export", standalone=True)
+    exported = (out / "web/index.html").read_text(encoding="utf-8")
+    form = exported.split("$('forgot-form').addEventListener('submit'", 1)[1]
+    assert form.index("if (!r.ok)") < form.index("$('forgot-ok').textContent")
+    assert "$('forgot-err').textContent = (await r.json()).detail" in form
+    assert (project / "web/index.html").read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("hyphenated", [True, False])
+def test_restored_accounts_authenticate_and_erased_accounts_stay_erased(
+    project: Path, hyphenated: bool
+) -> None:
+    eject(project / "bootstrap")
+    engine = create_engine(f"sqlite:///{project / 'source.db'}")
+    account_id = uuid4()
+    erased_id = uuid4()
+    with Session(engine) as session:
+        session.add(
+            User(
+                id=account_id,
+                email="restore@example.com",
+                name="Restored",
+                password_hash=bcrypt.hashpw(b"local-test-pass", bcrypt.gensalt()).decode(),
+                status=UserStatus.pending,
+            )
+        )
+        session.add(
+            User(
+                id=erased_id,
+                email="erased@example.com",
+                name="Erased",
+                password_hash="!deleted!",
+                status=UserStatus.rejected,
+            )
+        )
+        session.commit()
+    engine.dispose()
+    out = eject(project / "export", standalone=True)
+    with sqlite3.connect(out / "runtime.db") as conn:
+        conn.executescript((out / "schema.sqlite.sql").read_text())
+        with (out / "data/users.csv").open(newline="") as users:
+            for row in csv.DictReader(users):
+                assert "-" in row["id"]
+                if not hyphenated:
+                    row["id"] = row["id"].replace("-", "")
+                values = [None if value == r"\N" else value for value in row.values()]
+                placeholders = ", ".join("?" for _ in row)
+                conn.execute(
+                    f"INSERT INTO users ({', '.join(row)}) VALUES ({placeholders})", values
+                )
+    runtime_check = f"""\
+from fastapi.testclient import TestClient
+from main import app
+with TestClient(app) as client:
+    admin = client.post("/auth/admin/login", json={{"password": "test-admin-only"}})
+    admin_auth = {{"Authorization": "Bearer " + admin.json()["access_token"]}}
+    approved = client.post("/admin/api/users/{account_id}/approve", headers=admin_auth)
+    assert approved.json()["status"] == "active", approved.text
+    login = client.post(
+        "/auth/login", json={{"email": "restore@example.com", "password": "local-test-pass"}}
+    )
+    assert login.status_code == 200, login.text
+    user_auth = {{"Authorization": "Bearer " + login.json()["access_token"]}}
+    assert client.get("/auth/me", headers=user_auth).json()["id"] == "{account_id}"
+    erased = client.post(
+        "/auth/login", json={{"email": "erased@example.com", "password": "local-test-pass"}}
+    )
+    assert erased.status_code == 401, erased.text
+    refusal = client.post("/admin/api/users/{erased_id}/approve", headers=admin_auth)
+    assert refusal.status_code == 409, refusal.text
+    rejected = client.get("/admin/api/users?status_filter=rejected", headers=admin_auth)
+    assert [row["id"] for row in rejected.json()["users"]] == ["{erased_id}"]
+"""
+    env = {
+        **os.environ,
+        "PYTHONPATH": "",
+        "DATABASE_URL": "sqlite:///./runtime.db",
+        "ADMIN_PASSWORD": "test-admin-only",
+        "JWT_SECRET": "test-secret-only-at-least-32-bytes",
+        "ENV": "production",
+    }
+    proc = subprocess.run(
+        [sys.executable, "-c", runtime_check], cwd=out, env=env, capture_output=True, text=True
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr

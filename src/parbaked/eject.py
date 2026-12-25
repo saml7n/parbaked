@@ -351,7 +351,9 @@ def _sqlite_friendly_table(table: Table) -> Table:
     return Table(table.name, new_md, *new_cols)
 
 
-def _render_postgres_schema_sql(consumer_tables: list | None = None) -> str:
+def _render_postgres_schema_sql(
+    consumer_tables: list | None = None, *, include_jobs_idem_unique: bool = True
+) -> str:
     """Return PostgreSQL-dialect DDL for parbaked-owned + consumer tables.
 
     Every CREATE TABLE is compiled against the Postgres dialect. Enum
@@ -364,8 +366,8 @@ def _render_postgres_schema_sql(consumer_tables: list | None = None) -> str:
     INDEX`` statements after the relevant CREATE TABLE so a restore
     rebuilds the same uniqueness / lookup-acceleration constraints the
     live DB has (#840). The migration-only partial ``idx_jobs_idem_unique``
-    is emitted explicitly (#970); SQLite's ``COLLATE NOCASE`` clause
-    remains specific to the SQLite export.
+    is emitted explicitly (#970), unless an export from SQLite lacks
+    that constraint. SQLite's ``COLLATE NOCASE`` stays SQLite-only.
 
     The schema loads cleanly into Postgres with ``psql < schema.postgres.sql``.
     """
@@ -395,7 +397,7 @@ def _render_postgres_schema_sql(consumer_tables: list | None = None) -> str:
         for ix in _metadata_indexes_for(table):
             ix_ddl = str(CreateIndex(ix).compile(dialect=postgresql.dialect())).strip()
             chunks.append(ix_ddl + ";")
-        if table.name == "_parbaked_jobs":
+        if include_jobs_idem_unique and table.name == "_parbaked_jobs":
             statuses = ", ".join(f"'{status}'" for status in _ACTIVE_STATUSES)
             chunks.append(
                 "CREATE UNIQUE INDEX idx_jobs_idem_unique "
@@ -1252,7 +1254,8 @@ POST JSON ``{"password": "..."}`` to ``/auth/admin/login`` to get an
 admin Bearer token for ``/admin/api/users`` and approve/reject operations.
 Users sign in again after migration; kernel JWTs and admin cookies are
 not accepted. Signup goes straight to manual approval without email.
-There is no bundled admin dashboard, mail transport, or queue worker.
+There is no bundled password reset, admin dashboard, mail transport,
+or queue worker.
 
 Supported ``from parbaked import ...`` imports of ``current_user``,
 ``require_admin``, ``ratelimit``, and ``BackgroundTasks`` are ported
@@ -1603,6 +1606,7 @@ def eject(
             f"({cwd})."
         )
     _gate_output_dir(output_dir, force=force)
+    standalone_metadata = standalone_project(cwd, config.app_name) if standalone else None
 
     # Capture the prior export's table list BEFORE we overwrite the
     # manifest — needed for the bounded stale-CSV sweep below.
@@ -1695,11 +1699,24 @@ def eject(
         exported_table_columns,
         warnings_out=warnings_out,
     )
-    postgres_ddl = _render_postgres_schema_sql(consumer_tables)
+    live_dialect = engine.dialect.name
+    include_jobs_idem_unique = live_dialect != "sqlite" or any(
+        name == "idx_jobs_idem_unique" for name, _ in live_indexes.get("_parbaked_jobs", [])
+    )
+    if not include_jobs_idem_unique:
+        msg = (
+            "Omitting idx_jobs_idem_unique from the PostgreSQL schema because the source "
+            "SQLite database lacks it. Resolve any duplicate job keys before adding it."
+        )
+        logger.warning(msg)
+        if warnings_out is not None:
+            warnings_out.append(msg)
+    postgres_ddl = _render_postgres_schema_sql(
+        consumer_tables, include_jobs_idem_unique=include_jobs_idem_unique
+    )
     sqlite_ddl = _render_sqlite_schema_sql(consumer_tables, live_indexes=live_indexes)
     (output_dir / "schema.postgres.sql").write_text(postgres_ddl)
     (output_dir / "schema.sqlite.sql").write_text(sqlite_ddl)
-    live_dialect = engine.dialect.name
     # ``schema.sql`` mirrors the live engine's dialect. Postgres/SQLite
     # map straight through; anything else (MySQL etc — not currently a
     # supported parbaked engine) falls back to the SQLite copy because
@@ -1770,10 +1787,8 @@ def eject(
         output_dir,
         warnings_out=warnings_out,
     )
-    if standalone:
-        project_toml, dependencies = standalone_project(
-            output_dir, config.app_name, copied="pyproject.toml" in consumer_code_files
-        )
+    if standalone_metadata is not None:
+        project_toml, dependencies = standalone_metadata
         write_standalone(output_dir, project_toml, dependencies, consumer_code_files)
 
     # Manifest pointing at the public Data Format Guarantees doc.

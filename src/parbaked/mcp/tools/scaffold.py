@@ -79,9 +79,7 @@ def tool_scaffold(name: str, parent: str = ".") -> dict[str, Any]:
     if len(name) > 64:
         return {
             "ok": False,
-            "error": (
-                f"project name must be <= 64 characters (got {len(name)})"
-            ),
+            "error": (f"project name must be <= 64 characters (got {len(name)})"),
             "name": name,
         }
     try:
@@ -172,17 +170,14 @@ def tool_eject(
     from parbaked.mcp import server as _srv
 
     if not _srv._in_parbaked_project():
-        return _srv._outside_project('eject')
+        return _srv._outside_project("eject")
     # #661: type-guard ``target_dir`` up front. Pre-fix, a non-str /
     # non-None argument leaked raw ``TypeError`` from the ``Path(...)``
     # construction instead of the standard envelope (same #642 family).
     if target_dir is not None and not isinstance(target_dir, str):
         return {
             "ok": False,
-            "error": (
-                f"target_dir must be a str or None, got "
-                f"{type(target_dir).__name__}"
-            ),
+            "error": (f"target_dir must be a str or None, got {type(target_dir).__name__}"),
         }
     # #683 / #714 / #715 / #693: path-arg + length guards on
     # ``target_dir`` BEFORE any filesystem write. Lifted to
@@ -202,7 +197,9 @@ def tool_eject(
     # the rejection wording.
     if target_dir not in (None, ""):
         reason = validate_path_arg(
-            target_dir, "target_dir", max_total_len=240,
+            target_dir,
+            "target_dir",
+            max_total_len=240,
         )
         if reason is not None:
             return {"ok": False, "error": reason}
@@ -228,18 +225,14 @@ def tool_eject(
     from parbaked.eject import eject as _eject
     from parbaked.exceptions import EjectError
 
-    target_path = (
-        DEFAULT_OUTPUT if target_dir is None else Path(target_dir).expanduser()
-    )
+    target_path = DEFAULT_OUTPUT if target_dir is None else Path(target_dir).expanduser()
 
     # Resolve through cwd so a relative path lands inside the project,
     # an absolute path is honoured, and the containment check below
     # can reason against the resolved form. Resolve the parent because
     # the target itself may not exist yet on first call.
     target_abs = (
-        target_path
-        if target_path.is_absolute()
-        else (Path.cwd() / target_path)
+        target_path if target_path.is_absolute() else (Path.cwd() / target_path)
     ).resolve()
     cwd = Path.cwd().resolve()
     # Containment stays as defence-in-depth even though eject no longer
@@ -303,11 +296,7 @@ def tool_eject(
     # an extra directory walk. Sort for determinism — the agent shouldn't
     # have to assume any particular ordering, but stable output makes
     # the tool predictable.
-    files = sorted(
-        str(p.relative_to(out))
-        for p in out.rglob("*")
-        if p.is_file()
-    )
+    files = sorted(str(p.relative_to(out)) for p in out.rglob("*") if p.is_file())
     return {
         "ok": True,
         "target": str(out),

@@ -71,7 +71,8 @@ def _emit_eject_envelope(
 def eject_cmd(
     output: str = typer.Option(
         "parbaked-export",
-        "--output", "-o",
+        "--output",
+        "-o",
         help=(
             "Directory to write the export into. Refuses to overwrite "
             "a non-empty directory unless it's a prior parbaked-export "
@@ -147,7 +148,8 @@ def eject_cmd(
         # runtime-envelope failure in the non-JSON surface.
         if as_json:
             _emit_eject_envelope(
-                {"ok": False, "error": reason}, as_json=True,
+                {"ok": False, "error": reason},
+                as_json=True,
             )
         error(reason)
         raise typer.Exit(2)
@@ -220,7 +222,8 @@ def eject_cmd(
         )
     except EjectError as exc:
         _emit_eject_envelope(
-            {"ok": False, "error": str(exc)}, as_json=False,
+            {"ok": False, "error": str(exc)},
+            as_json=False,
         )
         # ``_emit_eject_envelope`` raises ``typer.Exit(1)`` on
         # ``ok: false``; this ``raise`` is unreachable but keeps the
@@ -230,10 +233,7 @@ def eject_cmd(
     success(f"exported parbaked data to {out}")
     if skipped_tables:
         info("")
-        info(
-            f"⚠ skipped consumer tables (not in live DB): "
-            f"{', '.join(sorted(skipped_tables))}"
-        )
+        info(f"⚠ skipped consumer tables (not in live DB): {', '.join(sorted(skipped_tables))}")
         info("  Run `parbaked dev` to materialise them, then re-eject.")
     info("")
     info("Read MANIFEST.md inside for the file map + format details.")
