@@ -91,8 +91,7 @@ def test_agents_md_documents_starter_replacement_contract() -> None:
         "Pending / signed-in / anon",
     ):
         assert contract in body, (
-            f"AGENTS.md 'Replacing the starter' section is missing the "
-            f"{contract!r} contract (#316)"
+            f"AGENTS.md 'Replacing the starter' section is missing the {contract!r} contract (#316)"
         )
 
 
@@ -128,14 +127,12 @@ def test_agents_md_documents_interim_v141_workarounds() -> None:
     """
     body = (REPO_ROOT / "AGENTS.md").read_text()
     assert "Interim guidance — workarounds until v1.4.1" in body, (
-        "AGENTS.md is missing the interim-guidance subsection heading "
-        "(TESTER finding #14)"
+        "AGENTS.md is missing the interim-guidance subsection heading (TESTER finding #14)"
     )
     # #13 superseded: AGENTS.md must point at the public ``require_admin``
     # helper, not the bare ``verify_admin_session_token`` workaround.
     assert "require_admin" in body, (
-        "AGENTS.md must document the public `require_admin` FastAPI "
-        "dependency (resolves #13)"
+        "AGENTS.md must document the public `require_admin` FastAPI dependency (resolves #13)"
     )
     # #14: name the absolute-vs-relative imports distinction.
     assert "absolute imports" in body, (
@@ -202,8 +199,7 @@ def test_agents_md_documents_route_wiring_polish() -> None:
         "`up to 5 requests in the minute window` (#875, a32 TESTER)"
     )
     assert "the 6th gets 429" in body, (
-        "AGENTS.md must pin the slowapi semantics wording — "
-        "`the 6th gets 429` (#875, a32 TESTER)"
+        "AGENTS.md must pin the slowapi semantics wording — `the 6th gets 429` (#875, a32 TESTER)"
     )
 
 
@@ -273,24 +269,27 @@ def test_doc_page_references_canonical_specs() -> None:
     assert "bcrypt" in body.lower()
 
 
-@pytest.mark.parametrize("expected_event", [
-    "signup",
-    "verify",
-    "verify.fail",
-    "login.success",
-    "login.fail",
-    "approve",
-    "reject",
-    "password_reset.request",
-    "password_reset.fail",
-    "password_reset.success",
-    "admin.login.success",
-    "admin.login.fail",
-    "admin.logout",
-    "admin.signin.request",
-    "admin.signin.success",
-    "admin.signin.fail",
-])
+@pytest.mark.parametrize(
+    "expected_event",
+    [
+        "signup",
+        "verify",
+        "verify.fail",
+        "login.success",
+        "login.fail",
+        "approve",
+        "reject",
+        "password_reset.request",
+        "password_reset.fail",
+        "password_reset.success",
+        "admin.login.success",
+        "admin.login.fail",
+        "admin.logout",
+        "admin.signin.request",
+        "admin.signin.success",
+        "admin.signin.fail",
+    ],
+)
 def test_doc_lists_documented_audit_events(expected_event: str) -> None:
     """If we add a new audit event we want to remember to document it
     on the guarantees page so consumers can rely on it. This test
@@ -308,9 +307,7 @@ def test_doc_lists_documented_audit_events(expected_event: str) -> None:
 # undocumented new event slips through entirely). The two-way parity check
 # below closes that gap so the doc and the source can't drift independently.
 
-_EVENTS_LINE_RE = re.compile(
-    r"^- \*\*Events emitted:\*\*\s*(.+)$", re.MULTILINE
-)
+_EVENTS_LINE_RE = re.compile(r"^- \*\*Events emitted:\*\*\s*(.+)$", re.MULTILINE)
 _BACKTICKED_RE = re.compile(r"`([a-zA-Z0-9_.]+)`")
 
 
@@ -413,16 +410,24 @@ def test_doc_documents_password_change_intent() -> None:
     assert "CSRF" in body
 
 
-def test_agents_md_lists_admin_api_intentionally_hidden() -> None:
-    """#570: ``/admin/api/*`` is intentionally hidden from /openapi.json.
-    AGENTS.md must explain that to AI agents driving parbaked, with a
-    pointer at the source. Without this, agents that hit /openapi.json
-    and don't see admin routes assume parbaked has no admin API.
-    """
+def test_agents_md_pins_admin_api_envelope() -> None:
     body = (REPO_ROOT / "AGENTS.md").read_text()
-    assert "/admin/api" in body
-    assert "openapi.json" in body
-    assert "include_in_schema" in body or "intentionally hidden" in body.lower()
+    section = body.split("### Admin JSON+Bearer API", 1)[1].split("\n## ", 1)[0]
+    for fragment in (
+        "published in `/openapi.json`",
+        "{ok, users, next_cursor}",
+        "{ok, user}",
+        "{ok, user, fired_hooks}",
+        "{ok, email, token_issued, valid_for_hours}",
+        "{ok, jti, email, invite_url, expires_at}",
+        "{ok, jti, email, revoked}",
+        "204 No Content",
+        "ratelimit_admin_login",
+        "ratelimit_admin_reset",
+    ):
+        assert fragment in section
+    for code in (400, 401, 403, 404, 409, 422, 429):
+        assert f"`{code}`" in section
 
 
 def test_agents_md_catalogue_lists_all_email_templates() -> None:
@@ -458,6 +463,7 @@ def test_register_docstring_warns_about_thread_kill_asymmetry() -> None:
     so a future cleanup doesn't strip it.
     """
     from parbaked.queue import register
+
     # Newlines in the docstring break naïve substring matches — normalise
     # whitespace first so the test pins meaning, not formatting.
     doc = " ".join((register.__doc__ or "").lower().split())
@@ -500,9 +506,7 @@ def test_readme_documents_v15_eject_runtime_lift_scope_split() -> None:
     """
     body = (REPO_ROOT / "README.md").read_text()
     # The v1.5 / #972 runtime-lift roadmap reference must be present.
-    assert "#972" in body, (
-        "README.md must reference #972 for the v1.5 runtime lift"
-    )
+    assert "#972" in body, "README.md must reference #972 for the v1.5 runtime lift"
     assert "v1.5" in body
     # The honest framing of what's NOT yet portable must name the
     # parbaked-runtime CMD that the export still boots from.
@@ -521,12 +525,10 @@ def test_agents_md_documents_v15_eject_runtime_lift_scope_split() -> None:
     the pre-clarification framing.
     """
     body = (REPO_ROOT / "AGENTS.md").read_text()
-    assert "What \"no lobster trap\" means in v1.4.x" in body, (
+    assert 'What "no lobster trap" means in v1.4.x' in body, (
         "AGENTS.md off-boarding section must carry the scope-split heading (#812)"
     )
-    assert "#972" in body, (
-        "AGENTS.md must reference #972 for the v1.5 runtime lift"
-    )
+    assert "#972" in body, "AGENTS.md must reference #972 for the v1.5 runtime lift"
     assert "v1.5.0" in body
     # The current Dockerfile CMD that still imports parbaked must be
     # named so the runtime-coupling-today claim is verifiable.
