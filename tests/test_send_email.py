@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -42,7 +43,9 @@ def test_send_email_uses_active_transport(make_app) -> None:
     email = RecordingEmail()
     make_app("active", email)
 
-    send_email("alice@example.com", "Welcome", "Hello!")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        send_email("alice@example.com", "Welcome", "Hello!")
 
     assert email.messages == [EmailMessage("alice@example.com", "Welcome", "Hello!")]
 

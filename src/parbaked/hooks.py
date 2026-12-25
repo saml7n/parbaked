@@ -45,6 +45,10 @@ logger = logging.getLogger("parbaked.hooks")
 UserCallback = Callable[[User], None]
 
 
+class DeleteHookError(RuntimeError):
+    """The consumer's account-deletion hook failed."""
+
+
 @dataclass
 class Hooks:
     """Bundle of optional lifecycle callbacks.
@@ -91,7 +95,7 @@ class Hooks:
         except Exception as exc:  # noqa: BLE001 — consumer callback boundary
             if event == "delete":
                 logger.exception("Lifecycle hook on_delete raised; user scrub aborted.")
-                raise RuntimeError("Account deletion hook failed.") from exc
+                raise DeleteHookError("Account deletion hook failed.") from exc
             logger.exception(
                 "Lifecycle hook on_%s raised; swallowed so parbaked can continue.",
                 event,

@@ -275,6 +275,22 @@ def test_delete_me_fires_on_delete_hook(setup) -> None:
     assert scrubbed_user.password_hash == "!deleted!"
 
 
+def test_delete_me_hook_can_compute_account_age(setup, monkeypatch) -> None:
+    client, buf, pb, _ = setup
+    _, jwt = _sign_up_and_get_token(client, buf, pb, "alice@example.com", "originalpassword")
+    ages = []
+
+    def on_delete(user: User) -> None:
+        ages.append(user.revoked_at - user.created_at)
+
+    monkeypatch.setattr(pb.hooks, "on_delete", on_delete)
+    response = client.delete("/auth/me", headers={"Authorization": f"Bearer {jwt}"})
+
+    assert response.status_code == 204
+    (age,) = ages
+    assert age.total_seconds() >= 0
+
+
 @pytest.mark.parametrize("child_first", [False, True], ids=["fk-violation", "child-first"])
 def test_delete_me_respects_consumer_foreign_keys(setup, monkeypatch, caplog, child_first) -> None:
     client, buf, pb, _ = setup
@@ -333,7 +349,11 @@ def test_delete_me_respects_consumer_foreign_keys(setup, monkeypatch, caplog, ch
         assert [e["user_id"] for e in deleted_events] == [user_id]
     else:
         assert response.status_code == 500
-        assert response.text == "Internal Server Error"
+        assert response.json() == {"detail": "Account deletion failed."}
+        responses = client.get("/openapi.json").json()["paths"]["/auth/me"]["delete"]["responses"]
+        assert responses["500"]["content"]["application/json"]["schema"] == {
+            "$ref": "#/components/schemas/ErrorResponse",
+        }
         assert stored.model_dump() == original
         assert (parent_count, child_count) == (1, 1)
         assert not deleted_events

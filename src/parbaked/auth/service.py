@@ -975,15 +975,21 @@ def delete_user(
     scrubbed :class:`User` so callers can pass it into additional
     logging / response bodies.
     """
+    revoked_at = datetime.now(UTC)
     scrubbed_fields = {
-        "revoked_at": datetime.now(UTC),
+        "revoked_at": revoked_at,
         "status": UserStatus.rejected,
         "email": _scrubbed_email_for(user.id),
         "name": "",
         "password_hash": _DELETED_PASSWORD_HASH,
     }
     if hooks.on_delete is not None:
-        hooks.fire("delete", User(**(user.model_dump() | scrubbed_fields)))
+        tz = user.created_at.tzinfo
+        snapshot_revoked_at = (
+            revoked_at.replace(tzinfo=None) if tz is None else revoked_at.astimezone(tz)
+        )
+        snapshot = user.model_dump() | scrubbed_fields | {"revoked_at": snapshot_revoked_at}
+        hooks.fire("delete", User(**snapshot))
 
     user.sqlmodel_update(scrubbed_fields)
     session.add(user)

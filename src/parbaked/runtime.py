@@ -334,7 +334,12 @@ def send_email(
     Outside a request, use this after ``create_app()`` in a single-app process.
     Transport errors propagate to the caller.
     """
-    pb = _pb_from_request(request) if request is not None else _get_active()
+    pb = _pb_from_request(request) if request is not None else _active
+    if pb is None:
+        raise RuntimeError(
+            "parbaked.runtime has no active instance — "
+            "call create_app() before calling send_email()."
+        )
     email = getattr(pb, "email", None)
     if email is None:
         raise RuntimeError("The active parbaked instance has no email transport configured.")
