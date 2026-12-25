@@ -15,6 +15,7 @@ The public API surface — ``create_app``, ``current_user``, ``get_session``,
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -27,7 +28,7 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from sqlalchemy import event, text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, make_url
 from sqlmodel import Session, SQLModel, create_engine
 
 from parbaked._log_filters import install_access_log_redaction
@@ -89,15 +90,19 @@ def _install_sqlite_fk_pragma(engine: Engine) -> None:
 
 
 def _resolve_relative_sqlite_url(url: str, project_root: Path) -> str:
-    """Resolve a relative ``sqlite:///`` file URL against ``project_root`` (#801)."""
-    if not url.startswith("sqlite:///") or url.startswith("sqlite:////"):
+    """Resolve a relative SQLite file URL (including explicit drivers like
+    ``sqlite+pysqlite:///``) against ``project_root`` (#801)."""
+    try:
+        parsed = make_url(url)
+    except Exception:
         return url
-    rest = url[len("sqlite:///") :]
-    path_part, sep, query = rest.partition("?")
-    if not path_part or path_part == ":memory:" or Path(path_part).is_absolute():
+    if parsed.get_backend_name() != "sqlite":
         return url
-    resolved = (project_root / path_part).resolve()
-    return f"sqlite:///{resolved}{sep}{query}"
+    db = parsed.database
+    if not db or db == ":memory:" or Path(db).is_absolute():
+        return url
+    resolved = str((project_root / db).resolve())
+    return parsed.set(database=resolved).render_as_string(hide_password=False)
 
 
 def _validate_frontend_mount_containment(
@@ -284,8 +289,12 @@ class Parbaked:
         on_reject: UserCallback | None = None,
         on_delete: UserCallback | None = None,
     ) -> None:
-        self.app_id: str = f"app_{uuid.uuid4().hex[:12]}"
         resolved_root = Path(project_root).resolve() if project_root is not None else None
+        if resolved_root is not None:
+            digest = hashlib.sha256(str(resolved_root).encode("utf-8")).hexdigest()[:12]
+            self.app_id: str = f"app_{digest}"
+        else:
+            self.app_id = f"app_{uuid.uuid4().hex[:12]}"
         raw_secrets = Path(secrets_file)
         if resolved_root is not None and not raw_secrets.is_absolute():
             self._secrets_file = resolved_root / raw_secrets

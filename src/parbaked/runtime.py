@@ -453,9 +453,13 @@ def _discover_routes(
     }
     parbaked_paths.discard(None)  # type: ignore[arg-type]
 
-    import uuid
+    import hashlib
 
-    namespace = app_id or f"app_{uuid.uuid4().hex[:12]}"
+    if app_id is not None:
+        namespace = app_id
+    else:
+        digest = hashlib.sha256(str(routes_dir.resolve()).encode("utf-8")).hexdigest()[:12]
+        namespace = f"app_{digest}"
     count = 0
     for file_path in sorted(routes_dir.rglob("*.py")):
         if file_path.name.startswith("_"):

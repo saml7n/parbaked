@@ -200,3 +200,49 @@ def test_failed_route_import_cleans_up_sys_modules(
 
     after_keys = {k for k in sys.modules if k.startswith("parbaked_routes_")}
     assert after_keys == before_keys
+
+
+def test_same_project_restart_keeps_stable_route_module_name(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hermetic_parbaked_env: None,
+) -> None:
+    """#802: restarting the same app preserves route __name__ for durable queue function_ref."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    proj = tmp_path / "restart_app"
+    _write_project(proj, app_name="RestartApp", tag="restart")
+
+    monkeypatch.chdir(outside)
+    app_1 = create_app(config_path=proj, banner=False)
+    app_2 = create_app(config_path=proj, banner=False)
+
+    mod_1 = TestClient(app_1).get("/api/users/").json()["module"]
+    mod_2 = TestClient(app_2).get("/api/users/").json()["module"]
+    assert mod_1 == mod_2
+    assert mod_1.startswith("parbaked_routes_app_")
+
+
+def test_create_app_resolves_explicit_sqlite_driver_relative_url(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hermetic_parbaked_env: None,
+) -> None:
+    """#801: explicit SQLite driver URLs (sqlite+pysqlite:///./...) resolve under project_root."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    proj = tmp_path / "pysqlite_app"
+    _write_project(proj, app_name="PySqliteApp", tag="pysqlite")
+    (proj / "parbaked.toml").write_text(
+        'app_name = "PySqliteApp"\n'
+        'app_url = "http://testserver"\n'
+        'admin_email = "admin@example.com"\n'
+        'database_url = "sqlite+pysqlite:///./custom.db"\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(outside)
+    create_app(config_path=proj, banner=False)
+
+    assert (proj / "custom.db").exists()
+    assert not (outside / "custom.db").exists()
