@@ -21,7 +21,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from pydantic import ValidationError as _PydValidationError
-from sqlalchemy import Column, MetaData, Table, inspect, text
+from sqlalchemy import CheckConstraint, MetaData, Table, inspect, text
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.dialects.postgresql import CreateEnumType
@@ -48,10 +48,10 @@ DEFAULT_OUTPUT = Path("parbaked-export")
 # First line of every parbaked-generated MANIFEST.md — the sentinel that
 # distinguishes a prior eject (safe to overwrite without ``--force``) from
 # a user-supplied directory we shouldn't be writing into (#290). The
-# ``(v1)`` is the on-disk manifest version: a future breaking change to
-# the export layout bumps this to ``(v2)`` so callers parsing the manifest
+# The suffix is the on-disk manifest version: a breaking change to
+# the export format bumps it so callers parsing the manifest
 # can branch deliberately.
-MANIFEST_SENTINEL = "# parbaked-export (v1)"
+MANIFEST_SENTINEL = "# parbaked-export (v2)"
 
 # The parbaked-owned tables — the off-boarding archive's stability contract
 # is scoped to exactly these. Eject also walks ``SQLModel.metadata.tables``
@@ -313,40 +313,13 @@ def _metadata_indexes_for(table: Table) -> list:
     return sorted(table.indexes, key=lambda ix: ix.name or "")
 
 
-def _sqlite_friendly_table(table: Table) -> Table:
-    """Return a copy of ``table`` with any ``Enum`` column rewritten as a
-    ``VARCHAR + CHECK`` column so the SQLite-dialect DDL is watertight.
-
-    Pre-fix (#577), parbaked-owned tables were rendered with the Postgres
-    dialect into the one-and-only ``schema.sql``. SQLite-targeted reloads
-    failed on line 5: ``CREATE TYPE userstatus AS ENUM (...)`` is not
-    SQLite syntax. The fix splits schema output into per-dialect files;
-    on the SQLite side we keep the enum's value-set enforced by mirroring
-    SQLAlchemy's ``native_enum=False, create_constraint=True`` behaviour
-    — a column-level ``CHECK (status IN (...))`` clause.
-    """
-    new_md = MetaData()
-    new_cols: list[Column] = []
-    for col in table.columns:
-        if isinstance(col.type, SAEnum):
-            enum_type = col.type
-            new_type = SAEnum(
-                *enum_type.enums,
-                name=enum_type.name,
-                native_enum=False,
-                create_constraint=True,
-            )
-            new_col = Column(
-                col.name,
-                new_type,
-                primary_key=col.primary_key,
-                nullable=col.nullable,
-                unique=col.unique,
-            )
-        else:
-            new_col = col._copy()
-        new_cols.append(new_col)
-    return Table(table.name, new_md, *new_cols)
+def _sqlite_friendly_table(table: Table, metadata: MetaData) -> Table:
+    """Copy all constraints and enforce enum values on SQLite (#577)."""
+    copied = table.to_metadata(metadata)
+    for col in copied.columns:
+        if isinstance(col.type, SAEnum) and not col.type.create_constraint:
+            copied.append_constraint(CheckConstraint(col.in_(col.type.enums), name=col.type.name))
+    return copied
 
 
 def _render_postgres_schema_sql(consumer_tables: list | None = None) -> str:
@@ -467,12 +440,21 @@ def _render_sqlite_schema_sql(
         for _index_name, ddl in live_indexes.get(table_name, []):
             chunks.append(ddl.rstrip(";") + ";")
 
-    for model in _EXPORTED_TABLES:
-        ddl = str(
-            CreateTable(_sqlite_friendly_table(model.__table__)).compile(dialect=sqlite.dialect())
-        ).strip()
+    metadata = MetaData()
+    tables = [model.__table__ for model in _EXPORTED_TABLES]
+    sqlite_tables = {
+        table.key: _sqlite_friendly_table(table, metadata) for table in (*tables, *consumer_tables)
+    }
+    for table in (*tables, *consumer_tables):
+        for foreign_key in table.foreign_keys:
+            target = foreign_key.column.table
+            if target.key not in metadata.tables:
+                target.to_metadata(metadata)
+
+    for table in tables:
+        ddl = str(CreateTable(sqlite_tables[table.key]).compile(dialect=sqlite.dialect())).strip()
         chunks.append(_tidy_ddl(ddl) + ";")
-        _emit_indexes_for(model.__tablename__)
+        _emit_indexes_for(table.name)
         chunks.append("")
 
     if consumer_tables:
@@ -484,7 +466,7 @@ def _render_sqlite_schema_sql(
         chunks.append("")
         for table in consumer_tables:
             ddl = str(
-                CreateTable(_sqlite_friendly_table(table)).compile(dialect=sqlite.dialect())
+                CreateTable(sqlite_tables[table.key]).compile(dialect=sqlite.dialect())
             ).strip()
             chunks.append(_tidy_ddl(ddl) + ";")
             _emit_indexes_for(table.name)
@@ -631,6 +613,7 @@ def _dump_consumer_table_csv(engine, table, csv_path: Path) -> int:
 # uniformly to ALL nullable columns (datetime, int, str, …) so the
 # eject reader has one rule.
 _NULL_MARKER = "\\N"
+_NULL_LIKE_CELL = re.compile(r"\\+N")
 
 
 def _serialize_cell(value):
@@ -663,26 +646,18 @@ def _serialize_cell(value):
     # explicit branch.
     if isinstance(value, (int, float, Decimal)):
         return value
-    return _safe_csv_cell(str(value))
+    cell = str(value)
+    if _NULL_LIKE_CELL.fullmatch(cell):
+        return "\\" + cell
+    return _safe_csv_cell(cell)
 
 
-def _deserialize_cell(value: str):
-    """Inverse of :func:`_serialize_cell` for the NULL marker (#811).
-
-    The bare minimum the re-hydration round-trip needs: map the
-    canonical NULL marker (:data:`_NULL_MARKER`) back to Python
-    ``None`` before handing the cell to SQLModel. Every other value
-    is returned verbatim — SQLModel's Pydantic validators handle the
-    type coercion (ISO 8601 → datetime, "1" / "0" → bool, etc.).
-
-    Symmetric with :func:`_serialize_cell` so the contract is one
-    line: write ``\\N`` for NULL on the way out, read ``\\N`` as
-    None on the way back in. Operators using ``psql``'s ``COPY ...
-    WITH (NULL '\\N')`` get the same semantics natively — see
-    ``docs/data-format-guarantees.md``.
-    """
+def _deserialize_cell(value: str, *, format_version: int = 2) -> str | None:
+    """Decode NULL and undo its literal escape (only in v2 exports)."""
     if value == _NULL_MARKER:
         return None
+    if format_version >= 2 and _NULL_LIKE_CELL.fullmatch(value):
+        return value[1:]
     return value
 
 
@@ -1231,13 +1206,11 @@ from parbaked **v{__version__}**.
   of the parbaked engine you ejected from). Kept for back-compat; prefer
   the dialect-suffixed files for new tooling.
 - ``data/`` — one CSV per table, parbaked-owned and consumer-defined,
-  UTF-8, quoted strings. **NULL marker:** SQL NULL cells are written
-  as ``\\N`` (the PostgreSQL ``COPY`` default) so the empty-string
-  value and the NULL value can be told apart on re-import. Load with
-  ``\\copy <table> FROM '<table>.csv' WITH (FORMAT csv, HEADER, NULL
-  '\\N')`` for native Postgres semantics; for SQLite, import normally
-  then ``UPDATE <table> SET <col> = NULL WHERE <col> = '\\N'`` for each
-  nullable column (#811).
+  UTF-8, quoted strings. SQL NULL is written as ``\\N``. Non-NULL values
+  consisting of one or more backslashes followed by a capital N gain one
+  leading backslash. To restore, decode the exact NULL marker first, then
+  remove one leading backslash from the escaped literals. See
+  [CSV NULL marker](https://github.com/saml7n/parbaked/blob/main/docs/data-format-guarantees.md#csv-null-marker-811).
 
 ### Parbaked-owned tables
 
@@ -1342,7 +1315,7 @@ def _looks_like_prior_eject(output_dir: Path) -> bool:
             first_line = fh.readline().rstrip("\n")
     except OSError:
         return False
-    # Accept the new ``# parbaked-export (v1)`` sentinel AND the old
+    # Accept the versioned ``# parbaked-export`` sentinel AND the old
     # ``# parbaked export manifest`` heading from pre-#290 exports —
     # without this, an upgrade re-eject over an existing
     # ``parbaked-export/`` would be refused (#290 Devin).

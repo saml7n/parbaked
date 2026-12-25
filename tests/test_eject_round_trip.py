@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import csv
 import os
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
@@ -26,6 +28,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi import FastAPI
+from sqlalchemy import CheckConstraint, ForeignKeyConstraint
 from sqlmodel import Field, Session, SQLModel, create_engine
 
 from parbaked import ParbakedConfig
@@ -89,6 +92,7 @@ def test_deserialize_cell_is_inverse_of_serialize_cell_for_null() -> None:
     assert _deserialize_cell("2026-05-23T10:00:00+00:00") == (
         "2026-05-23T10:00:00+00:00"
     )
+    assert _deserialize_cell(r"\\N", format_version=1) == r"\\N"
 
 
 # ---------- integration: SQLModel re-hydration ----------
@@ -273,6 +277,66 @@ def test_eject_csv_handles_other_nullable_types(tmp_path: Path) -> None:
     assert rehydrated.nullable_str is None
     assert rehydrated.nullable_int is None
     assert rehydrated.nullable_dt is None
+
+
+def test_eject_restores_consumer_constraints_and_literal_null_markers(tmp_path: Path) -> None:
+    class EjectParent(SQLModel, table=True):
+        id: int = Field(primary_key=True)
+
+    class EjectChild(SQLModel, table=True):
+        __table_args__ = (
+            ForeignKeyConstraint(
+                ["parent_id"], ["ejectparent.id"], ondelete="CASCADE", onupdate="CASCADE"
+            ),
+            CheckConstraint("quantity > 0", name="positive_quantity"),
+        )
+
+        id: int = Field(primary_key=True)
+        parent_id: int
+        quantity: int
+        note: str | None = None
+
+    config = _seed_db_with_unverified_user(tmp_path)
+    engine = create_engine(config.database_url)
+    notes = [None, r"\N", r"\\N", "", r"data\N"]
+    with Session(engine) as session:
+        session.add(EjectParent(id=1))
+        session.commit()
+        for ident, note in enumerate(notes, 1):
+            session.add(EjectChild(id=ident, parent_id=1, quantity=1, note=note))
+        session.commit()
+
+    out = eject(tmp_path / "export", config=config)
+    with (out / "data" / "ejectchild.csv").open(newline="") as fh:
+        rows = sorted(csv.DictReader(fh), key=lambda row: int(row["id"]))
+    assert [row["note"] for row in rows] == [r"\N", r"\\N", r"\\\N", "", r"data\N"]
+
+    ddl = (out / "schema.sqlite.sql").read_text()
+    assert (out / "schema.sql").read_text() == ddl
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.executescript(ddl)
+        conn.execute("INSERT INTO ejectparent VALUES (1)")
+        conn.executemany(
+            "INSERT INTO ejectchild (id, parent_id, quantity, note) VALUES (?, ?, ?, ?)",
+            [
+                tuple(
+                    _deserialize_cell(row[col]) for col in ("id", "parent_id", "quantity", "note")
+                )
+                for row in rows
+            ],
+        )
+        assert conn.execute("SELECT note FROM ejectchild ORDER BY id").fetchall() == [
+            (note,) for note in notes
+        ]
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY constraint failed"):
+            conn.execute("INSERT INTO ejectchild VALUES (6, 99, 1, NULL)")
+        with pytest.raises(sqlite3.IntegrityError, match="positive_quantity"):
+            conn.execute("INSERT INTO ejectchild VALUES (6, 1, 0, NULL)")
+        conn.execute("UPDATE ejectparent SET id = 2 WHERE id = 1")
+        assert conn.execute("SELECT DISTINCT parent_id FROM ejectchild").fetchall() == [(2,)]
+        conn.execute("DELETE FROM ejectparent WHERE id = 2")
+        assert conn.execute("SELECT count(*) FROM ejectchild").fetchone() == (0,)
 
 
 def test_eject_csv_round_trip_after_verification(tmp_path: Path) -> None:
