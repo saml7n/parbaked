@@ -32,3 +32,7 @@ script uses today's UTC date. Use `--summary` to add an introductory paragraph.
 The script inserts the new section above the release history in `CHANGELOG.md`
 and removes the consumed fragments unless `--keep-fragments` is set. Review
 and commit the updated changelog and fragment removals together.
+
+If fragment removal fails, rerun the same assembly command before adding or
+editing fragments. The temporary `.CHANGELOG.md.cleanup.json` record lets the
+script finish cleanup without rewriting the release entry. Do not commit it.

@@ -1,3 +1,4 @@
+import os
 import runpy
 import subprocess
 import sys
@@ -286,6 +287,78 @@ def test_duplicate_release_is_rejected_without_writing(tmp_path, release_files):
     assert "release 1.4.1 already exists" in result.stderr
     assert changelog.read_text(encoding="utf-8") == PREAMBLE + HISTORY
     assert fragment.is_file()
+
+
+@pytest.mark.parametrize("change", [None, "fragment", "section"])
+def test_retry_after_second_fragment_unlink_fails(
+    tmp_path, release_files, monkeypatch, capsys, change
+):
+    changelog, fragments = release_files
+    first = fragments / "12.fixed.md"
+    second = fragments / "13.fixed.md"
+    first.write_text("- First fix.\n", encoding="utf-8")
+    second.write_text("- Second fix.\n", encoding="utf-8")
+    unlink = Path.unlink
+    record = tmp_path / ".CHANGELOG.md.cleanup.json"
+    fail_once = True
+
+    def interrupted_unlink(path, *args, **kwargs):
+        nonlocal fail_once
+        if path == Path("CHANGELOG.d") / second.name and fail_once:
+            fail_once = False
+            raise OSError("simulated second unlink failure")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", interrupted_unlink)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--version", "1.5.0", "--date", "2026-12-26"])
+    with pytest.raises(SystemExit, match="1"):
+        runpy.run_path(str(SCRIPT), run_name="__main__")
+
+    assert "simulated second unlink failure" in capsys.readouterr().err
+    written = changelog.read_bytes()
+    assert b"- First fix.\n- Second fix.\n" in written
+    assert not first.exists()
+    assert second.is_file()
+    assert record.is_file()
+
+    def unexpected_write(*args, **kwargs):
+        pytest.fail("retry attempted to replace a file")
+
+    monkeypatch.setattr(os, "replace", unexpected_write)
+    if change == "fragment":
+        second.write_text("- Changed fix.\n", encoding="utf-8")
+        expected_error = "pending cleanup does not match"
+    elif change == "section":
+        changelog.write_bytes(written.replace(b"- First fix.", b"- Edited fix."))
+        expected_error = "release 1.5.0 already exists with different contents"
+
+    if change is not None:
+        with pytest.raises(SystemExit, match="1"):
+            runpy.run_path(str(SCRIPT), run_name="__main__")
+        assert expected_error in capsys.readouterr().err
+        assert second.is_file()
+        assert record.is_file()
+        return
+
+    runpy.run_path(str(SCRIPT), run_name="__main__")
+
+    assert not second.exists()
+    assert not record.exists()
+    assert changelog.read_bytes() == written
+
+
+def test_identical_existing_release_can_consume_fragments(tmp_path, release_files):
+    changelog, fragments = release_files
+    fragment = fragments / "12.fixed.md"
+    fragment.write_text("- Earlier fix.\n", encoding="utf-8")
+    args = ("--version", "1.4.1", "--date", "2026-12-25")
+
+    result = run_assembler(tmp_path, *args)
+
+    assert result.returncode == 0, result.stderr
+    assert not fragment.exists()
+    assert changelog.read_text(encoding="utf-8") == PREAMBLE + HISTORY
 
 
 def test_repo_fragments_are_valid():
