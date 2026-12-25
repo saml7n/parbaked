@@ -76,7 +76,12 @@ jobs:
                   text=True,
               )
               subject = body.splitlines()[0] if body.splitlines() else ""
-              matches = [line for line in body.splitlines() if trailer_re.match(line)]
+              trailers = subprocess.check_output(
+                  ["git", "interpret-trailers", "--parse"],
+                  input=body,
+                  text=True,
+              )
+              matches = [line for line in trailers.splitlines() if trailer_re.match(line)]
               if matches:
                   offenders.append((rev, subject, matches))
 
