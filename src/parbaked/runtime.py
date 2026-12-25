@@ -106,8 +106,7 @@ def _get_active() -> Parbaked:
     )
     if _active is None:
         raise RuntimeError(
-            "parbaked.runtime has no active instance — call create_app() "
-            "before issuing requests."
+            "parbaked.runtime has no active instance — call create_app() before issuing requests."
         )
     return _active
 
@@ -451,15 +450,11 @@ def _discover_routes(app: FastAPI, routes_dir: Path) -> tuple[int, dict[str, int
         try:
             module = _load_route_module(file_path, module_name)
         except Exception as exc:
-            raise RuntimeError(
-                f"Failed to import route file {file_path}: {exc}"
-            ) from exc
+            raise RuntimeError(f"Failed to import route file {file_path}: {exc}") from exc
 
         router = getattr(module, "router", None)
         if not isinstance(router, APIRouter):
-            logger.debug(
-                "Skipping %s — no module-level `router: APIRouter`.", file_path
-            )
+            logger.debug("Skipping %s — no module-level `router: APIRouter`.", file_path)
             continue
         prefix = _path_to_prefix(rel)
 
@@ -730,6 +725,7 @@ def create_app(
     # FastAPI itself doesn't touch cwd; the only callers that do are
     # the discovery helpers we want to redirect anyway.
     import os
+
     prev_cwd = Path.cwd()
     chdir_done = False
     if config_path is not None and config is None:
@@ -779,14 +775,17 @@ def _create_app_inner(
         # point. Sibling-family completion of #734.
         from pydantic import ValidationError as _ValidationError
         from sqlalchemy.exc import NoSuchModuleError as _NoSuchModuleError
+
         try:
             config = ParbakedConfig()
         except _ValidationError as exc:
             from parbaked.cli._db import _format_validation_error
+
             print(f"✗ {_format_validation_error(exc)}", file=sys.stderr)
             sys.exit(1)
         except _NoSuchModuleError as exc:
             from parbaked.cli._db import _format_no_such_module
+
             print(f"✗ {_format_no_such_module(exc)}", file=sys.stderr)
             sys.exit(1)
 
@@ -829,6 +828,7 @@ def _create_app_inner(
     # reachable in both envs: the OpenAPI contract is the API contract,
     # and existing tests/external clients depend on it.
     from parbaked import __version__ as _pb_version
+
     _is_prod = config.env == "production"
     app = FastAPI(
         title=config.app_name,
@@ -872,6 +872,7 @@ def _create_app_inner(
     # ``"normal"``) preserves pre-#387 behaviour exactly — banner on,
     # logger at INFO.
     import os as _os
+
     _verbosity = _os.environ.get("PARBAKED_VERBOSITY", "").strip().lower()
     if _verbosity == "quiet":
         show_banner = False
@@ -884,10 +885,12 @@ def _create_app_inner(
     # the parbaked CLI parent pre-flight) gets the same friendly stderr
     # text + exit 1 envelope instead of a raw sqlalchemy traceback.
     from sqlalchemy.exc import NoSuchModuleError as _NoSuchModuleError_pb
+
     try:
         pb = Parbaked(app, config=config, banner=False, **merged_kwargs)
     except _NoSuchModuleError_pb as exc:
         from parbaked.cli._db import _format_no_such_module
+
         print(f"✗ {_format_no_such_module(exc)}", file=sys.stderr)
         sys.exit(1)
     # Set the parbaked logger level AFTER ``Parbaked.__init__`` runs —
@@ -909,9 +912,7 @@ def _create_app_inner(
     # for removal in v1.5.
     _active = pb
 
-    resolved_routes_dir = (
-        Path(routes_dir) if routes_dir is not None else Path(config.routes_dir)
-    )
+    resolved_routes_dir = Path(routes_dir) if routes_dir is not None else Path(config.routes_dir)
     route_count, route_breakdown = _discover_routes(app, resolved_routes_dir)
 
     # Framework-level trailing-slash alias pass (#618 for POST, #666
@@ -938,6 +939,7 @@ def _create_app_inner(
     # lives — alongside the route that ``enqueue``'s the function) had
     # a chance to populate the registry.
     from parbaked import queue as _queue
+
     if _queue._REGISTRY:
         worker = _queue.JobWorker(pb.engine)
         worker.start()
@@ -968,13 +970,15 @@ def _create_app_inner(
 #: from a snapshot taken after the consumer's ``models.py`` imports, so
 #: the banner can report "N consumer tables" without counting the auth /
 #: schema-version tables the kernel installs unconditionally.
-_PARBAKED_OWNED_TABLES = frozenset({
-    "users",
-    "_parbaked_schema_version",
-    "_parbaked_admin_signin_nonce",
-    "_parbaked_admin_revocations",
-    "_parbaked_jobs",  # #308 part 1 / #445 — durable job queue
-})
+_PARBAKED_OWNED_TABLES = frozenset(
+    {
+        "users",
+        "_parbaked_schema_version",
+        "_parbaked_admin_signin_nonce",
+        "_parbaked_admin_revocations",
+        "_parbaked_jobs",  # #308 part 1 / #445 — durable job queue
+    }
+)
 
 
 #: URL prefixes the SPA fallback must refuse — anything under these is a
@@ -1126,8 +1130,7 @@ def _autoload_consumer_models() -> list[str]:
     # module from sys.modules; see test_models_autoload.)
     after = set(SQLModel.metadata.tables)
     new_consumer = sorted(
-        name for name in after
-        if name not in _PARBAKED_OWNED_TABLES and name not in before
+        name for name in after if name not in _PARBAKED_OWNED_TABLES and name not in before
     )
     if new_consumer:
         return new_consumer
@@ -1136,9 +1139,7 @@ def _autoload_consumer_models() -> list[str]:
     # tables, so the subtraction-against-before came up empty. Fall
     # back to "everything in metadata that isn't parbaked-owned" so the
     # banner still reflects what the consumer has declared.
-    return sorted(
-        name for name in after if name not in _PARBAKED_OWNED_TABLES
-    )
+    return sorted(name for name in after if name not in _PARBAKED_OWNED_TABLES)
 
 
 #: Lifecycle hook names auto-discovered from ``hooks.py`` (#288). Mirrors
@@ -1529,12 +1530,8 @@ def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
                 return response
             if body is None or CSP_NONCE_PLACEHOLDER.encode() not in body:
                 return response
-            rewritten = body.replace(
-                CSP_NONCE_PLACEHOLDER.encode(), nonce.encode()
-            )
-            html_response = HTMLResponse(
-                rewritten, status_code=response.status_code
-            )
+            rewritten = body.replace(CSP_NONCE_PLACEHOLDER.encode(), nonce.encode())
+            html_response = HTMLResponse(rewritten, status_code=response.status_code)
             # The body changes on every response because the substituted
             # nonce is per-request. The FileResponse's ETag /
             # Last-Modified are stat-derived (inode, mtime, size) and

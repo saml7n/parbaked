@@ -214,9 +214,7 @@ def _resend_verify_for_pending(
         return None
 
     verify_token = create_verify_token(user.id, config)
-    verify_url = (
-        f"{config.app_url.rstrip('/')}{verify_url_prefix}/verify/{verify_token}"
-    )
+    verify_url = f"{config.app_url.rstrip('/')}{verify_url_prefix}/verify/{verify_token}"
     verify_message = templates.user_verify_email(user, verify_url, config)
 
     def send_verify_email() -> None:
@@ -367,9 +365,7 @@ def signup_user(
     # response shape stays identical regardless — see ``send_verify_email``
     # plumbing below for how the resend rides the same BackgroundTasks
     # queue as the fresh-signup send so timing stays equalised.
-    existing = session.exec(
-        select(User).where(User.email == email_normalised)
-    ).first()
+    existing = session.exec(select(User).where(User.email == email_normalised)).first()
     if existing is not None:
         # Burn a bcrypt hash so the duplicate-email response time matches
         # the fresh-signup path (which hashes below). Without this,
@@ -392,9 +388,7 @@ def signup_user(
             ip=ip,
             extra={
                 "reason": (
-                    "pre_check_pending_resend"
-                    if send_verify_email is not None
-                    else "pre_check"
+                    "pre_check_pending_resend" if send_verify_email is not None else "pre_check"
                 ),
             },
         )
@@ -454,9 +448,7 @@ def signup_user(
         # the lookup somehow still misses (genuinely unexpected) fall
         # through and let the original IntegrityError surface.
         session.rollback()
-        winner = session.exec(
-            select(User).where(User.email == email_normalised)
-        ).first()
+        winner = session.exec(select(User).where(User.email == email_normalised)).first()
         if winner is not None:
             # No bcrypt burn needed here — hash_password already ran
             # before the failing commit, so this path's timing
@@ -476,11 +468,7 @@ def signup_user(
                 email=winner.email,
                 ip=ip,
                 extra={
-                    "reason": (
-                        "race_pending_resend"
-                        if send_verify_email is not None
-                        else "race"
-                    ),
+                    "reason": ("race_pending_resend" if send_verify_email is not None else "race"),
                 },
             )
             # Same id-randomisation as the pre-check duplicate branch
@@ -521,9 +509,7 @@ def signup_user(
     send_verify_email: Callable[[], None] | None = None
     if config.email_enabled:
         verify_token = create_verify_token(user.id, config)
-        verify_url = (
-            f"{config.app_url.rstrip('/')}{verify_url_prefix}/verify/{verify_token}"
-        )
+        verify_url = f"{config.app_url.rstrip('/')}{verify_url_prefix}/verify/{verify_token}"
         verify_message = templates.user_verify_email(user, verify_url, config)
 
         def send_verify_email() -> None:
@@ -1119,9 +1105,7 @@ def request_email_change(
     # Uniqueness check. The unique constraint on ``users.email`` would
     # ultimately catch this too, but failing here means the user gets a
     # clear 409 instead of a 500 on the eventual swap.
-    collision = session.exec(
-        select(User).where(User.email == normalised)
-    ).first()
+    collision = session.exec(select(User).where(User.email == normalised)).first()
     if collision is not None:
         log_event(
             "user.email_change.request",
@@ -1151,10 +1135,7 @@ def request_email_change(
     token = create_email_change_token(
         user.id, normalised, user.password_hash, user.email_change_nonce, config
     )
-    verify_url = (
-        f"{config.app_url.rstrip('/')}{change_url_prefix}"
-        f"/me/email/verify/{token}"
-    )
+    verify_url = f"{config.app_url.rstrip('/')}{change_url_prefix}/me/email/verify/{token}"
     message = templates.email_change_verify(user, normalised, verify_url, config)
 
     def send_verify() -> bool:
@@ -1320,9 +1301,7 @@ def complete_email_change(
     # between mint and click. The DB unique constraint would also catch
     # this on commit, but checking up-front means the route returns a
     # readable 409 instead of a 500.
-    collision = session.exec(
-        select(User).where(User.email == normalised_new)
-    ).first()
+    collision = session.exec(select(User).where(User.email == normalised_new)).first()
     if collision is not None and collision.id != user.id:
         log_event(
             "user.email_change.fail",

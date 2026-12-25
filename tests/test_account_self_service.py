@@ -110,9 +110,7 @@ def _sign_up_and_get_token(
     user_id = r.json()["user_id"]
 
     # Click the verify link from the console-email log.
-    verify_match = re.search(
-        r"http://[^/]+/(auth/verify/[A-Za-z0-9._-]+)", buf.getvalue()
-    )
+    verify_match = re.search(r"http://[^/]+/(auth/verify/[A-Za-z0-9._-]+)", buf.getvalue())
     assert verify_match is not None, "Verify link not found in email log"
     client.get("/" + verify_match.group(1))
 
@@ -123,9 +121,7 @@ def _sign_up_and_get_token(
     admin_post(client, f"/auth/admin/{user_id}/approve")
 
     # Log in to get a JWT.
-    r = client.post(
-        "/auth/login", json={"email": email, "password": password}
-    )
+    r = client.post("/auth/login", json={"email": email, "password": password})
     assert r.status_code == 200, r.text
     body = r.json()
     token = body["access_token"]
@@ -142,9 +138,7 @@ def _audit_events(caplog) -> list[dict]:
 
 def _verify_email_change_url(buf: StringIO) -> str:
     """Extract the email-change verify URL from the console-email log."""
-    matches = re.findall(
-        r"http://[^/]+/(auth/me/email/verify/[A-Za-z0-9._-]+)", buf.getvalue()
-    )
+    matches = re.findall(r"http://[^/]+/(auth/me/email/verify/[A-Za-z0-9._-]+)", buf.getvalue())
     assert matches, "No email-change verify link found in email log"
     return "/" + matches[-1]
 
@@ -164,13 +158,9 @@ def test_delete_me_requires_auth(setup) -> None:
 
 def test_delete_me_scrubs_row_and_returns_204(setup) -> None:
     client, buf, pb, _ = setup
-    user_id, jwt = _sign_up_and_get_token(
-        client, buf, pb, "alice@example.com", "originalpassword"
-    )
+    user_id, jwt = _sign_up_and_get_token(client, buf, pb, "alice@example.com", "originalpassword")
 
-    r = client.delete(
-        "/auth/me", headers={"Authorization": f"Bearer {jwt}"}
-    )
+    r = client.delete("/auth/me", headers={"Authorization": f"Bearer {jwt}"})
     assert r.status_code == 204, r.text
     assert r.content == b""  # No body on 204
 
@@ -194,9 +184,7 @@ def test_delete_me_scrubs_row_and_returns_204(setup) -> None:
 
 def test_delete_me_revokes_outstanding_jwts(setup) -> None:
     client, buf, pb, _ = setup
-    _, jwt = _sign_up_and_get_token(
-        client, buf, pb, "alice@example.com", "originalpassword"
-    )
+    _, jwt = _sign_up_and_get_token(client, buf, pb, "alice@example.com", "originalpassword")
 
     # JWT works before delete.
     r = client.get("/auth/me", headers={"Authorization": f"Bearer {jwt}"})
@@ -211,9 +199,7 @@ def test_delete_me_revokes_outstanding_jwts(setup) -> None:
 
 def test_delete_me_blocks_old_password_login(setup) -> None:
     client, buf, pb, _ = setup
-    _, jwt = _sign_up_and_get_token(
-        client, buf, pb, "alice@example.com", "originalpassword"
-    )
+    _, jwt = _sign_up_and_get_token(client, buf, pb, "alice@example.com", "originalpassword")
     client.delete("/auth/me", headers={"Authorization": f"Bearer {jwt}"})
 
     # Login with the old email + password fails — the scrubbed email
@@ -227,9 +213,7 @@ def test_delete_me_blocks_old_password_login(setup) -> None:
 
 def test_delete_me_frees_email_for_resignup(setup) -> None:
     client, buf, pb, _ = setup
-    _, jwt = _sign_up_and_get_token(
-        client, buf, pb, "alice@example.com", "originalpassword"
-    )
+    _, jwt = _sign_up_and_get_token(client, buf, pb, "alice@example.com", "originalpassword")
     client.delete("/auth/me", headers={"Authorization": f"Bearer {jwt}"})
 
     # A NEW user can now sign up with the same email — the deleted user's
@@ -258,14 +242,10 @@ def test_delete_me_frees_email_for_resignup(setup) -> None:
 
 def test_delete_me_emits_audit_event(setup, caplog) -> None:
     client, buf, pb, _ = setup
-    user_id, jwt = _sign_up_and_get_token(
-        client, buf, pb, "alice@example.com", "originalpassword"
-    )
+    user_id, jwt = _sign_up_and_get_token(client, buf, pb, "alice@example.com", "originalpassword")
 
     with caplog.at_level(logging.INFO, logger="parbaked.audit"):
-        client.delete(
-            "/auth/me", headers={"Authorization": f"Bearer {jwt}"}
-        )
+        client.delete("/auth/me", headers={"Authorization": f"Bearer {jwt}"})
 
     events = _audit_events(caplog)
     deletion = next(e for e in events if e["event"] == "user.deleted")
@@ -275,9 +255,7 @@ def test_delete_me_emits_audit_event(setup, caplog) -> None:
 
 def test_delete_me_fires_on_delete_hook(setup) -> None:
     client, buf, pb, recorder = setup
-    user_id, jwt = _sign_up_and_get_token(
-        client, buf, pb, "alice@example.com", "originalpassword"
-    )
+    user_id, jwt = _sign_up_and_get_token(client, buf, pb, "alice@example.com", "originalpassword")
 
     # Reset the recorder so the hook assertion ignores the signup/verify/approve
     # noise from setup.
@@ -371,17 +349,13 @@ def test_delete_me_respects_consumer_foreign_keys(setup, monkeypatch, caplog, ch
 
 def test_change_email_requires_auth(setup) -> None:
     client, _, _, _ = setup
-    r = client.post(
-        "/auth/me/email", json={"new_email": "new@example.com"}
-    )
+    r = client.post("/auth/me/email", json={"new_email": "new@example.com"})
     assert r.status_code in (401, 403)
 
 
 def test_change_email_sends_verify_to_new_address(setup) -> None:
     client, buf, pb, _ = setup
-    _, jwt = _sign_up_and_get_token(
-        client, buf, pb, "alice@example.com", "originalpassword"
-    )
+    _, jwt = _sign_up_and_get_token(client, buf, pb, "alice@example.com", "originalpassword")
 
     buf.truncate(0)
     buf.seek(0)
@@ -413,9 +387,7 @@ def test_change_email_sends_verify_to_new_address(setup) -> None:
 
 def test_change_email_full_happy_path(setup) -> None:
     client, buf, pb, _ = setup
-    _, jwt = _sign_up_and_get_token(
-        client, buf, pb, "alice@example.com", "originalpassword"
-    )
+    _, jwt = _sign_up_and_get_token(client, buf, pb, "alice@example.com", "originalpassword")
 
     buf.truncate(0)
     buf.seek(0)
@@ -452,9 +424,7 @@ def test_change_email_full_happy_path(setup) -> None:
 
 def test_change_email_revokes_existing_sessions(setup) -> None:
     client, buf, pb, _ = setup
-    _, jwt = _sign_up_and_get_token(
-        client, buf, pb, "alice@example.com", "originalpassword"
-    )
+    _, jwt = _sign_up_and_get_token(client, buf, pb, "alice@example.com", "originalpassword")
 
     # Pre-change: the JWT works.
     r = client.get("/auth/me", headers={"Authorization": f"Bearer {jwt}"})
@@ -480,9 +450,7 @@ def test_change_email_replay_rejected(setup) -> None:
     the burn (the service sees ``user.email == new_email`` on the second
     click and bails out 400)."""
     client, buf, pb, _ = setup
-    _, jwt = _sign_up_and_get_token(
-        client, buf, pb, "alice@example.com", "originalpassword"
-    )
+    _, jwt = _sign_up_and_get_token(client, buf, pb, "alice@example.com", "originalpassword")
 
     buf.truncate(0)
     buf.seek(0)
@@ -518,9 +486,7 @@ def test_change_email_t1_then_t2_burns_t1_when_t1_clicked_first(setup) -> None:
     "superseded" — the click never reaches the email-mutation path.
     """
     client, buf, pb, _ = setup
-    _, jwt = _sign_up_and_get_token(
-        client, buf, pb, "alice@example.com", "originalpassword"
-    )
+    _, jwt = _sign_up_and_get_token(client, buf, pb, "alice@example.com", "originalpassword")
 
     # T1 — typo destination.
     buf.truncate(0)
@@ -556,9 +522,7 @@ def test_change_email_t1_then_t2_burns_t1_when_t1_clicked_first(setup) -> None:
     # Account email still equals the original — T1 did NOT revert.
     with Session(pb.engine) as session:
         user = session.exec(
-            __import__("sqlmodel").select(User).where(
-                User.email == "alice@example.com"
-            )
+            __import__("sqlmodel").select(User).where(User.email == "alice@example.com")
         ).first()
         assert user is not None
         assert user.email == "alice@example.com"
@@ -579,9 +543,7 @@ def test_change_email_t1_then_t2_burns_t1_after_t2_completes(setup) -> None:
     fails the nonce match → 400 superseded, no email mutation.
     """
     client, buf, pb, _ = setup
-    _, jwt = _sign_up_and_get_token(
-        client, buf, pb, "alice@example.com", "originalpassword"
-    )
+    _, jwt = _sign_up_and_get_token(client, buf, pb, "alice@example.com", "originalpassword")
 
     # T1 — typo destination.
     buf.truncate(0)
@@ -616,16 +578,13 @@ def test_change_email_t1_then_t2_burns_t1_after_t2_completes(setup) -> None:
 
     # Account email is still T2's destination — T1 did NOT revert it.
     from sqlmodel import select as _select
+
     with Session(pb.engine) as session:
-        user = session.exec(
-            _select(User).where(User.email == "alice.correct@example.com")
-        ).first()
+        user = session.exec(_select(User).where(User.email == "alice.correct@example.com")).first()
         assert user is not None, "T2's change should have landed and stuck"
         # And no row exists for the typo address — T1 was burned, not
         # just rejected at the swap point.
-        typo_row = session.exec(
-            _select(User).where(User.email == "alice.typo@example.com")
-        ).first()
+        typo_row = session.exec(_select(User).where(User.email == "alice.typo@example.com")).first()
         assert typo_row is None
 
 
@@ -638,9 +597,7 @@ def test_change_email_password_reset_invalidates_outstanding_link(setup) -> None
     email-change link unusable.
     """
     client, buf, pb, _ = setup
-    _, jwt = _sign_up_and_get_token(
-        client, buf, pb, "alice@example.com", "originalpassword"
-    )
+    _, jwt = _sign_up_and_get_token(client, buf, pb, "alice@example.com", "originalpassword")
 
     buf.truncate(0)
     buf.seek(0)
@@ -654,12 +611,8 @@ def test_change_email_password_reset_invalidates_outstanding_link(setup) -> None
     # Rotate the password via forgot-password.
     buf.truncate(0)
     buf.seek(0)
-    client.post(
-        "/auth/forgot-password", json={"email": "alice@example.com"}
-    )
-    reset_match = re.search(
-        r"http://[^/]+/(auth/reset/[A-Za-z0-9._-]+)", buf.getvalue()
-    )
+    client.post("/auth/forgot-password", json={"email": "alice@example.com"})
+    reset_match = re.search(r"http://[^/]+/(auth/reset/[A-Za-z0-9._-]+)", buf.getvalue())
     assert reset_match is not None
     reset_url = "/" + reset_match.group(1)
     r = client.post(
@@ -687,13 +640,9 @@ def test_change_email_conflict_returns_opaque_202(setup) -> None:
     change request).
     """
     client, buf, pb, _ = setup
-    _, alice_jwt = _sign_up_and_get_token(
-        client, buf, pb, "alice@example.com", "originalpassword"
-    )
+    _, alice_jwt = _sign_up_and_get_token(client, buf, pb, "alice@example.com", "originalpassword")
     # Stand up a second active user.
-    _sign_up_and_get_token(
-        client, buf, pb, "bob@example.com", "originalpassword"
-    )
+    _sign_up_and_get_token(client, buf, pb, "bob@example.com", "originalpassword")
 
     # Snapshot the email buffer so we can assert no verify-email was
     # dispatched to bob@ on the conflict path.
@@ -716,9 +665,7 @@ def test_change_email_conflict_returns_opaque_202(setup) -> None:
 
 def test_change_email_same_address_returns_400(setup) -> None:
     client, buf, pb, _ = setup
-    _, jwt = _sign_up_and_get_token(
-        client, buf, pb, "alice@example.com", "originalpassword"
-    )
+    _, jwt = _sign_up_and_get_token(client, buf, pb, "alice@example.com", "originalpassword")
     r = client.post(
         "/auth/me/email",
         json={"new_email": "alice@example.com"},
@@ -741,9 +688,7 @@ def test_change_email_reports_delivered_false_on_send_failure(setup) -> None:
     without rebuilding the transport on a live app.
     """
     client, buf, pb, _ = setup
-    _, jwt = _sign_up_and_get_token(
-        client, buf, pb, "alice@example.com", "originalpassword"
-    )
+    _, jwt = _sign_up_and_get_token(client, buf, pb, "alice@example.com", "originalpassword")
 
     import parbaked.auth.service as auth_service
 
@@ -774,9 +719,7 @@ def test_change_email_reports_delivered_false_on_send_failure(setup) -> None:
 
 def test_change_email_audit_event_records_old_and_new(setup, caplog) -> None:
     client, buf, pb, _ = setup
-    user_id, jwt = _sign_up_and_get_token(
-        client, buf, pb, "alice@example.com", "originalpassword"
-    )
+    user_id, jwt = _sign_up_and_get_token(client, buf, pb, "alice@example.com", "originalpassword")
 
     buf.truncate(0)
     buf.seek(0)
@@ -832,9 +775,7 @@ def setup_no_email_mode(tmp_path: Path):
     return TestClient(app), buf, pb
 
 
-def _sign_up_and_get_token_no_email_mode(
-    client: TestClient, pb, email: str, password: str
-) -> str:
+def _sign_up_and_get_token_no_email_mode(client: TestClient, pb, email: str, password: str) -> str:
     """Stand up a logged-in user in no-email mode.
 
     Signup auto-verifies (no email round-trip to do) and lands the
@@ -854,9 +795,7 @@ def _sign_up_and_get_token_no_email_mode(
     assert r.status_code in (302, 303), r.text
     admin_post(client, f"/auth/admin/{user_id}/approve")
 
-    r = client.post(
-        "/auth/login", json={"email": email, "password": password}
-    )
+    r = client.post("/auth/login", json={"email": email, "password": password})
     assert r.status_code == 200, r.text
     body = r.json()
     return body["access_token"]
@@ -872,9 +811,7 @@ def test_change_email_refused_in_no_email_mode(setup_no_email_mode) -> None:
     channel substitutes for that). Refuse with 409 + a clear pointer
     to the admin path."""
     client, buf, pb = setup_no_email_mode
-    jwt = _sign_up_and_get_token_no_email_mode(
-        client, pb, "alice@example.com", "originalpassword"
-    )
+    jwt = _sign_up_and_get_token_no_email_mode(client, pb, "alice@example.com", "originalpassword")
 
     buf.truncate(0)
     buf.seek(0)
@@ -897,16 +834,12 @@ def test_change_email_refused_in_no_email_mode(setup_no_email_mode) -> None:
     assert "/auth/me/email/verify/" not in buf.getvalue(), buf.getvalue()
 
 
-def test_change_email_no_email_mode_audit_records_refusal(
-    setup_no_email_mode, caplog
-) -> None:
+def test_change_email_no_email_mode_audit_records_refusal(setup_no_email_mode, caplog) -> None:
     """The refusal still emits a ``user.email_change.request`` audit
     event with ``reason: no_email_configured`` so the operator can see
     what happened (parallel to the forgot-password audit shape)."""
     client, _, pb = setup_no_email_mode
-    jwt = _sign_up_and_get_token_no_email_mode(
-        client, pb, "alice@example.com", "originalpassword"
-    )
+    jwt = _sign_up_and_get_token_no_email_mode(client, pb, "alice@example.com", "originalpassword")
 
     with caplog.at_level(logging.INFO, logger="parbaked.audit"):
         client.post(
@@ -916,9 +849,7 @@ def test_change_email_no_email_mode_audit_records_refusal(
         )
 
     events = _audit_events(caplog)
-    refusal = next(
-        e for e in events if e["event"] == "user.email_change.request"
-    )
+    refusal = next(e for e in events if e["event"] == "user.email_change.request")
     assert refusal.get("success") is False
     # ``extra`` keys land at the top level on the LogRecord (see
     # parbaked.logging.log_event flattening ``extra`` into payload).
@@ -970,9 +901,7 @@ def _mint_forged_email_change_token(
         "iat": datetime.now(UTC),
         "exp": datetime.now(UTC) + timedelta(hours=1),
     }
-    return _jwt.encode(
-        payload, config.effective_approval_secret(), algorithm="HS256"
-    )
+    return _jwt.encode(payload, config.effective_approval_secret(), algorithm="HS256")
 
 
 def test_change_email_forged_token_with_malformed_new_email_rejected(setup) -> None:
@@ -990,9 +919,7 @@ def test_change_email_forged_token_with_malformed_new_email_rejected(setup) -> N
     from uuid import UUID
 
     client, buf, pb, _ = setup
-    user_id, jwt = _sign_up_and_get_token(
-        client, buf, pb, "alice@example.com", "originalpassword"
-    )
+    user_id, jwt = _sign_up_and_get_token(client, buf, pb, "alice@example.com", "originalpassword")
 
     # Drive a real request so the per-user nonce is rotated to a fresh
     # value; we'll mint the forgery against that live nonce.
@@ -1024,9 +951,7 @@ def test_change_email_forged_token_with_empty_new_email_rejected(setup) -> None:
     from uuid import UUID
 
     client, buf, pb, _ = setup
-    user_id, jwt = _sign_up_and_get_token(
-        client, buf, pb, "alice@example.com", "originalpassword"
-    )
+    user_id, jwt = _sign_up_and_get_token(client, buf, pb, "alice@example.com", "originalpassword")
     client.post(
         "/auth/me/email",
         json={"new_email": "alice.new@example.com"},
@@ -1054,9 +979,7 @@ def test_change_email_forged_token_with_valid_new_email_accepted(setup) -> None:
     from uuid import UUID
 
     client, buf, pb, _ = setup
-    user_id, jwt = _sign_up_and_get_token(
-        client, buf, pb, "alice@example.com", "originalpassword"
-    )
+    user_id, jwt = _sign_up_and_get_token(client, buf, pb, "alice@example.com", "originalpassword")
     client.post(
         "/auth/me/email",
         json={"new_email": "alice.new@example.com"},
@@ -1079,9 +1002,7 @@ def test_change_email_sends_courtesy_notice_to_old_address(setup) -> None:
     changed" notice so the previous-address owner notices an
     unauthorised change."""
     client, buf, pb, _ = setup
-    _, jwt = _sign_up_and_get_token(
-        client, buf, pb, "alice@example.com", "originalpassword"
-    )
+    _, jwt = _sign_up_and_get_token(client, buf, pb, "alice@example.com", "originalpassword")
     client.post(
         "/auth/me/email",
         json={"new_email": "alice.new@example.com"},
@@ -1108,9 +1029,7 @@ def test_email_change_courtesy_notice_sent_to_both_addresses(setup) -> None:
     changes again) is only caught if NEW also gets the notice. Both
     sends share byte-identical copy."""
     client, buf, pb, _ = setup
-    _, jwt = _sign_up_and_get_token(
-        client, buf, pb, "alice@example.com", "originalpassword"
-    )
+    _, jwt = _sign_up_and_get_token(client, buf, pb, "alice@example.com", "originalpassword")
     client.post(
         "/auth/me/email",
         json={"new_email": "alice.new@example.com"},
@@ -1133,9 +1052,7 @@ def test_email_change_courtesy_notice_sent_to_both_addresses(setup) -> None:
     # body / html copy is invariant across recipients, so a future
     # template tweak that drifts the two apart is caught here.
     old_msg = next(m for m in pb.email.sent if m.to == "alice@example.com")
-    new_msg = next(
-        m for m in pb.email.sent if m.to == "alice.new@example.com"
-    )
+    new_msg = next(m for m in pb.email.sent if m.to == "alice.new@example.com")
     assert old_msg.subject == new_msg.subject
     assert old_msg.body == new_msg.body
     assert old_msg.html == new_msg.html
