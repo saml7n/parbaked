@@ -18,15 +18,17 @@ from __future__ import annotations
 
 import logging
 import re
+import uuid
 from io import StringIO
 from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlmodel import Session
+from sqlalchemy.exc import IntegrityError
+from sqlmodel import Session, text
 
-from parbaked import ParbakedConfig
+from parbaked import ParbakedConfig, runtime, session_scope
 from parbaked.app import Parbaked
 from parbaked.auth.models import User
 from parbaked.auth.passwords import verify_password
@@ -293,6 +295,73 @@ def test_delete_me_fires_on_delete_hook(setup) -> None:
     assert scrubbed_user.email == f"deleted-{user_id}@parbaked.invalid"
     assert scrubbed_user.name == ""
     assert scrubbed_user.password_hash == "!deleted!"
+
+
+@pytest.mark.parametrize("child_first", [False, True], ids=["fk-violation", "child-first"])
+def test_delete_me_respects_consumer_foreign_keys(setup, monkeypatch, caplog, child_first) -> None:
+    client, buf, pb, _ = setup
+    user_id, jwt = _sign_up_and_get_token(client, buf, pb, "alice@example.com", "originalpassword")
+    user_uuid = uuid.UUID(user_id)
+    monkeypatch.setattr(runtime, "_active", pb)
+
+    with Session(pb.engine) as session:
+        original = session.get(User, user_uuid).model_dump()
+        session.exec(
+            text(
+                "CREATE TABLE consumer_parent (id INTEGER PRIMARY KEY, "
+                "user_id TEXT NOT NULL REFERENCES users(id))"
+            )
+        )
+        session.exec(
+            text(
+                "CREATE TABLE consumer_child (id INTEGER PRIMARY KEY, "
+                "parent_id INTEGER NOT NULL REFERENCES consumer_parent(id))"
+            )
+        )
+        session.exec(
+            text("INSERT INTO consumer_parent (id, user_id) VALUES (1, :user_id)"),
+            params={"user_id": user_uuid.hex},
+        )
+        session.exec(text("INSERT INTO consumer_child (id, parent_id) VALUES (1, 1)"))
+        session.commit()
+
+    def on_delete(user: User) -> None:
+        with session_scope() as session:
+            assert session.exec(text("PRAGMA foreign_keys")).scalar_one() == 1
+            assert session.get(User, user.id).email == original["email"]
+            if child_first:
+                session.exec(text("DELETE FROM consumer_child WHERE parent_id = 1"))
+            session.exec(
+                text("DELETE FROM consumer_parent WHERE user_id = :user_id"),
+                params={"user_id": user.id.hex},
+            )
+
+    monkeypatch.setattr(pb.hooks, "on_delete", on_delete)
+    client = TestClient(client.app, raise_server_exceptions=False)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="parbaked.audit"):
+        response = client.delete("/auth/me", headers={"Authorization": f"Bearer {jwt}"})
+
+    with Session(pb.engine) as session:
+        stored = session.get(User, user_uuid)
+        parent_count = session.exec(text("SELECT count(*) FROM consumer_parent")).scalar_one()
+        child_count = session.exec(text("SELECT count(*) FROM consumer_child")).scalar_one()
+    deleted_events = [e for e in _audit_events(caplog) if e["event"] == "user.deleted"]
+
+    if child_first:
+        assert response.status_code == 204
+        assert stored.email == f"deleted-{user_id}@parbaked.invalid"
+        assert (parent_count, child_count) == (0, 0)
+        assert [e["user_id"] for e in deleted_events] == [user_id]
+    else:
+        assert response.status_code == 500
+        assert response.text == "Internal Server Error"
+        assert stored.model_dump() == original
+        assert (parent_count, child_count) == (1, 1)
+        assert not deleted_events
+        failure = next(r for r in caplog.records if r.name == "parbaked.hooks" and r.exc_info)
+        assert isinstance(failure.exc_info[1], IntegrityError)
+        assert "FOREIGN KEY constraint failed" in str(failure.exc_info[1])
 
 
 # ---------------------------------------------------------------------------

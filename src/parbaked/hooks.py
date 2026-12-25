@@ -3,7 +3,8 @@
 Pass callbacks to :class:`Parbaked` to react to signup events (analytics,
 Slack notifications, etc.). Callbacks are invoked synchronously after the
 database has been updated; exceptions are logged and swallowed so user code
-can't break the auth flow.
+can't break the auth flow. The exception is ``on_delete``: its callback
+must succeed before the user's row is scrubbed.
 
 **Hooks run on the request path.** A 200ms network call inside ``on_signup``
 adds 200ms to every signup response. Keep hooks fast (in-process state
@@ -48,8 +49,8 @@ UserCallback = Callable[[User], None]
 class Hooks:
     """Bundle of optional lifecycle callbacks.
 
-    All hooks receive the :class:`User` after the relevant DB mutation has been
-    committed, so any state you read off ``user`` reflects the new reality.
+    Hooks receive the :class:`User` after the relevant DB mutation has been
+    committed, except for ``on_delete``, which receives a scrubbed snapshot.
     """
 
     on_signup: UserCallback | None = None
@@ -66,18 +67,19 @@ class Hooks:
     """Fires when admin rejects (status=rejected). Same triggers as on_approve."""
 
     on_delete: UserCallback | None = None
-    """Fires after a user self-deletes via DELETE /auth/me (#275, GDPR Article 17).
+    """Fires before the scrub is persisted by DELETE /auth/me (GDPR Article 17).
 
-    The passed-in :class:`User` is the **scrubbed** row: ``email`` is the
+    The passed-in :class:`User` is a **scrubbed** snapshot: ``email`` is the
     ``deleted-{uuid}@parbaked.invalid`` sentinel, ``name`` is empty,
     ``password_hash`` is poisoned, ``status`` is ``rejected``, and
     ``revoked_at`` is set. The UUID stays stable so consumer code can
     cascade-delete (or anonymize) its own rows keyed on ``users.id``.
     parbaked never touches consumer tables — wiring the cascade is your
-    responsibility (see AGENTS.md "GDPR account self-service")."""
+    responsibility (see AGENTS.md "GDPR account self-service"). A failure
+    aborts the scrub and is logged."""
 
     def fire(self, event: str, user: User) -> None:
-        """Invoke the named hook if present. Swallows + logs exceptions.
+        """Invoke the named hook if present. Logs exceptions; only delete fails closed.
 
         ``event`` is one of "signup", "verify", "approve", "reject", "delete".
         """
@@ -86,7 +88,10 @@ class Hooks:
             return
         try:
             hook(user)
-        except Exception:  # noqa: BLE001 — user code must not break the auth flow
+        except Exception as exc:  # noqa: BLE001 — consumer callback boundary
+            if event == "delete":
+                logger.exception("Lifecycle hook on_delete raised; user scrub aborted.")
+                raise RuntimeError("Account deletion hook failed.") from exc
             logger.exception(
                 "Lifecycle hook on_%s raised; swallowed so parbaked can continue.",
                 event,

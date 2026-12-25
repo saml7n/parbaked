@@ -2,7 +2,7 @@
 
 The public surface is the kernel runtime::
 
-    from parbaked import create_app, current_user, get_session, ParbakedConfig
+    from parbaked import create_app, current_user, get_session, send_email, ParbakedConfig
 
 ``create_app()`` builds the kernel-runtime FastAPI app (auto-discovers
 ``routes/``, wires auth + admin + DB + migrations). ``current_user``
@@ -11,7 +11,8 @@ user. ``get_session`` is the FastAPI dependency for opening a SQLModel
 session against parbaked's database — use it in consumer routes that
 read or write tables. ``session_scope`` is its ``@contextmanager``
 sibling for code that doesn't have a FastAPI ``Depends`` container
-(hooks, background jobs, scripts) — see #636. ``ParbakedConfig`` is
+(hooks, background jobs, scripts) — see #636. ``send_email`` sends
+custom messages through the app's configured email transport. ``ParbakedConfig`` is
 the pydantic-settings object that reads ``parbaked.toml`` +
 ``PARBAKED_*`` env vars.
 
@@ -68,7 +69,7 @@ from parbaked.exceptions import (
     ParbakedDeployError,
     ParbakedError,
 )
-from parbaked.runtime import create_app, current_user, get_session, session_scope
+from parbaked.runtime import create_app, current_user, get_session, send_email, session_scope
 from parbaked.webhook import verify_hmac, webhook
 
 # Bind the public ``ratelimit`` decorator AFTER ``parbaked.runtime``
@@ -101,6 +102,7 @@ __all__ = [
     "get_session",
     "ratelimit",
     "require_admin",
+    "send_email",
     "session_scope",
     "verify_hmac",
     "webhook",

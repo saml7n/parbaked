@@ -976,9 +976,9 @@ def delete_user(
       ``checkpw`` rejects non-2b hashes so no password matches.
 
     Audit event ``user.deleted`` is emitted AFTER the scrub commits, with
-    the (scrubbed) UUID as ``user_id``. The ``on_delete`` hook fires
-    AFTER the audit log — same ordering as ``on_signup`` / ``on_verify``
-    / ``on_approve`` / ``on_reject``.
+    the unchanged UUID as ``user_id``. The ``on_delete`` hook receives a
+    scrubbed snapshot before any update, allowing it to write through
+    its own session. A hook failure aborts the scrub and success audit.
 
     The row is NOT removed: foreign keys from consumer tables onto
     ``users.id`` would otherwise be orphaned. parbaked's contract (see
@@ -987,14 +987,19 @@ def delete_user(
 
     Returns ``(DeleteOutcome.deleted, user)`` — the second slot is the
     scrubbed :class:`User` so callers can pass it into additional
-    logging / response bodies. The hook receives the same scrubbed
-    instance.
+    logging / response bodies.
     """
-    user.revoked_at = datetime.now(UTC)
-    user.status = UserStatus.rejected
-    user.email = _scrubbed_email_for(user.id)
-    user.name = ""
-    user.password_hash = _DELETED_PASSWORD_HASH
+    scrubbed_fields = {
+        "revoked_at": datetime.now(UTC),
+        "status": UserStatus.rejected,
+        "email": _scrubbed_email_for(user.id),
+        "name": "",
+        "password_hash": _DELETED_PASSWORD_HASH,
+    }
+    if hooks.on_delete is not None:
+        hooks.fire("delete", User(**(user.model_dump() | scrubbed_fields)))
+
+    user.sqlmodel_update(scrubbed_fields)
     session.add(user)
     session.commit()
     session.refresh(user)
@@ -1004,7 +1009,6 @@ def delete_user(
         user_id=str(user.id),
         ip=ip,
     )
-    hooks.fire("delete", user)
     return DeleteOutcome.deleted, user
 
 

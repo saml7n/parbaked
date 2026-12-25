@@ -55,6 +55,7 @@ from parbaked._path_utils import ensure_project_root_importable
 from parbaked._reserved_paths import is_reserved_path  # noqa: F401
 from parbaked.app import Parbaked
 from parbaked.config import ParbakedConfig
+from parbaked.email.base import EmailMessage
 
 if TYPE_CHECKING:
     from parbaked.auth.models import User
@@ -318,6 +319,27 @@ def session_scope(request: Request | None = None):
         raise
     finally:
         session.close()
+
+
+def send_email(
+    to: str,
+    subject: str,
+    body: str,
+    *,
+    html: str | None = None,
+    request: Request | None = None,
+) -> None:
+    """Send a message synchronously using the app's configured email transport.
+
+    Pass the request in route handlers to select the app that owns the request.
+    Outside a request, use this after ``create_app()`` in a single-app process.
+    Transport errors propagate to the caller.
+    """
+    pb = _pb_from_request(request) if request is not None else _get_active()
+    email = getattr(pb, "email", None)
+    if email is None:
+        raise RuntimeError("The active parbaked instance has no email transport configured.")
+    email.send(EmailMessage(to=to, subject=subject, body=body, html=html))
 
 
 def _path_to_prefix(rel: Path) -> str:
