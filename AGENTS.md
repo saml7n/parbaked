@@ -74,7 +74,7 @@ def submit(request: Request, body: ContactRequest):
 
 ### Custom admin-gated routes — `require_admin`
 
-To gate a consumer-defined route on the admin session cookie minted by the kernel's `/auth/admin/login` flow, use the public `require_admin` FastAPI dependency:
+To gate a consumer-defined route on admin authentication — either an `Authorization: Bearer <jwt>` admin token (e.g. from `admin_bearer`) or the admin session cookie minted by the kernel's `/auth/admin/login` flow — use the public `require_admin` FastAPI dependency:
 
 ```python
 # routes/admin_dashboard.py
@@ -89,7 +89,7 @@ def admin_stats(claims: dict = Depends(require_admin)):
     return {"signed_in_as": claims["sub"]}
 ```
 
-`require_admin` reads the `parbaked_admin_session` cookie, validates it (audience-scoped JWT, per-app `iss` binding so a cookie from App A can't unlock App B), and checks the persistent revocation table so a captured cookie can't be replayed after admin logout. Raises `HTTPException(401)` with a `WWW-Authenticate: Cookie` header on any failure — missing cookie, forged/expired token, wrong-app issuer, or revoked session. Returns the decoded JWT payload (`dict` with `sub` / `jti` / `exp` / `iat` / `iss` / `aud`) on success.
+`require_admin` accepts either an `Authorization: Bearer <jwt>` header (taking precedence and failing closed if invalid/revoked/non-admin) or the `parbaked_admin_session` cookie, validates it (audience-scoped JWT, per-app `iss` binding so a token from App A can't unlock App B), and checks the persistent revocation table so a captured cookie or Bearer token can't be replayed after admin logout. Raises `HTTPException(401)` (`WWW-Authenticate: Bearer` for a failed Bearer credential, `WWW-Authenticate: Cookie` otherwise) on missing, forged/expired, wrong-app, or revoked tokens, and `HTTPException(403)` when a valid non-admin user Bearer JWT is presented. Returns the decoded JWT payload (`dict` with `sub` / `jti` / `exp` / `iat` / `iss` / `aud`) on success.
 
 The lower-level `parbaked.auth.tokens.verify_admin_session_token` symbol stays as internal API for kernel-owned routes; consumer routes should always go through the public `require_admin` helper above.
 
