@@ -20,14 +20,17 @@ import os
 import re
 import tomllib
 import unicodedata
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import SplitResult, urlsplit
 
 from pydantic import (
     BaseModel,
     ConfigDict,
     EmailStr,
     Field,
+    SkipValidation,
     field_validator,
     model_validator,
 )
@@ -369,6 +372,57 @@ class _EmailConfig(BaseModel):
     subjects: EmailSubjects = Field(default_factory=EmailSubjects)
 
 
+_SECURITY_TXT_URI_CHAR = r"(?:[a-zA-Z0-9._~!$&'()*+,;=:@-]|%[a-fA-F0-9]{2})"
+_SECURITY_TXT_URI_RE = re.compile(
+    rf"[a-zA-Z][a-zA-Z0-9+.-]*:(?://(?:{_SECURITY_TXT_URI_CHAR}|\[|\])*)?"
+    rf"(?:{_SECURITY_TXT_URI_CHAR}|/)*(?:\?(?:{_SECURITY_TXT_URI_CHAR}|[/?])*)?"
+    rf"(?:#(?:{_SECURITY_TXT_URI_CHAR}|[/?])*)?"
+)
+_SECURITY_TXT_HTTP_AUTHORITY_RE = re.compile(
+    r"(?:[^@\[\]]*@)?(?:\[[^\[\]]+\]|[^:@\[\]]+)(?::[0-9]*)?"
+)
+_SECURITY_TXT_EXPIRES_RE = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]+)?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
+_SECURITY_TXT_LANGTAG_RE = re.compile(
+    r"(?:[a-z]{2,3}(?:-[a-z]{3}){0,3}|[a-z]{4,8})(?:-[a-z]{4})?(?:-[a-z]{2}|-[0-9]{3})?"
+    r"(?P<variants>(?:-[a-z0-9]{5,8}|-[0-9][a-z0-9]{3})*)"
+    r"(?P<extensions>(?:-[0-9a-wy-z](?:-[a-z0-9]{2,8})+)*)"
+    r"(?:-x(?:-[a-z0-9]{1,8})+)?|x(?:-[a-z0-9]{1,8})+",
+    re.ASCII,
+)
+_GRANDFATHERED_LANGUAGE_TAGS = frozenset(
+    {
+        "art-lojban",
+        "cel-gaulish",
+        "en-gb-oed",
+        "i-ami",
+        "i-bnn",
+        "i-default",
+        "i-enochian",
+        "i-hak",
+        "i-klingon",
+        "i-lux",
+        "i-mingo",
+        "i-navajo",
+        "i-pwn",
+        "i-tao",
+        "i-tay",
+        "i-tsu",
+        "no-bok",
+        "no-nyn",
+        "sgn-be-fr",
+        "sgn-be-nl",
+        "sgn-ch-de",
+        "zh-guoyu",
+        "zh-hakka",
+        "zh-min",
+        "zh-min-nan",
+        "zh-xiang",
+    }
+)
+
 _RATELIMIT_RE = re.compile(r"^\d+/(second|seconds|minute|minutes|hour|hours|day|days)$")
 """Strict slowapi ``<count>/<period>`` shape (#622).
 
@@ -381,6 +435,31 @@ line, no boot-time failure. For auth surfaces (``/auth/login``,
 silent-bypass is a security control quietly going dark. Validate at
 config load instead.
 """
+
+
+def _parse_security_txt_uri(value: str) -> SplitResult:
+    if not _SECURITY_TXT_URI_RE.fullmatch(value):
+        raise ValueError
+    uri = urlsplit(value)
+    if uri.scheme in {"http", "https"}:
+        if not uri.hostname or not _SECURITY_TXT_HTTP_AUTHORITY_RE.fullmatch(uri.netloc):
+            raise ValueError
+        _ = uri.port
+    return uri
+
+
+def _is_language_tag(value: str) -> bool:
+    if not value.isascii():
+        return False
+    tag = value.lower()
+    if tag in _GRANDFATHERED_LANGUAGE_TAGS:
+        return True
+    match = _SECURITY_TXT_LANGTAG_RE.fullmatch(tag)
+    if match is None:
+        return False
+    variants = (match["variants"] or "").split("-")[1:]
+    extensions = [part for part in (match["extensions"] or "").split("-") if len(part) == 1]
+    return len(variants) == len(set(variants)) and len(extensions) == len(set(extensions))
 
 
 class ParbakedConfig(BaseSettings):
@@ -473,6 +552,85 @@ class ParbakedConfig(BaseSettings):
             "login page. Closes #166."
         ),
     )
+
+    # ---- Security disclosure ---------------------------------------------
+    # Validate only when the runtime needs the fallback, not when the app supplies its own file.
+    security_txt_contact: SkipValidation[str | None] = None
+    security_txt_expires: SkipValidation[str | None] = None
+    security_txt_policy: SkipValidation[str | None] = None
+    security_txt_canonical: SkipValidation[str | None] = None
+    security_txt_preferred_languages: SkipValidation[str | None] = "en"
+
+    @field_validator("security_txt_expires", mode="before")
+    @classmethod
+    def _format_security_txt_expires(cls, value: Any) -> Any:
+        if isinstance(value, datetime):
+            stamp = value.isoformat()
+            return stamp[:-6] + "Z" if stamp.endswith("+00:00") else stamp
+        return value
+
+    def _render_security_txt(self) -> bytes | None:
+        if any(
+            value is None or (isinstance(value, str) and not value.strip())
+            for value in (self.security_txt_contact, self.security_txt_expires)
+        ):
+            return None
+        fields = {
+            "Contact": self.security_txt_contact,
+            "Expires": self.security_txt_expires,
+            "Policy": self.security_txt_policy,
+            "Canonical": self.security_txt_canonical,
+            "Preferred-Languages": self.security_txt_preferred_languages,
+        }
+        for field, value in fields.items():
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                raise ValueError(f"security.txt {field} must be text")
+            value = value[:-2] if value.endswith("\r\n") else value.removesuffix("\n")
+            if value and value.splitlines() != [value]:
+                raise ValueError("security.txt field values must be on one line")
+            fields[field] = value.strip()
+
+        contact = fields["Contact"]
+        expires = fields["Expires"]
+        assert contact is not None and expires is not None
+        try:
+            uri = _parse_security_txt_uri(contact)
+            if uri.scheme == "mailto" and (uri.netloc or not (uri.path or uri.query)):
+                raise ValueError
+            if not (uri.netloc or uri.path or uri.query):
+                raise ValueError
+        except ValueError:
+            raise ValueError("security.txt Contact must be a valid URI with a scheme") from None
+        if uri.scheme == "http":
+            raise ValueError("security.txt Contact web URIs must use HTTPS")
+        if uri.scheme not in {"https", "mailto", "tel"}:
+            raise ValueError("security.txt Contact scheme must be HTTPS, mailto, or tel")
+        try:
+            if not _SECURITY_TXT_EXPIRES_RE.fullmatch(expires):
+                raise ValueError
+            datetime.fromisoformat(expires.upper())
+        except ValueError:
+            raise ValueError(
+                "security.txt Expires must be an RFC 3339 timestamp with timezone"
+            ) from None
+        for field in ("Canonical", "Policy"):
+            value = fields[field]
+            if value:
+                try:
+                    if _parse_security_txt_uri(value).scheme != "https":
+                        raise ValueError
+                except ValueError:
+                    raise ValueError(f"security.txt {field} must be a valid HTTPS URI") from None
+        languages = fields["Preferred-Languages"]
+        if languages and not all(
+            _is_language_tag(tag.strip(" \t")) for tag in languages.split(",")
+        ):
+            raise ValueError(
+                "security.txt Preferred-Languages must be comma-separated language tags"
+            )
+        return "".join(f"{field}: {value}\n" for field, value in fields.items() if value).encode()
 
     # ---- Auth secrets ---------------------------------------------------
     jwt_secret: str = Field(

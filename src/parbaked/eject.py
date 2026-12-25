@@ -950,6 +950,11 @@ _ENV_FIELD_METADATA: dict[str, _EnvFieldMeta] = {
     # ---- Branding -------------------------------------------------------
     "app_name": _EnvFieldMeta("scalar"),
     "app_url": _EnvFieldMeta("scalar"),
+    "security_txt_contact": _EnvFieldMeta("scalar"),
+    "security_txt_expires": _EnvFieldMeta("scalar"),
+    "security_txt_policy": _EnvFieldMeta("scalar"),
+    "security_txt_canonical": _EnvFieldMeta("scalar"),
+    "security_txt_preferred_languages": _EnvFieldMeta("scalar"),
     "login_path": _EnvFieldMeta("scalar"),
     # ---- Auth secrets ---------------------------------------------------
     "jwt_secret": _EnvFieldMeta("scalar", is_secret=True),

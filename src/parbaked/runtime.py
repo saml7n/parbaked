@@ -29,18 +29,25 @@ multiple parbaked apps in the same process stay isolated (#793 Lift 6).
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import importlib.util
 import inspect
 import logging
 import re
+import stat
 import sys
+from os import stat_result
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import PlainTextResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.staticfiles import StaticFiles
 from sqlmodel import Session
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from parbaked._kernel_routes import ClaimKind, ClaimResult, claim_check
 from parbaked._path_utils import ensure_project_root_importable
@@ -55,6 +62,7 @@ from parbaked._path_utils import ensure_project_root_importable
 from parbaked._reserved_paths import is_reserved_path  # noqa: F401
 from parbaked.app import Parbaked
 from parbaked.config import ParbakedConfig
+from parbaked.exceptions import ParbakedConfigError
 
 if TYPE_CHECKING:
     from parbaked.auth.models import User
@@ -904,7 +912,11 @@ def _create_app_inner(
     # routes; this pass does it once, here, for the whole app.
     _add_trailing_slash_aliases(app)
 
-    _mount_frontend(app, config)
+    frontend = _build_frontend(config)
+    _mount_security_txt(app, config, frontend)
+    if frontend is not None:
+        app.mount("/", frontend, name="frontend")
+        logger.info("Mounted frontend from %s at /", frontend.directory)
 
     # Durable job worker (#308 part 1 / #445) — start a background
     # polling thread iff the consumer has registered any
@@ -1246,8 +1258,117 @@ def _autoload_consumer_hooks(project_root: Path) -> dict[str, Any]:
     return discovered
 
 
-def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
-    """Mount the user's frontend at ``/`` if a ``[frontend]`` block is
+_SECURITY_TXT_PATH = "/.well-known/security.txt"
+
+
+def _has_security_txt_route(app: FastAPI) -> bool:
+    return any(getattr(route, "path", None) == _SECURITY_TXT_PATH for route in app.routes)
+
+
+def _lookup_security_txt_file(frontend: StaticFiles | None) -> tuple[str, stat_result] | None:
+    if frontend is None:
+        return None
+    full_path, result = frontend.lookup_path(_SECURITY_TXT_PATH.lstrip("/"))
+    if result is not None and stat.S_ISREG(result.st_mode):
+        return full_path, result
+    return None
+
+
+def _declares_security_txt_route(route_file: Path, prefix: str) -> bool:
+    try:
+        tree = ast.parse(route_file.read_bytes(), filename=str(route_file))
+    except (OSError, SyntaxError, ValueError):
+        return False
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        receiver = node.func.value
+        if not isinstance(receiver, ast.Name) or receiver.id != "router":
+            continue
+        if node.func.attr not in {
+            "get",
+            "head",
+            "post",
+            "put",
+            "patch",
+            "delete",
+            "options",
+            "trace",
+            "api_route",
+            "add_api_route",
+            "route",
+            "add_route",
+            "websocket",
+            "add_websocket_route",
+            "websocket_route",
+            "add_api_websocket_route",
+        }:
+            continue
+        path = (
+            node.args[0]
+            if node.args
+            else next((keyword.value for keyword in node.keywords if keyword.arg == "path"), None)
+        )
+        if (
+            isinstance(path, ast.Constant)
+            and isinstance(path.value, str)
+            and prefix + path.value == _SECURITY_TXT_PATH
+        ):
+            return True
+    return False
+
+
+def _validate_security_txt_preflight(config: ParbakedConfig) -> None:
+    try:
+        config._render_security_txt()
+    except ValueError as exc:
+        routes_dir = Path(config.routes_dir)
+        for route_file in routes_dir.rglob("*.py"):
+            if route_file.name.startswith("_"):
+                continue
+            prefix = _path_to_prefix(route_file.relative_to(routes_dir))
+            if (
+                prefix == _SECURITY_TXT_PATH or _SECURITY_TXT_PATH.startswith(prefix + "/")
+            ) and _declares_security_txt_route(route_file, prefix):
+                return
+        if _lookup_security_txt_file(_build_frontend(config)) is not None:
+            return
+        raise ParbakedConfigError(str(exc)) from exc
+
+
+def _mount_security_txt(app: FastAPI, config: ParbakedConfig, frontend: StaticFiles | None) -> None:
+    """Serve the app's disclosure settings only as a fallback."""
+    if _has_security_txt_route(app):
+        return
+
+    try:
+        body = config._render_security_txt()
+    except ValueError:
+        if _lookup_security_txt_file(frontend) is not None:
+            return
+        raise
+    if body is None:
+        return
+
+    @app.api_route(_SECURITY_TXT_PATH, methods=["GET", "HEAD"], include_in_schema=False)
+    @app.state.limiter.exempt
+    async def security_txt(request: Request) -> Response:
+        if frontend is not None:
+            try:
+                found = await run_in_threadpool(_lookup_security_txt_file, frontend)
+            except PermissionError as exc:
+                raise StarletteHTTPException(status_code=401) from exc
+            if found is not None:
+                return frontend.file_response(*found, request.scope)
+        return PlainTextResponse(
+            b"" if request.method == "HEAD" else body,
+            headers={"Content-Length": str(len(body))},
+        )
+
+
+def _build_frontend(config: ParbakedConfig) -> StaticFiles | None:
+    """Build the user's frontend for ``/`` if a ``[frontend]`` block is
     configured (#115).
 
     When ``build_command`` is set, the runtime image holds the build
@@ -1271,11 +1392,9 @@ def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
     "Replacing the starter — what you take on" for the full list (#316).
     """
     if not config.frontend or not config.frontend.source_dir:
-        return
+        return None
     from fastapi import HTTPException
     from fastapi.responses import HTMLResponse
-    from fastapi.staticfiles import StaticFiles
-    from starlette.exceptions import HTTPException as StarletteHTTPException
     from starlette.responses import FileResponse
 
     from parbaked.security_headers import CSP_NONCE_PLACEHOLDER
@@ -1290,7 +1409,7 @@ def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
             "block if you don't want a frontend mounted.",
             serve_root,
         )
-        return
+        return None
     # Directory exists but index.html is missing → StaticFiles would still
     # mount, but the SPA fallback (html=True) plus the SPAStaticFiles 404
     # rewrite would just return 404s with no diagnostic. Warn loudly so a
@@ -1554,12 +1673,7 @@ def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
                     raise
             return self._stamp_csp_nonce(response, scope)
 
-    app.mount(
-        "/",
-        SPAStaticFiles(directory=str(serve_root), html=True),
-        name="frontend",
-    )
-    logger.info("Mounted frontend from %s at /", serve_root)
+    return SPAStaticFiles(directory=str(serve_root), html=True)
 
 
 def _reset_for_tests() -> None:

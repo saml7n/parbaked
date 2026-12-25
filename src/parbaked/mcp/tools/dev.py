@@ -33,6 +33,7 @@ def tool_dev(port: Annotated[int, Field(strict=True)] = 8000) -> dict[str, Any]:
     interact with the running app and call ``deploy`` when ready.
     """
     from parbaked.mcp import server as _srv
+    from parbaked.runtime import _validate_security_txt_preflight
 
     if not _srv._in_parbaked_project():
         return _srv._outside_project('dev')
@@ -51,9 +52,8 @@ def tool_dev(port: Annotated[int, Field(strict=True)] = 8000) -> dict[str, Any]:
     # precheck here so the broken-toml gate is byte-identical across the
     # tool surface — and crucially, runs BEFORE ``Popen`` so the agent
     # gets a structured rejection envelope instead of a doomed-to-die
-    # subprocess pid. The result is intentionally discarded — we only
-    # need the parse to fire.
-    load_config()
+    # subprocess pid.
+    _validate_security_txt_preflight(load_config())
     # Coerce non-int ``port`` to int up front (#579). Pre-fix,
     # ``tool_dev(port="abc")`` let the raw ``TypeError`` from the
     # downstream ``int(port)`` / ``socket.connect_ex`` escape the tool
