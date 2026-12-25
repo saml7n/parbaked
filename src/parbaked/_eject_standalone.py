@@ -150,6 +150,15 @@ def write_standalone(
     output_dir: Path, project_toml: str, dependencies: list[str], copied: list[str]
 ) -> None:
     """Write the standalone artifacts and port supported consumer imports."""
+    try:
+        _write_standalone_files(output_dir, project_toml, dependencies, copied)
+    except OSError as exc:
+        raise EjectError(f"Cannot write standalone export: {exc}") from exc
+
+
+def _write_standalone_files(
+    output_dir: Path, project_toml: str, dependencies: list[str], copied: list[str]
+) -> None:
     paths = {
         "main.py": Path(__file__).with_name("_eject_runtime.py").read_text(encoding="utf-8"),
         "requirements.txt": "\n".join(dependencies) + "\n",

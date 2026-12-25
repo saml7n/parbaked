@@ -22,7 +22,7 @@ from fastapi import BackgroundTasks as BackgroundTasks
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, field_validator
 from pydantic import Field as InputField
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -40,6 +40,7 @@ _ROOT = Path(__file__).resolve().parent
 _USER_AUDIENCE = "standalone-user"
 _ADMIN_AUDIENCE = "standalone-admin"
 _MAX_BODY_BYTES = 1024 * 1024
+_ACCOUNT_API_PATHS = ("/auth", "/admin/api")
 _ERASED_HASH = "!deleted!"
 _logger = logging.getLogger(__name__)
 _bearer = HTTPBearer(auto_error=False)
@@ -88,6 +89,34 @@ class _Login(BaseModel):
 class _Signup(_Login):
     name: str = InputField(min_length=1, max_length=255)
     password: str = InputField(min_length=8, max_length=72)
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, name: str) -> str:
+        name = name.strip()
+        if not name:
+            raise ValueError("name must not be empty or whitespace-only")
+        return name
+
+
+class _UserResponse(BaseModel):
+    id: str
+    email: str
+    name: str
+    status: UserStatus
+
+
+class _LoginResponse(BaseModel):
+    access_token: str
+    token_type: str
+    expires_in: int
+    user: _UserResponse
+
+
+class _SignupResponse(BaseModel):
+    user_id: str
+    status: UserStatus
+    email_sent: bool
 
 
 class _AdminLogin(BaseModel):
@@ -187,6 +216,25 @@ def _user_view(user: User) -> dict:
     return {"id": str(user.id), "email": user.email, "name": user.name, "status": user.status}
 
 
+def _iso_utc(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone(UTC).isoformat()
+
+
+def _admin_user_view(user: User) -> dict:
+    return {
+        **_user_view(user),
+        "email_verified": user.email_verified_at is not None,
+        "created_at": _iso_utc(user.created_at),
+        "email_verified_at": _iso_utc(user.email_verified_at),
+        "approved_at": _iso_utc(user.approved_at),
+        "revoked_at": _iso_utc(user.revoked_at),
+    }
+
+
 def _find_user(session: Session, email: str) -> User | None:
     return session.exec(select(User).where(func.lower(User.email) == email.lower())).first()
 
@@ -201,7 +249,7 @@ def _hook(hooks: ModuleType | None, name: str, user: User) -> None:
 
 
 def _mount_accounts(app: FastAPI, hooks: ModuleType | None) -> None:
-    @app.post("/auth/signup", status_code=201)
+    @app.post("/auth/signup", status_code=201, response_model=_SignupResponse)
     @ratelimit("5/minute")
     def signup(request: Request, response: Response, body: _Signup, session: _Session) -> dict:
         password = body.password.encode()
@@ -223,7 +271,7 @@ def _mount_accounts(app: FastAPI, hooks: ModuleType | None) -> None:
                 _hook(hooks, "on_signup", user)
         return {"user_id": str(public_id), "status": "pending", "email_sent": False}
 
-    @app.post("/auth/login")
+    @app.post("/auth/login", response_model=_LoginResponse)
     @ratelimit("10/minute")
     def login(request: Request, response: Response, body: _Login, session: _Session) -> dict:
         user = _find_user(session, body.email)
@@ -245,7 +293,7 @@ def _mount_accounts(app: FastAPI, hooks: ModuleType | None) -> None:
             "user": _user_view(user),
         }
 
-    @app.get("/auth/me")
+    @app.get("/auth/me", response_model=_UserResponse)
     def me(user: Annotated[User, Depends(current_user)]) -> dict:
         return _user_view(user)
 
@@ -282,7 +330,8 @@ def _mount_accounts(app: FastAPI, hooks: ModuleType | None) -> None:
                 query = query.where(User.status == UserStatus(selected))
             except ValueError as exc:
                 raise HTTPException(400, f"Invalid status filter: {selected!r}") from exc
-        return {"users": [_user_view(user) for user in session.exec(query)]}
+        users = [_admin_user_view(user) for user in session.exec(query)]
+        return {"ok": True, "users": users, "count": len(users)}
 
     def decide(session: Session, user_id: str, status: UserStatus) -> dict:
         try:
@@ -294,12 +343,19 @@ def _mount_accounts(app: FastAPI, hooks: ModuleType | None) -> None:
         if status == UserStatus.active and user.password_hash == _ERASED_HASH:
             raise HTTPException(409, "Account has been erased")
         if user.status != status:
-            timestamp_field = "approved_at" if status == UserStatus.active else "revoked_at"
+            now = _now()
+            values: dict[str, UserStatus | datetime] = {"status": status}
+            if status == UserStatus.active:
+                values["approved_at"] = now
+                if user.email_verified_at is None:
+                    values["email_verified_at"] = now
+            else:
+                values["revoked_at"] = now
             email = user.email
             session.exec(
                 update(User)
                 .where(User.email == email)
-                .values(status=status, **{timestamp_field: _now()})
+                .values(**values)
                 .execution_options(synchronize_session=False)
             )
             session.commit()
@@ -346,23 +402,31 @@ def _mount_routes(app: FastAPI) -> None:
                 if route_path is None:
                     continue
                 path = (prefix + route_path).rstrip("/")
-                if path in {"/health", "/docs", "/openapi.json", "/redoc"} or any(
-                    path == base or path.startswith(base + "/") for base in ("/auth", "/admin/api")
+                if path in {"/health", "/docs", "/openapi.json", "/redoc"} or _under_path(
+                    path, _ACCOUNT_API_PATHS
                 ):
                     raise RuntimeError(f"Route file {file} mounts reserved path {path!r}")
             app.include_router(router, prefix=prefix)
 
 
+def _route_path(scope: Scope) -> str:
+    path = scope["path"]
+    root = scope.get("root_path", "")
+    if root and (path == root or path.startswith(root + "/")):
+        return path[len(root) :]
+    return path
+
+
+def _under_path(path: str, bases: tuple[str, ...]) -> bool:
+    return any(path == base or path.startswith(base + "/") for base in bases)
+
+
 class _WebMount(Mount):
     def matches(self, scope: Scope) -> tuple[Match, Scope]:
-        if scope["type"] != "http" or scope["method"] not in {"GET", "HEAD"}:
-            return Match.NONE, {}
-        path = scope["path"]
-        root = scope.get("root_path", "")
-        if root and (path == root or path.startswith(root + "/")):
-            path = path[len(root) :]
-        if any(
-            path == base or path.startswith(base + "/") for base in ("/auth", "/admin", "/health")
+        if (
+            scope["type"] != "http"
+            or scope["method"] not in {"GET", "HEAD"}
+            or _under_path(_route_path(scope), (*_ACCOUNT_API_PATHS, "/health"))
         ):
             return Match.NONE, {}
         return super().matches(scope)
@@ -392,7 +456,11 @@ class _BodySizeLimit:
         self.max_bytes = max_bytes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope["method"] not in {"POST", "PUT", "PATCH"}:
+        if (
+            scope["type"] != "http"
+            or scope["method"] not in {"POST", "PUT", "PATCH"}
+            or not _under_path(_route_path(scope), _ACCOUNT_API_PATHS)
+        ):
             await self.app(scope, receive, send)
             return
         content_length = Headers(scope=scope).get("content-length")

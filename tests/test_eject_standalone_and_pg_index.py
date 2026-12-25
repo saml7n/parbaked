@@ -156,6 +156,27 @@ def test_standalone_rejects_invalid_consumer_toml(project: Path) -> None:
     assert (eject(project / "export", standalone=True) / "main.py").is_file()
 
 
+@pytest.mark.parametrize("surface", ["mcp", "cli", "json"])
+def test_standalone_artifact_collision_has_error_envelope(project: Path, surface: str) -> None:
+    (project / "export/main.py").mkdir(parents=True)
+    if surface == "mcp":
+        payload = tool_eject(target_dir="export", standalone=True, force=True)
+    else:
+        args = ["eject", "--output", "export", "--standalone", "--force"]
+        if surface == "json":
+            args.append("--json")
+        result = CliRunner().invoke(cli_app, args)
+        assert result.exit_code == 1, result.output
+        if surface == "cli":
+            assert "Cannot write standalone export:" in result.output
+            assert "main.py" in result.output
+            return
+        payload = json.loads(result.stderr)
+    assert payload["ok"] is False
+    assert "Cannot write standalone export:" in payload["error"]
+    assert "main.py" in payload["error"]
+
+
 def test_standalone_retains_consumer_dependencies_and_metadata(project: Path) -> None:
     (project / "pyproject.toml").write_text(
         """\
@@ -223,7 +244,9 @@ async def check_streamed_size():
         response = await http.post(
             "/auth/login", headers={"Content-Type": "application/json"}, content=chunks()
         )
-    assert response.status_code == 413, response.text
+        assert response.status_code == 413, response.text
+        upload = await http.post("/upload/", content=chunks())
+        assert upload.json() == {"bytes": 1536 * 1024}, upload.text
 
 account = {"email": "reader@example.com", "name": "Reader", "password": "local-test-pass"}
 with TestClient(app) as client:
@@ -238,6 +261,15 @@ with TestClient(app) as client:
     assert client.get("/").json() == {"home": True}
     assert client.get("/status/").json() == {"ready": True}
     assert client.get("/status/nested").json() == {"nested": True}
+    openapi = client.get("/openapi.json").json()
+    for path, method, status, fields in (
+        ("/auth/signup", "post", "201", {"user_id", "status", "email_sent"}),
+        ("/auth/login", "post", "200", {"access_token", "token_type", "expires_in", "user"}),
+        ("/auth/me", "get", "200", {"id", "email", "name", "status"}),
+    ):
+        schema = openapi["paths"][path][method]["responses"][status]["content"]["application/json"]
+        model = schema["schema"]["$ref"].rsplit("/", 1)[1]
+        assert set(openapi["components"]["schemas"][model]["properties"]) == fields
     assert client.get("/_hidden/").status_code == 404
     assert client.get("/api/profile/").status_code == 401
     page = client.get("/frontend/page", headers={"Accept": "text/html"})
@@ -245,14 +277,24 @@ with TestClient(app) as client:
     nonce = page.text.split('nonce="')[1].split('"')[0]
     assert f"'nonce-{nonce}'" in page.headers["content-security-policy"]
     assert client.get("/auth/unknown", headers={"Accept": "text/html"}).status_code == 404
-    for reserved in ("/auth", "/admin", "/admin/unknown", "/health/unknown"):
+    for reserved in ("/auth", "/admin/api", "/admin/api/unknown", "/health/unknown"):
         assert client.get(reserved, headers={"Accept": "text/html"}).status_code == 404
         assert client.head(reserved, headers={"Accept": "text/html"}).status_code == 404
+    for method in ("GET", "HEAD"):
+        assert client.request(
+            method, "/admin/settings", headers={"Accept": "text/html"}
+        ).status_code == 200
     reset = client.post("/auth/forgot-password", json={"email": account["email"]})
     assert reset.status_code == 501 and "not available" in reset.json()["detail"]
     for endpoint in ("/auth/signup", "/auth/login", "/auth/admin/login"):
         oversized = client.post(endpoint, headers={"Content-Length": str((1024 * 1024) + 1)})
         assert oversized.status_code == 413, oversized.text
+    oversized_admin = client.post(
+        "/admin/api/users/example/approve", headers={"Content-Length": str((1024 * 1024) + 1)}
+    )
+    assert oversized_admin.status_code == 413, oversized_admin.text
+    upload = client.post("/upload/", content=b"x" * ((1024 * 1024) + 1))
+    assert upload.json() == {"bytes": (1024 * 1024) + 1}, upload.text
     asyncio.run(check_streamed_size())
     assert client.get("/admin/api/users").status_code == 401
     assert client.post("/auth/admin/login", json={"password": "wrong"}).status_code == 401
@@ -262,9 +304,14 @@ with TestClient(app) as client:
     admin = client.post("/auth/admin/login", json={"password": "test-admin-only"})
     assert admin.status_code == 200, admin.text
     admin_auth = {"Authorization": "Bearer " + admin.json()["access_token"]}
-    assert client.get("/admin/api/users", headers=admin_auth).json() == {"users": []}
+    empty = {"ok": True, "users": [], "count": 0}
+    assert client.get("/admin/api/users", headers=admin_auth).json() == empty
     assert client.post("/admin/api/users/missing/approve", headers=admin_auth).status_code == 404
 
+    blank = client.post("/auth/signup", json={**account, "name": "   "})
+    assert blank.status_code == 422
+    assert blank.json()["detail"][0]["loc"] == ["body", "name"]
+    assert client.get("/admin/api/users", headers=admin_auth).json() == empty
     signup = client.post("/auth/signup/", json=account)
     assert signup.status_code == 201, signup.text
     user_id = signup.json()["user_id"]
@@ -276,13 +323,22 @@ with TestClient(app) as client:
     assert client.get("/admin/api/users?status=pending", headers=admin_auth).json()["users"][0][
         "id"
     ] == user_id
+    pending = client.get("/admin/api/users?status=pending", headers=admin_auth).json()
+    assert pending["ok"] is True and pending["count"] == 1
+    assert pending["users"][0]["created_at"].endswith("+00:00")
+    assert pending["users"][0]["email_verified"] is False
+    assert all(pending["users"][0][key] is None for key in (
+        "email_verified_at", "approved_at", "revoked_at"
+    ))
     approved = client.post(f"/admin/api/users/{user_id}/approve", headers=admin_auth)
     assert approved.json()["status"] == "active"
-    assert client.get("/admin/api/users?status_filter=pending", headers=admin_auth).json() == {
-        "users": []
-    }
+    assert client.get("/admin/api/users?status_filter=pending", headers=admin_auth).json() == empty
     active = client.get("/admin/api/users?status_filter=active", headers=admin_auth)
     assert active.json()["users"][0]["id"] == user_id
+    active_user = active.json()["users"][0]
+    assert active_user["email_verified"] is True
+    assert active_user["email_verified_at"] == active_user["approved_at"]
+    assert Path("verification.txt").read_text() == active_user["email_verified_at"]
     assert client.get("/admin/api/users?status_filter=typo", headers=admin_auth).status_code == 400
     signed_in = client.post("/auth/login/", json=login)
     assert signed_in.status_code == 200, signed_in.text
@@ -326,6 +382,14 @@ def test_ejected_runtime_boots_with_kernel_imports_blocked(
         '@router.get("/")\ndef profile(tasks: BackgroundTasks, user=Depends(user_dependency)):\n'
         '    return {"email": user.email}\n'
     )
+    (project / "routes/upload.py").write_text(
+        "from fastapi import APIRouter, Request\nrouter = APIRouter()\n"
+        '@router.post("/")\nasync def upload(request: Request):\n'
+        "    size = 0\n"
+        "    async for chunk in request.stream():\n"
+        "        size += len(chunk)\n"
+        '    return {"bytes": size}\n'
+    )
     (project / "routes/_hidden.py").write_text('raise AssertionError("private route imported")\n')
     model_file = Path("models.py")
     if package_models:
@@ -338,11 +402,13 @@ def test_ejected_runtime_boots_with_kernel_imports_blocked(
         "    id: int | None = Field(default=None, primary_key=True)\n"
     )
     (project / "hooks.py").write_text(
-        "from pathlib import Path\n"
+        "from datetime import UTC\nfrom pathlib import Path\n"
         'def event(name):\n    with Path("events.txt").open("a") as out:\n'
         '        out.write(name + "\\n")\n'
         'def on_signup(user): event("signup")\n'
-        'def on_approve(user): event("approve")\n'
+        'def on_approve(user):\n    event("approve")\n'
+        "    verified_at = user.email_verified_at.replace(tzinfo=UTC).isoformat()\n"
+        '    Path("verification.txt").write_text(verified_at)\n'
         'def on_reject(user): event("reject")\n'
     )
     (project / "web").mkdir()
