@@ -390,7 +390,7 @@ TOOLS: dict[str, tuple[str, Callable[..., dict[str, Any]]]] = {
         "prior parbaked-export or force=True is passed; eject "
         "never rmtrees the target (#290). Returns the artifact "
         "list so the agent can read MANIFEST.md or the CSVs "
-        "directly (#280).",
+        "directly (#280). Use standalone=True for an independent FastAPI runtime.",
         tool_eject,
     ),
     "email_setup_status": ("Report current email transport mode", tool_email_setup_status),

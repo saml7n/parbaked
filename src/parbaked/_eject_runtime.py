@@ -1,0 +1,629 @@
+"""Independent ASGI entrypoint. Run with uvicorn main:app."""
+
+import logging
+import os
+import secrets
+import sys
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
+from importlib import import_module
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
+from types import ModuleType
+from typing import Annotated
+from uuid import UUID, uuid4
+
+import bcrypt
+import jwt
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
+from fastapi import BackgroundTasks as BackgroundTasks
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.routing import APIRoute
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, EmailStr, field_validator
+from pydantic import Field as InputField
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
+from sqlalchemy import String, event, func, text, type_coerce, update
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.pool import StaticPool
+from sqlmodel import Field, Session, SQLModel, create_engine, select
+from starlette.datastructures import Headers
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.routing import Match, Mount, Route
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+_ROOT = Path(__file__).resolve().parent
+_USER_AUDIENCE = "standalone-user"
+_ADMIN_AUDIENCE = "standalone-admin"
+_MAX_BODY_BYTES = 1024 * 1024
+_ACCOUNT_API_PATHS = ("/auth", "/admin/api")
+_BACKEND_PATHS = (
+    *_ACCOUNT_API_PATHS,
+    "/health",
+    "/api",
+    "/webhooks",
+    "/docs",
+    "/redoc",
+    "/openapi.json",
+)
+_ERASED_HASH = "!deleted!"
+_logger = logging.getLogger(__name__)
+_bearer = HTTPBearer(auto_error=False)
+_limiter = Limiter(key_func=get_remote_address, key_style="endpoint")
+ratelimit = _limiter.limit
+
+
+class UserStatus(StrEnum):
+    pending = "pending"
+    active = "active"
+    rejected = "rejected"
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+class User(SQLModel, table=True):
+    __tablename__ = "users"
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    email: str = Field(unique=True, index=True, max_length=255)
+    name: str = Field(max_length=255)
+    password_hash: str
+    status: UserStatus = Field(default=UserStatus.pending)
+    email_verified_at: datetime | None = None
+    created_at: datetime = Field(default_factory=_now)
+    approved_at: datetime | None = None
+    revoked_at: datetime | None = None
+    email_change_nonce: str = Field(
+        default="", max_length=64, sa_column_kwargs={"server_default": ""}
+    )
+    approval_decision_nonce: str = Field(
+        default="", max_length=64, sa_column_kwargs={"server_default": ""}
+    )
+    magic_link_nonce: str = Field(
+        default="", max_length=64, sa_column_kwargs={"server_default": ""}
+    )
+
+
+class _Login(BaseModel):
+    email: EmailStr
+    password: str = InputField(min_length=1, max_length=72)
+
+
+class _Signup(_Login):
+    name: str = InputField(min_length=1, max_length=255)
+    password: str = InputField(min_length=8, max_length=72)
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, name: str) -> str:
+        name = name.strip()
+        if not name:
+            raise ValueError("name must not be empty or whitespace-only")
+        return name
+
+
+class _UserResponse(BaseModel):
+    id: str
+    email: str
+    name: str
+    status: UserStatus
+
+
+class _LoginResponse(BaseModel):
+    access_token: str
+    token_type: str
+    expires_in: int
+    user: _UserResponse
+
+
+class _SignupResponse(BaseModel):
+    user_id: str
+    status: UserStatus
+    email_sent: bool
+
+
+class _AdminLogin(BaseModel):
+    password: str = InputField(min_length=1, max_length=1024)
+
+
+def _env(name: str, fallback: str = "") -> str:
+    return os.getenv(name, os.getenv(f"PARBAKED_{name}", fallback))
+
+
+def _get_session(request: Request) -> Iterator[Session]:
+    with Session(request.app.state.engine) as session:
+        yield session
+
+
+_Session = Annotated[Session, Depends(_get_session)]
+_Credential = Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)]
+
+
+def _encode(request: Request, subject: str, audience: str, seconds: int) -> str:
+    now = _now()
+    return jwt.encode(
+        {
+            "sub": subject,
+            "aud": audience,
+            "iss": request.app.state.issuer,
+            "iat": now.timestamp(),
+            "exp": now + timedelta(seconds=seconds),
+        },
+        request.app.state.jwt_secret,
+        algorithm="HS256",
+    )
+
+
+def _decode(request: Request, credential: _Credential, audience: str) -> dict:
+    if credential is None:
+        raise _unauthenticated()
+    try:
+        return jwt.decode(
+            credential.credentials,
+            request.app.state.jwt_secret,
+            algorithms=["HS256"],
+            issuer=request.app.state.issuer,
+            audience=audience,
+            options={"require": ["sub", "exp", "iat"]},
+        )
+    except jwt.InvalidTokenError as exc:
+        raise _unauthenticated() from exc
+
+
+def _unauthenticated() -> HTTPException:
+    return HTTPException(
+        401, "Invalid or missing credentials", headers={"WWW-Authenticate": "Bearer"}
+    )
+
+
+def _find_user_by_id(session: Session, user_id: UUID) -> User | None:
+    if session.get_bind().dialect.name != "sqlite":
+        return session.get(User, user_id)
+    stored_id = type_coerce(User.id, String)
+    return session.exec(select(User).where(stored_id.in_((user_id.hex, str(user_id))))).first()
+
+
+def current_user(request: Request, credential: _Credential, session: _Session) -> User:
+    """Resolve the active user for a standalone Bearer token."""
+    claims = _decode(request, credential, _USER_AUDIENCE)
+    try:
+        user = _find_user_by_id(session, UUID(claims["sub"]))
+    except ValueError as exc:
+        raise _unauthenticated() from exc
+    if user is None or user.password_hash == _ERASED_HASH:
+        raise _unauthenticated()
+    if user.revoked_at is not None:
+        revoked_at = user.revoked_at
+        if revoked_at.tzinfo is None:
+            revoked_at = revoked_at.replace(tzinfo=UTC)
+        if claims["iat"] <= revoked_at.timestamp():
+            raise _unauthenticated()
+    if user.status != UserStatus.active:
+        raise HTTPException(403, "Account not active")
+    return user
+
+
+def require_admin(request: Request, credential: _Credential) -> dict:
+    """Enforce the admin Bearer role on a route."""
+    try:
+        claims = _decode(request, credential, _ADMIN_AUDIENCE)
+    except HTTPException:
+        _decode(request, credential, _USER_AUDIENCE)
+        raise HTTPException(403, "Admin role required") from None
+    if claims["sub"] != "admin":
+        raise _unauthenticated()
+    return claims
+
+
+def _user_view(user: User) -> dict:
+    return {"id": str(user.id), "email": user.email, "name": user.name, "status": user.status}
+
+
+def _iso_utc(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone(UTC).isoformat()
+
+
+def _admin_user_view(user: User) -> dict:
+    return {
+        **_user_view(user),
+        "email_verified": user.email_verified_at is not None,
+        "created_at": _iso_utc(user.created_at),
+        "email_verified_at": _iso_utc(user.email_verified_at),
+        "approved_at": _iso_utc(user.approved_at),
+        "revoked_at": _iso_utc(user.revoked_at),
+    }
+
+
+def _find_user(session: Session, email: str) -> User | None:
+    return session.exec(select(User).where(func.lower(User.email) == email.lower())).first()
+
+
+def _hook(hooks: ModuleType | None, name: str, user: User) -> None:
+    callback = getattr(hooks, name, None)
+    if callable(callback):
+        try:
+            callback(user)
+        except Exception:
+            _logger.exception("Lifecycle hook %s failed", name)
+
+
+def _mount_accounts(app: FastAPI, hooks: ModuleType | None) -> None:
+    @app.post("/auth/signup", status_code=201, response_model=_SignupResponse)
+    @ratelimit("5/minute")
+    def signup(request: Request, response: Response, body: _Signup, session: _Session) -> dict:
+        password = body.password.encode()
+        if len(password) > 72:
+            raise HTTPException(422, "Password is too long (max 72 bytes).")
+        hashed = bcrypt.hashpw(password, bcrypt.gensalt()).decode()
+        user = User(email=body.email.lower(), name=body.name, password_hash=hashed)
+        public_id = user.id
+        if _find_user(session, body.email) is None:
+            session.add(user)
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()
+                if _find_user(session, body.email) is None:
+                    raise
+            else:
+                session.refresh(user)
+                _hook(hooks, "on_signup", user)
+        return {"user_id": str(public_id), "status": "pending", "email_sent": False}
+
+    @app.post("/auth/login", response_model=_LoginResponse)
+    @ratelimit("10/minute")
+    def login(request: Request, response: Response, body: _Login, session: _Session) -> dict:
+        user = _find_user(session, body.email)
+        password = body.password.encode()
+        password_hash = user.password_hash.encode() if user else app.state.dummy_hash
+        try:
+            matches = len(password) <= 72 and bcrypt.checkpw(password, password_hash)
+        except ValueError:
+            matches = False
+        if not matches or user is None:
+            raise HTTPException(401, "Invalid credentials")
+        if user.status != UserStatus.active:
+            raise HTTPException(403, "Account not active")
+        expires_in = 86_400
+        return {
+            "access_token": _encode(request, str(user.id), _USER_AUDIENCE, expires_in),
+            "token_type": "Bearer",
+            "expires_in": expires_in,
+            "user": _user_view(user),
+        }
+
+    @app.get("/auth/me", response_model=_UserResponse)
+    def me(user: Annotated[User, Depends(current_user)]) -> dict:
+        return _user_view(user)
+
+    @app.post("/auth/forgot-password")
+    def forgot_password() -> None:
+        raise HTTPException(501, "Password reset is not available in this standalone app.")
+
+    @app.post("/auth/admin/login", include_in_schema=False)
+    @ratelimit("5/minute")
+    def admin_login(request: Request, response: Response, body: _AdminLogin) -> dict:
+        if not app.state.admin_password or not secrets.compare_digest(
+            body.password.encode(), app.state.admin_password
+        ):
+            raise _unauthenticated()
+        expires_in = 3600
+        return {
+            "access_token": _encode(request, "admin", _ADMIN_AUDIENCE, expires_in),
+            "token_type": "Bearer",
+            "expires_in": expires_in,
+        }
+
+    admin = APIRouter(
+        prefix="/admin/api", dependencies=[Depends(require_admin)], include_in_schema=False
+    )
+
+    @admin.get("/users")
+    def list_users(
+        session: _Session,
+        status_filter: str | None = None,
+        status: str | None = None,
+        include_deleted: bool = False,
+    ) -> dict:
+        query = select(User).order_by(User.created_at, User.id)
+        if not include_deleted:
+            query = query.where(User.password_hash != _ERASED_HASH)
+        selected = status_filter if status_filter is not None else status
+        if selected is not None:
+            try:
+                query = query.where(User.status == UserStatus(selected))
+            except ValueError as exc:
+                raise HTTPException(400, f"Invalid status filter: {selected!r}") from exc
+        users = [_admin_user_view(user) for user in session.exec(query)]
+        return {"ok": True, "users": users, "count": len(users)}
+
+    def decide(session: Session, user_id: str, status: UserStatus) -> dict:
+        try:
+            user = _find_user_by_id(session, UUID(user_id))
+        except ValueError:
+            user = _find_user(session, user_id)
+        if user is None:
+            raise HTTPException(404, "User not found")
+        if status == UserStatus.active and user.password_hash == _ERASED_HASH:
+            raise HTTPException(409, "Account has been erased")
+        fired_hooks = []
+        if user.status != status:
+            now = _now()
+            values: dict[str, UserStatus | datetime] = {"status": status}
+            if status == UserStatus.active:
+                values["approved_at"] = now
+                if user.email_verified_at is None:
+                    values["email_verified_at"] = now
+            else:
+                values["revoked_at"] = now
+            email = user.email
+            session.exec(
+                update(User)
+                .where(User.email == email)
+                .values(**values)
+                .execution_options(synchronize_session=False)
+            )
+            session.commit()
+            user = _find_user(session, email)
+            if user is None:
+                raise HTTPException(404, "User not found")
+            hook = "on_approve" if status == UserStatus.active else "on_reject"
+            _hook(hooks, hook, user)
+            fired_hooks.append(hook)
+        return {"ok": True, "user": _admin_user_view(user), "fired_hooks": fired_hooks}
+
+    @admin.post("/users/{user_id}/approve")
+    def approve(user_id: str, session: _Session) -> dict:
+        return decide(session, user_id, UserStatus.active)
+
+    @admin.post("/users/{user_id}/reject")
+    def reject(user_id: str, session: _Session) -> dict:
+        return decide(session, user_id, UserStatus.rejected)
+
+    app.include_router(admin)
+
+
+def _mount_routes(app: FastAPI) -> None:
+    root = _ROOT / "routes"
+    for file in sorted(root.rglob("*.py")):
+        if file.name.startswith("_"):
+            continue
+        parts = file.relative_to(root).with_suffix("").parts
+        module_name = "_app_routes." + ".".join(parts)
+        spec = spec_from_file_location(module_name, file)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Could not load route {file}")
+        module = module_from_spec(spec)
+        sys.modules[module_name] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception as exc:
+            sys.modules.pop(module_name, None)
+            raise RuntimeError(f"Failed to import route {file}: {exc}") from exc
+        router = getattr(module, "router", None)
+        if isinstance(router, APIRouter):
+            prefix_parts = parts[:-1] if parts[-1] == "index" else parts
+            prefix = "/" + "/".join(prefix_parts) if prefix_parts else ""
+            for route in router.routes:
+                route_path = getattr(route, "path", None)
+                if route_path is None:
+                    continue
+                path = (prefix + route_path).rstrip("/")
+                if path in {"/health", "/docs", "/openapi.json", "/redoc"} or _under_path(
+                    path, _ACCOUNT_API_PATHS
+                ):
+                    raise RuntimeError(f"Route file {file} mounts reserved path {path!r}")
+            app.include_router(router, prefix=prefix)
+
+
+def _route_path(scope: Scope) -> str:
+    path = scope["path"]
+    root = scope.get("root_path", "")
+    if root and (path == root or path.startswith(root + "/")):
+        return path[len(root) :]
+    return path
+
+
+def _add_trailing_slash_aliases(app: FastAPI) -> None:
+    routes = [route for route in app.routes if isinstance(route, Route)]
+    registered: dict[str, set[str]] = {}
+    for route in routes:
+        registered.setdefault(route.path, set()).update(route.methods or ())
+    for route in routes:
+        if not route.path or route.path.endswith("/"):
+            continue
+        alias = route.path + "/"
+        methods = (set(route.methods or ()) & {"GET", "HEAD", "POST"}) - registered.get(
+            alias, set()
+        )
+        if not methods:
+            continue
+        name = route.name + "_trailing_slash_alias"
+        if isinstance(route, APIRoute):
+            app.router.add_api_route(
+                alias,
+                route.endpoint,
+                name=name,
+                methods=sorted(methods),
+                include_in_schema=False,
+                dependencies=route.dependencies,
+                status_code=route.status_code,
+                response_model=route.response_model,
+                response_model_include=route.response_model_include,
+                response_model_exclude=route.response_model_exclude,
+                response_model_by_alias=route.response_model_by_alias,
+                response_model_exclude_unset=route.response_model_exclude_unset,
+                response_model_exclude_defaults=route.response_model_exclude_defaults,
+                response_model_exclude_none=route.response_model_exclude_none,
+                response_class=route.response_class,
+                responses=route.responses,
+                route_class_override=type(route),
+            )
+        else:
+            app.add_route(
+                alias, route.endpoint, methods=sorted(methods), name=name, include_in_schema=False
+            )
+        registered.setdefault(alias, set()).update(methods)
+
+
+def _under_path(path: str, bases: tuple[str, ...]) -> bool:
+    return any(path == base or path.startswith(base + "/") for base in bases)
+
+
+class _WebMount(Mount):
+    def matches(self, scope: Scope) -> tuple[Match, Scope]:
+        if (
+            scope["type"] != "http"
+            or scope["method"] not in {"GET", "HEAD"}
+            or _under_path(_route_path(scope), _BACKEND_PATHS)
+        ):
+            return Match.NONE, {}
+        return super().matches(scope)
+
+
+class _Web(StaticFiles):
+    async def get_response(self, path: str, scope: dict) -> Response:
+        try:
+            response = await super().get_response(path, scope)
+        except StarletteHTTPException as exc:
+            if (
+                exc.status_code != 404
+                or Path(path).suffix
+                or "text/html" not in Request(scope).headers.get("accept", "")
+            ):
+                raise
+            response = await super().get_response("index.html", scope)
+        if response.headers.get("content-type", "").startswith("text/html"):
+            html = Path(response.path).read_text(encoding="utf-8")
+            return HTMLResponse(html.replace("{{__CSP_NONCE__}}", scope["state"]["csp_nonce"]))
+        return response
+
+
+class _BodySizeLimit:
+    def __init__(self, app: ASGIApp, max_bytes: int = _MAX_BODY_BYTES) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope["type"] != "http"
+            or scope["method"] not in {"POST", "PUT", "PATCH"}
+            or not _under_path(_route_path(scope), _ACCOUNT_API_PATHS)
+        ):
+            await self.app(scope, receive, send)
+            return
+        content_length = Headers(scope=scope).get("content-length")
+        if content_length is not None:
+            try:
+                declared = int(content_length)
+            except ValueError:
+                await JSONResponse({"detail": "Invalid Content-Length"}, 400)(scope, receive, send)
+                return
+            if declared > self.max_bytes:
+                await JSONResponse({"detail": "Request body too large"}, 413)(scope, receive, send)
+                return
+
+        received = 0
+
+        async def limited_receive() -> Message:
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > self.max_bytes:
+                    raise HTTPException(413, "Request body too large")
+            return message
+
+        await self.app(scope, limited_receive, send)
+
+
+def create_app() -> FastAPI:
+    """Configure the database, account API, consumer routes and static frontend."""
+    database_url = _env("DATABASE_URL", "sqlite:///./app.db")
+    jwt_secret = _env("JWT_SECRET")
+    admin_password = _env("ADMIN_PASSWORD").encode()
+    environment = _env("ENV", "development")
+    if environment not in {"development", "test", "production"}:
+        raise RuntimeError("ENV must be development, test or production")
+    if environment == "production" and (len(jwt_secret.encode()) < 32 or not admin_password):
+        raise RuntimeError("Production requires JWT_SECRET (at least 32 bytes) and ADMIN_PASSWORD")
+    app_name = _env("APP_NAME", "Standalone app")
+    if database_url in {"sqlite://", "sqlite:///:memory:"}:
+        engine = create_engine(
+            database_url, poolclass=StaticPool, connect_args={"check_same_thread": False}
+        )
+    else:
+        engine = create_engine(database_url)
+    if engine.dialect.name == "sqlite":
+
+        @event.listens_for(engine, "connect")
+        def enable_foreign_keys(connection, record) -> None:
+            connection.execute("PRAGMA foreign_keys=ON")
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        try:
+            SQLModel.metadata.create_all(engine)
+            app.state.dummy_hash = bcrypt.hashpw(secrets.token_bytes(32), bcrypt.gensalt())
+            yield
+        finally:
+            engine.dispose()
+
+    app = FastAPI(title=app_name, lifespan=lifespan)
+    app.state.engine = engine
+    app.state.issuer = app_name
+    app.state.jwt_secret = jwt_secret or secrets.token_urlsafe(32)
+    app.state.admin_password = admin_password
+    app.state.limiter = _limiter
+    app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+    app.add_middleware(_BodySizeLimit)
+
+    @app.middleware("http")
+    async def security_headers(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        nonce = request.state.csp_nonce = secrets.token_urlsafe(16)
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        if response.headers.get("content-type", "").startswith("text/html"):
+            response.headers["Content-Security-Policy"] = (
+                f"default-src 'self'; script-src 'self' 'nonce-{nonce}'; "
+                "style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'"
+            )
+        return response
+
+    @app.api_route("/health", methods=["GET", "HEAD"], include_in_schema=False)
+    def health() -> Response:
+        try:
+            with app.state.engine.connect() as connection:
+                connection.execute(text("SELECT 1"))
+        except SQLAlchemyError:
+            return JSONResponse({"status": "degraded", "db": "error"}, 503)
+        return JSONResponse({"status": "ok", "db": "ok"})
+
+    if (_ROOT / "models.py").is_file() or (_ROOT / "models" / "__init__.py").is_file():
+        import_module("models")
+    hooks = import_module("hooks") if (_ROOT / "hooks.py").is_file() else None
+    _mount_accounts(app, hooks)
+    _mount_routes(app)
+    _add_trailing_slash_aliases(app)
+    web = _ROOT / "web"
+    if web.is_dir():
+        app.router.routes.append(_WebMount("/", app=_Web(directory=web, html=True), name="web"))
+    return app
+
+
+app = create_app()

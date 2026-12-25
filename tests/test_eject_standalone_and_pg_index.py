@@ -1,0 +1,555 @@
+"""Standalone eject surfaces and PostgreSQL idempotency constraints."""
+
+import ast
+import csv
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+from uuid import uuid4
+
+import bcrypt
+import pytest
+from sqlmodel import Session, SQLModel, create_engine
+from typer.testing import CliRunner
+
+from parbaked.auth.models import User, UserStatus
+from parbaked.cli.main import app as cli_app
+from parbaked.eject import eject
+from parbaked.exceptions import EjectError
+from parbaked.mcp.server import tool_eject
+from parbaked.migrations._009_jobs_idem_unique import up as migrate_job_index
+from parbaked.queue import JobRecord
+
+pytestmark = pytest.mark.usefixtures("hermetic_parbaked_env")
+
+
+@pytest.fixture
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'source.db'}")
+    (tmp_path / "parbaked.toml").write_text('app_name = "export-test"\n')
+    previous_tables = set(SQLModel.metadata.tables)
+    yield tmp_path
+    for table in set(SQLModel.metadata.tables) - previous_tables:
+        SQLModel.metadata.remove(SQLModel.metadata.tables[table])
+    for name in ("models", "models.note"):
+        sys.modules.pop(name, None)
+
+
+def test_postgres_export_has_partial_unique_job_index(project: Path) -> None:
+    out = eject(project / "default")
+    ddl = (out / "schema.postgres.sql").read_text()
+    statement = (
+        "CREATE UNIQUE INDEX idx_jobs_idem_unique "
+        "ON _parbaked_jobs (function_ref, idempotency_key) "
+        "WHERE idempotency_key IS NOT NULL AND status IN ('pending', 'running', 'done');"
+    )
+    assert ddl.count(statement) == 1
+    assert ddl.index("CREATE TABLE _parbaked_jobs") < ddl.index(statement)
+    assert "COLLATE NOCASE" not in ddl
+    assert not (out / "main.py").exists()
+    assert not (out / "requirements.txt").exists()
+    assert "parbaked.runtime:create_app" in (out / "Dockerfile").read_text()
+
+
+def test_postgres_export_omits_unique_job_index_after_sqlite_migration_conflict(project: Path):
+    eject(project / "bootstrap")
+    engine = create_engine(f"sqlite:///{project / 'source.db'}")
+    with engine.begin() as connection:
+        connection.exec_driver_sql("DROP INDEX idx_jobs_idem_unique")
+    with Session(engine) as session:
+        for status in ("pending", "done"):
+            session.add(
+                JobRecord(
+                    function_ref="worker.task",
+                    args_json="{}",
+                    idempotency_key="shared",
+                    status=status,
+                )
+            )
+        session.commit()
+    with engine.begin() as connection:
+        migrate_job_index(connection)
+    engine.dispose()
+
+    warnings = []
+    out = eject(project / "export", warnings_out=warnings)
+    assert (
+        "CREATE UNIQUE INDEX idx_jobs_idem_unique" not in (out / "schema.postgres.sql").read_text()
+    )
+    assert "CREATE UNIQUE INDEX idx_jobs_idem_unique" not in (out / "schema.sqlite.sql").read_text()
+    assert len((out / "data/_parbaked_jobs.csv").read_text().splitlines()) == 3
+    assert any("Omitting idx_jobs_idem_unique" in warning for warning in warnings)
+
+
+@pytest.mark.parametrize("surface", ["python", "mcp", "cli", "json"])
+def test_standalone_eject_surfaces(project: Path, surface: str) -> None:
+    out = project / "export"
+    payload = None
+    if surface == "python":
+        assert eject(out, standalone=True) == out
+    elif surface == "mcp":
+        payload = tool_eject(target_dir="export", standalone=True)
+    else:
+        args = ["eject", "--output", "export", "--standalone"]
+        if surface == "json":
+            args.append("--json")
+        result = CliRunner().invoke(cli_app, args)
+        assert result.exit_code == 0, result.output
+        if surface == "json":
+            payload = json.loads(result.stdout)
+    if payload is not None:
+        assert payload["ok"] is True
+        assert {"main.py", "requirements.txt", "pyproject.toml"} <= set(payload["files"])
+
+    tree = ast.parse((out / "main.py").read_text())
+    imports = [
+        name
+        for node in ast.walk(tree)
+        for name in (
+            [alias.name for alias in node.names]
+            if isinstance(node, ast.Import)
+            else [node.module]
+            if isinstance(node, ast.ImportFrom)
+            else []
+        )
+    ]
+    assert not any(name and name.split(".")[0] == "parbaked" for name in imports)
+    metadata = tomllib.loads((out / "pyproject.toml").read_text())["project"]
+    requirements = (out / "requirements.txt").read_text().splitlines()
+    assert metadata["name"] == "export-test"
+    assert metadata["dependencies"] == requirements
+    assert all("parbaked" not in requirement.lower() for requirement in requirements)
+    assert len(requirements) >= 8
+    dockerfile = (out / "Dockerfile").read_text()
+    assert "pip install --no-cache-dir -r requirements.txt" in dockerfile
+    assert '"uvicorn", "main:app"' in dockerfile
+    assert '"--port", "8080"' in dockerfile
+    assert "parbaked" not in dockerfile
+    assert "internal_port = 8080" in (out / "fly.toml").read_text()
+    assert "data/" in (out / ".dockerignore").read_text()
+    manifest = (out / "MANIFEST.md").read_text()
+    assert all(name in manifest for name in ("main.py", "requirements.txt", "uvicorn main:app"))
+    assert "de-parbaked project metadata" in manifest
+
+
+@pytest.mark.parametrize("value", [None, "true", 1])
+def test_mcp_rejects_non_boolean_standalone(project: Path, value: object) -> None:
+    assert tool_eject(target_dir="invalid", standalone=value) == {
+        "ok": False,
+        "error": f"standalone must be a bool, got {type(value).__name__}",
+    }
+    assert not (project / "invalid").exists()
+
+
+def test_standalone_rejects_invalid_consumer_toml(project: Path) -> None:
+    (project / "pyproject.toml").write_text("[project")
+    with pytest.raises(EjectError, match="Cannot convert pyproject.toml"):
+        eject(project / "export", standalone=True)
+    assert not (project / "export").exists()
+    assert not (project / "source.db").exists()
+    (project / "pyproject.toml").write_text('[project]\nname = "fixed"\nversion = "1.0"\n')
+    assert (eject(project / "export", standalone=True) / "main.py").is_file()
+
+
+@pytest.mark.parametrize("surface", ["mcp", "cli", "json"])
+def test_standalone_artifact_collision_has_error_envelope(project: Path, surface: str) -> None:
+    (project / "export/main.py").mkdir(parents=True)
+    if surface == "mcp":
+        payload = tool_eject(target_dir="export", standalone=True, force=True)
+    else:
+        args = ["eject", "--output", "export", "--standalone", "--force"]
+        if surface == "json":
+            args.append("--json")
+        result = CliRunner().invoke(cli_app, args)
+        assert result.exit_code == 1, result.output
+        if surface == "cli":
+            assert "Cannot write standalone export:" in result.output
+            assert "main.py" in result.output
+            return
+        payload = json.loads(result.stderr)
+    assert payload["ok"] is False
+    assert "Cannot write standalone export:" in payload["error"]
+    assert "main.py" in payload["error"]
+
+
+def test_standalone_retains_consumer_dependencies_and_metadata(project: Path) -> None:
+    (project / "pyproject.toml").write_text(
+        """\
+[project]
+name = "custom-project"
+version = "1.2.3"
+dependencies = [
+    "ParBaked[mcp]==1.4.1",
+    "fastapi>=0.130",
+    "httpx>=0.27", # needed by consumer routes
+]
+authors = [{name = "Consumer"}]
+
+[project.optional-dependencies]
+extra = ["parbaked @ https://example.com/build.whl", "rich~=13.0"]
+
+[dependency-groups]
+dev = [{include-group = "test"}, "parbaked"]
+test = ["pytest"]
+
+[tool.uv.sources]
+parbaked = {path = "../kernel"}
+"""
+    )
+    out = eject(project / "export", standalone=True)
+    metadata = tomllib.loads((out / "pyproject.toml").read_text())
+    package = metadata["project"]
+    assert (package["name"], package["version"]) == ("custom-project", "1.2.3")
+    assert package["authors"] == [{"name": "Consumer"}]
+    assert package["dependencies"] == (out / "requirements.txt").read_text().splitlines()
+    assert package["dependencies"][:2] == ["fastapi>=0.130", "httpx>=0.27"]
+    assert "fastapi>=0.110,<0.137" in package["dependencies"]
+    assert package["optional-dependencies"] == {"extra": ["rich~=13.0"]}
+    assert metadata["dependency-groups"] == {"dev": [{"include-group": "test"}], "test": ["pytest"]}
+    assert metadata["tool"]["uv"]["sources"] == {}
+    assert "parbaked" not in (out / "pyproject.toml").read_text().lower()
+    assert "ParBaked[mcp]" in (project / "pyproject.toml").read_text()
+
+
+_RUNTIME_CHECK = """\
+import asyncio
+import importlib.abc
+import sqlite3
+import sys
+from pathlib import Path
+
+class NoKernel(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "parbaked" or fullname.startswith("parbaked."):
+            raise AssertionError(f"kernel import: {fullname}")
+
+sys.meta_path.insert(0, NoKernel())
+from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy.exc import OperationalError
+from unittest.mock import patch
+from main import app
+
+async def check_streamed_size():
+    async def chunks():
+        for _ in range(3):
+            yield b" " * (512 * 1024)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
+        response = await http.post(
+            "/auth/login", headers={"Content-Type": "application/json"}, content=chunks()
+        )
+        assert response.status_code == 413, response.text
+        upload = await http.post("/upload/", content=chunks())
+        assert upload.json() == {"bytes": 1536 * 1024}, upload.text
+
+account = {"email": "reader@example.com", "name": "Reader", "password": "local-test-pass"}
+with TestClient(app) as client:
+    health = client.get("/health")
+    assert health.json() == {"status": "ok", "db": "ok"}
+    with patch.object(app.state.engine, "connect", side_effect=OperationalError("", [], None)):
+        unavailable = client.get("/health")
+        assert unavailable.status_code == 503
+        assert unavailable.json() == {"status": "degraded", "db": "error"}
+    assert health.headers["x-content-type-options"] == "nosniff"
+    assert app.title == "Independent"
+    assert client.get("/").json() == {"home": True}
+    assert client.get("/status/").json() == {"ready": True}
+    assert client.get("/status/nested").json() == {"nested": True}
+    assert client.get("/status/nested/", follow_redirects=False).json() == {"nested": True}
+    assert client.get("/openapi.json/", follow_redirects=False).status_code == 200
+    assert client.head("/health/", follow_redirects=False).status_code == 200
+    openapi = client.get("/openapi.json").json()
+    assert "/status/nested/" not in openapi["paths"]
+    assert "/auth/signup/" not in openapi["paths"]
+    for path, method, status, fields in (
+        ("/auth/signup", "post", "201", {"user_id", "status", "email_sent"}),
+        ("/auth/login", "post", "200", {"access_token", "token_type", "expires_in", "user"}),
+        ("/auth/me", "get", "200", {"id", "email", "name", "status"}),
+    ):
+        schema = openapi["paths"][path][method]["responses"][status]["content"]["application/json"]
+        model = schema["schema"]["$ref"].rsplit("/", 1)[1]
+        assert set(openapi["components"]["schemas"][model]["properties"]) == fields
+    assert client.get("/_hidden/").status_code == 404
+    assert client.get("/api/profile/").status_code == 401
+    page = client.get("/frontend/page", headers={"Accept": "text/html"})
+    assert page.status_code == 200
+    nonce = page.text.split('nonce="')[1].split('"')[0]
+    assert f"'nonce-{nonce}'" in page.headers["content-security-policy"]
+    assert client.get("/auth/unknown", headers={"Accept": "text/html"}).status_code == 404
+    for reserved in ("/auth", "/admin/api", "/admin/api/unknown", "/health/unknown"):
+        assert client.get(reserved, headers={"Accept": "text/html"}).status_code == 404
+        assert client.head(reserved, headers={"Accept": "text/html"}).status_code == 404
+    for method in ("GET", "HEAD"):
+        assert client.request(
+            method, "/admin/settings", headers={"Accept": "text/html"}
+        ).status_code == 200
+    for namespace in ("/api", "/webhooks", "/docs", "/redoc", "/openapi.json"):
+        missing = client.get(namespace + "/missing", headers={"Accept": "text/html"})
+        assert missing.status_code == 404 and missing.json() == {"detail": "Not Found"}
+    reset = client.post("/auth/forgot-password", json={"email": account["email"]})
+    assert reset.status_code == 501 and "not available" in reset.json()["detail"]
+    for endpoint in ("/auth/signup", "/auth/login", "/auth/admin/login"):
+        oversized = client.post(endpoint, headers={"Content-Length": str((1024 * 1024) + 1)})
+        assert oversized.status_code == 413, oversized.text
+    oversized_admin = client.post(
+        "/admin/api/users/example/approve", headers={"Content-Length": str((1024 * 1024) + 1)}
+    )
+    assert oversized_admin.status_code == 413, oversized_admin.text
+    upload = client.post("/upload/", content=b"x" * ((1024 * 1024) + 1))
+    assert upload.json() == {"bytes": (1024 * 1024) + 1}, upload.text
+    asyncio.run(check_streamed_size())
+    assert client.get("/admin/api/users").status_code == 401
+    assert client.get("/admin/api/users/", follow_redirects=False).status_code == 401
+    assert client.post("/auth/admin/login", json={"password": "wrong"}).status_code == 401
+    with sqlite3.connect("standalone.db") as conn:
+        assert conn.execute("SELECT count(*) FROM notes").fetchone() == (0,)
+
+    admin = client.post("/auth/admin/login", json={"password": "test-admin-only"})
+    assert admin.status_code == 200, admin.text
+    admin_auth = {"Authorization": "Bearer " + admin.json()["access_token"]}
+    empty = {"ok": True, "users": [], "count": 0}
+    assert client.get("/admin/api/users", headers=admin_auth).json() == empty
+    assert client.post("/admin/api/users/missing/approve", headers=admin_auth).status_code == 404
+
+    blank = client.post("/auth/signup", json={**account, "name": "   "})
+    assert blank.status_code == 422
+    assert blank.json()["detail"][0]["loc"] == ["body", "name"]
+    assert client.get("/admin/api/users", headers=admin_auth).json() == empty
+    signup = client.post("/auth/signup/", json=account, follow_redirects=False)
+    assert signup.status_code == 201, signup.text
+    user_id = signup.json()["user_id"]
+    assert signup.json() == {"user_id": user_id, "status": "pending", "email_sent": False}
+    duplicate = client.post("/auth/signup", json=account)
+    assert duplicate.status_code == 201 and duplicate.json()["user_id"] != user_id
+    login = {"email": account["email"], "password": account["password"]}
+    assert client.post("/auth/login", json=login).status_code == 403
+    assert client.get("/admin/api/users?status=pending", headers=admin_auth).json()["users"][0][
+        "id"
+    ] == user_id
+    pending = client.get("/admin/api/users?status=pending", headers=admin_auth).json()
+    assert pending["ok"] is True and pending["count"] == 1
+    assert pending["users"][0]["created_at"].endswith("+00:00")
+    assert pending["users"][0]["email_verified"] is False
+    assert all(pending["users"][0][key] is None for key in (
+        "email_verified_at", "approved_at", "revoked_at"
+    ))
+    approved = client.post(
+        f"/admin/api/users/{user_id}/approve/", headers=admin_auth, follow_redirects=False
+    )
+    decision = approved.json()
+    assert decision["ok"] is True
+    assert decision["user"]["status"] == "active"
+    assert decision["fired_hooks"] == ["on_approve"]
+    assert client.post(f"/admin/api/users/{user_id}/approve", headers=admin_auth).json() == {
+        **decision, "fired_hooks": []
+    }
+    assert client.get("/admin/api/users?status_filter=pending", headers=admin_auth).json() == empty
+    active = client.get("/admin/api/users?status_filter=active", headers=admin_auth)
+    assert active.json()["users"][0]["id"] == user_id
+    active_user = active.json()["users"][0]
+    assert active_user["email_verified"] is True
+    assert active_user["email_verified_at"] == active_user["approved_at"]
+    assert Path("verification.txt").read_text() == active_user["email_verified_at"]
+    assert client.get("/admin/api/users?status_filter=typo", headers=admin_auth).status_code == 400
+    signed_in = client.post("/auth/login/", json=login, follow_redirects=False)
+    assert signed_in.status_code == 200, signed_in.text
+    user_auth = {"Authorization": "Bearer " + signed_in.json()["access_token"]}
+    assert client.get("/auth/me", headers=user_auth).json()["email"] == account["email"]
+    assert client.get("/api/profile/", headers=user_auth).json() == {"email": account["email"]}
+    assert client.get("/admin/api/users", headers=user_auth).status_code == 403
+    rejected = client.post(f"/admin/api/users/{user_id}/reject", headers=admin_auth).json()
+    assert rejected["ok"] is True and rejected["user"]["status"] == "rejected"
+    assert rejected["user"]["revoked_at"] is not None
+    assert rejected["fired_hooks"] == ["on_reject"]
+    assert client.get("/auth/me", headers=user_auth).status_code == 401
+    assert client.post("/auth/login", json=login).status_code == 403
+    assert Path("events.txt").read_text().splitlines() == ["signup", "approve", "reject"]
+    for _ in range(3):
+        assert client.post("/auth/signup", json=account).status_code == 201
+    assert client.post("/auth/signup", json=account).status_code == 429
+assert not any(name == "parbaked" or name.startswith("parbaked.") for name in sys.modules)
+"""
+
+
+@pytest.mark.parametrize("package_models", [False, True])
+def test_ejected_runtime_boots_with_kernel_imports_blocked(
+    project: Path, package_models: bool
+) -> None:
+    (project / "routes/api").mkdir(parents=True)
+    (project / "routes/index.py").write_text(
+        "from fastapi import APIRouter\nrouter = APIRouter()\n"
+        '@router.get("/")\ndef index():\n    return {"home": True}\n'
+    )
+    (project / "routes/status.py").write_text(
+        "from fastapi import APIRouter\nrouter = APIRouter()\n"
+        '@router.get("/")\ndef status():\n    return {"ready": True}\n'
+        'nested = APIRouter()\n@nested.get("/nested")\ndef inner():\n'
+        '    return {"nested": True}\n'
+        "router.include_router(nested)\nrouter.routes.append(object())\n"
+    )
+    (project / "routes/api/profile.py").write_text(
+        "from fastapi import APIRouter, Depends\n"
+        "from parbaked import (current_user as user_dependency, BackgroundTasks)\n"
+        "router = APIRouter()\n"
+        '@router.get("/")\ndef profile(tasks: BackgroundTasks, user=Depends(user_dependency)):\n'
+        '    return {"email": user.email}\n'
+    )
+    (project / "routes/upload.py").write_text(
+        "from fastapi import APIRouter, Request\nrouter = APIRouter()\n"
+        '@router.post("/")\nasync def upload(request: Request):\n'
+        "    size = 0\n"
+        "    async for chunk in request.stream():\n"
+        "        size += len(chunk)\n"
+        '    return {"bytes": size}\n'
+    )
+    (project / "routes/_hidden.py").write_text('raise AssertionError("private route imported")\n')
+    model_file = Path("models.py")
+    if package_models:
+        Path("models").mkdir()
+        model_file = Path("models/__init__.py")
+    model_file.write_text(
+        "from sqlmodel import Field, SQLModel\n"
+        "class Note(SQLModel, table=True):\n"
+        '    __tablename__ = "notes"\n'
+        "    id: int | None = Field(default=None, primary_key=True)\n"
+    )
+    (project / "hooks.py").write_text(
+        "from datetime import UTC\nfrom pathlib import Path\n"
+        'def event(name):\n    with Path("events.txt").open("a") as out:\n'
+        '        out.write(name + "\\n")\n'
+        'def on_signup(user): event("signup")\n'
+        'def on_approve(user):\n    event("approve")\n'
+        "    verified_at = user.email_verified_at.replace(tzinfo=UTC).isoformat()\n"
+        '    Path("verification.txt").write_text(verified_at)\n'
+        'def on_reject(user): event("reject")\n'
+    )
+    (project / "web").mkdir()
+    (project / "web/index.html").write_text('<script nonce="{{__CSP_NONCE__}}"></script>')
+
+    out = eject(project / "export", standalone=True)
+    assert (out / model_file).read_bytes() == model_file.read_bytes()
+    for name in ("hooks.py", "routes/index.py", "web/index.html"):
+        assert (out / name).read_bytes() == (project / name).read_bytes()
+    assert "from main import" in (out / "routes/api/profile.py").read_text()
+    assert "from parbaked import" in (project / "routes/api/profile.py").read_text()
+    env = {
+        **os.environ,
+        "PYTHONPATH": "",
+        "PARBAKED_DATABASE_URL": "sqlite:///./standalone.db",
+        "JWT_SECRET": "test-secret-only-at-least-32-bytes",
+        "PARBAKED_ADMIN_PASSWORD": "test-admin-only",
+        "APP_NAME": "Independent",
+        "ENV": "production",
+    }
+    env.pop("DATABASE_URL", None)
+    env.pop("ADMIN_PASSWORD", None)
+    proc = subprocess.run(
+        [sys.executable, "-c", _RUNTIME_CHECK], cwd=out, env=env, capture_output=True, text=True
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_standalone_ports_starter_reset_error_handling(project: Path) -> None:
+    starter = (
+        Path(__file__).resolve().parents[1] / "src/parbaked/cli/templates/starter/web/index.html"
+    )
+    (project / "web").mkdir()
+    original = starter.read_text(encoding="utf-8")
+    (project / "web/index.html").write_text(original, encoding="utf-8")
+    out = eject(project / "export", standalone=True)
+    exported = (out / "web/index.html").read_text(encoding="utf-8")
+    form = exported.split("$('forgot-form').addEventListener('submit'", 1)[1]
+    assert form.index("if (!r.ok)") < form.index("$('forgot-ok').textContent")
+    assert "$('forgot-err').textContent = (await r.json()).detail" in form
+    assert (project / "web/index.html").read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("hyphenated", [True, False])
+def test_restored_accounts_authenticate_and_erased_accounts_stay_erased(
+    project: Path, hyphenated: bool
+) -> None:
+    eject(project / "bootstrap")
+    engine = create_engine(f"sqlite:///{project / 'source.db'}")
+    account_id = uuid4()
+    erased_id = uuid4()
+    with Session(engine) as session:
+        session.add(
+            User(
+                id=account_id,
+                email="restore@example.com",
+                name="Restored",
+                password_hash=bcrypt.hashpw(b"local-test-pass", bcrypt.gensalt()).decode(),
+                status=UserStatus.pending,
+            )
+        )
+        session.add(
+            User(
+                id=erased_id,
+                email="erased@example.com",
+                name="Erased",
+                password_hash="!deleted!",
+                status=UserStatus.rejected,
+            )
+        )
+        session.commit()
+    engine.dispose()
+    out = eject(project / "export", standalone=True)
+    with sqlite3.connect(out / "runtime.db") as conn:
+        conn.executescript((out / "schema.sqlite.sql").read_text())
+        with (out / "data/users.csv").open(newline="") as users:
+            for row in csv.DictReader(users):
+                assert "-" in row["id"]
+                if not hyphenated:
+                    row["id"] = row["id"].replace("-", "")
+                values = [None if value == r"\N" else value for value in row.values()]
+                placeholders = ", ".join("?" for _ in row)
+                conn.execute(
+                    f"INSERT INTO users ({', '.join(row)}) VALUES ({placeholders})", values
+                )
+    runtime_check = f"""\
+from fastapi.testclient import TestClient
+from main import app
+with TestClient(app) as client:
+    admin = client.post("/auth/admin/login", json={{"password": "test-admin-only"}})
+    admin_auth = {{"Authorization": "Bearer " + admin.json()["access_token"]}}
+    approved = client.post("/admin/api/users/{account_id}/approve", headers=admin_auth)
+    assert approved.json()["user"]["status"] == "active", approved.text
+    login = client.post(
+        "/auth/login", json={{"email": "restore@example.com", "password": "local-test-pass"}}
+    )
+    assert login.status_code == 200, login.text
+    user_auth = {{"Authorization": "Bearer " + login.json()["access_token"]}}
+    assert client.get("/auth/me", headers=user_auth).json()["id"] == "{account_id}"
+    erased = client.post(
+        "/auth/login", json={{"email": "erased@example.com", "password": "local-test-pass"}}
+    )
+    assert erased.status_code == 401, erased.text
+    refusal = client.post("/admin/api/users/{erased_id}/approve", headers=admin_auth)
+    assert refusal.status_code == 409, refusal.text
+    rejected = client.get("/admin/api/users?status_filter=rejected", headers=admin_auth)
+    assert rejected.json() == {{"ok": True, "users": [], "count": 0}}
+    rejected = client.get(
+        "/admin/api/users/?status_filter=rejected&include_deleted=true",
+        headers=admin_auth, follow_redirects=False,
+    )
+    assert rejected.json()["count"] == 1
+    assert [row["id"] for row in rejected.json()["users"]] == ["{erased_id}"]
+"""
+    env = {
+        **os.environ,
+        "PYTHONPATH": "",
+        "DATABASE_URL": "sqlite:///./runtime.db",
+        "ADMIN_PASSWORD": "test-admin-only",
+        "JWT_SECRET": "test-secret-only-at-least-32-bytes",
+        "ENV": "production",
+    }
+    proc = subprocess.run(
+        [sys.executable, "-c", runtime_check], cwd=out, env=env, capture_output=True, text=True
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
