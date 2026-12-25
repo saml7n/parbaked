@@ -1,0 +1,80 @@
+name: release
+
+# Publishes stable vX.Y.Z releases to PyPI via OIDC trusted publishing
+# (bound to workflow filename release.yml and GitHub Actions environment pypi).
+#
+# Triggers:
+# 1. Push of a stable vX.Y.Z tag (pre-release tags such as a, b, rc, dev are skipped).
+# 2. Manual workflow_dispatch with a `tag` input (e.g. v1.4.1) to publish an existing stable tag.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Stable release tag to publish (e.g. v1.4.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  release:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        !contains(github.ref_name, 'a') &&
+        !contains(github.ref_name, 'b') &&
+        !contains(github.ref_name, 'rc') &&
+        !contains(github.ref_name, 'dev') &&
+        !contains(github.ref_name, '-')
+      )
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/parbaked
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.sha }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Verify stable tag matches pyproject.toml version
+        env:
+          TARGET_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          uv run --no-project --python 3.12 python - <<'PY'
+          import os
+          import re
+          import sys
+          import tomllib
+
+          tag = os.environ["TARGET_TAG"]
+          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+              sys.exit(f"Tag {tag!r} is not a stable vX.Y.Z semver tag")
+
+          with open("pyproject.toml", "rb") as f:
+              version = tomllib.load(f)["project"]["version"]
+
+          expected = f"v{version}"
+          if tag != expected:
+              sys.exit(f"Tag {tag!r} does not match pyproject.toml version {version!r}")
+
+          print(f"Verified stable tag {tag} matches pyproject.toml version {version}")
+          PY
+
+      - name: Build sdist and wheel
+        run: uv build --out-dir dist
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
