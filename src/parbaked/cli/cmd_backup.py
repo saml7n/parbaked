@@ -39,6 +39,7 @@ def backup(
         protect_manual_backup,
         scheduled_backup_name,
         sqlite_db_path,
+        unprotect_manual_backup,
     )
 
     require_in_project("backup", as_json=as_json)
@@ -46,9 +47,13 @@ def backup(
     try:
         db_path = sqlite_db_path(config.database_url)
         target = out or backup_dir(config) / scheduled_backup_name(datetime.now(UTC).date())
-        info = create_backup(db_path, target)
-        if out is not None:
-            protect_manual_backup(target, backup_dir(config))
+        added = out is not None and protect_manual_backup(target, backup_dir(config))
+        try:
+            info = create_backup(db_path, target)
+        except BaseException:
+            if added:
+                unprotect_manual_backup(target, backup_dir(config))
+            raise
     except (BackupError, OSError) as exc:
         raise _fail(str(exc), as_json=as_json) from None
     if as_json:

@@ -143,16 +143,25 @@ def _exists(path: Path) -> bool:
         return False
 
 
+def _resolve(path: Path) -> Path:
+    """``Path.resolve`` that falls back to ``path`` on a symlink loop or OSError."""
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return path
+
+
+def _locked(path: Path) -> bool:
+    """A server holds a lock on ``path`` (or the file a symlink points at)."""
+    return any(_exists(p.with_name(p.name + LOCK_SUFFIX)) for p in (path, _resolve(path)))
+
+
 def _looks_live(path: Path) -> bool:
     """A DB a server has open (lock file) or with uncheckpointed sidecars.
 
     A server lock always means live, whatever the name. Without one,
     pre-restore copies may keep a WAL/journal for recovery."""
-    try:
-        real = path.resolve()
-    except OSError:
-        real = path
-    if any(_exists(p.with_name(p.name + LOCK_SUFFIX)) for p in (path, real)):
+    if _locked(path):
         return True
     if path.name.startswith("pre-restore-"):
         return False
@@ -165,12 +174,12 @@ def list_backups(directory: Path, *, live: Path | None = None) -> list[BackupInf
     ``live`` (the configured database) is never listed."""
     if not directory.is_dir():
         return []
-    live_real = live.resolve() if live is not None else None
+    live_real = _resolve(live) if live is not None else None
     items = []
     for p in directory.iterdir():
         if p.suffix != ".db" or p.name.startswith(".") or _looks_live(p):
             continue
-        if live_real is not None and p.resolve() == live_real:
+        if live_real is not None and _resolve(p) == live_real:
             continue
         try:
             if p.is_file():
@@ -188,14 +197,31 @@ def _manual_names(directory: Path) -> set[str]:
     return {line.strip() for line in text.splitlines() if line.strip()}
 
 
-def protect_manual_backup(path: Path, directory: Path) -> None:
+def protect_manual_backup(path: Path, directory: Path) -> bool:
     """Exempt a ``--out`` backup inside ``directory`` from retention when its
-    name matches the scheduled ``parbaked-YYYY-MM-DD.db`` pattern."""
+    name matches the scheduled ``parbaked-YYYY-MM-DD.db`` pattern. Call it
+    before writing the file, so the scheduler never sees it unprotected.
+    Returns True when the name was newly added."""
     if not SCHEDULED_NAME_RE.match(path.name):
-        return
-    if path.resolve().parent != directory.resolve():
-        return
-    names = _manual_names(directory) | {path.name}
+        return False
+    if _resolve(path.parent) != _resolve(directory):
+        return False
+    names = _manual_names(directory)
+    if path.name in names:
+        return False
+    _write_manual_names(directory, names | {path.name})
+    return True
+
+
+def unprotect_manual_backup(path: Path, directory: Path) -> None:
+    """Undo ``protect_manual_backup`` (the manual write failed)."""
+    names = _manual_names(directory)
+    if path.name in names:
+        _write_manual_names(directory, names - {path.name})
+
+
+def _write_manual_names(directory: Path, names: set[str]) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
     manifest = directory / MANUAL_MANIFEST
     tmp = manifest.with_name(f"{manifest.name}.tmp-{os.getpid()}")
     tmp.write_text("".join(f"{n}\n" for n in sorted(names)), encoding="utf-8")
@@ -236,10 +262,10 @@ def apply_retention(
             break
         weeks_seen.append(week)
         keep.add(path)
-    protected = protect.resolve() if protect is not None else None
+    protected = _resolve(protect) if protect is not None else None
     removed = []
     for _, path in dated:
-        if path not in keep and path.resolve() != protected:
+        if path not in keep and _resolve(path) != protected and not _locked(path):
             with contextlib.suppress(FileNotFoundError):
                 path.unlink()
             removed.append(path)
@@ -261,7 +287,9 @@ def run_scheduled_backup(
     when the interval is shorter than a day, so each tick captures new data).
     """
     target = directory / scheduled_backup_name(today or datetime.now(UTC).date())
-    keep = target.exists() and (not refresh or target.name in _manual_names(directory))
+    keep = target.exists() and (
+        not refresh or target.name in _manual_names(directory) or _locked(target)
+    )
     info = None if keep else create_backup(db_path, target)
     apply_retention(directory, daily=daily, weekly=weekly, protect=db_path)
     return info

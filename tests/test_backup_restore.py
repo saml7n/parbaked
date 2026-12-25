@@ -1014,3 +1014,60 @@ def test_admin_backups_hides_locked_pre_restore_named_db(admin_client) -> None:
     assert admin_login(client, "testadminpass").status_code == 303
     assert "pre-restore-live.db" not in client.get("/auth/admin/backups").text
     assert client.get("/auth/admin/backups/pre-restore-live.db").status_code == 404
+
+
+def test_list_backups_tolerates_symlink_loop(tmp_path: Path) -> None:
+    (tmp_path / "parbaked-2026-01-01.db").write_bytes(b"ok")
+    (tmp_path / "loop-a.db").symlink_to("loop-b.db")
+    (tmp_path / "loop-b.db").symlink_to("loop-a.db")
+    names = [b.name for b in list_backups(tmp_path, live=tmp_path / "loop-a.db")]
+    assert names == ["parbaked-2026-01-01.db"]
+
+
+def test_retention_and_refresh_skip_locked_dated_db(tmp_path: Path) -> None:
+    bk = tmp_path / "bk"
+    bk.mkdir()
+    other = _make_db(bk / "parbaked-2020-01-01.db", "other-app")
+    today = _make_db(bk / scheduled_backup_name(date(2026, 3, 1)), "today-app")
+    locks = [ServerLock(other), ServerLock(today)]
+    assert all(lock.acquire() for lock in locks)
+    try:
+        db = _make_db(tmp_path / "app.db", "mine")
+        run_scheduled_backup(db, bk, daily=1, weekly=0, today=date(2026, 3, 1), refresh=True)
+        assert _marker(other) == "other-app"
+        assert _marker(today) == "today-app"
+    finally:
+        for lock in locks:
+            lock.release()
+
+
+def test_cli_backup_out_protected_before_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import parbaked.backup as backup_mod
+    from parbaked.backup import MANUAL_MANIFEST
+    from parbaked.cli.cmd_backup import backup as backup_cmd
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('database_url = "sqlite:///./app.db"\n')
+    _make_db(tmp_path / "app.db", "live")
+    bk = tmp_path / ".parbaked" / "backups"
+    out = bk / "parbaked-2020-01-01.db"
+    seen: list[str] = []
+    real = backup_mod.create_backup
+
+    def spy(db_path: Path, target: Path):
+        seen.append((bk / MANUAL_MANIFEST).read_text())
+        return real(db_path, target)
+
+    monkeypatch.setattr(backup_mod, "create_backup", spy)
+    backup_cmd(out=out, as_json=True)
+    assert seen == ["parbaked-2020-01-01.db\n"]
+
+    def boom(db_path: Path, target: Path):
+        raise backup_mod.BackupError("disk full")
+
+    monkeypatch.setattr(backup_mod, "create_backup", boom)
+    with pytest.raises(BaseException):  # noqa: B017 — typer.Exit
+        backup_cmd(out=bk / "parbaked-2020-01-02.db", as_json=True)
+    assert (bk / MANUAL_MANIFEST).read_text() == "parbaked-2020-01-01.db\n"
