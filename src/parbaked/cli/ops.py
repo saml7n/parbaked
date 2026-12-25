@@ -35,9 +35,7 @@ from parbaked.cli._hosts import validate_host as _validate_host
 # prints on stdout/stderr a few seconds after launch. The URL goes into a
 # bordered "panel" that includes leading whitespace and surrounding text —
 # anchor on the scheme so we capture the URL regardless of decoration.
-_TRYCLOUDFLARE_URL_RE = re.compile(
-    r"https://[a-z0-9-]+\.trycloudflare\.com"
-)
+_TRYCLOUDFLARE_URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 
 _CLOUDFLARED_INSTALL_HINT = (
     "Install cloudflared:\n"
@@ -123,7 +121,7 @@ def _load_dotenv_into_environ() -> None:
         # ``WEBHOOK_SECRET=...`` form. Mirrors the same handling in
         # ``_user_set_app_url`` below.
         if line.startswith("export "):
-            line = line[len("export "):].lstrip()
+            line = line[len("export ") :].lstrip()
         if "=" not in line:
             continue
         key, _, value = line.partition("=")
@@ -167,7 +165,7 @@ def _user_set_app_url() -> bool:
                 # otherwise an ``export PARBAKED_APP_URL=...`` line would
                 # silently get clobbered by our injected default.
                 if line.startswith("export "):
-                    line = line[len("export "):].lstrip()
+                    line = line[len("export ") :].lstrip()
                 key = line.split("=", 1)[0].strip()
                 if key == "PARBAKED_APP_URL":
                     return True
@@ -397,9 +395,7 @@ def _validate_port_range(port: int) -> None:
     ``--port`` flag.
     """
     if not 1 <= port <= 65535:
-        error(
-            f"Port {port} is out of range. Valid ports are 1-65535."
-        )
+        error(f"Port {port} is out of range. Valid ports are 1-65535.")
         raise typer.Exit(1)
 
 
@@ -546,9 +542,7 @@ def _emit_port_in_use(port: int) -> None:
         )
 
 
-def _run_uvicorn_with_bind_check(
-    cmd: list[str], *, env: dict[str, str], port: int
-) -> int:
+def _run_uvicorn_with_bind_check(cmd: list[str], *, env: dict[str, str], port: int) -> int:
     """Run the uvicorn subprocess; translate a bind failure into the friendly envelope (#876).
 
     Uses ``subprocess.run`` as the syscall boundary so existing test
@@ -621,9 +615,7 @@ def _run_uvicorn_with_bind_check(
                         time.sleep(0.05)
                         continue
                     lower = line.lower()
-                    if any(
-                        marker in lower for marker in _BIND_FAILURE_MARKERS
-                    ):
+                    if any(marker in lower for marker in _BIND_FAILURE_MARKERS):
                         # Start suppressing — set sentinel, drop this
                         # line and every line that follows.
                         bind_failed.set()
@@ -646,9 +638,7 @@ def _run_uvicorn_with_bind_check(
                     lower = remaining.lower()
                     # If the marker landed in this final chunk, set
                     # the sentinel and suppress the whole chunk.
-                    if any(
-                        m in lower for m in _BIND_FAILURE_MARKERS
-                    ):
+                    if any(m in lower for m in _BIND_FAILURE_MARKERS):
                         bind_failed.set()
                     elif not bind_failed.is_set():
                         # No marker and no prior detection — stream
@@ -685,6 +675,7 @@ def _run_uvicorn_with_bind_check(
         tail_stop.set()
         tail_thread.join(timeout=2.0)
         import contextlib as _contextlib
+
         # safety: lifetime — temp file we created in this call.
         with _contextlib.suppress(OSError):
             stderr_buf.close()
@@ -714,9 +705,7 @@ def dev(
         None,
         "--port",
         "-p",
-        help=(
-            "Port to bind. Precedence: --port > PARBAKED_DEV_PORT env > 8000."
-        ),
+        help=("Port to bind. Precedence: --port > PARBAKED_DEV_PORT env > 8000."),
     ),
     host: str | None = typer.Option(
         None,
@@ -767,10 +756,7 @@ def dev(
             try:
                 port = int(env_port)
             except ValueError as err:
-                error(
-                    f"PARBAKED_DEV_PORT={env_port!r} is not an integer. "
-                    "Valid ports are 1-65535."
-                )
+                error(f"PARBAKED_DEV_PORT={env_port!r} is not an integer. Valid ports are 1-65535.")
                 raise typer.Exit(1) from err
         else:
             port = 8000
@@ -872,6 +858,7 @@ def dev(
     # The returned engine is discarded; ``create_engine`` doesn't open
     # connections, so there's no resource to clean up.
     from parbaked.cli._db import open_engine as _open_engine
+
     _preflight_engine = _open_engine(as_json=False)
     # #850 — pre-flight schema_version corruption check. The #807 fix
     # added :class:`MigrationStateCorrupt` to surface multi-row /
@@ -921,6 +908,7 @@ def dev(
     # the traceback.
     if Path("hooks.py").exists():
         from parbaked.runtime import _autoload_consumer_hooks as _ach
+
         try:
             _ach(Path.cwd())
         except RuntimeError as _exc:
@@ -1021,18 +1009,30 @@ def dev(
         # No reliable repro yet; leaving this note in case the symptom
         # resurfaces under heavier load (likely needs a 60s idle smoke
         # under traffic to confirm the exclude list is exhaustive).
-        cmd.extend([
-            "--reload-include", "*.py",
-            "--reload-include", "parbaked.toml",
-            "--reload-exclude", "*.log",
-            "--reload-exclude", "*.db",
-            "--reload-exclude", "*.db-journal",
-            "--reload-exclude", "*.db-wal",
-            "--reload-exclude", "*.db-shm",
-            "--reload-exclude", ".parbaked.json",
-            "--reload-exclude", ".parbaked/*",
-            "--reload-exclude", "__pycache__/*",
-        ])
+        cmd.extend(
+            [
+                "--reload-include",
+                "*.py",
+                "--reload-include",
+                "parbaked.toml",
+                "--reload-exclude",
+                "*.log",
+                "--reload-exclude",
+                "*.db",
+                "--reload-exclude",
+                "*.db-journal",
+                "--reload-exclude",
+                "*.db-wal",
+                "--reload-exclude",
+                "*.db-shm",
+                "--reload-exclude",
+                ".parbaked.json",
+                "--reload-exclude",
+                ".parbaked/*",
+                "--reload-exclude",
+                "__pycache__/*",
+            ]
+        )
     # Prefer ``uv run uvicorn`` when uv is on PATH. This pins uvicorn +
     # parbaked to the project's pyproject.toml/.venv rather than whatever
     # ``uvicorn`` happens to be first on $PATH — a half-broken system
@@ -1227,10 +1227,7 @@ def tunnel(
     # we hand to cloudflared as ``http://localhost:<port>`` — same 1-65535
     # rule, same friendly-error shape as ``dev``.
     _validate_port_range(port)
-    info(
-        "Tunnel starting — copy the trycloudflare.com URL and set "
-        "PARBAKED_APP_URL to it."
-    )
+    info("Tunnel starting — copy the trycloudflare.com URL and set PARBAKED_APP_URL to it.")
     info(
         "  Tip: `parbaked dev --tunnel` bundles both in one terminal "
         "(#212) — no env-var copy-paste needed."
@@ -1368,8 +1365,7 @@ def deploy(
     if not shutil.which("fly"):
         if as_json:
             raise _deploy_json_error(
-                "fly (flyctl) not found on PATH. Install: "
-                "https://fly.io/docs/flyctl/install/"
+                "fly (flyctl) not found on PATH. Install: https://fly.io/docs/flyctl/install/"
             ) from None
         _require(
             "fly",
@@ -1409,6 +1405,7 @@ def deploy(
         # envelope rather than the rich-formatted human banner. Same gate,
         # different surface.
         from parbaked.cli.deploy_wizard import already_onboarded as _onboarded
+
         if not _onboarded():
             raise _deploy_json_error(
                 "this project hasn't been onboarded to fly.io yet — run "
@@ -1502,9 +1499,12 @@ def deploy(
 
     rc = _run(
         [
-            "fly", "deploy",
-            "--config", str(files.fly_toml),
-            "--dockerfile", str(files.dockerfile),
+            "fly",
+            "deploy",
+            "--config",
+            str(files.fly_toml),
+            "--dockerfile",
+            str(files.dockerfile),
         ]
     )
     if as_json:
@@ -1514,6 +1514,7 @@ def deploy(
         # JSON-friendly to capture per-line. The envelope reports the
         # exit code so a non-zero fly outcome is still parseable.
         from parbaked.cli.deploy_wizard import load_state
+
         envelope: dict = {"ok": rc == 0, "exit_code": rc}
         fly_app_name = load_state().get("fly_app_name")
         if fly_app_name:
@@ -1574,9 +1575,7 @@ def secrets(
     # at the right next command instead.
     _require_onboarded("push-secrets")
     if not env_file.exists():
-        error(
-            f"{env_file} not found — copy .env.example to .env and fill in your secrets."
-        )
+        error(f"{env_file} not found — copy .env.example to .env and fill in your secrets.")
         raise typer.Exit(1)
 
     # #340: pass ``-a <fly_app_name>`` explicitly — same root cause as
@@ -1642,8 +1641,7 @@ def destroy(
 
     _require(
         "fly",
-        "Install flyctl: https://fly.io/docs/flyctl/install/ "
-        "(or `brew install flyctl` on macOS).",
+        "Install flyctl: https://fly.io/docs/flyctl/install/ (or `brew install flyctl` on macOS).",
     )
 
     # #193: when ``--app NAME`` is passed, the user is explicitly cleaning

@@ -135,9 +135,7 @@ def test_admin_reset_password_json_envelope_password_not_leaked(
     # JSON mode suppresses styling, but belt-and-braces here because a
     # password leaking under SGR escape codes is still a leak).
     clean_output = _strip_ansi(result.output)
-    clean_stderr = _strip_ansi(
-        result.stderr if hasattr(result, "stderr") else ""
-    )
+    clean_stderr = _strip_ansi(result.stderr if hasattr(result, "stderr") else "")
     assert new_password not in clean_output, (
         "admin reset-password --json leaked the new password into the "
         "JSON envelope — this is the #337 regression in JSON form. The "
@@ -179,9 +177,7 @@ def test_admin_reset_password_non_json_still_works(project_dir: Path) -> None:
 # -------------------- #749 part 2: error envelope --------------------
 
 
-def test_admin_reset_password_json_error_envelope(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_admin_reset_password_json_error_envelope(tmp_path: Path, monkeypatch) -> None:
     """``admin reset-password --json`` outside a parbaked project emits
     the standard ``{"ok": false, "error": "..."}`` envelope to stderr
     with exit 1 — same shape every other ``--json``-bearing verb
@@ -197,9 +193,7 @@ def test_admin_reset_password_json_error_envelope(
         "fixture sanity: this test runs in a dir with NO parbaked.toml"
     )
 
-    result = runner.invoke(
-        cli_app, ["admin", "reset-password", "--json"], catch_exceptions=False
-    )
+    result = runner.invoke(cli_app, ["admin", "reset-password", "--json"], catch_exceptions=False)
 
     assert result.exit_code == 1, result.output
 
@@ -251,13 +245,9 @@ def test_admin_migrate_json_concurrent_lock_returns_envelope(
             orig=Exception("database is locked"),
         )
 
-    monkeypatch.setattr(
-        "parbaked.migrations.apply_migrations", _raise_locked
-    )
+    monkeypatch.setattr("parbaked.migrations.apply_migrations", _raise_locked)
 
-    result = runner.invoke(
-        cli_app, ["admin", "migrate", "--json"], catch_exceptions=False
-    )
+    result = runner.invoke(cli_app, ["admin", "migrate", "--json"], catch_exceptions=False)
 
     assert result.exit_code == 1, result.output
 
@@ -302,13 +292,9 @@ def test_admin_migrate_json_integrity_error_returns_envelope(
             orig=Exception("UNIQUE constraint failed"),
         )
 
-    monkeypatch.setattr(
-        "parbaked.migrations.apply_migrations", _raise_integrity
-    )
+    monkeypatch.setattr("parbaked.migrations.apply_migrations", _raise_integrity)
 
-    result = runner.invoke(
-        cli_app, ["admin", "migrate", "--json"], catch_exceptions=False
-    )
+    result = runner.invoke(cli_app, ["admin", "migrate", "--json"], catch_exceptions=False)
 
     assert result.exit_code == 1, result.output
     body = result.output

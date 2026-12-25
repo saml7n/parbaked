@@ -148,8 +148,7 @@ def test_help_command_order(runner) -> None:
     ]
     positions = [idx(c) for c in expected]
     assert positions == sorted(positions), (
-        f"Command order broken — got {expected} at positions {positions}.\n"
-        f"Help output:\n{out}"
+        f"Command order broken — got {expected} at positions {positions}.\nHelp output:\n{out}"
     )
 
     # ``secrets`` (the deprecated alias) MUST NOT appear in --help. It's
@@ -201,20 +200,26 @@ def test_dev_builds_uvicorn_argv(runner, tmp_path, monkeypatch) -> None:
 
     def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
+
         class _R:
             returncode = 0
             stdout = ""
             stderr = ""
+
         return _R()
 
-    with patch("parbaked.cli.ops.shutil.which", side_effect=fake_which), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
-        result = runner.invoke(
-            app, ["dev", "--port", "9000", "--host", "0.0.0.0"]
-        )
+    with (
+        patch("parbaked.cli.ops.shutil.which", side_effect=fake_which),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
+        result = runner.invoke(app, ["dev", "--port", "9000", "--host", "0.0.0.0"])
     assert result.exit_code == 0
     assert captured["cmd"][:5] == [
-        "uvicorn", "parbaked.runtime:create_app", "--port", "9000", "--host"
+        "uvicorn",
+        "parbaked.runtime:create_app",
+        "--port",
+        "9000",
+        "--host",
     ]
     assert "0.0.0.0" in captured["cmd"]
     assert "--factory" in captured["cmd"]
@@ -241,8 +246,10 @@ def test_dev_passes_no_proxy_headers_to_uvicorn(runner, tmp_path, monkeypatch) -
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0
     assert "--no-proxy-headers" in captured["cmd"], (
@@ -262,14 +269,18 @@ def test_dev_disables_reload_when_no_reload_passed(runner, tmp_path, monkeypatch
 
     def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
+
         class _R:
             returncode = 0
             stdout = ""
             stderr = ""
+
         return _R()
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["dev", "--no-reload"])
     assert result.exit_code == 0
     assert "--reload" not in captured["cmd"]
@@ -281,15 +292,15 @@ def test_dev_reload_includes_py_and_parbaked_toml(runner, tmp_path, monkeypatch)
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0
     cmd = captured["cmd"]
     # Build (flag, value) pairs of every --reload-include occurrence.
-    includes = [
-        cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "--reload-include"
-    ]
+    includes = [cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "--reload-include"]
     assert "*.py" in includes
     assert "parbaked.toml" in includes
 
@@ -302,14 +313,14 @@ def test_dev_reload_excludes_log_and_artifact_files(runner, tmp_path, monkeypatc
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0
     cmd = captured["cmd"]
-    excludes = [
-        cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "--reload-exclude"
-    ]
+    excludes = [cmd[i + 1] for i, tok in enumerate(cmd[:-1]) if tok == "--reload-exclude"]
     # Touching any of these inside a dev-served project MUST NOT trigger
     # a reload. The patterns match uvicorn's fnmatch-style filter.
     for pattern in (
@@ -338,14 +349,18 @@ def test_dev_falls_back_to_uv_run_when_uvicorn_not_on_path(runner, tmp_path, mon
 
     def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
+
         class _R:
             returncode = 0
             stdout = ""
             stderr = ""
+
         return _R()
 
-    with patch("parbaked.cli.ops.shutil.which", side_effect=fake_which), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.shutil.which", side_effect=fake_which),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0
     assert captured["cmd"][:3] == ["uv", "run", "uvicorn"]
@@ -372,19 +387,32 @@ def _fake_socket(connect_ex_returns: int) -> type:
     bind) self-consistent under the mock — without it ``_port_bindable``
     would either crash on AttributeError or report a different verdict
     than ``_port_in_use`` and the test would flap."""
+
     class _FakeSocket:
-        def __init__(self, *args, **kwargs) -> None: pass
-        def __enter__(self): return self
-        def __exit__(self, *exc) -> None: pass
-        def settimeout(self, _t) -> None: pass
-        def connect_ex(self, _addr) -> int: return connect_ex_returns
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc) -> None:
+            pass
+
+        def settimeout(self, _t) -> None:
+            pass
+
+        def connect_ex(self, _addr) -> int:
+            return connect_ex_returns
+
         def bind(self, _addr) -> None:
             if connect_ex_returns == 0:
                 # Listener present in the connect probe → bind must
                 # fail to match real-kernel behaviour for the #876
                 # bind-tightening pre-flight.
                 import errno as _errno
+
                 raise OSError(_errno.EADDRINUSE, "Address already in use")
+
     return _FakeSocket
 
 
@@ -402,9 +430,7 @@ def _port_always_free_by_default():
         yield
 
 
-def test_dev_exits_with_friendly_error_when_port_in_use(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_dev_exits_with_friendly_error_when_port_in_use(runner, tmp_path, monkeypatch) -> None:
     """Port already bound → exit 1 with a friendly message that names the
     holder (parsed from lsof) and suggests both ``kill`` and ``--port``."""
     monkeypatch.chdir(tmp_path)
@@ -418,15 +444,19 @@ def test_dev_exits_with_friendly_error_when_port_in_use(
     def fake_lsof_run(cmd, *args, **kwargs):
         # Only the lsof probe should fire — uvicorn must never launch.
         assert cmd[0] == "lsof", f"unexpected subprocess: {cmd!r}"
+
         class _R:
             returncode = 0
             stdout = lsof_stdout
             stderr = ""
+
         return _R()
 
-    with patch("parbaked.cli.ops.socket.socket", _fake_socket(0)), \
-         patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_lsof_run):
+    with (
+        patch("parbaked.cli.ops.socket.socket", _fake_socket(0)),
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_lsof_run),
+    ):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 1, result.output
     assert "✗" in result.output
@@ -440,9 +470,7 @@ def test_dev_exits_with_friendly_error_when_port_in_use(
     assert "never awaited" not in result.output
 
 
-def test_dev_port_in_use_without_lsof_still_friendly(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_dev_port_in_use_without_lsof_still_friendly(runner, tmp_path, monkeypatch) -> None:
     """Minimal Linux images / Windows boxes don't ship ``lsof``. When the
     subprocess call raises ``FileNotFoundError``, we MUST still surface a
     friendly message — just without the PID/process-name details."""
@@ -453,9 +481,11 @@ def test_dev_port_in_use_without_lsof_still_friendly(
         assert cmd[0] == "lsof"
         raise FileNotFoundError("lsof not installed")
 
-    with patch("parbaked.cli.ops.socket.socket", _fake_socket(0)), \
-         patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.socket.socket", _fake_socket(0)),
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 1, result.output
     assert "✗" in result.output
@@ -476,9 +506,7 @@ def test_dev_port_in_use_without_lsof_still_friendly(
 # must always name a port the operator can actually pass.
 
 
-def test_dev_port_collision_hint_caps_at_65535_with_lsof(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_dev_port_collision_hint_caps_at_65535_with_lsof(runner, tmp_path, monkeypatch) -> None:
     """#775: ``--port 65535`` collision must NOT hint ``--port 65536``.
     With ``lsof`` available, the kill-and-retry hint is shown."""
     monkeypatch.chdir(tmp_path)
@@ -491,15 +519,19 @@ def test_dev_port_collision_hint_caps_at_65535_with_lsof(
 
     def fake_lsof_run(cmd, *args, **kwargs):
         assert cmd[0] == "lsof", f"unexpected subprocess: {cmd!r}"
+
         class _R:
             returncode = 0
             stdout = lsof_stdout
             stderr = ""
+
         return _R()
 
-    with patch("parbaked.cli.ops.socket.socket", _fake_socket(0)), \
-         patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_lsof_run):
+    with (
+        patch("parbaked.cli.ops.socket.socket", _fake_socket(0)),
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_lsof_run),
+    ):
         result = runner.invoke(app, ["dev", "--port", "65535"])
     assert result.exit_code == 1, result.output
     assert "already in use" in result.output
@@ -509,17 +541,14 @@ def test_dev_port_collision_hint_caps_at_65535_with_lsof(
     )
     # And the suggested port must itself be inside the valid 1-65535 range.
     import re
+
     suggested = re.search(r"--port (\d+)", result.output)
     assert suggested is not None, f"no --port hint in: {result.output!r}"
     suggested_port = int(suggested.group(1))
-    assert 1 <= suggested_port <= 65535, (
-        f"hint suggested out-of-range port {suggested_port}"
-    )
+    assert 1 <= suggested_port <= 65535, f"hint suggested out-of-range port {suggested_port}"
 
 
-def test_dev_port_collision_hint_caps_at_65535_without_lsof(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_dev_port_collision_hint_caps_at_65535_without_lsof(runner, tmp_path, monkeypatch) -> None:
     """#775 sibling: same off-by-one applies to the lsof-missing branch
     of the port-collision hint (the second ``port + 1`` site in
     ``ops.py``). Both branches must be capped."""
@@ -530,9 +559,11 @@ def test_dev_port_collision_hint_caps_at_65535_without_lsof(
         assert cmd[0] == "lsof"
         raise FileNotFoundError("lsof not installed")
 
-    with patch("parbaked.cli.ops.socket.socket", _fake_socket(0)), \
-         patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.socket.socket", _fake_socket(0)),
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["dev", "--port", "65535"])
     assert result.exit_code == 1, result.output
     assert "already in use" in result.output
@@ -540,14 +571,13 @@ def test_dev_port_collision_hint_caps_at_65535_without_lsof(
         "off-by-one regression: lsof-missing branch suggested 65536"
     )
     import re
+
     suggested = re.search(r"--port (\d+)", result.output)
     assert suggested is not None
     assert 1 <= int(suggested.group(1)) <= 65535
 
 
-def test_dev_port_collision_hint_below_cap_still_increments(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_dev_port_collision_hint_below_cap_still_increments(runner, tmp_path, monkeypatch) -> None:
     """#775 regression guard: the hint must STILL increment for ports
     below the cap. A fix that always suggested a fixed port would pass
     the off-by-one tests above but break the common ``--port 8000`` →
@@ -559,9 +589,11 @@ def test_dev_port_collision_hint_below_cap_still_increments(
         assert cmd[0] == "lsof"
         raise FileNotFoundError("lsof not installed")
 
-    with patch("parbaked.cli.ops.socket.socket", _fake_socket(0)), \
-         patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.socket.socket", _fake_socket(0)),
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["dev", "--port", "8000"])
     assert result.exit_code == 1, result.output
     assert "--port 8001" in result.output, (
@@ -585,15 +617,19 @@ def test_dev_port_free_proceeds_to_uvicorn(runner, tmp_path, monkeypatch) -> Non
 
     def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
+
         class _R:
             returncode = 0
             stdout = ""
             stderr = ""
+
         return _R()
 
-    with patch("parbaked.cli.ops.socket.socket", _fake_socket(61)), \
-         patch("parbaked.cli.ops.shutil.which", side_effect=fake_which), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.socket.socket", _fake_socket(61)),
+        patch("parbaked.cli.ops.shutil.which", side_effect=fake_which),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0, result.output
     # uvicorn argv was built — pre-flight didn't short-circuit.
@@ -610,16 +646,16 @@ def test_dev_port_free_proceeds_to_uvicorn(runner, tmp_path, monkeypatch) -> Non
 
 
 @pytest.mark.parametrize("bad_port", ["99999", "-5", "0"])
-def test_dev_rejects_out_of_range_port(
-    runner, tmp_path, monkeypatch, bad_port
-) -> None:
+def test_dev_rejects_out_of_range_port(runner, tmp_path, monkeypatch, bad_port) -> None:
     """Out-of-range ports must exit non-zero with a clean message — never
     surface the ``OverflowError`` from ``socket.connect_ex``. Covers the
     issue #391 repro values plus 0 (valid int, not a valid bind port)."""
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run") as run_mock:
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run") as run_mock,
+    ):
         result = runner.invoke(app, ["dev", "--port", bad_port])
     assert result.exit_code != 0
     # Message names the offending value AND the valid range, so the operator
@@ -635,17 +671,17 @@ def test_dev_rejects_out_of_range_port(
 
 
 @pytest.mark.parametrize("boundary_port", ["1", "65535"])
-def test_dev_accepts_boundary_ports(
-    runner, tmp_path, monkeypatch, boundary_port
-) -> None:
+def test_dev_accepts_boundary_ports(runner, tmp_path, monkeypatch, boundary_port) -> None:
     """The boundary values 1 and 65535 are inside the valid range — must
     proceed to uvicorn without complaint. Guards against off-by-one in the
     range check."""
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev", "--port", boundary_port])
     assert result.exit_code == 0, result.output
     assert "--port" in captured["cmd"]
@@ -660,16 +696,16 @@ def test_dev_accepts_boundary_ports(
 # the ``--port`` / ``--host`` CLI flags. Precedence: CLI > env > default.
 
 
-def test_dev_uses_parbaked_dev_port_env_when_no_cli_flag(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_dev_uses_parbaked_dev_port_env_when_no_cli_flag(runner, tmp_path, monkeypatch) -> None:
     """``PARBAKED_DEV_PORT=9876 parbaked dev`` (no --port) → uvicorn on 9876."""
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     monkeypatch.setenv("PARBAKED_DEV_PORT", "9876")
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0, result.output
     cmd = captured["cmd"]
@@ -677,17 +713,17 @@ def test_dev_uses_parbaked_dev_port_env_when_no_cli_flag(
     assert cmd[cmd.index("--port") + 1] == "9876"
 
 
-def test_dev_cli_port_beats_parbaked_dev_port_env(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_dev_cli_port_beats_parbaked_dev_port_env(runner, tmp_path, monkeypatch) -> None:
     """``PARBAKED_DEV_PORT=9876 parbaked dev --port 5000`` → uvicorn on 5000.
     CLI flag wins. Documented precedence: --port > env > default."""
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     monkeypatch.setenv("PARBAKED_DEV_PORT", "9876")
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev", "--port", "5000"])
     assert result.exit_code == 0, result.output
     cmd = captured["cmd"]
@@ -695,33 +731,33 @@ def test_dev_cli_port_beats_parbaked_dev_port_env(
     assert cmd[cmd.index("--port") + 1] == "5000"
 
 
-def test_dev_uses_parbaked_dev_host_env_when_no_cli_flag(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_dev_uses_parbaked_dev_host_env_when_no_cli_flag(runner, tmp_path, monkeypatch) -> None:
     """Symmetric host env fallback: PARBAKED_DEV_HOST → --host value."""
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     monkeypatch.setenv("PARBAKED_DEV_HOST", "0.0.0.0")
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0, result.output
     cmd = captured["cmd"]
     assert cmd[cmd.index("--host") + 1] == "0.0.0.0"
 
 
-def test_dev_rejects_non_integer_parbaked_dev_port(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_dev_rejects_non_integer_parbaked_dev_port(runner, tmp_path, monkeypatch) -> None:
     """A non-integer ``PARBAKED_DEV_PORT`` must exit non-zero with a
     clean message naming the offending value — never crash with a
     raw ``ValueError`` traceback."""
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     monkeypatch.setenv("PARBAKED_DEV_PORT", "not-a-port")
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run") as run_mock:
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run") as run_mock,
+    ):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code != 0
     assert "not-a-port" in result.output
@@ -729,16 +765,16 @@ def test_dev_rejects_non_integer_parbaked_dev_port(
     assert run_mock.call_count == 0
 
 
-def test_dev_default_port_when_no_cli_and_no_env(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_dev_default_port_when_no_cli_and_no_env(runner, tmp_path, monkeypatch) -> None:
     """No ``--port``, no ``PARBAKED_DEV_PORT`` → falls back to 8000."""
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     monkeypatch.delenv("PARBAKED_DEV_PORT", raising=False)
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0, result.output
     cmd = captured["cmd"]
@@ -760,8 +796,10 @@ def test_tunnel_rejects_out_of_range_port(runner, _tunnel_project, bad_port) -> 
     """Same range validation on ``parbaked tunnel --port`` — issue #391
     out-of-scope note explicitly called out this command's identical
     ``connect_ex`` path. We gate before spawning cloudflared."""
-    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
-         patch("parbaked.cli.ops.subprocess.Popen") as popen_mock:
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"),
+        patch("parbaked.cli.ops.subprocess.Popen") as popen_mock,
+    ):
         result = runner.invoke(app, ["tunnel", "--port", bad_port])
     assert result.exit_code != 0
     assert "port" in result.output.lower()
@@ -779,14 +817,14 @@ def test_tunnel_rejects_out_of_range_port(runner, _tunnel_project, bad_port) -> 
 # ``main:app`` so v0.7/v0.8 projects keep working.
 
 
-def test_dev_uses_kernel_runtime_when_signals_present(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_dev_uses_kernel_runtime_when_signals_present(runner, tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0
     assert "parbaked.runtime:create_app" in captured["cmd"]
@@ -795,9 +833,7 @@ def test_dev_uses_kernel_runtime_when_signals_present(
     assert "parbaked.toml" in captured["cmd"]
 
 
-def test_dev_without_parbaked_toml_errors_with_scaffold_hint(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_dev_without_parbaked_toml_errors_with_scaffold_hint(runner, tmp_path, monkeypatch) -> None:
     """No `parbaked.toml` → not a parbaked project → exit 1 with the
     canonical outside-project envelope (#904). No silent fallback to
     ``main:app``; the kernel runtime is the only runtime.
@@ -812,8 +848,10 @@ def test_dev_without_parbaked_toml_errors_with_scaffold_hint(
     the CLI.
     """
     monkeypatch.chdir(tmp_path)
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run") as run_mock:
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run") as run_mock,
+    ):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 1
     # Canonical outside-project envelope — byte-identical to what every
@@ -839,11 +877,14 @@ def _capture_run(captured: dict):
     def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
         captured["env"] = env
+
         class _R:
             returncode = 0
             stdout = ""
             stderr = ""
+
         return _R()
+
     return fake_run
 
 
@@ -880,9 +921,7 @@ def _onboard(tmp_path, fly_app_name: str = "demo-abcde") -> None:
     if not toml.exists():
         toml.write_text('app_name = "demo"\n')
     (tmp_path / ".parbaked").mkdir(exist_ok=True)
-    (tmp_path / ".parbaked" / "deploy.json").write_text(
-        _json.dumps({"fly_app_name": fly_app_name})
-    )
+    (tmp_path / ".parbaked" / "deploy.json").write_text(_json.dumps({"fly_app_name": fly_app_name}))
 
 
 def test_dev_injects_app_url_with_default_port(runner, tmp_path, monkeypatch) -> None:
@@ -890,8 +929,10 @@ def test_dev_injects_app_url_with_default_port(runner, tmp_path, monkeypatch) ->
     _kernel_project(tmp_path)
     monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0
     assert captured["env"]["PARBAKED_APP_URL"] == "http://localhost:8000"
@@ -902,8 +943,10 @@ def test_dev_injects_app_url_with_custom_port(runner, tmp_path, monkeypatch) -> 
     _kernel_project(tmp_path)
     monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev", "--port", "8765"])
     assert result.exit_code == 0
     assert captured["env"]["PARBAKED_APP_URL"] == "http://localhost:8765"
@@ -917,8 +960,10 @@ def test_dev_normalises_lan_host_to_localhost(runner, tmp_path, monkeypatch) -> 
     _kernel_project(tmp_path)
     monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev", "--host", "0.0.0.0"])
     assert result.exit_code == 0
     assert captured["env"]["PARBAKED_APP_URL"] == "http://localhost:8000"
@@ -929,8 +974,10 @@ def test_dev_respects_existing_env_var(runner, tmp_path, monkeypatch) -> None:
     _kernel_project(tmp_path)
     monkeypatch.setenv("PARBAKED_APP_URL", "https://prod.example.com")
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev", "--port", "9000"])
     assert result.exit_code == 0
     # User's value passes through untouched.
@@ -951,12 +998,12 @@ def test_dev_respects_dotenv_with_export_prefix(runner, tmp_path, monkeypatch) -
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
-    (tmp_path / ".env").write_text(
-        "export PARBAKED_APP_URL=https://tunnel.trycloudflare.com\n"
-    )
+    (tmp_path / ".env").write_text("export PARBAKED_APP_URL=https://tunnel.trycloudflare.com\n")
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev", "--port", "9000"])
     assert result.exit_code == 0
     # The .env value flows through to the uvicorn child via os.environ
@@ -980,8 +1027,10 @@ def test_dev_respects_dotenv_file(runner, tmp_path, monkeypatch) -> None:
         "PARBAKED_OTHER=ignored\n"
     )
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev", "--port", "9000"])
     assert result.exit_code == 0
     # The .env value flows through to the uvicorn child via os.environ
@@ -997,13 +1046,12 @@ def test_dev_respects_parbaked_toml(runner, tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
-    (tmp_path / "parbaked.toml").write_text(
-        'app_name = "demo"\n'
-        'app_url = "https://demo.fly.dev"\n'
-    )
+    (tmp_path / "parbaked.toml").write_text('app_name = "demo"\napp_url = "https://demo.fly.dev"\n')
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev", "--port", "9000"])
     assert result.exit_code == 0
     assert "PARBAKED_APP_URL" not in captured["env"]
@@ -1017,8 +1065,10 @@ def test_dev_dotenv_without_app_url_does_not_block_injection(runner, tmp_path, m
     monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
     (tmp_path / ".env").write_text("PARBAKED_RESEND_KEY=re_xxx\n")
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev", "--port", "9000"])
     assert result.exit_code == 0
     assert captured["env"]["PARBAKED_APP_URL"] == "http://localhost:9000"
@@ -1044,12 +1094,12 @@ def test_dev_loads_dotenv_into_os_environ(runner, tmp_path, monkeypatch) -> None
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     monkeypatch.delenv("PARBAKED_RESEND_WEBHOOK_SECRET", raising=False)
-    (tmp_path / ".env").write_text(
-        "PARBAKED_RESEND_WEBHOOK_SECRET=test-secret-shhh\n"
-    )
+    (tmp_path / ".env").write_text("PARBAKED_RESEND_WEBHOOK_SECRET=test-secret-shhh\n")
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run({})):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run({})),
+    ):
         result = runner.invoke(app, ["dev"])
 
     assert result.exit_code == 0, result.output
@@ -1068,14 +1118,13 @@ def test_dev_propagates_dotenv_to_uvicorn_child(runner, tmp_path, monkeypatch) -
     _kernel_project(tmp_path)
     monkeypatch.delenv("WEBHOOK_SECRET", raising=False)
     monkeypatch.delenv("STRIPE_SECRET_KEY", raising=False)
-    (tmp_path / ".env").write_text(
-        "WEBHOOK_SECRET=hunter2\n"
-        "STRIPE_SECRET_KEY=sk_test_xxx\n"
-    )
+    (tmp_path / ".env").write_text("WEBHOOK_SECRET=hunter2\nSTRIPE_SECRET_KEY=sk_test_xxx\n")
 
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev"])
 
     assert result.exit_code == 0, result.output
@@ -1096,8 +1145,10 @@ def test_dev_dotenv_does_not_override_preset_env(runner, tmp_path, monkeypatch) 
     (tmp_path / ".env").write_text("WEBHOOK_SECRET=fromfile\n")
 
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev"])
 
     assert result.exit_code == 0, result.output
@@ -1117,8 +1168,10 @@ def test_dev_no_dotenv_file_is_a_noop(runner, tmp_path, monkeypatch) -> None:
     assert not (tmp_path / ".env").exists()
     snapshot = dict(_os.environ)
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run({})):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run({})),
+    ):
         result = runner.invoke(app, ["dev"])
 
     assert result.exit_code == 0, result.output
@@ -1130,9 +1183,7 @@ def test_dev_no_dotenv_file_is_a_noop(runner, tmp_path, monkeypatch) -> None:
     assert after == before
 
 
-def test_dev_dotenv_parses_comments_blank_lines_and_quotes(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_dev_dotenv_parses_comments_blank_lines_and_quotes(runner, tmp_path, monkeypatch) -> None:
     """The .env format permits comments (``#``), blank lines, and
     quoted values. Each must parse to the unquoted runtime value —
     ``KEY="hunter2"`` lands in os.environ as ``hunter2`` (not
@@ -1154,8 +1205,10 @@ def test_dev_dotenv_parses_comments_blank_lines_and_quotes(
         "MIXED=  spaces-stripped  \n"
     )
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run({})):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run({})),
+    ):
         result = runner.invoke(app, ["dev"])
 
     assert result.exit_code == 0, result.output
@@ -1176,8 +1229,10 @@ def test_dev_dotenv_export_prefix_strips(runner, tmp_path, monkeypatch) -> None:
     monkeypatch.delenv("EXPORTED_SECRET", raising=False)
     (tmp_path / ".env").write_text("export EXPORTED_SECRET=value-here\n")
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run({})):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run({})),
+    ):
         result = runner.invoke(app, ["dev"])
 
     assert result.exit_code == 0, result.output
@@ -1210,16 +1265,15 @@ def test_dev_module_level_os_environ_read_in_route_does_not_crash(
     routes_dir = tmp_path / "routes" / "webhooks"
     routes_dir.mkdir(parents=True, exist_ok=True)
     (routes_dir / "resend.py").write_text(
-        "import os\n"
-        "SECRET = os.environ['PARBAKED_RESEND_WEBHOOK_SECRET']\n"
+        "import os\nSECRET = os.environ['PARBAKED_RESEND_WEBHOOK_SECRET']\n"
     )
-    (tmp_path / ".env").write_text(
-        "PARBAKED_RESEND_WEBHOOK_SECRET=test-secret-shhh\n"
-    )
+    (tmp_path / ".env").write_text("PARBAKED_RESEND_WEBHOOK_SECRET=test-secret-shhh\n")
 
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev"])
 
     assert result.exit_code == 0, result.output
@@ -1228,10 +1282,7 @@ def test_dev_module_level_os_environ_read_in_route_does_not_crash(
     # at module-level decoration time, not after pydantic-settings
     # has wired the config object (which is too late).
     assert _os.environ["PARBAKED_RESEND_WEBHOOK_SECRET"] == "test-secret-shhh"
-    assert (
-        captured["env"]["PARBAKED_RESEND_WEBHOOK_SECRET"]
-        == "test-secret-shhh"
-    )
+    assert captured["env"]["PARBAKED_RESEND_WEBHOOK_SECRET"] == "test-secret-shhh"
 
 
 def test_dev_malformed_toml_surfaces_in_parent(runner, tmp_path, monkeypatch) -> None:
@@ -1248,8 +1299,10 @@ def test_dev_malformed_toml_surfaces_in_parent(runner, tmp_path, monkeypatch) ->
     monkeypatch.delenv("PARBAKED_APP_URL", raising=False)
     (tmp_path / "parbaked.toml").write_text("this is = not valid toml = at all\n")
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code != 0, result.output
     # uvicorn never spawned — the bad TOML stopped the parent.
@@ -1292,6 +1345,7 @@ class _FakeCloudflaredProc:
             # Simulate a child that ignored SIGTERM — the first wait
             # times out, prompting the caller to escalate to kill().
             import subprocess as _sp
+
             raise _sp.TimeoutExpired(cmd=["cloudflared"], timeout=timeout)
         self._returncode = 0
         return 0
@@ -1315,13 +1369,13 @@ def test_tunnel_invokes_cloudflared_with_default_port(runner, _tunnel_project) -
         captured["env"] = env
         return _FakeCloudflaredProc()
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
-         patch("parbaked.cli.ops.subprocess.Popen", side_effect=fake_popen):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"),
+        patch("parbaked.cli.ops.subprocess.Popen", side_effect=fake_popen),
+    ):
         result = runner.invoke(app, ["tunnel"])
     assert result.exit_code == 0
-    assert captured["cmd"] == [
-        "cloudflared", "tunnel", "--url", "http://localhost:8000"
-    ]
+    assert captured["cmd"] == ["cloudflared", "tunnel", "--url", "http://localhost:8000"]
 
 
 def test_tunnel_honours_custom_port(runner, _tunnel_project) -> None:
@@ -1331,8 +1385,10 @@ def test_tunnel_honours_custom_port(runner, _tunnel_project) -> None:
         captured["cmd"] = cmd
         return _FakeCloudflaredProc()
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
-         patch("parbaked.cli.ops.subprocess.Popen", side_effect=fake_popen):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"),
+        patch("parbaked.cli.ops.subprocess.Popen", side_effect=fake_popen),
+    ):
         result = runner.invoke(app, ["tunnel", "--port", "4242"])
     assert result.exit_code == 0
     assert captured["cmd"][-1] == "http://localhost:4242"
@@ -1361,8 +1417,10 @@ def test_tunnel_sets_trust_proxy_headers_env(runner, _tunnel_project) -> None:
         captured["env"] = env
         return _FakeCloudflaredProc()
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
-         patch("parbaked.cli.ops.subprocess.Popen", side_effect=fake_popen):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"),
+        patch("parbaked.cli.ops.subprocess.Popen", side_effect=fake_popen),
+    ):
         result = runner.invoke(app, ["tunnel"])
     assert result.exit_code == 0
     assert captured["env"] is not None
@@ -1387,8 +1445,10 @@ def test_tunnel_terminates_cloudflared_on_ctrl_c(runner, _tunnel_project) -> Non
     cloudflared child — no orphan left behind (#342)."""
     proc = _FakeCloudflaredProc(wait_raises=KeyboardInterrupt())
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
-         patch("parbaked.cli.ops.subprocess.Popen", return_value=proc):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"),
+        patch("parbaked.cli.ops.subprocess.Popen", return_value=proc),
+    ):
         result = runner.invoke(app, ["tunnel"])
 
     # User-initiated stop is a clean exit.
@@ -1432,8 +1492,10 @@ def test_tunnel_kills_cloudflared_if_terminate_times_out(runner, _tunnel_project
             self.killed = True
 
     proc = _StubbornProc()
-    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
-         patch("parbaked.cli.ops.subprocess.Popen", return_value=proc):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"),
+        patch("parbaked.cli.ops.subprocess.Popen", return_value=proc),
+    ):
         result = runner.invoke(app, ["tunnel"])
 
     assert result.exit_code == 0, result.output
@@ -1474,15 +1536,19 @@ def test_dev_tunnel_wires_app_url_and_trust_proxy(runner, tmp_path, monkeypatch)
     def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
         captured["env"] = env
+
         class _R:
             returncode = 0
             stdout = ""
             stderr = ""
+
         return _R()
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
-         patch("parbaked.cli.ops._start_cloudflared", side_effect=fake_start), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"),
+        patch("parbaked.cli.ops._start_cloudflared", side_effect=fake_start),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["dev", "--tunnel"])
     assert result.exit_code == 0, result.output
     assert captured["env"]["PARBAKED_APP_URL"] == "https://example-tunnel.trycloudflare.com"
@@ -1501,8 +1567,11 @@ def test_dev_tunnel_uses_custom_port(runner, tmp_path, monkeypatch) -> None:
     captured: dict = {}
 
     class _FakeProc:
-        def terminate(self) -> None: pass
-        def wait(self, timeout=None) -> int: return 0
+        def terminate(self) -> None:
+            pass
+
+        def wait(self, timeout=None) -> int:
+            return 0
 
     def fake_start(port: int):
         captured["cloudflared_port"] = port
@@ -1513,11 +1582,14 @@ def test_dev_tunnel_uses_custom_port(runner, tmp_path, monkeypatch) -> None:
             returncode = 0
             stdout = ""
             stderr = ""
+
         return _R()
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
-         patch("parbaked.cli.ops._start_cloudflared", side_effect=fake_start), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"),
+        patch("parbaked.cli.ops._start_cloudflared", side_effect=fake_start),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["dev", "--tunnel", "--port", "9000"])
     assert result.exit_code == 0, result.output
     assert captured["cloudflared_port"] == 9000
@@ -1552,11 +1624,14 @@ def test_dev_without_tunnel_skips_cloudflared(runner, tmp_path, monkeypatch) -> 
             returncode = 0
             stdout = ""
             stderr = ""
+
         return _R()
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/uvicorn"), \
-         patch("parbaked.cli.ops._start_cloudflared", side_effect=fake_start), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/uvicorn"),
+        patch("parbaked.cli.ops._start_cloudflared", side_effect=fake_start),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0
     assert cloudflared_called["n"] == 0
@@ -1609,11 +1684,14 @@ def test_dev_tunnel_tears_down_cloudflared_on_uvicorn_failure(
             returncode = 7  # uvicorn died
             stdout = ""
             stderr = ""
+
         return _R()
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
-         patch("parbaked.cli.ops._start_cloudflared", side_effect=fake_start), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"),
+        patch("parbaked.cli.ops._start_cloudflared", side_effect=fake_start),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["dev", "--tunnel"])
     assert result.exit_code == 7
     assert captured["terminated"] is True
@@ -1633,9 +1711,7 @@ def test_dev_tunnel_tears_down_cloudflared_on_uvicorn_failure(
 # suppress the banner; ``--verbose`` is symmetric.
 
 
-def test_dev_quiet_passes_log_level_warning_to_uvicorn(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_dev_quiet_passes_log_level_warning_to_uvicorn(runner, tmp_path, monkeypatch) -> None:
     """``parbaked --quiet dev``: uvicorn argv must include
     ``--log-level warning`` so the child's INFO chatter
     (``Uvicorn running on …``, reloader logs, access log) is suppressed.
@@ -1645,8 +1721,10 @@ def test_dev_quiet_passes_log_level_warning_to_uvicorn(
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["--quiet", "dev", "--port", "8786"])
     assert result.exit_code == 0, result.output
     # Tokens accepted in either ``--log-level warning`` (two-token) or a
@@ -1665,9 +1743,7 @@ def test_dev_quiet_passes_log_level_warning_to_uvicorn(
     assert "╔" not in result.output
 
 
-def test_dev_verbose_passes_log_level_debug_to_uvicorn(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_dev_verbose_passes_log_level_debug_to_uvicorn(runner, tmp_path, monkeypatch) -> None:
     """``parbaked --verbose dev``: uvicorn argv must include
     ``--log-level debug`` so the operator sees the full firehose.
     ``PARBAKED_VERBOSITY=verbose`` must reach the child env so the
@@ -1676,8 +1752,10 @@ def test_dev_verbose_passes_log_level_debug_to_uvicorn(
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["--verbose", "dev"])
     assert result.exit_code == 0, result.output
     assert "--log-level" in captured["cmd"]
@@ -1695,8 +1773,10 @@ def test_dev_default_verbosity_preserves_pre_387_uvicorn_argv(
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0, result.output
     assert "--log-level" not in captured["cmd"]
@@ -1719,9 +1799,7 @@ def test_quiet_and_verbose_mutually_exclusive_on_dev(runner, tmp_path, monkeypat
 # -------------------- logs / tunnel: --quiet wrapper-output suppression (#387) -------
 
 
-def test_quiet_logs_suppresses_wrapper_info_output(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_quiet_logs_suppresses_wrapper_info_output(runner, tmp_path, monkeypatch) -> None:
     """``parbaked --quiet logs``: no parbaked-CLI wrapper INFO output in
     stdout (the actual ``fly logs`` content is the user's intended output
     and passes through the inherited stdio of the subprocess, but the
@@ -1733,14 +1811,18 @@ def test_quiet_logs_suppresses_wrapper_info_output(
 
     def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
+
         class _R:
             returncode = 0
             stdout = ""
             stderr = ""
+
         return _R()
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/local/bin/fly"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/usr/local/bin/fly"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["--quiet", "logs"])
     assert result.exit_code == 0, result.output
     # fly logs argv built — pre-flight didn't short-circuit.
@@ -1756,8 +1838,10 @@ def test_quiet_tunnel_suppresses_wrapper_info_tips(runner, _tunnel_project) -> N
     (it ships the trycloudflare.com URL); we only quieten our own
     chatter so a CI / process-manager log doesn't get spammed with the
     parbaked tips on every restart."""
-    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"), \
-         patch("parbaked.cli.ops.subprocess.Popen", return_value=_FakeCloudflaredProc()):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/usr/bin/cloudflared"),
+        patch("parbaked.cli.ops.subprocess.Popen", return_value=_FakeCloudflaredProc()),
+    ):
         result = runner.invoke(app, ["--quiet", "tunnel"])
     assert result.exit_code == 0, result.output
     # The wrapper "Tunnel starting" / "Tip:" lines must be absent. The
@@ -1782,14 +1866,18 @@ def test_deploy_invokes_fly_deploy(runner, tmp_path, monkeypatch) -> None:
 
     def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
+
         class _R:
             returncode = 0
             stdout = ""
             stderr = ""
+
         return _R()
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/usr/local/bin/fly"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/usr/local/bin/fly"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["deploy"])
     assert result.exit_code == 0
     assert captured["cmd"] == ["fly", "deploy"]
@@ -1827,6 +1915,7 @@ def test_deploy_json_envelope_when_fly_missing(tmp_path, monkeypatch) -> None:
     exit 1. Pre-fix, the verb hit ``_require()`` which rendered the
     human banner and bypassed the envelope contract."""
     import json as _json
+
     monkeypatch.chdir(tmp_path)
     split = _split_runner_for_deploy()
     with patch("parbaked.cli.ops.shutil.which", return_value=None):
@@ -1844,6 +1933,7 @@ def test_deploy_json_envelope_without_parbaked_toml(tmp_path, monkeypatch) -> No
     """#769: outside a parbaked project under ``--json`` emits the
     envelope, never the rich-formatted error line."""
     import json as _json
+
     monkeypatch.chdir(tmp_path)
     split = _split_runner_for_deploy()
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"):
@@ -1861,6 +1951,7 @@ def test_deploy_json_envelope_without_init(tmp_path, monkeypatch) -> None:
     """#769: scaffolded but not-onboarded project under ``--json``
     emits the envelope pointing at ``parbaked init``."""
     import json as _json
+
     monkeypatch.chdir(tmp_path)
     (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
     split = _split_runner_for_deploy()
@@ -1872,20 +1963,18 @@ def test_deploy_json_envelope_without_init(tmp_path, monkeypatch) -> None:
     assert "parbaked init" in payload["error"]
 
 
-def test_deploy_json_trailing_envelope_on_success(
-    tmp_path, monkeypatch
-) -> None:
+def test_deploy_json_trailing_envelope_on_success(tmp_path, monkeypatch) -> None:
     """#769: on a successful fly subprocess, ``parbaked deploy --json``
     emits a trailing ``{"ok": true, "exit_code": 0, "fly_app_name":
     "..."}`` envelope on stdout. Agents branch on this rather than
     parsing fly's streaming output."""
     import json as _json
+
     monkeypatch.chdir(tmp_path)
     (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
     (tmp_path / ".parbaked").mkdir()
     (tmp_path / ".parbaked" / "deploy.json").write_text(
-        '{"fly_app_name": "myapp-abcde", '
-        '"first_deploy_at": "2026-05-18T00:00:00+00:00"}\n'
+        '{"fly_app_name": "myapp-abcde", "first_deploy_at": "2026-05-18T00:00:00+00:00"}\n'
     )
 
     def fake_run(cmd, *args, **kwargs):
@@ -1893,19 +1982,20 @@ def test_deploy_json_trailing_envelope_on_success(
             returncode = 0
             stdout = "[]"
             stderr = ""
+
         return _R()
 
     split = _split_runner_for_deploy()
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
-         patch("parbaked.cli.deploy_gen.subprocess.run", side_effect=fake_run), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"),
+        patch("parbaked.cli.deploy_gen.subprocess.run", side_effect=fake_run),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = split.invoke(app, ["deploy", "--json"])
     assert result.exit_code == 0, (result.stdout, result.stderr)
     # The trailing envelope must be the LAST line of stdout (after any
     # captured fly output above it, though tests don't generate any here).
-    stdout_lines = [
-        line for line in result.stdout.strip().splitlines() if line.strip()
-    ]
+    stdout_lines = [line for line in result.stdout.strip().splitlines() if line.strip()]
     assert stdout_lines, f"no stdout output to parse; stderr was {result.stderr!r}"
     payload = _json.loads(stdout_lines[-1])
     assert payload["ok"] is True
@@ -1913,20 +2003,18 @@ def test_deploy_json_trailing_envelope_on_success(
     assert payload.get("fly_app_name") == "myapp-abcde"
 
 
-def test_deploy_json_trailing_envelope_propagates_fly_exit_code(
-    tmp_path, monkeypatch
-) -> None:
+def test_deploy_json_trailing_envelope_propagates_fly_exit_code(tmp_path, monkeypatch) -> None:
     """#769: when fly itself exits non-zero, the trailing envelope is
     ``{"ok": false, "exit_code": N, "error": "..."}`` and the verb exits
     with the same code as fly — agents can detect deploy failures
     structurally."""
     import json as _json
+
     monkeypatch.chdir(tmp_path)
     (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
     (tmp_path / ".parbaked").mkdir()
     (tmp_path / ".parbaked" / "deploy.json").write_text(
-        '{"fly_app_name": "myapp-abcde", '
-        '"first_deploy_at": "2026-05-18T00:00:00+00:00"}\n'
+        '{"fly_app_name": "myapp-abcde", "first_deploy_at": "2026-05-18T00:00:00+00:00"}\n'
     )
 
     fly_call_count = {"n": 0}
@@ -1936,6 +2024,7 @@ def test_deploy_json_trailing_envelope_propagates_fly_exit_code(
             returncode = 0
             stdout = "[]"
             stderr = ""
+
         # The actual ``fly deploy`` call gets a non-zero RC; the volume-
         # probe shell-outs that ``deploy_gen`` makes return 0.
         if cmd[:2] == ["fly", "deploy"]:
@@ -1944,15 +2033,15 @@ def test_deploy_json_trailing_envelope_propagates_fly_exit_code(
         return _R()
 
     split = _split_runner_for_deploy()
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
-         patch("parbaked.cli.deploy_gen.subprocess.run", side_effect=fake_run), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"),
+        patch("parbaked.cli.deploy_gen.subprocess.run", side_effect=fake_run),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = split.invoke(app, ["deploy", "--json"])
     assert fly_call_count["n"] == 1
     assert result.exit_code == 7, (result.stdout, result.stderr)
-    stdout_lines = [
-        line for line in result.stdout.strip().splitlines() if line.strip()
-    ]
+    stdout_lines = [line for line in result.stdout.strip().splitlines() if line.strip()]
     assert stdout_lines
     payload = _json.loads(stdout_lines[-1])
     assert payload["ok"] is False
@@ -1981,14 +2070,18 @@ def test_deploy_errors_without_init(runner, tmp_path, monkeypatch) -> None:
     def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         if cmd[:1] == ["fly"]:
             fly_called["count"] += 1
+
         class _R:
             returncode = 0
             stdout = ""
             stderr = ""
+
         return _R()
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["deploy"])
     assert result.exit_code == 1
     # The error message must point at the right next command — the whole
@@ -2009,22 +2102,25 @@ def test_deploy_works_after_init(runner, tmp_path, monkeypatch) -> None:
     (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
     (tmp_path / ".parbaked").mkdir()
     (tmp_path / ".parbaked" / "deploy.json").write_text(
-        '{"fly_app_name": "myapp-abcde", '
-        '"first_deploy_at": "2026-05-18T00:00:00+00:00"}\n'
+        '{"fly_app_name": "myapp-abcde", "first_deploy_at": "2026-05-18T00:00:00+00:00"}\n'
     )
     captured: list[list[str]] = []
 
     def fake_run(cmd, *args, **kwargs):
         captured.append(list(cmd))
+
         class _R:
             returncode = 0
             stdout = "[]"
             stderr = ""
+
         return _R()
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
-         patch("parbaked.cli.deploy_gen.subprocess.run", side_effect=fake_run), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"),
+        patch("parbaked.cli.deploy_gen.subprocess.run", side_effect=fake_run),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["deploy"])
     assert result.exit_code == 0, result.output
     deploy_cmds = [c for c in captured if c[:2] == ["fly", "deploy"]]
@@ -2043,14 +2139,18 @@ def test_deploy_works_with_user_owned_files(runner, tmp_path, monkeypatch) -> No
 
     def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured.append(list(cmd))
+
         class _R:
             returncode = 0
             stdout = ""
             stderr = ""
+
         return _R()
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["deploy"])
     assert result.exit_code == 0, result.output
     assert captured == [["fly", "deploy"]]
@@ -2080,10 +2180,7 @@ def test_deploy_friendly_error_when_frontend_source_dir_escapes_root(
     so the test exercises the ``generate()`` validation path."""
     monkeypatch.chdir(tmp_path)
     (tmp_path / "parbaked.toml").write_text(
-        'app_name = "demo"\n'
-        "\n"
-        "[frontend]\n"
-        'source_dir = "../web"\n'
+        'app_name = "demo"\n\n[frontend]\nsource_dir = "../web"\n'
     )
     _onboard(tmp_path, fly_app_name="demo-xyzab")
     fly_called: dict = {"count": 0}
@@ -2091,15 +2188,19 @@ def test_deploy_friendly_error_when_frontend_source_dir_escapes_root(
     def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         if cmd[:1] == ["fly"]:
             fly_called["count"] += 1
+
         class _R:
             returncode = 0
             stdout = "[]"
             stderr = ""
+
         return _R()
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
-         patch("parbaked.cli.deploy_gen.subprocess.run", side_effect=fake_run), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"),
+        patch("parbaked.cli.deploy_gen.subprocess.run", side_effect=fake_run),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["deploy"])
 
     assert result.exit_code == 1
@@ -2121,9 +2222,7 @@ def test_deploy_friendly_error_when_frontend_source_dir_escapes_root(
     assert fly_called["count"] == 0
 
 
-def test_deploy_friendly_error_on_malformed_parbaked_toml(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_deploy_friendly_error_on_malformed_parbaked_toml(runner, tmp_path, monkeypatch) -> None:
     """#221 Devin: ``ParbakedConfig()`` constructs from
     ``parbaked.toml`` via pydantic-settings' toml source, which calls
     ``tomllib.load`` — a syntax error raises ``tomllib.TOMLDecodeError``,
@@ -2132,9 +2231,7 @@ def test_deploy_friendly_error_on_malformed_parbaked_toml(
     friendly ``✗ ...`` line instead of a raw traceback.
     """
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "parbaked.toml").write_text(
-        "this is = not = valid toml = at all\n"
-    )
+    (tmp_path / "parbaked.toml").write_text("this is = not = valid toml = at all\n")
     _onboard(tmp_path, fly_app_name="demo-xyzab")
 
     def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
@@ -2142,17 +2239,19 @@ def test_deploy_friendly_error_on_malformed_parbaked_toml(
             returncode = 0
             stdout = "[]"
             stderr = ""
+
         return _R()
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["deploy"])
 
     assert result.exit_code == 1
     assert "✗" in result.output
     assert "Traceback" not in result.output, (
-        f"malformed parbaked.toml leaked a traceback (Devin regression): "
-        f"{result.output!r}"
+        f"malformed parbaked.toml leaked a traceback (Devin regression): {result.output!r}"
     )
 
 
@@ -2171,14 +2270,18 @@ def test_logs_invokes_fly_logs(runner, tmp_path, monkeypatch) -> None:
 
     def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
+
         class _R:
             returncode = 0
             stdout = ""
             stderr = ""
+
         return _R()
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["logs"])
     assert result.exit_code == 0
     assert captured["cmd"] == ["fly", "logs", "-a", "demo-vqa28"]
@@ -2198,14 +2301,18 @@ def test_logs_errors_without_onboarding(runner, tmp_path, monkeypatch) -> None:
     def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         if cmd[:1] == ["fly"]:
             fly_called["count"] += 1
+
         class _R:
             returncode = 0
             stdout = ""
             stderr = ""
+
         return _R()
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["logs"])
     assert result.exit_code == 1
     assert "parbaked init" in result.output
@@ -2213,9 +2320,7 @@ def test_logs_errors_without_onboarding(runner, tmp_path, monkeypatch) -> None:
     assert fly_called["count"] == 0
 
 
-def test_logs_errors_outside_project_with_canonical_text(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_logs_errors_outside_project_with_canonical_text(runner, tmp_path, monkeypatch) -> None:
     """#628: ``parbaked logs`` outside a project must emit the canonical
     ``No parbaked.toml found. Run `parbaked logs` at your project root.``
     instead of the downstream "not onboarded to fly" pointer, matching
@@ -2226,14 +2331,18 @@ def test_logs_errors_outside_project_with_canonical_text(
     def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         if cmd[:1] == ["fly"]:
             fly_called["count"] += 1
+
         class _R:
             returncode = 0
             stdout = ""
             stderr = ""
+
         return _R()
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["logs"])
     assert result.exit_code == 1
     assert "No parbaked.toml found" in result.output
@@ -2255,9 +2364,7 @@ def test_push_secrets_errors_when_env_file_missing(runner, tmp_path, monkeypatch
     assert "not found" in result.output
 
 
-def test_push_secrets_pipes_env_file_to_fly_secrets_import(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_push_secrets_pipes_env_file_to_fly_secrets_import(runner, tmp_path, monkeypatch) -> None:
     """#340: ``fly secrets import`` MUST be invoked with ``-a
     <fly_app_name>``. Same root cause as #339 — flyctl can't auto-derive
     the app from cwd because parbaked's fly.toml lives at
@@ -2271,14 +2378,18 @@ def test_push_secrets_pipes_env_file_to_fly_secrets_import(
     def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
         captured["stdin_bytes"] = stdin.read() if stdin else None
+
         class _R:
             returncode = 0
             stdout = ""
             stderr = ""
+
         return _R()
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["push-secrets", "--env-file", str(env)])
     assert result.exit_code == 0
     assert captured["cmd"] == ["fly", "secrets", "import", "-a", "demo-vqa28"]
@@ -2316,14 +2427,18 @@ def test_push_secrets_errors_without_onboarding(runner, tmp_path, monkeypatch) -
     def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         if cmd[:1] == ["fly"]:
             fly_called["count"] += 1
+
         class _R:
             returncode = 0
             stdout = ""
             stderr = ""
+
         return _R()
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["push-secrets", "--env-file", str(env)])
     assert result.exit_code == 1
     assert "parbaked init" in result.output
@@ -2346,14 +2461,18 @@ def test_push_secrets_errors_outside_project_with_canonical_text(
     def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         if cmd[:1] == ["fly"]:
             fly_called["count"] += 1
+
         class _R:
             returncode = 0
             stdout = ""
             stderr = ""
+
         return _R()
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["push-secrets", "--env-file", str(env)])
     assert result.exit_code == 1
     assert "No parbaked.toml found" in result.output
@@ -2362,9 +2481,7 @@ def test_push_secrets_errors_outside_project_with_canonical_text(
     assert fly_called["count"] == 0
 
 
-def test_destroy_errors_outside_project_with_canonical_text(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_destroy_errors_outside_project_with_canonical_text(runner, tmp_path, monkeypatch) -> None:
     """#677: ``parbaked destroy`` (no ``--app``) outside a project must
     emit the canonical ``No parbaked.toml found. Run `parbaked destroy`
     at your project root.`` instead of the downstream "not onboarded to
@@ -2377,14 +2494,18 @@ def test_destroy_errors_outside_project_with_canonical_text(
     def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         if cmd[:1] == ["fly"]:
             fly_called["count"] += 1
+
         class _R:
             returncode = 0
             stdout = ""
             stderr = ""
+
         return _R()
 
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(app, ["destroy"])
     assert result.exit_code == 1
     assert "No parbaked.toml found" in result.output
@@ -2416,10 +2537,12 @@ def test_secrets_alias_still_works_with_deprecation_notice(
 
     def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
+
         class _R:
             returncode = 0
             stdout = ""
             stderr = ""
+
         return _R()
 
     # CliRunner mixes stdout + stderr by default; pass mix_stderr=False
@@ -2429,8 +2552,10 @@ def test_secrets_alias_still_works_with_deprecation_notice(
         sep_runner = CliRunner(mix_stderr=False)
     else:
         sep_runner = CliRunner()
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/fly"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = sep_runner.invoke(app, ["secrets", "--env-file", str(env)])
 
     # The forward worked (exit 0, fly secrets import got invoked with -a)
@@ -2470,19 +2595,26 @@ def test_status_command_summarises_project(runner, tmp_path, monkeypatch) -> Non
 
     # Minimal project layout
     (tmp_path / "parbaked.toml").write_text(
-        'app_name = "demo"\n'
-        'app_url = "http://localhost:8000"\n'
+        'app_name = "demo"\napp_url = "http://localhost:8000"\n'
     )
-    (tmp_path / ".parbaked.json").write_text(json.dumps({
-        "jwt_secret": "S3CRET-NOT-PRINTED",
-        "approval_token_secret": "S3CRET-NOT-PRINTED-EITHER",
-        "admin_password": "S3CRET-NOT-PRINTED-EITHER-EITHER",
-    }))
+    (tmp_path / ".parbaked.json").write_text(
+        json.dumps(
+            {
+                "jwt_secret": "S3CRET-NOT-PRINTED",
+                "approval_token_secret": "S3CRET-NOT-PRINTED-EITHER",
+                "admin_password": "S3CRET-NOT-PRINTED-EITHER-EITHER",
+            }
+        )
+    )
     (tmp_path / ".parbaked").mkdir()
-    (tmp_path / ".parbaked" / "deploy.json").write_text(json.dumps({
-        "fly_app_name": "demo-abc12",
-        "first_deploy_at": "2025-01-01T00:00:00Z",
-    }))
+    (tmp_path / ".parbaked" / "deploy.json").write_text(
+        json.dumps(
+            {
+                "fly_app_name": "demo-abc12",
+                "first_deploy_at": "2025-01-01T00:00:00Z",
+            }
+        )
+    )
 
     result = runner.invoke(app, ["status"])
     assert result.exit_code == 0, result.output
@@ -2517,16 +2649,16 @@ def test_status_command_errors_outside_project(runner, tmp_path, monkeypatch) ->
 @pytest.mark.parametrize(
     "bad",
     [
-        "with space",       # breaks fly + Dockerfile + shell tooling
-        "-leadinghyphen",   # parsed as a flag by cd / git / fly
-        "Has-Dash",         # uppercase letters disallowed
-        "Has.Dot",          # dot disallowed (model names + Docker tags)
-        "trailing-",        # trailing hyphen disallowed
-        "1starts-with-num", # must start with a letter
-        "x",                # too short — regex requires len >= 2
-        "",                 # empty
-        "../escape",        # path traversal
-        "name/slash",       # path separator
+        "with space",  # breaks fly + Dockerfile + shell tooling
+        "-leadinghyphen",  # parsed as a flag by cd / git / fly
+        "Has-Dash",  # uppercase letters disallowed
+        "Has.Dot",  # dot disallowed (model names + Docker tags)
+        "trailing-",  # trailing hyphen disallowed
+        "1starts-with-num",  # must start with a letter
+        "x",  # too short — regex requires len >= 2
+        "",  # empty
+        "../escape",  # path traversal
+        "name/slash",  # path separator
     ],
 )
 def test_validate_app_name_rejects_bad_names(bad: str) -> None:
@@ -2590,6 +2722,7 @@ def _patch_port_in_use(monkeypatch, alive_port: int | None) -> None:
     underlying ``parbaked._net.port_in_use``) so the test pins exactly
     the call ``_read_dev_port`` makes.
     """
+
     def _fake(host: str, port: int) -> bool:
         return alive_port is not None and port == alive_port
 
@@ -2611,14 +2744,11 @@ def test_write_dev_port_uses_single_line_format(tmp_path, monkeypatch) -> None:
     contents = path.read_text()
     lines = [ln for ln in contents.splitlines() if ln.strip()]
     assert lines == ["8907"], (
-        f"#508 contract: dev_port file is single-line port only, "
-        f"got {contents!r}"
+        f"#508 contract: dev_port file is single-line port only, got {contents!r}"
     )
 
 
-def test_read_dev_port_returns_port_when_listening(
-    tmp_path, monkeypatch
-) -> None:
+def test_read_dev_port_returns_port_when_listening(tmp_path, monkeypatch) -> None:
     """File present + something listening on the recorded port →
     ``_read_dev_port`` returns the port. This is the happy path the
     #491 fix was meant to cover and which the a7 implementation
@@ -2633,9 +2763,7 @@ def test_read_dev_port_returns_port_when_listening(
     assert _read_dev_port() == 8907
 
 
-def test_read_dev_port_returns_none_when_port_closed(
-    tmp_path, monkeypatch
-) -> None:
+def test_read_dev_port_returns_none_when_port_closed(tmp_path, monkeypatch) -> None:
     """File present but nothing listening on the recorded port →
     ``_read_dev_port`` returns ``None``. The dev server is gone
     (SIGKILL'd, crashed reload) and the file is stale — caller should
@@ -2650,9 +2778,7 @@ def test_read_dev_port_returns_none_when_port_closed(
     assert _read_dev_port() is None
 
 
-def test_read_dev_port_returns_none_when_file_absent(
-    tmp_path, monkeypatch
-) -> None:
+def test_read_dev_port_returns_none_when_file_absent(tmp_path, monkeypatch) -> None:
     """No file → ``None``. Pre-#333 / no-dev-running fallback.
     Asserted explicitly so a future refactor that adds I/O before the
     ``.exists()`` check (e.g. a logging call that touches the file)
@@ -2665,9 +2791,7 @@ def test_read_dev_port_returns_none_when_file_absent(
     assert _read_dev_port() is None
 
 
-def test_read_dev_port_handles_legacy_two_line_file(
-    tmp_path, monkeypatch
-) -> None:
+def test_read_dev_port_handles_legacy_two_line_file(tmp_path, monkeypatch) -> None:
     """Back-compat (#508): the a7 file format was
     ``<pid>\\n<port>\\n``. An operator who started ``parbaked dev``
     on the a7 wheel and upgrades the CLI WITHOUT restarting still has
@@ -2697,9 +2821,7 @@ def test_read_dev_port_handles_legacy_two_line_file(
     )
 
 
-def test_read_dev_port_handles_legacy_two_line_file_when_port_closed(
-    tmp_path, monkeypatch
-) -> None:
+def test_read_dev_port_handles_legacy_two_line_file_when_port_closed(tmp_path, monkeypatch) -> None:
     """Back-compat + port-liveness composition: a two-line a7 file
     with no listener on the recorded port falls back to ``None`` the
     same way a single-line file would.
@@ -2728,14 +2850,10 @@ def test_read_dev_port_ignores_malformed_file(tmp_path, monkeypatch) -> None:
     for bad in ("", "not-a-port\n", "0\n", "65536\n", "abc\n123\n"):
         _DEV_PORT_FILE.write_text(bad)
         _patch_port_in_use(monkeypatch, alive_port=None)
-        assert _read_dev_port() is None, (
-            f"malformed dev_port content {bad!r} should yield None"
-        )
+        assert _read_dev_port() is None, f"malformed dev_port content {bad!r} should yield None"
 
 
-def test_resolved_localhost_base_url_uses_dev_port_when_listening(
-    tmp_path, monkeypatch
-) -> None:
+def test_resolved_localhost_base_url_uses_dev_port_when_listening(tmp_path, monkeypatch) -> None:
     """``resolved_localhost_base_url`` substitutes the dev port into
     the localhost URL when ``.parbaked/dev_port`` records a port that
     is currently listening. Pin to the #508 contract — pid is not
@@ -2762,9 +2880,7 @@ def test_resolved_localhost_base_url_uses_dev_port_when_listening(
     assert resolved_localhost_base_url(config) == "http://localhost:8907"
 
 
-def test_resolved_localhost_base_url_falls_back_when_dev_port_dead(
-    tmp_path, monkeypatch
-) -> None:
+def test_resolved_localhost_base_url_falls_back_when_dev_port_dead(tmp_path, monkeypatch) -> None:
     """File present but nothing listening → fall back to
     ``config.app_url``. This is the symmetric "stale file" case the
     a7 fix tried to handle via pid-liveness and got wrong; pinning
@@ -2790,9 +2906,7 @@ def test_resolved_localhost_base_url_falls_back_when_dev_port_dead(
     assert resolved_localhost_base_url(config) == "http://localhost:8000"
 
 
-def test_resolved_localhost_base_url_explicit_app_url_wins(
-    tmp_path, monkeypatch
-) -> None:
+def test_resolved_localhost_base_url_explicit_app_url_wins(tmp_path, monkeypatch) -> None:
     """Precedence rule 1: explicit ``PARBAKED_APP_URL`` always wins,
     even when a live dev port is detectable. The operator has been
     explicit, never override.

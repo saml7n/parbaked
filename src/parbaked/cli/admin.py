@@ -36,8 +36,8 @@ def reset_password(
         "--json",
         help=(
             "Emit a structured JSON envelope on stdout instead of the "
-            "human banner — ``{\"ok\": true, \"secrets_file\": \"...\"}`` "
-            "on success, ``{\"ok\": false, \"error\": \"...\"}`` on "
+            'human banner — ``{"ok": true, "secrets_file": "..."}`` '
+            'on success, ``{"ok": false, "error": "..."}`` on '
             "failure. The new password is NEVER included in either "
             "surface."
         ),
@@ -275,8 +275,8 @@ def migrate(
         "--json",
         help=(
             "Emit a structured JSON envelope on stdout instead of the "
-            "human banner — same ``{\"ok\": true, ...}`` / ``{\"ok\": "
-            "false, \"error\": \"...\"}`` shape the other ``--json`` "
+            'human banner — same ``{"ok": true, ...}`` / ``{"ok": '
+            'false, "error": "..."}`` shape the other ``--json`` '
             "commands use."
         ),
     ),
