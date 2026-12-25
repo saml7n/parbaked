@@ -1,0 +1,100 @@
+name: cut-release
+
+# Creates and pushes an annotated stable release tag (vX.Y.Z) from main
+# after verifying the version input against the four-file + server.json
+# release-consistency lockstep and running the full test suite (#375).
+#
+# Tag-only workflow: GitHub Actions does not trigger `on: push: tags`
+# workflows from tag pushes made with the default GITHUB_TOKEN, so this
+# workflow only creates the Git tag and does not publish packages.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Unprefixed stable semver version to tag (e.g. 1.5.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  cut-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main with full history
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Validate version input and tag availability
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+          import tomllib
+
+          version = os.environ["INPUT_VERSION"]
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+              sys.exit(
+                  f"Invalid version {version!r}: pass an unprefixed X.Y.Z "
+                  "stable semver string (e.g. 1.5.0)."
+              )
+
+          with open("pyproject.toml", "rb") as f:
+              declared = tomllib.load(f)["project"]["version"]
+
+          if version != declared:
+              sys.exit(
+                  f"Input version {version!r} does not match pyproject.toml "
+                  f"version {declared!r}."
+              )
+
+          tag = f"v{version}"
+          existing = subprocess.run(
+              ["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}"],
+              capture_output=True,
+              text=True,
+          )
+          if existing.returncode == 0:
+              sys.exit(f"Tag {tag!r} already exists at {existing.stdout.strip()}.")
+
+          print(f"Validated version {version} against pyproject.toml; tag {tag} is free.")
+          PY
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: |
+          uv venv
+          uv pip install -e ".[dev]"
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Verify release consistency lockstep
+        run: uv run pytest tests/test_release_consistency.py -v
+
+      - name: Run full test suite
+        run: uv run pytest -v
+
+      - name: Create and push annotated tag
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          TAG="v${INPUT_VERSION}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${TAG}" -m "Release ${TAG}"
+          git push origin "${TAG}"
+          echo "Created and pushed annotated tag ${TAG} at $(git rev-parse HEAD)"
