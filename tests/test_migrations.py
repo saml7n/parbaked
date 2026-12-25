@@ -1157,3 +1157,103 @@ def test_apply_migrations_non_race_db_error_still_propagates(
         # And the wrap class must NOT be MigrationStateCorrupt — it
         # passes through unmodified.
         assert not isinstance(exc_info.value, MigrationStateCorrupt)
+
+
+def test_apply_migrations_wraps_lock_and_post_create_races(
+    tmp_path: Path,
+) -> None:
+    """Deterministic regression test: SQLite lock contention and
+    schema-version PK races outside ``create_all`` (in
+    ``_users_table_exists``, ``_run_fresh_db_post_create_steps``, and
+    ``_set_version``) must all surface as ``MigrationStateCorrupt``
+    rather than leaking raw SQLAlchemy exceptions.
+    """
+    from unittest.mock import patch
+
+    import sqlalchemy
+
+    from parbaked.migrations import MigrationStateCorrupt, _runner
+
+    locked_err = sqlalchemy.exc.OperationalError(
+        statement="SELECT name FROM sqlite_master",
+        params=None,
+        orig=Exception("database is locked"),
+    )
+    unique_err = sqlalchemy.exc.IntegrityError(
+        statement="INSERT INTO _parbaked_schema_version (id, version) VALUES (1, ?)",
+        params=None,
+        orig=Exception("UNIQUE constraint failed: _parbaked_schema_version.id"),
+    )
+
+    for idx, (target, exc) in enumerate(
+        [
+            ("_users_table_exists", locked_err),
+            ("_run_fresh_db_post_create_steps", locked_err),
+            ("_set_version", unique_err),
+        ]
+    ):
+        engine = create_engine(f"sqlite:///{tmp_path / f'race_{idx}.db'}")
+        with patch.object(_runner, target, side_effect=exc):
+            with pytest.raises(MigrationStateCorrupt) as exc_info:
+                apply_migrations(engine)
+            assert "migration race" in str(exc_info.value)
+
+
+def test_apply_migrations_concurrent_race_zero_timeout_stress(
+    tmp_path: Path,
+) -> None:
+    """Stress regression test: with ``timeout=0`` so SQLite immediately
+    raises ``database is locked`` on write contention, 8 concurrent
+    ``apply_migrations`` workers must never leak raw SQLAlchemy errors.
+    """
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from sqlalchemy.exc import IntegrityError, OperationalError
+
+    from parbaked.migrations import MigrationStateCorrupt
+
+    latest = LATEST_VERSION() if callable(LATEST_VERSION) else LATEST_VERSION
+
+    for round_idx in range(5):
+        db_path = tmp_path / f"stress_{round_idx}.db"
+        barrier = threading.Barrier(8)
+
+        def _runner(path: Path = db_path, b: threading.Barrier = barrier) -> tuple[str, str]:
+            b.wait()
+            engine = create_engine(
+                f"sqlite:///{path}",
+                connect_args={"timeout": 0},
+            )
+            try:
+                apply_migrations(engine)
+                return ("ok", "")
+            except MigrationStateCorrupt as exc:
+                return ("race", str(exc))
+            except (IntegrityError, OperationalError) as exc:
+                return ("leak", f"{type(exc).__name__}: {exc}")
+            finally:
+                engine.dispose()
+
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            results = list(ex.map(lambda _i: _runner(), range(8)))
+
+        leaks = [msg for kind, msg in results if kind == "leak"]
+        assert not leaks, f"round {round_idx} leaked raw DB errors: {leaks}"
+        for kind, msg in results:
+            if kind == "race":
+                assert "migration race" in msg, msg
+
+        verify_engine = create_engine(f"sqlite:///{db_path}")
+        try:
+            if not any(kind == "ok" for kind, _ in results):
+                # With timeout=0 all workers may legitimately lose a
+                # lock race across multi-step init; a retry must recover
+                # cleanly to LATEST_VERSION with a single version row.
+                apply_migrations(verify_engine)
+            with Session(verify_engine) as session:
+                rows = session.exec(select(SchemaVersion)).all()
+                assert len(rows) == 1, [(r.id, r.version) for r in rows]
+                assert rows[0].version == latest
+        finally:
+            verify_engine.dispose()
