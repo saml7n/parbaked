@@ -410,16 +410,24 @@ def test_doc_documents_password_change_intent() -> None:
     assert "CSRF" in body
 
 
-def test_agents_md_lists_admin_api_intentionally_hidden() -> None:
-    """#570: ``/admin/api/*`` is intentionally hidden from /openapi.json.
-    AGENTS.md must explain that to AI agents driving parbaked, with a
-    pointer at the source. Without this, agents that hit /openapi.json
-    and don't see admin routes assume parbaked has no admin API.
-    """
+def test_agents_md_pins_admin_api_envelope() -> None:
     body = (REPO_ROOT / "AGENTS.md").read_text()
-    assert "/admin/api" in body
-    assert "openapi.json" in body
-    assert "include_in_schema" in body or "intentionally hidden" in body.lower()
+    section = body.split("### Admin JSON+Bearer API", 1)[1].split("\n## ", 1)[0]
+    for fragment in (
+        "published in `/openapi.json`",
+        "{ok, users, next_cursor}",
+        "{ok, user}",
+        "{ok, user, fired_hooks}",
+        "{ok, email, token_issued, valid_for_hours}",
+        "{ok, jti, email, invite_url, expires_at}",
+        "{ok, jti, email, revoked}",
+        "204 No Content",
+        "ratelimit_admin_login",
+        "ratelimit_admin_reset",
+    ):
+        assert fragment in section
+    for code in (400, 401, 403, 404, 409, 422, 429):
+        assert f"`{code}`" in section
 
 
 def test_agents_md_catalogue_lists_all_email_templates() -> None:

@@ -10,6 +10,8 @@ implicit behaviours that hurt more than they help:
   in the ``Referer`` header don't leak across origins.
 - ``Content-Security-Policy`` — restricts the origins from which the
   page may load scripts, styles, images.
+- ``Strict-Transport-Security`` — tells browsers to use HTTPS on production
+  deployments.
 
 Universal-safe set (#567)
 -------------------------
@@ -94,7 +96,7 @@ def _build_csp(nonce: str) -> str:
     )
 
 
-def add_security_headers(app: FastAPI) -> None:
+def add_security_headers(app: FastAPI, *, production: bool = False) -> None:
     """Attach the security-header middleware to ``app``.
 
     Mints a fresh CSP nonce on every request (stored on
@@ -103,6 +105,8 @@ def add_security_headers(app: FastAPI) -> None:
     on every response regardless of content type, and the HTML-only
     ``Content-Security-Policy`` on responses whose ``Content-Type``
     starts with ``text/html`` (#567).
+
+    In production, also sets HSTS regardless of response content type.
 
     Idempotent in spirit — calling twice would double-stamp the headers,
     which is harmless but pointless. :class:`parbaked.app.Parbaked.install`
@@ -128,11 +132,13 @@ def add_security_headers(app: FastAPI) -> None:
             # Don't clobber headers a route already set explicitly —
             # consumer code wins on conflict.
             response.headers.setdefault(key, value)
+        if production:
+            response.headers.setdefault(
+                "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+            )
         # HTML-only: the CSP carries the per-request nonce and would be
         # cargo-cult noise on a JSON / binary response body.
         content_type = response.headers.get("content-type", "")
         if content_type.lower().startswith("text/html"):
-            response.headers.setdefault(
-                "Content-Security-Policy", _build_csp(nonce)
-            )
+            response.headers.setdefault("Content-Security-Policy", _build_csp(nonce))
         return response

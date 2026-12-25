@@ -18,9 +18,11 @@ Pins the contract that drove the issue:
 
 from __future__ import annotations
 
+from base64 import b64encode, urlsafe_b64encode
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 from fastapi import FastAPI
@@ -30,8 +32,8 @@ from sqlmodel import Session
 from parbaked import ParbakedConfig
 from parbaked.app import Parbaked
 from parbaked.auth.jwt import create_jwt
-from parbaked.auth.models import User, UserStatus
-from parbaked.auth.tokens import create_admin_session_token
+from parbaked.auth.models import AdminRevocation, User, UserStatus
+from parbaked.auth.tokens import create_admin_session_token, verify_admin_session_token
 from parbaked.email import ConsoleEmail
 
 ADMIN_PASSWORD = "testadminpass"
@@ -45,13 +47,17 @@ ADMIN_PASSWORD = "testadminpass"
 @pytest.fixture
 def setup(tmp_path: Path):
     """Boot a Parbaked instance with a seeded pending user."""
+    return _make_setup(tmp_path)
+
+
+def _make_setup(tmp_path: Path, *, ratelimit_admin_login: str = "1000/minute"):
     config = ParbakedConfig(
         app_url="http://testserver",
         jwt_secret="x" * 32,
         approval_token_secret="x" * 32,
         # Loose limits so most tests don't trip the per-IP cap; the
         # dedicated rate-limit test rebuilds with a tight policy.
-        ratelimit_admin_login="1000/minute",
+        ratelimit_admin_login=ratelimit_admin_login,
         ratelimit_global="10000/minute",
     )
     app = FastAPI()
@@ -116,8 +122,14 @@ _PROTECTED_ENDPOINTS = [
     ("POST", "/admin/api/users/alice@example.com/reset-password"),
 ]
 
+_LOGOUT_AND_INVITE_ENDPOINTS = [
+    ("POST", "/admin/api/logout"),
+    ("POST", "/admin/api/users/invite"),
+    ("DELETE", "/admin/api/users/invite/jti"),
+]
 
-@pytest.mark.parametrize(("method", "path"), _PROTECTED_ENDPOINTS)
+
+@pytest.mark.parametrize(("method", "path"), _PROTECTED_ENDPOINTS + _LOGOUT_AND_INVITE_ENDPOINTS)
 def test_endpoint_401_without_bearer(setup, method: str, path: str) -> None:
     """No Authorization header → 401, every endpoint."""
     client, pb = setup
@@ -127,7 +139,7 @@ def test_endpoint_401_without_bearer(setup, method: str, path: str) -> None:
     assert r.json()["detail"] == "Not authenticated"
 
 
-@pytest.mark.parametrize(("method", "path"), _PROTECTED_ENDPOINTS)
+@pytest.mark.parametrize(("method", "path"), _PROTECTED_ENDPOINTS + _LOGOUT_AND_INVITE_ENDPOINTS)
 def test_endpoint_403_with_user_bearer(setup, method: str, path: str) -> None:
     """A regular user JWT is a *valid* credential but not an admin
     credential — must surface as 403, not 401. The distinction tells
@@ -140,14 +152,12 @@ def test_endpoint_403_with_user_bearer(setup, method: str, path: str) -> None:
     assert r.json()["detail"] == "Admin role required"
 
 
-@pytest.mark.parametrize(("method", "path"), _PROTECTED_ENDPOINTS)
+@pytest.mark.parametrize(("method", "path"), _PROTECTED_ENDPOINTS + _LOGOUT_AND_INVITE_ENDPOINTS)
 def test_endpoint_401_with_garbage_bearer(setup, method: str, path: str) -> None:
     """Garbage / forged / wrong-secret tokens → 401."""
     client, pb = setup
     _seed_pending(pb)
-    r = client.request(
-        method, path, headers={"Authorization": "Bearer not.a.real.token"}
-    )
+    r = client.request(method, path, headers={"Authorization": "Bearer not.a.real.token"})
     assert r.status_code == 401, (path, r.status_code, r.text)
 
 
@@ -169,8 +179,7 @@ def test_endpoint_200_with_admin_bearer(setup, method: str, path: str) -> None:
 
 
 def test_users_list_returns_envelope_and_rows(setup) -> None:
-    """Envelope mirrors ``tool_users_list`` byte-for-byte: ``ok=True`` and
-    a ``users`` array of dicts with the documented six fields."""
+    """The paginated envelope retains the six CLI/MCP user fields."""
     client, pb = setup
     _seed_pending(pb, "alice@example.com")
     _seed_pending(pb, "bob@example.com")
@@ -178,13 +187,12 @@ def test_users_list_returns_envelope_and_rows(setup) -> None:
     assert r.status_code == 200
     body = r.json()
     assert body["ok"] is True
+    assert body["next_cursor"] is None
     emails = {u["email"] for u in body["users"]}
     assert emails == {"alice@example.com", "bob@example.com"}
     # Field shape matches the MCP / CLI surfaces.
     sample = body["users"][0]
-    assert set(sample.keys()) == {
-        "id", "email", "name", "status", "email_verified", "created_at"
-    }
+    assert set(sample.keys()) == {"id", "email", "name", "status", "email_verified", "created_at"}
 
 
 def test_users_list_status_filter(setup) -> None:
@@ -194,12 +202,16 @@ def test_users_list_status_filter(setup) -> None:
     pending = _seed_pending(pb, "pending@example.com")  # noqa: F841
     # Plant an active user too so the filter has something to exclude.
     with Session(pb.engine) as s:
-        s.add(User(
-            email="active@example.com", name="Act", password_hash="h",
-            status=UserStatus.active,
-            email_verified_at=datetime.now(UTC),
-            approved_at=datetime.now(UTC),
-        ))
+        s.add(
+            User(
+                email="active@example.com",
+                name="Act",
+                password_hash="h",
+                status=UserStatus.active,
+                email_verified_at=datetime.now(UTC),
+                approved_at=datetime.now(UTC),
+            )
+        )
         s.commit()
     r = client.get(
         "/admin/api/users",
@@ -401,18 +413,14 @@ def test_approve_idempotent_no_double_fire(setup) -> None:
     headers = _admin_headers(pb)
 
     # First approve transitions the row + sends one email.
-    r1 = client.post(
-        "/admin/api/users/alice@example.com/approve", headers=headers
-    )
+    r1 = client.post("/admin/api/users/alice@example.com/approve", headers=headers)
     assert r1.status_code == 200
     assert r1.json()["fired_hooks"] == ["on_approve"]
     first_sent = list(pb.email.sent)  # type: ignore[union-attr]
     assert len(first_sent) == 1
 
     # Second approve must be a no-op: same body shape but no hooks.
-    r2 = client.post(
-        "/admin/api/users/alice@example.com/approve", headers=headers
-    )
+    r2 = client.post("/admin/api/users/alice@example.com/approve", headers=headers)
     assert r2.status_code == 200
     assert r2.json()["fired_hooks"] == []
     # No second welcome email — the load-bearing assertion for #336 on
@@ -466,9 +474,7 @@ def test_reject_idempotent_no_double_fire(setup) -> None:
     first_sent = list(pb.email.sent)  # type: ignore[union-attr]
     assert len(first_sent) == 1
 
-    r2 = client.post(
-        "/admin/api/users/alice@example.com/reject", headers=headers
-    )
+    r2 = client.post("/admin/api/users/alice@example.com/reject", headers=headers)
     assert r2.status_code == 200
     assert r2.json()["fired_hooks"] == []
     assert len(pb.email.sent) == 1  # type: ignore[union-attr]
@@ -483,9 +489,7 @@ def test_reject_idempotent_no_double_fire(setup) -> None:
     ("verb", "hook_name"),
     [("approve", "on_approve"), ("reject", "on_reject")],
 )
-def test_api_fires_consumer_hook(
-    tmp_path: Path, monkeypatch, verb: str, hook_name: str
-) -> None:
+def test_api_fires_consumer_hook(tmp_path: Path, monkeypatch, verb: str, hook_name: str) -> None:
     """The API path must fire the consumer's ``hooks.py`` callbacks the
     same way the CLI (#332) and MCP (#356) paths do. File-probe
     pattern matches the CLI hook test in ``tests/test_cli.py``.
@@ -825,9 +829,7 @@ def test_revoked_admin_token_returns_401(setup) -> None:
     jti = payload["jti"]
 
     # Sanity: the token works before revocation.
-    r_pre = client.get(
-        "/admin/api/users", headers={"Authorization": f"Bearer {token}"}
-    )
+    r_pre = client.get("/admin/api/users", headers={"Authorization": f"Bearer {token}"})
     assert r_pre.status_code == 200, (r_pre.status_code, r_pre.text)
 
     # Revoke the JTI directly (simulating ``POST /auth/admin/logout``).
@@ -836,7 +838,159 @@ def test_revoked_admin_token_returns_401(setup) -> None:
         session.commit()
 
     # The same token, post-revocation, must now 401.
-    r_post = client.get(
-        "/admin/api/users", headers={"Authorization": f"Bearer {token}"}
-    )
+    r_post = client.get("/admin/api/users", headers={"Authorization": f"Bearer {token}"})
     assert r_post.status_code == 401, (r_post.status_code, r_post.text)
+
+
+def test_admin_api_appears_in_openapi(setup) -> None:
+    client, _ = setup
+    response = client.get("/openapi.json")
+    assert response.status_code == 200
+    schema = response.json()
+    paths = schema["paths"]
+    expected = {
+        "/admin/api/users": "get",
+        "/admin/api/users/{email}": "get",
+        "/admin/api/users/{email}/approve": "post",
+        "/admin/api/users/{email}/reject": "post",
+        "/admin/api/users/{email}/reset-password": "post",
+        "/admin/api/users/invite": "post",
+        "/admin/api/users/invite/{jti}": "delete",
+        "/admin/api/logout": "post",
+    }
+    for path, method in expected.items():
+        assert paths[path][method]["security"] == [{"AdminBearer": []}]
+    assert schema["components"]["securitySchemes"]["AdminBearer"]["scheme"] == "bearer"
+    assert not any(path.startswith("/auth/admin") for path in paths)
+    operation = paths["/admin/api/users"]["get"]
+    params = {param["name"]: param["schema"] for param in operation["parameters"]}
+    assert set(params) == {"limit", "cursor", "status_filter", "include_deleted"}
+    assert params["limit"]["default"] == 100
+    assert params["limit"]["minimum"] == 1
+    assert "maximum" not in params["limit"]  # larger values are clamped, not rejected
+    page_ref = operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
+    page = schema["components"]["schemas"][page_ref.rsplit("/", 1)[-1]]
+    assert set(page["required"]) == {"ok", "users", "next_cursor"}
+    assert {"type": "null"} in page["properties"]["next_cursor"]["anyOf"]
+    assert "content" not in paths["/admin/api/logout"]["post"]["responses"]["204"]
+
+
+def test_bearer_logout_revokes_only_presented_token(setup) -> None:
+    client, pb = setup
+    token = _admin_token(pb)
+    claims = verify_admin_session_token(token, pb.config)
+    headers = {"Authorization": f"Bearer {token}"}
+    assert client.get("/admin/api/users", headers=headers).status_code == 200
+
+    response = client.post("/admin/api/logout", headers=headers)
+    assert response.status_code == 204
+    assert response.content == b""
+    with Session(pb.engine) as session:
+        revocation = session.get(AdminRevocation, claims["jti"])
+        assert revocation is not None
+        assert revocation.exp == claims["exp"]
+
+    for method, path in _PROTECTED_ENDPOINTS + _LOGOUT_AND_INVITE_ENDPOINTS:
+        assert client.request(method, path, headers=headers).status_code == 401, path
+    assert client.get("/admin/api/users", headers=_admin_headers(pb)).status_code == 200
+
+
+def test_bearer_logout_uses_admin_login_rate_limit(tmp_path: Path) -> None:
+    client, pb = _make_setup(tmp_path, ratelimit_admin_login="2/minute")
+    for _ in range(2):
+        assert client.post("/admin/api/logout", headers=_admin_headers(pb)).status_code == 204
+    headers = _admin_headers(pb)
+    assert client.post("/admin/api/logout", headers=headers).status_code == 429
+    assert client.get("/admin/api/users", headers=headers).status_code == 200
+
+
+def _seed_page_users(pb: Parbaked, count: int, *, mixed: bool = False) -> list[str]:
+    ids = [UUID(int=i) for i in range(1, count + 1)]
+    with Session(pb.engine) as session:
+        session.add_all(
+            User(
+                id=user_id,
+                email=f"user-{i}@example.com",
+                name=f"User {i}",
+                password_hash="!deleted!" if mixed and i in (3, 4) else "hashed",
+                status=UserStatus.active if mixed and i % 2 else UserStatus.pending,
+            )
+            for i, user_id in reversed(list(enumerate(ids, start=1)))
+        )
+        session.commit()
+    return [str(user_id) for user_id in ids]
+
+
+def test_users_list_defaults_to_100_and_clamps_at_1000(setup) -> None:
+    client, pb = setup
+    ids = _seed_page_users(pb, 1001)
+    headers = _admin_headers(pb)
+    for params, size in (({}, 100), ({"limit": 5000}, 1000)):
+        response = client.get("/admin/api/users", params=params, headers=headers)
+        assert response.status_code == 200
+        page = response.json()
+        assert [user["id"] for user in page["users"]] == ids[:size]
+        assert page["next_cursor"] == urlsafe_b64encode(ids[size - 1].encode()).decode()
+    last = client.get(
+        "/admin/api/users", params={"cursor": page["next_cursor"]}, headers=headers
+    ).json()
+    assert [user["id"] for user in last["users"]] == ids[1000:]
+    assert last["next_cursor"] is None
+
+
+@pytest.mark.parametrize(
+    ("filters", "positions"),
+    [
+        ({}, [1, 2, 5, 6, 7, 8]),
+        ({"status_filter": "active"}, [1, 5, 7]),
+        ({"status_filter": "active", "include_deleted": "true"}, [1, 3, 5, 7]),
+    ],
+)
+def test_users_list_cursor_walks_filtered_rows(setup, filters, positions) -> None:
+    client, pb = setup
+    ids = _seed_page_users(pb, 8, mixed=True)
+    headers = _admin_headers(pb)
+    url = "/admin/api/users"
+    params = {"limit": 2, **filters}
+    first = client.get(url, params=params, headers=headers)
+    assert first.status_code == 200
+    assert client.get(url, params={**params, "cursor": ""}, headers=headers).json() == first.json()
+    expected = [ids[i - 1] for i in positions]
+    page = first.json()
+    for offset in range(0, len(expected), 2):
+        assert [user["id"] for user in page["users"]] == expected[offset : offset + 2]
+        if offset + 2 < len(expected):
+            assert page["next_cursor"]
+            response = client.get(
+                url, params={**params, "cursor": page["next_cursor"]}, headers=headers
+            )
+            assert response.status_code == 200
+            page = response.json()
+        else:
+            assert page["next_cursor"] is None
+
+
+def test_users_list_cursor_at_end_returns_empty_page(setup) -> None:
+    client, pb = setup
+    [last_id] = _seed_page_users(pb, 1)
+    response = client.get(
+        "/admin/api/users",
+        params={"cursor": b64encode(last_id.encode()).decode()},
+        headers=_admin_headers(pb),
+    )
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "users": [], "next_cursor": None}
+
+
+@pytest.mark.parametrize("cursor", ["%%%invalid", "非", "bm90LWEtdXVpZA==", "/w=="])
+def test_users_list_invalid_cursor_returns_400(setup, cursor: str) -> None:
+    client, pb = setup
+    response = client.get("/admin/api/users", params={"cursor": cursor}, headers=_admin_headers(pb))
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Invalid cursor: expected a base64-encoded user UUID"
+
+
+def test_users_list_limit_must_be_positive(setup) -> None:
+    client, pb = setup
+    response = client.get("/admin/api/users", params={"limit": 0}, headers=_admin_headers(pb))
+    assert response.status_code == 422

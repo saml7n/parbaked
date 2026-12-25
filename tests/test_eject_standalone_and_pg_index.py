@@ -455,6 +455,40 @@ def test_ejected_runtime_boots_with_kernel_imports_blocked(
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
+@pytest.mark.parametrize("environment", ["production", "development", "test"])
+def test_standalone_hsts_only_in_production(project: Path, environment: str) -> None:
+    out = eject(project / "export", standalone=True)
+    runtime_check = """\
+import sys
+from fastapi.testclient import TestClient
+from main import app
+
+with TestClient(app, base_url="https://testserver") as client:
+    for path, status in [("/health", 200), ("/missing", 404)]:
+        response = client.get(path)
+        assert response.status_code == status, response.text
+        assert response.headers.get("Strict-Transport-Security") == (
+            "max-age=31536000; includeSubDomains" if sys.argv[1] == "production" else None
+        )
+"""
+    env = {
+        **os.environ,
+        "PYTHONPATH": "",
+        "DATABASE_URL": "sqlite://",
+        "JWT_SECRET": "test-secret-only-at-least-32-bytes",
+        "ADMIN_PASSWORD": "test-admin-only",
+        "ENV": environment,
+    }
+    proc = subprocess.run(
+        [sys.executable, "-c", runtime_check, environment],
+        cwd=out,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
 def test_standalone_ports_starter_reset_error_handling(project: Path) -> None:
     starter = (
         Path(__file__).resolve().parents[1] / "src/parbaked/cli/templates/starter/web/index.html"
