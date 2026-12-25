@@ -134,9 +134,21 @@ def _info(path: Path) -> BackupInfo:
     )
 
 
+def _exists(path: Path) -> bool:
+    """``Path.exists`` that treats any OSError (e.g. a too-long name) as absent."""
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
 def _looks_live(path: Path) -> bool:
-    """A DB a server has open (lock file) or with uncheckpointed sidecars."""
-    return any(path.with_name(path.name + s).exists() for s in (LOCK_SUFFIX, "-wal", "-journal"))
+    """A DB a server has open (lock file) or with uncheckpointed sidecars.
+
+    Pre-restore copies keep a WAL/journal for recovery and are never live."""
+    if path.name.startswith("pre-restore-"):
+        return False
+    return any(_exists(path.with_name(path.name + s)) for s in (LOCK_SUFFIX, "-wal", "-journal"))
 
 
 def list_backups(directory: Path) -> list[BackupInfo]:
@@ -303,7 +315,7 @@ class ServerLock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fh = self.path.open("a+")
         except OSError:
-            self.unavailable = not self.path.exists()
+            self.unavailable = not _exists(self.path)
             return False
         if not _try_lock(fh):
             fh.close()
@@ -328,7 +340,7 @@ class ServerLock:
 def server_running(db_path: Path) -> bool:
     """True when another process holds the server lock for ``db_path``."""
     path = lock_path(db_path)
-    if not path.exists():
+    if not _exists(path):
         return False
     try:
         fh = path.open("a+")

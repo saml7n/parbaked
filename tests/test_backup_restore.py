@@ -899,3 +899,19 @@ def test_orphan_move_across_filesystems_is_private(
     assert kept.read_bytes() == b"orphan wal"
     assert kept.stat().st_mode & 0o777 == 0o600
     assert not (tmp_path / "app.db-wal").exists()
+
+
+def test_list_backups_shows_pre_restore_copy_with_sidecar(tmp_path: Path) -> None:
+    (tmp_path / "pre-restore-20260101T000000Z.db").write_bytes(b"raw")
+    (tmp_path / "pre-restore-20260101T000000Z.db-wal").write_bytes(b"wal")
+    assert [b.name for b in list_backups(tmp_path)] == ["pre-restore-20260101T000000Z.db"]
+
+
+def test_server_lock_with_too_long_name_does_not_raise(tmp_path: Path) -> None:
+    limit = os.pathconf(tmp_path, "PC_NAME_MAX") if hasattr(os, "pathconf") else 255
+    db = tmp_path / ("d" * (limit - 3) + ".db")  # fits; "<name>.server.lock" doesn't
+    assert not server_running(db)
+    lock = ServerLock(db)
+    assert not lock.acquire()
+    assert lock.unavailable
+    lock.release()
