@@ -217,9 +217,7 @@ def _root_callback(
     # directly (skipping ``cli_entry``); the ``typer.BadParameter``
     # rendering is acceptable on that diagnostic-only fallback.
     if quiet and verbose:
-        raise typer.BadParameter(
-            "--quiet/-q and --verbose/-v are mutually exclusive."
-        )
+        raise typer.BadParameter("--quiet/-q and --verbose/-v are mutually exclusive.")
     if quiet:
         set_verbosity("quiet")
     elif verbose:
@@ -260,15 +258,9 @@ app.command(
     hidden=True,
     help="Deprecated alias for `parbaked push-secrets`.",
 )(secrets_alias)
-app.command(name="tunnel", help="Expose localhost via a cloudflared quick tunnel.")(
-    ops.tunnel
-)
-app.command(name="destroy", help="Permanently destroy this project's fly.io app.")(
-    ops.destroy
-)
-app.command(name="eject", help="Export parbaked data + deploy files (off-board).")(
-    eject_cmd
-)
+app.command(name="tunnel", help="Expose localhost via a cloudflared quick tunnel.")(ops.tunnel)
+app.command(name="destroy", help="Permanently destroy this project's fly.io app.")(ops.destroy)
+app.command(name="eject", help="Export parbaked data + deploy files (off-board).")(eject_cmd)
 app.command()(status)
 app.command()(doctor)
 
