@@ -151,7 +151,7 @@ def _user_set_app_url() -> bool:
     dev`` must not clobber it with its localhost-port default — the user
     might be pointing at a cloudflared tunnel, a custom hostname, etc.
     """
-    if "PARBAKED_APP_URL" in os.environ:
+    if any(key.casefold() == "parbaked_app_url" for key in os.environ):
         return True
     env_file = Path(".env")
     if env_file.exists():
@@ -167,7 +167,7 @@ def _user_set_app_url() -> bool:
                 if line.startswith("export "):
                     line = line[len("export ") :].lstrip()
                 key = line.split("=", 1)[0].strip()
-                if key == "PARBAKED_APP_URL":
+                if key.casefold() == "parbaked_app_url":
                     return True
         except OSError:
             pass
@@ -232,7 +232,7 @@ def _read_dev_port() -> int | None:
         return None
     try:
         raw = _DEV_PORT_FILE.read_text().strip()
-    except OSError:
+    except (OSError, UnicodeError):
         return None
     lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
     if not lines:
@@ -241,9 +241,12 @@ def _read_dev_port() -> int | None:
     # ``<pid>\n<port>`` is the legacy a7 format — take the second
     # line, discard the first; we don't need the pid anymore.
     port_str = lines[1] if len(lines) >= 2 else lines[0]
-    if not port_str.isdigit():
+    if not port_str.isascii() or not port_str.isdigit():
         return None
-    port = int(port_str)
+    try:
+        port = int(port_str)
+    except ValueError:
+        return None
     if not (1 <= port <= 65535):
         return None
     # Port-liveness probe: if something is listening on

@@ -166,8 +166,6 @@ def _validated_or_none(value: str) -> str | None:
     """
     from pydantic import ValidationError
 
-    if len(value) > _EMAIL_MAX_LENGTH:
-        return None
     try:
         return _get_validator().validate_python(value)
     except ValidationError:
@@ -207,7 +205,11 @@ def is_valid_email_shape(value: str) -> bool:
     deep in pydantic) is a programming error this helper does not
     paper over.
     """
-    return _validated_or_none(value) is not None and not _has_angle_bracket(value)
+    return (
+        len(value) <= _EMAIL_MAX_LENGTH
+        and not _has_angle_bracket(value)
+        and _validated_or_none(value) is not None
+    )
 
 
 def _has_angle_bracket(value: str) -> bool:
@@ -218,7 +220,7 @@ def is_display_name_form(value: str) -> bool:
     """``True`` iff pydantic accepts ``value`` but only by extracting
     an embedded addr-spec from name-addr / angle-bracket form — i.e.
     NOT a bare address (#1011)."""
-    return _validated_or_none(value) is not None and _has_angle_bracket(value)
+    return _has_angle_bracket(value) and _validated_or_none(value) is not None
 
 
 def email_shape_error_envelope(email: str) -> dict[str, Any] | None:
