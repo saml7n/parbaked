@@ -276,7 +276,7 @@ def test_unicode_body_and_html_are_seven_bit_safe(smtp: MagicMock) -> None:
     assert html_part.get_content() == f"{html}\n"
 
 
-@pytest.mark.parametrize("error", [smtplib.SMTPResponseException(421, b"Closing"), OSError()])
+@pytest.mark.parametrize("error", [smtplib.SMTPResponseException(421, b"closing"), OSError()])
 def test_failed_quit_or_close_does_not_undo_accepted_mail(
     smtp: MagicMock, caplog: pytest.LogCaptureFixture, error: OSError
 ) -> None:
@@ -288,6 +288,11 @@ def test_failed_quit_or_close_does_not_undo_accepted_mail(
     server.send_message.assert_called_once()
     server.quit.assert_called_once_with()
     server.close.assert_called_once_with()
+    assert [entry[0] for entry in server.method_calls[-3:]] == [
+        "send_message",
+        "quit",
+        "close",
+    ]
     assert "email.sent provider=smtp" in caplog.messages
     assert "email.send_failed" not in caplog.text
 

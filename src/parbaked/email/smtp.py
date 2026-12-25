@@ -77,7 +77,7 @@ class SmtpEmail:
                         raise smtplib.SMTPNotSupportedError("SMTP authentication requires TLS.")
                     server.login(self.config.smtp_user, self.config.smtp_pass)
                 server.send_message(outgoing, from_addr=from_addr, to_addrs=[to_addr])
-                with suppress(OSError):
+                with suppress(smtplib.SMTPException, OSError):
                     server.quit()
             finally:
                 with suppress(OSError):
