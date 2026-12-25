@@ -90,13 +90,11 @@ def _clean_registry() -> Iterator[None]:
 
 
 @pytest.fixture
-def patched_active(monkeypatch, engine):
+def patched_active(monkeypatch, engine, config):
     """Monkeypatch ``parbaked.runtime._get_active`` so :func:`enqueue`
     works in tests without going through the full ``create_app`` boot.
 
-    Mints a tiny stub object exposing the one attribute ``enqueue``
-    reads (``engine``) — much lighter than building a Parbaked
-    instance, and the only thing the queue surface depends on.
+    Exposes the engine and configuration without building a Parbaked instance.
     """
 
     class _Stub:
@@ -104,6 +102,7 @@ def patched_active(monkeypatch, engine):
 
     stub = _Stub()
     stub.engine = engine
+    stub.config = config
     from parbaked import runtime as _rt
 
     monkeypatch.setattr(_rt, "_active", stub)

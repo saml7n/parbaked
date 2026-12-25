@@ -15,8 +15,7 @@ What's covered here:
 - Per-row backoff modes — exponential / linear / fixed all flip the
   pickup eligibility window correctly via ``FakeClock.advance``.
 - Per-row ``timeout`` — a function that exceeds the policy ceiling is
-  killed (well, the row is marked failed; the orphan thread is
-  documented in :meth:`JobWorker._run_with_timeout`).
+  terminated and the row is marked failed.
 - Idempotency keys — dedupe against pending/running/done, fresh row
   for failed/cancelled, no false dedupe across function refs.
 - The **snapshot semantic** — the load-bearing test the spec calls
@@ -27,21 +26,27 @@ Test-suite contract — every time-based behaviour is exercised through
 the ``FakeClock`` so the suite stays sub-second. One narrowly-scoped
 timeout test uses a real ``time.sleep(0.5)`` against a 0.1s ceiling;
 that's the one place real wall-clock can't be avoided (we're testing
-the thread-join-with-timeout behaviour, which the FakeClock can't
+the process-join-with-timeout behaviour, which the FakeClock can't
 substitute for).
 """
 
 from __future__ import annotations
 
+import sqlite3
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from threading import Barrier
 
 import pytest
+from pydantic import ValidationError
 from sqlmodel import Session, SQLModel, create_engine, select
 from sqlmodel.pool import StaticPool
 
 from parbaked import queue as pq
+from parbaked.config import ParbakedConfig
 from parbaked.queue import JobPolicy, JobRecord, JobWorker, _record_to_dict
 
 # --------------------------------------------------------------- fixtures
@@ -88,7 +93,7 @@ def _clean_registry() -> Iterator[None]:
 
 
 @pytest.fixture
-def patched_active(monkeypatch, engine):
+def patched_active(monkeypatch, engine, config):
     """Stub ``runtime._get_active`` so :func:`enqueue` works in tests."""
 
     class _Stub:
@@ -96,6 +101,7 @@ def patched_active(monkeypatch, engine):
 
     stub = _Stub()
     stub.engine = engine
+    stub.config = config
     from parbaked import runtime as _rt
 
     monkeypatch.setattr(_rt, "_active", stub)
@@ -514,11 +520,62 @@ def test_exponential_backoff_still_works_by_default(
 # --------------------------------------------------------------- timeout
 
 
+def _sleep_before_side_effect(started: str, completed: str) -> None:
+    Path(started).touch()
+    time.sleep(3)
+    Path(completed).touch()
+
+
+def _fail_once(attempt_marker: str) -> None:
+    marker = Path(attempt_marker)
+    if not marker.exists():
+        marker.touch()
+        raise ValueError("retry me")
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+def test_timeout_kills_spawned_job_before_late_side_effect(
+    patched_active, engine, tmp_path
+) -> None:
+    fn = pq.register(timeout=2, max_attempts=3)(_sleep_before_side_effect)
+    started, completed = tmp_path / "started", tmp_path / "completed"
+    job = pq.enqueue(fn, started=str(started), completed=str(completed))
+    worker = JobWorker(engine, clock=FakeClock())
+    assert worker._tick()
+    assert started.exists()
+    with Session(engine) as session:
+        row = session.get(JobRecord, job.id)
+        assert (row.status, row.attempts) == ("failed", 1)
+        assert "timed out" in row.last_error
+    assert not worker._tick()
+    time.sleep(3)
+    assert not completed.exists()
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+def test_timeout_bearing_job_retries_child_exception(patched_active, engine, tmp_path) -> None:
+    fn = pq.register(timeout=10, max_attempts=2)(_fail_once)
+    job = pq.enqueue(fn, attempt_marker=str(tmp_path / "attempt"))
+    clock = FakeClock()
+    worker = JobWorker(engine, clock=clock)
+    assert worker._tick()
+    with Session(engine) as session:
+        row = session.get(JobRecord, job.id)
+        assert (row.status, row.attempts) == ("pending", 1)
+        assert row.last_error == "ValueError('retry me')"
+    assert not worker._tick()
+    clock.advance(2)
+    assert worker._tick()
+    with Session(engine) as session:
+        assert session.get(JobRecord, job.id).status == "done"
+
+
 def test_timeout_marks_row_failed_with_timeout_error(
-    patched_active, engine,
+    patched_active,
+    engine,
 ) -> None:
     """``@register(timeout=0.1)`` + a function that sleeps 0.5s → the
-    worker's thread-join-with-timeout fires, ``last_error`` mentions
+    worker's process-join-with-timeout fires, ``last_error`` mentions
     "timed out", row goes to ``failed`` after the budget is exhausted.
 
     Uses a real ``time.sleep`` rather than the FakeClock because the
@@ -529,7 +586,7 @@ def test_timeout_marks_row_failed_with_timeout_error(
     """
 
     # ``timeout`` is documented as ``int | None`` but the worker
-    # passes the value directly to ``Thread.join(timeout=...)`` which
+    # passes the value directly to ``Process.join(timeout=...)`` which
     # accepts floats. We construct via JobPolicy.from_json so the
     # round-trip lets a sub-second float through; the public
     # @register API would reject the float at type-check time but the
@@ -1172,7 +1229,7 @@ def test_enqueue_empty_string_and_real_key_are_independent(
 
 
 @pytest.fixture
-def file_engine(tmp_path) -> Iterator:
+def file_engine(tmp_path, request) -> Iterator:
     """File-backed SQLite engine with migration ``_009`` applied — for
     concurrency tests that need real cross-thread connections.
 
@@ -1191,7 +1248,7 @@ def file_engine(tmp_path) -> Iterator:
     db_path = tmp_path / "queue_dedupe_race.db"
     eng = create_engine(
         f"sqlite:///{db_path}",
-        connect_args={"check_same_thread": False},
+        connect_args={"check_same_thread": False, **getattr(request, "param", {})},
     )
     SQLModel.metadata.create_all(eng)
     # Apply migration _009 — partial UNIQUE index on
@@ -1203,7 +1260,7 @@ def file_engine(tmp_path) -> Iterator:
 
 
 @pytest.fixture
-def patched_active_file(monkeypatch, file_engine):
+def patched_active_file(monkeypatch, file_engine, config):
     """Same as ``patched_active`` but pointed at the file-backed engine
     so concurrent threads share one DB across real connections."""
 
@@ -1212,10 +1269,89 @@ def patched_active_file(monkeypatch, file_engine):
 
     stub = _Stub()
     stub.engine = file_engine
+    stub.config = config
     from parbaked import runtime as _rt
 
     monkeypatch.setattr(_rt, "_active", stub)
     return stub
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+def test_enqueue_cap_counts_only_pending_and_preserves_deduplication(
+    monkeypatch, patched_active_file, file_engine
+) -> None:
+    monkeypatch.setenv("PARBAKED_QUEUE_MAX_PENDING", "1")
+    patched_active_file.config = ParbakedConfig()
+
+    @pq.register
+    def fn() -> None:
+        pass
+
+    first = pq.enqueue(fn, idempotency_key="first")
+    assert pq.enqueue(fn, idempotency_key="first").id == first.id
+    with pytest.raises(pq.QueueFullError, match=r"1 pending jobs \(limit: 1\)"):
+        pq.enqueue(fn)
+    assert JobWorker(file_engine, clock=FakeClock())._tick()
+    second = pq.enqueue(fn)
+    assert second.id != first.id
+    assert pq.enqueue(fn, idempotency_key="first").id == first.id
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+@pytest.mark.parametrize(
+    "file_engine",
+    [
+        pytest.param({}, id="legacy-sqlite"),
+        pytest.param(
+            {"autocommit": False},
+            id="pep249-sqlite",
+            marks=pytest.mark.skipif(
+                not hasattr(sqlite3, "LEGACY_TRANSACTION_CONTROL"),
+                reason="sqlite3 autocommit requires Python 3.12",
+            ),
+        ),
+    ],
+    indirect=True,
+)
+def test_enqueue_cap_is_atomic_with_concurrent_producers(monkeypatch, patched_active_file) -> None:
+    monkeypatch.setenv("PARBAKED_QUEUE_MAX_PENDING", "1")
+    patched_active_file.config = ParbakedConfig()
+    barrier = Barrier(2)
+
+    @pq.register
+    def fn() -> None:
+        pass
+
+    def enqueue(key: str) -> bool:
+        barrier.wait(timeout=5)
+        try:
+            pq.enqueue(fn, idempotency_key=key)
+        except pq.QueueFullError:
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        assert sorted(executor.map(enqueue, ("first", "second"))) == [False, True]
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+def test_queue_max_pending_zero_disables_cap(monkeypatch, patched_active) -> None:
+    monkeypatch.setenv("PARBAKED_QUEUE_MAX_PENDING", "0")
+    patched_active.config = ParbakedConfig()
+
+    @pq.register
+    def fn() -> None:
+        pass
+
+    assert pq.enqueue(fn).id != pq.enqueue(fn).id
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+def test_queue_max_pending_defaults_and_validation(monkeypatch) -> None:
+    assert ParbakedConfig().queue_max_pending == 1000
+    monkeypatch.setenv("PARBAKED_QUEUE_MAX_PENDING", "-1")
+    with pytest.raises(ValidationError, match="queue_max_pending"):
+        ParbakedConfig()
 
 
 def test_concurrent_enqueue_with_same_idempotency_key_writes_one_row(
@@ -1238,6 +1374,8 @@ def test_concurrent_enqueue_with_same_idempotency_key_writes_one_row(
     cover).
     """
     import threading as _threading
+
+    patched_active_file.config.queue_max_pending = 0
 
     @pq.register
     def fn(x: int) -> None:

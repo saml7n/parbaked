@@ -263,6 +263,12 @@ def _set_version(session: Session, version: int) -> None:
     session.commit()
 
 
+def _begin_sqlite_ddl(conn: Connection) -> None:
+    """Open the DBAPI transaction SQLite's legacy mode skips before DDL."""
+    if conn.dialect.name == "sqlite" and not conn.connection.driver_connection.in_transaction:
+        conn.exec_driver_sql("BEGIN")
+
+
 def _users_table_exists(engine: Engine) -> bool:
     """Tells "fresh DB" from "existing v0.7/v0.8 DB" so we can pick the
     right starting version for the migration loop."""
@@ -411,6 +417,7 @@ def apply_migrations(engine: Engine) -> MigrationResult:
             # New transaction per migration so a failure halfway down the
             # list still records what completed.
             with engine.begin() as conn:
+                _begin_sqlite_ddl(conn)
                 migration(conn)
             _set_version(session, idx + 1)
 
@@ -452,6 +459,7 @@ def _run_fresh_db_post_create_steps(engine: Engine) -> None:
     from parbaked.migrations._009_jobs_idem_unique import up as _009
 
     with engine.begin() as conn:
+        _begin_sqlite_ddl(conn)
         _003(conn)
         _009(conn)
 

@@ -230,7 +230,7 @@ The four knobs:
 - **`max_attempts: int = 3`** — total attempts including the first. The row flips to `failed` once attempts hits this value.
 - **`backoff: "exponential" | "linear" | "fixed" = "exponential"`** — retry schedule. See "When to use each backoff" below.
 - **`backoff_base: int = 2`** — base/multiplier/interval depending on the mode.
-- **`timeout: int | None = None`** — wall-clock ceiling per attempt. The worker runs the function on a side thread and marks the row failed if the thread doesn't exit in time. **Caveat:** Python can't actually kill a worker thread from outside, so the function body may continue running after the row is marked failed. For an a5 foundation this is the right trade-off; if you need a hard kill, eject to RQ / Dramatiq.
+- **`timeout: int | None = None`** — wall-clock ceiling per attempt. The worker stops the job process and marks the row failed without automatically retrying it. Completed side effects are not undone. Use importable functions for portability: platforms without fork fall back to a thread that can keep running after timeout if the function cannot be imported by a spawned process.
 
 When to use each backoff mode:
 
@@ -270,7 +270,7 @@ Constraints (deliberate, not bugs):
 - **kwargs must be JSON-encodable.** Passing a `User` row, a `datetime`, or a custom class raises `TypeError` at the `enqueue` call site (not later in the worker). Re-fetch the row inside the function from the user id you passed.
 - **One in-process worker.** parbaked is single-instance — see "Single-instance contract" above. Horizontal scale is not a goal; eject if you need it.
 - **Policy is snapshotted, not live.** Re-decorating `@register` after enqueue doesn't re-tune in-flight rows. See "Snapshot semantic" above.
-- **Timeouts don't kill the thread.** A `timeout=N` policy marks the row failed after N seconds, but Python can't kill the side thread — it may continue running. The orderly fix is cooperative cancellation inside the function body.
+- **Enqueue can hit the pending limit.** Catch `parbaked.queue.QueueFullError` if callers need to handle back-pressure. `PARBAKED_QUEUE_MAX_PENDING` defaults to 1000; set it to 0 to disable the limit. Idempotent enqueues that return an existing job are allowed even at the limit.
 
 If you need cron-style scheduling, priority queues, job dependencies, or fan-out across multiple machines, eject and adopt RQ / Celery / Dramatiq. parbaked won't grow those features; the upgrade path is real and supported.
 

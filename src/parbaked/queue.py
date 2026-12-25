@@ -81,12 +81,8 @@ The four knobs:
 - ``backoff: Literal["exponential","linear","fixed"] = "exponential"``.
 - ``backoff_base: int = 2`` — base for exponential, multiplier for
   linear, fixed-interval for fixed.
-- ``timeout: int | None = None`` — kill-after seconds. Implemented via
-  ``threading.Thread.join(timeout=...)``; the row is marked ``failed``
-  if the thread is still alive after the join. **Caveat:** Python
-  can't actually kill a worker thread from outside, so the function
-  body may continue running after the row is marked failed. For a5's
-  foundation this is the right trade-off — see :meth:`JobWorker._run_with_timeout`.
+- ``timeout: int | None = None`` — wall-clock ceiling. The worker
+  terminates the job process when time expires and marks the row failed.
 
 Policy is **snapshotted at enqueue time** into
 ``JobRecord.policy_json``. Changing ``@register(max_attempts=...)``
@@ -147,17 +143,20 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import multiprocessing
 import os
+import pickle
 import sys
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from multiprocessing.connection import Connection
 from typing import Any, Literal, Protocol
 
 from pydantic import ValidationError as _PydValidationError
-from sqlalchemy import text
+from sqlalchemy import func, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.exc import InvalidRequestError as _InvalidRequestError
@@ -169,6 +168,7 @@ from sqlmodel import Field, Session, SQLModel, select
 # Imported under the historical name so the queue's call sites and
 # any pinned tests keep resolving unchanged.
 from parbaked._time import as_utc as _as_utc
+from parbaked.exceptions import QueueFullError as QueueFullError
 
 # Family of exceptions that fire when SQLAlchemy materialises a
 # ``_parbaked_jobs`` row whose on-disk data was corrupted off the normal
@@ -241,19 +241,9 @@ class JobPolicy:
     #: ``JobWorker.BACKOFF_BASE``.
     backoff_base: int = 2
 
-    #: Per-attempt wall-clock ceiling, or ``None`` for unbounded. When
-    #: set the worker runs the function on a side thread with
-    #: ``Thread.join(timeout=...)`` and marks the row failed if the
-    #: thread doesn't exit in time. Python can't actually kill the
-    #: thread — the function may continue running after the row is
-    #: failed — which is documented in :meth:`JobWorker._run_with_timeout`.
-    #:
-    #: **Timeout is non-retryable** (#474). When the join times out, the
-    #: row goes straight to ``status='failed'`` regardless of any
-    #: remaining ``max_attempts`` budget. Retrying a timeout while the
-    #: original thread is still alive would stack zombie threads on
-    #: shared state — see :meth:`JobWorker._run_with_timeout` and
-    #: :meth:`JobWorker._record_failure` for the asymmetry rationale.
+    #: Per-attempt wall-clock ceiling, or ``None`` to run inline.
+    #: A timed-out process is terminated and the row goes straight to
+    #: ``failed`` regardless of the remaining retry budget (#474).
     timeout: int | None = None
 
     def __post_init__(self) -> None:
@@ -429,7 +419,7 @@ class JobPolicy:
         timeout = data.get("timeout")
         # Type hint is ``int | None`` but JSON has no int/float
         # distinction once you round-trip through a hand-edited row, and
-        # ``Thread.join(timeout=...)`` accepts float natively. Tolerate
+        # ``Process.join(timeout=...)`` accepts float natively. Tolerate
         # either at the JSON boundary; the @register signature still
         # type-checks as int for callers. ``bool`` is rejected for the
         # same reason as the other numeric fields (#475 (4)).
@@ -893,14 +883,11 @@ def register(
     in ``pending`` forever because its ``max_attempts=0`` policy made
     every pickup ineligible.
 
-    Note (#563): Python threads cannot be killed mid-execution. When a
-    job exceeds ``timeout=N``, parbaked marks the job row as ``failed``
-    and returns control to the worker so the next pickup can start, but
-    the underlying function continues running until it returns. Side
-    effects (DB writes, network calls, file writes) may still occur
-    after the failure mark — design your jobs to be re-entrant and
-    idempotent. See :meth:`JobWorker._run_with_timeout` for the
-    implementation detail behind this asymmetry.
+    Timeout-bearing jobs run in a separate process. Timing out does
+    not undo side effects the job already completed, so a timeout is
+    not retried automatically. Use importable functions for portability;
+    on platforms without fork, unimportable functions fall back to a
+    thread that cannot be stopped.
     """
     policy = JobPolicy(
         max_attempts=max_attempts,
@@ -963,35 +950,26 @@ _IDEMPOTENT_STATUSES = frozenset({"pending", "running", "done"})
 
 
 class _JobTimeoutError(Exception):
-    """Raised by :meth:`JobWorker._run_with_timeout` when the join times out.
-
-    Private to the queue module — the timeout-vs-exception asymmetry
-    (#474) is an implementation detail consumers shouldn't reach for.
-    The distinguished type carries the timeout value and the function's
-    dotted path so :meth:`JobWorker._record_failure` can format a clear
-    ``last_error`` and recognise the timeout case to skip the retry
-    budget.
-
-    **Why timeouts are non-retryable** (the rationale this exception
-    encodes): Python can't actually kill the runner thread from
-    outside. The previous a5 behaviour — increment ``attempts`` and put
-    the row back to ``pending`` — meant the next pickup would start a
-    SECOND runner thread of the same function while the original
-    zombie was still alive, leading to concurrent runs of code the
-    consumer reasonably assumed the queue serialised. Tester caught
-    this in #473 review. The fix: timeouts flip straight to ``failed``;
-    the per-row retry budget is reserved for *raised* exceptions, which
-    the worker actually does have control over.
-    """
+    """Distinguish non-retryable timeouts from raised job exceptions."""
 
     def __init__(self, function_ref: str, timeout: float) -> None:
-        self.function_ref = function_ref
-        self.timeout = timeout
-        super().__init__(
-            f"{function_ref!r} timed out after {timeout}s (non-retryable — "
-            "Python can't kill the runner thread, retrying would stack "
-            "zombie threads; see queue.JobPolicy.timeout docstring)"
-        )
+        super().__init__(f"{function_ref!r} timed out after {timeout}s (non-retryable)")
+
+
+class _JobProcessError(Exception):
+    def __repr__(self) -> str:
+        return str(self)
+
+
+def _run_job_process(fn: Callable[..., Any], kwargs: dict[str, Any], sender: Connection) -> None:
+    with sender:
+        try:
+            fn(**kwargs)
+        except BaseException as exc:  # noqa: BLE001 — report consumer failures to the worker
+            # Keep the payload within pipe capacity while the parent joins.
+            sender.send_bytes(b"!" + repr(exc)[:500].encode("utf-8", errors="replace"))
+        else:
+            sender.send_bytes(b"")
 
 
 def enqueue(
@@ -1075,6 +1053,10 @@ def enqueue(
     matters mostly under the in-process concurrent-enqueue case (two
     threads), but the constraint also covers any future multi-writer
     scenario without us re-thinking the contract.
+
+    If a new job would exceed the configured pending limit, raise
+    :class:`QueueFullError`. Idempotency hits do not consume capacity,
+    and a limit of zero disables the check.
 
     The function's policy (set by ``@register(max_attempts=...,
     backoff=...)``) is snapshotted into ``JobRecord.policy_json`` at
@@ -1197,7 +1179,12 @@ def enqueue(
         idempotency_key = None
 
     pb = _get_active()
+    max_pending = pb.config.queue_max_pending
     with Session(pb.engine) as session:
+        if max_pending and pb.engine.dialect.name == "sqlite":
+            # Acquire SQLite's write lock before reading, even when the driver
+            # already opened a deferred transaction.
+            session.connection().exec_driver_sql("UPDATE _parbaked_jobs SET id = id WHERE 0")
         # Idempotency dedupe — look up before inserting. The lookup
         # window is "pending OR running OR done"; failed/cancelled rows
         # are deliberately excluded so an operator can re-enqueue under
@@ -1216,6 +1203,13 @@ def enqueue(
                     existing.status,
                 )
                 return existing
+
+        if max_pending:
+            pending = session.exec(
+                select(func.count()).select_from(JobRecord).where(JobRecord.status == "pending")
+            ).one()
+            if pending >= max_pending:
+                raise QueueFullError(f"Queue has {pending} pending jobs (limit: {max_pending})")
 
         job = JobRecord(
             function_ref=path,
@@ -1913,12 +1907,8 @@ class JobWorker:
 
         Per-row policy (#447 / a5) — the worker reads the snapshotted
         :class:`JobPolicy` from ``row.policy_json``. When
-        ``policy.timeout`` is non-None, the function is run on a side
-        thread with :meth:`Thread.join(timeout=...)`; a thread still
-        alive after the join is treated as a regular failure with
-        ``last_error = "timed out after Ns"``. Python can't actually
-        kill the side thread — see :meth:`_run_with_timeout` for the
-        documented caveat.
+        ``policy.timeout`` is non-None, the job has a wall-clock ceiling
+        and a timeout is recorded as a non-retryable failure.
         """
         with Session(self.engine) as session:
             row = session.get(JobRecord, job_id)
@@ -1974,12 +1964,8 @@ class JobWorker:
         # session below.
         #
         # Timeouts (#474) raise :class:`_JobTimeoutError`, which
-        # :meth:`_record_failure` recognises as non-retryable. All
-        # other exceptions go through the normal "increment attempts,
-        # check the retry budget" path. The asymmetry exists because
-        # Python can't actually kill the runner thread — retrying a
-        # timeout while the zombie thread is still alive would stack
-        # concurrent runs.
+        # :meth:`_record_failure` recognises as non-retryable. Other
+        # exceptions consume the normal retry budget.
         try:
             if policy.timeout is not None:
                 self._run_with_timeout(fn, kwargs, policy.timeout, function_ref)
@@ -1997,86 +1983,72 @@ class JobWorker:
         timeout: float,
         function_ref: str,
     ) -> None:
-        """Run ``fn(**kwargs)`` with a wall-clock ceiling of ``timeout`` seconds.
+        """Stop timed-out children before returning to the poll loop."""
+        method = "spawn"
+        module = getattr(fn, "__module__", "")
+        try:
+            pickle.dumps(fn)
+        except (pickle.PicklingError, AttributeError, TypeError):
+            method = "fork"
+        if module == _AUTOLOADED_HOOKS_MODULE or module.startswith("parbaked_routes_"):
+            # These modules are loaded by the kernel, not importable by spawn.
+            method = "fork"
+        if method not in multiprocessing.get_all_start_methods():
+            logger.warning("Cannot isolate job %r in a process; using a thread", function_ref)
+            self._run_with_thread_timeout(fn, kwargs, timeout, function_ref)
+            return
 
-        Implemented as ``threading.Thread.join(timeout=...)``. When the
-        join returns with the thread still alive, we raise
-        :class:`_JobTimeoutError` — a distinguished exception type that
-        :meth:`_record_failure` treats specially (#474): timeouts are
-        non-retryable and flip the row straight to ``failed`` even when
-        ``attempts < policy.max_attempts``. Exceptions the function
-        body raised are re-raised as-is so :meth:`_record_failure`'s
-        normal retry-on-exception path handles them.
+        ctx = multiprocessing.get_context(method)
+        receiver, sender = ctx.Pipe(duplex=False)
+        with receiver, sender:
+            proc = ctx.Process(target=_run_job_process, args=(fn, kwargs, sender))
+            try:
+                proc.start()
+                sender.close()
+                proc.join(timeout)
+                if proc.is_alive():
+                    raise _JobTimeoutError(function_ref, timeout)
+                if proc.exitcode != 0:
+                    raise _JobProcessError(f"Job process exited with status {proc.exitcode}")
+                try:
+                    result = receiver.recv_bytes() if receiver.poll() else None
+                except EOFError:
+                    result = None
+                if result is None:
+                    raise _JobProcessError("Job process exited without reporting a result")
+                if result:
+                    raise _JobProcessError(result[1:].decode("utf-8"))
+            finally:
+                if proc.pid is not None and proc.is_alive():
+                    proc.terminate()
+                    proc.join(0.1)
+                    if proc.is_alive():
+                        proc.kill()
+                        proc.join()
+                proc.close()
 
-        **The timeout-vs-exception asymmetry** (#474). Pre-fix, both
-        outcomes went through the same path: increment ``attempts``,
-        flip back to ``pending`` until the budget was exhausted.
-        Tester review on #473 caught the race that produced:
+    def _run_with_thread_timeout(
+        self,
+        fn: Callable[..., Any],
+        kwargs: dict[str, Any],
+        timeout: float,
+        function_ref: str,
+    ) -> None:
+        result: list[Exception] = []
 
-        - ``t=0`` — claim row, start runner thread, join(N)
-        - ``t=N`` — join times out, row → pending, attempts=1
-        - ``t=N+backoff`` — re-claim row, start a SECOND runner thread
-          of the SAME function — while the original zombie thread is
-          still alive
-
-        The original thread is still mutating shared state (HTTP
-        sessions, DB rows, in-memory caches), the second thread is
-        doing the same work concurrently, and the operator's mental
-        model ("the queue serialises this function") is silently
-        broken. The fix is the asymmetry encoded here: timeouts flip
-        directly to ``failed``; retries are reserved for *raised*
-        exceptions, which the worker actually does have control over.
-        The PM escalated this from "post-release polish" to a
-        correctness fix.
-
-        **Caveat — Python cannot kill a thread from outside.** Even
-        with the non-retryable fix, if the consumer's function is
-        wedged in a CPU loop or a blocking syscall, the runner thread
-        will continue running in the background after we mark the row
-        failed. The worker returns to the poll loop and picks up the
-        next row, but the wedged thread is still consuming resources.
-        The orderly fix is for the consumer's function to respect
-        cooperative cancellation — for example, by passing a
-        ``threading.Event`` it polls, or by using a request library
-        with its own timeout. The durable queue's "kill after N
-        seconds" knob is a backstop on the row state, not a guarantee
-        on the function body.
-
-        For an a5 foundation this is the right trade-off — the
-        alternative is :mod:`multiprocessing`, which introduces a
-        pool-fork interaction with the SQLite engine that's worse than
-        the orphan-thread risk. If a consumer needs hard kill, they
-        eject and pick a worker that ships with one (RQ, Dramatiq).
-
-        ``threading.Thread`` is daemonised so the orphan thread doesn't
-        block process shutdown — same discipline the worker thread
-        itself follows.
-        """
-        result: dict[str, BaseException | None] = {"exc": None}
-
-        def _runner() -> None:
+        def run() -> None:
             try:
                 fn(**kwargs)
-            except BaseException as exc:  # noqa: BLE001 — capture for parent
-                result["exc"] = exc
+            except Exception as exc:  # noqa: BLE001 — report consumer failures to the worker
+                result.append(exc)
 
-        thread = threading.Thread(
-            target=_runner,
-            name=f"parbaked-job-runner-{getattr(fn, '__name__', 'fn')}",
-            daemon=True,
-        )
+        thread = threading.Thread(target=run, daemon=True)
         thread.start()
-        thread.join(timeout=timeout)
+        thread.join(timeout)
         if thread.is_alive():
-            # Distinguished exception type so :meth:`_record_failure`
-            # can recognise the timeout case and skip the retry
-            # budget — see :class:`_JobTimeoutError` for the rationale.
             raise _JobTimeoutError(function_ref, timeout)
-        # Re-raise any exception the function body raised so the
-        # surrounding ``_execute`` records it as a normal (retryable)
-        # failure with the right ``last_error``.
-        if result["exc"] is not None:
-            raise result["exc"]
+        if result:
+            raise result[0]
 
     def _record_success(self, job_id: int) -> None:
         with Session(self.engine) as session:
@@ -2130,12 +2102,8 @@ class JobWorker:
             row.attempts = row.attempts + 1
             row.last_error = repr(exc)[:500]
             if is_timeout or row.attempts >= policy.max_attempts:
-                # Timeout (#474): flip straight to failed regardless of
-                # the retry budget. The runner thread is still alive
-                # (Python can't kill it); retrying would stack
-                # concurrent zombie threads on shared state.
-                # Exhausted budget (the original path): same terminal
-                # state, different reason — recorded in ``last_error``.
+                # Timeout (#474) and exhausted retries both end the job;
+                # last_error distinguishes the reasons.
                 row.status = "failed"
                 row.completed_at = self.clock.now()
             else:

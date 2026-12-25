@@ -760,6 +760,11 @@ class ParbakedConfig(BaseSettings):
         ),
     )
 
+    # ---- Durable queue --------------------------------------------------
+    queue_max_pending: int = Field(
+        default=1000, ge=0, description="0 disables the pending job cap."
+    )
+
     # ---- Rate limiting --------------------------------------------------
     ratelimit_signup: str = Field(default="5/minute", description="Per-IP limit on /auth/signup")
     ratelimit_login: str = Field(default="10/minute", description="Per-IP limit on /auth/login")
