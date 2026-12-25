@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -49,8 +50,11 @@ def test_clear_parbaked_env_is_case_insensitive_and_preserves_unrelated(
     assert os.environ["PYTHONIOENCODING"] == "utf-8"
 
 
-def test_parbaked_config_defaults_to_development_under_adversarial_outer_env() -> None:
+def test_parbaked_config_defaults_to_development_under_adversarial_outer_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Even when pytest starts with PARBAKED_ENV=production, default config stays development."""
+    monkeypatch.chdir(tmp_path)
     cfg = ParbakedConfig()
     assert cfg.env == "development"
     assert cfg.resend_key == ""
