@@ -104,7 +104,7 @@ def resolve_authenticated_user(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail=f"Insufficient API key scope (missing: {', '.join(missing)})",
                 )
-        touch_api_key_last_used(session, api_key)
+        touch_api_key_last_used(session, api_key, user=user)
         return user
 
     assert jwt_token is not None

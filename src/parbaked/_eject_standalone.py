@@ -21,7 +21,7 @@ _DEPENDENCIES = (
     "python-multipart>=0.0.37",
     "email-validator>=2.1",
 )
-_HELPERS = {"BackgroundTasks", "current_user", "ratelimit", "require_admin"}
+_HELPERS = {"BackgroundTasks", "current_user", "ratelimit", "require_admin", "require_scopes"}
 _DOCKERFILE = """\
 FROM python:3.12-slim
 WORKDIR /app

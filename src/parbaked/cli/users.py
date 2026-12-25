@@ -571,6 +571,7 @@ def revoke_sessions(
         session = next(sessions)
         user = _find_user(session, email, as_json=as_json)
         revoke_user_sessions(user)
+        revoke_all_user_api_keys(session, user.id, now=user.revoked_at, commit=False)
         session.commit()
     if as_json:
         print(_json.dumps({"ok": True, "email": email.lower()}))

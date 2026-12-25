@@ -1635,9 +1635,9 @@ def complete_email_change(
     user.revoked_at = datetime.now(UTC)
     from parbaked.operations.api_keys import revoke_all_user_api_keys
 
-    revoke_all_user_api_keys(session, user.id, now=user.revoked_at, commit=False)
     session.add(user)
     try:
+        revoke_all_user_api_keys(session, user.id, now=user.revoked_at, commit=False)
         session.commit()
     except IntegrityError:
         # TOCTOU: another user grabbed the destination email between

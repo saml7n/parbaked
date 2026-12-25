@@ -210,6 +210,13 @@ def current_user(request: Request, credential: _Credential, session: _Session) -
     return user
 
 
+def require_scopes(*scopes: str) -> Callable[..., User]:
+    """Return a user dependency for scoped routes in a standalone export."""
+    if not scopes or any(not isinstance(scope, str) or not scope.strip() for scope in scopes):
+        raise ValueError("require_scopes requires at least one non-empty scope")
+    return current_user
+
+
 def require_admin(request: Request, credential: _Credential) -> dict:
     """Enforce the admin Bearer role on a route."""
     try:

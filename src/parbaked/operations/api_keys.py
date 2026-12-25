@@ -141,6 +141,20 @@ def api_key_view_dict(api_key: ApiKey, *, raw_key: str | None = None) -> dict:
     return payload
 
 
+def _is_key_effective(
+    api_key: ApiKey,
+    *,
+    now: datetime,
+    user_revoked_at: datetime | None,
+) -> bool:
+    """Return True if ``api_key`` is active and not superseded by ``user.revoked_at``."""
+    if not is_api_key_active(api_key, now=now):
+        return False
+    return not (
+        user_revoked_at is not None and as_utc(api_key.created_at) <= as_utc(user_revoked_at)
+    )
+
+
 def create_api_key(
     session: Session,
     user: User,
@@ -179,7 +193,9 @@ def create_api_key(
     existing = session.exec(
         select(ApiKey).where(ApiKey.user_id == user.id, col(ApiKey.revoked_at).is_(None))
     ).all()
-    active_count = sum(1 for row in existing if is_api_key_active(row, now=now))
+    active_count = sum(
+        1 for row in existing if _is_key_effective(row, now=now, user_revoked_at=user.revoked_at)
+    )
     if active_count >= config.api_keys_max_per_user:
         raise ApiKeyLimitExceededError(
             f"Maximum of {config.api_keys_max_per_user} active API keys per user reached."
@@ -217,7 +233,11 @@ def create_api_key(
     post_rows = session.exec(
         select(ApiKey).where(ApiKey.user_id == user.id, col(ApiKey.revoked_at).is_(None))
     ).all()
-    post_active_count = sum(1 for row in post_rows if is_api_key_active(row, now=now))
+    post_active_count = sum(
+        1
+        for row in post_rows
+        if _is_key_effective(row, now=now, user_revoked_at=fresh_user.revoked_at)
+    )
     if post_active_count > config.api_keys_max_per_user:
         session.rollback()
         raise ApiKeyLimitExceededError(
@@ -278,7 +298,11 @@ def revoke_api_key(
     if api_key.revoked_at is not None:
         return api_key, False
 
-    api_key.revoked_at = datetime.now(UTC).replace(microsecond=0)
+    revoked_ts = datetime.now(UTC)
+    created_utc = as_utc(api_key.created_at)
+    if revoked_ts < created_utc:
+        revoked_ts = created_utc
+    api_key.revoked_at = revoked_ts
     session.add(api_key)
     session.commit()
     session.refresh(api_key)
@@ -353,9 +377,13 @@ def touch_api_key_last_used(
     api_key: ApiKey,
     *,
     now: datetime | None = None,
+    user: User | None = None,
 ) -> None:
     """Stamp ``last_used_at`` (throttled to once per minute) after authorization succeeds."""
-    current = (now or datetime.now(UTC)).replace(microsecond=0)
+    current = now or datetime.now(UTC)
+    created_utc = as_utc(api_key.created_at)
+    if current < created_utc:
+        current = created_utc
     should_touch = (
         api_key.last_used_at is None
         or (current - as_utc(api_key.last_used_at)).total_seconds() >= _LAST_USED_THROTTLE_SECONDS
@@ -365,6 +393,8 @@ def touch_api_key_last_used(
         session.add(api_key)
         session.commit()
         session.refresh(api_key)
+        if user is not None:
+            session.refresh(user)
 
 
 def authenticate_api_key(
@@ -402,6 +432,6 @@ def authenticate_api_key(
         return None
 
     if touch_last_used and user.status == UserStatus.active:
-        touch_api_key_last_used(session, api_key, now=now)
+        touch_api_key_last_used(session, api_key, now=now, user=user)
 
     return api_key, user

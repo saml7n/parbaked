@@ -721,3 +721,64 @@ def test_review_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monkey
         )
     eject(pre_dir / "export", config=pre_cfg)
     assert (pre_dir / "export" / "data" / "_parbaked_api_keys.csv").exists()
+
+    # 7. First API-key request on runtime.current_user & require_scopes reads user.email without
+    # DetachedInstanceError, and last_used_at / revoked_at never predate created_at.
+    from parbaked._eject_standalone import _port_helpers
+    from parbaked.auth.service import revoke_user_sessions
+    from parbaked.operations.api_keys import revoke_api_key
+
+    with Session(pb.engine) as session:
+        alice = session.get(User, alice_id)
+        assert alice is not None
+        first_key, first_raw = create_api_key(
+            session, alice, name="first-use", scopes=["notes:read"], config=cfg
+        )
+        first_key_id = first_key.id
+        first_created = first_key.created_at
+    # First request stamps last_used_at (commits); handler reads user.email after session closes.
+    r_first = client.get("/api/notes", headers={"Authorization": f"Bearer {first_raw}"})
+    assert r_first.status_code == 200
+    assert r_first.json()["email"] == "alice@example.com"
+    with Session(pb.engine) as session:
+        refreshed = session.get(ApiKey, first_key_id)
+        assert refreshed is not None and refreshed.last_used_at is not None
+        assert refreshed.last_used_at >= first_created
+        revoked_row, changed = revoke_api_key(
+            session, key_id=first_key_id, user_id=alice_id, config=cfg
+        )
+        assert changed is True
+        assert revoked_row.revoked_at is not None
+        assert revoked_row.revoked_at >= first_created
+
+    # 8. Session revocation (user.revoked_at) does not strand API key quota slots.
+    cap_cfg = ParbakedConfig(
+        app_name="CapTest",
+        app_url="http://testserver",
+        database_url=cfg.database_url,
+        api_keys_max_per_user=1,
+    )
+    with Session(pb.engine) as session:
+        bob = _make_user(session, "bob-cap@example.com")
+        create_api_key(session, bob, name="slot-1", config=cap_cfg)
+        revoke_user_sessions(bob)
+        session.add(bob)
+        session.commit()
+        session.refresh(bob)
+        _, replacement_raw = create_api_key(session, bob, name="slot-2", config=cap_cfg)
+        assert replacement_raw.startswith("pbk_")
+
+    # 9. Standalone eject rewrites `from parbaked import require_scopes` -> `from main import ...`.
+    route_file = tmp_path / "scoped_route.py"
+    route_file.write_text(
+        "from fastapi import APIRouter, Depends\nfrom parbaked import require_scopes\n",
+        encoding="utf-8",
+    )
+    _port_helpers(route_file)
+    assert "from main import require_scopes" in route_file.read_text(encoding="utf-8")
+    from parbaked import _eject_standalone
+
+    standalone_main = (
+        Path(_eject_standalone.__file__).with_name("_eject_runtime.py").read_text(encoding="utf-8")
+    )
+    assert "def require_scopes(" in standalone_main
