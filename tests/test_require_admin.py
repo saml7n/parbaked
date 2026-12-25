@@ -485,12 +485,12 @@ def test_revoked_bearer_jwt_returns_401(app_setup, hermetic_parbaked_env: None) 
 
 
 def test_user_bearer_jwt_returns_403_non_admin(app_setup, hermetic_parbaked_env: None) -> None:
-    """A valid non-admin user JWT presented as Bearer → 403 ``Admin role required.``."""
+    """A valid non-admin user JWT presented as Bearer → 403 ``Admin role required``."""
     client, pb = app_setup
     user_jwt = create_jwt(uuid4(), pb.config)
     r = client.get("/custom-admin", headers={"Authorization": f"Bearer {user_jwt}"})
     assert r.status_code == 403
-    assert r.json()["detail"] == "Admin role required."
+    assert r.json()["detail"] == "Admin role required"
 
 
 def test_expired_user_bearer_jwt_returns_401_not_403(
@@ -564,7 +564,7 @@ def test_bearer_precedence_and_fail_closed_over_cookie(
     user_jwt = create_jwt(uuid4(), pb.config)
     r_user = client.get("/custom-admin", headers={"Authorization": f"Bearer {user_jwt}"})
     assert r_user.status_code == 403
-    assert r_user.json()["detail"] == "Admin role required."
+    assert r_user.json()["detail"] == "Admin role required"
 
 
 def test_malformed_authorization_header_without_cookie_returns_401(

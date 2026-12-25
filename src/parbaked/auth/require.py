@@ -32,7 +32,7 @@ Failure modes raise :class:`fastapi.HTTPException`:
   presented) or ``WWW-Authenticate: Cookie`` (when missing credentials
   or a cookie failed) on missing, forged, expired, wrong-app, or
   revoked admin tokens.
-- ``403`` (``Admin role required.``) when a valid non-admin user Bearer
+- ``403`` (``Admin role required``) when a valid non-admin user Bearer
   JWT is presented, matching ``/admin/api/*`` (#359).
 
 Routes that prefer a redirect over a JSON 401 (browser-form flows) can
@@ -117,7 +117,7 @@ def require_admin(
       token, wrong-app issuer, or revoked token (with
       ``WWW-Authenticate: Bearer`` for a failed Bearer credential, or
       ``WWW-Authenticate: Cookie`` otherwise).
-    - ``403`` (``Admin role required.``) when a valid non-admin user
+    - ``403`` (``Admin role required``) when a valid non-admin user
       Bearer JWT is presented.
 
     This is a plain ``def`` (not ``async def``) — FastAPI runs sync
@@ -181,7 +181,7 @@ def require_admin(
             if user_payload and user_payload.get("sub"):
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Admin role required.",
+                    detail="Admin role required",
                 ) from exc
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
