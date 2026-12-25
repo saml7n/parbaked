@@ -99,7 +99,7 @@ def _resolve_relative_sqlite_url(url: str, project_root: Path) -> str:
     if parsed.get_backend_name() != "sqlite":
         return url
     db = parsed.database
-    if not db or db == ":memory:" or Path(db).is_absolute():
+    if not db or db == ":memory:" or db.startswith("file:") or Path(db).is_absolute():
         return url
     resolved = str((project_root / db).resolve())
     return parsed.set(database=resolved).render_as_string(hide_password=False)
@@ -291,7 +291,7 @@ class Parbaked:
     ) -> None:
         resolved_root = Path(project_root).resolve() if project_root is not None else None
         if resolved_root is not None:
-            digest = hashlib.sha256(str(resolved_root).encode("utf-8")).hexdigest()[:12]
+            digest = hashlib.sha256(os.fsencode(resolved_root)).hexdigest()[:12]
             self.app_id: str = f"app_{digest}"
         else:
             self.app_id = f"app_{uuid.uuid4().hex[:12]}"

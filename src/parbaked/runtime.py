@@ -454,11 +454,12 @@ def _discover_routes(
     parbaked_paths.discard(None)  # type: ignore[arg-type]
 
     import hashlib
+    import os as _os
 
     if app_id is not None:
         namespace = app_id
     else:
-        digest = hashlib.sha256(str(routes_dir.resolve()).encode("utf-8")).hexdigest()[:12]
+        digest = hashlib.sha256(_os.fsencode(routes_dir.resolve())).hexdigest()[:12]
         namespace = f"app_{digest}"
     count = 0
     for file_path in sorted(routes_dir.rglob("*.py")):
@@ -918,7 +919,7 @@ def _create_app_inner(
     )
     routes_path_added = ensure_project_root_importable(project_root)
     try:
-        route_count, route_breakdown = _discover_routes(app, resolved_routes_dir, app_id=pb.app_id)
+        route_count, route_breakdown = _discover_routes(app, resolved_routes_dir)
     finally:
         if routes_path_added:
             with contextlib.suppress(ValueError):
