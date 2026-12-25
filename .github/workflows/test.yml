@@ -77,7 +77,7 @@ jobs:
               )
               subject = body.splitlines()[0] if body.splitlines() else ""
               trailers = subprocess.check_output(
-                  ["git", "interpret-trailers", "--parse"],
+                  ["git", "interpret-trailers", "--parse", "--no-divider"],
                   input=body,
                   text=True,
               )
