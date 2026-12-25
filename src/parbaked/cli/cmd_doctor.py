@@ -31,6 +31,11 @@ def doctor(
     Fly.io readiness. Exits non-zero if any check fails.
     """
     if as_json:
+        if not Path("parbaked.toml").exists():
+            from parbaked.cli._project import outside_project_envelope
+
+            print(_json.dumps(outside_project_envelope("doctor")), file=sys.stderr)
+            raise typer.Exit(1)
         from parbaked.cli._db import load_config as _load_config_for_json
 
         _load_config_for_json(as_json=True)

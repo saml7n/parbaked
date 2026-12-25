@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import io
 import json
 import os
 import shutil
@@ -104,6 +105,10 @@ def _resolve_sqlite_path(database_url: str, project_root: Path) -> Path | None:
     db = url.database
     if not db or db == ":memory:":
         return None
+    if db.startswith("file:"):
+        db = db[len("file:") :].split("?", 1)[0]
+        if not db or db == ":memory:":
+            return None
     path = Path(db)
     if not path.is_absolute():
         path = (project_root / path).resolve()
@@ -113,11 +118,14 @@ def _resolve_sqlite_path(database_url: str, project_root: Path) -> Path | None:
 def _check_sqlite_integrity(config: ParbakedConfig, project_root: Path) -> DoctorCheck:
     db_path = _resolve_sqlite_path(config.database_url, project_root)
     if db_path is None:
+        safe_url = config.database_url
+        with contextlib.suppress(Exception):
+            safe_url = make_url(config.database_url).render_as_string(hide_password=True)
         return DoctorCheck(
             name="sqlite_integrity",
             status="pass",
             message="Non-file SQLite or external database URL; integrity check skipped.",
-            detail={"database_url": config.database_url},
+            detail={"database_url": safe_url},
         )
     if not db_path.exists():
         return DoctorCheck(
@@ -127,7 +135,7 @@ def _check_sqlite_integrity(config: ParbakedConfig, project_root: Path) -> Docto
             detail={"path": str(db_path)},
         )
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
         try:
             rows = conn.execute("PRAGMA integrity_check;").fetchall()
         finally:
@@ -187,10 +195,14 @@ def _check_schema_drift(config: ParbakedConfig, project_root: Path) -> DoctorChe
         ]
         for table in stale:
             SQLModel.metadata.remove(table)
-        sys.modules.pop("models", None)
+        for mod_name in [
+            name for name in list(sys.modules) if name == "models" or name.startswith("models.")
+        ]:
+            sys.modules.pop(mod_name, None)
         added = ensure_project_root_importable(project_root)
         try:
-            importlib.import_module("models")
+            with contextlib.redirect_stdout(io.StringIO()):
+                importlib.import_module("models")
         except Exception as exc:
             return DoctorCheck(
                 name="schema_drift",
@@ -306,9 +318,19 @@ def _check_secrets(config: ParbakedConfig, project_root: Path) -> DoctorCheck:
         (fails if is_prod else warns).append(msg)
 
     approval_secret = getattr(config, "approval_token_secret", None) or ""
-    if approval_secret and len(approval_secret) < MIN_JWT_SECRET_LEN:
+    if not approval_secret:
+        if is_prod:
+            fails.append("PARBAKED_APPROVAL_TOKEN_SECRET is missing")
+    elif len(approval_secret) < MIN_JWT_SECRET_LEN:
         msg = f"PARBAKED_APPROVAL_TOKEN_SECRET is shorter than {MIN_JWT_SECRET_LEN} characters"
         (fails if is_prod else warns).append(msg)
+
+    if is_prod and not config.admin_email:
+        admin_pw = getattr(config, "admin_password", None) or os.environ.get(
+            "PARBAKED_ADMIN_PASSWORD", ""
+        )
+        if not admin_pw:
+            fails.append("PARBAKED_ADMIN_PASSWORD is missing in password mode")
 
     secrets_file = project_root / ".parbaked.json"
     if secrets_file.exists():
@@ -436,7 +458,9 @@ def _check_email(config: ParbakedConfig) -> DoctorCheck:
 
 def _check_fly_readiness(project_root: Path) -> DoctorCheck:
     deploy_json = project_root / ".parbaked" / "deploy.json"
-    fly_toml = project_root / "fly.toml"
+    fly_toml_exists = (project_root / "fly.toml").exists() or (
+        project_root / ".parbaked" / "build" / "fly.toml"
+    ).exists()
     fly_app_name: str | None = None
     if deploy_json.exists():
         with contextlib.suppress(OSError, json.JSONDecodeError):
@@ -446,19 +470,19 @@ def _check_fly_readiness(project_root: Path) -> DoctorCheck:
                 if isinstance(raw, str) and raw.strip():
                     fly_app_name = raw.strip()
 
-    if fly_app_name and fly_toml.exists():
+    if fly_app_name and fly_toml_exists:
         return DoctorCheck(
             name="fly_readiness",
             status="pass",
             message=f"Fly.io deploy configured ({fly_app_name}).",
             detail={"fly_app_name": fly_app_name, "fly_toml": True},
         )
-    if fly_app_name or fly_toml.exists():
+    if fly_app_name or fly_toml_exists:
         return DoctorCheck(
             name="fly_readiness",
             status="warn",
             message="Partial Fly.io deploy configuration; run `parbaked init` to complete.",
-            detail={"fly_app_name": fly_app_name, "fly_toml": fly_toml.exists()},
+            detail={"fly_app_name": fly_app_name, "fly_toml": fly_toml_exists},
         )
     return DoctorCheck(
         name="fly_readiness",

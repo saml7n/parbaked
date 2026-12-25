@@ -291,8 +291,10 @@ class TestDoctorOutsideProject:
         assert mcp_payload["ok"] is False
         assert "parbaked.toml" in mcp_payload["error"]
 
-        # Use a real subprocess to verify stdout is empty and JSON goes to stderr.
+        # Use a real subprocess to verify stdout is empty and JSON goes to stderr,
+        # even when an invalid PARBAKED_ENV is present in the environment.
         env = dict(os.environ)
+        env["PARBAKED_ENV"] = "prod"
         proc = subprocess.run(
             [sys.executable, "-m", "parbaked.cli.main", "doctor", "--json"],
             cwd=tmp_path,
@@ -306,3 +308,108 @@ class TestDoctorOutsideProject:
         err_payload = json.loads(proc.stderr)
         assert err_payload["ok"] is False
         assert "parbaked.toml" in err_payload["error"]
+
+
+class TestDoctorEdgeCases:
+    def test_models_print_does_not_corrupt_json_stdout(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        hermetic_parbaked_env: None,
+    ) -> None:
+        _init_healthy_project(tmp_path, monkeypatch)
+        (tmp_path / "models.py").write_text('print("noisy model import")\n', encoding="utf-8")
+
+        res = runner.invoke(app, ["doctor", "--json"])
+        assert res.exit_code == 0, res.output
+        payload = json.loads(res.stdout)
+        assert payload["ok"] is True
+
+    def test_sqlite_uri_and_hash_in_path(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        hermetic_parbaked_env: None,
+    ) -> None:
+        db_dir = tmp_path / "dir#1"
+        db_dir.mkdir()
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "parbaked.toml").write_text(
+            'app_name = "docapp"\napp_url = "http://localhost:8000"\n',
+            encoding="utf-8",
+        )
+        db_file = db_dir / "app.db"
+        monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{db_file}")
+        monkeypatch.setenv("PARBAKED_JWT_SECRET", "s" * 40)
+        monkeypatch.setenv("PARBAKED_ENV", "development")
+
+        import parbaked.auth.models  # noqa: F401
+        import parbaked.queue  # noqa: F401
+
+        engine = create_engine(f"sqlite:///{db_file}")
+        try:
+            SQLModel.metadata.create_all(engine)
+            apply_migrations(engine)
+        finally:
+            engine.dispose()
+
+        payload = mcp.tool_doctor()
+        assert _checks_by_name(payload)["sqlite_integrity"]["status"] == "pass"
+
+        # SQLite file: URI form
+        monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///file:{db_file}?mode=ro&uri=true")
+        uri_payload = mcp.tool_doctor()
+        assert _checks_by_name(uri_payload)["sqlite_integrity"]["status"] == "pass"
+
+    def test_fly_readiness_with_build_dir_fly_toml(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        hermetic_parbaked_env: None,
+    ) -> None:
+        _init_healthy_project(tmp_path, monkeypatch)
+        (tmp_path / ".parbaked" / "build").mkdir(parents=True)
+        (tmp_path / ".parbaked" / "deploy.json").write_text(
+            '{"fly_app_name": "my-fly-app"}', encoding="utf-8"
+        )
+        (tmp_path / ".parbaked" / "build" / "fly.toml").write_text(
+            'app = "my-fly-app"\n', encoding="utf-8"
+        )
+
+        payload = mcp.tool_doctor()
+        assert _checks_by_name(payload)["fly_readiness"]["status"] == "pass"
+
+    def test_external_db_url_redacts_password(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        hermetic_parbaked_env: None,
+    ) -> None:
+        from parbaked.config import ParbakedConfig
+        from parbaked.operations.doctor import _check_sqlite_integrity
+
+        cfg = ParbakedConfig(
+            app_name="docapp",
+            database_url="postgresql://user:supersecretpw@db.example.com/app",
+        )
+        check = _check_sqlite_integrity(cfg, tmp_path)
+        assert "supersecretpw" not in json.dumps(check.to_dict())
+
+    def test_production_missing_approval_secret_and_admin_password_fail(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        hermetic_parbaked_env: None,
+    ) -> None:
+        _init_healthy_project(tmp_path, monkeypatch)
+        monkeypatch.setenv("PARBAKED_ENV", "production")
+        monkeypatch.setenv("PARBAKED_APP_URL", "https://example.com")
+        monkeypatch.delenv("PARBAKED_ADMIN_PASSWORD", raising=False)
+        monkeypatch.delenv("PARBAKED_APPROVAL_TOKEN_SECRET", raising=False)
+
+        payload = mcp.tool_doctor()
+        assert payload["ok"] is False
+        secrets_check = _checks_by_name(payload)["secrets"]
+        assert secrets_check["status"] == "fail"
+        assert "PARBAKED_APPROVAL_TOKEN_SECRET" in secrets_check["message"]
+        assert "PARBAKED_ADMIN_PASSWORD" in secrets_check["message"]
