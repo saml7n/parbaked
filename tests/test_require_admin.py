@@ -27,6 +27,7 @@ from __future__ import annotations
 from datetime import timedelta
 from io import StringIO
 from pathlib import Path
+from uuid import uuid4
 
 import jwt
 import pytest
@@ -36,14 +37,19 @@ from fastapi.testclient import TestClient
 from parbaked import ParbakedConfig, require_admin
 from parbaked.app import Parbaked
 from parbaked.auth._tokens_core import mint
-from parbaked.auth.tokens import create_admin_session_token
+from parbaked.auth.jwt import create_jwt
+from parbaked.auth.tokens import (
+    create_admin_session_token,
+    create_approval_token,
+    create_verify_token,
+)
 from parbaked.email import ConsoleEmail
 from tests._admin_helpers import admin_login
 
 
 @pytest.fixture
-def app_setup(tmp_path: Path):
-    """Boot a parbaked app + register a consumer route gated by
+def app_setup(tmp_path: Path, hermetic_parbaked_env: None):
+    """Boot a parbaked app + register consumer routes gated by
     ``Depends(require_admin)``. Returns (TestClient, Parbaked).
     """
     config = ParbakedConfig()
@@ -62,7 +68,11 @@ def app_setup(tmp_path: Path):
 
     @router.get("/custom-admin")
     def custom_admin(claims: dict = Depends(require_admin)) -> dict:
-        return {"sub": claims["sub"], "has_jti": "jti" in claims}
+        return {"sub": claims["sub"], "has_jti": "jti" in claims, "jti": claims.get("jti")}
+
+    @router.post("/custom-admin-action")
+    def custom_admin_action(claims: dict = Depends(require_admin)) -> dict:
+        return {"ok": True, "sub": claims["sub"]}
 
     app.include_router(router)
     return TestClient(app), pb
@@ -366,4 +376,222 @@ def test_public_surface_is_reexported_at_top_level() -> None:
 def test_docstring_carries_example() -> None:
     body = require_admin.__doc__ or ""
     assert "parbaked_admin_session" in body
+    assert "Authorization: Bearer" in body
     assert "Depends(require_admin)" in body or "require_admin" in body
+
+
+# ----------------------------- bearer JWT ----------------------------
+
+
+def test_valid_admin_bearer_jwt_runs_handler_and_returns_payload(
+    app_setup, hermetic_parbaked_env: None
+) -> None:
+    """Admin Bearer JWT unlocks consumer routes gated by ``require_admin``
+    without needing a cookie or CSRF token (#462, #463)."""
+    client, pb = app_setup
+    token = create_admin_session_token(pb.config, ttl_hours=12)
+    decoded = jwt.decode(token, options={"verify_signature": False})
+
+    r = client.get("/custom-admin", headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["sub"] == "admin"
+    assert body["has_jti"] is True
+    assert body["jti"] == decoded["jti"]
+
+    # Programmatic POST works with Bearer JWT without any CSRF dance.
+    r_post = client.post("/custom-admin-action", headers={"Authorization": f"Bearer {token}"})
+    assert r_post.status_code == 200, r_post.text
+    assert r_post.json() == {"ok": True, "sub": "admin"}
+
+
+def test_forged_bearer_jwt_returns_401_with_bearer_challenge(
+    app_setup, hermetic_parbaked_env: None
+) -> None:
+    """Garbage / malformed Bearer token → 401 with ``WWW-Authenticate: Bearer``."""
+    client, _ = app_setup
+    r = client.get("/custom-admin", headers={"Authorization": "Bearer not.a.jwt"})
+    assert r.status_code == 401
+    assert r.headers.get("www-authenticate") == "Bearer"
+
+
+def test_wrong_secret_bearer_jwt_returns_401(app_setup, hermetic_parbaked_env: None) -> None:
+    """Admin JWT signed with a different secret → 401."""
+    client, _ = app_setup
+    rogue_config = ParbakedConfig(approval_token_secret="z" * 32)
+    rogue = create_admin_session_token(rogue_config, ttl_hours=12)
+    r = client.get("/custom-admin", headers={"Authorization": f"Bearer {rogue}"})
+    assert r.status_code == 401
+    assert r.headers.get("www-authenticate") == "Bearer"
+
+
+def test_expired_bearer_jwt_returns_401(app_setup, hermetic_parbaked_env: None) -> None:
+    """Expired Admin Bearer JWT → 401."""
+    client, pb = app_setup
+    secret = pb.config.effective_approval_secret()
+    assert secret
+    expired = mint(
+        {"sub": "admin", "jti": "expired-bearer-jti"},
+        secret=secret,
+        audience="parbaked-admin-session",
+        expiry=timedelta(seconds=-60),
+        config=pb.config,
+    )
+    r = client.get("/custom-admin", headers={"Authorization": f"Bearer {expired}"})
+    assert r.status_code == 401
+    assert r.headers.get("www-authenticate") == "Bearer"
+
+
+def test_cross_app_bearer_jwt_returns_401(app_setup, hermetic_parbaked_env: None) -> None:
+    """Admin Bearer JWT from another app (same secret, different ``iss``) → 401."""
+    client, pb = app_setup
+    secret = pb.config.effective_approval_secret()
+    other_config = ParbakedConfig(
+        app_name="Other App",
+        approval_token_secret=secret,
+    )
+    cross = create_admin_session_token(other_config, ttl_hours=12)
+    r = client.get("/custom-admin", headers={"Authorization": f"Bearer {cross}"})
+    assert r.status_code == 401
+    assert r.headers.get("www-authenticate") == "Bearer"
+
+
+def test_revoked_bearer_jwt_returns_401(app_setup, hermetic_parbaked_env: None) -> None:
+    """Admin Bearer JWT whose ``jti`` was revoked via logout → 401."""
+    from tests._admin_helpers import admin_post
+
+    client, _ = app_setup
+    r = admin_login(client, "testadminpass")
+    assert r.status_code == 303
+    token = client.cookies.get("parbaked_admin_session")
+    assert token
+
+    # Before logout, presenting the session JWT as a Bearer works.
+    client.cookies.clear()
+    ok = client.get("/custom-admin", headers={"Authorization": f"Bearer {token}"})
+    assert ok.status_code == 200, ok.text
+
+    # Re-plant the cookie and log out through the HTML admin flow, which
+    # writes the jti into ``_parbaked_admin_revocations``.
+    client.cookies.set("parbaked_admin_session", token, path="/")
+    logout = admin_post(client, "/auth/admin/logout")
+    assert logout.status_code == 303
+    client.cookies.clear()
+
+    # Replaying the revoked JWT as a Bearer must now 401.
+    revoked = client.get("/custom-admin", headers={"Authorization": f"Bearer {token}"})
+    assert revoked.status_code == 401
+    assert revoked.headers.get("www-authenticate") == "Bearer"
+
+
+def test_user_bearer_jwt_returns_403_non_admin(app_setup, hermetic_parbaked_env: None) -> None:
+    """A valid non-admin user JWT presented as Bearer → 403 ``Admin role required.``."""
+    client, pb = app_setup
+    user_jwt = create_jwt(uuid4(), pb.config)
+    r = client.get("/custom-admin", headers={"Authorization": f"Bearer {user_jwt}"})
+    assert r.status_code == 403
+    assert r.json()["detail"] == "Admin role required."
+
+
+def test_expired_user_bearer_jwt_returns_401_not_403(
+    app_setup, hermetic_parbaked_env: None
+) -> None:
+    """An expired user JWT is not a valid credential → 401, not 403."""
+    client, pb = app_setup
+    expired_user = mint(
+        {"sub": str(uuid4())},
+        secret=pb.config.jwt_secret,
+        audience=None,
+        expiry=timedelta(seconds=-60),
+        config=pb.config,
+    )
+    r = client.get("/custom-admin", headers={"Authorization": f"Bearer {expired_user}"})
+    assert r.status_code == 401
+    assert r.headers.get("www-authenticate") == "Bearer"
+
+
+def test_magic_link_tokens_rejected_with_401_as_bearer(
+    app_setup, hermetic_parbaked_env: None
+) -> None:
+    """Non-admin audienced tokens (approval, verify) must 401 (never 200 or 403)."""
+    client, pb = app_setup
+    uid = uuid4()
+    approval_tok = create_approval_token(uid, "approve", "nonce-123", pb.config)
+    verify_tok = create_verify_token(uid, pb.config)
+
+    for tok in (approval_tok, verify_tok):
+        r = client.get("/custom-admin", headers={"Authorization": f"Bearer {tok}"})
+        assert r.status_code == 401
+        assert r.headers.get("www-authenticate") == "Bearer"
+
+
+def test_bearer_precedence_and_fail_closed_over_cookie(
+    app_setup, hermetic_parbaked_env: None
+) -> None:
+    """An explicit Bearer credential takes precedence over cookies and fails
+    closed — an invalid, revoked, or non-admin Bearer never silently falls
+    back to an ambient admin session cookie."""
+    from sqlmodel import Session
+
+    from parbaked.admin import _revoke_jti
+
+    client, pb = app_setup
+    valid_bearer = create_admin_session_token(pb.config, ttl_hours=12)
+    valid_bearer_jti = jwt.decode(valid_bearer, options={"verify_signature": False})["jti"]
+
+    # Valid Bearer wins even when the cookie is garbage.
+    client.cookies.set("parbaked_admin_session", "not.a.jwt", path="/")
+    r_ok = client.get("/custom-admin", headers={"Authorization": f"Bearer {valid_bearer}"})
+    assert r_ok.status_code == 200, r_ok.text
+    assert r_ok.json()["jti"] == valid_bearer_jti
+
+    # Now plant a valid cookie, and send an invalid Bearer → must fail closed (401).
+    _force_admin_session(client, pb.config)
+    r_bad = client.get("/custom-admin", headers={"Authorization": "Bearer not.a.jwt"})
+    assert r_bad.status_code == 401
+    assert r_bad.headers.get("www-authenticate") == "Bearer"
+
+    # Valid cookie + revoked Bearer → must fail closed (401).
+    revoked_bearer = create_admin_session_token(pb.config, ttl_hours=12)
+    revoked_payload = jwt.decode(revoked_bearer, options={"verify_signature": False})
+    with Session(pb.engine) as session:
+        _revoke_jti(session, revoked_payload["jti"], float(revoked_payload["exp"]))
+    r_revoked = client.get("/custom-admin", headers={"Authorization": f"Bearer {revoked_bearer}"})
+    assert r_revoked.status_code == 401
+    assert r_revoked.headers.get("www-authenticate") == "Bearer"
+
+    # Valid cookie + non-admin user Bearer → must fail closed (403).
+    user_jwt = create_jwt(uuid4(), pb.config)
+    r_user = client.get("/custom-admin", headers={"Authorization": f"Bearer {user_jwt}"})
+    assert r_user.status_code == 403
+    assert r_user.json()["detail"] == "Admin role required."
+
+
+def test_malformed_authorization_header_without_cookie_returns_401(
+    app_setup, hermetic_parbaked_env: None
+) -> None:
+    """Non-Bearer Authorization scheme or empty Bearer without a cookie → 401."""
+    client, _ = app_setup
+    for header in ("Basic dXNlcjpwYXNz", "Bearer", "Bearer   "):
+        r = client.get("/custom-admin", headers={"Authorization": header})
+        assert r.status_code == 401
+
+
+def test_html_admin_csrf_behavior_preserved_with_bearer_header(
+    app_setup, hermetic_parbaked_env: None
+) -> None:
+    """Adding Bearer support to public ``require_admin`` does not weaken
+    CSRF protection on the kernel's HTML ``/auth/admin/*`` form routes."""
+    client, pb = app_setup
+    r = admin_login(client, "testadminpass")
+    assert r.status_code == 303
+    bearer = create_admin_session_token(pb.config, ttl_hours=12)
+
+    # POST /auth/admin/logout without a matching _csrf form field still 403s
+    # even when a valid Admin Bearer header is attached.
+    r_logout = client.post(
+        "/auth/admin/logout",
+        data={"_csrf": "wrong-csrf-token"},
+        headers={"Authorization": f"Bearer {bearer}"},
+    )
+    assert r_logout.status_code == 403

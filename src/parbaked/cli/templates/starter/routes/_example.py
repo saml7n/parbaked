@@ -37,7 +37,8 @@ to key the bucket, and the route fails to start without it.
     def submit(request: Request, ...): ...
 
 Custom admin-gated routes: depend on ``require_admin`` from the
-public surface to gate a consumer route on the admin session
+public surface to gate a consumer route on either an
+``Authorization: Bearer <jwt>`` admin token or the admin session
 cookie minted by ``/auth/admin/login`` (post-#873):
 
     from parbaked import require_admin
@@ -48,8 +49,9 @@ cookie minted by ``/auth/admin/login`` (post-#873):
 
 ``require_admin`` validates the audience-scoped JWT + checks the
 revocation table; raises ``HTTPException(401)`` on missing /
-forged / expired / wrong-app / revoked cookie. Returns the
-decoded claims dict on success.
+forged / expired / wrong-app / revoked credentials and ``403`` on
+valid non-admin user Bearer JWTs. Returns the decoded claims dict
+on success.
 """
 
 from fastapi import APIRouter, Depends
@@ -64,5 +66,5 @@ router = APIRouter()
 
 
 @router.get("")
-def view(user = Depends(current_user)):
+def view(user=Depends(current_user)):
     return {"email": user.email, "name": user.name}

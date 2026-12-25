@@ -2,8 +2,10 @@
 
 Consumer-facing gate for "this route is admin-only". Use as
 ``Depends(require_admin)`` on any route the operator wants to keep
-behind the admin session cookie minted by the kernel's
-``/auth/admin/login`` flow::
+behind admin authentication — either an ``Authorization: Bearer <jwt>``
+admin token (e.g. minted by ``admin_bearer`` /
+``create_admin_session_token``) or the ``parbaked_admin_session``
+cookie minted by the kernel's ``/auth/admin/login`` flow::
 
     from fastapi import APIRouter, Depends
     from parbaked import require_admin
@@ -15,16 +17,26 @@ behind the admin session cookie minted by the kernel's
         # claims["sub"] == "admin", claims has "jti" / "exp"
         return {"ok": True}
 
-The helper reads the ``parbaked_admin_session`` cookie, validates it
-against the live :class:`~parbaked.config.ParbakedConfig`, checks the
-persistent revocation set (so a captured cookie can't be replayed
+The helper accepts either an ``Authorization: Bearer <jwt>`` header or
+the ``parbaked_admin_session`` cookie (an explicit Bearer credential
+takes precedence and fails closed rather than falling back to a cookie).
+It validates the token against the live
+:class:`~parbaked.config.ParbakedConfig`, checks the persistent
+revocation set (so a captured cookie or Bearer token can't be replayed
 after admin logout — #200 / #424), and on success returns the decoded
 JWT payload so the route can inspect ``sub`` / ``jti`` / ``exp``.
 
-Failure modes all collapse to :class:`fastapi.HTTPException` with
-status ``401`` and the ``WWW-Authenticate: Cookie`` header. Routes
-that prefer a redirect over a JSON 401 (browser-form flows) can wrap
-this helper in their own dependency.
+Failure modes raise :class:`fastapi.HTTPException`:
+
+- ``401`` with ``WWW-Authenticate: Bearer`` (when a Bearer token was
+  presented) or ``WWW-Authenticate: Cookie`` (when missing credentials
+  or a cookie failed) on missing, forged, expired, wrong-app, or
+  revoked admin tokens.
+- ``403`` (``Admin role required.``) when a valid non-admin user Bearer
+  JWT is presented, matching ``/admin/api/*`` (#359).
+
+Routes that prefer a redirect over a JSON 401 (browser-form flows) can
+wrap this helper in their own dependency.
 
 Pre-#873 the canonical way to gate a consumer route on admin auth
 was to import the internal :func:`parbaked.auth.tokens.verify_admin_session_token`
@@ -40,9 +52,11 @@ revocation check). Consumer routes should always go through
 
 from __future__ import annotations
 
-from fastapi import Cookie, HTTPException, Request, status
+from fastapi import Cookie, Depends, HTTPException, Request, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlmodel import Session
 
+from parbaked.auth.jwt import InvalidTokenError, decode_jwt
 from parbaked.auth.tokens import (
     InvalidAdminSession,
     verify_admin_session_token,
@@ -53,41 +67,51 @@ from parbaked.auth.tokens import (
 #: public surface doesn't import the private kernel module.
 _ADMIN_SESSION_COOKIE = "parbaked_admin_session"
 
+#: Bearer credential extractor. ``auto_error=False`` so missing headers
+#: fall through to the ``parbaked_admin_session`` cookie path and our
+#: own 401/403 status-code discipline applies.
+_bearer = HTTPBearer(auto_error=False)
+
 
 def require_admin(
     request: Request,
     session_cookie: str | None = Cookie(default=None, alias=_ADMIN_SESSION_COOKIE),
+    creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
 ) -> dict:
-    """FastAPI dependency that gates a route on a valid admin session cookie.
+    """FastAPI dependency that gates a route on admin authentication.
 
     Use as ``Depends(require_admin)`` on any consumer-defined route that
-    should require the admin to be signed in to the kernel's
-    ``/auth/admin`` dashboard.
+    should require an authenticated admin — via either an
+    ``Authorization: Bearer <jwt>`` admin token or the
+    ``parbaked_admin_session`` cookie minted by ``/auth/admin/login``.
 
-    Reads the ``parbaked_admin_session`` cookie, validates it against
-    the live :class:`~parbaked.config.ParbakedConfig` bound on
+    When an ``Authorization: Bearer <jwt>`` header is present, it takes
+    precedence and is validated strictly (an invalid, revoked, or
+    non-admin Bearer token fails closed rather than falling back to a
+    cookie). Otherwise, falls back to the ``parbaked_admin_session``
+    cookie.
+
+    Validates the token against the live
+    :class:`~parbaked.config.ParbakedConfig` bound on
     ``request.app.state.parbaked`` (so app-isolation #793 Lift 6 holds —
-    a cookie from App A can't unlock App B even when they share a
-    secret because the JWT's ``iss`` claim is per-app, #747), and
-    checks the persistent revocation table so a captured cookie can't
-    be replayed after the admin clicks "Sign out" (#200, persisted in
+    a token from App A can't unlock App B even when they share a secret
+    because the JWT's ``iss`` claim is per-app, #747), and checks the
+    persistent revocation table so a captured cookie or Bearer token
+    can't be replayed after the admin signs out (#200, persisted in
     #424).
 
     Returns the decoded JWT payload (a dict with ``sub`` / ``jti`` /
     ``exp`` / ``iat`` / ``aud`` / ``iss`` claims) on success so the
     route can read whatever it needs.
 
-    Raises :class:`fastapi.HTTPException` with status ``401`` on:
+    Raises :class:`fastapi.HTTPException`:
 
-    - Missing ``parbaked_admin_session`` cookie
-    - Forged / malformed / expired token
-    - Token signed by a different parbaked app (iss-binding reject)
-    - Revoked token (admin clicked Sign out, ``jti`` is in the
-      revocation table)
-
-    The 401 carries a ``WWW-Authenticate: Cookie`` header so consumers
-    of the response can tell apart "you need to authenticate" from
-    other 4xx failures.
+    - ``401`` on missing credentials, forged / malformed / expired
+      token, wrong-app issuer, or revoked token (with
+      ``WWW-Authenticate: Bearer`` for a failed Bearer credential, or
+      ``WWW-Authenticate: Cookie`` otherwise).
+    - ``403`` (``Admin role required.``) when a valid non-admin user
+      Bearer JWT is presented.
 
     This is a plain ``def`` (not ``async def``) — FastAPI runs sync
     dependencies through the threadpool, which is the right shape
@@ -102,7 +126,15 @@ def require_admin(
     from parbaked.admin import _is_revoked
     from parbaked.runtime import _pb_from_request
 
-    if not session_cookie:
+    bearer_token = creds.credentials if isinstance(creds, HTTPAuthorizationCredentials) else None
+
+    if bearer_token is not None:
+        token = bearer_token
+        www_authenticate = "Bearer"
+    elif session_cookie:
+        token = session_cookie
+        www_authenticate = "Cookie"
+    else:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Admin session required.",
@@ -113,12 +145,25 @@ def require_admin(
     config = pb.config
 
     try:
-        payload = verify_admin_session_token(session_cookie, config)
+        payload = verify_admin_session_token(token, config)
     except InvalidAdminSession as exc:
+        if bearer_token is not None:
+            # Distinguish a valid non-admin user JWT (403) from an
+            # invalid / expired / forged token (401), matching
+            # ``/admin/api/*`` (#359).
+            try:
+                user_payload = decode_jwt(token, config)
+            except InvalidTokenError:
+                user_payload = None
+            if user_payload and user_payload.get("sub"):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Admin role required.",
+                ) from exc
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Admin session invalid or expired.",
-            headers={"WWW-Authenticate": "Cookie"},
+            headers={"WWW-Authenticate": www_authenticate},
         ) from exc
 
     jti = payload.get("jti")
@@ -134,7 +179,7 @@ def require_admin(
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail="Admin session was revoked — sign in again.",
-                    headers={"WWW-Authenticate": "Cookie"},
+                    headers={"WWW-Authenticate": www_authenticate},
                 )
 
     return payload
