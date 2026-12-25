@@ -61,7 +61,7 @@ __version__ = "1.4.1"
 from fastapi import BackgroundTasks
 
 from parbaked.auth.models import User, UserStatus
-from parbaked.auth.require import require_admin
+from parbaked.auth.require import require_admin, require_scopes
 from parbaked.config import ParbakedConfig
 from parbaked.eject import eject
 from parbaked.exceptions import (
@@ -104,6 +104,7 @@ __all__ = [
     "get_session",
     "ratelimit",
     "require_admin",
+    "require_scopes",
     "send_email",
     "session_scope",
     "verify_hmac",

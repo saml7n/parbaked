@@ -34,6 +34,7 @@ from parbaked._eject_standalone import standalone_project, write_standalone
 from parbaked.auth.models import (
     AdminRevocation,
     AdminSigninNonce,
+    ApiKey,
     InviteLink,
     SchemaVersion,
     User,
@@ -69,6 +70,7 @@ _PARBAKED_OWNED_TABLES = frozenset(
         "_parbaked_admin_signin_nonce",  # post-#205
         "_parbaked_admin_revocations",  # post-#424
         "_parbaked_invites",
+        "_parbaked_api_keys",
         "_parbaked_jobs",  # post-#308 part 1 / #445 — durable job queue
     }
 )
@@ -108,6 +110,7 @@ _EXPORTED_TABLES = [
     AdminRevocation,
     AdminSigninNonce,
     InviteLink,
+    ApiKey,
 ]
 
 # Invariant guard: every name in ``_PARBAKED_OWNED_TABLES`` must have a
@@ -570,6 +573,11 @@ def _dump_table_csv(engine, model, csv_path: Path) -> int:
     """
     column_names = [c.name for c in inspect(model.__table__).columns]
     csv_path.parent.mkdir(parents=True, exist_ok=True)
+    if not inspect(engine).has_table(model.__tablename__):
+        with csv_path.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh, quoting=csv.QUOTE_NONNUMERIC)
+            writer.writerow(column_names)
+        return 0
     with Session(engine) as session:
         try:
             rows = session.exec(select(model)).all()
@@ -1023,6 +1031,9 @@ _ENV_FIELD_METADATA: dict[str, _EnvFieldMeta] = {
     "ratelimit_global": _EnvFieldMeta("scalar"),
     # ---- Body size limit ------------------------------------------------
     "max_body_kb": _EnvFieldMeta("scalar"),
+    # ---- Per-user API keys (#1028) --------------------------------------
+    "api_keys_max_per_user": _EnvFieldMeta("scalar"),
+    "api_key_max_expiry_days": _EnvFieldMeta("scalar"),
 }
 
 

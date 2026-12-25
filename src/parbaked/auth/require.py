@@ -52,14 +52,24 @@ revocation check). Consumer routes should always go through
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from fastapi import Cookie, Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlmodel import Session
 
+from parbaked.auth.deps import _api_key_header, resolve_authenticated_user
+from parbaked.auth.deps import _bearer as _user_bearer
 from parbaked.auth.jwt import InvalidTokenError, decode_jwt
+from parbaked.auth.models import User, UserStatus
 from parbaked.auth.tokens import (
     InvalidAdminSession,
     verify_admin_session_token,
+)
+from parbaked.operations.api_keys import (
+    authenticate_api_key,
+    is_api_key_format,
+    normalize_scopes,
 )
 
 #: Cookie name the kernel admin login flow sets. Mirrors
@@ -171,18 +181,27 @@ def require_admin(
         payload = verify_admin_session_token(token, config)
     except InvalidAdminSession as exc:
         if bearer_token is not None:
-            # Distinguish a valid non-admin user JWT (403) from an
+            # Distinguish a valid non-admin user JWT or API key (403) from an
             # invalid / expired / forged token (401), matching
             # ``/admin/api/*`` (#359).
-            try:
-                user_payload = decode_jwt(token, config)
-            except InvalidTokenError:
-                user_payload = None
-            if user_payload and user_payload.get("sub"):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail="Admin role required",
-                ) from exc
+            if is_api_key_format(token):
+                with Session(pb.engine) as session:
+                    resolved = authenticate_api_key(session, token, touch_last_used=False)
+                if resolved is not None and resolved[1].status == UserStatus.active:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Admin role required",
+                    ) from exc
+            else:
+                try:
+                    user_payload = decode_jwt(token, config)
+                except InvalidTokenError:
+                    user_payload = None
+                if user_payload and user_payload.get("sub"):
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Admin role required",
+                    ) from exc
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Admin session invalid or expired.",
@@ -208,4 +227,38 @@ def require_admin(
     return payload
 
 
-__all__ = ["require_admin"]
+def require_scopes(*scopes: str) -> Callable[..., User]:
+    """Return a FastAPI dependency that requires an active user with all ``scopes``.
+
+    Interactive session JWTs (from ``/auth/login`` or magic links) carry full
+    user privileges and satisfy any scope requirement. Per-user API keys
+    (``Authorization: Bearer pbk_...`` or ``X-API-Key: pbk_...``) must have
+    every listed scope granted, or the request fails with HTTP 403.
+    """
+    normalized = tuple(normalize_scopes(scopes))
+    if not normalized:
+        raise ValueError("require_scopes() requires at least one scope.")
+
+    def _require_scopes(
+        request: Request,
+        creds: HTTPAuthorizationCredentials | None = Depends(_user_bearer),
+        x_api_key: str | None = Depends(_api_key_header),
+    ) -> User:
+        from parbaked.runtime import _pb_from_request
+
+        pb = _pb_from_request(request)
+        with Session(pb.engine) as session:
+            return resolve_authenticated_user(
+                creds=creds,
+                session=session,
+                config=pb.config,
+                x_api_key=x_api_key,
+                has_auth_header="authorization" in request.headers,
+                required_scopes=normalized,
+                allow_api_key=True,
+            )
+
+    return _require_scopes
+
+
+__all__ = ["require_admin", "require_scopes"]

@@ -52,7 +52,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 from slowapi import Limiter
 from sqlmodel import Session, col, select
 
@@ -76,6 +76,16 @@ from parbaked.email.base import EmailTransport
 from parbaked.email.templates import Templates
 from parbaked.hooks import Hooks
 from parbaked.logging import log_event
+from parbaked.operations.api_keys import (
+    ApiKeyLimitExceededError,
+    ApiKeyNotFoundError,
+    api_key_view_dict,
+    authenticate_api_key,
+    create_api_key,
+    is_api_key_format,
+    list_api_keys,
+    revoke_api_key,
+)
 from parbaked.operations.users import (
     ApproveOutcome,
     InviteLinkAlreadyUsedError,
@@ -138,6 +148,12 @@ class _ApproveRejectBody(BaseModel):
 class _InviteBody(BaseModel):
     email: str | None = Field(default=None, max_length=254)
     expires_hours: int | None = Field(default=None, ge=1, le=720)
+
+
+class _CreateApiKeyBody(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    scopes: list[str] = Field(default_factory=list)
+    expires_in_days: StrictInt | None = Field(default=None, ge=1)
 
 
 class _UserListItem(BaseModel):
@@ -305,9 +321,21 @@ def _make_admin_bearer(
         except InvalidAdminSession:
             pass
 
-        # The token isn't an admin token. Is it a *valid user* token?
+        # The token isn't an admin token. Is it a *valid user* token or API key?
         # If so, the caller is authenticated but not as admin — that's
         # the 403 branch.
+        if is_api_key_format(token):
+            resolved = authenticate_api_key(session, token, touch_last_used=False)
+            if resolved is not None and resolved[1].status == UserStatus.active:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Admin role required",
+                )
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or expired admin token",
+            )
+
         try:
             payload = decode_jwt(token, config)
         except InvalidTokenError as exc:
@@ -665,5 +693,93 @@ def build_admin_api_router(
             payload["reset_url"] = reset_url
             payload["token"] = token
         return payload
+
+    # ----- Per-user API keys (/users/{email}/api-keys, #1028) ---------
+    @router.get(
+        "/users/{email}/api-keys",
+        dependencies=[Depends(require_admin)],
+    )
+    def list_user_api_keys_route(
+        response: Response,
+        email: str,
+        include_revoked: bool = False,
+        session: Session = Depends(get_session),
+    ) -> dict:
+        user = _find_user_by_email(session, email)
+        rows = list_api_keys(session, user.id, include_revoked=include_revoked)
+        keys = [api_key_view_dict(row) for row in rows]
+        response.headers["Cache-Control"] = "no-store"
+        return {"ok": True, "email": user.email, "keys": keys, "count": len(keys)}
+
+    @router.post(
+        "/users/{email}/api-keys",
+        status_code=status.HTTP_201_CREATED,
+        dependencies=[Depends(require_admin)],
+    )
+    @_limit(config.ratelimit_admin_reset)
+    def create_user_api_key_route(
+        request: Request,
+        response: Response,
+        email: str,
+        body: _CreateApiKeyBody,
+        session: Session = Depends(get_session),
+    ) -> dict:
+        user = _find_user_by_email(session, email)
+        try:
+            api_key, raw_key = create_api_key(
+                session,
+                user,
+                name=body.name,
+                scopes=body.scopes,
+                expires_in_days=body.expires_in_days,
+                config=config,
+                ip=client_ip(request, config),
+                via="admin_api",
+            )
+        except ApiKeyLimitExceededError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "ok": True,
+            "email": user.email,
+            "api_key": api_key_view_dict(api_key, raw_key=raw_key),
+        }
+
+    @router.delete(
+        "/users/{email}/api-keys/{key_id}",
+        dependencies=[Depends(require_admin)],
+    )
+    @_limit(config.ratelimit_admin_reset)
+    def revoke_user_api_key_route(
+        request: Request,
+        response: Response,
+        email: str,
+        key_id: UUID,
+        session: Session = Depends(get_session),
+    ) -> dict:
+        user = _find_user_by_email(session, email)
+        try:
+            api_key, changed = revoke_api_key(
+                session,
+                key_id=key_id,
+                user_id=user.id,
+                config=config,
+                ip=client_ip(request, config),
+                via="admin_api",
+            )
+        except ApiKeyNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        response.headers["Cache-Control"] = "no-store"
+        view = api_key_view_dict(api_key)
+        return {
+            "ok": True,
+            "email": user.email,
+            "id": view["id"],
+            "revoked": True,
+            "already_revoked": not changed,
+            "revoked_at": view["revoked_at"],
+        }
 
     return router
