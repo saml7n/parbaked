@@ -36,6 +36,7 @@ def backup(
         BackupError,
         backup_dir,
         create_backup,
+        manual_backup_names,
         protect_manual_backup,
         scheduled_backup_name,
         sqlite_db_path,
@@ -47,6 +48,8 @@ def backup(
     try:
         db_path = sqlite_db_path(config.database_url)
         target = out or backup_dir(config) / scheduled_backup_name(datetime.now(UTC).date())
+        if out is None and target.name in manual_backup_names(target.parent):
+            raise BackupError(f"{target} is a manual --out backup; pass --out to write elsewhere.")
         added = out is not None and protect_manual_backup(target, backup_dir(config))
         try:
             info = create_backup(db_path, target)

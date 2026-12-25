@@ -151,17 +151,23 @@ def _resolve(path: Path) -> Path:
         return path
 
 
-def _locked(path: Path) -> bool:
-    """A server holds a lock on ``path`` (or the file a symlink points at)."""
+def _lock_file_present(path: Path) -> bool:
+    """A lock file sits beside ``path`` (or the file a symlink points at)."""
     return any(_exists(p.with_name(p.name + LOCK_SUFFIX)) for p in (path, _resolve(path)))
+
+
+def _locked(path: Path) -> bool:
+    """A live process holds the server lock for ``path``; a stale file doesn't count."""
+    return _lock_file_present(path) and server_running(_resolve(path))
 
 
 def _looks_live(path: Path) -> bool:
     """A DB a server has open (lock file) or with uncheckpointed sidecars.
 
     A server lock always means live, whatever the name. Without one,
-    pre-restore copies may keep a WAL/journal for recovery."""
-    if _locked(path):
+    pre-restore copies may keep a WAL/journal for recovery. Even a stale
+    lock file counts here: listing errs on the side of hiding."""
+    if _lock_file_present(path):
         return True
     if path.name.startswith("pre-restore-"):
         return False
@@ -195,6 +201,11 @@ def _manual_names(directory: Path) -> set[str]:
     except (FileNotFoundError, NotADirectoryError):
         return set()
     return {line.strip() for line in text.splitlines() if line.strip()}
+
+
+def manual_backup_names(directory: Path) -> set[str]:
+    """Names in ``directory`` exempted from retention as manual backups."""
+    return _manual_names(directory)
 
 
 def protect_manual_backup(path: Path, directory: Path) -> bool:

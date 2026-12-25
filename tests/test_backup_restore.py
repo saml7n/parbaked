@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from io import StringIO
 from pathlib import Path
 
@@ -1071,3 +1071,26 @@ def test_cli_backup_out_protected_before_write(
     with pytest.raises(BaseException):  # noqa: B017 — typer.Exit
         backup_cmd(out=bk / "parbaked-2020-01-02.db", as_json=True)
     assert (bk / MANUAL_MANIFEST).read_text() == "parbaked-2020-01-01.db\n"
+
+
+def test_retention_prunes_dated_db_with_stale_lock_file(tmp_path: Path) -> None:
+    bk = tmp_path / "bk"
+    bk.mkdir()
+    old = bk / "parbaked-2020-01-01.db"
+    old.write_bytes(b"old")
+    (bk / "parbaked-2020-01-01.db.server.lock").write_text("12345\n")  # crashed holder
+    (bk / "parbaked-2026-01-01.db").write_bytes(b"new")
+    assert old in apply_retention(bk, daily=1, weekly=0)
+    assert not old.exists()
+
+
+def test_cli_default_backup_refuses_to_overwrite_manual_snapshot(project: Path) -> None:
+    name = scheduled_backup_name(datetime.now(UTC).date())
+    r = _cli(project, "backup", "--out", f".parbaked/backups/{name}")
+    assert r.returncode == 0, r.stderr
+    with sqlite3.connect(project / "app.db") as conn:
+        conn.execute("UPDATE marker SET v = 'changed'")
+    r = _cli(project, "backup", "--json")
+    assert r.returncode == 1
+    assert "manual --out backup" in json.loads(r.stderr)["error"]
+    assert _marker(project / ".parbaked" / "backups" / name) == "live"
