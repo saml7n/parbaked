@@ -75,10 +75,13 @@ from parbaked.email.templates import Templates
 from parbaked.hooks import Hooks
 from parbaked.operations.users import (
     ApproveOutcome,
+    InviteLinkAlreadyUsedError,
+    InviteLinkNotFoundError,
     RejectOutcome,
     approve_user,
     create_invite_link,
     reject_user,
+    revoke_invite_link,
 )
 
 # #1009: the user-view projections moved to
@@ -527,10 +530,30 @@ def build_admin_api_router(
         response.headers["Cache-Control"] = "no-store"
         return {
             "ok": True,
+            "jti": invite["jti"],
             "email": invite["email"],
             "invite_url": invite["invite_url"],
             "expires_at": invite["expires_at"],
         }
+
+    @router.delete("/users/invite/{jti}", dependencies=[Depends(require_admin)])
+    @_limit(config.ratelimit_admin_reset)
+    def revoke_invite_route(
+        request: Request,  # noqa: ARG001 — slowapi key
+        response: Response,
+        jti: str,
+        session: Session = Depends(get_session),
+    ) -> dict:
+        try:
+            invite = revoke_invite_link(session, jti=jti)
+        except InviteLinkNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except InviteLinkAlreadyUsedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        response.headers["Cache-Control"] = "no-store"
+        return {"ok": True, **invite}
 
     # ----- POST /users/{email}/reset-password ------------------------
     @router.post(

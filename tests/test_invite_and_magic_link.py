@@ -76,7 +76,7 @@ def _invite(client, pb, **body):
     response = client.post("/admin/api/users/invite", json=body, headers=_admin(pb))
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
-    assert response.json().keys() == {"ok", "invite_url", "email", "expires_at"}
+    assert response.json().keys() == {"ok", "jti", "invite_url", "email", "expires_at"}
     return response.json()["invite_url"]
 
 
@@ -123,6 +123,7 @@ def test_cli_invite_signup_bypasses_approval_and_runs_hooks(boot):
     )
     token = payload["invite_url"].rsplit("/", 1)[1]
     jti, _ = verify_invite_token(token, pb.config)
+    assert payload["jti"] == jti
     created = client.post("/auth/signup", json={**SIGNUP, "invite_token": token})
     assert created.status_code == 201
     assert created.json()["token_type"] == "bearer"
@@ -145,6 +146,79 @@ def test_cli_invite_signup_bypasses_approval_and_runs_hooks(boot):
     assert set(normal.json()) == {"user_id", "status", "email_sent"}
     human = runner.invoke(cli_app, ["users", "invite"])
     assert human.exit_code == 0 and "http://testserver/auth/invite/" in human.stdout
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_cli_revoke_invite_invalidates_redemption(boot, as_json):
+    client, _, _ = boot()
+    runner = CliRunner()
+    args = ["--json"] if as_json else []
+    created = runner.invoke(cli_app, ["users", "invite", SIGNUP["email"], *args])
+    assert created.exit_code == 0, created.output
+    if as_json:
+        payload = json.loads(created.stdout)
+        jti, url = payload["jti"], payload["invite_url"]
+    else:
+        jti = re.search(r"Invite ID: ([a-f0-9]+)", created.output).group(1)
+        url = re.search(r"http://testserver/auth/invite/\S+", created.stdout).group()
+    assert client.get(url).status_code == 200
+
+    revoked = runner.invoke(cli_app, ["users", "revoke-invite", jti, *args])
+    assert revoked.exit_code == 0, revoked.output
+    if as_json:
+        assert json.loads(revoked.stdout) == {
+            "ok": True,
+            "jti": jti,
+            "email": SIGNUP["email"],
+            "revoked": True,
+        }
+    else:
+        assert f"Invite {jti} revoked." in revoked.output
+    assert client.post(url, json=SIGNUP).status_code == 400
+    token = url.rsplit("/", 1)[-1]
+    assert client.post("/auth/signup", json={**SIGNUP, "invite_token": token}).status_code == 400
+
+    missing = runner.invoke(cli_app, ["users", "revoke-invite", jti, *args])
+    assert missing.exit_code == 1
+    assert "Invite not found." in missing.stderr
+
+
+def test_admin_revoke_invite_invalidates_redemption_and_preserves_used_invites(boot):
+    client, pb, _ = boot()
+    headers = _admin(pb)
+    create = client.post(
+        "/admin/api/users/invite", headers=headers, json={"email": SIGNUP["email"]}
+    )
+    assert create.status_code == 200
+    payload = create.json()
+    jti, url = payload["jti"], payload["invite_url"]
+    revoke_url = f"/admin/api/users/invite/{jti}"
+    assert client.delete(revoke_url).status_code == 401
+    assert client.get(url).status_code == 200
+
+    revoked = client.delete(revoke_url, headers=headers)
+    assert revoked.status_code == 200
+    assert revoked.json() == {"ok": True, "jti": jti, "email": SIGNUP["email"], "revoked": True}
+    assert client.post(url, json=SIGNUP).status_code == 400
+    token = url.rsplit("/", 1)[-1]
+    assert client.post("/auth/signup", json={**SIGNUP, "invite_token": token}).status_code == 400
+    assert client.delete(revoke_url, headers=headers).status_code == 404
+
+    used_url = _invite(client, pb, email=SIGNUP["email"])
+    used_jti, _ = verify_invite_token(used_url.rsplit("/", 1)[-1], pb.config)
+    assert client.post(used_url, json=SIGNUP).status_code == 201
+    used = client.delete(f"/admin/api/users/invite/{used_jti}", headers=headers)
+    assert used.status_code == 409
+    assert used.json()["detail"] == "Invite has already been used."
+    runner = CliRunner()
+    refused = runner.invoke(cli_app, ["users", "revoke-invite", used_jti, "--json"])
+    assert refused.exit_code == 1
+    assert json.loads(refused.stderr)["error"] == "Invite has already been used."
+    blank = runner.invoke(cli_app, ["users", "revoke-invite", " ", "--json"])
+    assert blank.exit_code == 1
+    assert json.loads(blank.stderr)["error"] == "Invite ID cannot be empty."
+    with Session(pb.engine) as session:
+        assert session.get(InviteLink, used_jti).used_at is not None
 
 
 def test_invite_admin_auth_and_invalid_arguments(boot):

@@ -38,10 +38,12 @@ from parbaked.email.templates import Templates
 from parbaked.hooks import load_consumer_hooks as _load_consumer_hooks
 from parbaked.operations.users import (
     ApproveOutcome,
+    InviteLinkNotFoundError,
     RejectOutcome,
     approve_user,
     create_invite_link,
     reject_user,
+    revoke_invite_link,
 )
 
 # #1009: user projections are shared (one as_utc-coercing owner) —
@@ -490,14 +492,40 @@ def invite(
         raise typer.Exit(1) from exc
 
     if as_json:
-        payload = {key: result[key] for key in ("email", "invite_url", "expires_at")}
+        payload = {key: result[key] for key in ("jti", "email", "invite_url", "expires_at")}
         print(_json.dumps({"ok": True, **payload}))
     else:
         console.print(result["invite_url"], soft_wrap=True, markup=False)
+        info(f"Invite ID: {result['jti']}")
         info(
             f"Expires at {result['expires_at']}. "
             "Share this link privately; it can only be used once."
         )
+
+
+@users_app.command("revoke-invite")
+def revoke_invite(
+    jti: str = typer.Argument(..., help="Invite ID returned when the link was created."),
+    as_json: bool = typer.Option(False, "--json", help="Emit the revocation result as JSON."),
+) -> None:
+    """Revoke an unused signup link."""
+    require_in_project("users revoke-invite", as_json=as_json)
+    try:
+        for session in open_session(as_json=as_json):
+            result = revoke_invite_link(session, jti=jti)
+    except OperationalError as exc:
+        _translate_no_such_table(exc, as_json=as_json)
+    except (InviteLinkNotFoundError, ValueError) as exc:
+        if as_json:
+            print(_json.dumps({"ok": False, "error": str(exc)}), file=_sys.stderr)
+        else:
+            error(str(exc))
+        raise typer.Exit(1) from exc
+
+    if as_json:
+        print(_json.dumps({"ok": True, **result}))
+    else:
+        info(f"Invite {result['jti']} revoked.")
 
 
 @users_app.command("issue-reset")

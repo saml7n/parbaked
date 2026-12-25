@@ -37,6 +37,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 from pydantic.networks import validate_email
+from sqlalchemy import delete
 from sqlmodel import Session, select
 
 from parbaked.auth._email_shape import email_shape_error_envelope
@@ -79,6 +80,37 @@ def create_invite_link(
         "invite_url": f"{config.app_url.rstrip('/')}/auth/invite/{token}",
         "expires_at": _iso_utc(expires_at),
     }
+
+
+class InviteLinkNotFoundError(LookupError):
+    pass
+
+
+class InviteLinkAlreadyUsedError(ValueError):
+    pass
+
+
+def revoke_invite_link(session: Session, *, jti: str) -> dict:
+    jti = jti.strip()
+    if not jti:
+        raise ValueError("Invite ID cannot be empty.")
+    invite = session.get(InviteLink, jti)
+    if invite is None:
+        raise InviteLinkNotFoundError("Invite not found.")
+    if invite.used_at is not None:
+        raise InviteLinkAlreadyUsedError("Invite has already been used.")
+
+    email = invite.email
+    deleted = session.exec(
+        delete(InviteLink).where(InviteLink.jti == jti, InviteLink.used_at.is_(None))
+    )
+    if deleted.rowcount != 1:
+        session.rollback()
+        if session.get(InviteLink, jti) is None:
+            raise InviteLinkNotFoundError("Invite not found.")
+        raise InviteLinkAlreadyUsedError("Invite has already been used.")
+    session.commit()
+    return {"jti": jti, "email": email, "revoked": True}
 
 
 def list_users(session: Session) -> list[User]:
