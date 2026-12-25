@@ -129,6 +129,7 @@ def test_login_success_emits_audit_event(setup, caplog) -> None:
     # admin_email is set, the login form is the email-mode magic-link form
     # (#130) and password-login won't work.
     from tests._admin_helpers import admin_force_session, admin_post
+
     admin_force_session(client, pb.config)
     body = buf.getvalue()
     user_id_match = re.search(r"/auth/admin/([0-9a-f-]{36})/approve", body)

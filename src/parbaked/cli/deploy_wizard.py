@@ -372,15 +372,13 @@ def _parse_env_keys(env_text: str) -> set[str]:
         key = line.split("=", 1)[0].strip()
         # ``export FOO=bar`` is valid in some .env dialects.
         if key.startswith("export "):
-            key = key[len("export "):].strip()
+            key = key[len("export ") :].strip()
         if key:
             keys.add(key)
     return keys
 
 
-def _push_secrets_via_stdin(
-    app_name: str, pair_tuples: list[tuple[str, str]]
-) -> int:
+def _push_secrets_via_stdin(app_name: str, pair_tuples: list[tuple[str, str]]) -> int:
     """Push ``KEY=VALUE`` pairs to fly secrets via stdin, never argv.
 
     Values on argv leak via ``/proc/<pid>/cmdline`` and ``ps``; #135
@@ -410,9 +408,7 @@ def _push_secrets_via_stdin(
     return rc
 
 
-def _persist_generated_secrets(
-    pj: Path, stored: dict, freshly_generated: dict[str, str]
-) -> None:
+def _persist_generated_secrets(pj: Path, stored: dict, freshly_generated: dict[str, str]) -> None:
     """Write freshly-generated wizard secrets to ``.parbaked.json`` (#284).
 
     Merges into any pre-existing ``.parbaked.json`` contents (``stored``)
@@ -577,10 +573,7 @@ def _step_push_secrets(app_name: str) -> None:
         pair_tuples.append((env_name, value))
 
     if env_file.exists():
-        info(
-            "Topping up missing parbaked secrets "
-            f"({', '.join(name for name, _ in pair_tuples)})…"
-        )
+        info(f"Topping up missing parbaked secrets ({', '.join(name for name, _ in pair_tuples)})…")
     else:
         info("Pushing parbaked secrets to fly secrets…")
 
@@ -627,10 +620,7 @@ def _confirm_deploy(app_name: str, *, yes: bool) -> bool:
     from rich.panel import Panel
 
     url = f"https://{app_name}.fly.dev"
-    body = (
-        f"  fly app:  [cyan]{app_name}[/cyan]\n"
-        f"  URL:      [cyan]{url}[/cyan]"
-    )
+    body = f"  fly app:  [cyan]{app_name}[/cyan]\n  URL:      [cyan]{url}[/cyan]"
     console.print("")
     console.print(Panel(body, title="Ready to deploy", border_style="yellow"))
     if yes:
@@ -641,8 +631,7 @@ def _confirm_deploy(app_name: str, *, yes: bool) -> bool:
     # matches the issue's "[y/N]" UX contract. Tests monkeypatch
     # ``typer.confirm`` to stub the answer without driving stdin.
     return typer.confirm(
-        "Deploy to fly.io now? This will create a paid volume "
-        "and launch the app.",
+        "Deploy to fly.io now? This will create a paid volume and launch the app.",
         default=False,
     )
 
@@ -651,6 +640,7 @@ def _step_deploy(app_name: str) -> None:
     """Hand off to the regular `parbaked deploy` code path."""
     info("Deploying… (this can take a couple of minutes)")
     from parbaked.cli.ops import deploy
+
     try:
         deploy()
     except typer.Exit as exc:
@@ -752,9 +742,7 @@ def run_wizard(
     # name's already claimed), so retries continue cleanly from the
     # interrupted step.
     #
-    # ``first_deploy_at`` is set only on success below so
-    # ``already_onboarded()`` doesn't lie about a failed first run.
-    _save_state({"fly_app_name": app_name})
+    _save_state({**_load_state(), "fly_app_name": app_name})
 
     _step_push_secrets(app_name)
 
@@ -774,10 +762,12 @@ def run_wizard(
 
     _step_deploy(app_name)
 
-    _save_state({
-        "fly_app_name": app_name,
-        "first_deploy_at": datetime.now(UTC).isoformat(),
-    })
+    _save_state(
+        {
+            "fly_app_name": app_name,
+            "first_deploy_at": datetime.now(UTC).isoformat(),
+        }
+    )
     _print_post_deploy_banner(app_name)
     if open_browser:
         with contextlib.suppress(Exception):

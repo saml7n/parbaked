@@ -67,9 +67,7 @@ def admin_signin_request(
     from parbaked.auth.service import safe_send
 
     submitted = (submitted_email or "").strip().lower()
-    expected = (
-        str(config.admin_email).strip().lower() if config.admin_email else ""
-    )
+    expected = str(config.admin_email).strip().lower() if config.admin_email else ""
     matched = bool(expected) and _secrets.compare_digest(submitted, expected)
     if matched:
         token = create_admin_signin_token(config, session)
