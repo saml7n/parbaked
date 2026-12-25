@@ -69,8 +69,15 @@ _ADMIN_SESSION_COOKIE = "parbaked_admin_session"
 
 #: Bearer credential extractor. ``auto_error=False`` so missing headers
 #: fall through to the ``parbaked_admin_session`` cookie path and our
-#: own 401/403 status-code discipline applies.
-_bearer = HTTPBearer(auto_error=False)
+#: own 401/403 status-code discipline applies. Uses a distinct OpenAPI
+#: ``scheme_name`` (``AdminBearer``) so consumer apps that mount both
+#: ``current_user`` (``HTTPBearer``) and ``require_admin`` routes do not
+#: share a single OpenAPI security scheme between user and admin tokens.
+_bearer = HTTPBearer(
+    scheme_name="AdminBearer",
+    description="Admin session JWT (from admin_bearer or /auth/admin/login).",
+    auto_error=False,
+)
 
 
 def require_admin(
@@ -127,6 +134,22 @@ def require_admin(
     from parbaked.runtime import _pb_from_request
 
     bearer_token = creds.credentials if isinstance(creds, HTTPAuthorizationCredentials) else None
+
+    # Fail closed on an explicit ``Authorization: Bearer`` header with an
+    # empty credential: FastAPI's ``HTTPBearer(auto_error=False)`` drops an
+    # empty token to ``None``, which would otherwise silently fall back to
+    # an ambient admin cookie (unlike a whitespace-only token, which 401s).
+    if bearer_token is None:
+        raw_auth = request.headers.get("authorization")
+        if raw_auth is not None:
+            stripped = raw_auth.strip()
+            scheme = stripped.split(None, 1)[0].lower() if stripped else ""
+            if scheme == "bearer":
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Admin session invalid or expired.",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
 
     if bearer_token is not None:
         token = bearer_token

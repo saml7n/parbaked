@@ -577,6 +577,37 @@ def test_malformed_authorization_header_without_cookie_returns_401(
         assert r.status_code == 401
 
 
+def test_empty_bearer_fails_closed_even_with_valid_cookie(
+    app_setup, hermetic_parbaked_env: None
+) -> None:
+    """An explicit empty or whitespace-only ``Authorization: Bearer`` header
+    must fail closed with 401 rather than falling back to a valid admin cookie."""
+    client, pb = app_setup
+    _force_admin_session(client, pb.config)
+
+    for header in ("Bearer", "Bearer   ", "bearer"):
+        r = client.get("/custom-admin", headers={"Authorization": header})
+        assert r.status_code == 401, (header, r.status_code, r.text)
+        assert r.headers.get("www-authenticate") == "Bearer"
+
+
+def test_openapi_bearer_scheme_distinct_from_current_user(
+    app_setup, hermetic_parbaked_env: None
+) -> None:
+    """``require_admin`` advertises ``AdminBearer`` in OpenAPI, distinct from
+    ``current_user``'s ``HTTPBearer`` scheme so clients do not reuse user JWTs
+    on admin routes."""
+    client, _ = app_setup
+    schema = client.get("/openapi.json").json()
+    schemes = schema.get("components", {}).get("securitySchemes", {})
+    assert "AdminBearer" in schemes
+    assert schemes["AdminBearer"]["type"] == "http"
+    assert schemes["AdminBearer"]["scheme"] == "bearer"
+    admin_op = schema["paths"]["/custom-admin"]["get"]
+    assert {"AdminBearer": []} in admin_op.get("security", [])
+    assert {"HTTPBearer": []} not in admin_op.get("security", [])
+
+
 def test_html_admin_csrf_behavior_preserved_with_bearer_header(
     app_setup, hermetic_parbaked_env: None
 ) -> None:
