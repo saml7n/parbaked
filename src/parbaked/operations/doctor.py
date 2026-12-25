@@ -333,9 +333,23 @@ def _check_secrets(config: ParbakedConfig, project_root: Path) -> DoctorCheck:
             f"PARBAKED_APPROVAL_TOKEN_SECRET is shorter than {MIN_JWT_SECRET_LEN} characters"
         )
 
+    dotenv_vals: dict[str, str | None] = {}
+    dotenv_file = project_root / ".env"
+    if dotenv_file.exists():
+        with contextlib.suppress(Exception):
+            from dotenv import dotenv_values
+
+            dotenv_vals = dotenv_values(dotenv_file)
+
+    def _has_env_secret(env_key: str) -> bool:
+        return bool(os.environ.get(env_key) or dotenv_vals.get(env_key))
+
     if is_prod and not config.admin_email:
-        admin_pw = getattr(config, "admin_password", None) or os.environ.get(
-            "PARBAKED_ADMIN_PASSWORD", ""
+        admin_pw = (
+            getattr(config, "admin_password", None)
+            or os.environ.get("PARBAKED_ADMIN_PASSWORD", "")
+            or dotenv_vals.get("PARBAKED_ADMIN_PASSWORD")
+            or ""
         )
         if not admin_pw:
             fails.append("PARBAKED_ADMIN_PASSWORD is missing in password mode")
@@ -343,12 +357,21 @@ def _check_secrets(config: ParbakedConfig, project_root: Path) -> DoctorCheck:
     secrets_file = project_root / ".parbaked.json"
     if secrets_file.exists():
         if is_prod:
-            missing_env_secret = (
-                not os.environ.get("PARBAKED_JWT_SECRET")
-                or not os.environ.get("PARBAKED_APPROVAL_TOKEN_SECRET")
-                or (not config.admin_email and not os.environ.get("PARBAKED_ADMIN_PASSWORD"))
+            cached_data: dict[str, Any] = {}
+            with contextlib.suppress(OSError, ValueError):
+                raw_cache = json.loads(secrets_file.read_text(encoding="utf-8"))
+                if isinstance(raw_cache, dict):
+                    cached_data = raw_cache
+            cache_supplies_secret = any(
+                bool(cached_data.get(cache_key)) and not _has_env_secret(env_key)
+                for cache_key, env_key in (
+                    ("jwt_secret", "PARBAKED_JWT_SECRET"),
+                    ("approval_token_secret", "PARBAKED_APPROVAL_TOKEN_SECRET"),
+                    ("admin_password", "PARBAKED_ADMIN_PASSWORD"),
+                )
+                if cache_key != "admin_password" or not config.admin_email
             )
-            if missing_env_secret:
+            if cache_supplies_secret:
                 fails.append(".parbaked.json must not be used in prod (use env vars)")
             else:
                 warns.append(
