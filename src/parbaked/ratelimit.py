@@ -209,9 +209,7 @@ class _PreHandlerRateLimitMiddleware(BaseHTTPMiddleware):
         call_next,  # noqa: ANN001 — Starlette signature
     ) -> Response:
         app = request.scope.get("app")
-        limiter: Limiter | None = (
-            getattr(app.state, "limiter", None) if app is not None else None
-        )
+        limiter: Limiter | None = getattr(app.state, "limiter", None) if app is not None else None
         if limiter is None or not getattr(limiter, "enabled", True):
             # No limiter wired — pass through. Defensive guard; the
             # middleware is only mounted by ``install_rate_limiting``
@@ -259,8 +257,7 @@ class _PreHandlerRateLimitMiddleware(BaseHTTPMiddleware):
             else ""
         )
         is_rate_limited = bool(endpoint_name) and (
-            endpoint_name in limiter._route_limits
-            or endpoint_name in limiter._dynamic_route_limits
+            endpoint_name in limiter._route_limits or endpoint_name in limiter._dynamic_route_limits
         )
         if not is_rate_limited:
             return await call_next(request)
@@ -272,9 +269,7 @@ class _PreHandlerRateLimitMiddleware(BaseHTTPMiddleware):
         # ``RateLimitExceeded`` on overflow; the local handler below
         # turns it into the standard slowapi 429 envelope.
         try:
-            limiter._check_request_limit(
-                request, endpoint_func, in_middleware=False
-            )
+            limiter._check_request_limit(request, endpoint_func, in_middleware=False)
         except RateLimitExceeded as exc:
             # Hand off to slowapi's standard 429 builder so the
             # response shape (envelope + ``x-ratelimit-*`` headers +
@@ -314,7 +309,12 @@ class _PreHandlerRateLimitMiddleware(BaseHTTPMiddleware):
         return response
 
 
-def install_rate_limiting(app: FastAPI, config: ParbakedConfig) -> Limiter:
+def install_rate_limiting(
+    app: FastAPI,
+    config: ParbakedConfig,
+    *,
+    register_middleware: bool = True,
+) -> Limiter:
     """Wire a per-IP rate limiter onto ``app``. Idempotent.
 
     Returns the configured :class:`Limiter` so the caller can pass it into
@@ -353,6 +353,7 @@ def install_rate_limiting(app: FastAPI, config: ParbakedConfig) -> Limiter:
     """
     limiter = getattr(app.state, "limiter", None)
     if limiter is None:
+
         def key_func(request: Request) -> str:
             # Fall back to the proxy's IP rather than None — slowapi keys must
             # be strings. An anonymous "unknown" bucket is still safer than
@@ -404,6 +405,7 @@ def install_rate_limiting(app: FastAPI, config: ParbakedConfig) -> Limiter:
         # The pre-handler middleware must therefore be added FIRST
         # (innermost of the two we add here), with PolicyHeader added
         # SECOND so it ends up outermost.
-        app.add_middleware(_PreHandlerRateLimitMiddleware)
-        app.add_middleware(_RateLimitPolicyHeaderMiddleware)
+        if register_middleware:
+            app.add_middleware(_PreHandlerRateLimitMiddleware)
+            app.add_middleware(_RateLimitPolicyHeaderMiddleware)
     return limiter
