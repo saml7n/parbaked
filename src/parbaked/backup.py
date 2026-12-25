@@ -455,6 +455,9 @@ class ServerLock:
         _unlock(self._fh)
         self._fh.close()
         self._fh = None
+        if os.name == "nt":  # Windows can't unlink a file that is still open
+            with contextlib.suppress(OSError):
+                self.path.unlink()
 
 
 def _same_file(fh: IO[str], path: Path) -> bool:
