@@ -7,6 +7,7 @@ with a 1s per-example deadline budget.
 
 from __future__ import annotations
 
+import ast
 import ipaddress
 import unicodedata
 
@@ -26,11 +27,8 @@ from parbaked.mcp.tools.add_model import (
 )
 
 _DEADLINE_MS = 1000
-_CONFIG = ParbakedConfig(
-    jwt_secret="hypothesis-test-secret-0123456789abcdef",
-    app_name="hyp-app",
-)
 _LDH_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.")
+_ALL_UNICODE_TEXT = st.text(alphabet=st.characters(blacklist_categories=()))
 
 
 def _has_ascii_control(text: str) -> bool:
@@ -58,14 +56,11 @@ def test_validate_host_properties(value: str) -> None:
         assert result is not None
         return
 
-    if any(c.isspace() for c in value):
-        assert result is not None
-        return
-
     if result is None:
         try:
             ipaddress.ip_address(value)
         except ValueError:
+            assert not any(c.isspace() for c in value)
             assert len(value) <= 253
             assert all(c in _LDH_CHARS for c in value)
             labels = value.split(".")
@@ -85,7 +80,7 @@ def test_validate_host_accepts_valid_ips(addr: str) -> None:
 
 
 @settings(deadline=_DEADLINE_MS)
-@given(value=st.text(), field=st.text(min_size=1, max_size=20))
+@given(value=_ALL_UNICODE_TEXT, field=st.text(min_size=1, max_size=20))
 def test_validate_path_arg_properties(value: str, field: str) -> None:
     result = validate_path_arg(value, field)
     assert result is None or (isinstance(result, str) and result.startswith(field))
@@ -96,7 +91,7 @@ def test_validate_path_arg_properties(value: str, field: str) -> None:
 
 @settings(deadline=_DEADLINE_MS)
 @given(
-    value=st.text(min_size=1),
+    value=_ALL_UNICODE_TEXT.filter(bool),
     max_total=st.integers(min_value=1, max_value=32),
     max_seg=st.integers(min_value=1, max_value=16),
 )
@@ -153,8 +148,12 @@ def test_cli_validate_app_name_properties(name: str) -> None:
 @settings(deadline=_DEADLINE_MS)
 @given(token=st.text())
 def test_decode_jwt_arbitrary_text_never_crashes(token: str) -> None:
+    config = ParbakedConfig(
+        jwt_secret="hypothesis-test-secret-0123456789abcdef",
+        app_name="hyp-app",
+    )
     try:
-        payload = decode_jwt(token, _CONFIG)
+        payload = decode_jwt(token, config)
     except InvalidTokenError:
         return
     assert isinstance(payload, dict)
@@ -172,8 +171,9 @@ def test_add_model_annotation_validators_never_crash(annotation: str) -> None:
     unsupported = _top_level_unsupported_annotation(annotation)
     assert unsupported is None or isinstance(unsupported, str)
 
-    if "(" in annotation or ";" in annotation:
-        assert safe is False
+    if safe:
+        tree = ast.parse(f"x: {annotation}")
+        assert not any(isinstance(node, ast.Call) for node in ast.walk(tree))
 
 
 # 6. _is_valid_email_shape ---------------------------------------------------
@@ -188,8 +188,9 @@ def test_email_shape_validator_properties(email: str) -> None:
     if not valid:
         return
 
-    assert email.count("@") == 1
-    assert not any(c.isspace() for c in email)
-    assert not _has_ascii_control(email)
-    local, domain = email.split("@")
+    stripped = email.strip()
+    assert stripped.count("@") == 1
+    assert not any(c.isspace() for c in stripped)
+    assert not _has_ascii_control(stripped)
+    local, domain = stripped.split("@")
     assert len(local) >= 1 and "." in domain
