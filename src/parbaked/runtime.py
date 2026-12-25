@@ -34,11 +34,14 @@ import importlib.util
 import inspect
 import logging
 import re
+import stat
 import sys
+from os import stat_result
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import PlainTextResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
@@ -1256,31 +1259,31 @@ def _autoload_consumer_hooks(project_root: Path) -> dict[str, Any]:
 def _mount_security_txt(app: FastAPI, config: ParbakedConfig, frontend: StaticFiles | None) -> None:
     """Serve the app's disclosure settings only as a fallback."""
     path = "/.well-known/security.txt"
-    if not (config.security_txt_contact and config.security_txt_expires):
-        return
     if any(getattr(route, "path", None) == path for route in app.routes):
         return
-    fields = (
-        ("Contact", config.security_txt_contact),
-        ("Expires", config.security_txt_expires),
-        ("Policy", config.security_txt_policy),
-        ("Canonical", config.security_txt_canonical),
-        ("Preferred-Languages", config.security_txt_preferred_languages),
-    )
-    body = "".join(f"{field}: {value}\n" for field, value in fields if value).encode("utf-8")
+
+    def lookup_static_file() -> tuple[str, stat_result] | None:
+        if frontend is None:
+            return None
+        full_path, result = frontend.lookup_path(path.lstrip("/"))
+        if result is not None and stat.S_ISREG(result.st_mode):
+            return full_path, result
+        return None
+
+    try:
+        body = config._render_security_txt()
+    except ValueError:
+        if lookup_static_file() is not None:
+            return
+        raise
+    if body is None:
+        return
 
     @app.api_route(path, methods=["GET", "HEAD"], include_in_schema=False)
     @app.state.limiter.exempt
     async def security_txt(request: Request) -> Response:
-        if frontend is not None:
-            try:
-                static_response = await frontend.get_response(path.lstrip("/"), request.scope)
-            except StarletteHTTPException as exc:
-                if exc.status_code != 404:
-                    raise
-            else:
-                if static_response.status_code != 404:
-                    return static_response
+        if frontend is not None and (found := await run_in_threadpool(lookup_static_file)):
+            return frontend.file_response(*found, request.scope)
         return PlainTextResponse(
             b"" if request.method == "HEAD" else body,
             headers={"Content-Length": str(len(body))},

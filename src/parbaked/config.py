@@ -23,13 +23,14 @@ import unicodedata
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 from pydantic import (
     BaseModel,
     ConfigDict,
     EmailStr,
     Field,
+    SkipValidation,
     field_validator,
     model_validator,
 )
@@ -377,6 +378,9 @@ _SECURITY_TXT_URI_RE = re.compile(
     rf"(?:{_SECURITY_TXT_URI_CHAR}|/)*(?:\?(?:{_SECURITY_TXT_URI_CHAR}|[/?])*)?"
     rf"(?:#(?:{_SECURITY_TXT_URI_CHAR}|[/?])*)?"
 )
+_SECURITY_TXT_HTTP_AUTHORITY_RE = re.compile(
+    r"(?:[^@\[\]]*@)?(?:\[[^\[\]]+\]|[^:@\[\]]+)(?::[0-9]*)?"
+)
 _SECURITY_TXT_EXPIRES_RE = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}"
     r"(?:\.[0-9]+)?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
@@ -394,6 +398,17 @@ line, no boot-time failure. For auth surfaces (``/auth/login``,
 silent-bypass is a security control quietly going dark. Validate at
 config load instead.
 """
+
+
+def _parse_security_txt_uri(value: str) -> SplitResult:
+    if not _SECURITY_TXT_URI_RE.fullmatch(value):
+        raise ValueError
+    uri = urlsplit(value)
+    if uri.scheme in {"http", "https"}:
+        if not uri.hostname or not _SECURITY_TXT_HTTP_AUTHORITY_RE.fullmatch(uri.netloc):
+            raise ValueError
+        _ = uri.port
+    return uri
 
 
 class ParbakedConfig(BaseSettings):
@@ -488,24 +503,12 @@ class ParbakedConfig(BaseSettings):
     )
 
     # ---- Security disclosure ---------------------------------------------
-    security_txt_contact: str | None = None
-    security_txt_expires: str | None = None
-    security_txt_policy: str | None = None
-    security_txt_canonical: str | None = None
-    security_txt_preferred_languages: str = "en"
-
-    @field_validator(
-        "security_txt_contact",
-        "security_txt_expires",
-        "security_txt_policy",
-        "security_txt_canonical",
-        "security_txt_preferred_languages",
-    )
-    @classmethod
-    def _validate_security_txt_line(cls, value: str | None) -> str | None:
-        if value and value.splitlines() != [value]:
-            raise ValueError("security.txt field values must be on one line")
-        return value.strip() if value is not None else None
+    # Validate only when the runtime needs the fallback, not when the app supplies its own file.
+    security_txt_contact: SkipValidation[str | None] = None
+    security_txt_expires: SkipValidation[str | None] = None
+    security_txt_policy: SkipValidation[str | None] = None
+    security_txt_canonical: SkipValidation[str | None] = None
+    security_txt_preferred_languages: SkipValidation[str | None] = "en"
 
     @field_validator("security_txt_expires", mode="before")
     @classmethod
@@ -515,21 +518,31 @@ class ParbakedConfig(BaseSettings):
             return stamp[:-6] + "Z" if stamp.endswith("+00:00") else stamp
         return value
 
-    @model_validator(mode="after")
-    def _validate_security_txt_disclosure(self) -> ParbakedConfig:
-        contact = self.security_txt_contact
-        expires = self.security_txt_expires
+    def _render_security_txt(self) -> bytes | None:
+        fields = {
+            "Contact": self.security_txt_contact,
+            "Expires": self.security_txt_expires,
+            "Policy": self.security_txt_policy,
+            "Canonical": self.security_txt_canonical,
+            "Preferred-Languages": self.security_txt_preferred_languages,
+        }
+        for field, value in fields.items():
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                raise ValueError(f"security.txt {field} must be text")
+            value = value[:-2] if value.endswith("\r\n") else value.removesuffix("\n")
+            if value and value.splitlines() != [value]:
+                raise ValueError("security.txt field values must be on one line")
+            fields[field] = value.strip()
+
+        contact = fields["Contact"]
+        expires = fields["Expires"]
         if not (contact and expires):
-            return self
+            return None
         try:
-            if not _SECURITY_TXT_URI_RE.fullmatch(contact):
-                raise ValueError
-            uri = urlsplit(contact)
-            if uri.scheme in {"http", "https"}:
-                if not uri.hostname:
-                    raise ValueError
-                _ = uri.port
-            if uri.scheme == "mailto" and not uri.path:
+            uri = _parse_security_txt_uri(contact)
+            if uri.scheme == "mailto" and (uri.netloc or not (uri.path or uri.query)):
                 raise ValueError
             if not (uri.netloc or uri.path or uri.query):
                 raise ValueError
@@ -543,7 +556,15 @@ class ParbakedConfig(BaseSettings):
             raise ValueError(
                 "security.txt Expires must be an RFC 3339 timestamp with timezone"
             ) from None
-        return self
+        for field in ("Canonical", "Policy"):
+            value = fields[field]
+            if value:
+                try:
+                    if _parse_security_txt_uri(value).scheme != "https":
+                        raise ValueError
+                except ValueError:
+                    raise ValueError(f"security.txt {field} must be a valid HTTPS URI") from None
+        return "".join(f"{field}: {value}\n" for field, value in fields.items() if value).encode()
 
     # ---- Auth secrets ---------------------------------------------------
     jwt_secret: str = Field(
