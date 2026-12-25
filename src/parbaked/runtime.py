@@ -1113,21 +1113,27 @@ def _autoload_consumer_models(project_root: Path | None = None) -> list[str]:
     instead, matching ``_discover_routes``' contract for broken route
     files (#181).
 
-    Returns the sorted list of consumer-side tables the import added to
-    ``SQLModel.metadata`` (#306). The banner uses this to confirm that
-    ``models.py`` was picked up and which tables it declared.
+    Returns the sorted list of consumer-side tables for the boot banner
+    (#306). Reuse an import from the same project so SQLModel table
+    declarations are not executed twice in one process.
     """
     import importlib
-    from pathlib import Path as _P
 
     from sqlmodel import SQLModel
 
-    root = (project_root if project_root is not None else _P.cwd()).resolve()
+    root = (project_root if project_root is not None else Path.cwd()).resolve()
     models_file = root / "models.py"
     models_pkg = root / "models"
     if not models_file.exists() and not models_pkg.is_dir():
         return []
     offender = models_file if models_file.exists() else models_pkg
+    cached_file = getattr(sys.modules.get("models"), "__file__", None)
+    if cached_file:
+        cached_path = Path(cached_file).resolve()
+        if cached_path in {models_file.resolve(), (models_pkg / "__init__.py").resolve()}:
+            return sorted(
+                name for name in SQLModel.metadata.tables if name not in _PARBAKED_OWNED_TABLES
+            )
     # Make project_root importable in case the consumer's project isn't an
     # installed package. Shared with the hooks autoload via
     # ``ensure_project_root_importable`` (#428) — both helpers need the
@@ -1137,9 +1143,7 @@ def _autoload_consumer_models(project_root: Path | None = None) -> list[str]:
     # already resolved); the hooks branch leaves it behind for the
     # lifetime of the process (hook bodies fire later).
     added = ensure_project_root_importable(root)
-    # Pop any cached models module from a different root (test/dev
-    # scenarios that boot multiple parbaked apps in one process).
-    # Production sees this branch on second-and-onwards reloads.
+    # Discard a cached models module from a different project.
     sys.modules.pop("models", None)
     before = set(SQLModel.metadata.tables)
     try:
@@ -1156,24 +1160,12 @@ def _autoload_consumer_models(project_root: Path | None = None) -> list[str]:
         if added:
             with contextlib.suppress(ValueError):
                 sys.path.remove(str(root))
-    # Compute consumer-side additions: tables registered during the
-    # import that aren't parbaked-owned. Subtracting the ``before`` set
-    # too means a test that imports ``models.py`` twice in one process
-    # still reports the tables on the second boot — the second import
-    # is a no-op for sys.modules but the metadata snapshot already
-    # contains them. (Tests that need a fresh snapshot pop the cached
-    # module from sys.modules; see test_models_autoload.)
     after = set(SQLModel.metadata.tables)
     new_consumer = sorted(
         name for name in after if name not in _PARBAKED_OWNED_TABLES and name not in before
     )
     if new_consumer:
         return new_consumer
-    # Second-boot case: ``models`` is already in sys.modules from a
-    # prior call in the same process, ``before`` already contained the
-    # tables, so the subtraction-against-before came up empty. Fall
-    # back to "everything in metadata that isn't parbaked-owned" so the
-    # banner still reflects what the consumer has declared.
     return sorted(name for name in after if name not in _PARBAKED_OWNED_TABLES)
 
 
