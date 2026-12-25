@@ -14,9 +14,26 @@ import pytest
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX PID signals and process groups")
-@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
-def test_dev_runner_stops_uvicorn_reload_listener(tmp_path: Path, signum: signal.Signals) -> None:
-    (tmp_path / "sample.py").write_text("from fastapi import FastAPI\napp = FastAPI()\n")
+@pytest.mark.parametrize(
+    ("signum", "drain"),
+    [("SIGINT", False), ("SIGTERM", False), ("SIGHUP", False), ("SIGTERM", True)],
+)
+def test_dev_runner_stops_uvicorn_reload_listener(tmp_path: Path, signum: str, drain: bool) -> None:
+    app = "from fastapi import FastAPI\napp = FastAPI()\n"
+    if drain:
+        app += (
+            "import asyncio\nfrom pathlib import Path\n"
+            "@app.get('/slow')\n"
+            "async def slow():\n"
+            "    Path('request-started').touch()\n"
+            "    await asyncio.sleep(6)\n"
+            "    return {'finished': True}\n"
+            "@app.on_event('shutdown')\n"
+            "async def shutdown():\n"
+            "    await asyncio.sleep(5)\n"
+            "    Path('shutdown-finished').touch()\n"
+        )
+    (tmp_path / "sample.py").write_text(app)
     with socket.socket() as candidate:
         candidate.bind(("127.0.0.1", 0))
         port = candidate.getsockname()[1]
@@ -69,8 +86,25 @@ def test_dev_runner_stops_uvicorn_reload_listener(tmp_path: Path, signum: signal
             else:
                 pytest.fail(f"Uvicorn did not start:\n{log.read_text()}")
 
-            proc.send_signal(signum)
-            assert proc.wait(timeout=10) == 0
+            sig = getattr(signal, signum)
+            if drain:
+                with contextlib.closing(
+                    http.client.HTTPConnection("127.0.0.1", port, timeout=12)
+                ) as conn:
+                    conn.request("GET", "/slow")
+                    deadline = time.monotonic() + 5
+                    while not (tmp_path / "request-started").exists():
+                        assert time.monotonic() < deadline, log.read_text()
+                        time.sleep(0.05)
+                    proc.send_signal(sig)
+                    response = conn.getresponse()
+                    assert response.status == 200
+                    assert response.read() == b'{"finished":true}'
+            else:
+                proc.send_signal(sig)
+            assert proc.wait(timeout=20) == 0
+            if drain:
+                assert (tmp_path / "shutdown-finished").exists()
             with pytest.raises(ProcessLookupError):
                 os.kill(int(pid_file.read_text()), 0)
             with socket.socket() as probe:

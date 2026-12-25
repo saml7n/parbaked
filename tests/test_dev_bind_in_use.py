@@ -218,8 +218,9 @@ def test_dev_preflight_bind_check_catches_race_loser(
          patch(
              "parbaked.cli.ops.subprocess.run",
              side_effect=_capture_run(captured),
-         ):
+         ), patch("parbaked.cli.ops._run_uvicorn_child") as launch:
         result = runner.invoke(app, ["dev", "--port", "8765"])
+    launch.assert_not_called()
     assert result.exit_code == 1, result.output
     # Friendly envelope shape — same as the #315 pre-flight branch.
     assert "Port 8765 is already in use" in result.output
@@ -296,8 +297,10 @@ def test_dev_preflight_existing_315_path_still_works(
 
     with patch("parbaked.cli.ops.socket.socket", _FakeSocketAlreadyListening), \
          patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_lsof_run):
+         patch("parbaked.cli.ops.subprocess.run", side_effect=fake_lsof_run), \
+         patch("parbaked.cli.ops._run_uvicorn_child") as launch:
         result = runner.invoke(app, ["dev", "--port", "8765"])
+    launch.assert_not_called()
     assert result.exit_code == 1, result.output
     assert "Port 8765 is already in use" in result.output
     assert "4823" in result.output  # PID from lsof
@@ -568,8 +571,9 @@ def test_concurrent_dev_invocations_loser_surfaces_envelope(
          patch(
              "parbaked.cli.ops.subprocess.run",
              side_effect=_capture_run(captured_b),
-         ):
+         ), patch("parbaked.cli.ops._run_uvicorn_child") as launch:
         result_b = CliRunner().invoke(app, ["dev", "--port", "8765"])
+    launch.assert_not_called()
     assert result_b.exit_code == 1, result_b.output
     # Friendly envelope: the loser's stderr/output carries the
     # parbaked message, NOT a Python traceback.
@@ -654,10 +658,12 @@ def test_kernel_bind_arbitration_against_real_socket(
         # arbitration here, not the FakeSocket mock. Only patch
         # ``subprocess.run`` (so uvicorn doesn't actually exec).
         with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-             patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+             patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run), \
+             patch("parbaked.cli.ops._run_uvicorn_child") as launch:
             result = CliRunner().invoke(
                 app, ["dev", "--port", str(held_port)]
             )
+        launch.assert_not_called()
 
         assert result.exit_code == 1, result.output
         assert f"Port {held_port} is already in use" in result.output, (

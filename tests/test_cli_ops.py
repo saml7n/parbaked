@@ -619,7 +619,7 @@ def test_dev_rejects_out_of_range_port(
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run") as run_mock:
+         patch("parbaked.cli.ops._run_uvicorn_child") as run_mock:
         result = runner.invoke(app, ["dev", "--port", bad_port])
     assert result.exit_code != 0
     # Message names the offending value AND the valid range, so the operator
@@ -721,7 +721,7 @@ def test_dev_rejects_non_integer_parbaked_dev_port(
     _kernel_project(tmp_path)
     monkeypatch.setenv("PARBAKED_DEV_PORT", "not-a-port")
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run") as run_mock:
+         patch("parbaked.cli.ops._run_uvicorn_child") as run_mock:
         result = runner.invoke(app, ["dev"])
     assert result.exit_code != 0
     assert "not-a-port" in result.output
@@ -813,7 +813,7 @@ def test_dev_without_parbaked_toml_errors_with_scaffold_hint(
     """
     monkeypatch.chdir(tmp_path)
     with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run") as run_mock:
+         patch("parbaked.cli.ops._run_uvicorn_child") as run_mock:
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 1
     # Canonical outside-project envelope — byte-identical to what every

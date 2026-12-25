@@ -549,17 +549,23 @@ def _emit_port_in_use(port: int) -> None:
         )
 
 
-def _stop_uvicorn(proc: subprocess.Popen, *, process_group: bool) -> None:
+_UVICORN_SHUTDOWN_TIMEOUT = 15.0
+
+
+def _stop_uvicorn(proc: subprocess.Popen, *, process_group: bool) -> int:
     if not process_group:
         proc.terminate()
         try:
-            proc.wait(timeout=5)
+            proc.wait(timeout=_UVICORN_SHUTDOWN_TIMEOUT)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
-        return
+            error("Uvicorn did not shut down in time and was killed.")
+            return 1
+        return 0
 
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + _UVICORN_SHUTDOWN_TIMEOUT
+    forced = False
     with contextlib.suppress(ProcessLookupError):
         os.killpg(proc.pid, signal.SIGTERM)
         while time.monotonic() < deadline:
@@ -567,7 +573,11 @@ def _stop_uvicorn(proc: subprocess.Popen, *, process_group: bool) -> None:
             os.killpg(proc.pid, 0)
             time.sleep(0.05)
         os.killpg(proc.pid, signal.SIGKILL)
+        forced = True
     proc.wait()
+    if forced:
+        error("Uvicorn did not shut down in time and was killed.")
+    return int(forced)
 
 
 def _run_uvicorn_child(
@@ -583,7 +593,10 @@ def _run_uvicorn_child(
     process_group = os.name == "posix"
     try:
         if threading.current_thread() is threading.main_thread():
-            for signum in (signal.SIGINT, signal.SIGTERM):
+            signals = [signal.SIGINT, signal.SIGTERM]
+            if process_group:
+                signals.append(signal.SIGHUP)
+            for signum in signals:
                 handlers[signum] = signal.signal(signum, request_stop)
 
         # Keep uv and the reload worker in a group we can stop together.
@@ -598,8 +611,8 @@ def _run_uvicorn_child(
                     return subprocess.CompletedProcess(cmd, rc)
         except KeyboardInterrupt:
             pass
-        _stop_uvicorn(proc, process_group=process_group)
-        return subprocess.CompletedProcess(cmd, 0)
+        rc = _stop_uvicorn(proc, process_group=process_group)
+        return subprocess.CompletedProcess(cmd, rc)
     finally:
         for signum, handler in handlers.items():
             signal.signal(signum, handler)
@@ -634,7 +647,7 @@ def _run_uvicorn_with_bind_check(
     window; this wrapper covers the residual microseconds-wide sliver
     between our ``bind()`` close and uvicorn's ``bind()`` open.
 
-    SIGINT and SIGTERM stop the child before returning a clean exit.
+    SIGINT, SIGTERM and POSIX SIGHUP stop the child before exiting.
     """
     import tempfile
 
