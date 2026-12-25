@@ -62,9 +62,9 @@ def test_middleware_stack_order_at_startup_with_frontend(
     expected_outermost_first = [entry[0] for entry in reversed(_MIDDLEWARE_STACK)]
     assert registered == expected_outermost_first
     assert registered == [
+        SecurityHeadersMiddleware,
         _RateLimitPolicyHeaderMiddleware,
         _PreHandlerRateLimitMiddleware,
-        SecurityHeadersMiddleware,
         ContentTypeGuardMiddleware,
         BodySizeLimitMiddleware,
         SPAFallbackMiddleware,
@@ -83,9 +83,9 @@ def test_middleware_stack_order_at_startup_without_frontend(
     registered = [m.cls for m in app.user_middleware]
     assert SPAFallbackMiddleware not in registered
     assert registered == [
+        SecurityHeadersMiddleware,
         _RateLimitPolicyHeaderMiddleware,
         _PreHandlerRateLimitMiddleware,
-        SecurityHeadersMiddleware,
         ContentTypeGuardMiddleware,
         BodySizeLimitMiddleware,
     ]
@@ -141,9 +141,9 @@ def test_request_hits_middlewares_in_documented_order(
     client = TestClient(app)
 
     expected_order = [
+        "SecurityHeadersMiddleware",
         "_RateLimitPolicyHeaderMiddleware",
         "_PreHandlerRateLimitMiddleware",
-        "SecurityHeadersMiddleware",
         "ContentTypeGuardMiddleware",
         "BodySizeLimitMiddleware",
         "SPAFallbackMiddleware",

@@ -1540,9 +1540,9 @@ def _build_middleware_stack() -> tuple[tuple[type, Any, bool], ...]:
     outermost last; Starlette ``add_middleware`` is LIFO).
 
     Request execution order (outermost → innermost):
-      1. ``_RateLimitPolicyHeaderMiddleware`` (mandatory)
-      2. ``_PreHandlerRateLimitMiddleware`` (mandatory)
-      3. ``SecurityHeadersMiddleware`` (mandatory)
+      1. ``SecurityHeadersMiddleware`` (mandatory)
+      2. ``_RateLimitPolicyHeaderMiddleware`` (mandatory)
+      3. ``_PreHandlerRateLimitMiddleware`` (mandatory)
       4. ``ContentTypeGuardMiddleware`` (mandatory)
       5. ``BodySizeLimitMiddleware`` (mandatory)
       6. ``SPAFallbackMiddleware`` (optional — only when ``spa_root`` exists)
@@ -1562,9 +1562,9 @@ def _build_middleware_stack() -> tuple[tuple[type, Any, bool], ...]:
         (SPAFallbackMiddleware, _spa_fallback_kwargs, False),
         (BodySizeLimitMiddleware, _body_size_limit_kwargs, True),
         (ContentTypeGuardMiddleware, {}, True),
-        (SecurityHeadersMiddleware, _security_headers_kwargs, True),
         (_PreHandlerRateLimitMiddleware, {}, True),
         (_RateLimitPolicyHeaderMiddleware, {}, True),
+        (SecurityHeadersMiddleware, _security_headers_kwargs, True),
     )
 
 
