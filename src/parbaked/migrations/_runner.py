@@ -346,7 +346,6 @@ _RACE_ERROR_MARKERS = (
     "database is locked",
     "database table is locked",
     "database schema is locked",
-    "duplicate column name",
 )
 
 
