@@ -29,8 +29,9 @@ from uuid import UUID, uuid4
 
 import bcrypt
 import jwt
-from sqlalchemy import DateTime, case, literal, or_, update
+from sqlalchemy import DateTime, String, case, cast, literal, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import Session, select
 
 from parbaked._time import as_utc
@@ -882,7 +883,11 @@ def authenticate_user(
     # Lookup is case-insensitive — emails are stored lower-cased at
     # signup (#164) so "Foo@X.com" and "foo@x.com" resolve to the same
     # account.
-    user = session.exec(select(User).where(User.email == email.lower())).first()
+    lock_text = cast(User.locked_until, String)
+    account = session.exec(
+        select(User, lock_text.label("stored_lock")).where(User.email == email.lower())
+    ).first()
+    user, stored_lock = account if account is not None else (None, None)
     # Same response for "no user" and "wrong password" to avoid
     # enumeration. When the email is unknown we still run bcrypt against
     # a fixed dummy hash so the response time matches the wrong-password
@@ -912,7 +917,8 @@ def authenticate_user(
         .where(
             User.id == user.id,
             User.password_hash == user.password_hash,
-            or_(User.locked_until.is_(None), User.locked_until <= now),
+            # Expiry is checked above; here only check that the stored lock did not change.
+            lock_text.is_not_distinct_from(stored_lock),
         )
         .execution_options(synchronize_session=False)
     )
@@ -1107,6 +1113,8 @@ def complete_password_reset(
     user.magic_link_nonce = ""
     user.failed_login_attempts = 0
     user.locked_until = None
+    flag_modified(user, "failed_login_attempts")
+    flag_modified(user, "locked_until")
     # Forgot-password is the canonical "I think my account is compromised"
     # signal. Revoke every existing session at the same time we rotate
     # the password (#37) so the attacker holding a stolen JWT is kicked.

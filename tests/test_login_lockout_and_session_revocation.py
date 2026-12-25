@@ -18,7 +18,7 @@ from typer.testing import CliRunner
 
 from parbaked._time import as_utc
 from parbaked.app import Parbaked
-from parbaked.auth import service
+from parbaked.auth import _tokens_core, service
 from parbaked.auth.jwt import create_jwt, decode_jwt
 from parbaked.auth.models import User, UserStatus
 from parbaked.auth.passwords import hash_password
@@ -172,6 +172,46 @@ def test_failed_login_works_without_sqlite_update_returning(app_setup, member, t
     assert len(mail.sent) == threshold
 
 
+@pytest.mark.parametrize("password", [PASSWORD, "Incorrect-Password-2"])
+def test_login_honors_restored_lockout_deadline(app_setup, member, monkeypatch, password):
+    client, pb, mail = app_setup
+    now = datetime(2025, 5, 12, 12, tzinfo=UTC)
+    deadline = now + timedelta(minutes=1)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(service, "datetime", Clock)
+    with pb.engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE users SET failed_login_attempts = 2, locked_until = :deadline "
+                "WHERE email = :email"
+            ),
+            {"deadline": deadline.isoformat(), "email": EMAIL},
+        )
+
+    denied = _login(client, password)
+    assert (denied.status_code, denied.json()) == (401, INVALID)
+    assert _lock_state(pb, member) == (2, deadline)
+    assert mail.sent == []
+
+    now = deadline
+    response = _login(client, password)
+    if password == PASSWORD:
+        assert response.status_code == 200
+        assert _lock_state(pb, member) == (0, None)
+        assert mail.sent == []
+    else:
+        assert (response.status_code, response.json()) == (401, INVALID)
+        count, relocked_until = _lock_state(pb, member)
+        assert count == 3
+        assert as_utc(relocked_until) == now + timedelta(minutes=3)
+        assert len(mail.sent) == 1
+
+
 @pytest.mark.parametrize("path", ["/auth/login", "/auth/login/"])
 def test_login_failure_runs_custom_http_exception_handler(app_setup, member, path):
     client, pb, mail = app_setup
@@ -276,8 +316,17 @@ def test_invite_and_magic_link_mint_password_generation(app_setup):
 
 def test_password_reset_revokes_old_generation_in_same_second(app_setup, member, monkeypatch):
     client, pb, _ = app_setup
+    issued_before = datetime.now(UTC).replace(microsecond=100_000)
+    now = issued_before
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(_tokens_core, "datetime", Clock)
+    monkeypatch.setattr(service, "datetime", Clock)
     legacy = create_jwt(member, pb.config)
-    now = datetime.now(UTC)
     with Session(pb.engine) as session:
         user = session.get(User, member)
         user.password_changed_at = now
@@ -287,14 +336,8 @@ def test_password_reset_revokes_old_generation_in_same_second(app_setup, member,
     assert _me(client, old).status_code == _me(client, legacy).status_code == 200
     claims = decode_jwt(old, pb.config)
     assert claims["pwd_iat"] == int(now.timestamp())
-    revocation_time = now.replace(microsecond=999999)
-
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return revocation_time.astimezone(tz)
-
-    monkeypatch.setattr(service, "datetime", Clock)
+    assert claims["iat"] == issued_before.timestamp()
+    now = issued_before.replace(microsecond=200_000)
     new_password = "Sunlit-Thistle-79"
     assert (
         client.post(
@@ -311,6 +354,7 @@ def test_password_reset_revokes_old_generation_in_same_second(app_setup, member,
         session.commit()
     assert _me(client, old).status_code == 401
     assert _login(client).status_code == 401
+    now = issued_before.replace(microsecond=300_000)
     fresh = _login(client, new_password).json()["access_token"]
     assert decode_jwt(fresh, pb.config)["pwd_iat"] == claims["pwd_iat"] + 1
     assert _me(client, fresh).status_code == 200
@@ -325,6 +369,29 @@ def test_password_reset_unlocks_account(app_setup, member):
         user = session.get(User, member)
         reset = create_password_reset_token(member, user.password_hash, pb.config)
 
+    new_password = "Sunlit-Thistle-79"
+    response = client.post(
+        f"/auth/reset/{reset}", data={"password": new_password, "confirm": new_password}
+    )
+    assert response.status_code == 200
+    assert _lock_state(pb, member) == (0, None)
+    assert _login(client, new_password).status_code == 200
+
+
+def test_password_reset_clears_lockout_committed_after_user_load(app_setup, member, monkeypatch):
+    client, pb, _ = app_setup
+    with Session(pb.engine) as session:
+        user = session.get(User, member)
+        reset = create_password_reset_token(member, user.password_hash, pb.config)
+
+    def hash_after_lockout(password):
+        for _ in range(2):
+            assert _login(client, "Incorrect-Password-2").status_code == 401
+        attempts, deadline = _lock_state(pb, member)
+        assert attempts == 2 and deadline is not None
+        return hash_password(password)
+
+    monkeypatch.setattr(service, "hash_password", hash_after_lockout)
     new_password = "Sunlit-Thistle-79"
     response = client.post(
         f"/auth/reset/{reset}", data={"password": new_password, "confirm": new_password}
