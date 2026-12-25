@@ -22,6 +22,8 @@ from __future__ import annotations
 import logging
 import os
 import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -263,10 +265,31 @@ def _set_version(session: Session, version: int) -> None:
     session.commit()
 
 
-def _begin_sqlite_ddl(conn: Connection) -> None:
-    """Open the DBAPI transaction SQLite's legacy mode skips before DDL."""
-    if conn.dialect.name == "sqlite" and not conn.connection.driver_connection.in_transaction:
-        conn.exec_driver_sql("BEGIN")
+@contextmanager
+def _migration_transaction(engine: Engine) -> Iterator[Connection]:
+    """Begin SQLite DDL explicitly when the driver has no transaction.
+
+    With sqlite3 autocommit=True, DBAPI commit/rollback are no-ops even
+    after SQL BEGIN, so that mode also needs explicit SQL to end the DDL
+    transaction. Other modes let SQLAlchemy finish the transaction.
+    """
+    with engine.begin() as conn:
+        if conn.dialect.name != "sqlite":
+            yield conn
+            return
+        driver = conn.connection.driver_connection
+        if not driver.in_transaction:
+            conn.exec_driver_sql("BEGIN")
+        if getattr(driver, "autocommit", None) is not True:
+            yield conn
+            return
+        try:
+            yield conn
+            conn.exec_driver_sql("COMMIT")
+        except BaseException:
+            if driver.in_transaction:
+                conn.exec_driver_sql("ROLLBACK")
+            raise
 
 
 def _users_table_exists(engine: Engine) -> bool:
@@ -274,10 +297,7 @@ def _users_table_exists(engine: Engine) -> bool:
     right starting version for the migration loop."""
     with engine.connect() as conn:
         row = conn.execute(
-            text(
-                "SELECT name FROM sqlite_master "
-                "WHERE type='table' AND name='users'"
-            )
+            text("SELECT name FROM sqlite_master WHERE type='table' AND name='users'")
         ).first()
     return row is not None
 
@@ -386,44 +406,42 @@ def apply_migrations(engine: Engine) -> MigrationResult:
 
     with Session(engine) as session:
         current = _current_version(session)
-        latest = _latest_version_const()
 
-        if was_fresh and current == 0:
-            # Brand-new DB — create_all gave us the latest schema. Most
-            # migrations would be no-ops, but ``_003`` (email
-            # COLLATE NOCASE) DOES need to run: ``create_all`` builds the
-            # email index without the collation clause, and we want fresh
-            # v1.3+ DBs to have the same case-insensitive uniqueness
-            # guarantee as upgraded ones (#261 item 5). The migration is
-            # idempotent (DROP INDEX IF EXISTS + CREATE UNIQUE INDEX),
-            # so calling it here is safe. Other migrations stay skipped
-            # to preserve the v1.3 orphan-column contract (_002).
-            #
-            # A fresh DB is "up to date", not "migrated N steps": there is
-            # no historical schema to advance from, so ``applied`` is 0 and
-            # ``from_version`` is 0 (#982).
-            _run_fresh_db_post_create_steps(engine)
+    latest = _latest_version_const()
+
+    if was_fresh and current == 0:
+        # Brand-new DB — create_all gave us the latest schema. Most
+        # migrations would be no-ops, but ``_003`` (email
+        # COLLATE NOCASE) DOES need to run: ``create_all`` builds the
+        # email index without the collation clause, and we want fresh
+        # v1.3+ DBs to have the same case-insensitive uniqueness
+        # guarantee as upgraded ones (#261 item 5). The migration is
+        # idempotent (DROP INDEX IF EXISTS + CREATE UNIQUE INDEX),
+        # so calling it here is safe. Other migrations stay skipped
+        # to preserve the v1.3 orphan-column contract (_002).
+        #
+        # A fresh DB is "up to date", not "migrated N steps": there is
+        # no historical schema to advance from, so ``applied`` is 0 and
+        # ``from_version`` is 0 (#982).
+        _run_fresh_db_post_create_steps(engine)
+        with Session(engine) as session:
             _set_version(session, latest)
-            return MigrationResult(from_version=0, to_version=latest, applied=0)
+        return MigrationResult(from_version=0, to_version=latest, applied=0)
 
-        if current >= latest:
-            # Already up to date — nothing ran.
-            return MigrationResult(
-                from_version=current, to_version=current, applied=0
-            )
+    if current >= latest:
+        # Already up to date — nothing ran.
+        return MigrationResult(from_version=current, to_version=current, applied=0)
 
-        for idx in range(current, latest):
-            migration = MIGRATIONS[idx]
-            # New transaction per migration so a failure halfway down the
-            # list still records what completed.
-            with engine.begin() as conn:
-                _begin_sqlite_ddl(conn)
-                migration(conn)
+    for idx in range(current, latest):
+        migration = MIGRATIONS[idx]
+        # New transaction per migration so a failure halfway down the
+        # list still records what completed.
+        with _migration_transaction(engine) as conn:
+            migration(conn)
+        with Session(engine) as session:
             _set_version(session, idx + 1)
 
-        return MigrationResult(
-            from_version=current, to_version=latest, applied=latest - current
-        )
+    return MigrationResult(from_version=current, to_version=latest, applied=latest - current)
 
 
 def _run_fresh_db_post_create_steps(engine: Engine) -> None:
@@ -458,8 +476,7 @@ def _run_fresh_db_post_create_steps(engine: Engine) -> None:
     from parbaked.migrations._003_email_lowercase import up as _003
     from parbaked.migrations._009_jobs_idem_unique import up as _009
 
-    with engine.begin() as conn:
-        _begin_sqlite_ddl(conn)
+    with _migration_transaction(engine) as conn:
         _003(conn)
         _009(conn)
 
