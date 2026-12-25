@@ -413,7 +413,7 @@ class Note(SQLModel, table=True):
 React to signup / verify / approve / reject / delete events by dropping a `hooks.py` at the project root (sibling of `models.py`). `create_app()` auto-imports it and wires any module-level callables named `on_signup` / `on_verify` / `on_approve` / `on_reject` / `on_delete` into the active `Parbaked` instance (#288). `parbaked dev` picks this up — no `wsgi.py` needed.
 
 ```python
-# hooks.py — fires after the relevant DB commit.
+# hooks.py
 
 def on_signup(user):
     # Hooks run on the request path. A 200ms network call here adds
@@ -432,7 +432,7 @@ Discovery rules:
 - Module-level symbol with a recognised hook name that isn't callable (`on_signup = "literal"`) → log a WARNING naming the symbol, skip it, keep booting.
 - `hooks.py` that fails to import (syntax error, missing dep) → loud `RuntimeError` naming the file. Same contract as the `models.py` autoload (#181): silently swallowing the failure leaves the consumer with documented-but-non-firing hooks, which is a worse debug experience than a clear boot stop.
 
-Hooks receive the `User` row after the relevant DB mutation has committed; any state you read off `user` reflects the new reality. Exceptions raised inside a hook are logged and swallowed so user code can't crash the auth flow — but the hook still adds its full latency to the response. For genuinely async work (third-party API calls, fan-out notifications) push the event to a queue inside the hook or wrap the call in a daemon `threading.Thread`. See the `parbaked.hooks` docstring for the trade-off in detail.
+`on_signup`, `on_verify`, `on_approve`, and `on_reject` receive the `User` row after the relevant DB mutation has committed. Their exceptions are logged and swallowed, but they still add their full latency to the response. For genuinely async work (third-party API calls, fan-out notifications), push the event to a queue or use a daemon `threading.Thread`. `on_delete` must finish synchronously before the scrub can commit.
 
 > **Tests + advanced wiring.** Explicit `create_app(on_signup=...)` kwargs still work and override `hooks.py` for that hook. Use the kwarg path for test fixtures (mocked hooks) and for any custom factory in a `wsgi.py`; use `hooks.py` for the application itself.
 
@@ -452,20 +452,19 @@ Hooks receive the `User` row after the relevant DB mutation has committed; any s
 
 > **Consumer table responsibility.** `DELETE /auth/me` scrubs the parbaked-owned `users` row. Your tables keyed on `users.id` are your responsibility. Register an `on_delete` hook to cascade-delete (or anonymize) your own rows, or run a cascade DELETE in your own handler. parbaked never touches your tables.
 
+The hook receives a scrubbed snapshot while the stored user row is unchanged. Use a single transaction for consumer cleanup and respect foreign-key order (child rows before parents unless you use a database cascade). If the hook raises, parbaked logs the error, leaves the user row unscrubbed, and returns HTTP 500 instead of 204. parbaked cannot undo changes the hook already committed independently.
+
 ```python
 # hooks.py — auto-discovered by create_app(), see "Lifecycle hooks".
-from sqlmodel import Session, select
+from sqlmodel import select
+from parbaked import session_scope
 from models import Note  # your per-user table
 
 
 def on_delete(user):
-    # Same engine the auth router uses — see "Wiring a per-user table".
-    from parbaked.runtime import _get_active
-    pb = _get_active()
-    with Session(pb.engine) as session:
+    with session_scope() as session:
         for note in session.exec(select(Note).where(Note.user_id == user.id)).all():
             session.delete(note)
-        session.commit()
 ```
 
 `POST /auth/me/email` mints a verify link bound to (user_id, new_email, password_hash fingerprint) and **emails it to the new address** — GDPR-correct flow: prove you can read the destination inbox before parbaked moves the account onto it. The current email is unchanged until the user clicks through. Clicking the verify link swaps the email, revokes outstanding JWTs, and sends a courtesy "your email was changed" notice to **both** the old and the new address (#906 — defense-in-depth so a recently-changed account is also signalled at the NEW inbox if it's attacked again).
@@ -494,7 +493,7 @@ The kernel runtime mounts these without you doing anything:
 - `GET /auth/approve/{token}` / `GET /auth/reject/{token}` — admin magic links from the approval email.
 - `POST /auth/forgot-password` — always 202 (no email enumeration); emails a reset link if the address is on file.
 - `GET /auth/reset/{token}` / `POST /auth/reset/{token}` — set a new password; token bound to current `password_hash` so it's single-use.
-- `DELETE /auth/me` — soft-delete the current user (GDPR Article 17, #275). Returns 204. Scrubs the parbaked-owned `users` row (`email`, `name`, `password_hash`), flips `status` to `rejected`, sets `revoked_at` so outstanding JWTs are killed. The row stays so foreign keys onto `users.id` from consumer tables don't orphan. Audit event `user.deleted` fires; an optional `on_delete` hook fires after with the scrubbed user (see "GDPR account self-service" below).
+- `DELETE /auth/me` — soft-delete the current user (GDPR Article 17, #275). Returns 204. Scrubs the parbaked-owned `users` row (`email`, `name`, `password_hash`), flips `status` to `rejected`, sets `revoked_at` so outstanding JWTs are killed. The row stays so foreign keys onto `users.id` from consumer tables don't orphan. An optional `on_delete` hook receives the scrubbed snapshot before persistence; if it fails, returns 500 without scrubbing the user. Audit event `user.deleted` fires after the scrub commits.
 - `POST /auth/me/email` — request an email change (GDPR Article 16, #275). Returns 202. Mints a verify link bound to the user's current `password_hash`, sends it to the **new** address (prove inbox access before we move), and returns. The current email doesn't change until the user clicks through. 400 if the new email matches the user's current one; 409 only in dashboard-only / no-email mode (#305) where the verify round-trip is impossible. **Duplicate-email targets return the same 202 + `verify_sent` shape as a fresh request** so authenticated users can't probe whether an address is already registered (#654) — the unique-email DB constraint at verify-click time is the actual gate (a verify click for a token whose `new_email` matches another user can't swap the row, see the `conflict` branch in `complete_email_change`). Response body carries `email_delivered: bool` — unlike signup's `email_sent` (which is held constant for anti-enumeration), this is honest on the success path because the user is already authenticated and there's no enumeration channel to protect (#573); on the conflict path the same default `True` is returned (the response is opaque end-to-end).
 - `POST /auth/me/password` — **deliberately NOT exposed** (405 Method Not Allowed). Password changes go exclusively through the `POST /auth/forgot-password` → reset-token flow; see [`docs/data-format-guarantees.md` → Password change flow](docs/data-format-guarantees.md#password-change-flow-571) for the rationale (#571).
 - `GET /auth/me/email/verify/{token}` — landing route for the email-change verify link. Swaps the user's email to the new address, revokes outstanding JWTs, sends a courtesy notice to the **old** address. Audit event `user.email_changed` records both addresses.
@@ -636,6 +635,18 @@ Placeholders:
 - `{user_email}` — `admin_approval_request` only (the admin needs to see who signed up).
 
 Unknown placeholders (e.g. a typo like `{weird}`) render verbatim instead of crashing the send. For full body/HTML changes the heavyweight path is still `Templates(callable=...)` passed to `create_app(templates=...)`.
+
+### Sending custom email
+
+Use `from parbaked import send_email` to send through the same transport as the built-in auth emails:
+
+```python
+send_email(
+    "person@example.com", "Welcome", "Thanks for joining!", html="<p>Thanks for joining!</p>"
+)
+```
+
+The plain-text body is required; HTML is optional. In routes, pass `request=request` to use the transport of the app handling the request. In hooks without a request, omit it in a single-app process after `create_app()`. Sending is synchronous, and transport failures propagate to the caller.
 
 ### Using something else
 
@@ -820,6 +831,7 @@ This is the **only** thing you should import:
 | `create_app` | `parbaked` | Build the kernel-runtime FastAPI app. Used by `parbaked dev` and by `wsgi.py` files for swapping ASGI servers. |
 | `current_user` | `parbaked` | FastAPI dependency for the authenticated active user. |
 | `get_session` | `parbaked` | FastAPI dependency yielding a SQLModel `Session` against parbaked's DB. Use in consumer routes that read/write tables. |
+| `send_email` | `parbaked` | Send custom email through the app's configured transport. |
 | `ParbakedConfig` | `parbaked` | pydantic-settings config object. Reads `parbaked.toml` + `PARBAKED_*` env vars. |
 | `User` | `parbaked` | The SQLModel User class. Use as a type hint on protected routes. |
 | `UserStatus` | `parbaked` | Enum: `pending` / `active` / `rejected`. |
