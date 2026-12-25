@@ -569,18 +569,21 @@ def test_jobs_dashboard_status_filter_narrows_table(setup) -> None:
     assert "badge pending" not in body
 
 
-def test_jobs_dashboard_invalid_status_silently_coerces_to_all(setup) -> None:
+@pytest.mark.parametrize("status_filter", ["zzzbogus", '<em title="sample">not-a-status</em>'])
+def test_jobs_dashboard_invalid_status_silently_coerces_to_all(setup, status_filter) -> None:
     """A bookmark referencing a removed status doesn't 4xx — the
     renderer coerces to 'all'. Operators bookmarking the page
     shouldn't get a hard error on a future status rename."""
     client, _ = setup
     _sign_in(client)
-    r = client.get("/auth/admin/jobs?status=zzzbogus")
+    r = client.get("/auth/admin/jobs", params={"status": status_filter})
     assert r.status_code == 200
     assert "No jobs match this filter." in r.text
+    assert status_filter not in r.text
 
 
-def test_jobs_dashboard_paginates(setup) -> None:
+@pytest.mark.parametrize("status_filter", ["all", "done"])
+def test_jobs_dashboard_paginates(setup, status_filter) -> None:
     """120 rows + page size 50 = 3 pages. Page 2 has its prev/next
     links enabled and the page summary reads "page 2 of 3"."""
     from sqlmodel import Session
@@ -598,12 +601,15 @@ def test_jobs_dashboard_paginates(setup) -> None:
         session.commit()
 
     _sign_in(client)
-    r = client.get("/auth/admin/jobs?page=2")
+    r = client.get("/auth/admin/jobs", params={"page": 2, "status": status_filter})
     assert r.status_code == 200
     body = r.text
     assert "page 2 of 3" in body
     assert "?page=1" in body  # prev link
     assert "?page=3" in body  # next link
+    suffix = "" if status_filter == "all" else "&amp;status=done"
+    assert f'href="/auth/admin/jobs?page=1{suffix}"' in body
+    assert f'href="/auth/admin/jobs?page=3{suffix}"' in body
 
 
 def test_jobs_dashboard_first_page_disables_prev(setup) -> None:
@@ -655,7 +661,7 @@ def test_admin_dashboard_nav_links_to_jobs(setup) -> None:
 # but no traceback in the response.
 
 
-def test_admin_jobs_dashboard_corrupt_row_renders_friendly_error(setup) -> None:
+def test_admin_jobs_dashboard_corrupt_row_renders_friendly_error(setup, caplog) -> None:
     """#896 sibling (admin UI): a corrupt ``enqueued_at`` used to leak
     the underlying ``ValueError`` traceback out as a FastAPI 500. Now
     the page renders the friendly recovery hint with no traceback in
@@ -679,5 +685,10 @@ def test_admin_jobs_dashboard_corrupt_row_renders_friendly_error(setup) -> None:
     assert r.status_code == 500
     assert "Traceback" not in r.text
     assert "failed to deserialise" in r.text
+    assert "Underlying error" not in r.text
+    assert "ValueError" not in r.text
+    assert "NOT-A-TIMESTAMP" not in r.text
     # Recovery hint names the right tooling.
     assert "sqlite3" in r.text
+    assert "Admin jobs dashboard could not load job rows (ValueError)" in caplog.text
+    assert "NOT-A-TIMESTAMP" not in caplog.text

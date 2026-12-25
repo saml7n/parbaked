@@ -23,6 +23,7 @@ path, there is no shadow password.
 
 from __future__ import annotations
 
+import logging
 import random as _random
 import secrets as _secrets
 import time
@@ -53,6 +54,8 @@ from parbaked.hooks import Hooks
 from parbaked.logging import log_event
 from parbaked.operations.admin import admin_signin_request
 from parbaked.operations.users import ApproveOutcome, approve_user, is_erased_user, reject_user
+
+logger = logging.getLogger(__name__)
 
 _COOKIE_NAME = "parbaked_admin_session"
 _CSRF_COOKIE = "parbaked_admin_csrf"
@@ -567,6 +570,7 @@ def _render_jobs_dashboard(
             ).all()
         )
     except (ValueError, _PydValidationError, _InvalidRequestError) as exc:
+        logger.error("Admin jobs dashboard could not load job rows (%s)", type(exc).__name__)
         body = _JOBS_DASHBOARD_HTML.format(
             app_name=escape(config.app_name),
             summary=escape(
@@ -580,8 +584,7 @@ def _render_jobs_dashboard(
                 "deserialise — likely off-band row corruption "
                 "(hand-edited DB or raw SQL write). Inspect via "
                 "<code>sqlite3 parbaked.db &quot;SELECT * FROM "
-                "_parbaked_jobs&quot;</code>. Underlying error: "
-                f"{escape(type(exc).__name__)}: {escape(str(exc))}</p>"
+                "_parbaked_jobs&quot;</code>.</p>"
             ),
             pager_html="",
         )
@@ -622,20 +625,15 @@ def _render_jobs_dashboard(
     if prev_disabled:
         prev_html = '<span class="stale">‹ prev</span>'
     else:
-        prev_html = (
-            f'<a href="{escape(base_href, quote=True)}'
-            f'?page={page - 1}{qs_suffix}">‹ prev</a>'
-        )
+        prev_href = f"{base_href}?page={page - 1}{qs_suffix}"
+        prev_html = f'<a href="{escape(prev_href, quote=True)}">‹ prev</a>'
     if next_disabled:
         next_html = '<span class="stale">next ›</span>'
     else:
-        next_html = (
-            f'<a href="{escape(base_href, quote=True)}'
-            f'?page={page + 1}{qs_suffix}">next ›</a>'
-        )
-    pager_html = (
-        f"{prev_html}<span>page {page} of {last_page}</span>{next_html}"
-    )
+        next_href = f"{base_href}?page={page + 1}{qs_suffix}"
+        next_html = f'<a href="{escape(next_href, quote=True)}">next ›</a>'
+    page_label = escape(f"page {page} of {last_page}")
+    pager_html = f"{prev_html}<span>{page_label}</span>{next_html}"
 
     summary = f"{total} job(s)"
     if status_filter != "all":
