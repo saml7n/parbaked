@@ -230,7 +230,7 @@ The four knobs:
 - **`max_attempts: int = 3`** — total attempts including the first. The row flips to `failed` once attempts hits this value.
 - **`backoff: "exponential" | "linear" | "fixed" = "exponential"`** — retry schedule. See "When to use each backoff" below.
 - **`backoff_base: int = 2`** — base/multiplier/interval depending on the mode.
-- **`timeout: int | None = None`** — wall-clock ceiling per attempt. The worker stops the job process and marks the row failed without automatically retrying it. Completed side effects are not undone. In-memory SQLite jobs, and unimportable jobs on platforms without fork, use a thread that can keep running after timeout.
+- **`timeout: int | None = None`** — wall-clock ceiling per attempt. The worker stops the job process and marks the row failed without automatically retrying it. Completed side effects are not undone. In-memory SQLite jobs use a thread that can keep running after timeout. Jobs with unimportable functions or non-picklable email transports use fork, or a thread where fork is unavailable.
 
 When to use each backoff mode:
 

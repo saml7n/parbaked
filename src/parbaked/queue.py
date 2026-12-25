@@ -887,9 +887,10 @@ def register(
     Timeout-bearing jobs normally run in a separate process. Timing out does
     not undo side effects the job already completed. Design jobs to be
     idempotent if an operator retries them after a timeout. Use importable
-    functions for portability; on platforms without fork, unimportable
-    functions fall back to a thread that cannot be stopped. In-memory SQLite
-    jobs also use a thread so they can access the same database as the worker.
+    functions and picklable email transports for portability. Jobs that
+    cannot spawn fall back to fork, or to a thread that cannot be stopped
+    if fork is unavailable. In-memory SQLite jobs also use a thread so
+    they can access the same database as the worker.
     """
     policy = JobPolicy(
         max_attempts=max_attempts,
@@ -973,6 +974,7 @@ def _run_job_process(
     sender: Connection,
     database_url: str | None,
     deadline: float,
+    job_services: bytes | None = None,
 ) -> None:
     from parbaked.app import _install_sqlite_fk_pragma
     from parbaked.runtime import _cli_active_scope
@@ -995,7 +997,8 @@ def _run_job_process(
             else:
                 engine = create_engine(database_url)
                 _install_sqlite_fk_pragma(engine)
-                with _cli_active_scope(engine, replace_engine=True):
+                services = pickle.loads(job_services) if job_services is not None else None
+                with _cli_active_scope(engine, replace_engine=True, job_services=services):
                     fn(**kwargs)
         except BaseException as exc:  # noqa: BLE001 — report consumer failures to the worker
             # Keep the payload within pipe capacity while the parent joins.
@@ -2050,6 +2053,18 @@ class JobWorker:
         if module == _AUTOLOADED_HOOKS_MODULE or module.startswith("parbaked_routes_"):
             # These modules are loaded by the kernel, not importable by spawn.
             method = "fork"
+        job_services = None
+        if method == "spawn":
+            from parbaked import runtime
+
+            active = runtime._active
+            if active is not None and active.engine is self.engine:
+                try:
+                    job_services = pickle.dumps(
+                        (getattr(active, "config", None), getattr(active, "email", None))
+                    )
+                except Exception:  # noqa: BLE001 — custom transports can reject serialization
+                    method = "fork"
         if method not in multiprocessing.get_all_start_methods():
             logger.warning("Cannot isolate job %r in a process; using a thread", function_ref)
             self._run_with_thread_timeout(fn, kwargs, timeout, function_ref)
@@ -2062,7 +2077,7 @@ class JobWorker:
             deadline = time.monotonic() + timeout
             proc = ctx.Process(
                 target=_run_job_process,
-                args=(fn, kwargs, sender, database_url, deadline),
+                args=(fn, kwargs, sender, database_url, deadline, job_services),
                 daemon=True,
             )
             try:

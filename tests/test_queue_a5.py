@@ -51,8 +51,9 @@ from sqlmodel.pool import StaticPool
 
 from parbaked import queue as pq
 from parbaked.config import ParbakedConfig
+from parbaked.email.console import ConsoleEmail
 from parbaked.queue import JobPolicy, JobRecord, JobWorker, _record_to_dict
-from parbaked.runtime import _cli_active_scope, send_email, session_scope
+from parbaked.runtime import _cli_active_scope, _get_active, send_email, session_scope
 
 # --------------------------------------------------------------- fixtures
 #
@@ -552,6 +553,12 @@ def _write_through_session_scope() -> None:
         session.exec(text("INSERT INTO job_effects VALUES (42)"))
 
 
+def _send_timed_email(start_method: str, queue_max_pending: int = 1000) -> None:
+    assert multiprocessing.get_start_method() == start_method
+    assert _get_active().config.queue_max_pending == queue_max_pending
+    send_email("test@example.com", "queue test", "message")
+
+
 def _sleep_until_worker_stops(started: str) -> None:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     Path(started).touch()
@@ -631,6 +638,33 @@ def test_spawned_job_can_use_session_scope(patched_active_file, file_engine) -> 
 
 
 @pytest.mark.usefixtures("hermetic_parbaked_env")
+@pytest.mark.parametrize("configured", [True, False], ids=["console", "no-transport"])
+def test_spawned_job_uses_configured_email_transport(
+    patched_active_file, file_engine, capfd, configured: bool
+) -> None:
+    config = ParbakedConfig(mail_from="queue@example.com", queue_max_pending=17)
+    patched_active_file.config = config
+    if configured:
+        patched_active_file.email = ConsoleEmail(config=config)
+    fn = pq.register(timeout=10)(_send_timed_email)
+    job = pq.enqueue(fn, start_method="spawn", queue_max_pending=17)
+    assert JobWorker(file_engine, clock=FakeClock())._tick()
+    with Session(file_engine) as session:
+        row = session.get(JobRecord, job.id)
+        if configured:
+            assert (row.status, row.attempts, row.last_error) == ("done", 0, None)
+        else:
+            assert (row.status, row.attempts) == ("pending", 1)
+            assert "no email transport configured" in row.last_error
+    output = capfd.readouterr().out
+    if configured:
+        assert "queue@example.com" in output
+        assert "Subject: queue test" in output
+    else:
+        assert "Subject: queue test" not in output
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
 def test_in_memory_job_can_write_through_session_scope(patched_active, engine) -> None:
     with engine.begin() as conn:
         conn.exec_driver_sql("CREATE TABLE job_effects (value INTEGER)")
@@ -644,7 +678,10 @@ def test_in_memory_job_can_write_through_session_scope(patched_active, engine) -
 
 @pytest.mark.usefixtures("hermetic_parbaked_env")
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires fork")
-def test_forked_job_keeps_active_email_transport(patched_active_file, file_engine) -> None:
+@pytest.mark.parametrize("importable", [True, False], ids=["importable", "local"])
+def test_forked_job_keeps_active_email_transport(
+    patched_active_file, file_engine, importable: bool
+) -> None:
     with file_engine.begin() as conn:
         conn.exec_driver_sql("CREATE TABLE job_effects (value INTEGER)")
 
@@ -660,7 +697,10 @@ def test_forked_job_keeps_active_email_transport(patched_active_file, file_engin
     def fn() -> None:
         send_email("test@example.com", "queue test", "message")
 
-    job = pq.enqueue(fn)
+    if importable:
+        job = pq.enqueue(pq.register(timeout=10)(_send_timed_email), start_method="fork")
+    else:
+        job = pq.enqueue(fn)
     assert JobWorker(file_engine, clock=FakeClock())._tick()
     assert patched_active_file.engine is file_engine
     with Session(file_engine) as session:
