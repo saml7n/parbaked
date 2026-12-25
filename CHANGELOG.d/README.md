@@ -14,6 +14,10 @@ Use one or more of these headings: `Security`, `Added`, `Changed`,
 one `- ` bullet; indent continuation lines. For a single category, you
 can also use a filename like `960.added.md` and omit the heading.
 
+If multiple PRs reference the same issue, give each fragment a distinct slug
+after the number. Use letters and digits separated by hyphens, as in
+`960-assembler.md` or `960-docs.added.md`.
+
 From the repository root, validate pending fragments (including an empty
 queue), preview the release entry, then assemble it at release time:
 

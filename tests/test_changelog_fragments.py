@@ -91,6 +91,18 @@ def test_dry_run_supports_custom_paths_and_does_not_write(tmp_path):
     assert fragment.read_text(encoding="utf-8") == "- Change.\n"
 
 
+def test_issue_slugs_allow_multiple_fragments_for_one_issue(tmp_path, release_files):
+    _, fragments = release_files
+    (fragments / "960-a.md").write_text("### Added\n\n- First.\n", encoding="utf-8")
+    (fragments / "960-b.md").write_text("### Added\n\n- Second.\n", encoding="utf-8")
+    (fragments / "960-extra-docs.added.md").write_text("- Third.\n", encoding="utf-8")
+
+    result = run_assembler(tmp_path, "--version", "1.5.0", "--dry-run")
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.endswith("### Added\n\n- First.\n- Second.\n- Third.\n")
+
+
 def test_keep_fragments_defaults_to_utc_date_and_preserves_crlf(tmp_path, release_files):
     changelog, fragments = release_files
     original = (PREAMBLE + HISTORY).replace("\n", "\r\n").encode()
@@ -136,7 +148,7 @@ def test_check_validates_with_no_version_or_changelog(tmp_path, release_files, p
         ("12.md", "### Notes\n\n- Note.\n", "unknown category 'Notes'"),
         ("12.notes.md", "- Note.\n", "unknown category 'notes'"),
         ("12.fixed.md", "### Added\n\n- Note.\n", "omit headings"),
-        ("notes.md", "- Note.\n", "expected <issue-or-pr>.md"),
+        ("notes.md", "- Note.\n", "expected <issue-or-pr>[-<slug>][.<category>].md"),
     ],
 )
 def test_check_rejects_invalid_fragments(tmp_path, release_files, name, content, error):

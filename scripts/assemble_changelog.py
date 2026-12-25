@@ -10,7 +10,7 @@ from pathlib import Path
 
 CATEGORIES = ("Security", "Added", "Changed", "Deprecated", "Removed", "Fixed", "Tests")
 CATEGORY_NAMES = {category.lower(): category for category in CATEGORIES}
-FRAGMENT_NAME = re.compile(r"\d+(?:\.([a-zA-Z]+))?\.md")
+FRAGMENT_NAME = re.compile(r"[0-9]+(?:-[0-9a-zA-Z]+)*(?:\.([a-zA-Z]+))?\.md")
 RELEASE_HEADING = re.compile(r"^## \[([^\]\r\n]+)\]", re.MULTILINE)
 RELEASE_VERSION = re.compile(
     r"[0-9]+\.[0-9]+\.[0-9]+"
@@ -24,7 +24,7 @@ BULLET = re.compile(r"-[ \t]+\S")
 def parse_fragment(path: Path, sections: dict[str, list[str]]) -> None:
     match = FRAGMENT_NAME.fullmatch(path.name)
     if not match:
-        raise ValueError(f"{path}: expected <issue-or-pr>.md or <issue-or-pr>.<category>.md")
+        raise ValueError(f"{path}: expected <issue-or-pr>[-<slug>][.<category>].md")
 
     suffix = match[1]
     category = None
