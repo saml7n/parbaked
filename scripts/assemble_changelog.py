@@ -11,7 +11,7 @@ from pathlib import Path
 CATEGORIES = ("Security", "Added", "Changed", "Deprecated", "Removed", "Fixed", "Tests")
 CATEGORY_NAMES = {category.lower(): category for category in CATEGORIES}
 FRAGMENT_NAME = re.compile(r"[0-9]+(?:-[0-9a-zA-Z]+)*(?:\.([a-zA-Z]+))?\.md")
-RELEASE_HEADING = re.compile(r"^## \[([^\]\r\n]+)\]", re.MULTILINE)
+RELEASE_HEADING = re.compile(r"^## \[([^\]\r\n]+)\][^\r\n]*", re.MULTILINE)
 RELEASE_VERSION = re.compile(
     r"[0-9]+\.[0-9]+\.[0-9]+"
     r"(?:(?:[ab]|rc)[0-9]+|-[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?"
@@ -91,6 +91,13 @@ def assemble(
     if not headings:
         raise ValueError("changelog has no existing '## [version]' heading")
 
+    offset = headings[0].start()
+    for index, heading in enumerate(headings):
+        if heading[1] == "Unreleased":
+            offset = headings[index + 1].start() if index + 1 < len(headings) else len(changelog)
+            if changelog[heading.end() : offset].strip():
+                raise ValueError("move [Unreleased] notes into CHANGELOG.d/ before assembling")
+
     lines = [f"## [{version}] — {released.isoformat()}"]
     if summary:
         lines.extend(("", summary))
@@ -98,9 +105,14 @@ def assemble(
         if fragments:
             lines.extend(("", f"### {category}", "", *fragments))
     entry = "\n".join(lines) + "\n"
-    offset = headings[0].start()
     newline = "\r\n" if "\r\n" in changelog else "\n"
-    return entry, changelog[:offset] + (entry + "\n").replace("\n", newline) + changelog[offset:]
+    preamble = changelog[:offset]
+    if offset == len(changelog):
+        if not preamble.endswith(newline):
+            preamble += newline
+        if not preamble.endswith(newline * 2):
+            preamble += newline
+    return entry, preamble + (entry + "\n").replace("\n", newline) + changelog[offset:]
 
 
 def write_changelog(path: Path, changelog: str) -> None:

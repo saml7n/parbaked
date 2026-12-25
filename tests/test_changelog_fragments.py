@@ -243,6 +243,38 @@ def test_failed_changelog_write_leaves_history_and_fragments_intact(
     assert set(tmp_path.iterdir()) == {changelog, fragments}
 
 
+def test_nonempty_unreleased_section_blocks_assembly(tmp_path, release_files):
+    changelog, fragments = release_files
+    original = PREAMBLE + "## [Unreleased]\n\n### Changed\n\n- Pending note.\n\n" + HISTORY
+    changelog.write_text(original, encoding="utf-8")
+    fragment = fragments / "12.fixed.md"
+    fragment.write_text("- Fix.\n", encoding="utf-8")
+
+    result = run_assembler(tmp_path, "--version", "1.5.0")
+
+    assert result.returncode != 0
+    assert "move [Unreleased] notes into CHANGELOG.d/" in result.stderr
+    assert changelog.read_text(encoding="utf-8") == original
+    assert fragment.is_file()
+
+
+@pytest.mark.parametrize("history", [HISTORY, ""])
+def test_release_is_inserted_after_empty_unreleased_section(tmp_path, release_files, history):
+    changelog, fragments = release_files
+    heading = "## [Unreleased]"
+    changelog.write_text(
+        PREAMBLE + heading + ("\n\n" + history if history else ""), encoding="utf-8"
+    )
+    (fragments / "12.fixed.md").write_text("- Fix.\n", encoding="utf-8")
+
+    result = run_assembler(tmp_path, "--version", "1.5.0", "--date", "2026-12-26")
+
+    assert result.returncode == 0, result.stderr
+    assert changelog.read_text(encoding="utf-8") == (
+        PREAMBLE + heading + "\n\n## [1.5.0] — 2026-12-26\n\n### Fixed\n\n- Fix.\n\n" + history
+    )
+
+
 def test_duplicate_release_is_rejected_without_writing(tmp_path, release_files):
     changelog, fragments = release_files
     fragment = fragments / "12.fixed.md"
