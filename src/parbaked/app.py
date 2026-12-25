@@ -37,9 +37,7 @@ from parbaked.admin_api import build_admin_api_router
 from parbaked.auth.deps import make_current_user
 from parbaked.auth.router import build_auth_router
 from parbaked.auth.validators import install_validation_error_handler
-from parbaked.body_limit import BodySizeLimitMiddleware
 from parbaked.config import ParbakedConfig
-from parbaked.content_type_guard import ContentTypeGuardMiddleware
 from parbaked.email.base import EmailTransport
 from parbaked.email.console import ConsoleEmail
 from parbaked.email.resend import ResendEmail
@@ -52,7 +50,6 @@ from parbaked.queue import (
     JobRecord,  # noqa: F401 — register JobRecord on SQLModel metadata so create_all picks up _parbaked_jobs (#308 part 1 / #445)
 )
 from parbaked.ratelimit import install_rate_limiting
-from parbaked.security_headers import add_security_headers
 
 _DEFAULT_SECRETS_PATH = Path(".parbaked.json")
 
@@ -306,7 +303,9 @@ class Parbaked:
         on_approve: UserCallback | None = None,
         on_reject: UserCallback | None = None,
         on_delete: UserCallback | None = None,
+        _spa_root: Path | None = None,
     ) -> None:
+        self._spa_root = _spa_root
         resolved_root = Path(project_root).resolve() if project_root is not None else None
         if resolved_root is not None:
             digest = hashlib.sha256(os.fsencode(resolved_root)).hexdigest()[:12]
@@ -553,44 +552,6 @@ class Parbaked:
                 "Run `parbaked admin migrate` to bring the DB up to date."
             )
 
-        # Cap incoming bodies so a multi-MB POST to /auth/signup
-        # can't tie up memory in the JSON parser (#167). parbaked's
-        # biggest legit payload — the magic-link claim body — is well
-        # under 1KB; default 8KB leaves comfortable headroom. The cap is
-        # tunable via ``config.max_body_kb`` (#261) for deployments
-        # whose consumer routes accept larger user content.
-        app.add_middleware(
-            BodySizeLimitMiddleware,
-            max_bytes=self.config.max_body_kb * 1024,
-        )
-
-        # JSON-only endpoint Content-Type guard (TESTER a31 Phase 2B —
-        # structural fix for the multipart-leak family). Rejects any
-        # POST/PUT/PATCH to ``/auth/*`` or ``/admin/api/*`` whose body
-        # declares a non-``application/json`` Content-Type with HTTP
-        # **415 Unsupported Media Type** — BEFORE pydantic touches the
-        # body. Pre-fix, a multipart / form-encoded / text/plain body
-        # against ``/auth/signup`` produced a 422 whose ``input`` field
-        # echoed the raw request body, including the bare password
-        # value in plaintext; the a31 walker (#856) handled the
-        # ``password=VALUE`` scalar shape but couldn't reach into
-        # multipart envelopes. The boundary check forecloses every
-        # current and future content-type variant in one move + fixes
-        # the HTTP semantics (422 is "valid request, failed validation"
-        # which is wrong for a content-type mismatch).
-        #
-        # Mounted AFTER the body-size limit so this guard wraps it on
-        # the way in — Starlette's add_middleware appends to the outer
-        # stack, so the LAST added runs FIRST. The 415-reject fires
-        # before BodySizeLimit reads the body, but BodySizeLimit's own
-        # check still runs for routes that pass the content-type gate.
-        #
-        # Form-based parbaked routes (admin login / logout / approve /
-        # reject, password-reset form) are exempted by path-pattern
-        # match inside the middleware — see
-        # :data:`parbaked.content_type_guard._FORM_BASED_PATH_PATTERNS`.
-        app.add_middleware(ContentTypeGuardMiddleware)
-
         # Sanitizing replacement for FastAPI's default
         # ``RequestValidationError`` handler (#414). A JSON body containing
         # a lone Unicode surrogate (e.g. ``"\ud800"``) used to crash with
@@ -603,9 +564,15 @@ class Parbaked:
         # gets.
         install_validation_error_handler(app)
 
-        limiter = install_rate_limiting(app, self.config)
-        add_security_headers(app, production=self.config.env == "production")
+        # Configure the slowapi limiter & RateLimitExceeded handler without
+        # scattering middleware registration — the full middleware stack
+        # (including rate-limit, security-headers, content-type-guard,
+        # body-size-limit, and optional SPA fallback) is registered in one
+        # canonical pass via ``runtime._install_middleware_stack`` (#837).
+        limiter = install_rate_limiting(app, self.config, register_middleware=False)
+        from parbaked.runtime import _install_middleware_stack
 
+        _install_middleware_stack(app, self.config, spa_root=self._spa_root)
         # Bind the limiter on the Parbaked instance so the public
         # ``@ratelimit`` decorator (#916) can look it up via
         # ``request.app.state.parbaked.limiter`` at request time — same
