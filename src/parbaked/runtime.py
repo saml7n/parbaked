@@ -1468,7 +1468,14 @@ class SPAFallbackMiddleware:
             nonlocal intercepted
             if message["type"] == "http.response.start":
                 status = message.get("status")
-                if (status == 404 and scope.get("route") is None) or status == 405:
+                route = scope.get("route")
+                route_methods = getattr(route, "methods", None) if route is not None else None
+                method_matched = route is not None and (
+                    route_methods is None
+                    or method in route_methods
+                    or (method == "HEAD" and "GET" in route_methods)
+                )
+                if status in (404, 405) and not method_matched:
                     intercepted = True
                     buffered.append(message)
                     return

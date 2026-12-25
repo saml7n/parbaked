@@ -248,6 +248,13 @@ def test_spa_fallback_preserves_matched_route_404_and_serves_get_over_post_only(
     (routes_dir / "items.py").write_text(
         "from fastapi import APIRouter, HTTPException\n"
         "router = APIRouter()\n"
+        "@router.get('/refused')\n"
+        "def refused_get():\n"
+        "    raise HTTPException(\n"
+        "        status_code=405,\n"
+        "        detail='consumer refused GET',\n"
+        "        headers={'Allow': 'POST'},\n"
+        "    )\n"
         "@router.get('/{item_id}')\n"
         "def get_item(item_id: str):\n"
         "    raise HTTPException(status_code=404, detail='item not found')\n"
@@ -267,6 +274,12 @@ def test_spa_fallback_preserves_matched_route_404_and_serves_get_over_post_only(
     r_missing = client.get("/items/999", headers={"Accept": "text/html"})
     assert r_missing.status_code == 404
     assert r_missing.json() == {"detail": "item not found"}
+
+    # Matched GET route explicitly returning 405 must keep its 405 and Allow header.
+    r_refused = client.get("/items/refused", headers={"Accept": "text/html"})
+    assert r_refused.status_code == 405
+    assert r_refused.json() == {"detail": "consumer refused GET"}
+    assert r_refused.headers.get("allow") == "POST"
 
     # GET to a path with only a POST route must still serve the SPA page.
     r_contact = client.get("/contact", headers={"Accept": "text/html"})
