@@ -71,7 +71,8 @@ def _emit_eject_envelope(
 def eject_cmd(
     output: str = typer.Option(
         "parbaked-export",
-        "--output", "-o",
+        "--output",
+        "-o",
         help=(
             "Directory to write the export into. Refuses to overwrite "
             "a non-empty directory unless it's a prior parbaked-export "
@@ -86,6 +87,11 @@ def eject_cmd(
             "a prior parbaked-export. Files are still written by name "
             "(no rmtree)."
         ),
+    ),
+    standalone: bool = typer.Option(
+        False,
+        "--standalone",
+        help="Generate a FastAPI runtime that does not require parbaked.",
     ),
     as_json: bool = typer.Option(
         False,
@@ -142,7 +148,8 @@ def eject_cmd(
         # runtime-envelope failure in the non-JSON surface.
         if as_json:
             _emit_eject_envelope(
-                {"ok": False, "error": reason}, as_json=True,
+                {"ok": False, "error": reason},
+                as_json=True,
             )
         error(reason)
         raise typer.Exit(2)
@@ -162,7 +169,7 @@ def eject_cmd(
         # but resolves relative paths against cwd internally — pass
         # the raw ``output`` string so the containment check there
         # treats the path identically to a fresh MCP call.
-        payload = _tool_eject(target_dir=str(output), force=force)
+        payload = _tool_eject(target_dir=str(output), force=force, standalone=standalone)
         # #952 RC=1 bridge: ANY ``ok: false`` envelope from
         # ``tool_eject`` (corrupt-row, refused-overwrite, containment,
         # path-validation, type-guard, ``ParbakedConfig`` failure)
@@ -209,12 +216,14 @@ def eject_cmd(
             Path(output),
             config=config,
             force=force,
+            standalone=standalone,
             skipped_tables_out=skipped_tables,
             warnings_out=warnings,
         )
     except EjectError as exc:
         _emit_eject_envelope(
-            {"ok": False, "error": str(exc)}, as_json=False,
+            {"ok": False, "error": str(exc)},
+            as_json=False,
         )
         # ``_emit_eject_envelope`` raises ``typer.Exit(1)`` on
         # ``ok: false``; this ``raise`` is unreachable but keeps the
@@ -224,10 +233,7 @@ def eject_cmd(
     success(f"exported parbaked data to {out}")
     if skipped_tables:
         info("")
-        info(
-            f"⚠ skipped consumer tables (not in live DB): "
-            f"{', '.join(sorted(skipped_tables))}"
-        )
+        info(f"⚠ skipped consumer tables (not in live DB): {', '.join(sorted(skipped_tables))}")
         info("  Run `parbaked dev` to materialise them, then re-eject.")
     info("")
     info("Read MANIFEST.md inside for the file map + format details.")
