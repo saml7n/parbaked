@@ -87,6 +87,11 @@ def eject_cmd(
             "(no rmtree)."
         ),
     ),
+    standalone: bool = typer.Option(
+        False,
+        "--standalone",
+        help="Generate a FastAPI runtime that does not require parbaked.",
+    ),
     as_json: bool = typer.Option(
         False,
         "--json",
@@ -162,7 +167,7 @@ def eject_cmd(
         # but resolves relative paths against cwd internally — pass
         # the raw ``output`` string so the containment check there
         # treats the path identically to a fresh MCP call.
-        payload = _tool_eject(target_dir=str(output), force=force)
+        payload = _tool_eject(target_dir=str(output), force=force, standalone=standalone)
         # #952 RC=1 bridge: ANY ``ok: false`` envelope from
         # ``tool_eject`` (corrupt-row, refused-overwrite, containment,
         # path-validation, type-guard, ``ParbakedConfig`` failure)
@@ -209,6 +214,7 @@ def eject_cmd(
             Path(output),
             config=config,
             force=force,
+            standalone=standalone,
             skipped_tables_out=skipped_tables,
             warnings_out=warnings,
         )

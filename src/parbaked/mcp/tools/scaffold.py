@@ -125,13 +125,15 @@ def tool_eject(
     target_dir: str | None = None,
     *,
     force: bool = False,
+    standalone: bool = False,
 ) -> dict[str, Any]:
     """Run ``parbaked eject`` and return the produced artifact list (#280).
 
     Mirrors the CLI command — calls :func:`parbaked.eject` (lifted to
     the public surface per #229) to produce a self-contained
     off-boarding export: schema.sql + data/*.csv + Dockerfile +
-    fly.toml + .env.example + MANIFEST.md.
+    fly.toml + .env.example + MANIFEST.md. Set ``standalone=True``
+    to include a runtime that does not require parbaked.
 
     ``target_dir`` defaults to ``./parbaked-export`` (the same default
     the CLI uses). The path must stay inside cwd — defence-in-depth
@@ -215,6 +217,11 @@ def tool_eject(
             "ok": False,
             "error": f"force must be a bool, got {type(force).__name__}",
         }
+    if not isinstance(standalone, bool):
+        return {
+            "ok": False,
+            "error": f"standalone must be a bool, got {type(standalone).__name__}",
+        }
 
     from parbaked.cli._db import load_config
     from parbaked.eject import DEFAULT_OUTPUT
@@ -285,6 +292,7 @@ def tool_eject(
             target_abs,
             config=config,
             force=force,
+            standalone=standalone,
             skipped_tables_out=skipped_tables,
             warnings_out=warnings,
         )

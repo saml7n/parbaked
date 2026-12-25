@@ -30,6 +30,7 @@ from sqlalchemy.schema import CreateIndex, CreateTable
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from parbaked import __version__
+from parbaked._eject_standalone import standalone_project, write_standalone
 from parbaked.auth.models import (
     AdminRevocation,
     AdminSigninNonce,
@@ -40,6 +41,7 @@ from parbaked.auth.models import (
 from parbaked.cli.deploy_gen import generate as generate_deploy_files
 from parbaked.config import ParbakedConfig
 from parbaked.exceptions import EjectError
+from parbaked.migrations._009_jobs_idem_unique import _ACTIVE_STATUSES
 from parbaked.queue import JobRecord
 
 logger = logging.getLogger("parbaked.eject")
@@ -305,13 +307,10 @@ def _metadata_indexes_for(table: Table) -> list:
 
     Used by the Postgres-dialect renderer: SQLAlchemy's
     ``CreateIndex.compile(dialect=postgresql.dialect())`` produces a
-    portable ``CREATE [UNIQUE] INDEX … ON …`` statement. Migration-
-    only indexes (the partial ``idx_jobs_idem_unique``, the SQLite-
-    specific ``COLLATE NOCASE`` on ``ix_users_email``) aren't in
-    metadata so they don't land in the Postgres file — that's the
-    right call: a partial-index ``WHERE`` clause referencing SQLite
-    syntax wouldn't load into Postgres anyway. The SQLite file
-    captures them verbatim via :func:`_live_sqlite_indexes`.
+    portable ``CREATE [UNIQUE] INDEX … ON …`` statement. The
+    migration-only ``idx_jobs_idem_unique`` is handled separately by
+    the PostgreSQL renderer. SQLite captures it and the SQLite-only
+    ``COLLATE NOCASE`` on ``ix_users_email`` via :func:`_live_sqlite_indexes`.
     """
     return sorted(table.indexes, key=lambda ix: ix.name or "")
 
@@ -364,11 +363,9 @@ def _render_postgres_schema_sql(consumer_tables: list | None = None) -> str:
     ``Field(unique=True, index=True)``) are emitted as ``CREATE [UNIQUE]
     INDEX`` statements after the relevant CREATE TABLE so a restore
     rebuilds the same uniqueness / lookup-acceleration constraints the
-    live DB has (#840). Migration-only indexes (the partial
-    ``idx_jobs_idem_unique`` with SQLite-specific ``WHERE`` syntax, the
-    ``COLLATE NOCASE`` on ``ix_users_email``) deliberately don't land
-    in the Postgres file — those clauses wouldn't load there as-is;
-    the SQLite renderer captures them via raw ``sqlite_master`` DDL.
+    live DB has (#840). The migration-only partial ``idx_jobs_idem_unique``
+    is emitted explicitly (#970); SQLite's ``COLLATE NOCASE`` clause
+    remains specific to the SQLite export.
 
     The schema loads cleanly into Postgres with ``psql < schema.postgres.sql``.
     """
@@ -398,6 +395,13 @@ def _render_postgres_schema_sql(consumer_tables: list | None = None) -> str:
         for ix in _metadata_indexes_for(table):
             ix_ddl = str(CreateIndex(ix).compile(dialect=postgresql.dialect())).strip()
             chunks.append(ix_ddl + ";")
+        if table.name == "_parbaked_jobs":
+            statuses = ", ".join(f"'{status}'" for status in _ACTIVE_STATUSES)
+            chunks.append(
+                "CREATE UNIQUE INDEX idx_jobs_idem_unique "
+                "ON _parbaked_jobs (function_ref, idempotency_key) "
+                f"WHERE idempotency_key IS NOT NULL AND status IN ({statuses});"
+            )
         chunks.append("")
 
     if consumer_tables:
@@ -1172,6 +1176,8 @@ def _render_manifest(
     consumer_table_names: list[str] | None = None,
     live_dialect: str = "sqlite",
     consumer_code_files: list[str] | None = None,
+    *,
+    standalone: bool = False,
 ) -> str:
     consumer_table_names = consumer_table_names or []
     consumer_code_files = consumer_code_files or []
@@ -1199,13 +1205,19 @@ with ``sqlite3 <db> < schema.sqlite.sql``.
     else:
         consumer_block = ""
 
+    copy_description = (
+        "Copied from your project root, with supported framework imports rewritten "
+        "and the project dependencies updated."
+        if standalone
+        else "Copied verbatim from your project root"
+    )
     if consumer_code_files:
         consumer_code_rows = "\n".join(f"- ``{path}``" for path in consumer_code_files)
         consumer_code_block = f"""
 
 ### Consumer code — your application source
 
-Copied verbatim from your project root so the export is a
+{copy_description} The export is a
 self-contained project layout (#812). The whitelist is
 intentional and conservative: ``hooks.py`` / ``models.py`` /
 ``pyproject.toml`` + ``routes/`` / ``models/`` / ``web/``. The
@@ -1217,6 +1229,56 @@ added secrets to ``pyproject.toml`` or to a route module.
 {consumer_code_rows}"""
     else:
         consumer_code_block = ""
+
+    if standalone:
+        runtime_block = """\
+## Standalone runtime
+
+- ``main.py`` — independent FastAPI entrypoint. Install dependencies
+  with ``pip install -r requirements.txt``, then run ``uvicorn main:app``.
+- ``requirements.txt`` — runtime and consumer dependencies.
+- ``pyproject.toml`` — de-parbaked project metadata and dependencies.
+- ``Dockerfile`` — installs from ``requirements.txt`` and runs on port 8080.
+- ``.dockerignore`` — keeps exported data and local secrets out of the image.
+
+Set ``DATABASE_URL``, ``JWT_SECRET``, ``ADMIN_PASSWORD``, ``APP_NAME``,
+and ``ENV`` as needed (the ``PARBAKED_`` aliases also work). Production
+requires a JWT secret of at least 32 bytes and an admin password. Use a
+unique secret for this app. For existing data, restore the schema
+and CSVs before starting the app; startup does not import exported rows.
+For a non-SQLite database, add the driver for your SQLAlchemy URL.
+
+POST JSON ``{"password": "..."}`` to ``/auth/admin/login`` to get an
+admin Bearer token for ``/admin/api/users`` and approve/reject operations.
+Users sign in again after migration; kernel JWTs and admin cookies are
+not accepted. Signup goes straight to manual approval without email.
+There is no bundled admin dashboard, mail transport, or queue worker.
+
+Supported ``from parbaked import ...`` imports of ``current_user``,
+``require_admin``, ``ratelimit``, and ``BackgroundTasks`` are ported
+to ``main``. Adapt other framework-specific consumer code before running
+it. The runner serves ``web/`` directly; build a custom frontend into
+that directory before packaging it.
+"""
+    else:
+        runtime_block = """\
+**Not yet generated in this export — runtime independence (#972, v1.5.0):**
+
+This archive does not include a standalone ``main.py``. Its Dockerfile
+still runs ``uvicorn parbaked.runtime:create_app --factory``. Use
+``parbaked eject --standalone`` to generate an independent runtime.
+"""
+
+    portability_code = (
+        "are copied with the standalone adjustments described below."
+        if standalone
+        else "are copied verbatim from your project root."
+    )
+    portability_deploy = (
+        "are generated for the standalone runtime."
+        if standalone
+        else "are generated from ``parbaked.toml``, as in ``parbaked deploy``."
+    )
 
     return f"""\
 {MANIFEST_SENTINEL}
@@ -1294,29 +1356,14 @@ reading this archive isn't surprised mid-migration:
   ``schema.sqlite.sql``). No parbaked-specific decoder needed.
 - **Consumer code.** ``hooks.py`` / ``models.py`` / ``routes/`` /
   ``web/`` / ``pyproject.toml`` (plus the package-form ``models/``
-  directory) are copied verbatim from your project root.
-- **Deploy files.** ``Dockerfile`` + ``fly.toml`` are parbaked-generated
-  from ``parbaked.toml``; the copies here are the same files
-  ``parbaked deploy`` was building from. Edit them freely.
+  directory) {portability_code}
+- **Deploy files.** ``Dockerfile`` + ``fly.toml`` {portability_deploy}
+  Edit them freely.
 
 Net: you can take your data + this archive + your cloud account and
 walk away.
 
-**Not yet generated — runtime independence (tracked in #972, v1.5.0):**
-
-- This archive does NOT include a standalone ``main.py`` that boots
-  WITHOUT parbaked installed. The ``Dockerfile`` CMD reads
-  ``uvicorn parbaked.runtime:create_app --factory`` — the kernel's
-  ASGI wiring ships by reference, not by inlined code.
-- To run the ejected app post-eject without parbaked on the dependency
-  list today, you'd write the entrypoint yourself: ~50-100 lines of
-  FastAPI covering route auto-discovery + the auth / admin / rate-limit
-  / body-size middleware stack.
-- v1.5.0 ships the lift via #972 — eject will emit a generated
-  ``main.py`` owning the ASGI app + middleware stack inline plus a
-  de-parbaked ``pyproject.toml``, so the export runs on plain
-  ``uvicorn main:app`` with no ``parbaked`` import. See
-  https://github.com/saml7n/parbaked/issues/972 for the v1.5.0 spec.
+{runtime_block.rstrip()}
 
 ## Full contract
 
@@ -1436,10 +1483,13 @@ def eject(
     *,
     config: ParbakedConfig | None = None,
     force: bool = False,
+    standalone: bool = False,
     skipped_tables_out: list[str] | None = None,
     warnings_out: list[str] | None = None,
 ) -> Path:
     """Run the full eject. Returns the absolute path of the output dir.
+
+    With ``standalone=True``, also generate an independent FastAPI runtime.
 
     ``skipped_tables_out`` and ``warnings_out`` are optional out-parameter
     lists. When passed, ``eject`` appends the names of any consumer
@@ -1720,6 +1770,11 @@ def eject(
         output_dir,
         warnings_out=warnings_out,
     )
+    if standalone:
+        project_toml, dependencies = standalone_project(
+            output_dir, config.app_name, copied="pyproject.toml" in consumer_code_files
+        )
+        write_standalone(output_dir, project_toml, dependencies, consumer_code_files)
 
     # Manifest pointing at the public Data Format Guarantees doc.
     # ``live_dialect`` lets the manifest tell the operator which of the
@@ -1732,6 +1787,7 @@ def eject(
             consumer_table_names,
             live_dialect=manifest_dialect,
             consumer_code_files=consumer_code_files,
+            standalone=standalone,
         )
     )
 
