@@ -74,6 +74,17 @@ authored anyway — annotating each one adds noise without signal.
 
 Human contributors using `git commit --signoff` is fine.
 
+### Cutting a release tag
+
+After explicit maintainer approval for a version, use the **cut-release** GitHub
+Actions workflow (`.github/workflows/cut-release.yml`) via
+**Actions -> cut-release -> Run workflow** with the unprefixed `X.Y.Z` version
+string (for example `1.5.0`). It checks out `main` with full history, validates the
+four-file and `server.json` lockstep, runs the full test suite, and creates and pushes
+the annotated `vX.Y.Z` Git tag (tag-only; it does not trigger package publication).
+Local annotated tag pushes (`git tag -a vX.Y.Z -m ... && git push origin vX.Y.Z`)
+remain supported.
+
 ## Further reading
 
 - **[README.md](README.md)** — what parbaked is and how to use it.
