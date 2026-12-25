@@ -1,0 +1,190 @@
+import subprocess
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts" / "assemble_changelog.py"
+PREAMBLE = "# Changelog\n\nThis is the version history.\n\n"
+HISTORY = "## [1.4.1] — 2026-12-25\n\n### Fixed\n\n- Earlier fix.\n"
+
+
+def run_assembler(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), *args], cwd=cwd, capture_output=True, text=True, check=False
+    )
+
+
+@pytest.fixture
+def release_files(tmp_path):
+    changelog = tmp_path / "CHANGELOG.md"
+    changelog.write_text(PREAMBLE + HISTORY, encoding="utf-8")
+    fragments = tmp_path / "CHANGELOG.d"
+    fragments.mkdir()
+    return changelog, fragments
+
+
+def test_assembly_preserves_history_orders_categories_and_consumes_fragments(
+    tmp_path, release_files
+):
+    changelog, fragments = release_files
+    (fragments / "README.md").write_text("Not a fragment", encoding="utf-8")
+    (fragments / ".hidden.md").write_text("Not a fragment", encoding="utf-8")
+    (fragments / "50.md").write_text(
+        "### Tests\n\n- Coverage.\n\n### Security\n\n- Protection.\n", encoding="utf-8"
+    )
+    (fragments / "42.fixed.md").write_text("- Later fix.\n", encoding="utf-8")
+    (fragments / "17.md").write_text(
+        "### Fixed\n\n- Earlier fix\n  with detail.\n\n### Added\n\n- Feature.\n",
+        encoding="utf-8",
+    )
+
+    result = run_assembler(
+        tmp_path,
+        "--version",
+        "v1.5.0a1",
+        "--date",
+        "2026-12-26",
+        "--summary",
+        "Release highlights.",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert changelog.read_text(encoding="utf-8") == (
+        PREAMBLE + "## [1.5.0a1] — 2026-12-26\n\nRelease highlights.\n\n"
+        "### Security\n\n- Protection.\n\n### Added\n\n- Feature.\n\n"
+        "### Fixed\n\n- Earlier fix\n  with detail.\n- Later fix.\n\n"
+        "### Tests\n\n- Coverage.\n\n" + HISTORY
+    )
+    assert {path.name for path in fragments.iterdir()} == {"README.md", ".hidden.md"}
+
+
+def test_dry_run_supports_custom_paths_and_does_not_write(tmp_path):
+    changelog = tmp_path / "history.md"
+    changelog.write_text(PREAMBLE + HISTORY, encoding="utf-8")
+    fragments = tmp_path / "pending"
+    fragments.mkdir()
+    fragment = fragments / "12.changed.md"
+    fragment.write_text("- Change.\n", encoding="utf-8")
+
+    result = run_assembler(
+        tmp_path,
+        "--changelog",
+        changelog.name,
+        "--fragments-dir",
+        fragments.name,
+        "--version",
+        "1.5.0",
+        "--date",
+        "2026-12-26",
+        "--dry-run",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "## [1.5.0] — 2026-12-26\n\n### Changed\n\n- Change.\n"
+    assert changelog.read_text(encoding="utf-8") == PREAMBLE + HISTORY
+    assert fragment.read_text(encoding="utf-8") == "- Change.\n"
+
+
+def test_keep_fragments_defaults_to_utc_date_and_preserves_crlf(tmp_path, release_files):
+    changelog, fragments = release_files
+    original = (PREAMBLE + HISTORY).replace("\n", "\r\n").encode()
+    changelog.write_bytes(original)
+    fragment = fragments / "12.deprecated.md"
+    fragment.write_text("- Old option.\n", encoding="utf-8")
+
+    before = datetime.now(UTC).date()
+    result = run_assembler(tmp_path, "--version", "1.5.0", "--keep-fragments")
+    after = datetime.now(UTC).date()
+
+    assert result.returncode == 0, result.stderr
+    assert fragment.is_file()
+    assert changelog.read_bytes() in {
+        PREAMBLE.replace("\n", "\r\n").encode()
+        + f"## [1.5.0] — {day}\r\n\r\n### Deprecated\r\n\r\n- Old option.\r\n\r\n".encode()
+        + HISTORY.replace("\n", "\r\n").encode()
+        for day in (before, after)
+    }
+
+
+@pytest.mark.parametrize("populate", [True, False])
+def test_check_validates_with_no_version_or_changelog(tmp_path, release_files, populate):
+    changelog, fragments = release_files
+    changelog.unlink()
+    if populate:
+        (fragments / "12.removed.md").write_text("- Old option.\n", encoding="utf-8")
+    result = run_assembler(tmp_path, "--check")
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"Validated {int(populate)} changelog fragment(s).\n"
+    assert not changelog.exists()
+    assert len(list(fragments.iterdir())) == int(populate)
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "error"),
+    [
+        ("12.md", "", "expected a bullet list"),
+        ("12.md", "### Added\n\n### Fixed\n\n- Fix.\n", "expected a bullet list for Added"),
+        ("12.md", "- Note.\n", "expected a category heading"),
+        ("12.md", "### Added\n\nUnbulleted note.\n", "expected a '- ' bullet"),
+        ("12.md", "### Notes\n\n- Note.\n", "unknown category 'Notes'"),
+        ("12.notes.md", "- Note.\n", "unknown category 'notes'"),
+        ("12.fixed.md", "### Added\n\n- Note.\n", "omit headings"),
+        ("notes.md", "- Note.\n", "expected <issue-or-pr>.md"),
+    ],
+)
+def test_check_rejects_invalid_fragments(tmp_path, release_files, name, content, error):
+    changelog, fragments = release_files
+    fragment = fragments / name
+    fragment.write_text(content, encoding="utf-8")
+
+    result = run_assembler(tmp_path, "--check")
+
+    assert result.returncode != 0
+    assert name in result.stderr
+    assert error in result.stderr
+    assert changelog.read_text(encoding="utf-8") == PREAMBLE + HISTORY
+    assert fragment.read_text(encoding="utf-8") == content
+
+
+def test_assembly_requires_fragments(tmp_path, release_files):
+    changelog, _ = release_files
+    result = run_assembler(tmp_path, "--version", "1.5.0")
+
+    assert result.returncode != 0
+    assert "no fragments to assemble" in result.stderr
+    assert changelog.read_text(encoding="utf-8") == PREAMBLE + HISTORY
+
+
+def test_assembly_validates_every_fragment_before_writing(tmp_path, release_files):
+    changelog, fragments = release_files
+    (fragments / "12.fixed.md").write_text("- Fix.\n", encoding="utf-8")
+    (fragments / "13.added.md").write_text("", encoding="utf-8")
+
+    result = run_assembler(tmp_path, "--version", "1.5.0")
+
+    assert result.returncode != 0
+    assert "13.added.md" in result.stderr
+    assert changelog.read_text(encoding="utf-8") == PREAMBLE + HISTORY
+    assert {path.name for path in fragments.iterdir()} == {"12.fixed.md", "13.added.md"}
+
+
+def test_duplicate_release_is_rejected_without_writing(tmp_path, release_files):
+    changelog, fragments = release_files
+    fragment = fragments / "12.fixed.md"
+    fragment.write_text("- Fix.\n", encoding="utf-8")
+
+    result = run_assembler(tmp_path, "--version", "v1.4.1")
+
+    assert result.returncode != 0
+    assert "release 1.4.1 already exists" in result.stderr
+    assert changelog.read_text(encoding="utf-8") == PREAMBLE + HISTORY
+    assert fragment.is_file()
+
+
+def test_repo_fragments_are_valid():
+    result = run_assembler(ROOT, "--check")
+    assert result.returncode == 0, result.stderr

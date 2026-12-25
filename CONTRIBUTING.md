@@ -86,9 +86,9 @@ Human contributors using `git commit --signoff` is fine.
   exhaustive 6-phase / 10-task regression suite before tagging. See
   the project memory for the framework details; PR reviewers will
   reference it when the change touches kernel surfaces.
-- **[CHANGELOG.md](CHANGELOG.md)** — every release adds an entry under
-  `[Unreleased]` first. Don't bump the version yourself; the release
-  workflow handles that.
+- **[CHANGELOG.d/](CHANGELOG.d/README.md)** — add a per-PR fragment instead of
+  editing `CHANGELOG.md`. The fragments are assembled into the changelog at
+  release time.
 
 ## Code of Conduct
 
