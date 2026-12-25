@@ -56,9 +56,10 @@ for free.
 from __future__ import annotations
 
 import secrets
-from collections.abc import Awaitable, Callable
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 #: Placeholder that starter HTML (and any other parbaked-served HTML)
 #: uses for ``nonce="..."`` attributes on inline ``<script>`` tags. The
@@ -96,8 +97,50 @@ def _build_csp(nonce: str) -> str:
     )
 
 
+class SecurityHeadersMiddleware:
+    """ASGI middleware that mints a per-request CSP nonce and stamps
+    defence-in-depth response headers (#200, #262, #567, #837).
+
+    Mints a fresh nonce on ``scope["state"]["csp_nonce"]`` (exposed as
+    ``request.state.csp_nonce``) before delegating downstream, then
+    stamps the universal-safe headers on every HTTP response, HSTS when
+    ``production=True``, and ``Content-Security-Policy`` on ``text/html``
+    responses without clobbering headers already set by the route.
+    """
+
+    def __init__(self, app: ASGIApp, *, production: bool = False) -> None:
+        self.app = app
+        self._production = production
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        nonce = secrets.token_urlsafe(16)
+        scope.setdefault("state", {})["csp_nonce"] = nonce
+
+        async def _send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                for key, value in _STATIC_UNIVERSAL_HEADERS.items():
+                    if key.lower() not in headers:
+                        headers[key] = value
+                if self._production and "strict-transport-security" not in headers:
+                    headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+                content_type = headers.get("content-type", "")
+                if (
+                    content_type.lower().startswith("text/html")
+                    and "content-security-policy" not in headers
+                ):
+                    headers["Content-Security-Policy"] = _build_csp(nonce)
+            await send(message)
+
+        await self.app(scope, receive, _send_with_headers)
+
+
 def add_security_headers(app: FastAPI, *, production: bool = False) -> None:
-    """Attach the security-header middleware to ``app``.
+    """Attach :class:`SecurityHeadersMiddleware` to ``app``.
 
     Mints a fresh CSP nonce on every request (stored on
     ``request.state.csp_nonce``). Stamps the universal-safe bouquet
@@ -112,33 +155,4 @@ def add_security_headers(app: FastAPI, *, production: bool = False) -> None:
     which is harmless but pointless. :class:`parbaked.app.Parbaked.install`
     guards against double-install at the call site.
     """
-
-    @app.middleware("http")
-    async def _security_headers(
-        request: Request,
-        call_next: Callable[[Request], Awaitable[Response]],
-    ) -> Response:
-        # Mint a fresh nonce per request. ``token_urlsafe(16)`` is 22
-        # base64-url chars — well above the CSP-recommended 128 bits of
-        # entropy and short enough to keep header bloat trivial.
-        nonce = secrets.token_urlsafe(16)
-        request.state.csp_nonce = nonce
-        response = await call_next(request)
-        # Universal-safe headers: stamped on every response regardless
-        # of content type (#567). Skipping these on JSON left the admin
-        # JSON API without ``nosniff`` — a stray ``Content-Type``
-        # mismatch could let a browser interpret JSON as HTML.
-        for key, value in _STATIC_UNIVERSAL_HEADERS.items():
-            # Don't clobber headers a route already set explicitly —
-            # consumer code wins on conflict.
-            response.headers.setdefault(key, value)
-        if production:
-            response.headers.setdefault(
-                "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
-            )
-        # HTML-only: the CSP carries the per-request nonce and would be
-        # cargo-cult noise on a JSON / binary response body.
-        content_type = response.headers.get("content-type", "")
-        if content_type.lower().startswith("text/html"):
-            response.headers.setdefault("Content-Security-Policy", _build_csp(nonce))
-        return response
+    app.add_middleware(SecurityHeadersMiddleware, production=production)
