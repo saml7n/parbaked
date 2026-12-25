@@ -1094,3 +1094,42 @@ def test_cli_default_backup_refuses_to_overwrite_manual_snapshot(project: Path) 
     assert r.returncode == 1
     assert "manual --out backup" in json.loads(r.stderr)["error"]
     assert _marker(project / ".parbaked" / "backups" / name) == "live"
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX perms, non-root")
+def test_retention_treats_unopenable_lock_as_held(tmp_path: Path) -> None:
+    bk = tmp_path / "bk"
+    bk.mkdir()
+    other = bk / "parbaked-2020-01-01.db"
+    other.write_bytes(b"other app")
+    lock = bk / "parbaked-2020-01-01.db.server.lock"
+    lock.write_text("1\n")
+    lock.chmod(0o000)
+    (bk / "parbaked-2026-01-01.db").write_bytes(b"new")
+    try:
+        assert apply_retention(bk, daily=1, weekly=0) == []
+    finally:
+        lock.chmod(0o600)
+    assert other.read_bytes() == b"other app"
+
+
+def test_concurrent_manual_protection_keeps_every_name(tmp_path: Path) -> None:
+    from parbaked.backup import manual_backup_names, protect_manual_backup
+
+    bk = tmp_path / "bk"
+    names = [scheduled_backup_name(date(2020, 1, 1) + timedelta(days=i)) for i in range(20)]
+    threads = [threading.Thread(target=protect_manual_backup, args=(bk / n, bk)) for n in names]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert manual_backup_names(bk) == set(names)
+
+
+def test_backup_schema_version_requires_id_column(tmp_path: Path) -> None:
+    path = tmp_path / "noid.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE _parbaked_schema_version (version INTEGER)")
+        conn.execute("INSERT INTO _parbaked_schema_version VALUES (1)")
+    with pytest.raises(BackupError, match="not a parbaked database"):
+        backup_schema_version(path)

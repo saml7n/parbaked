@@ -14,6 +14,8 @@ import re
 import shutil
 import sqlite3
 import threading
+import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -157,8 +159,22 @@ def _lock_file_present(path: Path) -> bool:
 
 
 def _locked(path: Path) -> bool:
-    """A live process holds the server lock for ``path``; a stale file doesn't count."""
-    return _lock_file_present(path) and server_running(_resolve(path))
+    """A live process holds the server lock for ``path``; a stale file doesn't
+    count. A lock file we can't open is assumed held."""
+    if not _lock_file_present(path):
+        return False
+    real = _resolve(path)
+    try:
+        fh = real.with_name(real.name + LOCK_SUFFIX).open("a+")
+    except OSError:
+        return True
+    try:
+        if _try_lock(fh):
+            _unlock(fh)
+            return False
+        return True
+    finally:
+        fh.close()
 
 
 def _looks_live(path: Path) -> bool:
@@ -217,22 +233,39 @@ def protect_manual_backup(path: Path, directory: Path) -> bool:
         return False
     if _resolve(path.parent) != _resolve(directory):
         return False
-    names = _manual_names(directory)
-    if path.name in names:
-        return False
-    _write_manual_names(directory, names | {path.name})
+    with _manifest_lock(directory):
+        names = _manual_names(directory)
+        if path.name in names:
+            return False
+        _write_manual_names(directory, names | {path.name})
     return True
 
 
 def unprotect_manual_backup(path: Path, directory: Path) -> None:
     """Undo ``protect_manual_backup`` (the manual write failed)."""
-    names = _manual_names(directory)
-    if path.name in names:
-        _write_manual_names(directory, names - {path.name})
+    with _manifest_lock(directory):
+        names = _manual_names(directory)
+        if path.name in names:
+            _write_manual_names(directory, names - {path.name})
+
+
+@contextlib.contextmanager
+def _manifest_lock(directory: Path, timeout: float = 30.0) -> Iterator[None]:
+    """Serialise read-modify-write of the manual-backup manifest."""
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / f"{MANUAL_MANIFEST}.lock").open("a+") as fh:
+        deadline = time.monotonic() + timeout
+        while not _try_lock(fh):
+            if time.monotonic() > deadline:
+                raise BackupError(f"Timed out waiting for {fh.name}")
+            time.sleep(0.05)
+        try:
+            yield
+        finally:
+            _unlock(fh)
 
 
 def _write_manual_names(directory: Path, names: set[str]) -> None:
-    directory.mkdir(parents=True, exist_ok=True)
     manifest = directory / MANUAL_MANIFEST
     tmp = manifest.with_name(f"{manifest.name}.tmp-{os.getpid()}")
     tmp.write_text("".join(f"{n}\n" for n in sorted(names)), encoding="utf-8")
@@ -323,7 +356,8 @@ def backup_schema_version(path: Path) -> int:
             check = conn.execute("PRAGMA quick_check").fetchone()
             if not check or check[0] != "ok":
                 raise BackupError(f"{path} failed SQLite integrity check: {check and check[0]}")
-            rows = conn.execute("SELECT version FROM _parbaked_schema_version").fetchall()
+            # Select ``id`` too: the migration runner reads it at boot.
+            rows = conn.execute("SELECT version, id FROM _parbaked_schema_version").fetchall()
         finally:
             conn.close()
     except sqlite3.Error as exc:
