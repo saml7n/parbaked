@@ -435,6 +435,8 @@ def test_migration_013_enforces_not_null_and_backfills(tmp_path):
         LATEST_VERSION() - 12,
     )
     with engine.begin() as conn:
+        cols_after_apply = {row[1] for row in conn.execute(text("PRAGMA table_info(users)")).all()}
+        assert {"failed_login_attempts", "locked_until", "password_changed_at"} <= cols_after_apply
         up(conn)
         rows = conn.execute(
             text(

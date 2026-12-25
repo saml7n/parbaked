@@ -229,6 +229,11 @@ def create_api_key(
         session.rollback()
         status_label = fresh_user.status.value if fresh_user is not None else "deleted"
         raise ValueError(f"Cannot create API keys for a {status_label} account.")
+    if fresh_user.revoked_at is not None and as_utc(api_key.created_at) <= as_utc(
+        fresh_user.revoked_at
+    ):
+        session.rollback()
+        raise ValueError("User credentials were revoked concurrently; retry key creation.")
 
     post_rows = session.exec(
         select(ApiKey).where(ApiKey.user_id == user.id, col(ApiKey.revoked_at).is_(None))

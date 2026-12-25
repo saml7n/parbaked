@@ -263,6 +263,14 @@ def _resolve_user(
                 raise HTTPException(
                     403, f"Insufficient API key scope (missing: {', '.join(missing)})"
                 )
+        if (
+            api_key.last_used_at is None
+            or (now - _as_utc(api_key.last_used_at)).total_seconds() >= 60
+        ):
+            api_key.last_used_at = max(now, _as_utc(api_key.created_at))
+            session.add(api_key)
+            session.commit()
+            session.refresh(user)
         return user
 
     claims = _decode(request, credential, _USER_AUDIENCE)
