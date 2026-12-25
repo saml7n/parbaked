@@ -1,7 +1,10 @@
 """Validate pending changelog fragments and assemble a release entry."""
 
 import argparse
+import os
 import re
+import stat
+import tempfile
 from datetime import UTC, date, datetime
 from pathlib import Path
 
@@ -94,6 +97,20 @@ def assemble(
     return entry, changelog[:offset] + (entry + "\n").replace("\n", newline) + changelog[offset:]
 
 
+def write_changelog(path: Path, changelog: str) -> None:
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp_file:
+            temp_path = Path(temp_file.name)
+            temp_file.write(changelog.encode("utf-8"))
+        temp_path.chmod(stat.S_IMODE(path.stat().st_mode))
+        os.replace(temp_path, path)
+        temp_path = None
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -134,7 +151,7 @@ def main() -> None:
         if args.dry_run:
             print(entry, end="")
             return
-        args.changelog.write_bytes(updated.encode("utf-8"))
+        write_changelog(args.changelog, updated)
         if not args.keep_fragments:
             for path in paths:
                 path.unlink()

@@ -1,5 +1,8 @@
+import runpy
 import subprocess
 import sys
+import tempfile
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -170,6 +173,38 @@ def test_assembly_validates_every_fragment_before_writing(tmp_path, release_file
     assert "13.added.md" in result.stderr
     assert changelog.read_text(encoding="utf-8") == PREAMBLE + HISTORY
     assert {path.name for path in fragments.iterdir()} == {"12.fixed.md", "13.added.md"}
+
+
+def test_failed_changelog_write_leaves_history_and_fragments_intact(
+    tmp_path, release_files, monkeypatch, capsys
+):
+    changelog, fragments = release_files
+    fragment = fragments / "12.fixed.md"
+    fragment.write_text("- Fix.\n", encoding="utf-8")
+    named_tempfile = tempfile.NamedTemporaryFile
+
+    @contextmanager
+    def failing_tempfile(*args, **kwargs):
+        with named_tempfile(*args, **kwargs) as temp_file:
+            write = temp_file.write
+
+            def write_then_fail(data):
+                write(data[:10])
+                raise OSError("simulated write failure")
+
+            temp_file.write = write_then_fail
+            yield temp_file
+
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", failing_tempfile)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--version", "1.5.0"])
+    with pytest.raises(SystemExit, match="1"):
+        runpy.run_path(str(SCRIPT), run_name="__main__")
+
+    assert "simulated write failure" in capsys.readouterr().err
+    assert changelog.read_text(encoding="utf-8") == PREAMBLE + HISTORY
+    assert fragment.read_text(encoding="utf-8") == "- Fix.\n"
+    assert set(tmp_path.iterdir()) == {changelog, fragments}
 
 
 def test_duplicate_release_is_rejected_without_writing(tmp_path, release_files):
