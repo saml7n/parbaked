@@ -731,6 +731,12 @@ def test_env_example_round_trips_via_pydantic_settings(
     assert cfg.frontend.source_dir == "web"
 
 
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+def test_env_example_preserves_queue_pending_limit(tmp_path: Path) -> None:
+    lines = _env_example_lines(tmp_path, config=ParbakedConfig(queue_max_pending=0))
+    assert "# PARBAKED_QUEUE_MAX_PENDING=0  # was in use" in lines
+
+
 def test_env_example_metadata_covers_every_config_field(tmp_path: Path) -> None:
     """Sibling-sweep guard (#925, #926): a new field added to
     :class:`ParbakedConfig` without a matching entry in

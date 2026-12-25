@@ -884,10 +884,10 @@ def register(
     every pickup ineligible.
 
     Timeout-bearing jobs run in a separate process. Timing out does
-    not undo side effects the job already completed, so a timeout is
-    not retried automatically. Use importable functions for portability;
-    on platforms without fork, unimportable functions fall back to a
-    thread that cannot be stopped.
+    not undo side effects the job already completed. Design jobs to be
+    idempotent if an operator retries them after a timeout. Use importable
+    functions for portability; on platforms without fork, unimportable
+    functions fall back to a thread that cannot be stopped.
     """
     policy = JobPolicy(
         max_attempts=max_attempts,

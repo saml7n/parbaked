@@ -1008,6 +1008,8 @@ _ENV_FIELD_METADATA: dict[str, _EnvFieldMeta] = {
             "override requires JSON because the field is Optional[BaseModel]"
         ),
     ),
+    # ---- Durable queue --------------------------------------------------
+    "queue_max_pending": _EnvFieldMeta("scalar"),
     # ---- Rate limiting --------------------------------------------------
     "ratelimit_signup": _EnvFieldMeta("scalar"),
     "ratelimit_login": _EnvFieldMeta("scalar"),

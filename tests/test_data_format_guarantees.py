@@ -449,19 +449,14 @@ def test_agents_md_catalogue_lists_all_email_templates() -> None:
         )
 
 
-def test_register_docstring_warns_about_thread_kill_asymmetry() -> None:
-    """#563: ``@register(timeout=N)`` users need to know Python threads
-    can't be killed mid-execution. The job row is marked failed when
-    the timeout fires, but the underlying function keeps running until
-    it returns — side effects can land *after* the failure mark. The
-    docstring is the only surface where users learn this; pin the text
-    so a future cleanup doesn't strip it.
-    """
+def test_register_docstring_warns_about_timeout_side_effects() -> None:
+    """Timeouts stop the job process, not its completed side effects (#804)."""
     from parbaked.queue import register
     # Newlines in the docstring break naïve substring matches — normalise
     # whitespace first so the test pins meaning, not formatting.
     doc = " ".join((register.__doc__ or "").lower().split())
-    assert "cannot be killed" in doc
+    assert "separate process" in doc
+    assert "thread that cannot be stopped" in doc
     assert "idempotent" in doc
     assert "side effects" in doc or "side-effect" in doc
 
