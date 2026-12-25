@@ -56,7 +56,7 @@ from parbaked.auth.validators import (
 from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailTransport
 from parbaked.email.templates import Templates
-from parbaked.hooks import Hooks
+from parbaked.hooks import DeleteHookError, Hooks
 from parbaked.operations.users import (
     approve_user,
     reject_user,
@@ -101,9 +101,9 @@ class SignupRequest(BaseModel):
     # :mod:`parbaked.auth.validators` is the actual fix that prevents 500s
     # for ANY field shape; this validator runs first to give a clearer,
     # field-named 422 error in the common case.
-    _reject_lone_surrogates_name_password = field_validator(
-        "name", "password", mode="before"
-    )(reject_lone_surrogates)
+    _reject_lone_surrogates_name_password = field_validator("name", "password", mode="before")(
+        reject_lone_surrogates
+    )
 
     # Reject Unicode ``Cf`` ("Format") category characters in ``name``
     # before the value reaches the welcome-email body, audit log, admin
@@ -117,9 +117,7 @@ class SignupRequest(BaseModel):
     # names map to distinct users. Catches the whole category rather than
     # an enumerated allowlist of code points so any future ``Cf`` shipped
     # by Unicode is blocked by construction.
-    _reject_cf_unicode_name = field_validator("name", mode="before")(
-        reject_format_category_unicode
-    )
+    _reject_cf_unicode_name = field_validator("name", mode="before")(reject_format_category_unicode)
 
     # Reject signup attempts that reuse one of the bundled top-10K
     # most-commonly-breached passwords (#824). ``mode="after"`` so we
@@ -134,9 +132,7 @@ class SignupRequest(BaseModel):
     # than at the model-level so the validation-error redaction layer
     # (#815) still scrubs the echoed password value verbatim — the
     # field-named loc lets that layer recognise the password slot.
-    _reject_pwned_password_signup = field_validator(
-        "password", mode="after"
-    )(reject_pwned_password)
+    _reject_pwned_password_signup = field_validator("password", mode="after")(reject_pwned_password)
 
     @field_validator("name")
     @classmethod
@@ -164,10 +160,8 @@ class SignupRequest(BaseModel):
             cp = ord(ch)
             # ASCII control characters (C0 + DEL) + C1 controls (\x80-\x9f)
             # + any other whitespace (vertical tab, form feed, line separators).
-            if cp < 0x20 or cp == 0x7f or 0x80 <= cp <= 0x9f or ch.isspace():
-                raise ValueError(
-                    "name must not contain newlines or control characters"
-                )
+            if cp < 0x20 or cp == 0x7F or 0x80 <= cp <= 0x9F or ch.isspace():
+                raise ValueError("name must not contain newlines or control characters")
         return stripped
 
 
@@ -206,9 +200,9 @@ class LoginRequest(BaseModel):
     # are covered by the sanitizing validation-error handler installed at
     # the app level, so we only attach the validator to the user-typed
     # str field here.
-    _reject_lone_surrogates_password = field_validator(
-        "password", mode="before"
-    )(reject_lone_surrogates)
+    _reject_lone_surrogates_password = field_validator("password", mode="before")(
+        reject_lone_surrogates
+    )
 
 
 class UserPublic(BaseModel):
@@ -530,9 +524,14 @@ def build_auth_router(
             send_verify_email,
             reported_user_id,
         ) = signup_user(
-            body.email, body.name, body.password,
-            session=session, config=config, email_transport=email,
-            templates=templates, hooks=hooks,
+            body.email,
+            body.name,
+            body.password,
+            session=session,
+            config=config,
+            email_transport=email,
+            templates=templates,
+            hooks=hooks,
             verify_url_prefix=prefix,
             ip=client_ip(request, config),
         )
@@ -587,8 +586,11 @@ def build_auth_router(
     ) -> HTMLResponse:
         outcome, user = verify_email(
             token,
-            session=session, config=config, email_transport=email,
-            templates=templates, hooks=hooks,
+            session=session,
+            config=config,
+            email_transport=email,
+            templates=templates,
+            hooks=hooks,
             approval_url_prefix=prefix,
             ip=client_ip(request, config),
         )
@@ -660,8 +662,10 @@ def build_auth_router(
         session: Session = Depends(get_session),
     ) -> LoginResponse:
         outcome, user, token = authenticate_user(
-            body.email, body.password,
-            session=session, config=config,
+            body.email,
+            body.password,
+            session=session,
+            config=config,
             ip=client_ip(request, config),
         )
         # #425: service returns outcome enums rather than raising
@@ -696,9 +700,7 @@ def build_auth_router(
             access_token=token,
             token_type="Bearer",
             expires_in=config.jwt_expiry_days * 86400,
-            user=UserPublic(
-                id=str(user.id), email=user.email, name=user.name, status=user.status
-            ),
+            user=UserPublic(id=str(user.id), email=user.email, name=user.name, status=user.status),
         )
 
     # Defense-in-depth (#665, same family as #653): the approve/reject
@@ -760,9 +762,14 @@ def build_auth_router(
         from parbaked.operations.users import ApproveOutcome
 
         outcome = approve_user(
-            user, session,
-            config=config, email=email, templates=templates, hooks=hooks,
-            via="magic_link", ip=client_ip(request, config),
+            user,
+            session,
+            config=config,
+            email=email,
+            templates=templates,
+            hooks=hooks,
+            via="magic_link",
+            ip=client_ip(request, config),
         )
         if outcome is ApproveOutcome.erased:
             logger.info("approve rejected: user %s is erased", user_id)
@@ -805,9 +812,14 @@ def build_auth_router(
         # already gated already-rejected above and routed it to the
         # opaque page); discard the returned enum.
         reject_user(
-            user, session,
-            config=config, email=email, templates=templates, hooks=hooks,
-            via="magic_link", ip=client_ip(request, config),
+            user,
+            session,
+            config=config,
+            email=email,
+            templates=templates,
+            hooks=hooks,
+            via="magic_link",
+            ip=client_ip(request, config),
         )
         return _ok_page("Rejected", f"{user.email} has been rejected and notified.")
 
@@ -839,7 +851,9 @@ def build_auth_router(
     ) -> ForgotPasswordResponse:
         email_enabled = request_password_reset(
             body.email,
-            session=session, config=config, email_transport=email,
+            session=session,
+            config=config,
+            email_transport=email,
             templates=templates,
             reset_url_prefix=prefix,
             ip=client_ip(request, config),
@@ -893,8 +907,11 @@ def build_auth_router(
         session: Session = Depends(get_session),
     ) -> HTMLResponse:
         outcome, user = complete_password_reset(
-            token, password, confirm,
-            session=session, config=config,
+            token,
+            password,
+            confirm,
+            session=session,
+            config=config,
             ip=client_ip(request, config),
         )
         if outcome is ResetOutcome.invalid_token:
@@ -968,6 +985,10 @@ def build_auth_router(
         status_code=status.HTTP_204_NO_CONTENT,
         responses={
             status.HTTP_401_UNAUTHORIZED: _UNAUTHORIZED_RESPONSE,
+            status.HTTP_500_INTERNAL_SERVER_ERROR: {
+                "description": "Account deletion hook failed.",
+                "model": ErrorResponse,
+            },
         },
     )
     def delete_me(
@@ -975,15 +996,19 @@ def build_auth_router(
         user: User = Depends(current_user),
         session: Session = Depends(get_session),
     ) -> Response:
-        # delete_user returns ``(DeleteOutcome.deleted, user)`` (#425);
-        # the route only needs to fire the side-effects and return 204.
-        delete_user(
-            user,
-            session=session,
-            config=config,
-            hooks=hooks,
-            ip=client_ip(request, config),
-        )
+        try:
+            delete_user(
+                user,
+                session=session,
+                config=config,
+                hooks=hooks,
+                ip=client_ip(request, config),
+            )
+        except DeleteHookError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Account deletion failed.",
+            ) from exc
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     # ----- change me/email (GDPR Article 16 rectification, #275) ----
@@ -1053,9 +1078,12 @@ def build_auth_router(
         # HTTPException is imported at module top (#425). The 409 / 400
         # branches below are mapped from the service-layer outcome enum.
         outcome, send_verify = request_email_change(
-            user, body.new_email,
-            session=session, config=config,
-            email_transport=email, templates=templates,
+            user,
+            body.new_email,
+            session=session,
+            config=config,
+            email_transport=email,
+            templates=templates,
             change_url_prefix=prefix,
             ip=client_ip(request, config),
         )
@@ -1119,8 +1147,10 @@ def build_auth_router(
     ) -> HTMLResponse:
         outcome, user = complete_email_change(
             token,
-            session=session, config=config,
-            email_transport=email, templates=templates,
+            session=session,
+            config=config,
+            email_transport=email,
+            templates=templates,
             ip=client_ip(request, config),
         )
         if outcome is EmailChangeCompleteOutcome.invalid_token:
