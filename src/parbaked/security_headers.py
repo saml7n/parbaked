@@ -10,6 +10,8 @@ implicit behaviours that hurt more than they help:
   in the ``Referer`` header don't leak across origins.
 - ``Content-Security-Policy`` — restricts the origins from which the
   page may load scripts, styles, images.
+- ``Strict-Transport-Security`` — tells browsers to use HTTPS on production
+  deployments.
 
 Universal-safe set (#567)
 -------------------------
@@ -101,13 +103,14 @@ class SecurityHeadersMiddleware:
 
     Mints a fresh nonce on ``scope["state"]["csp_nonce"]`` (exposed as
     ``request.state.csp_nonce``) before delegating downstream, then
-    stamps the universal-safe headers on every HTTP response and
-    ``Content-Security-Policy`` on ``text/html`` responses without
-    clobbering headers already set by the route.
+    stamps the universal-safe headers on every HTTP response, HSTS when
+    ``production=True``, and ``Content-Security-Policy`` on ``text/html``
+    responses without clobbering headers already set by the route.
     """
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, *, production: bool = False) -> None:
         self.app = app
+        self._production = production
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -123,6 +126,8 @@ class SecurityHeadersMiddleware:
                 for key, value in _STATIC_UNIVERSAL_HEADERS.items():
                     if key.lower() not in headers:
                         headers[key] = value
+                if self._production and "strict-transport-security" not in headers:
+                    headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
                 content_type = headers.get("content-type", "")
                 if (
                     content_type.lower().startswith("text/html")
@@ -134,7 +139,7 @@ class SecurityHeadersMiddleware:
         await self.app(scope, receive, _send_with_headers)
 
 
-def add_security_headers(app: FastAPI) -> None:
+def add_security_headers(app: FastAPI, *, production: bool = False) -> None:
     """Attach :class:`SecurityHeadersMiddleware` to ``app``.
 
     Mints a fresh CSP nonce on every request (stored on
@@ -144,8 +149,10 @@ def add_security_headers(app: FastAPI) -> None:
     ``Content-Security-Policy`` on responses whose ``Content-Type``
     starts with ``text/html`` (#567).
 
+    In production, also sets HSTS regardless of response content type.
+
     Idempotent in spirit — calling twice would double-stamp the headers,
     which is harmless but pointless. :class:`parbaked.app.Parbaked.install`
     guards against double-install at the call site.
     """
-    app.add_middleware(SecurityHeadersMiddleware)
+    app.add_middleware(SecurityHeadersMiddleware, production=production)

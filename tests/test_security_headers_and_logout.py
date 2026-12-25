@@ -31,15 +31,13 @@ from fastapi.testclient import TestClient
 
 from parbaked import ParbakedConfig, runtime
 from parbaked.app import Parbaked
-from parbaked.config import FrontendConfig
+from parbaked.config import Environment, FrontendConfig
 from parbaked.email import ConsoleEmail
 from tests._admin_helpers import admin_login, admin_post
 
 # Matches ``script-src ... 'nonce-XXXX' ...`` and captures the nonce.
 # Stops at the next directive terminator (``;``) or end of string.
-_CSP_SCRIPT_SRC_NONCE = re.compile(
-    r"script-src[^;]*'nonce-([^']+)'", re.IGNORECASE
-)
+_CSP_SCRIPT_SRC_NONCE = re.compile(r"script-src[^;]*'nonce-([^']+)'", re.IGNORECASE)
 
 ADMIN_PASSWORD = "testadminpass"
 
@@ -68,6 +66,52 @@ def setup(tmp_path: Path):
 
 
 # -------------------- security headers --------------------
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+@pytest.mark.parametrize("env", ["production", "development"])
+def test_hsts_header_only_in_production(env: Environment, tmp_path: Path) -> None:
+    app = FastAPI()
+    Parbaked(
+        app,
+        config=ParbakedConfig(
+            env=env,
+            app_url="https://testserver",
+            jwt_secret="test-jwt-secret-at-least-32-bytes-long",
+            approval_token_secret="test-approval-secret-at-least-32-bytes-long",
+            ratelimit_signup="1/minute",
+        ),
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        admin_password=ADMIN_PASSWORD,
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+
+    with TestClient(app, base_url="https://testserver") as client:
+        for path, status in [("/auth/admin/login", 200), ("/health", 200), ("/missing", 404)]:
+            response = client.get(path)
+            assert response.status_code == status
+            if env == "production":
+                assert response.headers["Strict-Transport-Security"] == (
+                    "max-age=31536000; includeSubDomains"
+                )
+            else:
+                assert "Strict-Transport-Security" not in response.headers
+
+        assert client.post("/auth/signup", json={}).status_code == 422
+        response = client.post("/auth/signup", json={})
+        assert response.status_code == 429
+        assert response.headers["X-RateLimit-Policy"] == "1/minute"
+        assert response.headers["X-Content-Type-Options"] == "nosniff"
+        assert response.headers["X-Frame-Options"] == "DENY"
+        assert response.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
+        if env == "production":
+            assert response.headers["Strict-Transport-Security"] == (
+                "max-age=31536000; includeSubDomains"
+            )
+        else:
+            assert "Strict-Transport-Security" not in response.headers
 
 
 def test_html_response_has_all_security_headers(setup) -> None:
@@ -106,9 +150,7 @@ def test_csp_nonce_changes_per_request(setup) -> None:
     nonces = set()
     for _ in range(5):
         r = client.get("/auth/admin/login")
-        match = _CSP_SCRIPT_SRC_NONCE.search(
-            r.headers["Content-Security-Policy"]
-        )
+        match = _CSP_SCRIPT_SRC_NONCE.search(r.headers["Content-Security-Policy"])
         assert match
         nonces.add(match.group(1))
     # 5 fresh requests → 5 distinct nonces. ``secrets.token_urlsafe(16)``
@@ -116,9 +158,7 @@ def test_csp_nonce_changes_per_request(setup) -> None:
     assert len(nonces) == 5, f"expected 5 unique nonces, got {nonces!r}"
 
 
-def test_spa_mount_substitutes_csp_nonce_placeholder_on_html(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_spa_mount_substitutes_csp_nonce_placeholder_on_html(tmp_path: Path, monkeypatch) -> None:
     """The SPA static-files mount must substitute ``{{__CSP_NONCE__}}``
     in served HTML with the per-response nonce, and the substituted
     value must match the CSP header's ``script-src 'nonce-...'``.
@@ -138,9 +178,9 @@ def test_spa_mount_substitutes_csp_nonce_placeholder_on_html(
     web = tmp_path / "web"
     web.mkdir()
     (web / "index.html").write_text(
-        '<!doctype html><html><body>'
+        "<!doctype html><html><body>"
         '<script nonce="{{__CSP_NONCE__}}">console.log("starter");</script>'
-        '</body></html>'
+        "</body></html>"
     )
     runtime._reset_for_tests()
     try:
@@ -168,21 +208,16 @@ def test_spa_mount_substitutes_csp_nonce_placeholder_on_html(
         # nonce directive; they must match exactly.
         tag_match = re.search(r'<script nonce="([^"]+)"', r.text)
         assert tag_match, f"no <script nonce='...'> in served HTML: {r.text!r}"
-        csp_match = _CSP_SCRIPT_SRC_NONCE.search(
-            r.headers["Content-Security-Policy"]
-        )
+        csp_match = _CSP_SCRIPT_SRC_NONCE.search(r.headers["Content-Security-Policy"])
         assert csp_match, "CSP missing nonce directive"
         assert tag_match.group(1) == csp_match.group(1), (
-            f"script-tag nonce {tag_match.group(1)!r} != CSP nonce "
-            f"{csp_match.group(1)!r}"
+            f"script-tag nonce {tag_match.group(1)!r} != CSP nonce {csp_match.group(1)!r}"
         )
     finally:
         runtime._reset_for_tests()
 
 
-def test_spa_mount_disables_cache_on_nonce_rewritten_html(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_spa_mount_disables_cache_on_nonce_rewritten_html(tmp_path: Path, monkeypatch) -> None:
     """#262 (Devin): the nonce-rewritten HTML's body differs on every
     request, so the FileResponse's stat-derived ETag / Last-Modified
     headers would trigger conditional-request 304s that pin the nonce
@@ -199,9 +234,9 @@ def test_spa_mount_disables_cache_on_nonce_rewritten_html(
     web = tmp_path / "web"
     web.mkdir()
     (web / "index.html").write_text(
-        '<!doctype html><html><body>'
+        "<!doctype html><html><body>"
         '<script nonce="{{__CSP_NONCE__}}">console.log("x");</script>'
-        '</body></html>'
+        "</body></html>"
     )
     runtime._reset_for_tests()
     try:
@@ -260,8 +295,7 @@ def test_starter_template_uses_nonce_placeholder() -> None:
     # The starter has exactly one inline <script> and it must carry the
     # placeholder.
     assert f'<script nonce="{CSP_NONCE_PLACEHOLDER}"' in starter_html, (
-        "starter web/index.html must stamp the CSP-nonce placeholder on "
-        "its inline <script>"
+        "starter web/index.html must stamp the CSP-nonce placeholder on its inline <script>"
     )
 
 
@@ -283,9 +317,7 @@ def test_admin_api_json_carries_nosniff(setup) -> None:
     assert r.headers["content-type"].startswith("application/json")
     assert r.headers["X-Content-Type-Options"] == "nosniff"
     assert r.headers["X-Frame-Options"] == "DENY"
-    assert (
-        r.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
-    )
+    assert r.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
 
 
 def test_json_response_has_universal_safe_headers_but_no_csp(setup) -> None:
@@ -316,9 +348,7 @@ def test_json_response_has_universal_safe_headers_but_no_csp(setup) -> None:
     assert r.headers["content-type"].startswith("application/json")
     assert r.headers["X-Content-Type-Options"] == "nosniff"
     assert r.headers["X-Frame-Options"] == "DENY"
-    assert (
-        r.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
-    )
+    assert r.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
     assert "Content-Security-Policy" not in r.headers
 
 
@@ -354,9 +384,7 @@ def test_logout_revokes_the_jwt_for_subsequent_requests(setup) -> None:
     # Cookie scope mirrors the admin router's write site (#897 widened
     # to Path=/), otherwise the test client won't send the cookie on
     # the replay GET below.
-    attacker.cookies.set(
-        "parbaked_admin_session", captured_jwt, path="/"
-    )
+    attacker.cookies.set("parbaked_admin_session", captured_jwt, path="/")
     replay = attacker.get("/auth/admin", follow_redirects=False)
     # GET endpoints redirect to login when the session is rejected
     # (matches the path an expired or forged cookie would take).

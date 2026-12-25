@@ -1555,11 +1555,14 @@ def _build_middleware_stack() -> tuple[tuple[type, Any, bool], ...]:
     )
     from parbaked.security_headers import SecurityHeadersMiddleware
 
+    def _security_headers_kwargs(config: ParbakedConfig, _spa_root: Path | None) -> dict[str, Any]:
+        return {"production": config.env == "production"}
+
     return (
         (SPAFallbackMiddleware, _spa_fallback_kwargs, False),
         (BodySizeLimitMiddleware, _body_size_limit_kwargs, True),
         (ContentTypeGuardMiddleware, {}, True),
-        (SecurityHeadersMiddleware, {}, True),
+        (SecurityHeadersMiddleware, _security_headers_kwargs, True),
         (_PreHandlerRateLimitMiddleware, {}, True),
         (_RateLimitPolicyHeaderMiddleware, {}, True),
     )
