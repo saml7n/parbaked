@@ -22,23 +22,15 @@ from sqlmodel import SQLModel
 from parbaked import runtime
 from parbaked.email import ConsoleEmail
 
+
 # Parbaked-owned tables — anything else in ``SQLModel.metadata`` came
 # from a prior test (consumer ``models.py`` registrations leak through
 # the SQLAlchemy global registry). Strip leaked tables on entry AND
 # exit so each test sees a clean slate; #181's loud-error path makes
 # stale registrations crash a re-import of the same class name.
-_PARBAKED_TABLES = {
-    "users",
-    "_parbaked_schema_version",
-    "_parbaked_admin_signin_nonce",
-    "_parbaked_admin_revocations",
-    "_parbaked_jobs",
-}
-
-
 def _clear_consumer_tables() -> None:
     for name in list(SQLModel.metadata.tables):
-        if name not in _PARBAKED_TABLES:
+        if name not in runtime._PARBAKED_OWNED_TABLES:
             SQLModel.metadata.remove(SQLModel.metadata.tables[name])
 
 
@@ -69,7 +61,8 @@ def _build_app(tmp_path: Path, **kwargs):
 def test_consumer_models_py_table_is_created(tmp_path: Path) -> None:
     """Drop a SQLModel table in ``models.py`` at the project root,
     expect the table to exist after ``create_app()`` returns."""
-    (tmp_path / "models.py").write_text(textwrap.dedent("""
+    (tmp_path / "models.py").write_text(
+        textwrap.dedent("""
         from sqlmodel import Field, SQLModel
         from uuid import UUID
 
@@ -77,17 +70,20 @@ def test_consumer_models_py_table_is_created(tmp_path: Path) -> None:
             id: int | None = Field(default=None, primary_key=True)
             user_id: UUID = Field(foreign_key="users.id")
             body: str
-    """).lstrip())
+    """).lstrip()
+    )
 
     _build_app(tmp_path)
 
     # Inspect the DB — the note table must exist
     from sqlmodel import create_engine
+
     engine = create_engine(f"sqlite:///{tmp_path / 'pb.db'}")
     with engine.connect() as conn:
-        tables = {row[0] for row in conn.execute(text(
-            "SELECT name FROM sqlite_master WHERE type='table'"
-        ))}
+        tables = {
+            row[0]
+            for row in conn.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))
+        }
     assert "note" in tables, f"consumer table missing; got tables: {tables}"
 
 
@@ -108,7 +104,8 @@ def test_table_defined_inside_route_file_is_not_created(tmp_path: Path) -> None:
     """
     routes = tmp_path / "routes"
     routes.mkdir()
-    (routes / "things.py").write_text(textwrap.dedent("""
+    (routes / "things.py").write_text(
+        textwrap.dedent("""
         from sqlmodel import Field, SQLModel
         from fastapi import APIRouter
 
@@ -121,16 +118,19 @@ def test_table_defined_inside_route_file_is_not_created(tmp_path: Path) -> None:
         @router.get("")
         def list_things():
             return []
-    """).lstrip())
+    """).lstrip()
+    )
 
     _build_app(tmp_path, routes_dir=routes)
 
     from sqlmodel import create_engine
+
     engine = create_engine(f"sqlite:///{tmp_path / 'pb.db'}")
     with engine.connect() as conn:
-        tables = {row[0] for row in conn.execute(text(
-            "SELECT name FROM sqlite_master WHERE type='table'"
-        ))}
+        tables = {
+            row[0]
+            for row in conn.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))
+        }
     assert "thing" not in tables, (
         "Route-defined table was created — the safety-net create_all "
         "is back. #233 collapsed the two create_all calls and codified "
@@ -147,36 +147,40 @@ def test_models_py_table_created_when_route_also_defines_one(tmp_path: Path) -> 
     (and any side-effect imports it performs) doesn't interfere with
     the single ``create_all`` that runs before route discovery (#233).
     """
-    (tmp_path / "models.py").write_text(textwrap.dedent("""
+    (tmp_path / "models.py").write_text(
+        textwrap.dedent("""
         from sqlmodel import Field, SQLModel
 
         class Widget(SQLModel, table=True):
             id: int | None = Field(default=None, primary_key=True)
             label: str
-    """).lstrip())
+    """).lstrip()
+    )
 
     routes = tmp_path / "routes"
     routes.mkdir()
-    (routes / "hello.py").write_text(textwrap.dedent("""
+    (routes / "hello.py").write_text(
+        textwrap.dedent("""
         from fastapi import APIRouter
         router = APIRouter()
 
         @router.get("")
         def hello():
             return {"ok": True}
-    """).lstrip())
+    """).lstrip()
+    )
 
     _build_app(tmp_path, routes_dir=routes)
 
     from sqlmodel import create_engine
+
     engine = create_engine(f"sqlite:///{tmp_path / 'pb.db'}")
     with engine.connect() as conn:
-        tables = {row[0] for row in conn.execute(text(
-            "SELECT name FROM sqlite_master WHERE type='table'"
-        ))}
-    assert "widget" in tables, (
-        f"models.py table missing after boot; got tables: {tables}"
-    )
+        tables = {
+            row[0]
+            for row in conn.execute(text("SELECT name FROM sqlite_master WHERE type='table'"))
+        }
+    assert "widget" in tables, f"models.py table missing after boot; got tables: {tables}"
 
 
 def test_no_models_py_is_fine(tmp_path: Path) -> None:
@@ -216,17 +220,20 @@ def test_models_py_with_name_error_aborts_with_clear_message(tmp_path: Path) -> 
 def test_round_trip_consumer_table_via_api(tmp_path: Path) -> None:
     """End-to-end: models.py + a routes/*.py that queries it, POST a
     row, GET it back. Pins the full pattern works."""
-    (tmp_path / "models.py").write_text(textwrap.dedent("""
+    (tmp_path / "models.py").write_text(
+        textwrap.dedent("""
         from sqlmodel import Field, SQLModel
 
         class Item(SQLModel, table=True):
             id: int | None = Field(default=None, primary_key=True)
             label: str
-    """).lstrip())
+    """).lstrip()
+    )
 
     routes = tmp_path / "routes"
     routes.mkdir()
-    (routes / "items.py").write_text(textwrap.dedent("""
+    (routes / "items.py").write_text(
+        textwrap.dedent("""
         from fastapi import APIRouter, Depends
         from sqlmodel import Session, select
         from parbaked import get_session
@@ -245,7 +252,8 @@ def test_round_trip_consumer_table_via_api(tmp_path: Path) -> None:
         @router.get("")
         def list(session: Session = Depends(get_session)):
             return [{"id": i.id, "label": i.label} for i in session.exec(select(Item)).all()]
-    """).lstrip())
+    """).lstrip()
+    )
 
     app = _build_app(tmp_path, routes_dir=routes)
     client = TestClient(app)

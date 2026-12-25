@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlmodel import Session, select
+from sqlmodel import Session, SQLModel, select
 
 from parbaked import runtime
 from parbaked.auth.models import User, UserStatus
@@ -637,17 +637,8 @@ def _clear_consumer_tables_874() -> None:
     tripping SQLAlchemy's "Table 'X' is already defined" registry
     error. Mirrors the helper in ``test_models_autoload.py``.
     """
-    from sqlmodel import SQLModel
-
-    _parbaked_tables = {
-        "users",
-        "_parbaked_schema_version",
-        "_parbaked_admin_signin_nonce",
-        "_parbaked_admin_revocations",
-        "_parbaked_jobs",
-    }
     for name in list(SQLModel.metadata.tables):
-        if name not in _parbaked_tables:
+        if name not in runtime._PARBAKED_OWNED_TABLES:
             SQLModel.metadata.remove(SQLModel.metadata.tables[name])
 
 
@@ -666,17 +657,20 @@ def test_routes_file_absolute_import_from_models_boots(tmp_path: Path) -> None:
     the same session that define ``Note``.
     """
     _clear_consumer_tables_874()
-    (tmp_path / "models.py").write_text(textwrap.dedent("""
+    (tmp_path / "models.py").write_text(
+        textwrap.dedent("""
         from sqlmodel import Field, SQLModel
 
         class Note874Abs(SQLModel, table=True):
             id: int | None = Field(default=None, primary_key=True)
             body: str
-    """).lstrip())
+    """).lstrip()
+    )
 
     routes = tmp_path / "routes"
     routes.mkdir()
-    (routes / "notes.py").write_text(textwrap.dedent("""
+    (routes / "notes.py").write_text(
+        textwrap.dedent("""
         from fastapi import APIRouter
         from models import Note874Abs
 
@@ -685,7 +679,8 @@ def test_routes_file_absolute_import_from_models_boots(tmp_path: Path) -> None:
         @router.get("")
         def list_notes():
             return {"table": Note874Abs.__tablename__}
-    """).lstrip())
+    """).lstrip()
+    )
 
     app = _build_app(tmp_path, routes_dir=routes)
     client = TestClient(app)
@@ -713,22 +708,26 @@ def test_routes_file_sibling_relative_import_fails_with_diagnostic(
     *deliberate* decision rather than a silent one.
     """
     _clear_consumer_tables_874()
-    (tmp_path / "models.py").write_text(textwrap.dedent("""
+    (tmp_path / "models.py").write_text(
+        textwrap.dedent("""
         from sqlmodel import Field, SQLModel
 
         class Note874Rel(SQLModel, table=True):
             id: int | None = Field(default=None, primary_key=True)
             body: str
-    """).lstrip())
+    """).lstrip()
+    )
 
     routes = tmp_path / "routes"
     routes.mkdir()
-    (routes / "notes.py").write_text(textwrap.dedent("""
+    (routes / "notes.py").write_text(
+        textwrap.dedent("""
         from fastapi import APIRouter
         from ..models import Note874Rel  # noqa: TID252 — pinning the failure
 
         router = APIRouter()
-    """).lstrip())
+    """).lstrip()
+    )
 
     with pytest.raises(RuntimeError) as exc_info:
         _build_app(tmp_path, routes_dir=routes)
@@ -736,8 +735,7 @@ def test_routes_file_sibling_relative_import_fails_with_diagnostic(
     # The diagnostic must name the offending file so the agent can
     # find it without grepping.
     assert "notes.py" in msg, (
-        f"#874: route-import-failure diagnostic must name the offending "
-        f"file (got: {msg!r})"
+        f"#874: route-import-failure diagnostic must name the offending file (got: {msg!r})"
     )
     # And the underlying ImportError text — surfaces the actual
     # CPython constraint so the reader knows it's not parbaked-fixable.

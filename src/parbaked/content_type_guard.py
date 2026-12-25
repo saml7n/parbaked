@@ -35,7 +35,7 @@ Consumer-owned routes outside those prefixes (``routes/api/*.py``,
 custom mounts, webhooks) keep accepting whatever content-type the
 consumer wires.
 
-**Exemptions.** Five parbaked routes under ``/auth/*`` are
+**Exemptions.** These parbaked routes under ``/auth/*`` are
 intentionally form-based — see :data:`_FORM_BASED_PATH_PATTERNS`:
 
   * ``POST /auth/admin/login`` — admin password / email login form
@@ -43,6 +43,8 @@ intentionally form-based — see :data:`_FORM_BASED_PATH_PATTERNS`:
   * ``POST /auth/admin/{user_id}/approve`` — admin action form
   * ``POST /auth/admin/{user_id}/reject`` — admin action form
   * ``POST /auth/reset/{token}`` — password reset form
+  * ``POST /auth/invite/{token}`` — invite signup form
+  * ``POST /auth/magic-link/{token}`` — magic-link confirmation form
 
 These are exempted from the 415-reject. They use FastAPI ``Form(...)``
 parameters and read ``application/x-www-form-urlencoded`` bodies by
@@ -98,7 +100,7 @@ _BODY_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH"})
 #: shouldn't get rejected by parbaked's JSON-only gate.
 _PARBAKED_OWNED_PREFIXES: tuple[str, ...] = get_reserved_route_prefixes()
 
-#: Path patterns for the five parbaked routes that legitimately accept
+#: Path patterns for the parbaked routes that legitimately accept
 #: ``application/x-www-form-urlencoded`` bodies (form-based admin and
 #: password-reset routes). The middleware skips the 415-reject for any
 #: request whose path matches one of these patterns.
@@ -111,7 +113,7 @@ _PARBAKED_OWNED_PREFIXES: tuple[str, ...] = get_reserved_route_prefixes()
 #:
 #: KEEP IN SYNC with the form-based route declarations in
 #: :func:`parbaked.admin.build_admin_router` and
-#: :func:`parbaked.auth.router.build_auth_router`. If a sixth
+#: :func:`parbaked.auth.router.build_auth_router`. If another
 #: form-based parbaked route is ever added, append it here and add a
 #: ``test_<route>_form_post_still_works`` regression test.
 _FORM_BASED_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -137,6 +139,8 @@ _FORM_BASED_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
     # dots). Match any non-slash segment so a future token-format change
     # doesn't silently start 415-rejecting the reset form.
     re.compile(r"^/auth/reset/[^/]+/?$"),
+    re.compile(r"^/auth/invite/[^/]+/?$"),
+    re.compile(r"^/auth/magic-link/(?!request(?:/|$)|verify(?:/|$))[^/]+/?$"),
 )
 
 
@@ -233,7 +237,7 @@ class ContentTypeGuardMiddleware(BaseHTTPMiddleware):
     2. Path outside ``/auth/*`` and ``/admin/api/*`` — consumer
        territory.
     3. Path matches a form-based exempt pattern — admin login /
-       logout / approve / reject form, password-reset form.
+       logout / approve / reject form, password-reset and signup invite forms.
     4. No body declared (Content-Length absent or zero, no
        Transfer-Encoding) — empty-body POSTs to admin JSON endpoints
        (e.g. ``POST /admin/api/users/<email>/approve`` with no body)

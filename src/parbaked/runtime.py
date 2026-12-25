@@ -981,6 +981,7 @@ _PARBAKED_OWNED_TABLES = frozenset(
         "_parbaked_schema_version",
         "_parbaked_admin_signin_nonce",
         "_parbaked_admin_revocations",
+        "_parbaked_invites",
         "_parbaked_jobs",  # #308 part 1 / #445 — durable job queue
     }
 )

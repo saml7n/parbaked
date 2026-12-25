@@ -33,17 +33,84 @@ Contract:
 from __future__ import annotations
 
 import enum
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
+from pydantic.networks import validate_email
+from sqlalchemy import delete
 from sqlmodel import Session, select
 
-from parbaked.auth.models import User, UserStatus
-from parbaked.auth.tokens import create_password_reset_token
+from parbaked.auth._email_shape import email_shape_error_envelope
+from parbaked.auth.models import InviteLink, User, UserStatus
+from parbaked.auth.tokens import create_invite_token, create_password_reset_token
 from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailTransport
 from parbaked.email.templates import Templates
 from parbaked.hooks import Hooks
 from parbaked.logging import log_event
+
+
+def create_invite_link(
+    session: Session,
+    config: ParbakedConfig,
+    *,
+    email: str | None = None,
+    expiry_hours: int | None = None,
+) -> dict:
+    if email is not None:
+        email = email.strip()
+        if error := email_shape_error_envelope(email):
+            raise ValueError(error["error"])
+        _, email = validate_email(email)
+        email = email.lower()
+    hours = config.invite_token_expiry_hours if expiry_hours is None else expiry_hours
+    if not 1 <= hours <= 720:
+        raise ValueError("Invite expiry must be between 1 and 720 hours.")
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    jti = uuid4().hex
+    expires_at = now + timedelta(hours=hours)
+    token = create_invite_token(jti, email, config, expiry_hours=hours)
+    session.add(InviteLink(jti=jti, email=email, created_at=now, expires_at=expires_at))
+    session.commit()
+    return {
+        "jti": jti,
+        "email": email,
+        "token": token,
+        "invite_url": f"{config.app_url.rstrip('/')}/auth/invite/{token}",
+        "expires_at": _iso_utc(expires_at),
+    }
+
+
+class InviteLinkNotFoundError(LookupError):
+    pass
+
+
+class InviteLinkAlreadyUsedError(ValueError):
+    pass
+
+
+def revoke_invite_link(session: Session, *, jti: str) -> dict:
+    jti = jti.strip()
+    if not jti:
+        raise ValueError("Invite ID cannot be empty.")
+    invite = session.get(InviteLink, jti)
+    if invite is None:
+        raise InviteLinkNotFoundError("Invite not found.")
+    if invite.used_at is not None:
+        raise InviteLinkAlreadyUsedError("Invite has already been used.")
+
+    email = invite.email
+    deleted = session.exec(
+        delete(InviteLink).where(InviteLink.jti == jti, InviteLink.used_at.is_(None))
+    )
+    if deleted.rowcount != 1:
+        session.rollback()
+        if session.get(InviteLink, jti) is None:
+            raise InviteLinkNotFoundError("Invite not found.")
+        raise InviteLinkAlreadyUsedError("Invite has already been used.")
+    session.commit()
+    return {"jti": jti, "email": email, "revoked": True}
 
 
 def list_users(session: Session) -> list[User]:
@@ -213,6 +280,7 @@ def reject_user(
 
     user.status = UserStatus.rejected
     user.revoked_at = datetime.now(UTC)
+    user.magic_link_nonce = ""
     # Rotate the per-user approval-decision nonce (#629). See the same
     # comment block in :func:`approve_user` for the rationale — the
     # peer approve token from the SAME admin-notification email is
@@ -236,7 +304,6 @@ def reject_user(
 
 
 def request_password_reset(
-
     email: str,
     *,
     session: Session,

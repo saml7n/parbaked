@@ -52,11 +52,9 @@ def _subject_for(
     placeholders (user_name, user_email). Centralised so adding a new
     transactional email doesn't copy the pattern again.
     """
-    template = (
-        getattr(config.email.subjects, field)
-        or f"[{config.app_name}] {default_suffix}"
-    )
+    template = getattr(config.email.subjects, field) or f"[{config.app_name}] {default_suffix}"
     return _apply_subject(template, app_name=config.app_name, **placeholders)
+
 
 # ---------------------------------------------------------------------------
 # Shared HTML chrome — one place to tweak the look
@@ -95,9 +93,7 @@ _BUTTON = """\
 
 
 def _shell(title: str, heading: str, app_name: str, content: str) -> str:
-    return _HTML_SHELL.format(
-        title=title, heading=heading, app_name=app_name, content=content
-    )
+    return _HTML_SHELL.format(title=title, heading=heading, app_name=app_name, content=content)
 
 
 # ---------------------------------------------------------------------------
@@ -105,12 +101,8 @@ def _shell(title: str, heading: str, app_name: str, content: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def render_user_verify_email(
-    user: User, verify_url: str, config: ParbakedConfig
-) -> EmailMessage:
-    subject = _subject_for(
-        config, "user_verify", "Confirm your email", user_name=user.name
-    )
+def render_user_verify_email(user: User, verify_url: str, config: ParbakedConfig) -> EmailMessage:
+    subject = _subject_for(config, "user_verify", "Confirm your email", user_name=user.name)
     body = (
         f"Hi {user.name},\n\n"
         f"Welcome to {config.app_name}! Please confirm your email address by "
@@ -203,9 +195,7 @@ def render_admin_approval_request(
 
 
 def render_user_approved(user: User, login_url: str, config: ParbakedConfig) -> EmailMessage:
-    subject = _subject_for(
-        config, "user_approved", "You're in", user_name=user.name
-    )
+    subject = _subject_for(config, "user_approved", "You're in", user_name=user.name)
     body = (
         f"Hi {user.name},\n\n"
         f"Your {config.app_name} account has been approved. "
@@ -220,8 +210,7 @@ def render_user_approved(user: User, login_url: str, config: ParbakedConfig) -> 
         content=(
             f'<p style="margin:0 0 12px 0;line-height:1.5;color:#374151;">'
             f"Your {escape(config.app_name)} account is active. Sign in below to get started."
-            "</p>"
-            + _BUTTON.format(url=escape(login_url, quote=True), label="Sign in")
+            "</p>" + _BUTTON.format(url=escape(login_url, quote=True), label="Sign in")
         ),
     )
     return EmailMessage(to=user.email, subject=subject, body=body, html=html)
@@ -232,12 +221,8 @@ def render_user_approved(user: User, login_url: str, config: ParbakedConfig) -> 
 # ---------------------------------------------------------------------------
 
 
-def render_password_reset_email(
-    user: User, reset_url: str, config: ParbakedConfig
-) -> EmailMessage:
-    subject = _subject_for(
-        config, "password_reset", "Reset your password", user_name=user.name
-    )
+def render_password_reset_email(user: User, reset_url: str, config: ParbakedConfig) -> EmailMessage:
+    subject = _subject_for(config, "password_reset", "Reset your password", user_name=user.name)
     hours = config.password_reset_expiry_hours
     hour_unit = "hour" if hours == 1 else "hours"
     body = (
@@ -273,6 +258,34 @@ def render_password_reset_email(
 # ---------------------------------------------------------------------------
 # 6. Admin sign-in — sent in email mode when the admin requests a login link (#130)
 # ---------------------------------------------------------------------------
+
+
+def render_magic_link_email(
+    user: User, magic_link_url: str, config: ParbakedConfig
+) -> EmailMessage:
+    subject = (
+        _apply_subject(
+            config.email_subject_magic_link, app_name=config.app_name, user_name=user.name
+        )
+        if config.email_subject_magic_link
+        else _subject_for(config, "magic_link", "Sign in", user_name=user.name)
+    )
+    minutes = config.magic_link_expiry_minutes
+    unit = "minute" if minutes == 1 else "minutes"
+    notice = f"This link expires in {minutes} {unit} and can only be used once."
+    ignore = "If you didn't request this link, you can safely ignore this email."
+    body = f"Hi {user.name},\n\nSign in to {config.app_name}:\n\n  {magic_link_url}\n\n{notice}\n{ignore}\n"
+    html = _shell(
+        title=f"Sign in — {escape(config.app_name)}",
+        heading="Sign in",
+        app_name=escape(config.app_name),
+        content=(
+            f"<p>Hi {escape(user.name)}, use the link below to sign in.</p>"
+            + _BUTTON.format(url=escape(magic_link_url, quote=True), label="Sign in")
+            + f"<p>{notice} {escape(ignore)}</p>"
+        ),
+    )
+    return EmailMessage(to=user.email, subject=subject, body=body, html=html)
 
 
 def render_admin_signin(signin_url: str, config: ParbakedConfig) -> EmailMessage:
@@ -418,9 +431,7 @@ def render_email_changed_notice(
 
 
 def render_user_rejected(user: User, config: ParbakedConfig) -> EmailMessage:
-    subject = _subject_for(
-        config, "user_rejected", "About your signup", user_name=user.name
-    )
+    subject = _subject_for(config, "user_rejected", "About your signup", user_name=user.name)
     body = (
         f"Hi {user.name},\n\n"
         f"Thanks for your interest in {config.app_name}. "
@@ -465,12 +476,13 @@ class Templates:
     password_reset: Callable[[User, str, ParbakedConfig], EmailMessage] = field(
         default=render_password_reset_email
     )
-    admin_signin: Callable[[str, ParbakedConfig], EmailMessage] = field(
-        default=render_admin_signin
-    )
+    admin_signin: Callable[[str, ParbakedConfig], EmailMessage] = field(default=render_admin_signin)
     email_change_verify: Callable[[User, str, str, ParbakedConfig], EmailMessage] = field(
         default=render_email_change_verify
     )
     email_changed_notice: Callable[[User, str, str, ParbakedConfig], EmailMessage] = field(
         default=render_email_changed_notice
+    )
+    magic_link: Callable[[User, str, ParbakedConfig], EmailMessage] = field(
+        default=render_magic_link_email
     )

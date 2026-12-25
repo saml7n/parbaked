@@ -38,9 +38,12 @@ from parbaked.email.templates import Templates
 from parbaked.hooks import load_consumer_hooks as _load_consumer_hooks
 from parbaked.operations.users import (
     ApproveOutcome,
+    InviteLinkNotFoundError,
     RejectOutcome,
     approve_user,
+    create_invite_link,
     reject_user,
+    revoke_invite_link,
 )
 
 # #1009: user projections are shared (one as_utc-coercing owner) —
@@ -85,10 +88,7 @@ def _translate_no_such_table(exc: OperationalError, *, as_json: bool) -> None:
     """
     if "no such table" not in str(exc).lower():
         raise exc
-    msg = (
-        "users table not initialized — run `parbaked dev` once "
-        "to apply migrations."
-    )
+    msg = "users table not initialized — run `parbaked dev` once to apply migrations."
     if as_json:
         print(_json.dumps({"ok": False, "error": msg}), file=_sys.stderr)
         raise typer.Exit(1) from exc
@@ -320,9 +320,7 @@ def show_user(
 @users_app.command("approve")
 def approve(
     email: str = typer.Argument(..., help="Email of the user to approve"),
-    no_email: bool = typer.Option(
-        False, "--no-email", help="Skip the welcome email"
-    ),
+    no_email: bool = typer.Option(False, "--no-email", help="Skip the welcome email"),
     as_json: bool = typer.Option(
         False,
         "--json",
@@ -410,12 +408,17 @@ def approve(
     # (the #636 contract) actually gets a session instead of
     # RuntimeError. #663.
     from parbaked.runtime import _cli_active_scope
+
     try:
         with _stdout_guard, _cli_active_scope(session.bind):
             outcome = approve_user(
-                user, session,
-                config=config, email=recorder,
-                templates=Templates(), hooks=_load_consumer_hooks(), via="cli",
+                user,
+                session,
+                config=config,
+                email=recorder,
+                templates=Templates(),
+                hooks=_load_consumer_hooks(),
+                via="cli",
             )
             changed = outcome is ApproveOutcome.approved
     except OperationalError as exc:
@@ -431,12 +434,16 @@ def approve(
         # Match ``tool_users_approve``'s envelope byte-for-byte: ok,
         # canonical email (lower-cased), status, changed. CLI / MCP
         # parity per #515.
-        print(_json.dumps({
-            "ok": True,
-            "email": user.email,
-            "status": "active",
-            "changed": changed,
-        }))
+        print(
+            _json.dumps(
+                {
+                    "ok": True,
+                    "email": user.email,
+                    "status": "active",
+                    "changed": changed,
+                }
+            )
+        )
         return
     if not changed:
         # ``·`` bullet has no color semantic — render as plain info.
@@ -454,6 +461,71 @@ def approve(
         stderr_console.print(
             f"  [yellow]⚠[/yellow] welcome email failed for {user.email} — see log"
         )
+
+
+@users_app.command("invite")
+def invite(
+    email: str | None = typer.Argument(None, help="Restrict the invite to this email address."),
+    expires_hours: int | None = typer.Option(
+        None, "--expires-hours", help="Override the invite lifetime in hours."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit the invite as JSON."),
+) -> None:
+    """Create a one-use pre-approved signup link to share privately."""
+    require_in_project("users invite", as_json=as_json)
+    if email is not None:
+        email = _reject_invalid_email_shape(email, as_json=as_json)
+    from parbaked.cli.ops import resolved_localhost_base_url
+
+    config = load_config(as_json=as_json)
+    config = config.model_copy(update={"app_url": resolved_localhost_base_url(config)})
+    try:
+        for session in open_session(as_json=as_json):
+            result = create_invite_link(session, config, email=email, expiry_hours=expires_hours)
+    except OperationalError as exc:
+        _translate_no_such_table(exc, as_json=as_json)
+    except (RuntimeError, ValueError) as exc:
+        if as_json:
+            print(_json.dumps({"ok": False, "error": str(exc)}), file=_sys.stderr)
+        else:
+            error(str(exc))
+        raise typer.Exit(1) from exc
+
+    if as_json:
+        payload = {key: result[key] for key in ("jti", "email", "invite_url", "expires_at")}
+        print(_json.dumps({"ok": True, **payload}))
+    else:
+        console.print(result["invite_url"], soft_wrap=True, markup=False)
+        info(f"Invite ID: {result['jti']}")
+        info(
+            f"Expires at {result['expires_at']}. "
+            "Share this link privately; it can only be used once."
+        )
+
+
+@users_app.command("revoke-invite")
+def revoke_invite(
+    jti: str = typer.Argument(..., help="Invite ID returned when the link was created."),
+    as_json: bool = typer.Option(False, "--json", help="Emit the revocation result as JSON."),
+) -> None:
+    """Revoke an unused signup link."""
+    require_in_project("users revoke-invite", as_json=as_json)
+    try:
+        for session in open_session(as_json=as_json):
+            result = revoke_invite_link(session, jti=jti)
+    except OperationalError as exc:
+        _translate_no_such_table(exc, as_json=as_json)
+    except (InviteLinkNotFoundError, ValueError) as exc:
+        if as_json:
+            print(_json.dumps({"ok": False, "error": str(exc)}), file=_sys.stderr)
+        else:
+            error(str(exc))
+        raise typer.Exit(1) from exc
+
+    if as_json:
+        print(_json.dumps({"ok": True, **result}))
+    else:
+        info(f"Invite {result['jti']} revoked.")
 
 
 @users_app.command("issue-reset")
@@ -508,9 +580,7 @@ def issue_reset(
     # #627 / #643. Surface the error message via the standard envelope
     # contract (success on stdout, error on stderr, exit 1).
     try:
-        reset_token = create_password_reset_token(
-            user.id, user.password_hash, config
-        )
+        reset_token = create_password_reset_token(user.id, user.password_hash, config)
     except (RuntimeError, ValueError) as exc:
         if as_json:
             print(
@@ -635,24 +705,33 @@ def reject(
     # ``on_reject`` hook calling ``session_scope()`` would hit
     # "no active instance" on the CLI path.
     from parbaked.runtime import _cli_active_scope
+
     try:
         with _stdout_guard, _cli_active_scope(session.bind):
             outcome = reject_user(
-                user, session,
-                config=config, email=recorder,
-                templates=Templates(), hooks=_load_consumer_hooks(), via="cli",
+                user,
+                session,
+                config=config,
+                email=recorder,
+                templates=Templates(),
+                hooks=_load_consumer_hooks(),
+                via="cli",
             )
             changed = outcome is RejectOutcome.rejected
     except OperationalError as exc:
         _translate_no_such_table(exc, as_json=as_json)
     if as_json:
         # Match ``tool_users_reject``'s envelope. CLI / MCP parity per #515.
-        print(_json.dumps({
-            "ok": True,
-            "email": user.email,
-            "status": "rejected",
-            "changed": changed,
-        }))
+        print(
+            _json.dumps(
+                {
+                    "ok": True,
+                    "email": user.email,
+                    "status": "rejected",
+                    "changed": changed,
+                }
+            )
+        )
         return
     if not changed:
         info(f"  · {user.email} is already rejected")

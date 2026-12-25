@@ -59,6 +59,8 @@ import re
 #:     (``auth/service.py`` approve flow, ``auth/router.py``)
 #:   - ``/auth/reject/<token>``        — admin rejection one-shot
 #:     (``auth/service.py`` reject flow, ``auth/router.py``)
+#:   - ``/auth/invite/<token>``        — pre-approved signup
+#:   - ``/auth/magic-link/<token>``    — end-user sign-in
 #:
 #: Order in the alternation: longest-prefix first (``admin/signin``,
 #: ``me/email/verify``) before the shorter sibling prefixes — so the
@@ -75,7 +77,8 @@ import re
 #: string or trailing log noise after the token doesn't get swallowed
 #: into the redaction.
 _TOKEN_PATH_RE = re.compile(
-    r"(?P<prefix>/auth/(?:admin/signin|me/email/verify|reset|verify|approve|reject))/"
+    r"(?P<prefix>/auth/(?:admin/signin|me/email/verify|reset|verify|approve|reject|invite|"
+    r"magic-link(?!/(?:request|verify)(?:[/?#\s\"]|$))))/"
     r"(?P<token>[^/?#\s\"]+)"
 )
 
@@ -86,9 +89,7 @@ _TOKEN_PATH_RE = re.compile(
 #: just the token, leaving the header name + scheme intact so
 #: operators can see "an Authorization header was sent" without seeing
 #: the bearer value.
-_BEARER_TOKEN_RE = re.compile(
-    r"(?i)(?P<scheme>Bearer)\s+(?P<token>[A-Za-z0-9._\-+/=]+)"
-)
+_BEARER_TOKEN_RE = re.compile(r"(?i)(?P<scheme>Bearer)\s+(?P<token>[A-Za-z0-9._\-+/=]+)")
 
 #: The literal we substitute in place of any matched token. Bracketed
 #: so it's visually distinct from a real token in log output.
@@ -140,8 +141,7 @@ class AccessLogRedactionFilter(logging.Filter):
         if record.args:
             if isinstance(record.args, tuple):
                 record.args = tuple(
-                    redact_token_paths(a) if isinstance(a, str) else a
-                    for a in record.args
+                    redact_token_paths(a) if isinstance(a, str) else a for a in record.args
                 )
             elif isinstance(record.args, dict):
                 record.args = {
