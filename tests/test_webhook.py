@@ -461,6 +461,43 @@ def test_verify_hmac_stripe_v1_still_treated_as_sha256() -> None:
     assert verify_hmac(body, sig, "k", algorithm="sha256") is True
 
 
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+@pytest.mark.parametrize(
+    ("algorithm", "signature_format", "status"),
+    [
+        ("sha256", "md5={digest}", 401),
+        ("sha256", "sha256={digest}", 200),
+        ("sha256", "SHA256={digest}", 200),
+        ("sha256", "{digest}", 200),
+        ("sha256", "t={ts},v1={digest}", 200),
+        ("sha256", "", 401),
+        ("sha512", "sha512={digest}", 200),
+        ("sha512", "sha256={digest}", 401),
+        ("sha512", "t={ts},v1={digest}", 401),
+    ],
+)
+def test_decorator_binds_signature_tag_to_configured_algorithm(
+    monkeypatch: pytest.MonkeyPatch, algorithm: str, signature_format: str, status: int
+) -> None:
+    secret = "webhook-test-secret"
+    monkeypatch.setenv("WH_SECRET", secret)
+    body = b"payload"
+    ts = int(time.time())
+    signed_body = f"{ts}.".encode() + body if "{ts}" in signature_format else body
+    digest = hmac.new(secret.encode(), signed_body, algorithm).hexdigest()
+    signature = signature_format.format(ts=ts, digest=digest)
+
+    @webhook(secret_env="WH_SECRET", signature_header="X-Sig", algorithm=algorithm)
+    async def handler(request: Request) -> dict[str, bool]:
+        return {"ok": True}
+
+    response = _build_app_with_route(handler).post(
+        "/wh", content=body, headers={"X-Sig": signature}
+    )
+    assert response.status_code == status
+    assert response.json() == ({"ok": True} if status == 200 else {"detail": "invalid signature"})
+
+
 # ---- #900: empty algo-tag (=<hex>) sibling of #3a ----
 
 

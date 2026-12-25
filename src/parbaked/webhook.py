@@ -90,7 +90,7 @@ class WebhookConfig:
 def _parse_signature_header(
     header_value: str,
     *,
-    expected_algorithm: str | None = None,
+    expected_algorithm: str,
 ) -> tuple[str | None, str | None]:
     """Parse a webhook signature header into ``(signature_hex, timestamp)``.
 
@@ -107,19 +107,14 @@ def _parse_signature_header(
     ``False`` path stays the same as a wrong-signature reject — we don't
     raise here because the decorator translates both to 401.
 
-    ``expected_algorithm`` enables algo-tag validation (#3a, a31 LOWs):
-    pre-fix this helper only validated the hex on the RHS of
-    ``algo=<hex>`` against the configured digestmod, so a sender shipping
-    ``md5=<sha256_hex>`` would silently validate as sha256. When
-    ``expected_algorithm`` is supplied, named-algo headers (GitHub style,
-    Stripe-style ``sha256=``) whose tag name doesn't match are rejected
-    here. The bare-hex path (case 3) intentionally stays permissive
-    because there's no tag to validate against. Stripe-style ``v1=`` is
-    treated as an alias for ``sha256`` (Stripe's documented binding).
+    Named signature tags must match ``expected_algorithm`` case-insensitively.
+    Bare hex has no tag to validate. Stripe-style ``v1=`` is an alias for
+    ``sha256`` (Stripe's documented binding).
     """
     if not header_value:
         return None, None
     value = header_value.strip()
+    algorithm = expected_algorithm.lower()
     # Stripe-style comma-separated key=value list. Detect by the comma:
     # GitHub's ``sha256=<hex>`` has no comma.
     if "," in value:
@@ -146,12 +141,8 @@ def _parse_signature_header(
             elif key in ("v1", "sha256") and sig is None:
                 # Stripe ``v1=`` is sha256-bound by spec; treat as an
                 # alias so the algo-tag check below stays consistent.
-                if expected_algorithm is not None:
-                    tag_algo = "sha256" if key == "v1" else key
-                    if tag_algo.lower() != expected_algorithm.lower():
-                        # Tag-name mismatch — refuse to fall through to a
-                        # blind hex-only compare under the wrong digestmod.
-                        return None, ts
+                if algorithm != "sha256":
+                    return None, ts
                 sig = val
         return sig, ts
     # GitHub-style ``algo=hex`` (also handles ``sha1=hex``).
@@ -168,10 +159,7 @@ def _parse_signature_header(
             # configured digestmod under no algo binding). Defense-in-
             # depth — the secret is still required for a real bypass.
             return None, None
-        if (
-            expected_algorithm is not None
-            and algo_tag.lower() != expected_algorithm.lower()
-        ):
+        if algo_tag.lower() != algorithm:
             # Named algo with the wrong name (e.g. ``md5=<sha256_hex>``
             # against a sha256-configured decorator): reject rather
             # than discard the tag and trust the hex blind.
@@ -198,6 +186,9 @@ def verify_hmac(
     exception is an unsupported algorithm name, which raises ``ValueError``
     at decoration / call time so a typo doesn't silently let every request
     through.
+
+    A named signature tag must match ``algorithm`` case-insensitively.
+    Bare hex is accepted without a tag; Stripe's ``v1`` denotes SHA-256.
 
     For Stripe-style headers carrying ``t=<ts>`` inline, the timestamp is
     pulled from the signature header itself and ``timestamp_header_value``

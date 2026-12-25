@@ -555,10 +555,7 @@ class Parbaked:
         # gets.
         install_validation_error_handler(app)
 
-        # Defence-in-depth response headers for HTML pages (#200). Wired
-        # before the routers so it sits at the bottom of the middleware
-        # stack and stamps every HTML response on the way out.
-        add_security_headers(app)
+        add_security_headers(app, production=self.config.env == "production")
 
         limiter = install_rate_limiting(app, self.config)
         # Bind the limiter on the Parbaked instance so the public

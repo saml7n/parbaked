@@ -31,7 +31,7 @@ from fastapi.testclient import TestClient
 
 from parbaked import ParbakedConfig, runtime
 from parbaked.app import Parbaked
-from parbaked.config import FrontendConfig
+from parbaked.config import Environment, FrontendConfig
 from parbaked.email import ConsoleEmail
 from tests._admin_helpers import admin_login, admin_post
 
@@ -68,6 +68,37 @@ def setup(tmp_path: Path):
 
 
 # -------------------- security headers --------------------
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+@pytest.mark.parametrize("env", ["production", "development"])
+def test_hsts_header_only_in_production(env: Environment, tmp_path: Path) -> None:
+    app = FastAPI()
+    Parbaked(
+        app,
+        config=ParbakedConfig(
+            env=env,
+            app_url="https://testserver",
+            jwt_secret="test-jwt-secret-at-least-32-bytes-long",
+            approval_token_secret="test-approval-secret-at-least-32-bytes-long",
+        ),
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        admin_password=ADMIN_PASSWORD,
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+
+    with TestClient(app, base_url="https://testserver") as client:
+        for path, status in [("/auth/admin/login", 200), ("/health", 200), ("/missing", 404)]:
+            response = client.get(path)
+            assert response.status_code == status
+            if env == "production":
+                assert response.headers["Strict-Transport-Security"] == (
+                    "max-age=31536000; includeSubDomains"
+                )
+            else:
+                assert "Strict-Transport-Security" not in response.headers
 
 
 def test_html_response_has_all_security_headers(setup) -> None:
