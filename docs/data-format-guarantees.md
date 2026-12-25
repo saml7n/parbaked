@@ -144,7 +144,7 @@ The format is stable across versions — only the value (`version`) changes as p
 
 - Per-dialect schema DDL (`schema.postgres.sql`, `schema.sqlite.sql`) and a back-compat `schema.sql` (a copy of whichever dialect the live engine speaks).
 - One CSV per table under `data/` — parbaked-owned tables (`users`, `_parbaked_*`) and consumer-defined tables (declared in your `models.py`). NULL handling is the `\N` marker contract below.
-- A `MANIFEST.md` listing what's inside and pointing back at this page. The first line is the sentinel `# parbaked-export (v1)` — see "Output-directory contract" below for why the shape is pinned.
+- A `MANIFEST.md` listing what's inside and pointing back at this page. The first line is the versioned sentinel `# parbaked-export (v2)` — see "Output-directory contract" below.
 - The generated `Dockerfile` and `fly.toml` (so you can take ownership and stop regenerating).
 - A `.env.example` listing every `PARBAKED_*` knob the running app respected (secrets shown by name only).
 - **Your consumer code** — `hooks.py`, `models.py`, `pyproject.toml`, `routes/`, `models/`, `web/` (whichever you scaffolded). Whitelist-driven; see "Consumer-code copy (#812)" below for the explicit exclusion list.
@@ -160,17 +160,15 @@ See [#60](https://github.com/saml7n/parbaked/issues/60) for the eject command. T
 
 `shutil.rmtree` is never run on the output directory. Files are overwritten by name. When re-ejecting over a prior export, a bounded sweep deletes `data/<old-table>.csv` files that were in the prior `MANIFEST.md`'s table list but aren't in the new export — bounded to `data/`, never touching anything outside it. Sidecar files (deploy notes, hand-written READMEs) you keep alongside the export survive every re-eject.
 
-The sentinel shape (`# parbaked-export (v1)`) is part of the format contract. A future breaking change to the export layout bumps the version (`(v2)`, `(v3)`); the leading `# parbaked-export` prefix stays so older consumers parsing the manifest still recognise it as an eject archive.
+The versioned sentinel is part of the format contract. The leading `# parbaked-export` prefix stays so older consumers can recognise it as an eject archive. CSVs and the manifest are staged together before replacing the previous files. The version distinguishes the original v1 CSV encoding from the reversible escapes in v2.
 
 ### CSV NULL marker (#811)
 
-The eject CSVs use **`\N` (backslash + capital N) as the canonical NULL marker** — the PostgreSQL `COPY` convention. Every SQL NULL serialises to `\N`; every other value (including the genuine empty string `""`) serialises to itself. This applies uniformly to all nullable column types — datetime, integer, string, decimal, UUID — so the read side has one rule.
+After CSV parsing, a cell containing exactly **`\N` (backslash + capital N)** represents SQL NULL. In v2, any non-NULL value consisting entirely of backslashes followed by a capital N gets one extra leading backslash. For example, SQL NULL, literal `\N`, and literal `\\N` are written as `\N`, `\\N`, and `\\\N`, respectively. The empty string remains distinct from all of them.
 
-- **Loading into Postgres** with no parbaked tooling: `\copy users FROM 'users.csv' WITH (FORMAT csv, HEADER, NULL '\N')`. The marker is the COPY default; the syntax is verbatim from the [Postgres docs](https://www.postgresql.org/docs/current/sql-copy.html).
-- **Loading into SQLite**: import normally, then `UPDATE users SET email_verified_at = NULL WHERE email_verified_at = '\N'` for each nullable column. SQLite's `.import` doesn't have native NULL-marker recognition.
-- **Loading via `csv.DictReader`** in Python: cells equal to `'\N'` are SQL NULL; convert to `None` before constructing your model. The shared decoder lives at `parbaked.eject._deserialize_cell` (paired with the writer's `_serialize_cell`).
+In v2, text beginning with a spreadsheet formula trigger (`=`, `+`, `-`, `@`, tab, or carriage return) or an apostrophe gains one leading apostrophe. After parsing a v2 cell, remove one apostrophe if it is followed by a formula trigger or another apostrophe. Do not remove apostrophes from v1 cells, where inserted and literal apostrophes cannot always be distinguished.
 
-This contract distinguishes "the value is SQL NULL" from "the value is the empty string" — both are valid states in nullable columns, and pre-#811 they collided in the CSV (both wrote as `""`). The marker is symmetric: the writer emits it, the documented decoder consumes it, every nullable type rides on the same one rule.
+To load into PostgreSQL or SQLite, parse the CSV with a reader such as Python's `csv.DictReader`. Convert exact `\N` to `None` first. For v2 only, strip one leading backslash from remaining full-cell matches of `r"\\+N"` and undo the apostrophe escape described above. The Python helper `parbaked.eject._deserialize_cell` uses v1 semantics by default; pass `format_version=2` only if the manifest says `(v2)`. Literal `\N` and SQL NULL are indistinguishable in v1. Bind the decoded values in INSERT statements, or stage the CSV in text columns for bulk loading. Direct CSV import with a NULL setting alone does not decode escaped literals.
 
 ### Consumer-code copy (#812)
 

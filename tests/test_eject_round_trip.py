@@ -18,7 +18,10 @@ rides on the same one rule.
 from __future__ import annotations
 
 import csv
+import importlib
 import os
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
@@ -26,6 +29,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi import FastAPI
+from sqlalchemy import CheckConstraint, ForeignKeyConstraint, text
 from sqlmodel import Field, Session, SQLModel, create_engine
 
 from parbaked import ParbakedConfig
@@ -89,6 +93,9 @@ def test_deserialize_cell_is_inverse_of_serialize_cell_for_null() -> None:
     assert _deserialize_cell("2026-05-23T10:00:00+00:00") == (
         "2026-05-23T10:00:00+00:00"
     )
+    assert _deserialize_cell(r"\\N", format_version=1) == r"\\N"
+    assert _deserialize_cell(r"\\N") == r"\\N"
+    assert _deserialize_cell("'+15550123") == "'+15550123"
 
 
 # ---------- integration: SQLModel re-hydration ----------
@@ -273,6 +280,180 @@ def test_eject_csv_handles_other_nullable_types(tmp_path: Path) -> None:
     assert rehydrated.nullable_str is None
     assert rehydrated.nullable_int is None
     assert rehydrated.nullable_dt is None
+
+
+def test_eject_restores_consumer_constraints_and_literal_null_markers(tmp_path: Path) -> None:
+    class EjectParent(SQLModel, table=True):
+        id: int = Field(primary_key=True)
+
+    class EjectChild(SQLModel, table=True):
+        __table_args__ = (
+            ForeignKeyConstraint(
+                ["parent_id"], ["ejectparent.id"], ondelete="CASCADE", onupdate="CASCADE"
+            ),
+            CheckConstraint("quantity > 0", name="positive_quantity"),
+        )
+
+        id: int = Field(primary_key=True)
+        parent_id: int
+        quantity: int
+        note: str | None = None
+
+    config = _seed_db_with_unverified_user(tmp_path)
+    engine = create_engine(config.database_url)
+    notes = [None, r"\N", r"\\N", "", r"data\N"]
+    with Session(engine) as session:
+        session.add(EjectParent(id=1))
+        session.commit()
+        for ident, note in enumerate(notes, 1):
+            session.add(EjectChild(id=ident, parent_id=1, quantity=1, note=note))
+        session.commit()
+
+    out = eject(tmp_path / "export", config=config)
+    with (out / "data" / "ejectchild.csv").open(newline="") as fh:
+        rows = sorted(csv.DictReader(fh), key=lambda row: int(row["id"]))
+    assert [row["note"] for row in rows] == [r"\N", r"\\N", r"\\\N", "", r"data\N"]
+
+    ddl = (out / "schema.sqlite.sql").read_text()
+    assert (out / "schema.sql").read_text() == ddl
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.executescript(ddl)
+        conn.execute("INSERT INTO ejectparent VALUES (1)")
+        conn.executemany(
+            "INSERT INTO ejectchild (id, parent_id, quantity, note) VALUES (?, ?, ?, ?)",
+            [
+                tuple(
+                    _deserialize_cell(row[col], format_version=2)
+                    for col in ("id", "parent_id", "quantity", "note")
+                )
+                for row in rows
+            ],
+        )
+        assert conn.execute("SELECT note FROM ejectchild ORDER BY id").fetchall() == [
+            (note,) for note in notes
+        ]
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY constraint failed"):
+            conn.execute("INSERT INTO ejectchild VALUES (6, 99, 1, NULL)")
+        with pytest.raises(sqlite3.IntegrityError, match="positive_quantity"):
+            conn.execute("INSERT INTO ejectchild VALUES (6, 1, 0, NULL)")
+        conn.execute("UPDATE ejectparent SET id = 2 WHERE id = 1")
+        assert conn.execute("SELECT DISTINCT parent_id FROM ejectchild").fetchall() == [(2,)]
+        conn.execute("DELETE FROM ejectparent WHERE id = 2")
+        assert conn.execute("SELECT count(*) FROM ejectchild").fetchone() == (0,)
+
+
+def test_eject_sqlite_uses_live_checks_and_restores_escaped_phone(tmp_path: Path) -> None:
+    config = _seed_db_with_unverified_user(tmp_path)
+    engine = create_engine(config.database_url)
+
+    class EjectContact(SQLModel, table=True):
+        __table_args__ = (CheckConstraint("phone IS NULL", name="model_only_check"),)
+        id: int = Field(primary_key=True)
+        phone: str | None = None
+
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE ejectcontact (id INTEGER PRIMARY KEY, phone TEXT, "
+                "CONSTRAINT live_phone CHECK (substr(phone, 1, 1) = '+'))"
+            )
+        )
+        conn.execute(text("INSERT INTO ejectcontact VALUES (1, '+15550123')"))
+
+    out = eject(tmp_path / "export", config=config)
+    with (out / "data" / "ejectcontact.csv").open(newline="") as fh:
+        row = next(csv.DictReader(fh))
+    assert row["phone"] == "'+15550123"
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.executescript((out / "schema.sqlite.sql").read_text())
+        conn.execute(
+            "INSERT INTO ejectcontact VALUES (?, ?)",
+            (row["id"], _deserialize_cell(row["phone"], format_version=2)),
+        )
+        assert conn.execute("SELECT phone FROM ejectcontact").fetchone() == ("+15550123",)
+        with pytest.raises(sqlite3.IntegrityError, match="live_phone"):
+            conn.execute("INSERT INTO ejectcontact VALUES (2, 'invalid')")
+
+
+@pytest.mark.parametrize(
+    "value", ["", "=formula", "+phone", "-x", "@x", "\ttab", "\rcr", "'+x", "''+x", "'name", "'"]
+)
+def test_v2_spreadsheet_escaping_preserves_literal_apostrophes(value: str) -> None:
+    assert _deserialize_cell(_serialize_cell(value), format_version=2) == value
+
+
+def test_eject_sqlite_drops_foreign_key_to_omitted_parent(tmp_path: Path) -> None:
+    config = _seed_db_with_unverified_user(tmp_path)
+    engine = create_engine(config.database_url)
+
+    class EjectMissingParent(SQLModel, table=True):
+        id: int = Field(primary_key=True)
+
+    class EjectOptionalChild(SQLModel, table=True):
+        id: int = Field(primary_key=True)
+        parent_id: int | None = Field(default=None, foreign_key="ejectmissingparent.id")
+
+    EjectOptionalChild.__table__.create(engine)
+    with Session(engine) as session:
+        session.add(EjectOptionalChild(id=1))
+        session.commit()
+    skipped: list[str] = []
+    out = eject(tmp_path / "export", config=config, skipped_tables_out=skipped)
+    assert "ejectmissingparent" in skipped
+    with (out / "data" / "ejectoptionalchild.csv").open(newline="") as fh:
+        row = next(csv.DictReader(fh))
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.executescript((out / "schema.sqlite.sql").read_text())
+        conn.execute(
+            "INSERT INTO ejectoptionalchild VALUES (?, ?)",
+            (row["id"], _deserialize_cell(row["parent_id"], format_version=2)),
+        )
+        assert conn.execute("SELECT * FROM ejectoptionalchild").fetchone() == (1, None)
+
+
+@pytest.mark.parametrize("failure", ["dump", "publish"])
+def test_failed_re_eject_preserves_v1_csv_and_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    config = _seed_db_with_unverified_user(tmp_path)
+    out = eject(tmp_path / "export", config=config)
+    manifest = out / "MANIFEST.md"
+    users = out / "data" / "users.csv"
+    old_manifest = manifest.read_text().replace("# parbaked-export (v2)", "# parbaked-export (v1)")
+    manifest.write_text(old_manifest)
+    old_csv = users.read_bytes()
+    engine = create_engine(config.database_url)
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE users SET name = :name"), {"name": r"\N"})
+
+    if failure == "dump":
+        module = importlib.import_module("parbaked.eject")
+        dump = module._dump_table_csv
+
+        def fail_after_users(engine, model, path):
+            if model is not User:
+                raise OSError("synthetic eject failure")
+            return dump(engine, model, path)
+
+        monkeypatch.setattr(module, "_dump_table_csv", fail_after_users)
+    else:
+        replace = Path.replace
+
+        def fail_at_manifest(path, target):
+            if target == manifest and path.name == manifest.name:
+                assert users.read_bytes() != old_csv
+                assert not manifest.exists()
+                raise OSError("synthetic eject failure")
+            return replace(path, target)
+
+        monkeypatch.setattr(Path, "replace", fail_at_manifest)
+
+    with pytest.raises(OSError, match="synthetic eject failure"):
+        eject(out, config=config)
+    assert users.read_bytes() == old_csv
+    assert manifest.read_text() == old_manifest
 
 
 def test_eject_csv_round_trip_after_verification(tmp_path: Path) -> None:

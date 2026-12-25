@@ -683,7 +683,7 @@ The escape-hatch promise has two halves; v1.4.x delivers one, v1.5.0 will delive
 
 **Portable today (v1.4.x):**
 
-- **Data.** Parbaked-owned tables AND your `models.py` tables ship as CSVs (per-dialect DDL in `schema.postgres.sql` / `schema.sqlite.sql`). Round-trip works with off-the-shelf `psql \copy` / `sqlite3 .import`.
+- **Data.** Parbaked-owned tables AND your `models.py` tables ship as CSVs (per-dialect DDL in `schema.postgres.sql` / `schema.sqlite.sql`). Decode the [CSV NULL marker](docs/data-format-guarantees.md#csv-null-marker-811) when restoring.
 - **Consumer code.** Per #812 the eject walks `hooks.py` / `models.py` / `routes/` / `web/` / `pyproject.toml` (plus the package-form `models/` directory) from your project root into the export, so the archive carries the same FastAPI route handlers + SQLModel definitions your live app was running.
 - **Deploy files.** `Dockerfile` + `fly.toml` are parbaked-generated from `parbaked.toml` (the canonical "don't check these into your repo" pair — `parbaked deploy` regenerates them on demand). The eject copy is the same file the running deploy was built from; edit it freely post-eject.
 
@@ -783,7 +783,7 @@ Any of these is a contract — breaking it follows the deprecation cycle above:
 - **The CLI command surface** — every `parbaked <subcommand>` documented in this file (`parbaked new`, `parbaked dev`, `parbaked deploy`, `parbaked eject`, `parbaked email setup`, `parbaked admin signin`, ...) and their documented flags.
 - **The MCP tool surface** — every `tool_*` name and envelope shape exposed by the parbaked MCP server.
 - **The kernel-runtime mental model** — `parbaked.toml` + `routes/` autoload + `models.py` + `hooks.py` are the contract. Changing what those files are *for* (or how they're discovered) is a breaking change to the entire kernel mental model, not just one symbol.
-- **The `parbaked eject` archive shape** — PostgreSQL-compatible `schema.sql`, CSV table dumps, the `MANIFEST.md` sentinel (`# parbaked-export (v1)`). See [`docs/data-format-guarantees.md` → How `parbaked eject` packages this](docs/data-format-guarantees.md#how-parbaked-eject-packages-this).
+- **The `parbaked eject` archive shape** — PostgreSQL-compatible `schema.sql`, CSV table dumps, the versioned `MANIFEST.md` sentinel (`# parbaked-export (v2)`). See [`docs/data-format-guarantees.md` → How `parbaked eject` packages this](docs/data-format-guarantees.md#how-parbaked-eject-packages-this).
 - **The database schema for parbaked-owned tables** — `users`, `_parbaked_schema_version`, `_parbaked_admin_signin_nonce`, `_parbaked_admin_revocations`. Additive between minor versions (new columns / new tables); renames and removals are major-version moves. See [`docs/data-format-guarantees.md` → Users table](docs/data-format-guarantees.md#users-table).
 - **The on-the-wire data formats** — bcrypt `$2b$`, HS256 JWT claim set, audit-event JSON shape. These are tier-1 in [`docs/data-format-guarantees.md`](docs/data-format-guarantees.md#api-tiers) — they don't change even at major bumps without a dual-write transition.
 
