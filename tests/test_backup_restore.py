@@ -159,7 +159,7 @@ def test_retention_weekly_zero_keeps_only_daily(tmp_path: Path) -> None:
     for i in range(10):
         (tmp_path / scheduled_backup_name(date(2026, 3, 1) + timedelta(days=i))).write_bytes(b"x")
     apply_retention(tmp_path, daily=2, weekly=0)
-    assert sorted(p.name for p in tmp_path.iterdir()) == [
+    assert sorted(p.name for p in tmp_path.glob("*.db")) == [
         "parbaked-2026-03-09.db",
         "parbaked-2026-03-10.db",
     ]
@@ -715,7 +715,9 @@ def test_restore_into_missing_db_moves_snapshot(tmp_path: Path) -> None:
     )
     assert _marker(db) == "from-backup"
     assert result["pre_restore_backup"] is None
-    assert [p.name for p in db.parent.iterdir()] == ["app.db"]
+    assert [p.name for p in db.parent.iterdir() if not p.name.endswith(".server.lock")] == [
+        "app.db"
+    ]
 
 
 def test_restore_holds_server_lock_throughout(
@@ -1172,3 +1174,34 @@ def test_cli_symlink_loop_returns_json_error(project: Path) -> None:
     r = _cli(project, "restore", "loop.db", "--yes", "--json")
     assert r.returncode == 1
     assert json.loads(r.stderr)["ok"] is False
+
+
+def test_live_db_does_not_take_a_retention_slot(tmp_path: Path) -> None:
+    bk = tmp_path / "bk"
+    bk.mkdir()
+    snap = bk / "parbaked-2020-01-01.db"
+    snap.write_bytes(b"snap")
+    live = bk / "parbaked-2026-01-01.db"
+    live.write_bytes(b"live")
+    assert apply_retention(bk, daily=1, weekly=0, protect=live) == []
+    assert snap.exists() and live.exists()
+
+
+def test_retention_waits_for_manual_reservation(tmp_path: Path) -> None:
+    from parbaked.backup import manual_backup_lock, protect_manual_backup
+
+    bk = tmp_path / "bk"
+    bk.mkdir()
+    old = bk / "parbaked-2020-01-01.db"
+    (bk / "parbaked-2026-01-01.db").write_bytes(b"new")
+    result: list[list[Path]] = []
+    with manual_backup_lock(bk):
+        t = threading.Thread(target=lambda: result.append(apply_retention(bk, daily=1, weekly=0)))
+        t.start()
+        t.join(0.3)
+        assert t.is_alive()  # retention blocks while the manifest is locked
+    t.join()
+    protect_manual_backup(old, bk)
+    old.write_bytes(b"manual")
+    assert apply_retention(bk, daily=1, weekly=0) == []
+    assert old.exists()

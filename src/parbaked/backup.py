@@ -249,6 +249,11 @@ def unprotect_manual_backup(path: Path, directory: Path) -> None:
             _write_manual_names(directory, names - {path.name})
 
 
+def manual_backup_lock(directory: Path) -> contextlib.AbstractContextManager[None]:
+    """Hold while checking the manual manifest and writing a dated backup."""
+    return _manifest_lock(directory)
+
+
 @contextlib.contextmanager
 def _manifest_lock(directory: Path, timeout: float = 30.0) -> Iterator[None]:
     """Serialise read-modify-write of the manual-backup manifest."""
@@ -285,11 +290,21 @@ def apply_retention(
     """
     if not directory.is_dir():
         return []
+    # Hold the manifest lock so a manual backup can't be reserved mid-prune.
+    with _manifest_lock(directory):
+        return _apply_retention(directory, daily, weekly, protect)
+
+
+def _apply_retention(directory: Path, daily: int, weekly: int, protect: Path | None) -> list[Path]:
     manual = _manual_names(directory)
+    protected = _resolve(protect) if protect is not None else None
     dated: list[tuple[date, Path]] = []
     for path in directory.iterdir():
         match = SCHEDULED_NAME_RE.match(path.name)
         if not match or path.name in manual or not path.is_file():
+            continue
+        # The live DB is never pruned, so it doesn't take a retention slot.
+        if _resolve(path) == protected or _locked(path):
             continue
         try:
             dated.append((date.fromisoformat(match.group(1)), path))
@@ -306,10 +321,9 @@ def apply_retention(
             break
         weeks_seen.append(week)
         keep.add(path)
-    protected = _resolve(protect) if protect is not None else None
     removed = []
     for _, path in dated:
-        if path not in keep and _resolve(path) != protected and not _locked(path):
+        if path not in keep:
             with contextlib.suppress(FileNotFoundError):
                 path.unlink()
             removed.append(path)
@@ -331,10 +345,11 @@ def run_scheduled_backup(
     when the interval is shorter than a day, so each tick captures new data).
     """
     target = directory / scheduled_backup_name(today or datetime.now(UTC).date())
-    keep = target.exists() and (
-        not refresh or target.name in _manual_names(directory) or _locked(target)
-    )
-    info = None if keep else create_backup(db_path, target)
+    with _manifest_lock(directory):
+        keep = target.exists() and (
+            not refresh or target.name in _manual_names(directory) or _locked(target)
+        )
+        info = None if keep else create_backup(db_path, target)
     apply_retention(directory, daily=daily, weekly=weekly, protect=db_path)
     return info
 
@@ -455,9 +470,6 @@ class ServerLock:
         _unlock(self._fh)
         self._fh.close()
         self._fh = None
-        if os.name == "nt":  # Windows can't unlink a file that is still open
-            with contextlib.suppress(OSError):
-                self.path.unlink()
 
 
 def _same_file(fh: IO[str], path: Path) -> bool:

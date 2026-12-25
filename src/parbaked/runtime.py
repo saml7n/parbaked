@@ -1032,7 +1032,10 @@ def _create_app_inner(
             # shutdown twice during a noisy reload cycle.
             worker.stop()
 
-    _start_backup_services(app, pb.config, pb.engine.url.database, project_root)
+    sqlite_database = (
+        pb.engine.url.database if pb.engine.url.get_backend_name() == "sqlite" else None
+    )
+    _start_backup_services(app, pb.config, sqlite_database, project_root)
 
     if show_banner:
         # Stash the discovery snapshot on the instance so the banner
