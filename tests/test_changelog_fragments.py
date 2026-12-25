@@ -162,6 +162,30 @@ def test_assembly_requires_fragments(tmp_path, release_files):
     assert changelog.read_text(encoding="utf-8") == PREAMBLE + HISTORY
 
 
+@pytest.mark.parametrize("version", ["1.5.0a1", "1.5.0-rc.1", "1.5.0.post1.dev2+build.3"])
+def test_release_version_allows_suffixes(tmp_path, release_files, version):
+    _, fragments = release_files
+    (fragments / "12.fixed.md").write_text("- Fix.\n", encoding="utf-8")
+
+    result = run_assembler(tmp_path, "--version", version, "--dry-run")
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.startswith(f"## [{version}] — ")
+
+
+def test_incomplete_release_version_is_rejected_without_writing(tmp_path, release_files):
+    changelog, fragments = release_files
+    fragment = fragments / "12.fixed.md"
+    fragment.write_text("- Fix.\n", encoding="utf-8")
+
+    result = run_assembler(tmp_path, "--version", "1.5")
+
+    assert result.returncode != 0
+    assert "expected MAJOR.MINOR.PATCH" in result.stderr
+    assert changelog.read_text(encoding="utf-8") == PREAMBLE + HISTORY
+    assert fragment.is_file()
+
+
 def test_assembly_validates_every_fragment_before_writing(tmp_path, release_files):
     changelog, fragments = release_files
     (fragments / "12.fixed.md").write_text("- Fix.\n", encoding="utf-8")

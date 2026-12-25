@@ -12,6 +12,12 @@ CATEGORIES = ("Security", "Added", "Changed", "Deprecated", "Removed", "Fixed", 
 CATEGORY_NAMES = {category.lower(): category for category in CATEGORIES}
 FRAGMENT_NAME = re.compile(r"\d+(?:\.([a-zA-Z]+))?\.md")
 RELEASE_HEADING = re.compile(r"^## \[([^\]\r\n]+)\]", re.MULTILINE)
+RELEASE_VERSION = re.compile(
+    r"[0-9]+\.[0-9]+\.[0-9]+"
+    r"(?:(?:[ab]|rc)[0-9]+|-[0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*)?"
+    r"(?:\.post[0-9]+)?(?:\.dev[0-9]+)?"
+    r"(?:\+[0-9a-zA-Z-]+(?:[._-][0-9a-zA-Z-]+)*)?"
+)
 BULLET = re.compile(r"-[ \t]+\S")
 
 
@@ -135,8 +141,10 @@ def main() -> None:
         if not args.version:
             raise ValueError("--version is required unless --check is used")
         version = args.version.removeprefix("v")
-        if not re.fullmatch(r"[0-9][0-9a-zA-Z.+!-]*", version):
-            raise ValueError(f"invalid release version: {args.version!r}")
+        if not RELEASE_VERSION.fullmatch(version):
+            raise ValueError(
+                f"invalid release version {args.version!r}: expected MAJOR.MINOR.PATCH"
+            )
         if not paths:
             raise ValueError(f"{args.fragments_dir}: no fragments to assemble")
         released = datetime.now(UTC).date()
