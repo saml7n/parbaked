@@ -16,8 +16,9 @@ from fastapi import (
     Response,
     status,
 )
-from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel, EmailStr, Field, ValidationError, field_validator
 from slowapi import Limiter
 from sqlmodel import Session
 
@@ -37,13 +38,20 @@ from parbaked.auth.service import (
     complete_email_change,
     complete_password_reset,
     delete_user,
+    load_signup_invite,
+    redeem_invite_signup,
     request_email_change,
+    request_magic_link,
     signup_user,
     user_from_unverified_token,
+    validate_magic_link,
     verify_email,
+    verify_magic_link,
 )
 from parbaked.auth.tokens import (
     InvalidApprovalToken,
+    InvalidInviteToken,
+    InvalidMagicLinkToken,
     InvalidPasswordResetToken,
     verify_approval_token,
     verify_password_reset_token,
@@ -62,6 +70,7 @@ from parbaked.operations.users import (
     reject_user,
     request_password_reset,
 )
+from parbaked.security_headers import CSP_NONCE_PLACEHOLDER
 
 logger = logging.getLogger("parbaked.auth")
 
@@ -89,6 +98,7 @@ class SignupRequest(BaseModel):
     email: EmailStr = Field(max_length=254)
     name: str = Field(min_length=1, max_length=255)
     password: str = Field(min_length=8, max_length=128)
+    invite_token: str | None = Field(default=None, min_length=1, max_length=2048)
 
     # Reject lone Unicode surrogates on every user-controlled string field
     # before downstream str-to-bytes encoders see them (#414). A name or
@@ -190,6 +200,25 @@ class SignupResponse(BaseModel):
             "feedback the user can use to retry."
         ),
     )
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+
+
+class InviteSignupResponse(TokenResponse):
+    user_id: str
+    status: UserStatus = UserStatus.active
+    email_sent: bool
+
+
+class MagicLinkRequest(BaseModel):
+    email: EmailStr = Field(max_length=254)
+
+
+class MagicLinkVerifyRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=2048)
 
 
 class LoginRequest(BaseModel):
@@ -436,6 +465,71 @@ def _err_page(heading: str, body: str, status_code: int = 400) -> HTMLResponse:
     )
 
 
+_LINK_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+
+
+def _link_page(response: HTMLResponse) -> HTMLResponse:
+    response.headers.update(_LINK_HEADERS)
+    return response
+
+
+def _invite_form(email: str | None, error: str = "", status_code: int = 200) -> HTMLResponse:
+    email_field = (
+        '<input type="text" inputmode="email" name="email" id="email" '
+        f'value="{escape(email or "", quote=True)}" '
+        f'autocomplete="email" required maxlength="254"{" readonly" if email else ""}>'
+    )
+    return HTMLResponse(
+        '<!doctype html><html lang="en"><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"<title>Accept invite</title><style>{_FORM_CSS}</style>"
+        '<form method="post" class="card"><h1>Accept invite</h1>'
+        f'<p class="sub">{escape(error)}</p><label for="email">Email</label>{email_field}'
+        '<label for="name">Name</label><input name="name" id="name" autocomplete="name" '
+        'required maxlength="255">'
+        '<label for="password">Password</label><input type="password" name="password" '
+        'id="password" autocomplete="new-password" required minlength="8" maxlength="72">'
+        '<button type="submit">Create account</button></form></html>',
+        status_code=status_code,
+        headers=_LINK_HEADERS,
+    )
+
+
+def _sign_in_page(
+    request: Request, access_token: str, *, heading: str, status_code: int = 200
+) -> HTMLResponse:
+    nonce = escape(getattr(request.state, "csp_nonce", CSP_NONCE_PLACEHOLDER), quote=True)
+    credential = escape(access_token, quote=True)
+    destination = escape(request.scope.get("root_path", "").rstrip("/") + "/", quote=True)
+    return HTMLResponse(
+        '<!doctype html><html lang="en"><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"<title>{heading}</title><style>{_FORM_CSS}</style>"
+        f'<main class="card"><h1>{heading}</h1>'
+        f'<button type="button" id="continue" data-token="{credential}" '
+        f'data-destination="{destination}">Continue to app</button>'
+        f'<script nonce="{nonce}">'
+        'const button = document.getElementById("continue");'
+        'button.addEventListener("click", () => {'
+        'localStorage.setItem("parbaked_token", button.dataset.token);'
+        "location.replace(button.dataset.destination);"
+        "});</script></main></html>",
+        headers=_LINK_HEADERS,
+        status_code=status_code,
+    )
+
+
+def _magic_link_confirmation(action: str) -> HTMLResponse:
+    return HTMLResponse(
+        '<!doctype html><html lang="en"><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"<title>Sign in</title><style>{_FORM_CSS}</style>"
+        f'<form method="post" action="{escape(action, quote=True)}" class="card">'
+        '<h1>Sign in</h1><button type="submit">Confirm sign-in</button></form></html>',
+        headers=_LINK_HEADERS,
+    )
+
+
 # ``user_from_unverified_token`` was lifted into ``parbaked.auth.service``
 # alongside the reset orchestration (#227). Re-exported here under the old
 # private name so external callers (if any) keep working; the GET reset_form
@@ -485,6 +579,27 @@ def build_auth_router(
             return lambda f: f
         return limiter.limit(rule)
 
+    def _redeem(body: SignupRequest, token: str, session: Session) -> InviteSignupResponse:
+        try:
+            user, access_token = redeem_invite_signup(
+                session,
+                config,
+                token=token,
+                email=body.email,
+                name=body.name,
+                password=body.password,
+                hooks=hooks,
+            )
+        except InvalidInviteToken as exc:
+            raise HTTPException(
+                status_code=400, detail="This invite is invalid, expired or no longer available."
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return InviteSignupResponse(
+            user_id=str(user.id), access_token=access_token, email_sent=False
+        )
+
     # ----- signup ----------------------------------------------------
     # Signup intentionally does NOT declare a 409 response: the duplicate-
     # email branch returns the same 201 + SignupResponse shape as a fresh
@@ -493,7 +608,7 @@ def build_auth_router(
     # signup / forgot-password / me-email under #613.
     @router.post(
         "/signup",
-        response_model=SignupResponse,
+        response_model=InviteSignupResponse | SignupResponse,
         status_code=status.HTTP_201_CREATED,
         responses={
             status.HTTP_429_TOO_MANY_REQUESTS: _RATE_LIMIT_RESPONSE,
@@ -501,7 +616,7 @@ def build_auth_router(
     )
     @router.post(
         "/signup/",
-        response_model=SignupResponse,
+        response_model=InviteSignupResponse | SignupResponse,
         status_code=status.HTTP_201_CREATED,
         include_in_schema=False,
         responses={
@@ -511,11 +626,15 @@ def build_auth_router(
     @_limit(config.ratelimit_signup)
     def signup(
         request: Request,
-        response: Response,  # noqa: ARG001 — slowapi injects rate-limit headers
+        response: Response,
         body: SignupRequest,
         background_tasks: BackgroundTasks,
         session: Session = Depends(get_session),
-    ) -> SignupResponse:
+    ) -> SignupResponse | InviteSignupResponse:
+        if body.invite_token is not None:
+            response.headers.update(_LINK_HEADERS)
+            return _redeem(body, body.invite_token, session)
+
         (
             outcome,
             user,
@@ -569,6 +688,134 @@ def build_auth_router(
             status=reported_status,
             email_sent=email_sent,
         )
+
+    @router.get("/invite/{token}", response_class=HTMLResponse)
+    @_limit(config.ratelimit_reset_token)
+    def invite_form(
+        request: Request,  # noqa: ARG001 — slowapi key
+        token: str,
+        session: Session = Depends(get_session),
+    ) -> HTMLResponse:
+        try:
+            invite = load_signup_invite(session, config, token)
+        except InvalidInviteToken:
+            return _link_page(_err_page("Invalid invite", "Ask your administrator for a new link."))
+        return _invite_form(invite.email)
+
+    @router.post("/invite/{token}", response_model=InviteSignupResponse, status_code=201)
+    @_limit(config.ratelimit_signup)
+    async def invite_submit(
+        request: Request,
+        token: str,
+        session: Session = Depends(get_session),
+    ) -> Response:
+        content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        form = content_type == "application/x-www-form-urlencoded"
+        if not form and content_type != "application/json":
+            raise HTTPException(status_code=415, detail="Expected a form or JSON body.")
+
+        async def retry_form(message: str) -> HTMLResponse:
+            try:
+                invite = await run_in_threadpool(load_signup_invite, session, config, token)
+            except InvalidInviteToken:
+                return _link_page(
+                    _err_page("Invalid invite", "Ask your administrator for a new link.")
+                )
+            return _invite_form(invite.email, message, 422)
+
+        try:
+            fields = dict(await request.form()) if form else await request.json()
+            body = SignupRequest.model_validate(fields)
+        except (ValidationError, ValueError) as exc:
+            message = "Enter a valid email, name, and a strong password of at least 8 characters."
+            if form:
+                return await retry_form(message)
+            raise HTTPException(status_code=422, detail=message) from exc
+        try:
+            result = await run_in_threadpool(_redeem, body, token, session)
+        except HTTPException as exc:
+            if form:
+                if exc.status_code == 422:
+                    return await retry_form(str(exc.detail))
+                return _link_page(_err_page("Invalid invite", str(exc.detail), exc.status_code))
+            raise
+        if form:
+            return _sign_in_page(
+                request, result.access_token, heading="Account created", status_code=201
+            )
+        return JSONResponse(result.model_dump(mode="json"), status_code=201, headers=_LINK_HEADERS)
+
+    if config.magic_link_login_enabled:
+
+        @router.post("/magic-link/request")
+        @_limit(config.ratelimit_password_reset)
+        def magic_link_request(
+            request: Request,  # noqa: ARG001 — slowapi key
+            response: Response,  # noqa: ARG001 — slowapi injects rate-limit headers
+            body: MagicLinkRequest,
+            background_tasks: BackgroundTasks,
+            session: Session = Depends(get_session),
+        ) -> dict[str, str]:
+            request_magic_link(
+                session,
+                config,
+                email,
+                email=body.email,
+                dispatch=background_tasks.add_task,
+                templates=templates,
+                prefix=prefix,
+            )
+            return {"status": "ok"}
+
+        def _magic_link_response(request: Request, token: str, session: Session) -> TokenResponse:
+            try:
+                access_token = verify_magic_link(
+                    session, config, token=token, ip=client_ip(request, config)
+                )
+            except InvalidMagicLinkToken as exc:
+                raise HTTPException(
+                    status_code=400, detail=str(exc), headers=_LINK_HEADERS
+                ) from exc
+            return TokenResponse(access_token=access_token)
+
+        @router.post("/magic-link/verify", response_model=TokenResponse)
+        @_limit(config.ratelimit_reset_token)
+        def magic_link_verify(
+            request: Request,
+            response: Response,
+            body: MagicLinkVerifyRequest,
+            session: Session = Depends(get_session),
+        ) -> TokenResponse:
+            response.headers.update(_LINK_HEADERS)
+            return _magic_link_response(request, body.token, session)
+
+        @router.get("/magic-link/{token}", response_class=HTMLResponse)
+        @_limit(config.ratelimit_reset_token)
+        def magic_link_get(
+            request: Request,
+            token: str,
+            session: Session = Depends(get_session),
+        ) -> HTMLResponse:
+            try:
+                validate_magic_link(session, config, token=token)
+            except InvalidMagicLinkToken as exc:
+                return _link_page(_err_page("Invalid sign-in link", str(exc)))
+            return _magic_link_confirmation(request.url_for("magic_link_submit", token=token).path)
+
+        @router.post("/magic-link/{token}", response_class=HTMLResponse)
+        @_limit(config.ratelimit_reset_token)
+        def magic_link_submit(
+            request: Request,
+            token: str,
+            session: Session = Depends(get_session),
+        ) -> HTMLResponse:
+            try:
+                result = _magic_link_response(request, token, session)
+            except HTTPException as exc:
+                return _link_page(
+                    _err_page("Invalid sign-in link", str(exc.detail), exc.status_code)
+                )
+            return _sign_in_page(request, result.access_token, heading="Sign in")
 
     # ----- verify email ---------------------------------------------
     # #730: same per-IP rate-limit as ``/auth/reset/{token}`` (#566). The

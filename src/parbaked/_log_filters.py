@@ -59,6 +59,8 @@ import re
 #:     (``auth/service.py`` approve flow, ``auth/router.py``)
 #:   - ``/auth/reject/<token>``        — admin rejection one-shot
 #:     (``auth/service.py`` reject flow, ``auth/router.py``)
+#:   - ``/auth/invite/<token>``        — pre-approved signup
+#:   - ``/auth/magic-link/<token>``    — end-user sign-in
 #:
 #: Order in the alternation: longest-prefix first (``admin/signin``,
 #: ``me/email/verify``) before the shorter sibling prefixes — so the
@@ -75,7 +77,8 @@ import re
 #: string or trailing log noise after the token doesn't get swallowed
 #: into the redaction.
 _TOKEN_PATH_RE = re.compile(
-    r"(?P<prefix>/auth/(?:admin/signin|me/email/verify|reset|verify|approve|reject))/"
+    r"(?P<prefix>/auth/(?:admin/signin|me/email/verify|reset|verify|approve|reject|invite|"
+    r"magic-link(?!/(?:request|verify)(?:[/?#\s\"]|$))))/"
     r"(?P<token>[^/?#\s\"]+)"
 )
 

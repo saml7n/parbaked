@@ -33,6 +33,7 @@ from parbaked import __version__
 from parbaked.auth.models import (
     AdminRevocation,
     AdminSigninNonce,
+    InviteLink,
     SchemaVersion,
     User,
 )
@@ -65,6 +66,7 @@ _PARBAKED_OWNED_TABLES = frozenset(
         "_parbaked_schema_version",
         "_parbaked_admin_signin_nonce",  # post-#205
         "_parbaked_admin_revocations",  # post-#424
+        "_parbaked_invites",
         "_parbaked_jobs",  # post-#308 part 1 / #445 — durable job queue
     }
 )
@@ -103,6 +105,7 @@ _EXPORTED_TABLES = [
     JobRecord,
     AdminRevocation,
     AdminSigninNonce,
+    InviteLink,
 ]
 
 # Invariant guard: every name in ``_PARBAKED_OWNED_TABLES`` must have a
@@ -958,11 +961,15 @@ _ENV_FIELD_METADATA: dict[str, _EnvFieldMeta] = {
     "approval_token_expiry_hours": _EnvFieldMeta("scalar"),
     # #925: NOT a secret — duration knob. Was substring-matched as "password".
     "password_reset_expiry_hours": _EnvFieldMeta("scalar"),
+    "magic_link_login_enabled": _EnvFieldMeta("scalar"),
+    "magic_link_expiry_minutes": _EnvFieldMeta("scalar"),
+    "invite_token_expiry_hours": _EnvFieldMeta("scalar"),
     # ---- Admin ----------------------------------------------------------
     "admin_email": _EnvFieldMeta("scalar"),
     # ---- Email transport -----------------------------------------------
     "resend_key": _EnvFieldMeta("scalar", is_secret=True),
     "mail_from": _EnvFieldMeta("scalar"),
+    "email_subject_magic_link": _EnvFieldMeta("scalar"),
     # ---- Migrations -----------------------------------------------------
     "auto_migrate": _EnvFieldMeta("scalar"),
     # ---- Database -------------------------------------------------------

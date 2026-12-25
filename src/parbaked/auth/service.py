@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import enum
 import functools
+import hmac
 import logging
 from collections.abc import Callable
 from dataclasses import replace
@@ -28,23 +29,35 @@ from uuid import UUID, uuid4
 
 import bcrypt
 import jwt
+from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select
 
 from parbaked.auth.jwt import create_jwt
-from parbaked.auth.models import User, UserStatus
-from parbaked.auth.passwords import hash_password, is_pwned_password, verify_password
+from parbaked.auth.models import InviteLink, User, UserStatus
+from parbaked.auth.passwords import (
+    PWNED_PASSWORD_ERROR_MESSAGE,
+    hash_password,
+    is_pwned_password,
+    verify_password,
+)
 from parbaked.auth.tokens import (
     InvalidEmailChangeToken,
+    InvalidInviteToken,
+    InvalidMagicLinkToken,
     InvalidPasswordResetToken,
     InvalidVerifyToken,
     _fresh_approval_decision_nonce,
     _fresh_email_change_nonce,
+    _fresh_magic_link_nonce,
     _is_valid_email_shape,
     create_approval_token,
     create_email_change_token,
+    create_magic_link_token,
     create_verify_token,
     verify_email_change_token,
+    verify_invite_token,
+    verify_magic_link_token,
     verify_password_reset_token,
     verify_verify_token,
 )
@@ -546,6 +559,164 @@ def signup_user(
     )
 
 
+_INVITE_INVALID = "This invite is invalid, expired or no longer available."
+
+
+def load_signup_invite(session: Session, config: ParbakedConfig, token: str) -> InviteLink:
+    jti, email = verify_invite_token(token, config)
+    invite = session.get(InviteLink, jti)
+    if (
+        invite is None
+        or invite.used_at is not None
+        or invite.expires_at.replace(tzinfo=UTC) <= datetime.now(UTC)
+        or invite.email != email
+    ):
+        raise InvalidInviteToken(_INVITE_INVALID)
+    return invite
+
+
+def redeem_invite_signup(
+    session: Session,
+    config: ParbakedConfig,
+    *,
+    token: str,
+    email: str,
+    name: str,
+    password: str,
+    hooks: Hooks | None = None,
+) -> tuple[User, str]:
+    invite = load_signup_invite(session, config, token)
+    jti, bound_email = invite.jti, invite.email
+    email = email.lower()
+    now = datetime.now(UTC)
+    if bound_email is not None and bound_email != email:
+        raise InvalidInviteToken(_INVITE_INVALID)
+    if not _is_valid_email_shape(email) or not 8 <= len(password) <= 128:
+        raise ValueError("Enter a valid email and a password of at least 8 characters.")
+    if _password_too_long_for_bcrypt(password):
+        raise ValueError("Password must be at most 72 bytes.")
+    if is_pwned_password(password):
+        raise ValueError(PWNED_PASSWORD_ERROR_MESSAGE)
+    if session.exec(select(User.id).where(User.email == email)).first() is not None:
+        raise InvalidInviteToken(_INVITE_INVALID)
+
+    user = User(
+        email=email,
+        name=name,
+        password_hash=hash_password(password),
+        status=UserStatus.active,
+        approved_at=now,
+        email_verified_at=now,
+    )
+    access_token = create_jwt(user.id, config)
+    claimed = session.exec(
+        update(InviteLink)
+        .where(
+            InviteLink.jti == jti,
+            InviteLink.email == bound_email,
+            InviteLink.used_at.is_(None),
+            InviteLink.expires_at > datetime.now(UTC),
+        )
+        .values(used_at=now, used_by_user_id=user.id)
+        .execution_options(synchronize_session=False)
+    )
+    if claimed.rowcount != 1:
+        session.rollback()
+        raise InvalidInviteToken(_INVITE_INVALID)
+    session.add(user)
+    try:
+        session.commit()
+    except IntegrityError as exc:
+        session.rollback()
+        if session.exec(select(User.id).where(User.email == email)).first() is not None:
+            raise InvalidInviteToken(_INVITE_INVALID) from exc
+        raise
+
+    if hooks is not None:
+        hooks.fire("signup", user)
+        hooks.fire("approve", user)
+    log_event("signup", user_id=str(user.id), email=user.email, extra={"via": "invite"})
+    log_event("approve", user_id=str(user.id), email=user.email, extra={"via": "invite"})
+    return user, access_token
+
+
+def request_magic_link(
+    session: Session,
+    config: ParbakedConfig,
+    email_backend: EmailTransport,
+    *,
+    email: str,
+    dispatch: Callable[[Callable[[], None]], None] | None = None,
+    templates: Templates | None = None,
+    prefix: str = "/auth",
+) -> None:
+    if not config.magic_link_login_enabled:
+        return
+    email = email.strip().lower()
+    user = session.exec(
+        select(User).where(User.email == email, User.status == UserStatus.active)
+    ).first()
+    if user is None:
+        return
+
+    nonce = _fresh_magic_link_nonce()
+    issued = session.exec(
+        update(User)
+        .where(User.id == user.id, User.email == email, User.status == UserStatus.active)
+        .values(magic_link_nonce=nonce)
+    )
+    if issued.rowcount != 1:
+        session.rollback()
+        return
+    token = create_magic_link_token(user.id, nonce, config)
+    url = f"{config.app_url.rstrip('/')}{prefix}/magic-link/{token}"
+    message = (templates or Templates()).magic_link(user, url, config)
+    session.commit()
+
+    def send() -> None:
+        safe_send(email_backend, message)
+
+    if dispatch is None:
+        send()
+    else:
+        dispatch(send)
+
+
+def validate_magic_link(session: Session, config: ParbakedConfig, *, token: str) -> User:
+    message = "Invalid or expired sign-in link."
+    if not config.magic_link_login_enabled:
+        raise InvalidMagicLinkToken(message)
+    user_id, nonce = verify_magic_link_token(token, config)
+    user = session.get(User, user_id)
+    if (
+        user is None
+        or user.status != UserStatus.active
+        or not user.magic_link_nonce
+        or not hmac.compare_digest(user.magic_link_nonce, nonce)
+    ):
+        raise InvalidMagicLinkToken(message)
+    return user
+
+
+def verify_magic_link(
+    session: Session, config: ParbakedConfig, *, token: str, ip: str | None = None
+) -> str:
+    user = validate_magic_link(session, config, token=token)
+    user_id, nonce = user.id, user.magic_link_nonce
+    consumed = session.exec(
+        update(User)
+        .where(User.id == user_id, User.status == UserStatus.active, User.magic_link_nonce == nonce)
+        .values(magic_link_nonce=_fresh_magic_link_nonce())
+    )
+    if consumed.rowcount != 1:
+        session.rollback()
+        raise InvalidMagicLinkToken("Invalid or expired sign-in link.")
+    access_token = create_jwt(user_id, config)
+    session.commit()
+    log_event("login.success", user_id=str(user_id), email=user.email, ip=ip)
+    return access_token
+
+
 class VerifyOutcome(enum.StrEnum):
     """Result of :func:`verify_email` — what page/response the caller should render.
 
@@ -868,6 +1039,7 @@ def complete_password_reset(
         return ResetOutcome.pwned_password, user
 
     user.password_hash = hash_password(password)
+    user.magic_link_nonce = ""
     # Forgot-password is the canonical "I think my account is compromised"
     # signal. Revoke every existing session at the same time we rotate
     # the password (#37) so the attacker holding a stolen JWT is kicked.
@@ -980,6 +1152,7 @@ def delete_user(
         "revoked_at": revoked_at,
         "status": UserStatus.rejected,
         "email": _scrubbed_email_for(user.id),
+        "magic_link_nonce": "",
         "name": "",
         "password_hash": _DELETED_PASSWORD_HASH,
     }
@@ -1321,6 +1494,7 @@ def complete_email_change(
 
     old_email = user.email
     user.email = normalised_new
+    user.magic_link_nonce = _fresh_magic_link_nonce()
     # Kick every outstanding JWT — the user just proved control of a new
     # inbox; anything that authenticated under the old address should
     # have to re-login.

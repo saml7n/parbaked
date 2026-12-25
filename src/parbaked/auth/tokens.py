@@ -66,12 +66,22 @@ _ADMIN_SESSION_AUDIENCE = "parbaked-admin-session"
 _PASSWORD_RESET_AUDIENCE = "parbaked-password-reset"
 _ADMIN_SIGNIN_AUDIENCE = "parbaked-admin-signin"
 _EMAIL_CHANGE_AUDIENCE = "parbaked-email-change"
+_INVITE_AUDIENCE = "parbaked-invite"
+_MAGIC_LINK_AUDIENCE = "parbaked-magic-link"
 
 # Admin sign-in magic links are short-lived by design — the admin clicks
 # through within a few minutes, and the shorter the TTL the smaller the
 # window for a stolen-inbox replay attack. 15 minutes matches the GitHub
 # / Vercel / Fly sign-in-link convention.
 _ADMIN_SIGNIN_TTL_MINUTES = 15
+
+
+class InvalidInviteToken(Exception):
+    """An invalid or expired signup invite."""
+
+
+class InvalidMagicLinkToken(Exception):
+    """An invalid or expired end-user sign-in link."""
 
 
 class InvalidApprovalToken(Exception):
@@ -655,3 +665,78 @@ def verify_email_change_token(
     except (KeyError, ValueError) as exc:
         raise InvalidEmailChangeToken("Missing or malformed subject") from exc
     return user_id, new_email, nonce
+
+
+def create_invite_token(
+    jti: str, email: str | None, config: ParbakedConfig, *, expiry_hours: int | None = None
+) -> str:
+    secret = config.effective_approval_secret()
+    if not secret:
+        raise RuntimeError(
+            "Cannot sign an invite: set PARBAKED_APPROVAL_TOKEN_SECRET "
+            "(or PARBAKED_JWT_SECRET as a fallback)."
+        )
+    hours = config.invite_token_expiry_hours if expiry_hours is None else expiry_hours
+    return mint(
+        {"jti": jti, "email": email},
+        secret=secret,
+        audience=_INVITE_AUDIENCE,
+        expiry=timedelta(hours=hours),
+        config=config,
+    )
+
+
+def verify_invite_token(token: str, config: ParbakedConfig) -> tuple[str, str | None]:
+    secret = config.effective_approval_secret()
+    if not secret:
+        raise InvalidInviteToken("Invalid or expired invite.")
+    try:
+        payload = verify(token, secret=secret, audience=_INVITE_AUDIENCE, config=config)
+        jti, email = payload["jti"], payload["email"]
+        if "exp" not in payload or not isinstance(jti, str) or not 1 <= len(jti) <= 64:
+            raise ValueError
+        if email is not None and (not isinstance(email, str) or not _is_valid_email_shape(email)):
+            raise ValueError
+    except (jwt.InvalidTokenError, KeyError, ValueError) as exc:
+        raise InvalidInviteToken("Invalid or expired invite.") from exc
+    return jti, email
+
+
+def _fresh_magic_link_nonce() -> str:
+    return _secrets.token_urlsafe(32)
+
+
+def create_magic_link_token(user_id: UUID, nonce: str, config: ParbakedConfig) -> str:
+    secret = config.effective_approval_secret()
+    if not secret:
+        raise RuntimeError(
+            "Cannot sign a magic link: set PARBAKED_APPROVAL_TOKEN_SECRET "
+            "(or PARBAKED_JWT_SECRET as a fallback)."
+        )
+    return mint(
+        {"sub": str(user_id), "nonce": nonce},
+        secret=secret,
+        audience=_MAGIC_LINK_AUDIENCE,
+        expiry=timedelta(minutes=config.magic_link_expiry_minutes),
+        config=config,
+    )
+
+
+def verify_magic_link_token(token: str, config: ParbakedConfig) -> tuple[UUID, str]:
+    secret = config.effective_approval_secret()
+    if not secret:
+        raise InvalidMagicLinkToken("Invalid or expired sign-in link.")
+    try:
+        payload = verify(token, secret=secret, audience=_MAGIC_LINK_AUDIENCE, config=config)
+        nonce, subject = payload["nonce"], payload["sub"]
+        if (
+            "exp" not in payload
+            or not isinstance(nonce, str)
+            or not 1 <= len(nonce) <= 64
+            or not nonce.isascii()
+            or not isinstance(subject, str)
+        ):
+            raise ValueError
+        return UUID(subject), nonce
+    except (jwt.InvalidTokenError, KeyError, ValueError) as exc:
+        raise InvalidMagicLinkToken("Invalid or expired sign-in link.") from exc

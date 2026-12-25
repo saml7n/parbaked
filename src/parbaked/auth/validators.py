@@ -263,13 +263,17 @@ def _scrub_for_json(obj: Any) -> Any:
 #:     a change-password endpoint takes (parbaked doesn't ship one in
 #:     v1.4 but consumer apps frequently bolt one on, and the redaction
 #:     should cover them for free).
-_PASSWORD_FIELD_NAMES: frozenset[str] = frozenset({
-    "password",
-    "password_confirmation",
-    "new_password",
-    "current_password",
-    "confirm",
-})
+_PASSWORD_FIELD_NAMES: frozenset[str] = frozenset(
+    {
+        "password",
+        "password_confirmation",
+        "new_password",
+        "current_password",
+        "confirm",
+        "invite_token",
+        "token",
+    }
+)
 
 #: Literal string substituted for redacted ``input`` values. Stable
 #: identifier so tests, log scrapers, and future security audits have a

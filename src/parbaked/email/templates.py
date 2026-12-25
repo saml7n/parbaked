@@ -275,6 +275,34 @@ def render_password_reset_email(
 # ---------------------------------------------------------------------------
 
 
+def render_magic_link_email(
+    user: User, magic_link_url: str, config: ParbakedConfig
+) -> EmailMessage:
+    subject = (
+        _apply_subject(
+            config.email_subject_magic_link, app_name=config.app_name, user_name=user.name
+        )
+        if config.email_subject_magic_link
+        else _subject_for(config, "magic_link", "Sign in", user_name=user.name)
+    )
+    minutes = config.magic_link_expiry_minutes
+    unit = "minute" if minutes == 1 else "minutes"
+    notice = f"This link expires in {minutes} {unit} and can only be used once."
+    ignore = "If you didn't request this link, you can safely ignore this email."
+    body = f"Hi {user.name},\n\nSign in to {config.app_name}:\n\n  {magic_link_url}\n\n{notice}\n{ignore}\n"
+    html = _shell(
+        title=f"Sign in — {escape(config.app_name)}",
+        heading="Sign in",
+        app_name=escape(config.app_name),
+        content=(
+            f"<p>Hi {escape(user.name)}, use the link below to sign in.</p>"
+            + _BUTTON.format(url=escape(magic_link_url, quote=True), label="Sign in")
+            + f"<p>{notice} {escape(ignore)}</p>"
+        ),
+    )
+    return EmailMessage(to=user.email, subject=subject, body=body, html=html)
+
+
 def render_admin_signin(signin_url: str, config: ParbakedConfig) -> EmailMessage:
     """Magic sign-in link sent to ``config.admin_email`` in email mode.
 
@@ -473,4 +501,7 @@ class Templates:
     )
     email_changed_notice: Callable[[User, str, str, ParbakedConfig], EmailMessage] = field(
         default=render_email_changed_notice
+    )
+    magic_link: Callable[[User, str, ParbakedConfig], EmailMessage] = field(
+        default=render_magic_link_email
     )

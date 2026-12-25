@@ -300,6 +300,7 @@ class EmailSubjects(BaseModel):
     admin_signin: str | None = None
     email_change_verify: str | None = None
     email_changed_notice: str | None = None
+    magic_link: str | None = None
 
     # Known placeholder set per template (#212). Mirrors the
     # ``_subject_for`` call sites in :mod:`parbaked.email.templates` —
@@ -317,6 +318,7 @@ class EmailSubjects(BaseModel):
         "admin_signin": frozenset({"app_name"}),
         "email_change_verify": frozenset({"app_name", "user_name"}),
         "email_changed_notice": frozenset({"app_name", "user_name"}),
+        "magic_link": frozenset({"app_name", "user_name"}),
     }
 
     _PLACEHOLDER_RE = re.compile(r"\{([a-z_][a-z0-9_]*)\}")
@@ -528,6 +530,15 @@ class ParbakedConfig(BaseSettings):
             "reset emails are the highest-value phishing target. One hour is "
             "long enough for a real user to switch devices and finish the flow."
         ),
+    )
+
+    magic_link_login_enabled: bool = Field(
+        default=False, description="Enable end-user magic-link login."
+    )
+    magic_link_expiry_minutes: int = Field(default=15, ge=1, le=1440)
+    invite_token_expiry_hours: int = Field(default=168, ge=1, le=720)
+    email_subject_magic_link: str | None = Field(
+        default=None, description="Override the magic-link login email subject."
     )
 
     @property

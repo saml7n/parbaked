@@ -40,6 +40,7 @@ from parbaked.operations.users import (
     ApproveOutcome,
     RejectOutcome,
     approve_user,
+    create_invite_link,
     reject_user,
 )
 
@@ -453,6 +454,45 @@ def approve(
     else:
         stderr_console.print(
             f"  [yellow]⚠[/yellow] welcome email failed for {user.email} — see log"
+        )
+
+
+@users_app.command("invite")
+def invite(
+    email: str | None = typer.Argument(None, help="Restrict the invite to this email address."),
+    expires_hours: int | None = typer.Option(
+        None, "--expires-hours", help="Override the invite lifetime in hours."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit the invite as JSON."),
+) -> None:
+    """Create a one-use pre-approved signup link to share privately."""
+    require_in_project("users invite", as_json=as_json)
+    if email is not None:
+        email = _reject_invalid_email_shape(email, as_json=as_json)
+    from parbaked.cli.ops import resolved_localhost_base_url
+
+    config = load_config(as_json=as_json)
+    config = config.model_copy(update={"app_url": resolved_localhost_base_url(config)})
+    try:
+        for session in open_session(as_json=as_json):
+            result = create_invite_link(session, config, email=email, expiry_hours=expires_hours)
+    except OperationalError as exc:
+        _translate_no_such_table(exc, as_json=as_json)
+    except (RuntimeError, ValueError) as exc:
+        if as_json:
+            print(_json.dumps({"ok": False, "error": str(exc)}), file=_sys.stderr)
+        else:
+            error(str(exc))
+        raise typer.Exit(1) from exc
+
+    if as_json:
+        payload = {key: result[key] for key in ("email", "invite_url", "expires_at")}
+        print(_json.dumps({"ok": True, **payload}))
+    else:
+        console.print(result["invite_url"], soft_wrap=True, markup=False)
+        info(
+            f"Expires at {result['expires_at']}. "
+            "Share this link privately; it can only be used once."
         )
 
 

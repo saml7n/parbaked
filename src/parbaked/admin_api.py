@@ -77,6 +77,7 @@ from parbaked.operations.users import (
     ApproveOutcome,
     RejectOutcome,
     approve_user,
+    create_invite_link,
     reject_user,
 )
 
@@ -122,6 +123,11 @@ class _ApproveRejectBody(BaseModel):
             "has its own notification channel."
         ),
     )
+
+
+class _InviteBody(BaseModel):
+    email: str | None = Field(default=None, max_length=254)
+    expires_hours: int | None = Field(default=None, ge=1, le=720)
 
 
 class _NullTransport:
@@ -501,6 +507,29 @@ def build_admin_api_router(
             "ok": True,
             "user": _user_view_dict(user),
             "fired_hooks": ["on_reject"] if changed else [],
+        }
+
+    @router.post("/users/invite", dependencies=[Depends(require_admin)])
+    @_limit(config.ratelimit_admin_reset)
+    def invite_user_route(
+        request: Request,  # noqa: ARG001 — slowapi key
+        response: Response,
+        body: _InviteBody | None = None,
+        session: Session = Depends(get_session),
+    ) -> dict:
+        body = body or _InviteBody()
+        try:
+            invite = create_invite_link(
+                session, config, email=body.email, expiry_hours=body.expires_hours
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "ok": True,
+            "email": invite["email"],
+            "invite_url": invite["invite_url"],
+            "expires_at": invite["expires_at"],
         }
 
     # ----- POST /users/{email}/reset-password ------------------------

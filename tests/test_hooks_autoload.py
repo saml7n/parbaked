@@ -25,20 +25,12 @@ from sqlmodel import SQLModel
 from parbaked import runtime
 from parbaked.email import ConsoleEmail
 
+
 # Mirror tests/test_models_autoload.py — strip leaked consumer-side
 # SQLModel registrations so each test sees a clean metadata.
-_PARBAKED_TABLES = {
-    "users",
-    "_parbaked_schema_version",
-    "_parbaked_admin_signin_nonce",
-    "_parbaked_admin_revocations",
-    "_parbaked_jobs",
-}
-
-
 def _clear_consumer_tables() -> None:
     for name in list(SQLModel.metadata.tables):
-        if name not in _PARBAKED_TABLES:
+        if name not in runtime._PARBAKED_OWNED_TABLES:
             SQLModel.metadata.remove(SQLModel.metadata.tables[name])
 
 

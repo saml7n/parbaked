@@ -22,23 +22,15 @@ from sqlmodel import SQLModel
 from parbaked import runtime
 from parbaked.email import ConsoleEmail
 
+
 # Parbaked-owned tables — anything else in ``SQLModel.metadata`` came
 # from a prior test (consumer ``models.py`` registrations leak through
 # the SQLAlchemy global registry). Strip leaked tables on entry AND
 # exit so each test sees a clean slate; #181's loud-error path makes
 # stale registrations crash a re-import of the same class name.
-_PARBAKED_TABLES = {
-    "users",
-    "_parbaked_schema_version",
-    "_parbaked_admin_signin_nonce",
-    "_parbaked_admin_revocations",
-    "_parbaked_jobs",
-}
-
-
 def _clear_consumer_tables() -> None:
     for name in list(SQLModel.metadata.tables):
-        if name not in _PARBAKED_TABLES:
+        if name not in runtime._PARBAKED_OWNED_TABLES:
             SQLModel.metadata.remove(SQLModel.metadata.tables[name])
 
 

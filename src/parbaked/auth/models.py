@@ -100,6 +100,21 @@ class User(SQLModel, table=True):
         ),
     )
 
+    magic_link_nonce: str = Field(
+        default="", max_length=64, sa_column_kwargs={"server_default": ""}
+    )
+
+
+class InviteLink(SQLModel, table=True):
+    __tablename__ = "_parbaked_invites"
+
+    jti: str = Field(primary_key=True, max_length=64)
+    email: str | None = Field(default=None, max_length=255)
+    created_at: datetime = Field(default_factory=_utcnow)
+    expires_at: datetime
+    used_at: datetime | None = None
+    used_by_user_id: UUID | None = None
+
 
 class SchemaVersion(SQLModel, table=True):
     """One-row table that records the highest applied migration index (#10).

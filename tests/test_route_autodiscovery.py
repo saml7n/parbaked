@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlmodel import Session, select
+from sqlmodel import Session, SQLModel, select
 
 from parbaked import runtime
 from parbaked.auth.models import User, UserStatus
@@ -637,17 +637,8 @@ def _clear_consumer_tables_874() -> None:
     tripping SQLAlchemy's "Table 'X' is already defined" registry
     error. Mirrors the helper in ``test_models_autoload.py``.
     """
-    from sqlmodel import SQLModel
-
-    _parbaked_tables = {
-        "users",
-        "_parbaked_schema_version",
-        "_parbaked_admin_signin_nonce",
-        "_parbaked_admin_revocations",
-        "_parbaked_jobs",
-    }
     for name in list(SQLModel.metadata.tables):
-        if name not in _parbaked_tables:
+        if name not in runtime._PARBAKED_OWNED_TABLES:
             SQLModel.metadata.remove(SQLModel.metadata.tables[name])
 
 
