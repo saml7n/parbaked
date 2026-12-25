@@ -757,11 +757,16 @@ def build_auth_router(
         # Approve outcome is irrelevant on the magic-link path (we
         # already gated already-active above and routed it to the
         # opaque page); discard the returned enum.
-        approve_user(
+        from parbaked.operations.users import ApproveOutcome
+
+        outcome = approve_user(
             user, session,
             config=config, email=email, templates=templates, hooks=hooks,
             via="magic_link", ip=client_ip(request, config),
         )
+        if outcome is ApproveOutcome.erased:
+            logger.info("approve rejected: user %s is erased", user_id)
+            return _decision_opaque_page()
         return _ok_page("Approved", f"{user.email} can now sign in.")
 
     # ----- reject ----------------------------------------------------
