@@ -163,6 +163,25 @@ def make_current_user(
     """
     normalized_scopes = tuple(normalize_scopes(required_scopes))
 
+    if not allow_api_key:
+
+        def _session_only_user(
+            request: Request,
+            creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
+            session: Session = Depends(get_session),
+        ) -> User:
+            return resolve_authenticated_user(
+                creds=creds,
+                session=session,
+                config=config,
+                x_api_key=request.headers.get("x-api-key"),
+                has_auth_header="authorization" in request.headers,
+                required_scopes=normalized_scopes,
+                allow_api_key=False,
+            )
+
+        return _session_only_user
+
     def _current_user(
         request: Request,
         creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
@@ -176,7 +195,7 @@ def make_current_user(
             x_api_key=x_api_key,
             has_auth_header="authorization" in request.headers,
             required_scopes=normalized_scopes,
-            allow_api_key=allow_api_key,
+            allow_api_key=True,
         )
 
     return _current_user

@@ -289,7 +289,11 @@ class CreateApiKeyRequest(BaseModel):
     scopes: list[str] = Field(default_factory=list)
     expires_in_days: StrictInt | None = Field(default=None, ge=1)
 
-    _no_surrogates = field_validator("name", mode="before")(reject_lone_surrogates)
+    @field_validator("name", mode="before")
+    @classmethod
+    def _clean_name(cls, value: object) -> object:
+        value = reject_lone_surrogates(value)
+        return value.strip() if isinstance(value, str) else value
 
     @field_validator("scopes", mode="before")
     @classmethod

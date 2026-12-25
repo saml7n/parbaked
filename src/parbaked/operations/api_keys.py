@@ -302,10 +302,15 @@ def revoke_api_key(
     created_utc = as_utc(api_key.created_at)
     if revoked_ts < created_utc:
         revoked_ts = created_utc
-    api_key.revoked_at = revoked_ts
-    session.add(api_key)
+    result = session.exec(
+        update(ApiKey)
+        .where(ApiKey.id == api_key.id, col(ApiKey.revoked_at).is_(None))
+        .values(revoked_at=revoked_ts)
+    )
     session.commit()
     session.refresh(api_key)
+    if not result.rowcount:
+        return api_key, False
 
     log_event(
         "api_key.revoked",

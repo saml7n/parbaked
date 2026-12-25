@@ -782,3 +782,35 @@ def test_review_hardening_regressions(tmp_path: Path, monkeypatch: pytest.Monkey
         Path(_eject_standalone.__file__).with_name("_eject_runtime.py").read_text(encoding="utf-8")
     )
     assert "def require_scopes(" in standalone_main
+    assert "class ApiKey(" in standalone_main
+
+    # 10. Session-only OpenAPI routes do NOT advertise X-API-Key, and padded 100-char names work.
+    api_key_scheme_names = {
+        name
+        for name, spec in sec_schemes.items()
+        if spec.get("type") == "apiKey"
+        and spec.get("in") == "header"
+        and spec.get("name") == "X-API-Key"
+    }
+    session_only_op = schema["paths"]["/auth/me/api-keys"]["post"]
+    session_only_sec_keys = {k for entry in session_only_op.get("security", []) for k in entry}
+    assert session_only_sec_keys.isdisjoint(api_key_scheme_names)
+
+    with Session(pb.engine) as session:
+        carol = _make_user(session, "carol-pad@example.com")
+        carol_jwt = create_jwt(carol.id, cfg)
+    padded_name = "a" * 100 + "   "
+    r_pad = client.post(
+        "/auth/me/api-keys",
+        headers={"Authorization": f"Bearer {carol_jwt}"},
+        json={"name": padded_name},
+    )
+    assert r_pad.status_code == 201
+    assert r_pad.json()["name"] == "a" * 100
+    r_pad_admin = client.post(
+        "/admin/api/users/carol-pad@example.com/api-keys",
+        headers={"Authorization": f"Bearer {admin_jwt}"},
+        json={"name": padded_name},
+    )
+    assert r_pad_admin.status_code == 201
+    assert r_pad_admin.json()["api_key"]["name"] == "a" * 100

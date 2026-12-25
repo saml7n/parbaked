@@ -573,7 +573,7 @@ def _dump_table_csv(engine, model, csv_path: Path) -> int:
     """
     column_names = [c.name for c in inspect(model.__table__).columns]
     csv_path.parent.mkdir(parents=True, exist_ok=True)
-    if not inspect(engine).has_table(model.__tablename__):
+    if model is ApiKey and not inspect(engine).has_table(model.__tablename__):
         with csv_path.open("w", newline="", encoding="utf-8") as fh:
             writer = csv.writer(fh, quoting=csv.QUOTE_NONNUMERIC)
             writer.writerow(column_names)
