@@ -152,11 +152,12 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
-from multiprocessing.connection import Connection
+from multiprocessing.connection import Connection, wait
+from multiprocessing.process import BaseProcess
 from typing import Any, Literal, Protocol
 
 from pydantic import ValidationError as _PydValidationError
-from sqlalchemy import func, text
+from sqlalchemy import create_engine, func, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.exc import InvalidRequestError as _InvalidRequestError
@@ -961,15 +962,48 @@ class _JobProcessError(Exception):
         return str(self)
 
 
-def _run_job_process(fn: Callable[..., Any], kwargs: dict[str, Any], sender: Connection) -> None:
+class _JobInterruptedError(Exception):
+    """Leave an interrupted job for startup recovery."""
+
+
+def _run_job_process(
+    fn: Callable[..., Any],
+    kwargs: dict[str, Any],
+    sender: Connection,
+    database_url: str | None,
+    deadline: float,
+) -> None:
+    from parbaked.app import _install_sqlite_fk_pragma
+    from parbaked.runtime import _cli_active_scope
+
+    def watch_parent() -> None:
+        parent = multiprocessing.parent_process()
+        remaining = max(0.0, deadline + 1 - time.monotonic())
+        if parent is None:
+            threading.Event().wait(remaining)
+        else:
+            parent.join(remaining)
+        os._exit(1)
+
+    threading.Thread(target=watch_parent, daemon=True).start()
     with sender:
+        engine = None
         try:
-            fn(**kwargs)
+            if database_url is None:
+                fn(**kwargs)
+            else:
+                engine = create_engine(database_url)
+                _install_sqlite_fk_pragma(engine)
+                with _cli_active_scope(engine, replace=True):
+                    fn(**kwargs)
         except BaseException as exc:  # noqa: BLE001 — report consumer failures to the worker
             # Keep the payload within pipe capacity while the parent joins.
             sender.send_bytes(b"!" + repr(exc)[:500].encode("utf-8", errors="replace"))
         else:
             sender.send_bytes(b"")
+        finally:
+            if engine is not None:
+                engine.dispose()
 
 
 def enqueue(
@@ -1164,6 +1198,7 @@ def enqueue(
 
     # Late import to avoid the queue module importing runtime at module
     # load time (runtime imports queue from create_app — circular).
+    from parbaked.config import ParbakedConfig
     from parbaked.runtime import _get_active
 
     # #475 (3): treat empty string as no-key. A consumer who writes
@@ -1179,9 +1214,17 @@ def enqueue(
         idempotency_key = None
 
     pb = _get_active()
-    max_pending = pb.config.queue_max_pending
+    config = getattr(pb, "config", None)
+    max_pending = (config if config is not None else ParbakedConfig()).queue_max_pending
+    lock_capacity = max_pending > 0 and pb.engine.dialect.name == "sqlite"
+    if lock_capacity and idempotency_key is not None:
+        with Session(pb.engine) as read_session:
+            existing = _lookup_idempotent_row(read_session, path, idempotency_key)
+            if existing is not None:
+                return existing
+
     with Session(pb.engine) as session:
-        if max_pending and pb.engine.dialect.name == "sqlite":
+        if lock_capacity:
             # Acquire SQLite's write lock before reading, even when the driver
             # already opened a deferred transaction.
             session.connection().exec_driver_sql("UPDATE _parbaked_jobs SET id = id WHERE 0")
@@ -1274,13 +1317,9 @@ def _lookup_idempotent_row(
 ) -> JobRecord | None:
     """Run the idempotency dedupe SELECT and return the row (expunged).
 
-    Carved out so :func:`enqueue` can call it twice — once before
-    inserting (the happy path) and once after catching an
-    ``IntegrityError`` from the partial UNIQUE constraint (the racing-
-    loser path, #475 (1)). The two call sites MUST agree on the exact
-    query shape (same status predicate, same ordering); a helper is
-    cheaper than copy-pasting the SQLModel ``select()`` and quieter than
-    a comment imploring future maintainers to keep them in sync.
+    The read-only fast path, write transaction, and recovery from a
+    partial UNIQUE constraint violation all use the same status
+    predicate and ordering.
 
     The returned row is fully loaded (every column the caller might
     project read while the session was open) and expunged from the
@@ -1463,6 +1502,8 @@ class JobWorker:
         self.max_attempts = max_attempts
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._process_lock = threading.Lock()
+        self._active_process: BaseProcess | None = None
         # #937 — last logged ``(exc_type, exc_message)`` signature for
         # the corrupt-row warning rate-limiter. ``None`` until the first
         # corrupt-row hit; updated by :meth:`_warn_corrupt_row` so
@@ -1550,20 +1591,25 @@ class JobWorker:
             )
 
     def stop(self, timeout: float = 5.0) -> None:
-        """Signal the worker to exit at the next loop iteration and join.
+        """Signal the worker to exit, interrupt its child process, and join.
 
         ``timeout`` bounds the join so a worker stuck inside a
         consumer's function body can't hang FastAPI's shutdown
-        forever — five seconds is the spec's default. After timeout
-        the thread is left to die with the daemon-flagged process.
+        forever. An interrupted child leaves its row for startup
+        recovery. An inline or fallback thread cannot be killed.
 
         Safe to call repeatedly: if the thread already exited the
         second call is a no-op.
         """
-        self._stop_event.set()
+        with self._process_lock:
+            self._stop_event.set()
+            proc = self._active_process
+            if proc is not None and proc.exitcode is None:
+                proc.terminate()
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=timeout)
-        self._thread = None
+        if self._thread is not None and not self._thread.is_alive():
+            self._thread = None
         logger.info("Job worker stopped")
 
     # -- poll loop ----------------------------------------------------
@@ -1971,6 +2017,8 @@ class JobWorker:
                 self._run_with_timeout(fn, kwargs, policy.timeout, function_ref)
             else:
                 fn(**kwargs)
+        except _JobInterruptedError:
+            return
         except Exception as exc:  # noqa: BLE001 — consumer code, must not crash worker
             self._record_failure(job_id, exc, policy)
             return
@@ -2000,15 +2048,40 @@ class JobWorker:
 
         ctx = multiprocessing.get_context(method)
         receiver, sender = ctx.Pipe(duplex=False)
+        url = self.engine.url
+        memory_db = url.get_backend_name() == "sqlite" and (
+            url.database in (None, "", ":memory:", "file::memory:")
+            or url.query.get("mode") == "memory"
+        )
+        database_url = None if memory_db else url.render_as_string(hide_password=False)
         with receiver, sender:
-            proc = ctx.Process(target=_run_job_process, args=(fn, kwargs, sender))
+            deadline = time.monotonic() + timeout
+            proc = ctx.Process(
+                target=_run_job_process,
+                args=(fn, kwargs, sender, database_url, deadline),
+                daemon=True,
+            )
             try:
-                proc.start()
+                with self._process_lock:
+                    if self._stop_event.is_set():
+                        raise _JobInterruptedError
+                    proc.start()
+                    self._active_process = proc
                 sender.close()
-                proc.join(timeout)
-                if proc.is_alive():
-                    raise _JobTimeoutError(function_ref, timeout)
+                while True:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    if wait([proc.sentinel], timeout=min(0.05, remaining)):
+                        break
+                    if self._stop_event.is_set():
+                        raise _JobInterruptedError
+                    if not remaining:
+                        raise _JobTimeoutError(function_ref, timeout)
+                proc.join()
                 if proc.exitcode != 0:
+                    if self._stop_event.is_set():
+                        raise _JobInterruptedError
+                    if time.monotonic() >= deadline:
+                        raise _JobTimeoutError(function_ref, timeout)
                     raise _JobProcessError(f"Job process exited with status {proc.exitcode}")
                 try:
                     result = receiver.recv_bytes() if receiver.poll() else None
@@ -2019,13 +2092,15 @@ class JobWorker:
                 if result:
                     raise _JobProcessError(result[1:].decode("utf-8"))
             finally:
-                if proc.pid is not None and proc.is_alive():
-                    proc.terminate()
-                    proc.join(0.1)
-                    if proc.is_alive():
-                        proc.kill()
-                        proc.join()
-                proc.close()
+                with self._process_lock:
+                    self._active_process = None
+                    if proc.pid is not None and proc.is_alive():
+                        proc.terminate()
+                        proc.join(0.1)
+                        if proc.is_alive():
+                            proc.kill()
+                            proc.join()
+                    proc.close()
 
     def _run_with_thread_timeout(
         self,
@@ -2042,7 +2117,9 @@ class JobWorker:
             except Exception as exc:  # noqa: BLE001 — report consumer failures to the worker
                 result.append(exc)
 
-        thread = threading.Thread(target=run, daemon=True)
+        thread = threading.Thread(
+            target=run, name=f"parbaked-job-runner-{function_ref}", daemon=True
+        )
         thread.start()
         thread.join(timeout)
         if thread.is_alive():
