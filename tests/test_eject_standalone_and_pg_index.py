@@ -261,7 +261,12 @@ with TestClient(app) as client:
     assert client.get("/").json() == {"home": True}
     assert client.get("/status/").json() == {"ready": True}
     assert client.get("/status/nested").json() == {"nested": True}
+    assert client.get("/status/nested/", follow_redirects=False).json() == {"nested": True}
+    assert client.get("/openapi.json/", follow_redirects=False).status_code == 200
+    assert client.head("/health/", follow_redirects=False).status_code == 200
     openapi = client.get("/openapi.json").json()
+    assert "/status/nested/" not in openapi["paths"]
+    assert "/auth/signup/" not in openapi["paths"]
     for path, method, status, fields in (
         ("/auth/signup", "post", "201", {"user_id", "status", "email_sent"}),
         ("/auth/login", "post", "200", {"access_token", "token_type", "expires_in", "user"}),
@@ -284,6 +289,9 @@ with TestClient(app) as client:
         assert client.request(
             method, "/admin/settings", headers={"Accept": "text/html"}
         ).status_code == 200
+    for namespace in ("/api", "/webhooks", "/docs", "/redoc", "/openapi.json"):
+        missing = client.get(namespace + "/missing", headers={"Accept": "text/html"})
+        assert missing.status_code == 404 and missing.json() == {"detail": "Not Found"}
     reset = client.post("/auth/forgot-password", json={"email": account["email"]})
     assert reset.status_code == 501 and "not available" in reset.json()["detail"]
     for endpoint in ("/auth/signup", "/auth/login", "/auth/admin/login"):
@@ -297,6 +305,7 @@ with TestClient(app) as client:
     assert upload.json() == {"bytes": (1024 * 1024) + 1}, upload.text
     asyncio.run(check_streamed_size())
     assert client.get("/admin/api/users").status_code == 401
+    assert client.get("/admin/api/users/", follow_redirects=False).status_code == 401
     assert client.post("/auth/admin/login", json={"password": "wrong"}).status_code == 401
     with sqlite3.connect("standalone.db") as conn:
         assert conn.execute("SELECT count(*) FROM notes").fetchone() == (0,)
@@ -312,7 +321,7 @@ with TestClient(app) as client:
     assert blank.status_code == 422
     assert blank.json()["detail"][0]["loc"] == ["body", "name"]
     assert client.get("/admin/api/users", headers=admin_auth).json() == empty
-    signup = client.post("/auth/signup/", json=account)
+    signup = client.post("/auth/signup/", json=account, follow_redirects=False)
     assert signup.status_code == 201, signup.text
     user_id = signup.json()["user_id"]
     assert signup.json() == {"user_id": user_id, "status": "pending", "email_sent": False}
@@ -330,8 +339,16 @@ with TestClient(app) as client:
     assert all(pending["users"][0][key] is None for key in (
         "email_verified_at", "approved_at", "revoked_at"
     ))
-    approved = client.post(f"/admin/api/users/{user_id}/approve", headers=admin_auth)
-    assert approved.json()["status"] == "active"
+    approved = client.post(
+        f"/admin/api/users/{user_id}/approve/", headers=admin_auth, follow_redirects=False
+    )
+    decision = approved.json()
+    assert decision["ok"] is True
+    assert decision["user"]["status"] == "active"
+    assert decision["fired_hooks"] == ["on_approve"]
+    assert client.post(f"/admin/api/users/{user_id}/approve", headers=admin_auth).json() == {
+        **decision, "fired_hooks": []
+    }
     assert client.get("/admin/api/users?status_filter=pending", headers=admin_auth).json() == empty
     active = client.get("/admin/api/users?status_filter=active", headers=admin_auth)
     assert active.json()["users"][0]["id"] == user_id
@@ -340,15 +357,16 @@ with TestClient(app) as client:
     assert active_user["email_verified_at"] == active_user["approved_at"]
     assert Path("verification.txt").read_text() == active_user["email_verified_at"]
     assert client.get("/admin/api/users?status_filter=typo", headers=admin_auth).status_code == 400
-    signed_in = client.post("/auth/login/", json=login)
+    signed_in = client.post("/auth/login/", json=login, follow_redirects=False)
     assert signed_in.status_code == 200, signed_in.text
     user_auth = {"Authorization": "Bearer " + signed_in.json()["access_token"]}
     assert client.get("/auth/me", headers=user_auth).json()["email"] == account["email"]
     assert client.get("/api/profile/", headers=user_auth).json() == {"email": account["email"]}
     assert client.get("/admin/api/users", headers=user_auth).status_code == 403
-    assert client.post(f"/admin/api/users/{user_id}/reject", headers=admin_auth).json()[
-        "status"
-    ] == "rejected"
+    rejected = client.post(f"/admin/api/users/{user_id}/reject", headers=admin_auth).json()
+    assert rejected["ok"] is True and rejected["user"]["status"] == "rejected"
+    assert rejected["user"]["revoked_at"] is not None
+    assert rejected["fired_hooks"] == ["on_reject"]
     assert client.get("/auth/me", headers=user_auth).status_code == 401
     assert client.post("/auth/login", json=login).status_code == 403
     assert Path("events.txt").read_text().splitlines() == ["signup", "approve", "reject"]
@@ -501,7 +519,7 @@ with TestClient(app) as client:
     admin = client.post("/auth/admin/login", json={{"password": "test-admin-only"}})
     admin_auth = {{"Authorization": "Bearer " + admin.json()["access_token"]}}
     approved = client.post("/admin/api/users/{account_id}/approve", headers=admin_auth)
-    assert approved.json()["status"] == "active", approved.text
+    assert approved.json()["user"]["status"] == "active", approved.text
     login = client.post(
         "/auth/login", json={{"email": "restore@example.com", "password": "local-test-pass"}}
     )
@@ -515,6 +533,12 @@ with TestClient(app) as client:
     refusal = client.post("/admin/api/users/{erased_id}/approve", headers=admin_auth)
     assert refusal.status_code == 409, refusal.text
     rejected = client.get("/admin/api/users?status_filter=rejected", headers=admin_auth)
+    assert rejected.json() == {{"ok": True, "users": [], "count": 0}}
+    rejected = client.get(
+        "/admin/api/users/?status_filter=rejected&include_deleted=true",
+        headers=admin_auth, follow_redirects=False,
+    )
+    assert rejected.json()["count"] == 1
     assert [row["id"] for row in rejected.json()["users"]] == ["{erased_id}"]
 """
     env = {

@@ -20,6 +20,7 @@ import jwt
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
 from fastapi import BackgroundTasks as BackgroundTasks
 from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.routing import APIRoute
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, EmailStr, field_validator
@@ -33,7 +34,7 @@ from sqlalchemy.pool import StaticPool
 from sqlmodel import Field, Session, SQLModel, create_engine, select
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.routing import Match, Mount
+from starlette.routing import Match, Mount, Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 _ROOT = Path(__file__).resolve().parent
@@ -41,10 +42,19 @@ _USER_AUDIENCE = "standalone-user"
 _ADMIN_AUDIENCE = "standalone-admin"
 _MAX_BODY_BYTES = 1024 * 1024
 _ACCOUNT_API_PATHS = ("/auth", "/admin/api")
+_BACKEND_PATHS = (
+    *_ACCOUNT_API_PATHS,
+    "/health",
+    "/api",
+    "/webhooks",
+    "/docs",
+    "/redoc",
+    "/openapi.json",
+)
 _ERASED_HASH = "!deleted!"
 _logger = logging.getLogger(__name__)
 _bearer = HTTPBearer(auto_error=False)
-_limiter = Limiter(key_func=get_remote_address)
+_limiter = Limiter(key_func=get_remote_address, key_style="endpoint")
 ratelimit = _limiter.limit
 
 
@@ -321,9 +331,14 @@ def _mount_accounts(app: FastAPI, hooks: ModuleType | None) -> None:
 
     @admin.get("/users")
     def list_users(
-        session: _Session, status_filter: str | None = None, status: str | None = None
+        session: _Session,
+        status_filter: str | None = None,
+        status: str | None = None,
+        include_deleted: bool = False,
     ) -> dict:
         query = select(User).order_by(User.created_at, User.id)
+        if not include_deleted:
+            query = query.where(User.password_hash != _ERASED_HASH)
         selected = status_filter if status_filter is not None else status
         if selected is not None:
             try:
@@ -342,6 +357,7 @@ def _mount_accounts(app: FastAPI, hooks: ModuleType | None) -> None:
             raise HTTPException(404, "User not found")
         if status == UserStatus.active and user.password_hash == _ERASED_HASH:
             raise HTTPException(409, "Account has been erased")
+        fired_hooks = []
         if user.status != status:
             now = _now()
             values: dict[str, UserStatus | datetime] = {"status": status}
@@ -362,8 +378,10 @@ def _mount_accounts(app: FastAPI, hooks: ModuleType | None) -> None:
             user = _find_user(session, email)
             if user is None:
                 raise HTTPException(404, "User not found")
-            _hook(hooks, "on_approve" if status == UserStatus.active else "on_reject", user)
-        return _user_view(user)
+            hook = "on_approve" if status == UserStatus.active else "on_reject"
+            _hook(hooks, hook, user)
+            fired_hooks.append(hook)
+        return {"ok": True, "user": _admin_user_view(user), "fired_hooks": fired_hooks}
 
     @admin.post("/users/{user_id}/approve")
     def approve(user_id: str, session: _Session) -> dict:
@@ -417,6 +435,48 @@ def _route_path(scope: Scope) -> str:
     return path
 
 
+def _add_trailing_slash_aliases(app: FastAPI) -> None:
+    routes = [route for route in app.routes if isinstance(route, Route)]
+    registered: dict[str, set[str]] = {}
+    for route in routes:
+        registered.setdefault(route.path, set()).update(route.methods or ())
+    for route in routes:
+        if not route.path or route.path.endswith("/"):
+            continue
+        alias = route.path + "/"
+        methods = (set(route.methods or ()) & {"GET", "HEAD", "POST"}) - registered.get(
+            alias, set()
+        )
+        if not methods:
+            continue
+        name = route.name + "_trailing_slash_alias"
+        if isinstance(route, APIRoute):
+            app.router.add_api_route(
+                alias,
+                route.endpoint,
+                name=name,
+                methods=sorted(methods),
+                include_in_schema=False,
+                dependencies=route.dependencies,
+                status_code=route.status_code,
+                response_model=route.response_model,
+                response_model_include=route.response_model_include,
+                response_model_exclude=route.response_model_exclude,
+                response_model_by_alias=route.response_model_by_alias,
+                response_model_exclude_unset=route.response_model_exclude_unset,
+                response_model_exclude_defaults=route.response_model_exclude_defaults,
+                response_model_exclude_none=route.response_model_exclude_none,
+                response_class=route.response_class,
+                responses=route.responses,
+                route_class_override=type(route),
+            )
+        else:
+            app.add_route(
+                alias, route.endpoint, methods=sorted(methods), name=name, include_in_schema=False
+            )
+        registered.setdefault(alias, set()).update(methods)
+
+
 def _under_path(path: str, bases: tuple[str, ...]) -> bool:
     return any(path == base or path.startswith(base + "/") for base in bases)
 
@@ -426,7 +486,7 @@ class _WebMount(Mount):
         if (
             scope["type"] != "http"
             or scope["method"] not in {"GET", "HEAD"}
-            or _under_path(_route_path(scope), (*_ACCOUNT_API_PATHS, "/health"))
+            or _under_path(_route_path(scope), _BACKEND_PATHS)
         ):
             return Match.NONE, {}
         return super().matches(scope)
@@ -559,6 +619,7 @@ def create_app() -> FastAPI:
     hooks = import_module("hooks") if (_ROOT / "hooks.py").is_file() else None
     _mount_accounts(app, hooks)
     _mount_routes(app)
+    _add_trailing_slash_aliases(app)
     web = _ROOT / "web"
     if web.is_dir():
         app.router.routes.append(_WebMount("/", app=_Web(directory=web, html=True), name="web"))
