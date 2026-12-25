@@ -585,10 +585,22 @@ Use `parbaked.toml` for non-secret config (app_name, app_url, rate-limit tuning,
 | `PARBAKED_JWT_EXPIRY_DAYS` | `7` | Session token lifetime. |
 | `PARBAKED_TRUST_PROXY_HEADERS` | `false` | When `true`, use leftmost `X-Forwarded-For` as client IP and rate-limiter key. **WARNING (#794):** only safe when the upstream proxy OVERWRITES inbound XFF. Fly's edge APPENDS (see #726) — leaving this `false` is mandatory on Fly. The runtime emits a one-shot stderr WARN at boot whenever this is `true`. Leaving it `false` is safe-by-default for raw-VPS / direct-port exposure AND for Fly deploys. |
 | `PARBAKED_LOG_FORMAT` | auto | `json` in prod, `text` in dev. Override to pin a format. |
+| `PARBAKED_LOG_REDACT_PII` | `false` | When `true`, audit events omit `ip` and hash email fields. See [Audit log privacy](#audit-log-privacy). |
 | `PARBAKED_DATABASE_URL` | `sqlite:///./parbaked.db` | SQLite-only. Standard SQLAlchemy URL. |
 | `PARBAKED_FLY_REGION` | `lhr` | Region for generated fly.toml. |
 | `PARBAKED_FLY_MAX_MACHINES` | `2` | Cost cap in generated fly.toml. |
 | `PARBAKED_FLY_MEMORY` | `256mb` | VM memory in generated fly.toml. |
+
+### Audit log privacy
+
+Authentication and admin audit events can include raw email addresses and client IPs
+by default. Apply access, retention and redaction controls in your log aggregator,
+or set `PARBAKED_LOG_REDACT_PII=true` to redact these fields before logging.
+Redaction drops `ip` and replaces non-empty `email`, `old_email` and `new_email`
+values with `sha256:<16 lowercase hex digits>`: the first 16 hex digits of the
+SHA-256 digest of the stripped, lowercased email encoded as UTF-8. This is
+pseudonymization, not anonymization. It does not cover other logs or remove
+data already collected. See [audit events](docs/data-format-guarantees.md#audit-events).
 
 ## Email
 
@@ -852,6 +864,7 @@ This is the **only** thing you should import:
 | `ParbakedConfig` | `parbaked` | pydantic-settings config object. Reads `parbaked.toml` + `PARBAKED_*` env vars. |
 | `User` | `parbaked` | The SQLModel User class. Use as a type hint on protected routes. |
 | `UserStatus` | `parbaked` | Enum: `pending` / `active` / `rejected`. |
+| `JobPolicy` | `parbaked` | Durable job retry and timeout policy, including the snapshot stored when a job is enqueued. |
 | `eject` | `parbaked` | Off-boarding operation. Writes `parbaked-export/` (schema.sql + CSVs + Dockerfile + fly.toml + .env.example + MANIFEST.md). Callable from Python, MCP, or scheduled jobs — `parbaked eject` is the CLI wrapper. |
 | `BackgroundTasks` | `parbaked` | Re-exported `fastapi.BackgroundTasks` for fire-and-forget side effects from route handlers (#274). See "Background work" above. |
 | `webhook` | `parbaked` | Decorator for HMAC-verified service-to-service callback handlers (GitHub, Stripe, Twilio, ...). See "Receiving webhooks" above. |

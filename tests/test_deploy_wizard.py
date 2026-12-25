@@ -13,6 +13,8 @@ import json
 import os
 import sys
 from pathlib import Path
+from subprocess import CompletedProcess
+from typing import BinaryIO
 from unittest.mock import patch
 
 import pytest
@@ -151,10 +153,12 @@ def _fake_run_factory(seq):
 
     def fake_run(cmd, *args, **kwargs):
         rc, out, err = next(iterator)
+
         class _R:
             returncode = rc
             stdout = out
             stderr = err
+
         return _R()
 
     return fake_run
@@ -173,12 +177,10 @@ def test_wizard_happy_path_caches_state(tmp_path: Path, monkeypatch) -> None:
     # Then deploy() runs in _step_deploy via the ops module; we stub it.
     seq = [
         (0, "user@example.com", ""),  # _logged_in: whoami
-        (0, "App: myapp", ""),         # _fly_app_exists: status
-        (0, "", ""),                   # _step_push_secrets: fly secrets import
+        (0, "App: myapp", ""),  # _fly_app_exists: status
+        (0, "", ""),  # _step_push_secrets: fly secrets import
     ]
-    monkeypatch.setattr(
-        deploy_wizard.subprocess, "run", _fake_run_factory(seq)
-    )
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", _fake_run_factory(seq))
 
     with patch("parbaked.cli.ops.deploy") as mock_deploy:
         mock_deploy.return_value = None
@@ -187,6 +189,85 @@ def test_wizard_happy_path_caches_state(tmp_path: Path, monkeypatch) -> None:
     state = json.loads(deploy_wizard.STATE_FILE.read_text())
     assert state["fly_app_name"] == "myapp"
     assert "first_deploy_at" in state
+
+
+@pytest.mark.parametrize(
+    ("dotenv", "failed_import"),
+    [(True, 1), (True, 2), (False, 1)],
+    ids=["dotenv", "top-up", "generated"],
+)
+@pytest.mark.parametrize("interrupted", [False, True], ids=["failure", "ctrl-c"])
+def test_wizard_stops_on_secrets_import_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    dotenv: bool,
+    failed_import: int,
+    interrupted: bool,
+) -> None:
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    if dotenv:
+        (tmp_path / ".env").write_text("PARBAKED_ADMIN_EMAIL=admin@example.com\n")
+
+    imports = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> CompletedProcess[str]:
+        if cmd[:3] == ["fly", "secrets", "import"]:
+            assert json.loads(deploy_wizard.STATE_FILE.read_text()) == {"fly_app_name": "myapp"}
+            imports.append(cmd)
+            if len(imports) == failed_import:
+                if interrupted:
+                    raise KeyboardInterrupt
+                return CompletedProcess(cmd, 42, "", "")
+        return CompletedProcess(cmd, 0, "user@example.com", "")
+
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
+
+    with (
+        patch("parbaked.cli.ops.deploy") as mock_deploy,
+        pytest.raises(typer.Exit) as exc,
+    ):
+        deploy_wizard.run_wizard("myapp", yes=True)
+
+    assert exc.value.exit_code == (130 if interrupted else 1)
+    assert len(imports) == failed_import
+    mock_deploy.assert_not_called()
+    assert json.loads(deploy_wizard.STATE_FILE.read_text()) == {"fly_app_name": "myapp"}
+    assert not (tmp_path / ".parbaked.json").exists()
+    diagnostic = capsys.readouterr().err
+    assert "fly secrets import" in diagnostic
+    assert "parbaked init" in diagnostic
+    assert "parbaked deploy" not in diagnostic
+
+
+def test_repeat_init_preserves_deploy_state_on_secrets_import_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    state = {
+        "fly_app_name": "myapp-abcde",
+        "first_deploy_at": "2026-06-08T12:00:00+00:00",
+    }
+    deploy_wizard._save_state(state)
+
+    def fake_run(cmd: list[str], **kwargs: object) -> CompletedProcess[str]:
+        if cmd[:3] == ["fly", "secrets", "import"]:
+            assert cmd == ["fly", "secrets", "import", "--app", state["fly_app_name"]]
+            assert deploy_wizard.load_state() == state
+            return CompletedProcess(cmd, 42, "", "")
+        return CompletedProcess(cmd, 0, "user@example.com", "")
+
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
+
+    with patch("parbaked.cli.ops.deploy") as mock_deploy:
+        result = runner.invoke(cli_app, ["init", "--yes"])
+
+    assert result.exit_code == 1, result.output
+    assert "fly secrets import" in result.output
+    mock_deploy.assert_not_called()
+    assert deploy_wizard.load_state() == state
 
 
 def test_wizard_writes_state_before_deploy_step(tmp_path: Path, monkeypatch) -> None:
@@ -201,11 +282,9 @@ def test_wizard_writes_state_before_deploy_step(tmp_path: Path, monkeypatch) -> 
     seq = [
         (0, "user@example.com", ""),  # _logged_in
         (0, "App: notepad-7k2p9", ""),  # _fly_app_exists: already claimed
-        (0, "", ""),                    # secrets import (stdin)
+        (0, "", ""),  # secrets import (stdin)
     ]
-    monkeypatch.setattr(
-        deploy_wizard.subprocess, "run", _fake_run_factory(seq)
-    )
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", _fake_run_factory(seq))
 
     seen_during_deploy: dict = {}
 
@@ -227,9 +306,7 @@ def test_wizard_writes_state_before_deploy_step(tmp_path: Path, monkeypatch) -> 
     assert "first_deploy_at" in final
 
 
-def test_wizard_keeps_app_name_after_deploy_failure(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_wizard_keeps_app_name_after_deploy_failure(tmp_path: Path, monkeypatch) -> None:
     """If ``_step_deploy`` raises (network/fly outage), the wizard
     bubbles the error — but ``fly_app_name`` stays in state so a
     follow-up ``parbaked deploy`` can target the already-claimed app
@@ -242,9 +319,7 @@ def test_wizard_keeps_app_name_after_deploy_failure(
         (0, "App: notepad-7k2p9", ""),
         (0, "", ""),
     ]
-    monkeypatch.setattr(
-        deploy_wizard.subprocess, "run", _fake_run_factory(seq)
-    )
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", _fake_run_factory(seq))
 
     def fake_failing_deploy():
         raise typer.Exit(1)
@@ -292,13 +367,11 @@ def test_wizard_persists_app_name_when_killed_during_push_secrets(
     #   fly apps create → 0 (claim succeeds — this is the irreversible,
     #   paid step we must persist before).
     seq = [
-        (0, "user@example.com", ""),       # _logged_in
-        (1, "", "no such app"),             # _fly_app_exists: not yet
-        (0, "", ""),                        # fly apps create
+        (0, "user@example.com", ""),  # _logged_in
+        (1, "", "no such app"),  # _fly_app_exists: not yet
+        (0, "", ""),  # fly apps create
     ]
-    monkeypatch.setattr(
-        deploy_wizard.subprocess, "run", _fake_run_factory(seq)
-    )
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", _fake_run_factory(seq))
 
     # Simulate the operator hitting Ctrl-C mid-``fly secrets import``.
     # ``_step_push_secrets`` itself is the kill point — its internal
@@ -308,9 +381,7 @@ def test_wizard_persists_app_name_when_killed_during_push_secrets(
     def fake_push_secrets_killed(app_name):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(
-        deploy_wizard, "_step_push_secrets", fake_push_secrets_killed
-    )
+    monkeypatch.setattr(deploy_wizard, "_step_push_secrets", fake_push_secrets_killed)
 
     with patch("parbaked.cli.ops.deploy"), pytest.raises(KeyboardInterrupt):
         deploy_wizard.run_wizard("notepad-7k2p9", open_browser=False)
@@ -363,9 +434,7 @@ def test_wizard_reentry_reuses_persisted_app_name_after_mid_run_kill(
     assert deploy_wizard.already_onboarded() is True
 
 
-def test_wizard_persists_app_name_before_push_secrets_runs(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_wizard_persists_app_name_before_push_secrets_runs(tmp_path: Path, monkeypatch) -> None:
     """#9 ordering pin: ``_save_state({"fly_app_name": ...})`` must
     fire BEFORE ``_step_push_secrets`` begins. A future refactor that
     quietly reorders these (e.g. for "atomicity" reasons) would
@@ -380,7 +449,7 @@ def test_wizard_persists_app_name_before_push_secrets_runs(
     seen_state_at_secrets_push: dict = {}
 
     seq = [
-        (0, "user@example.com", ""),   # _logged_in
+        (0, "user@example.com", ""),  # _logged_in
         (0, "App: notepad-7k2p9", ""),  # _fly_app_exists: already
     ]
     iterator = iter(seq)
@@ -427,9 +496,7 @@ def test_wizard_persists_app_name_before_push_secrets_runs(
 # -------------------- #490: pre-deploy confirmation prompt --------------------
 
 
-def test_wizard_aborts_cleanly_when_user_declines_deploy(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_wizard_aborts_cleanly_when_user_declines_deploy(tmp_path: Path, monkeypatch) -> None:
     """Pre-#490, ``parbaked init`` on an already-authed flyctl session
     ran end-to-end with no confirmation — creating a paid fly app +
     volume + live deploy before the operator could abort.
@@ -447,12 +514,10 @@ def test_wizard_aborts_cleanly_when_user_declines_deploy(
 
     seq = [
         (0, "user@example.com", ""),  # _logged_in
-        (0, "App: myapp", ""),         # _fly_app_exists
-        (0, "", ""),                   # secrets import (stdin)
+        (0, "App: myapp", ""),  # _fly_app_exists
+        (0, "", ""),  # secrets import (stdin)
     ]
-    monkeypatch.setattr(
-        deploy_wizard.subprocess, "run", _fake_run_factory(seq)
-    )
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", _fake_run_factory(seq))
 
     # Decline the deploy prompt — overrides the autouse fixture's
     # confirm=True default.
@@ -473,9 +538,7 @@ def test_wizard_aborts_cleanly_when_user_declines_deploy(
         assert ei.value.exit_code == 0
 
     # The actual deploy subprocess must not have run.
-    assert deploy_called["fired"] is False, (
-        "decline should suppress the fly deploy subprocess"
-    )
+    assert deploy_called["fired"] is False, "decline should suppress the fly deploy subprocess"
 
     state = json.loads(deploy_wizard.STATE_FILE.read_text())
     # ``fly_app_name`` IS cached so ``parbaked deploy`` (the resume
@@ -486,9 +549,7 @@ def test_wizard_aborts_cleanly_when_user_declines_deploy(
     assert "first_deploy_at" not in state
 
 
-def test_wizard_proceeds_when_user_accepts_deploy(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_wizard_proceeds_when_user_accepts_deploy(tmp_path: Path, monkeypatch) -> None:
     """Confirmation = y → deploy runs as before #490. Mirrors the
     pre-existing happy path test but pins explicitly that the prompt
     branch exists and accepts True."""
@@ -500,9 +561,7 @@ def test_wizard_proceeds_when_user_accepts_deploy(
         (0, "App: myapp", ""),
         (0, "", ""),
     ]
-    monkeypatch.setattr(
-        deploy_wizard.subprocess, "run", _fake_run_factory(seq)
-    )
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", _fake_run_factory(seq))
 
     confirm_called = {"count": 0}
 
@@ -514,9 +573,7 @@ def test_wizard_proceeds_when_user_accepts_deploy(
         assert kwargs.get("default") is False
         return True
 
-    monkeypatch.setattr(
-        "parbaked.cli.deploy_wizard.typer.confirm", fake_confirm
-    )
+    monkeypatch.setattr("parbaked.cli.deploy_wizard.typer.confirm", fake_confirm)
 
     deploy_called = {"fired": False}
 
@@ -532,9 +589,7 @@ def test_wizard_proceeds_when_user_accepts_deploy(
     assert "first_deploy_at" in state
 
 
-def test_wizard_yes_flag_skips_confirmation_prompt(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_wizard_yes_flag_skips_confirmation_prompt(tmp_path: Path, monkeypatch) -> None:
     """``--yes`` (passed as ``yes=True``) is the non-interactive
     escape hatch (#490). CI / agent automations that have explicit
     consent on a different surface pass it; the prompt is bypassed
@@ -552,9 +607,7 @@ def test_wizard_yes_flag_skips_confirmation_prompt(
         (0, "App: myapp", ""),
         (0, "", ""),
     ]
-    monkeypatch.setattr(
-        deploy_wizard.subprocess, "run", _fake_run_factory(seq)
-    )
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", _fake_run_factory(seq))
 
     confirm_called = {"count": 0}
 
@@ -562,22 +615,16 @@ def test_wizard_yes_flag_skips_confirmation_prompt(
         confirm_called["count"] += 1
         return True
 
-    monkeypatch.setattr(
-        "parbaked.cli.deploy_wizard.typer.confirm", fake_confirm
-    )
+    monkeypatch.setattr("parbaked.cli.deploy_wizard.typer.confirm", fake_confirm)
 
     with patch("parbaked.cli.ops.deploy"):
         deploy_wizard.run_wizard("myapp", open_browser=False, yes=True)
 
     # The whole point of ``--yes`` is to never read from stdin.
-    assert confirm_called["count"] == 0, (
-        "--yes must skip the prompt entirely, not just answer True"
-    )
+    assert confirm_called["count"] == 0, "--yes must skip the prompt entirely, not just answer True"
 
 
-def test_wizard_prints_app_name_and_url_before_prompt(
-    tmp_path: Path, monkeypatch, capsys
-) -> None:
+def test_wizard_prints_app_name_and_url_before_prompt(tmp_path: Path, monkeypatch, capsys) -> None:
     """The issue (#490) calls out that the operator who hits Ctrl-C
     late should at least see what they're aborting. Pin: the resulting
     fly app name + URL are visible BEFORE the prompt fires, so a
@@ -591,9 +638,7 @@ def test_wizard_prints_app_name_and_url_before_prompt(
         (0, "App: notepad-7k2p9", ""),
         (0, "", ""),
     ]
-    monkeypatch.setattr(
-        deploy_wizard.subprocess, "run", _fake_run_factory(seq)
-    )
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", _fake_run_factory(seq))
 
     # Capture what the user saw before the prompt by hooking confirm:
     # the prompt is the boundary, so anything that's been printed by
@@ -607,9 +652,7 @@ def test_wizard_prints_app_name_and_url_before_prompt(
         seen_before_prompt["output"] = captured.out + captured.err
         return False
 
-    monkeypatch.setattr(
-        "parbaked.cli.deploy_wizard.typer.confirm", fake_confirm
-    )
+    monkeypatch.setattr("parbaked.cli.deploy_wizard.typer.confirm", fake_confirm)
 
     with (
         patch("parbaked.cli.ops.deploy"),
@@ -619,21 +662,17 @@ def test_wizard_prints_app_name_and_url_before_prompt(
 
     # The Panel printed before the prompt names the app and the URL.
     assert "notepad-7k2p9" in seen_before_prompt["output"], (
-        f"app name should be visible before prompt; saw "
-        f"{seen_before_prompt['output']!r}"
+        f"app name should be visible before prompt; saw {seen_before_prompt['output']!r}"
     )
     assert "fly.dev" in seen_before_prompt["output"], (
-        f"fly URL should be visible before prompt; saw "
-        f"{seen_before_prompt['output']!r}"
+        f"fly URL should be visible before prompt; saw {seen_before_prompt['output']!r}"
     )
 
 
 # -------------------- #932: pre-create confirmation prompt --------------------
 
 
-def test_wizard_aborts_cleanly_when_user_declines_create(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_wizard_aborts_cleanly_when_user_declines_create(tmp_path: Path, monkeypatch) -> None:
     """#932 CRITICAL — billable-orphan footgun.
 
     Pre-fix: ``run_wizard`` ran ``fly apps create`` + ``fly secrets
@@ -663,10 +702,12 @@ def test_wizard_aborts_cleanly_when_user_declines_create(
         if cmd[:2] == ["fly", "status"]:
             # App does NOT yet exist → trigger the create branch.
             rc = 1
+
         class _R:
             returncode = rc
             stdout = "user@example.com"
             stderr = ""
+
         return _R()
 
     monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
@@ -694,15 +735,15 @@ def test_wizard_aborts_cleanly_when_user_declines_create(
     # No billable side-effect: no ``fly apps create``, no ``fly
     # secrets import``, no ``fly deploy``. Only the read-only probes
     # are allowed.
-    assert not any(
-        c[:3] == ["fly", "apps", "create"] for c in fly_cmds
-    ), f"create-confirm decline must NOT run `fly apps create`. fly_cmds={fly_cmds}"
-    assert not any(
-        c[:3] == ["fly", "secrets", "import"] for c in fly_cmds
-    ), f"create-confirm decline must NOT push secrets. fly_cmds={fly_cmds}"
-    assert not any(
-        c[:2] == ["fly", "deploy"] for c in fly_cmds
-    ), f"create-confirm decline must NOT run `fly deploy`. fly_cmds={fly_cmds}"
+    assert not any(c[:3] == ["fly", "apps", "create"] for c in fly_cmds), (
+        f"create-confirm decline must NOT run `fly apps create`. fly_cmds={fly_cmds}"
+    )
+    assert not any(c[:3] == ["fly", "secrets", "import"] for c in fly_cmds), (
+        f"create-confirm decline must NOT push secrets. fly_cmds={fly_cmds}"
+    )
+    assert not any(c[:2] == ["fly", "deploy"] for c in fly_cmds), (
+        f"create-confirm decline must NOT run `fly deploy`. fly_cmds={fly_cmds}"
+    )
     assert deploy_called["fired"] is False, (
         "decline at the create-confirm must suppress the fly deploy step"
     )
@@ -710,14 +751,11 @@ def test_wizard_aborts_cleanly_when_user_declines_create(
     # No state cached — the fly app name was never claimed, so a
     # re-run can pick a fresh suffix without orphaning anything.
     assert not deploy_wizard.STATE_FILE.exists(), (
-        "create-confirm decline must NOT cache fly_app_name "
-        "(nothing was claimed)"
+        "create-confirm decline must NOT cache fly_app_name (nothing was claimed)"
     )
 
 
-def test_wizard_proceeds_when_user_accepts_create(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_wizard_proceeds_when_user_accepts_create(tmp_path: Path, monkeypatch) -> None:
     """Confirmation = y at the create-prompt → wizard continues
     through ``fly apps create``, ``fly secrets import``, and the
     existing deploy-confirm. Mirrors the existing happy-path test
@@ -727,14 +765,12 @@ def test_wizard_proceeds_when_user_accepts_create(
     (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
 
     seq = [
-        (0, "user@example.com", ""),       # _logged_in: whoami
-        (1, "", "no such app"),             # _fly_app_exists: not yet
-        (0, "", ""),                        # fly apps create
-        (0, "", ""),                        # fly secrets import (stdin)
+        (0, "user@example.com", ""),  # _logged_in: whoami
+        (1, "", "no such app"),  # _fly_app_exists: not yet
+        (0, "", ""),  # fly apps create
+        (0, "", ""),  # fly secrets import (stdin)
     ]
-    monkeypatch.setattr(
-        deploy_wizard.subprocess, "run", _fake_run_factory(seq)
-    )
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", _fake_run_factory(seq))
 
     confirm_prompts: list[str] = []
 
@@ -742,14 +778,11 @@ def test_wizard_proceeds_when_user_accepts_create(
         confirm_prompts.append(prompt)
         # Both prompts default to False (the [y/N] UX contract).
         assert kwargs.get("default") is False, (
-            f"prompt {prompt!r} default must be False (N), "
-            f"got {kwargs.get('default')!r}"
+            f"prompt {prompt!r} default must be False (N), got {kwargs.get('default')!r}"
         )
         return True
 
-    monkeypatch.setattr(
-        "parbaked.cli.deploy_wizard.typer.confirm", fake_confirm
-    )
+    monkeypatch.setattr("parbaked.cli.deploy_wizard.typer.confirm", fake_confirm)
 
     deploy_called = {"fired": False}
 
@@ -775,9 +808,7 @@ def test_wizard_proceeds_when_user_accepts_create(
     assert "first_deploy_at" in state
 
 
-def test_wizard_yes_flag_skips_create_confirmation_too(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_wizard_yes_flag_skips_create_confirmation_too(tmp_path: Path, monkeypatch) -> None:
     """``--yes`` (passed as ``yes=True``) skips BOTH the create-
     confirm (#932) and the deploy-confirm (#490). CI / agent
     automations that have explicit consent on a different surface
@@ -789,14 +820,12 @@ def test_wizard_yes_flag_skips_create_confirmation_too(
     (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
 
     seq = [
-        (0, "user@example.com", ""),       # _logged_in: whoami
-        (1, "", "no such app"),             # _fly_app_exists: not yet
-        (0, "", ""),                        # fly apps create
-        (0, "", ""),                        # fly secrets import (stdin)
+        (0, "user@example.com", ""),  # _logged_in: whoami
+        (1, "", "no such app"),  # _fly_app_exists: not yet
+        (0, "", ""),  # fly apps create
+        (0, "", ""),  # fly secrets import (stdin)
     ]
-    monkeypatch.setattr(
-        deploy_wizard.subprocess, "run", _fake_run_factory(seq)
-    )
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", _fake_run_factory(seq))
 
     confirm_called = {"count": 0}
 
@@ -804,9 +833,7 @@ def test_wizard_yes_flag_skips_create_confirmation_too(
         confirm_called["count"] += 1
         return True
 
-    monkeypatch.setattr(
-        "parbaked.cli.deploy_wizard.typer.confirm", fake_confirm
-    )
+    monkeypatch.setattr("parbaked.cli.deploy_wizard.typer.confirm", fake_confirm)
 
     with patch("parbaked.cli.ops.deploy"):
         deploy_wizard.run_wizard("myapp", open_browser=False, yes=True)
@@ -818,9 +845,7 @@ def test_wizard_yes_flag_skips_create_confirmation_too(
     )
 
 
-def test_wizard_skips_create_prompt_when_app_already_exists(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_wizard_skips_create_prompt_when_app_already_exists(tmp_path: Path, monkeypatch) -> None:
     """Re-entry path: when ``_step_launch`` short-circuits (the fly
     app is already claimed from a previous run), no billable side-
     effect fires, so the create-confirm must NOT prompt. Otherwise
@@ -831,13 +856,11 @@ def test_wizard_skips_create_prompt_when_app_already_exists(
     (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
 
     seq = [
-        (0, "user@example.com", ""),       # _logged_in: whoami
-        (0, "App: myapp", ""),              # _fly_app_exists: already claimed
-        (0, "", ""),                        # fly secrets import (stdin)
+        (0, "user@example.com", ""),  # _logged_in: whoami
+        (0, "App: myapp", ""),  # _fly_app_exists: already claimed
+        (0, "", ""),  # fly secrets import (stdin)
     ]
-    monkeypatch.setattr(
-        deploy_wizard.subprocess, "run", _fake_run_factory(seq)
-    )
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", _fake_run_factory(seq))
 
     confirm_prompts: list[str] = []
 
@@ -845,9 +868,7 @@ def test_wizard_skips_create_prompt_when_app_already_exists(
         confirm_prompts.append(prompt)
         return True
 
-    monkeypatch.setattr(
-        "parbaked.cli.deploy_wizard.typer.confirm", fake_confirm
-    )
+    monkeypatch.setattr("parbaked.cli.deploy_wizard.typer.confirm", fake_confirm)
 
     with patch("parbaked.cli.ops.deploy"):
         deploy_wizard.run_wizard("myapp", open_browser=False)
@@ -855,8 +876,7 @@ def test_wizard_skips_create_prompt_when_app_already_exists(
     # Only the deploy-confirm should have fired — no create-confirm
     # when there's nothing to create.
     assert len(confirm_prompts) == 1, (
-        f"expected only 1 prompt (deploy-confirm) on the re-entry "
-        f"path, got: {confirm_prompts}"
+        f"expected only 1 prompt (deploy-confirm) on the re-entry path, got: {confirm_prompts}"
     )
     assert "Deploy to fly.io" in confirm_prompts[0], (
         f"sole prompt should be the deploy-confirm, got: {confirm_prompts[0]!r}"
@@ -868,16 +888,14 @@ def test_wizard_signs_up_when_not_logged_in(tmp_path: Path, monkeypatch) -> None
     (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
 
     seq = [
-        (1, "", "not logged in"),       # whoami fails
-        (0, "", ""),                     # fly auth signup
-        (0, "user@example.com", ""),    # whoami after signup → success
-        (1, "", "no such app"),          # status fails → app doesn't exist
-        (0, "", ""),                     # fly apps create
-        (0, "", ""),                     # fly secrets import (stdin)
+        (1, "", "not logged in"),  # whoami fails
+        (0, "", ""),  # fly auth signup
+        (0, "user@example.com", ""),  # whoami after signup → success
+        (1, "", "no such app"),  # status fails → app doesn't exist
+        (0, "", ""),  # fly apps create
+        (0, "", ""),  # fly secrets import (stdin)
     ]
-    monkeypatch.setattr(
-        deploy_wizard.subprocess, "run", _fake_run_factory(seq)
-    )
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", _fake_run_factory(seq))
 
     with patch("parbaked.cli.ops.deploy"):
         deploy_wizard.run_wizard("myapp")
@@ -885,9 +903,7 @@ def test_wizard_signs_up_when_not_logged_in(tmp_path: Path, monkeypatch) -> None
     assert deploy_wizard.already_onboarded() is True
 
 
-def test_wizard_claims_app_via_fly_apps_create_not_launch(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_wizard_claims_app_via_fly_apps_create_not_launch(tmp_path: Path, monkeypatch) -> None:
     """Regression for the real-fly e2e bug: ``fly launch`` writes a
     fresh ``fly.toml`` at project root, which then short-circuits the
     deploy generator (user_owns_deploy_files returns True). The wizard
@@ -903,10 +919,12 @@ def test_wizard_claims_app_via_fly_apps_create_not_launch(
         rc = 0
         if cmd[:2] == ["fly", "status"]:
             rc = 1  # app doesn't exist → trigger claim step
+
         class _R:
             returncode = rc
             stdout = "user@example.com"
             stderr = ""
+
         return _R()
 
     monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
@@ -939,10 +957,12 @@ def test_wizard_pushes_env_when_present(tmp_path: Path, monkeypatch) -> None:
 
     def fake_run(cmd, *args, **kwargs):
         calls.append(cmd)
+
         class _R:
             returncode = 0
             stdout = "user@example.com"
             stderr = ""
+
         return _R()
 
     monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
@@ -957,9 +977,44 @@ def test_wizard_pushes_env_when_present(tmp_path: Path, monkeypatch) -> None:
     assert "--app" in cmd and "myapp" in cmd
 
 
-def test_wizard_pushes_generated_secrets_when_no_env(
-    tmp_path: Path, monkeypatch
+@pytest.mark.parametrize(
+    "dotenv", ["", "# PARBAKED_ADMIN_EMAIL=admin@example.com\n\n"], ids=["empty", "comment-only"]
+)
+def test_wizard_skips_dotenv_with_no_assignments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dotenv: str
 ) -> None:
+    monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
+    monkeypatch.setattr(deploy_wizard.secrets, "token_urlsafe", lambda _: "test-secret")
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
+    (tmp_path / ".env").write_text(dotenv)
+    payloads = []
+
+    def fake_run(
+        cmd: list[str], *, stdin: BinaryIO | None = None, **kwargs: object
+    ) -> CompletedProcess[str]:
+        if cmd[:3] == ["fly", "secrets", "import"]:
+            assert stdin is not None
+            payload = stdin.read().decode()
+            payloads.append(payload)
+            if payload == dotenv:
+                return CompletedProcess(cmd, 1, "", "no secrets to import")
+        return CompletedProcess(cmd, 0, "user@example.com", "")
+
+    monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
+
+    with patch("parbaked.cli.ops.deploy") as mock_deploy:
+        deploy_wizard.run_wizard("myapp", yes=True)
+
+    (top_up,) = payloads
+    assert set(top_up.splitlines()) == {
+        "PARBAKED_JWT_SECRET=test-secret",
+        "PARBAKED_APPROVAL_TOKEN_SECRET=test-secret",
+        "PARBAKED_ADMIN_PASSWORD=test-secret",
+    }
+    mock_deploy.assert_called_once_with()
+
+
+def test_wizard_pushes_generated_secrets_when_no_env(tmp_path: Path, monkeypatch) -> None:
     """Regression for the real-fly e2e bug: skipping secrets when no
     .env exists means production-safety (#40) kills the deploy on boot.
     The wizard must generate-and-push the three required secrets
@@ -980,10 +1035,12 @@ def test_wizard_pushes_generated_secrets_when_no_env(
         stdin = kwargs.get("stdin")
         if stdin is not None and hasattr(stdin, "read"):
             stdin_payloads.append(stdin.read())
+
         class _R:
             returncode = 0
             stdout = "user@example.com"
             stderr = ""
+
         return _R()
 
     monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
@@ -994,8 +1051,7 @@ def test_wizard_pushes_generated_secrets_when_no_env(
     # The no-.env path must use `fly secrets import`, not `fly secrets set`.
     secret_cmds = [c for c in calls if c[:3] == ["fly", "secrets", "import"]]
     assert secret_cmds, (
-        f"expected `fly secrets import` to run when no .env present; "
-        f"got: {[c[:4] for c in calls]}"
+        f"expected `fly secrets import` to run when no .env present; got: {[c[:4] for c in calls]}"
     )
     # And `fly secrets set` must NOT be called — that's the argv-leak path.
     assert not any(c[:3] == ["fly", "secrets", "set"] for c in calls), (
@@ -1005,9 +1061,7 @@ def test_wizard_pushes_generated_secrets_when_no_env(
 
     # The stdin payload carries the KEY=VALUE pairs.
     assert stdin_payloads, "expected stdin payload to be passed to fly secrets import"
-    payload = b"".join(
-        p if isinstance(p, bytes) else p.encode() for p in stdin_payloads
-    ).decode()
+    payload = b"".join(p if isinstance(p, bytes) else p.encode() for p in stdin_payloads).decode()
     assert "PARBAKED_JWT_SECRET=" in payload
     assert "PARBAKED_APPROVAL_TOKEN_SECRET=" in payload
     assert "PARBAKED_ADMIN_PASSWORD=" in payload
@@ -1016,8 +1070,7 @@ def test_wizard_pushes_generated_secrets_when_no_env(
     # the only acceptable token containing `PARBAKED_*_SECRET=` is the
     # bare env-name with NOTHING after the `=` (which never happens
     # here anyway; we'd just see no token at all).
-    leak_keys = ("PARBAKED_JWT_SECRET", "PARBAKED_APPROVAL_TOKEN_SECRET",
-                 "PARBAKED_ADMIN_PASSWORD")
+    leak_keys = ("PARBAKED_JWT_SECRET", "PARBAKED_APPROVAL_TOKEN_SECRET", "PARBAKED_ADMIN_PASSWORD")
     for cmd in calls:
         for tok in cmd:
             for k in leak_keys:
@@ -1028,9 +1081,7 @@ def test_wizard_pushes_generated_secrets_when_no_env(
                     )
 
 
-def test_wizard_skips_admin_password_in_email_mode(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_wizard_skips_admin_password_in_email_mode(tmp_path: Path, monkeypatch) -> None:
     """#130 acceptance: in email mode the magic link to ``admin_email``
     is the credential — the shared admin password is never read at
     login. The wizard must not push ``PARBAKED_ADMIN_PASSWORD`` to fly
@@ -1039,9 +1090,7 @@ def test_wizard_skips_admin_password_in_email_mode(
     """
     monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
     # Email mode: parbaked.toml carries admin_email.
-    (tmp_path / "parbaked.toml").write_text(
-        'app_name = "myapp"\nadmin_email = "ops@example.com"\n'
-    )
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\nadmin_email = "ops@example.com"\n')
 
     calls = []
     stdin_payloads = []
@@ -1051,10 +1100,12 @@ def test_wizard_skips_admin_password_in_email_mode(
         stdin = kwargs.get("stdin")
         if stdin is not None and hasattr(stdin, "read"):
             stdin_payloads.append(stdin.read())
+
         class _R:
             returncode = 0
             stdout = "user@example.com"
             stderr = ""
+
         return _R()
 
     monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
@@ -1063,9 +1114,7 @@ def test_wizard_skips_admin_password_in_email_mode(
 
     # Secrets are pushed via ``fly secrets import`` (stdin), not ``set`` (argv) — #135.
     secret_cmds = [c for c in calls if c[:3] == ["fly", "secrets", "import"]]
-    assert secret_cmds, (
-        f"expected `fly secrets import` to run; got: {[c[:4] for c in calls]}"
-    )
+    assert secret_cmds, f"expected `fly secrets import` to run; got: {[c[:4] for c in calls]}"
     assert stdin_payloads, "fly secrets import should have received KEY=VALUE on stdin"
     pushed = stdin_payloads[0]
     if isinstance(pushed, bytes):
@@ -1077,9 +1126,7 @@ def test_wizard_skips_admin_password_in_email_mode(
     assert "PARBAKED_ADMIN_PASSWORD" not in pushed
 
 
-def test_wizard_reuses_parbaked_json_secrets_when_present(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_wizard_reuses_parbaked_json_secrets_when_present(tmp_path: Path, monkeypatch) -> None:
     """If the user has been running `parbaked dev` locally,
     .parbaked.json holds the auto-generated dev secrets. The wizard
     should push THOSE so prod reuses the same values rather than
@@ -1089,13 +1136,18 @@ def test_wizard_reuses_parbaked_json_secrets_when_present(
     the captured stdin buffer rather than from argv.
     """
     import json as _json
+
     monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
     (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
-    (tmp_path / ".parbaked.json").write_text(_json.dumps({
-        "jwt_secret": "dev-jwt-from-local",
-        "approval_token_secret": "dev-approval-from-local",
-        "admin_password": "dev-admin-from-local",
-    }))
+    (tmp_path / ".parbaked.json").write_text(
+        _json.dumps(
+            {
+                "jwt_secret": "dev-jwt-from-local",
+                "approval_token_secret": "dev-approval-from-local",
+                "admin_password": "dev-admin-from-local",
+            }
+        )
+    )
 
     calls = []
     stdin_payloads = []
@@ -1105,10 +1157,12 @@ def test_wizard_reuses_parbaked_json_secrets_when_present(
         stdin = kwargs.get("stdin")
         if stdin is not None and hasattr(stdin, "read"):
             stdin_payloads.append(stdin.read())
+
         class _R:
             returncode = 0
             stdout = "user@example.com"
             stderr = ""
+
         return _R()
 
     monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
@@ -1116,13 +1170,9 @@ def test_wizard_reuses_parbaked_json_secrets_when_present(
         deploy_wizard.run_wizard("myapp")
 
     secret_cmds = [c for c in calls if c[:3] == ["fly", "secrets", "import"]]
-    assert secret_cmds, (
-        f"expected `fly secrets import` to run; got: {[c[:4] for c in calls]}"
-    )
+    assert secret_cmds, f"expected `fly secrets import` to run; got: {[c[:4] for c in calls]}"
     assert stdin_payloads
-    payload = b"".join(
-        p if isinstance(p, bytes) else p.encode() for p in stdin_payloads
-    ).decode()
+    payload = b"".join(p if isinstance(p, bytes) else p.encode() for p in stdin_payloads).decode()
     assert "PARBAKED_JWT_SECRET=dev-jwt-from-local" in payload
     assert "PARBAKED_APPROVAL_TOKEN_SECRET=dev-approval-from-local" in payload
     assert "PARBAKED_ADMIN_PASSWORD=dev-admin-from-local" in payload
@@ -1176,11 +1226,14 @@ def test_wizard_pushes_missing_parbaked_secrets_when_env_has_only_admin_email(
         stdin = kwargs.get("stdin")
         if stdin is not None and hasattr(stdin, "read"):
             stdin_payloads.append(stdin.read())
+
         class _R:
             returncode = 0
             stdout = "user@example.com"
             stderr = ""
+
         return _R()
+
     monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
 
     with patch("parbaked.cli.ops.deploy"):
@@ -1228,11 +1281,14 @@ def test_wizard_pushes_admin_password_in_top_up_when_no_admin_email(
         stdin = kwargs.get("stdin")
         if stdin is not None and hasattr(stdin, "read"):
             stdin_payloads.append(stdin.read())
+
         class _R:
             returncode = 0
             stdout = "user@example.com"
             stderr = ""
+
         return _R()
+
     monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
 
     with patch("parbaked.cli.ops.deploy"):
@@ -1248,18 +1304,14 @@ def test_wizard_pushes_admin_password_in_top_up_when_no_admin_email(
     assert "PARBAKED_ADMIN_PASSWORD=" in top_up
 
 
-def test_wizard_top_up_skips_admin_password_in_email_mode(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_wizard_top_up_skips_admin_password_in_email_mode(tmp_path: Path, monkeypatch) -> None:
     """#236 + #130 interplay: email-mode projects only need JWT and
     approval-token secrets topped up; the admin password is dead weight
     when ``admin_email`` is configured.
     """
     monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
     # Email mode: admin_email present in parbaked.toml.
-    (tmp_path / "parbaked.toml").write_text(
-        'app_name = "myapp"\nadmin_email = "ops@example.com"\n'
-    )
+    (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\nadmin_email = "ops@example.com"\n')
     (tmp_path / ".env").write_text("PARBAKED_ADMIN_EMAIL=ops@example.com\n")
 
     calls = []
@@ -1270,11 +1322,14 @@ def test_wizard_top_up_skips_admin_password_in_email_mode(
         stdin = kwargs.get("stdin")
         if stdin is not None and hasattr(stdin, "read"):
             stdin_payloads.append(stdin.read())
+
         class _R:
             returncode = 0
             stdout = "user@example.com"
             stderr = ""
+
         return _R()
+
     monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
 
     with patch("parbaked.cli.ops.deploy"):
@@ -1311,11 +1366,14 @@ def test_wizard_doesnt_double_push_when_env_already_has_required_secrets(
 
     def fake_run(cmd, *args, **kwargs):
         calls.append(cmd)
+
         class _R:
             returncode = 0
             stdout = "user@example.com"
             stderr = ""
+
         return _R()
+
     monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
 
     with patch("parbaked.cli.ops.deploy"):
@@ -1338,16 +1396,21 @@ def test_wizard_top_up_pulls_from_parbaked_json_when_env_partial(
     ``test_wizard_reuses_parbaked_json_secrets_when_present``.
     """
     import json as _json
+
     monkeypatch.setattr(deploy_wizard.shutil, "which", lambda _: "/x/fly")
     (tmp_path / "parbaked.toml").write_text('app_name = "myapp"\n')
     # Use a non-mode-influencing key so we exercise password-mode top-up
     # (admin_password also pulled from .parbaked.json).
     (tmp_path / ".env").write_text("PARBAKED_APP_URL=https://myapp.fly.dev\n")
-    (tmp_path / ".parbaked.json").write_text(_json.dumps({
-        "jwt_secret": "dev-jwt-from-local",
-        "approval_token_secret": "dev-approval-from-local",
-        "admin_password": "dev-admin-from-local",
-    }))
+    (tmp_path / ".parbaked.json").write_text(
+        _json.dumps(
+            {
+                "jwt_secret": "dev-jwt-from-local",
+                "approval_token_secret": "dev-approval-from-local",
+                "admin_password": "dev-admin-from-local",
+            }
+        )
+    )
 
     calls = []
     stdin_payloads = []
@@ -1357,11 +1420,14 @@ def test_wizard_top_up_pulls_from_parbaked_json_when_env_partial(
         stdin = kwargs.get("stdin")
         if stdin is not None and hasattr(stdin, "read"):
             stdin_payloads.append(stdin.read())
+
         class _R:
             returncode = 0
             stdout = "user@example.com"
             stderr = ""
+
         return _R()
+
     monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
 
     with patch("parbaked.cli.ops.deploy"):
@@ -1382,9 +1448,7 @@ def test_wizard_top_up_pulls_from_parbaked_json_when_env_partial(
             assert "dev-admin-from-local" not in tok
 
 
-def test_wizard_does_not_mutate_dotenv_on_disk(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_wizard_does_not_mutate_dotenv_on_disk(tmp_path: Path, monkeypatch) -> None:
     """The top-up writes to fly secrets only — never edits the user's
     ``.env``. A wizard that quietly added generated secrets to .env
     would risk those values being committed to a public repo.
@@ -1400,11 +1464,14 @@ def test_wizard_does_not_mutate_dotenv_on_disk(
         stdin = kwargs.get("stdin")
         if stdin is not None and hasattr(stdin, "read"):
             stdin.read()
+
         class _R:
             returncode = 0
             stdout = "user@example.com"
             stderr = ""
+
         return _R()
+
     monkeypatch.setattr(deploy_wizard.subprocess, "run", fake_run)
 
     with patch("parbaked.cli.ops.deploy"):
@@ -1449,9 +1516,7 @@ def test_new_with_deploy_runs_wizard(tmp_path: Path, monkeypatch) -> None:
         called["cwd"] = Path.cwd().name
         called["open_browser"] = open_browser
 
-    monkeypatch.setattr(
-        "parbaked.cli.deploy_wizard.run_wizard", fake_run_wizard
-    )
+    monkeypatch.setattr("parbaked.cli.deploy_wizard.run_wizard", fake_run_wizard)
 
     result = runner.invoke(
         cli_app,
@@ -1467,9 +1532,7 @@ def test_new_with_deploy_runs_wizard(tmp_path: Path, monkeypatch) -> None:
     assert called["cwd"] == "myapp"
 
 
-def test_new_with_deploy_skip_onboarding_does_not_run_wizard(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_new_with_deploy_skip_onboarding_does_not_run_wizard(tmp_path: Path, monkeypatch) -> None:
     """``--deploy --skip-onboarding`` scaffolds only — no wizard."""
     monkeypatch.setattr(
         "parbaked.cli.deploy_wizard.run_wizard",
@@ -1478,18 +1541,19 @@ def test_new_with_deploy_skip_onboarding_does_not_run_wizard(
     result = runner.invoke(
         cli_app,
         [
-            "new", "myapp",
-            "--parent", str(tmp_path),
-            "--deploy", "--skip-onboarding",
+            "new",
+            "myapp",
+            "--parent",
+            str(tmp_path),
+            "--deploy",
+            "--skip-onboarding",
         ],
     )
     assert result.exit_code == 0, result.output
     assert (tmp_path / "myapp" / "parbaked.toml").exists()
 
 
-def test_new_without_deploy_does_not_run_wizard(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_new_without_deploy_does_not_run_wizard(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(
         "parbaked.cli.deploy_wizard.run_wizard",
         lambda *a, **kw: pytest.fail("wizard should not have run"),
@@ -1498,9 +1562,7 @@ def test_new_without_deploy_does_not_run_wizard(
     assert result.exit_code == 0, result.output
 
 
-def test_skip_onboarding_without_deploy_is_rejected(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_skip_onboarding_without_deploy_is_rejected(tmp_path: Path, monkeypatch) -> None:
     """``--skip-onboarding`` without ``--deploy`` used to silently no-op —
     the flag only suppresses the deploy wizard, which doesn't run without
     ``--deploy`` anyway (#178/3). Validate up front instead so the user
@@ -1543,14 +1605,12 @@ def test_init_runs_wizard_with_suffixed_app_name(tmp_path: Path, monkeypatch) ->
     def fake_run_wizard(app_name, *, open_browser=False, yes=False):
         called["app_name"] = app_name
 
-    monkeypatch.setattr(
-        "parbaked.cli.deploy_wizard.run_wizard", fake_run_wizard
-    )
+    monkeypatch.setattr("parbaked.cli.deploy_wizard.run_wizard", fake_run_wizard)
     result = runner.invoke(cli_app, ["init"])
     assert result.exit_code == 0, result.output
     assert called["app_name"].startswith("myapp-")
     # 5-char suffix from [a-z0-9].
-    suffix = called["app_name"][len("myapp-"):]
+    suffix = called["app_name"][len("myapp-") :]
     assert len(suffix) == 5
     assert suffix.isalnum() and suffix.islower()
 
@@ -1571,9 +1631,7 @@ def test_init_reuses_cached_app_name_from_state(tmp_path: Path, monkeypatch) -> 
     def fake_run_wizard(app_name, *, open_browser=False, yes=False):
         called["app_name"] = app_name
 
-    monkeypatch.setattr(
-        "parbaked.cli.deploy_wizard.run_wizard", fake_run_wizard
-    )
+    monkeypatch.setattr("parbaked.cli.deploy_wizard.run_wizard", fake_run_wizard)
     result = runner.invoke(cli_app, ["init"])
     assert result.exit_code == 0, result.output
     assert called["app_name"] == "myapp-abcde"
@@ -1603,9 +1661,7 @@ def _strip_ansi_flatten(text: str) -> str:
     return _re.sub(r"\s+", " ", no_ansi)
 
 
-def test_wizard_persists_generated_secrets_to_parbaked_json(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_wizard_persists_generated_secrets_to_parbaked_json(tmp_path: Path, monkeypatch) -> None:
     """#284: After the wizard generates+pushes secrets, ``.parbaked.json``
     must exist locally so the operator can read the admin password
     without ``fly ssh``-ing into the live machine. Pre-fix, the wizard
@@ -1640,18 +1696,13 @@ def test_wizard_persists_generated_secrets_to_parbaked_json(
     )
     stored = json.loads(pj.read_text())
     for key in ("jwt_secret", "approval_token_secret", "admin_password"):
-        assert key in stored, (
-            f"`.parbaked.json` missing {key!r} after wizard run; "
-            f"stored: {stored}"
-        )
+        assert key in stored, f"`.parbaked.json` missing {key!r} after wizard run; stored: {stored}"
         assert stored[key], f"{key} persisted as empty value"
 
     # Cross-check: the values written to .parbaked.json match the
     # values pushed to fly secrets over stdin. Drift between the two
     # means the operator reads a password that doesn't authenticate.
-    pushed = b"".join(
-        p if isinstance(p, bytes) else p.encode() for p in stdin_payloads
-    ).decode()
+    pushed = b"".join(p if isinstance(p, bytes) else p.encode() for p in stdin_payloads).decode()
     assert f"PARBAKED_ADMIN_PASSWORD={stored['admin_password']}" in pushed, (
         "admin password persisted to .parbaked.json doesn't match the "
         "value pushed to fly secrets — operator would type the wrong "
@@ -1660,9 +1711,7 @@ def test_wizard_persists_generated_secrets_to_parbaked_json(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mode bits only")
-def test_wizard_persisted_secrets_file_is_chmod_600(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_wizard_persisted_secrets_file_is_chmod_600(tmp_path: Path, monkeypatch) -> None:
     """`.parbaked.json` holds production credentials. chmod 600 keeps
     other users on the same box (CI runners, shared dev machines) out.
     Mirrors what ``ParbakedApp._save_secrets`` does for the dev-mode
@@ -1696,9 +1745,7 @@ def test_wizard_persisted_secrets_file_is_chmod_600(
     )
 
 
-def test_wizard_prints_admin_password_after_persisting(
-    tmp_path: Path, monkeypatch, capsys
-) -> None:
+def test_wizard_prints_admin_password_after_persisting(tmp_path: Path, monkeypatch, capsys) -> None:
     """#284 acceptance: the post-push banner echoes the freshly-generated
     admin password so the operator sees it without opening
     ``.parbaked.json``. The printed value must match the one stored on
@@ -1732,8 +1779,7 @@ def test_wizard_prints_admin_password_after_persisting(
     # or rich-version output style (CI gotcha from #178).
     flattened = _strip_ansi_flatten(capsys.readouterr().out)
     assert "Admin password:" in flattened, (
-        f"expected the wizard to echo the generated admin password; "
-        f"stdout was:\n{flattened}"
+        f"expected the wizard to echo the generated admin password; stdout was:\n{flattened}"
     )
     assert admin_password in flattened, (
         f"the printed admin password should match the value in "
@@ -1741,9 +1787,7 @@ def test_wizard_prints_admin_password_after_persisting(
     )
 
 
-def test_wizard_does_not_overwrite_existing_parbaked_json(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_wizard_does_not_overwrite_existing_parbaked_json(tmp_path: Path, monkeypatch) -> None:
     """Idempotency: running the wizard twice (or against a project that's
     already been ``parbaked dev``-ed locally) must NOT mint fresh
     secrets. The second run reads ``.parbaked.json`` and pushes those
@@ -1787,9 +1831,7 @@ def test_wizard_does_not_overwrite_existing_parbaked_json(
     )
 
 
-def test_wizard_does_not_mirror_env_values_into_parbaked_json(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_wizard_does_not_mirror_env_values_into_parbaked_json(tmp_path: Path, monkeypatch) -> None:
     """When secrets come from ``.env``, the wizard must NOT mirror them
     into ``.parbaked.json``. The user already has the values in
     ``.env``; duplicating them into a second on-disk file makes secret
@@ -1871,6 +1913,5 @@ def test_wizard_persists_only_topped_up_secrets_when_env_partial(
     # .env-supplied JWT must NOT be mirrored — the user's .env is the
     # source of truth for that one.
     assert "jwt_secret" not in stored, (
-        f"jwt_secret came from .env and must not be mirrored into "
-        f".parbaked.json; stored={stored}"
+        f"jwt_secret came from .env and must not be mirrored into .parbaked.json; stored={stored}"
     )
