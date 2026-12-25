@@ -28,7 +28,7 @@ from parbaked.auth.tokens import (
 from parbaked.cli.main import app as cli_app
 from parbaked.config import ParbakedConfig
 from parbaked.email import ConsoleEmail
-from parbaked.migrations import apply_migrations
+from parbaked.migrations import LATEST_VERSION, apply_migrations
 from parbaked.migrations._012_invites_and_magic_link import up
 
 pytestmark = pytest.mark.usefixtures("hermetic_parbaked_env")
@@ -479,8 +479,13 @@ def test_magic_link_log_keeps_noncredential_routes(action):
 def test_migration_012_preserves_old_rows_and_is_idempotent(tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path / 'v11.db'}")
     with engine.begin() as conn:
-        conn.execute(text("CREATE TABLE users (id VARCHAR PRIMARY KEY, email VARCHAR NOT NULL)"))
-        conn.execute(text("INSERT INTO users VALUES ('old', 'old@example.com')"))
+        conn.execute(
+            text(
+                "CREATE TABLE users (id VARCHAR PRIMARY KEY, email VARCHAR NOT NULL, "
+                "created_at DATETIME)"
+            )
+        )
+        conn.execute(text("INSERT INTO users (id, email) VALUES ('old', 'old@example.com')"))
         conn.execute(
             text("CREATE TABLE _parbaked_schema_version (id INTEGER PRIMARY KEY, version INTEGER)")
         )
@@ -493,5 +498,9 @@ def test_migration_012_preserves_old_rows_and_is_idempotent(tmp_path):
         )
         assert "_parbaked_invites" in inspect(conn).get_table_names()
     result = apply_migrations(engine)
-    assert (result.from_version, result.to_version, result.applied) == (11, 12, 1)
+    assert (result.from_version, result.to_version, result.applied) == (
+        11,
+        LATEST_VERSION(),
+        LATEST_VERSION() - 11,
+    )
     assert apply_migrations(engine).applied == 0

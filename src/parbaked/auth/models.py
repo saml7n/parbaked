@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from uuid import UUID, uuid4
 
+from sqlalchemy import text
 from sqlmodel import Field, SQLModel
 
 
@@ -38,6 +39,13 @@ class User(SQLModel, table=True):
     email: str = Field(unique=True, index=True, max_length=255)
     name: str = Field(max_length=255)
     password_hash: str
+    password_changed_at: datetime = Field(
+        default_factory=_utcnow,
+        nullable=False,
+        sa_column_kwargs={"server_default": text("CURRENT_TIMESTAMP")},
+    )
+    failed_login_attempts: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
+    locked_until: datetime | None = Field(default=None)
     status: UserStatus = Field(default=UserStatus.pending)
     email_verified_at: datetime | None = Field(
         default=None,
