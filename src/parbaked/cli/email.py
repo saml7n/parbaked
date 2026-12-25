@@ -196,8 +196,8 @@ def test(
         None,
         "--from",
         help=(
-            "From address. Defaults to PARBAKED_MAIL_FROM from env / "
-            ".env, else Resend's sandbox sender (onboarding@resend.dev)."
+            "From address. Defaults to PARBAKED_MAIL_FROM or PARBAKED_FROM_EMAIL "
+            "from env / .env, else Resend's sandbox sender (onboarding@resend.dev)."
         ),
     ),
     as_json: bool = typer.Option(
@@ -262,7 +262,7 @@ def test(
     if not key:
         key = config.resend_key or None
     if not mail_from:
-        mail_from = config.mail_from or "onboarding@resend.dev"
+        mail_from = config.effective_mail_from()
     if not key:
         msg = (
             "no API key. Set PARBAKED_RESEND_KEY or pass --key. "
@@ -410,17 +410,21 @@ def status(
         _row("From:", sender_display)
     if status.admin_email:
         _row("Admin email:", str(status.admin_email))
-    _row("Resend key:", "configured" if status.key_configured else "not set")
+    if status.mode != "smtp":
+        _row("Resend key:", "configured" if status.key_configured else "not set")
 
     # Next-step hint per mode — the single most useful field for a
     # vibe-coding operator wondering "why isn't my email working?"
     info("")
     if not status.enabled:
-        info("Dashboard-only mode. Run `parbaked email setup` to enable real email.")
+        info(
+            "Dashboard-only mode. Run `parbaked email setup` or set "
+            "PARBAKED_SMTP_HOST to enable real email."
+        )
     elif status.mode == "console":
         info(
             "Emails print to stdout (no Resend key). "
-            "Run `parbaked email setup` for real delivery."
+            "Run `parbaked email setup` or set PARBAKED_SMTP_HOST for real delivery."
         )
     elif status.sandbox_sender:
         info(

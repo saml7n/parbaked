@@ -134,8 +134,9 @@ Everything has sensible defaults. Set in `parbaked.toml` (non-secret) or via `PA
 | `PARBAKED_ADMIN_EMAIL` | unset | The admin's email address. When set, the admin login form switches to a one-time magic-link flow AND signup-approval emails go to this inbox. |
 | `PARBAKED_APP_NAME` | `"My App"` | Used in email subjects. |
 | `PARBAKED_APP_URL` | `http://localhost:8000` | Public URL for magic links. |
-| `PARBAKED_RESEND_KEY` | — | Set this to send real email via Resend. Unset → emails print to stdout. Get a free key (no card) at <https://resend.com/api-keys> or run `parbaked email setup`. |
-| `PARBAKED_MAIL_FROM` | `onboarding@resend.dev` | From address. Default is Resend's sandbox. For real users, verify your domain at resend.com/domains. |
+| `PARBAKED_RESEND_KEY` | — | Send via Resend (takes precedence over SMTP). Get a free key (no card) at <https://resend.com/api-keys> or run `parbaked email setup`. |
+| `PARBAKED_SMTP_HOST` | — | Send via your SMTP server when no Resend key is set. See [email configuration](AGENTS.md#email) for port, credentials, and sender settings. If neither transport is set, emails print to stdout. |
+| `PARBAKED_MAIL_FROM` | `onboarding@resend.dev` | From address; `PARBAKED_FROM_EMAIL` is used when this is unset. |
 | `PARBAKED_RATELIMIT_SIGNUP` | `5/minute` | Per-IP signup limit. |
 | `PARBAKED_RATELIMIT_LOGIN` | `10/minute` | Per-IP login limit. |
 | `PARBAKED_DATABASE_URL` | `sqlite:///./parbaked.db` | SQLite-only. Standard SQLAlchemy URL. |

@@ -51,14 +51,13 @@ class EmailStatus:
 
     Attributes:
         enabled: True iff parbaked is in any email-sending mode at
-            all (i.e. ``resend_key`` or ``admin_email`` is set). False
+            all (i.e. ``resend_key``, ``smtp_host``, or ``admin_email`` is set). False
             means dashboard-only mode (#74) — signups land in pending
             immediately and the admin triages via ``/auth/admin``.
         mode: Legacy enum preserved for MCP backward compat —
-            ``"disabled"`` / ``"console"`` / ``"resend"``. Matches
-            what ``tool_email_setup_status`` has always returned.
+            ``"disabled"`` / ``"console"`` / ``"resend"`` / ``"smtp"``.
         transport: Human-readable transport name —
-            ``"Disabled"`` / ``"Console"`` / ``"Resend"``. The CLI
+            ``"Disabled"`` / ``"Console"`` / ``"Resend"`` / ``"SMTP"``. The CLI
             displays this; the MCP tool exposes it under the
             ``transport`` key for agents that want a stable
             descriptive label rather than the legacy enum.
@@ -89,11 +88,11 @@ class EmailStatus:
 def get_email_status(config: ParbakedConfig) -> EmailStatus:
     """Inspect ``config`` and return the current email-transport snapshot.
 
-    The three modes parbaked recognises:
+    The four modes parbaked recognises:
 
-    - ``disabled`` — neither ``resend_key`` nor ``admin_email`` is set.
+    - ``disabled`` — none of ``resend_key``, ``smtp_host``, or ``admin_email`` is set.
       Dashboard-only mode; no outbound mail. ``sender`` is ``None``.
-    - ``console`` — ``admin_email`` is set but ``resend_key`` is not.
+    - ``console`` — only ``admin_email`` is set.
       Emails print to stdout via :class:`ConsoleEmail`. The sender
       defaults to the Resend sandbox address so the boot banner /
       log lines have something sensible to display.
@@ -102,6 +101,8 @@ def get_email_status(config: ParbakedConfig) -> EmailStatus:
       the default ``onboarding@resend.dev`` (only delivers to the
       account owner), False once the operator has set
       ``PARBAKED_MAIL_FROM`` to a verified domain.
+    - ``smtp`` — ``smtp_host`` is set and ``resend_key`` is not.
+      Outbound mail uses the configured SMTP server.
     """
     if not config.email_enabled:
         return EmailStatus(
@@ -125,6 +126,17 @@ def get_email_status(config: ParbakedConfig) -> EmailStatus:
             sender=sender,
             sandbox_sender=sandbox,
             key_configured=True,
+            admin_email=config.admin_email,
+        )
+
+    if config.smtp_host:
+        return EmailStatus(
+            enabled=True,
+            mode="smtp",
+            transport="SMTP",
+            sender=sender,
+            sandbox_sender=False,
+            key_configured=False,
             admin_email=config.admin_email,
         )
 
@@ -161,19 +173,19 @@ def email_status_dict(config: ParbakedConfig) -> dict[str, object]:
             "sandbox_sender": False,
             "key_configured": False,
             "detail": (
-                "Dashboard-only mode (no resend_key, no admin_email). Users "
+                "Dashboard-only mode (no resend_key, smtp_host, or admin_email). Users "
                 "land in pending immediately; admin triages via /auth/admin."
             ),
         }
-    if status.mode == "resend":
+    if status.mode in {"resend", "smtp"}:
         return {
             "ok": True,
-            "mode": "resend",
-            "enabled": True,
-            "transport": "Resend",
+            "mode": status.mode,
+            "enabled": status.enabled,
+            "transport": status.transport,
             "from": status.sender,
             "sandbox_sender": status.sandbox_sender,
-            "key_configured": True,
+            "key_configured": status.key_configured,
             "admin_email": status.admin_email,
         }
     # console
@@ -186,5 +198,8 @@ def email_status_dict(config: ParbakedConfig) -> dict[str, object]:
         "sandbox_sender": status.sandbox_sender,
         "key_configured": False,
         "admin_email": status.admin_email,
-        "detail": "Emails print to stdout. Set PARBAKED_RESEND_KEY for real delivery.",
+        "detail": (
+            "Emails print to stdout. Set PARBAKED_RESEND_KEY or PARBAKED_SMTP_HOST "
+            "for real delivery."
+        ),
     }

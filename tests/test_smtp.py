@@ -1,0 +1,324 @@
+"""Mocked SMTP delivery, app wiring, and status regression tests."""
+
+from __future__ import annotations
+
+import json
+import logging
+import smtplib
+import ssl
+from pathlib import Path
+from unittest.mock import MagicMock, call
+
+import pytest
+from fastapi import FastAPI
+from pydantic import ValidationError
+from typer.testing import CliRunner
+
+from parbaked import ParbakedConfig
+from parbaked.app import Parbaked
+from parbaked.auth.service import safe_send
+from parbaked.cli._db import make_email_transport
+from parbaked.cli.main import app as cli_app
+from parbaked.eject import _render_env_example
+from parbaked.email import ConsoleEmail, EmailMessage, EmailTransport, ResendEmail, SmtpEmail
+from parbaked.exceptions import ParbakedConfigError
+from parbaked.operations.email_status import EmailStatus, email_status_dict, get_email_status
+
+pytestmark = pytest.mark.usefixtures("hermetic_parbaked_env")
+
+HOST = "smtp.example.com"
+PASSWORD = "test-only-smtp-password"
+SENDER = "sender@example.com"
+MESSAGE = EmailMessage("recipient@example.com", "A subject", "Private SMTP body")
+
+
+@pytest.fixture
+def smtp(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    connections = MagicMock()
+    monkeypatch.setattr(smtplib, "SMTP", connections.smtp)
+    monkeypatch.setattr(smtplib, "SMTP_SSL", connections.smtp_ssl)
+    for connection in (connections.smtp, connections.smtp_ssl):
+        connection.return_value.__enter__.return_value.has_extn.return_value = False
+    return connections
+
+
+def test_transport_requires_hostname(smtp: MagicMock) -> None:
+    config = ParbakedConfig()
+    assert config.smtp_port == 587
+    assert not config.email_enabled
+    with pytest.raises(ParbakedConfigError, match="PARBAKED_SMTP_HOST"):
+        SmtpEmail(config)
+    assert smtp.mock_calls == []
+
+
+@pytest.mark.parametrize("port", ["0", "65536", "not-a-port"])
+def test_smtp_port_validation(monkeypatch: pytest.MonkeyPatch, port: str) -> None:
+    monkeypatch.setenv("PARBAKED_SMTP_PORT", port)
+    with pytest.raises(ValidationError, match="smtp_port"):
+        ParbakedConfig()
+
+
+def test_smtp_env_and_eject(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key, value in {
+        "SMTP_HOST": HOST,
+        "SMTP_PORT": "2525",
+        "SMTP_USER": "smtp-user",
+        "SMTP_PASS": PASSWORD,
+        "FROM_EMAIL": SENDER,
+    }.items():
+        monkeypatch.setenv(f"PARBAKED_{key}", value)
+    config = ParbakedConfig()
+    assert config.smtp_host == HOST
+    assert config.smtp_port == 2525
+    assert config.smtp_user == "smtp-user"
+    assert config.smtp_pass == PASSWORD
+    assert config.effective_mail_from() == SENDER
+    assert config.email_enabled
+    assert "smtp-user" not in repr(config)
+    assert PASSWORD not in repr(config)
+    exported = _render_env_example(config)
+    assert f"PARBAKED_SMTP_HOST={HOST}" in exported
+    assert "PARBAKED_SMTP_USER=  # secret" in exported
+    assert "smtp-user" not in exported
+    assert "PARBAKED_SMTP_PASS=  # secret" in exported
+    assert PASSWORD not in exported
+
+
+def test_starttls_with_plain_text_and_auth(
+    smtp: MagicMock, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("PARBAKED_FROM_EMAIL", SENDER)
+    transport = SmtpEmail(
+        ParbakedConfig(
+            app_name="SMTP example", smtp_host=HOST, smtp_user="smtp-user", smtp_pass=PASSWORD
+        )
+    )
+    assert isinstance(transport, EmailTransport)
+    with caplog.at_level(logging.INFO, logger="parbaked.email"):
+        transport.send(MESSAGE)
+
+    smtp.smtp.assert_called_once_with(HOST, 587, timeout=30)
+    smtp.smtp_ssl.assert_not_called()
+    server = smtp.smtp.return_value.__enter__.return_value
+    outgoing = server.send_message.call_args.args[0]
+    assert outgoing["From"] == f"SMTP example <{SENDER}>"
+    assert outgoing["To"] == MESSAGE.to
+    assert outgoing["Subject"] == MESSAGE.subject
+    assert not outgoing.is_multipart()
+    assert outgoing.get_content() == f"{MESSAGE.body}\n"
+    context = server.starttls.call_args.kwargs["context"]
+    assert context.check_hostname
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert server.method_calls == [
+        call.ehlo_or_helo_if_needed(),
+        call.starttls(context=context),
+        call.login("smtp-user", PASSWORD),
+        call.send_message(outgoing),
+    ]
+    smtp.smtp.return_value.__exit__.assert_called_once_with(None, None, None)
+    assert (logging.INFO, "email.sent provider=smtp") in [
+        (record.levelno, record.message) for record in caplog.records
+    ]
+    assert MESSAGE.body not in caplog.text
+    assert PASSWORD not in caplog.text
+
+
+def test_implicit_tls_with_html_and_no_auth(
+    smtp: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PARBAKED_FROM_EMAIL", SENDER)
+    monkeypatch.setenv("PARBAKED_MAIL_FROM", "override@example.com")
+    transport = SmtpEmail(ParbakedConfig(smtp_host=HOST, smtp_port=465))
+    html = "<p>Something for HTML clients</p>"
+    transport.send(EmailMessage(MESSAGE.to, MESSAGE.subject, MESSAGE.body, html))
+
+    smtp.smtp.assert_not_called()
+    context = smtp.smtp_ssl.call_args.kwargs["context"]
+    assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+    smtp.smtp_ssl.assert_called_once_with(HOST, 465, timeout=30, context=context)
+    server = smtp.smtp_ssl.return_value.__enter__.return_value
+    server.starttls.assert_not_called()
+    server.login.assert_not_called()
+    outgoing = server.send_message.call_args.args[0]
+    assert outgoing["From"].addresses[0].addr_spec == "override@example.com"
+    assert outgoing.get_content_type() == "multipart/alternative"
+    plain_part, html_part = outgoing.iter_parts()
+    assert (plain_part.get_content_type(), plain_part.get_content()) == (
+        "text/plain",
+        f"{MESSAGE.body}\n",
+    )
+    assert (html_part.get_content_type(), html_part.get_content()) == ("text/html", f"{html}\n")
+
+
+@pytest.mark.parametrize("advertises_starttls", [True, False])
+def test_custom_port_without_credentials(smtp: MagicMock, advertises_starttls: bool) -> None:
+    server = smtp.smtp.return_value.__enter__.return_value
+    server.has_extn.return_value = advertises_starttls
+    SmtpEmail(ParbakedConfig(smtp_host=HOST, smtp_port=2525)).send(MESSAGE)
+    smtp.smtp.assert_called_once_with(HOST, 2525, timeout=30)
+    server.has_extn.assert_called_once_with("starttls")
+    assert server.starttls.called is advertises_starttls
+    server.login.assert_not_called()
+    server.send_message.assert_called_once()
+
+
+def test_does_not_send_credentials_without_tls(smtp: MagicMock) -> None:
+    server = smtp.smtp.return_value.__enter__.return_value
+    transport = SmtpEmail(ParbakedConfig(smtp_host=HOST, smtp_port=2525, smtp_pass=PASSWORD))
+    with pytest.raises(smtplib.SMTPNotSupportedError, match="requires TLS"):
+        transport.send(MESSAGE)
+    server.login.assert_not_called()
+    server.send_message.assert_not_called()
+
+
+def test_does_not_fall_back_if_starttls_fails(smtp: MagicMock) -> None:
+    server = smtp.smtp.return_value.__enter__.return_value
+    server.starttls.side_effect = smtplib.SMTPNotSupportedError("STARTTLS unavailable")
+    transport = SmtpEmail(ParbakedConfig(smtp_host=HOST))
+    with pytest.raises(smtplib.SMTPNotSupportedError):
+        transport.send(MESSAGE)
+    server.send_message.assert_not_called()
+
+
+@pytest.mark.parametrize("error_type", [smtplib.SMTPException, OSError])
+def test_send_failure_is_logged_without_sensitive_details(
+    smtp: MagicMock, caplog: pytest.LogCaptureFixture, error_type: type[OSError]
+) -> None:
+    server = smtp.smtp.return_value.__enter__.return_value
+    failure = error_type(f"{PASSWORD} {MESSAGE.body}")
+    server.send_message.side_effect = failure
+    transport = SmtpEmail(ParbakedConfig(smtp_host=HOST, smtp_pass=PASSWORD))
+    with pytest.raises(error_type) as exc:
+        transport.send(MESSAGE)
+    assert exc.value is failure
+    assert (
+        logging.WARNING,
+        f"email.send_failed provider=smtp error_type={error_type.__name__}",
+    ) in [(record.levelno, record.message) for record in caplog.records]
+    assert PASSWORD not in caplog.text
+    assert MESSAGE.body not in caplog.text
+
+
+def test_safe_send_does_not_log_smtp_replies(
+    smtp: MagicMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    server = smtp.smtp.return_value.__enter__.return_value
+    server.send_message.side_effect = smtplib.SMTPDataError(
+        554, f"{PASSWORD} {MESSAGE.body}".encode()
+    )
+    assert not safe_send(SmtpEmail(ParbakedConfig(smtp_host=HOST)), MESSAGE)
+    assert "Email send failed: SMTPDataError" in caplog.text
+    assert PASSWORD not in caplog.text
+    assert MESSAGE.body not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("resend_key", "smtp_host", "expected"),
+    [("", "", ConsoleEmail), ("", HOST, SmtpEmail), ("re_test", HOST, ResendEmail)],
+)
+def test_transport_selection(
+    tmp_path: Path,
+    smtp: MagicMock,
+    resend_key: str,
+    smtp_host: str,
+    expected: type[EmailTransport],
+) -> None:
+    config = ParbakedConfig(resend_key=resend_key, smtp_host=smtp_host)
+    options = {
+        "config": config,
+        "secrets_file": tmp_path / ".parbaked.json",
+        "database_url": f"sqlite:///{tmp_path / 'smtp.db'}",
+        "banner": False,
+    }
+    assert isinstance(Parbaked(FastAPI(), **options).email, expected)
+    assert isinstance(make_email_transport(config), expected)
+    explicit = MagicMock(spec=EmailTransport)
+    assert Parbaked(FastAPI(), email=explicit, **options).email is explicit
+    assert smtp.mock_calls == []
+
+
+def test_production_boot_and_banner(
+    tmp_path: Path,
+    smtp: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config = ParbakedConfig(
+        env="production",
+        app_url="https://app.example.com",
+        admin_email="admin@example.com",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 48,
+        smtp_host=HOST,
+        from_email=SENDER,
+        smtp_pass=PASSWORD,
+    )
+    with caplog.at_level(logging.INFO, logger="parbaked.email"):
+        runtime = Parbaked(
+            FastAPI(),
+            config=config,
+            secrets_file=tmp_path / ".parbaked.json",
+            database_url=f"sqlite:///{tmp_path / 'smtp.db'}",
+        )
+    assert isinstance(runtime.email, SmtpEmail)
+    assert caplog.messages.count(f"SMTP transport active, sending from {SENDER}") == 1
+    banner = capsys.readouterr().out
+    assert f"SMTP → {SENDER}" in banner
+    assert PASSWORD not in banner + caplog.text
+    assert smtp.mock_calls == []
+
+
+def test_email_status_smtp_and_resend_precedence() -> None:
+    settings = {"smtp_host": HOST, "from_email": SENDER, "smtp_pass": PASSWORD}
+    config = ParbakedConfig(**settings)
+    assert get_email_status(config) == EmailStatus(
+        enabled=True,
+        mode="smtp",
+        transport="SMTP",
+        sender=SENDER,
+        sandbox_sender=False,
+        key_configured=False,
+        admin_email=None,
+    )
+    assert email_status_dict(config) == {
+        "ok": True,
+        "enabled": True,
+        "mode": "smtp",
+        "transport": "SMTP",
+        "from": SENDER,
+        "sandbox_sender": False,
+        "key_configured": False,
+        "admin_email": None,
+    }
+    resend = get_email_status(ParbakedConfig(**settings, resend_key="re_test"))
+    assert resend.mode == "resend" and resend.key_configured and resend.sender == SENDER
+
+
+def test_smtp_status_on_cli_and_mcp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, smtp: MagicMock
+) -> None:
+    from parbaked.mcp.server import tool_email_setup_status, tool_status
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "Example"\n')
+    monkeypatch.setenv("PARBAKED_SMTP_HOST", HOST)
+    monkeypatch.setenv("PARBAKED_SMTP_PASS", PASSWORD)
+    monkeypatch.setenv("PARBAKED_FROM_EMAIL", SENDER)
+    runner = CliRunner()
+    human = runner.invoke(cli_app, ["email", "status"])
+    structured = runner.invoke(cli_app, ["email", "status", "--json"])
+    summary = runner.invoke(cli_app, ["status"])
+    for result in (human, structured, summary):
+        assert result.exit_code == 0, result.output
+        assert PASSWORD not in result.output
+        assert SENDER in result.output
+    assert "SMTP" in human.output
+    assert "Resend key" not in human.output
+    assert "smtp" in summary.output
+    assert (
+        json.loads(structured.stdout)
+        == tool_email_setup_status()
+        == email_status_dict(ParbakedConfig())
+    )
+    assert tool_status()["email"] == {"mode": "smtp", "from": SENDER, "admin_email": None}
+    assert smtp.mock_calls == []
