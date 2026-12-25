@@ -1133,3 +1133,42 @@ def test_backup_schema_version_requires_id_column(tmp_path: Path) -> None:
         conn.execute("INSERT INTO _parbaked_schema_version VALUES (1)")
     with pytest.raises(BackupError, match="not a parbaked database"):
         backup_schema_version(path)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX unlink-while-open semantics")
+def test_server_lock_rejects_unlinked_inode(tmp_path: Path) -> None:
+    db = tmp_path / "app.db"
+    _make_db(db, "live")
+    first = ServerLock(db)
+    assert first.acquire()
+    stale = first.path.open("a+")  # opened before release unlinks the file
+    first.release()
+    second = ServerLock(db)
+    second._fh = None
+    orig_open = Path.open
+    calls = {"n": 0}
+
+    def fake_open(self: Path, *a: object, **k: object):  # type: ignore[no-untyped-def]
+        if self == second.path and calls["n"] == 0:
+            calls["n"] += 1
+            return stale
+        return orig_open(self, *a, **k)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(Path, "open", fake_open)
+        assert second.acquire()
+    assert os.fstat(second._fh.fileno()).st_ino == os.stat(second.path).st_ino
+    assert not ServerLock(db).acquire()
+    second.release()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlink loops")
+def test_cli_symlink_loop_returns_json_error(project: Path) -> None:
+    loop = project / "loop.db"
+    loop.symlink_to(loop)
+    r = _cli(project, "backup", "--out", "loop.db", "--json")
+    assert r.returncode == 1
+    assert json.loads(r.stderr)["ok"] is False
+    r = _cli(project, "restore", "loop.db", "--yes", "--json")
+    assert r.returncode == 1
+    assert json.loads(r.stderr)["ok"] is False

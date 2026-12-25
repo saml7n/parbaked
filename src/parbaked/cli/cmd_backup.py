@@ -57,7 +57,7 @@ def backup(
             if added:
                 unprotect_manual_backup(target, backup_dir(config))
             raise
-    except (BackupError, OSError) as exc:
+    except (BackupError, OSError, RuntimeError) as exc:
         raise _fail(str(exc), as_json=as_json) from None
     if as_json:
         print(json.dumps({"ok": True, "backup": info.to_dict(), "database": str(db_path)}))
@@ -93,7 +93,7 @@ def restore(
             latest_version=LATEST_VERSION(),
             pre_restore_dir=backup_dir(config),
         )
-    except (BackupError, OSError) as exc:
+    except (BackupError, OSError, RuntimeError) as exc:
         raise _fail(str(exc), as_json=as_json) from None
     if as_json:
         print(json.dumps({"ok": True, **result}))

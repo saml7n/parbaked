@@ -422,14 +422,23 @@ class ServerLock:
         self.unavailable = False
 
     def acquire(self) -> bool:
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            fh = self.path.open("a+")
-        except OSError:
-            self.unavailable = not _exists(self.path)
-            return False
-        if not _try_lock(fh):
+        # A holder's release() unlinks the file; if we locked that old inode,
+        # reopen so every holder locks the file actually at ``self.path``.
+        for _ in range(5):
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                fh = self.path.open("a+")
+            except OSError:
+                self.unavailable = not _exists(self.path)
+                return False
+            if not _try_lock(fh):
+                fh.close()
+                return False
+            if _same_file(fh, self.path):
+                break
+            _unlock(fh)
             fh.close()
+        else:
             return False
         fh.seek(0)
         fh.truncate()
@@ -446,6 +455,15 @@ class ServerLock:
         _unlock(self._fh)
         self._fh.close()
         self._fh = None
+
+
+def _same_file(fh: IO[str], path: Path) -> bool:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    fst = os.fstat(fh.fileno())
+    return (st.st_dev, st.st_ino) == (fst.st_dev, fst.st_ino)
 
 
 def server_running(db_path: Path) -> bool:
