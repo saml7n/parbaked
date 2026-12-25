@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import tomllib
 from io import StringIO
 from pathlib import Path
 
@@ -5191,12 +5192,13 @@ def test_starter_scaffold_pyproject_includes_mcp_extra(tmp_path: Path) -> None:
     )
     assert result.exit_code == 0, result.output
     body = (tmp_path / "demoapp" / "pyproject.toml").read_text()
+    deps = tomllib.loads(body)["project"]["dependencies"]
     # #980: the ``[mcp]`` extra is still pinned exactly, but to the last
     # PyPI-published version (``_SCAFFOLD_PARBAKED_PIN``), decoupled from
     # the live ``__version__`` which isn't on PyPI under the tag-only flow.
-    assert f"parbaked[mcp]=={_SCAFFOLD_PARBAKED_PIN}" in body, body
+    assert f"parbaked[mcp]=={_SCAFFOLD_PARBAKED_PIN}" in deps, body
     if __version__ != _SCAFFOLD_PARBAKED_PIN:
-        assert f"parbaked[mcp]=={__version__}" not in body, body
+        assert f"parbaked[mcp]=={__version__}" not in deps, body
 
 
 def test_mcp_server_reports_parbaked_version() -> None:

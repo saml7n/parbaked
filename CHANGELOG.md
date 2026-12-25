@@ -7,6 +7,28 @@ release tag must add a section here — the
 [stability contract](docs/data-format-guarantees.md#versioning-policy)
 promises a CHANGELOG migration recipe for every breaking change.
 
+## [1.4.1] — 2026-12-25
+
+Stable release of the v1.4.1 hotfix cycle. The alpha entries below
+document earlier changes; the following changes landed after a11.
+
+### Security
+
+- GDPR-erased account placeholders can no longer be restored or approved (#1017).
+- Admin job dashboard pagination escapes reflected query parameters, and row-load failures return a generic error instead of exposing exception details (#1033).
+- Raised the minimum supported `python-multipart` version to `0.0.37` (#1032).
+
+### Fixed
+
+- The pending approval screen checks `/auth/me` on **Refresh status** without sending users back to sign-in when their session is still valid (#1018).
+- JWT issue times keep sub-second precision so a token minted after a password reset is not revoked just because it was issued in the same second (#1020).
+- MCP-only tools no longer suggest nonexistent CLI commands when invoked outside a project (#1023).
+
+### Tests
+
+- Added cross-platform smoke tests that install the built wheel and exercise the generated project and MCP entry point (#1016).
+- Added end-to-end tests for CLI JSON and MCP user-management envelopes, including intentional differences in what each surface discloses (#1021).
+
 ## [1.4.1a11] — 2026-12-24
 
 Eleventh alpha of the v1.4.1 hotfix cycle — the a10 authoritative FULL-SUITE
