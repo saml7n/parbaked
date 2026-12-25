@@ -105,7 +105,11 @@ from parbaked.operations.users import (
 # Bearer credential extractor. ``auto_error=False`` so we can produce
 # the parbaked-standard 401 detail string instead of FastAPI's default
 # ``Not authenticated`` with the ``WWW-Authenticate`` header dance.
-_bearer = HTTPBearer(auto_error=False)
+_bearer = HTTPBearer(
+    scheme_name="AdminBearer",
+    description="Admin session JWT (from admin_bearer or /auth/admin/login).",
+    auto_error=False,
+)
 
 
 # ---------------------------------------------------------------------------

@@ -859,8 +859,8 @@ def test_admin_api_appears_in_openapi(setup) -> None:
         "/admin/api/logout": "post",
     }
     for path, method in expected.items():
-        assert paths[path][method]["security"] == [{"HTTPBearer": []}]
-    assert schema["components"]["securitySchemes"]["HTTPBearer"]["scheme"] == "bearer"
+        assert paths[path][method]["security"] == [{"AdminBearer": []}]
+    assert schema["components"]["securitySchemes"]["AdminBearer"]["scheme"] == "bearer"
     assert not any(path.startswith("/auth/admin") for path in paths)
     operation = paths["/admin/api/users"]["get"]
     params = {param["name"]: param["schema"] for param in operation["parameters"]}
