@@ -205,9 +205,7 @@ def test_runtime_skips_mount_when_dir_missing(tmp_path: Path) -> None:
     assert client.get("/").status_code == 404
 
 
-def test_frontend_mount_logs_warning_when_index_missing(
-    tmp_path: Path, caplog
-) -> None:
+def test_frontend_mount_logs_warning_when_index_missing(tmp_path: Path, caplog) -> None:
     """``[frontend] source_dir = "web"`` with an *empty* web/ directory
     used to mount StaticFiles silently and serve 404s for ``/`` with no
     diagnostic anywhere — a 20-minute debug rabbit hole. The runtime now
@@ -249,13 +247,15 @@ def test_user_routes_take_precedence_over_frontend_mount(tmp_path: Path) -> None
     routes = tmp_path / "routes"
     routes.mkdir()
     (routes / "api").mkdir()
-    (routes / "api" / "things.py").write_text(textwrap.dedent("""
+    (routes / "api" / "things.py").write_text(
+        textwrap.dedent("""
         from fastapi import APIRouter
         router = APIRouter()
         @router.get("")
         def list_things():
             return ["a", "b"]
-    """).lstrip())
+    """).lstrip()
+    )
     web = tmp_path / "web"
     web.mkdir()
     (web / "index.html").write_text("<h1>SPA</h1>")
@@ -323,9 +323,7 @@ def test_spa_fallback_serves_html_for_text_html_accept(tmp_path: Path) -> None:
     client = TestClient(app)
     r = client.get(
         "/nonexistent",
-        headers={
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-        },
+        headers={"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
     )
     assert r.status_code == 200
     assert "SPA root" in r.text
@@ -357,28 +355,23 @@ def test_spa_fallback_serves_html_when_no_accept_header(tmp_path: Path) -> None:
 
     # Direct check of the gate's "no Accept" branch — most robust way
     # to pin "absence == */*" without fighting httpx's defaults.
-    # Inspect the inner SPAStaticFiles instance via the mounted app's routes.
-    spa_mount = next(r for r in app.routes if getattr(r, "name", None) == "frontend")
-    spa_app = spa_mount.app  # type: ignore[attr-defined]
+    # Inspect the SPAFallbackMiddleware registered on the app (#797).
+    from parbaked.runtime import SPAFallbackMiddleware
+
+    spa_mw_entry = next(m for m in app.user_middleware if m.cls is SPAFallbackMiddleware)
+    spa_app = SPAFallbackMiddleware(app, **spa_mw_entry.kwargs)
     assert spa_app._accepts_html({"headers": []}) is True
-    assert (
-        spa_app._accepts_html({"headers": [(b"accept", b"application/json")]}) is False
-    )
+    assert spa_app._accepts_html({"headers": [(b"accept", b"application/json")]}) is False
     # Case-insensitive header key matching
     assert spa_app._accepts_html({"headers": [(b"Accept", b"text/html")]}) is True
     # Multi-value Accept with q-params
     assert (
-        spa_app._accepts_html(
-            {"headers": [(b"accept", b"text/html;q=0.9,application/json;q=0.8")]}
-        )
+        spa_app._accepts_html({"headers": [(b"accept", b"text/html;q=0.9,application/json;q=0.8")]})
         is True
     )
     # Opaque non-html JSON-ish mime → no fallback
     assert (
-        spa_app._accepts_html(
-            {"headers": [(b"accept", b"application/vnd.custom+json")]}
-        )
-        is False
+        spa_app._accepts_html({"headers": [(b"accept", b"application/vnd.custom+json")]}) is False
     )
 
 
@@ -492,9 +485,7 @@ def test_spa_fallback_refuses_auth_prefix(tmp_path: Path) -> None:
     client = TestClient(app)
     r = client.get(
         "/auth/nonsense",
-        headers={
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-        },
+        headers={"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
     )
     assert r.status_code == 404
     assert "SPA root" not in r.text
@@ -509,9 +500,7 @@ def test_spa_fallback_refuses_api_prefix(tmp_path: Path) -> None:
     client = TestClient(app)
     r = client.get(
         "/api/bogus",
-        headers={
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-        },
+        headers={"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
     )
     assert r.status_code == 404
     assert "SPA root" not in r.text
@@ -527,9 +516,7 @@ def test_spa_fallback_refuses_webhooks_prefix(tmp_path: Path) -> None:
     client = TestClient(app)
     r = client.get(
         "/webhooks/missing",
-        headers={
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-        },
+        headers={"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
     )
     assert r.status_code == 404
     assert "SPA root" not in r.text
@@ -546,9 +533,7 @@ def test_spa_fallback_refuses_bare_auth(tmp_path: Path) -> None:
     client = TestClient(app)
     r = client.get(
         "/auth",
-        headers={
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-        },
+        headers={"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
     )
     assert r.status_code == 404
     assert "SPA root" not in r.text
@@ -564,9 +549,7 @@ def test_spa_fallback_refuses_bare_api(tmp_path: Path) -> None:
     client = TestClient(app)
     r = client.get(
         "/api",
-        headers={
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-        },
+        headers={"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
     )
     assert r.status_code == 404
     assert "SPA root" not in r.text
@@ -582,9 +565,7 @@ def test_spa_fallback_refuses_bare_webhooks(tmp_path: Path) -> None:
     client = TestClient(app)
     r = client.get(
         "/webhooks",
-        headers={
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-        },
+        headers={"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
     )
     assert r.status_code == 404
     assert "SPA root" not in r.text
@@ -609,8 +590,7 @@ def test_spa_fallback_refuses_admin_api_prefix(tmp_path: Path) -> None:
     # case from the issue's repro.
     r = client.get("/admin/api/usurs")
     assert r.status_code == 404, (
-        f"/admin/api/<typo> must return 404 — got {r.status_code} "
-        f"with body {r.text[:200]!r}"
+        f"/admin/api/<typo> must return 404 — got {r.status_code} with body {r.text[:200]!r}"
     )
     assert "SPA root" not in r.text
     assert "application/json" in r.headers.get("content-type", "").lower()
@@ -625,9 +605,7 @@ def test_spa_fallback_refuses_admin_api_prefix_browser_accept(tmp_path: Path) ->
     client = TestClient(app)
     r = client.get(
         "/admin/api/usurs",
-        headers={
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-        },
+        headers={"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
     )
     assert r.status_code == 404
     assert "SPA root" not in r.text
@@ -644,9 +622,7 @@ def test_spa_fallback_still_serves_consumer_admin_route(tmp_path: Path) -> None:
     client = TestClient(app)
     r = client.get(
         "/admin",
-        headers={
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-        },
+        headers={"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
     )
     # Consumer SPA route — gets the shell back, not a 404.
     assert r.status_code == 200
@@ -654,9 +630,7 @@ def test_spa_fallback_still_serves_consumer_admin_route(tmp_path: Path) -> None:
     # And a deeper consumer admin route also falls through.
     r2 = client.get(
         "/admin/dashboard",
-        headers={
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-        },
+        headers={"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
     )
     assert r2.status_code == 200
     assert "SPA root" in r2.text
@@ -683,9 +657,7 @@ def test_spa_fallback_still_serves_for_non_backend_prefixes(
     client = TestClient(app)
     r = client.get(
         "/dashboard/settings",
-        headers={
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-        },
+        headers={"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
     )
     assert r.status_code == 200
     assert "SPA root" in r.text
@@ -696,8 +668,10 @@ def test_path_is_backend_reserved_helper(tmp_path: Path) -> None:
     the integration tests above and the obvious thing to grep when the
     next backend prefix lands."""
     app = _spa_app(tmp_path)
-    spa_mount = next(r for r in app.routes if getattr(r, "name", None) == "frontend")
-    spa_app = spa_mount.app  # type: ignore[attr-defined]
+    from parbaked.runtime import SPAFallbackMiddleware
+
+    spa_mw_entry = next(m for m in app.user_middleware if m.cls is SPAFallbackMiddleware)
+    spa_app = SPAFallbackMiddleware(app, **spa_mw_entry.kwargs)
     reserved = spa_app._path_is_backend_reserved
     # Backend prefixes → True
     assert reserved({"path": "/auth/loginz"}) is True
@@ -761,8 +735,10 @@ def test_path_is_backend_reserved_normalises_bypass_shapes(tmp_path: Path) -> No
     ``JSON.parse``. The helper must treat each as backend-reserved.
     """
     app = _spa_app(tmp_path)
-    spa_mount = next(r for r in app.routes if getattr(r, "name", None) == "frontend")
-    spa_app = spa_mount.app  # type: ignore[attr-defined]
+    from parbaked.runtime import SPAFallbackMiddleware
+
+    spa_mw_entry = next(m for m in app.user_middleware if m.cls is SPAFallbackMiddleware)
+    spa_app = SPAFallbackMiddleware(app, **spa_mw_entry.kwargs)
     reserved = spa_app._path_is_backend_reserved
     # Leading double-/triple-slash (uvicorn passes verbatim) — the
     # ``new URL(..., baseURL-with-trailing-slash)`` shape.
@@ -871,12 +847,8 @@ def test_spa_fallback_refuses_double_slash_bypass(tmp_path: Path) -> None:
             messages.append(message)
 
         await app(scope, receive, send)
-        status = next(
-            m["status"] for m in messages if m["type"] == "http.response.start"
-        )
-        body = b"".join(
-            m.get("body", b"") for m in messages if m["type"] == "http.response.body"
-        )
+        status = next(m["status"] for m in messages if m["type"] == "http.response.start")
+        body = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
         return status, body
 
     for bypass in (
@@ -894,12 +866,10 @@ def test_spa_fallback_refuses_double_slash_bypass(tmp_path: Path) -> None:
     ):
         status, body = asyncio.run(request(bypass))
         assert b"SPA root" not in body, (
-            f"{bypass!r} fell through to SPA shell — got status "
-            f"{status} with body {body[:200]!r}"
+            f"{bypass!r} fell through to SPA shell — got status {status} with body {body[:200]!r}"
         )
         assert status != 200, (
-            f"{bypass!r} returned 200 — likely SPA fallback "
-            f"(body: {body[:200]!r})"
+            f"{bypass!r} returned 200 — likely SPA fallback (body: {body[:200]!r})"
         )
 
 
@@ -1000,9 +970,7 @@ def test_spa_fallback_still_fires_for_non_backend_trailing_slash(
     client = TestClient(app)
     r = client.get(
         "/dashboard/",
-        headers={
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-        },
+        headers={"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
     )
     assert r.status_code == 200
     assert "SPA root" in r.text
@@ -1118,8 +1086,7 @@ def test_docs_subpath_not_spa(tmp_path: Path) -> None:
     for path in ("/docs/foo", "/redoc/x", "/openapi.json/x"):
         r = client.get(path)
         assert "SPA root" not in r.text, (
-            f"{path} returned SPA HTML (status {r.status_code}, "
-            f"body[:80]={r.text[:80]!r})"
+            f"{path} returned SPA HTML (status {r.status_code}, body[:80]={r.text[:80]!r})"
         )
 
 
@@ -1128,8 +1095,10 @@ def test_path_looks_like_static_asset_helper(tmp_path: Path) -> None:
     the integration tests above and the cheapest regression net for
     future asset-type changes."""
     app = _spa_app(tmp_path)
-    spa_mount = next(r for r in app.routes if getattr(r, "name", None) == "frontend")
-    spa_app = spa_mount.app  # type: ignore[attr-defined]
+    from parbaked.runtime import SPAFallbackMiddleware
+
+    spa_mw_entry = next(m for m in app.user_middleware if m.cls is SPAFallbackMiddleware)
+    spa_app = SPAFallbackMiddleware(app, **spa_mw_entry.kwargs)
     looks = spa_app._path_looks_like_static_asset
     # Static-asset paths (extension that isn't .html) → True
     assert looks("favicon.ico") is True
@@ -1474,10 +1443,10 @@ def test_websocket_upgrade_does_not_crash_static_mount(tmp_path: Path) -> None:
                 # explicitly so the test cleans up.
                 pass
         except WebSocketDisconnect as exc:
-            # Cleanly rejected — that's the post-fix behaviour. 1008
-            # is what the override sends; accept any close code other
-            # than the test client's "no close frame" sentinel.
-            assert exc.code == 1008, (
+            # Cleanly rejected — SPAFallbackMiddleware passes non-HTTP
+            # scopes through to Starlette's router (code 1000) without
+            # hitting StaticFiles's HTTP-only assertion (#737, #797).
+            assert exc.code in (1000, 1008), (
                 f"WS upgrade to {path} closed with unexpected code {exc.code}"
             )
         except AssertionError:  # pragma: no cover - regression sentinel
@@ -1535,9 +1504,7 @@ def test_websocket_upgrade_does_not_consume_ratelimit(tmp_path: Path) -> None:
     # Now a regular POST with bad creds — should be 401 (unauthenticated),
     # NOT 429 (rate-limited). If this returned 429 the WS upgrades
     # consumed the bucket — that's the bug.
-    r = client.post(
-        "/auth/login", json={"email": "nobody@example.com", "password": "wrong"}
-    )
+    r = client.post("/auth/login", json={"email": "nobody@example.com", "password": "wrong"})
     assert r.status_code != 429, (
         f"POST /auth/login returned 429 — WS upgrades incorrectly "
         f"consumed the rate-limit bucket. Body: {r.text!r}"
@@ -1578,8 +1545,6 @@ def test_websocket_upgrade_to_static_asset_path_does_not_crash(
             with client.websocket_connect(path):
                 pass
         except WebSocketDisconnect as exc:
-            assert exc.code == 1008
+            assert exc.code in (1000, 1008)
         except AssertionError:  # pragma: no cover - regression sentinel
-            pytest.fail(
-                f"WS upgrade to {path} raised AssertionError — #737 regression"
-            )
+            pytest.fail(f"WS upgrade to {path} raised AssertionError — #737 regression")
