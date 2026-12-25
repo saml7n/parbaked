@@ -828,3 +828,74 @@ def test_symlink_and_target_share_server_lock(tmp_path: Path) -> None:
             restore_backup(backup, link, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path)
     finally:
         lock.release()
+
+
+def test_list_backups_skips_live_databases(tmp_path: Path) -> None:
+    (tmp_path / "parbaked-2026-01-01.db").write_bytes(b"old")
+    (tmp_path / "app.db").write_bytes(b"live")
+    (tmp_path / "app.db-wal").write_bytes(b"wal")
+    (tmp_path / "other.db").write_bytes(b"served")
+    (tmp_path / "other.db.server.lock").write_text("1\n")
+    assert [b.name for b in list_backups(tmp_path)] == ["parbaked-2026-01-01.db"]
+
+
+def test_list_backups_tolerates_file_pruned_mid_listing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import parbaked.backup as backup_mod
+
+    (tmp_path / "parbaked-2026-01-01.db").write_bytes(b"a")
+    (tmp_path / "parbaked-2026-01-02.db").write_bytes(b"b")
+    real = backup_mod._info
+
+    def vanishing(path: Path):
+        if path.name == "parbaked-2026-01-01.db":
+            path.unlink()
+        return real(path)
+
+    monkeypatch.setattr(backup_mod, "_info", vanishing)
+    assert [b.name for b in list_backups(tmp_path)] == ["parbaked-2026-01-02.db"]
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="POSIX perms, non-root")
+def test_restore_refuses_when_held_lock_is_unreadable(tmp_path: Path) -> None:
+    db = _make_db(tmp_path / "app.db", "before")
+    backup = _make_db(tmp_path / "backup.db", "b")
+    lock = ServerLock(db)
+    assert lock.acquire()
+    lock.path.chmod(0o000)
+    try:
+        with pytest.raises(BackupError, match="server is running"):
+            restore_backup(backup, db, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path)
+    finally:
+        lock.path.chmod(0o600)
+        lock.release()
+    assert _marker(db) == "before"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_orphan_move_across_filesystems_is_private(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import parbaked.backup as backup_mod
+
+    db = tmp_path / "app.db"
+    (tmp_path / "app.db-wal").write_bytes(b"orphan wal")
+    backup = _make_db(tmp_path / "backup.db", "from-backup")
+    real_replace = os.replace
+
+    def cross_device(src, dst):
+        if Path(src).name == "app.db-wal":
+            raise OSError(18, "Invalid cross-device link")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(backup_mod.os, "replace", cross_device)
+    old = os.umask(0o022)
+    try:
+        restore_backup(backup, db, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path / "bk")
+    finally:
+        os.umask(old)
+    (kept,) = (tmp_path / "bk").glob("orphaned-*.db-wal")
+    assert kept.read_bytes() == b"orphan wal"
+    assert kept.stat().st_mode & 0o777 == 0o600
+    assert not (tmp_path / "app.db-wal").exists()

@@ -134,15 +134,24 @@ def _info(path: Path) -> BackupInfo:
     )
 
 
+def _looks_live(path: Path) -> bool:
+    """A DB a server has open (lock file) or with uncheckpointed sidecars."""
+    return any(path.with_name(path.name + s).exists() for s in (LOCK_SUFFIX, "-wal", "-journal"))
+
+
 def list_backups(directory: Path) -> list[BackupInfo]:
     """Return ``*.db`` files in ``directory``, newest first."""
     if not directory.is_dir():
         return []
-    items = [
-        _info(p)
-        for p in directory.iterdir()
-        if p.is_file() and p.suffix == ".db" and not p.name.startswith(".")
-    ]
+    items = []
+    for p in directory.iterdir():
+        if p.suffix != ".db" or p.name.startswith(".") or _looks_live(p):
+            continue
+        try:
+            if p.is_file():
+                items.append(_info(p))
+        except FileNotFoundError:  # pruned by retention mid-listing
+            continue
     return sorted(items, key=lambda i: (i.modified_at, i.name), reverse=True)
 
 
@@ -285,7 +294,8 @@ class ServerLock:
     def __init__(self, db_path: Path) -> None:
         self.path = lock_path(db_path)
         self._fh: IO[str] | None = None
-        #: True when the lock file itself can't be created (e.g. read-only dir).
+        #: True when no lock file exists and none can be created (e.g. a
+        #: read-only dir), so no server can be holding one either.
         self.unavailable = False
 
     def acquire(self) -> bool:
@@ -293,7 +303,7 @@ class ServerLock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fh = self.path.open("a+")
         except OSError:
-            self.unavailable = True
+            self.unavailable = not self.path.exists()
             return False
         if not _try_lock(fh):
             fh.close()
@@ -340,6 +350,14 @@ def _private_copy(src: Path, dst: Path) -> None:
     fd = os.open(dst, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     with os.fdopen(fd, "wb") as out, src.open("rb") as inp:
         shutil.copyfileobj(inp, out)
+
+
+def _move_private(src: Path, dst: Path) -> None:
+    try:
+        os.replace(src, dst)
+    except OSError:  # different filesystem: copy as 0600, then drop the source
+        _private_copy(src, dst)
+        src.unlink()
 
 
 def _raw_copy(db_path: Path, out_path: Path) -> None:
@@ -460,7 +478,7 @@ def _restore_snapshot(
             side = db_path.with_name(db_path.name + suffix)
             if side.exists():
                 pre_restore_dir.mkdir(parents=True, exist_ok=True)
-                shutil.move(side, orphans.with_name(orphans.name + suffix))
+                _move_private(side, orphans.with_name(orphans.name + suffix))
         # Move the snapshot into place (no second copy).
         os.replace(snapshot, db_path)
         return _restore_result(backup_path, db_path, version, None)
