@@ -44,6 +44,8 @@ just without the framework's thread-unsafety.
 from __future__ import annotations
 
 import errno
+import os
+import socket
 from pathlib import Path
 from unittest.mock import patch
 
@@ -51,6 +53,7 @@ import pytest
 from typer.testing import CliRunner
 
 from parbaked.cli.main import app
+from parbaked.cli.ops import _port_bindable
 
 # ---------- helpers (mirror test_cli_dev.py / test_cli_ops.py shape) ----------
 
@@ -117,6 +120,9 @@ class _FakeSocketFree:
     def connect_ex(self, _addr) -> int:
         return 1  # non-zero = port free
 
+    def setsockopt(self, *_args) -> None:
+        pass
+
     def bind(self, _addr) -> None:
         return None  # succeed — port is bindable
 
@@ -145,6 +151,9 @@ class _FakeSocketBindFails:
     def connect_ex(self, _addr) -> int:
         return 1  # non-zero = port free (race winner hasn't bound yet)
 
+    def setsockopt(self, *_args) -> None:
+        pass
+
     def bind(self, _addr) -> None:
         raise OSError(errno.EADDRINUSE, "Address already in use")
 
@@ -171,6 +180,9 @@ class _FakeSocketAlreadyListening:
 
     def connect_ex(self, _addr) -> int:
         return 0  # zero = listener present
+
+    def setsockopt(self, *_args) -> None:
+        pass
 
     def bind(self, _addr) -> None:
         raise OSError(errno.EADDRINUSE, "Address already in use")
@@ -730,3 +742,33 @@ def test_dev_friendly_envelope_includes_kill_hint_when_lsof_finds_pid(
     assert "Port 8765 is already in use by Python (pid 9999)" in result.output
     assert "kill 9999" in result.output
     assert "--port 8766" in result.output
+
+
+# ---------- TIME_WAIT ----------
+
+
+@pytest.mark.skipif(os.name != "posix", reason="SO_REUSEADDR is POSIX-only here")
+def test_port_bindable_accepts_time_wait_port(hermetic_parbaked_env: None) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+        with socket.create_connection(("127.0.0.1", port)) as client:
+            conn, _ = server.accept()
+            # Closing the server side first leaves the port in TIME_WAIT.
+            conn.close()
+            assert client.recv(1) == b""
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as plain:
+        with pytest.raises(OSError) as excinfo:
+            plain.bind(("127.0.0.1", port))
+        assert excinfo.value.errno == errno.EADDRINUSE
+    assert _port_bindable("127.0.0.1", port) is True
+
+
+def test_port_bindable_rejects_active_listener(hermetic_parbaked_env: None) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        assert _port_bindable("127.0.0.1", server.getsockname()[1]) is False

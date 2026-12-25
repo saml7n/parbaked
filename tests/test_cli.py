@@ -3019,6 +3019,9 @@ def test_dev_writes_and_removes_dev_port_file(tmp_path: Path, monkeypatch) -> No
         def connect_ex(self, _addr) -> int:
             return 1
 
+        def setsockopt(self, *_args) -> None:
+            pass
+
         def bind(self, _addr) -> None:
             # #876 bind-tightening pre-flight: `_port_bindable` does a real
             # bind to close the concurrent-dev race window. The "free" stub

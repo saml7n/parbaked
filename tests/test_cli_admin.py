@@ -20,7 +20,10 @@ human operator would.
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
+import sys
 from io import StringIO
 from pathlib import Path
 
@@ -304,3 +307,34 @@ def test_admin_migrate_json_integrity_error_returns_envelope(
     assert payload["ok"] is False
     assert "[SQL:" not in payload["error"]
     assert "sqlite3.IntegrityError" not in payload["error"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_reset_password_creates_custom_secrets_file_0600(
+    project_dir: Path, monkeypatch, hermetic_parbaked_env: None
+) -> None:
+    target = project_dir / "custom-secrets.json"
+    # Disable chmod so only the creation mode can satisfy the assertion.
+    monkeypatch.setattr(os, "chmod", lambda *_a, **_kw: None)
+    previous_umask = os.umask(0o022)
+    try:
+        result = runner.invoke(cli_app, ["admin", "reset-password", "--secrets-file", str(target)])
+    finally:
+        os.umask(previous_umask)
+    assert result.exit_code == 0, result.output
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_reset_password_tightens_existing_secrets_file(
+    project_dir: Path, hermetic_parbaked_env: None
+) -> None:
+    target = project_dir / "custom-secrets.json"
+    target.write_text(json.dumps({"jwt_secret": "keep", "padding": "x" * 200}))
+    target.chmod(0o644)
+    result = runner.invoke(cli_app, ["admin", "reset-password", "--secrets-file", str(target)])
+    assert result.exit_code == 0, result.output
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    data = json.loads(target.read_text())
+    assert data["jwt_secret"] == "keep"
+    assert data["admin_password"]

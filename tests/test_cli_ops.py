@@ -404,6 +404,9 @@ def _fake_socket(connect_ex_returns: int) -> type:
         def connect_ex(self, _addr) -> int:
             return connect_ex_returns
 
+        def setsockopt(self, *_args) -> None:
+            pass
+
         def bind(self, _addr) -> None:
             if connect_ex_returns == 0:
                 # Listener present in the connect probe → bind must

@@ -94,6 +94,9 @@ class _FakeSocketFree:
         # Non-zero = port free (matches the _port_in_use semantics).
         return 1
 
+    def setsockopt(self, *_args) -> None:
+        pass
+
     def bind(self, _addr) -> None:
         # #876 bind-tightening: ``_port_bindable`` does a real ``bind()``
         # to close the concurrent-dev race window. The "free" stub must
