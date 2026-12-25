@@ -456,6 +456,11 @@ def build_admin_api_router(
             via="api",
             ip=client_ip(request, config),
         )
+        if outcome is ApproveOutcome.erased:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot approve an erased account",
+            )
         changed = outcome is ApproveOutcome.approved
         return {
             "ok": True,
