@@ -343,7 +343,12 @@ def _check_secrets(config: ParbakedConfig, project_root: Path) -> DoctorCheck:
     secrets_file = project_root / ".parbaked.json"
     if secrets_file.exists():
         if is_prod:
-            if not jwt_secret or not approval_secret:
+            missing_env_secret = (
+                not os.environ.get("PARBAKED_JWT_SECRET")
+                or not os.environ.get("PARBAKED_APPROVAL_TOKEN_SECRET")
+                or (not config.admin_email and not os.environ.get("PARBAKED_ADMIN_PASSWORD"))
+            )
+            if missing_env_secret:
                 fails.append(".parbaked.json must not be used in prod (use env vars)")
             else:
                 warns.append(
@@ -482,7 +487,7 @@ def _check_fly_readiness(project_root: Path) -> DoctorCheck:
     ).exists()
     fly_app_name: str | None = None
     if deploy_json.exists():
-        with contextlib.suppress(OSError, json.JSONDecodeError):
+        with contextlib.suppress(OSError, ValueError):
             data = json.loads(deploy_json.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 raw = data.get("fly_app_name")
