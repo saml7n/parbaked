@@ -11,6 +11,7 @@ wrapper.
 from __future__ import annotations
 
 import json
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -76,15 +77,16 @@ def test_scaffold_project_pins_resolvable_pypi_version(
     pyproject = (target / "pyproject.toml").read_text()
     assert "{{PARBAKED_DEP}}" not in pyproject
     assert "{{PARBAKED_VERSION}}" not in pyproject
+    deps = tomllib.loads(pyproject)["project"]["dependencies"]
     # The dependency pin is the resolvable PyPI version…
-    assert f"parbaked[mcp]=={_SCAFFOLD_PARBAKED_PIN}" in pyproject
+    assert f"parbaked[mcp]=={_SCAFFOLD_PARBAKED_PIN}" in deps
     # …and the constant is hard-pinned to the last PyPI release (a5), so a
     # bare regression to ``__version__`` (a6/a7/…) is caught here.
     assert _SCAFFOLD_PARBAKED_PIN == "1.4.1a5"
     # Decoupling guard: while the tag-only flow holds, the live dev
     # version must NOT be what gets pinned into the consumer project.
     if __version__ != _SCAFFOLD_PARBAKED_PIN:
-        assert f"parbaked[mcp]=={__version__}" not in pyproject
+        assert f"parbaked[mcp]=={__version__}" not in deps
 
 
 def test_scaffold_project_skips_byte_compiled_artifacts(

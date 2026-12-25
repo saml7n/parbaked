@@ -224,14 +224,15 @@ def test_new_pyproject_pins_parbaked_to_cli_version(tmp_path: Path) -> None:
     result = runner.invoke(cli_app, ["new", "myapp", "--parent", str(tmp_path), "--no-install"])
     assert result.exit_code == 0, result.output
     body = (tmp_path / "myapp" / "pyproject.toml").read_text()
+    deps = tomllib.loads(body)["project"]["dependencies"]
     # #187: starter pins ``parbaked[mcp]`` so ``parbaked mcp`` works
     # out-of-the-box in a freshly scaffolded project (batteries-included).
     # #980: pinned to the resolvable PyPI version, decoupled from __version__.
-    assert f"parbaked[mcp]=={_SCAFFOLD_PARBAKED_PIN}" in body, body
+    assert f"parbaked[mcp]=={_SCAFFOLD_PARBAKED_PIN}" in deps, body
     # Decoupling guard: the live dev version must NOT leak into the pin
     # while the tag-only flow holds (it isn't on PyPI).
     if __version__ != _SCAFFOLD_PARBAKED_PIN:
-        assert f"parbaked[mcp]=={__version__}" not in body, body
+        assert f"parbaked[mcp]=={__version__}" not in deps, body
     # The pre-v1.0 deps that have been removed
     for stale in ("uvicorn", "jinja2"):
         assert stale not in body.lower(), (
