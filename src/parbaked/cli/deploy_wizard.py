@@ -709,6 +709,10 @@ def run_wizard(
     account.
     """
     info("Setting up your first fly.io deploy…")
+    info(
+        "parbaked deploy uses fly.io; minimal apps run ~$3-5/mo "
+        "(est. before allowances). See https://fly.io/docs/about/pricing/"
+    )
     info("")
     _step_install_flyctl()
     _step_login()

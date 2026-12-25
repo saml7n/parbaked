@@ -691,6 +691,8 @@ Generates `Dockerfile` + `fly.toml` from `parbaked.toml` into `.parbaked/build/`
 
 The generated `fly.toml` ships with cost-protection defaults and the `[[mounts]]` stanza for `parbaked_data` → `/data`. SQLite lives on the volume and survives machine restarts.
 
+**Cost to run:** Fly.io uses pay-as-you-go resource pricing with a [Free Plan](https://fly.io/docs/about/free-plan/) allowance for personal orgs ($1 for 7 days without a card, or $5/month after adding a card; 10 GB/month of volume snapshots free). A minimal parbaked app (1 `shared-cpu-1x` machine, 1GB volume, ~5GB egress) runs roughly $3–5/month (estimate before allowances). See the README's **What does it cost to run?** section and [Fly.io Resource Pricing](https://fly.io/docs/about/pricing/).
+
 ## Off-boarding: `parbaked eject`
 
 When you outgrow parbaked, run `parbaked eject`. You get a `parbaked-export/` directory:
