@@ -56,7 +56,11 @@ _BACKEND_PATHS = (
 _ERASED_HASH = "!deleted!"
 _logger = logging.getLogger(__name__)
 _bearer = HTTPBearer(auto_error=False)
-_api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+_api_key_header = APIKeyHeader(
+    name="X-API-Key",
+    scheme_name="ParbakedApiKey",
+    auto_error=False,
+)
 _API_KEY_PREFIX = "pbk_"
 _limiter = Limiter(key_func=get_remote_address, key_style="endpoint")
 ratelimit = _limiter.limit
@@ -267,10 +271,14 @@ def _resolve_user(
             api_key.last_used_at is None
             or (now - _as_utc(api_key.last_used_at)).total_seconds() >= 60
         ):
-            api_key.last_used_at = max(now, _as_utc(api_key.created_at))
-            session.add(api_key)
+            stamped = max(now, _as_utc(api_key.created_at))
+            session.exec(
+                update(ApiKey).where(ApiKey.key_hash == digest).values(last_used_at=stamped)
+            )
             session.commit()
-            session.refresh(user)
+            user = _find_user_by_id(session, api_key.user_id)
+            if user is None:
+                raise _unauthenticated()
         return user
 
     claims = _decode(request, credential, _USER_AUDIENCE)

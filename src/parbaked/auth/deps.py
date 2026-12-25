@@ -33,7 +33,11 @@ from parbaked.operations.api_keys import (
 )
 
 _bearer = HTTPBearer(auto_error=False)
-_api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+_api_key_header = APIKeyHeader(
+    name="X-API-Key",
+    scheme_name="ParbakedApiKey",
+    auto_error=False,
+)
 
 
 def resolve_authenticated_user(

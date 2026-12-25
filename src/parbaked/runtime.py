@@ -64,7 +64,11 @@ logger = logging.getLogger("parbaked.runtime")
 
 _active: Parbaked | None = None
 _bearer = HTTPBearer(auto_error=False)
-_api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+_api_key_header = APIKeyHeader(
+    name="X-API-Key",
+    scheme_name="ParbakedApiKey",
+    auto_error=False,
+)
 
 
 #: Deprecation message emitted from :func:`_get_active` (#793 Lift 6).
