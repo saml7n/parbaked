@@ -73,6 +73,14 @@ class ApproveOutcome(enum.StrEnum):
     already_active = "already_active"
     """No-op — user was already active. No side-effects fired (#336)."""
 
+    erased = "erased"
+    """Blocked — user is an erased GDPR placeholder. No side-effects fired."""
+
+
+def is_erased_user(user: User) -> bool:
+    """Return True if *user* is a GDPR-erased placeholder row."""
+    return user.password_hash == "!deleted!"
+
 
 def approve_user(
     user: User,
@@ -108,6 +116,9 @@ def approve_user(
     # :mod:`parbaked.auth.service` finishes loading — service.py's bottom
     # of file re-exports the moved functions defined here (#427 shim).
     from parbaked.auth.service import safe_send
+
+    if is_erased_user(user):
+        return ApproveOutcome.erased
 
     if user.status == UserStatus.active:
         # No-op. Side-effects intentionally skipped — see docstring.
