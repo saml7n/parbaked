@@ -844,6 +844,7 @@ The canonical list of MCP tools the `parbaked mcp` server registers. Names here 
 | `add_model` | Append a SQLModel table to `models.py` |
 | `dev` | Start the local dev server in the background; returns the URL |
 | `status` | Single-screen project state — app config, email mode, deploy status, migration version, secret names (never values) |
+| `doctor` | Preflight health check — SQLite integrity, model-vs-DB schema drift, disk headroom, secrets, pending migrations, email config, and Fly readiness |
 | `users_list` | Every parbaked user as structured JSON |
 | `users_show` | Look up a single user by email |
 | `users_approve` | Approve a pending user by email |

@@ -127,6 +127,7 @@ from parbaked.cli.cmd_deploy_status import (  # noqa: E402
     deploy_app,
     deploy_status,  # noqa: F401 — back-compat re-export
 )
+from parbaked.cli.cmd_doctor import doctor  # noqa: E402
 from parbaked.cli.cmd_eject import eject_cmd  # noqa: E402
 from parbaked.cli.cmd_init import init  # noqa: E402
 from parbaked.cli.cmd_mcp import mcp  # noqa: E402
@@ -269,6 +270,7 @@ app.command(name="eject", help="Export parbaked data + deploy files (off-board).
     eject_cmd
 )
 app.command()(status)
+app.command()(doctor)
 
 # Subcommand groups: scoped by domain, ordered after the top-level
 # verbs so users see the journey commands first.
