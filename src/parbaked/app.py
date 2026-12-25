@@ -20,6 +20,7 @@ import logging
 import os
 import secrets as _secrets
 import sys
+import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -87,7 +88,22 @@ def _install_sqlite_fk_pragma(engine: Engine) -> None:
             cursor.close()
 
 
-def _validate_frontend_mount_containment(config: ParbakedConfig) -> None:
+def _resolve_relative_sqlite_url(url: str, project_root: Path) -> str:
+    """Resolve a relative ``sqlite:///`` file URL against ``project_root`` (#801)."""
+    if not url.startswith("sqlite:///") or url.startswith("sqlite:////"):
+        return url
+    rest = url[len("sqlite:///") :]
+    path_part, sep, query = rest.partition("?")
+    if not path_part or path_part == ":memory:" or Path(path_part).is_absolute():
+        return url
+    resolved = (project_root / path_part).resolve()
+    return f"sqlite:///{resolved}{sep}{query}"
+
+
+def _validate_frontend_mount_containment(
+    config: ParbakedConfig,
+    project_root: Path | None = None,
+) -> None:
     """Reject ``[frontend]`` configurations whose served path escapes — or
     *is* — the project root (#528).
 
@@ -142,11 +158,11 @@ def _validate_frontend_mount_containment(config: ParbakedConfig) -> None:
     """
     if config.frontend is None or not config.frontend.source_dir:
         return
-    project_root = Path.cwd().resolve()
+    resolved_root = project_root.resolve() if project_root is not None else Path.cwd().resolve()
     # ``project_root / abs_path`` returns ``abs_path`` (pathlib semantics
     # for absolute right-hand operands). ``project_root / "."`` resolves
     # to the project root itself. ``project_root / ".."`` escapes.
-    source_resolved = (project_root / config.frontend.source_dir).resolve()
+    source_resolved = (resolved_root / config.frontend.source_dir).resolve()
     # Match the per-mount path the runtime would actually serve, not
     # just ``source_dir`` — a ``dist_subpath = ".."`` slip is the more
     # camouflaged variant (#528 repro 2) and we want the same loud stop
@@ -154,9 +170,7 @@ def _validate_frontend_mount_containment(config: ParbakedConfig) -> None:
     # ignored at mount time, so we ignore it here too: matching the
     # runtime's effective-path logic keeps the guard predictable.
     if config.frontend.build_command:
-        effective_resolved = (
-            source_resolved / config.frontend.dist_subpath
-        ).resolve()
+        effective_resolved = (source_resolved / config.frontend.dist_subpath).resolve()
     else:
         effective_resolved = source_resolved
 
@@ -165,24 +179,24 @@ def _validate_frontend_mount_containment(config: ParbakedConfig) -> None:
             f"parbaked refuses to mount [frontend] {field} = {raw!r} "
             f"(resolves to {resolved}): {reason}. The static mount serves "
             f"the resolved directory at ``/`` — a path that escapes (or "
-            f"equals) the project root {project_root} would expose "
+            f"equals) the project root {resolved_root} would expose "
             f".parbaked.json (JWT secret), .env, parbaked.db, and every "
             f"source file to anyone who can reach the dev server.\n\n"
             f"Set {field} to a subdirectory strictly inside the project "
-            f"root (e.g. ``source_dir = \"web\"``, the documented "
+            f'root (e.g. ``source_dir = "web"``, the documented '
             f"default), or remove the [frontend] block if you don't want "
             f"a frontend mounted. Same containment ``parbaked deploy`` "
             f"already enforces at build time (#121)."
         )
 
-    if not source_resolved.is_relative_to(project_root):
+    if not source_resolved.is_relative_to(resolved_root):
         _reject(
             "source_dir",
             config.frontend.source_dir,
             source_resolved,
             "path is outside the project root (containment violation)",
         )
-    if source_resolved == project_root:
+    if source_resolved == resolved_root:
         # ``source_dir = "."`` — the literal project root. Serving it
         # leaks ``.parbaked.json`` etc. wholesale.
         _reject(
@@ -191,23 +205,21 @@ def _validate_frontend_mount_containment(config: ParbakedConfig) -> None:
             source_resolved,
             "path equals the project root (containment violation)",
         )
-    if not effective_resolved.is_relative_to(project_root):
+    if not effective_resolved.is_relative_to(resolved_root):
         _reject(
             "dist_subpath",
             config.frontend.dist_subpath,
             effective_resolved,
-            "combined source_dir/dist_subpath escapes the project root "
-            "(containment violation)",
+            "combined source_dir/dist_subpath escapes the project root (containment violation)",
         )
-    if effective_resolved == project_root:
+    if effective_resolved == resolved_root:
         # ``source_dir = "web"`` + ``dist_subpath = ".."`` resolves
         # back up to the project root — repro 2 in #528. Same leak.
         _reject(
             "dist_subpath",
             config.frontend.dist_subpath,
             effective_resolved,
-            "combined source_dir/dist_subpath resolves to the project "
-            "root (containment violation)",
+            "combined source_dir/dist_subpath resolves to the project root (containment violation)",
         )
 
 
@@ -263,6 +275,7 @@ class Parbaked:
         email: EmailTransport | None = None,
         templates: Templates | None = None,
         secrets_file: Path | str = _DEFAULT_SECRETS_PATH,
+        project_root: Path | str | None = None,
         admin_password: str | None = None,
         banner: bool = True,
         on_signup: UserCallback | None = None,
@@ -271,12 +284,22 @@ class Parbaked:
         on_reject: UserCallback | None = None,
         on_delete: UserCallback | None = None,
     ) -> None:
-        self._secrets_file = Path(secrets_file)
+        self.app_id: str = f"app_{uuid.uuid4().hex[:12]}"
+        resolved_root = Path(project_root).resolve() if project_root is not None else None
+        raw_secrets = Path(secrets_file)
+        if resolved_root is not None and not raw_secrets.is_absolute():
+            self._secrets_file = resolved_root / raw_secrets
+        else:
+            self._secrets_file = raw_secrets
         self._generated: list[str] = []  # which secrets we auto-generated this boot
         self._from_disk: list[str] = []  # which secrets we loaded from .parbaked.json
 
         # ---- config -----------------------------------------------------
-        self.config = config or ParbakedConfig()
+        self.config = config or (
+            ParbakedConfig.from_project_root(resolved_root)
+            if resolved_root is not None
+            else ParbakedConfig()
+        )
 
         # Refuse to boot when ``[frontend]`` is configured to serve a
         # directory outside (or *equal to*) the project root (#528). The
@@ -288,7 +311,7 @@ class Parbaked:
         # would serve those files even for a single request. Same
         # containment discipline ``parbaked deploy`` / ``parbaked eject``
         # already enforce at build time (#121).
-        _validate_frontend_mount_containment(self.config)
+        _validate_frontend_mount_containment(self.config, project_root=resolved_root)
 
         # ---- logging ---------------------------------------------------
         # Idempotent — calling Parbaked twice doesn't double-install.
@@ -319,9 +342,7 @@ class Parbaked:
         # Admin password: explicit arg > env > stored > generated
         env_admin = os.getenv("PARBAKED_ADMIN_PASSWORD")
         self.admin_password = (
-            admin_password
-            or env_admin
-            or self._resolve_secret("admin_password", stored, length=18)
+            admin_password or env_admin or self._resolve_secret("admin_password", stored, length=18)
         )
 
         self._save_secrets(stored)
@@ -366,9 +387,9 @@ class Parbaked:
             # Precedence: explicit kwarg > config.database_url
             # (TOML / .env / PARBAKED_DATABASE_URL) > built-in default.
             url = database_url or self.config.database_url
-            connect_args = (
-                {"check_same_thread": False} if url.startswith("sqlite") else {}
-            )
+            if resolved_root is not None and resolved_root != Path.cwd().resolve():
+                url = _resolve_relative_sqlite_url(url, resolved_root)
+            connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
             self.engine = create_engine(url, connect_args=connect_args)
         self.database_url = str(self.engine.url)
 
@@ -756,6 +777,7 @@ class Parbaked:
         - ``app_url`` is plain http:// → log warning, the admin session
           cookie's ``Secure`` flag won't be set so the cookie is exposed
         """
+
         # In email mode (#130) the admin password is never read at
         # sign-in — the magic-link to ``admin_email`` is the credential.
         # An auto-generated value is fine; the trip-wire only matters
@@ -769,7 +791,8 @@ class Parbaked:
         if unsafe_generated:
             cmds = "\n".join(
                 f"  export {self._PROD_SECRET_HINTS[k]}=$(openssl rand -hex 32)"
-                for k in unsafe_generated if k in self._PROD_SECRET_HINTS
+                for k in unsafe_generated
+                if k in self._PROD_SECRET_HINTS
             )
             raise RuntimeError(
                 "parbaked refuses to start in production with auto-generated "
@@ -790,9 +813,7 @@ class Parbaked:
         unsafe_persisted = [k for k in self._from_disk if _is_unsafe(k)]
         if unsafe_persisted:
             envs = ", ".join(
-                self._PROD_SECRET_HINTS[k]
-                for k in unsafe_persisted
-                if k in self._PROD_SECRET_HINTS
+                self._PROD_SECRET_HINTS[k] for k in unsafe_persisted if k in self._PROD_SECRET_HINTS
             )
             raise RuntimeError(
                 "parbaked refuses to start in production with secrets read "
@@ -1011,9 +1032,7 @@ class Parbaked:
             # Per-subdir breakdown only when there are non-root buckets
             # to show. A flat ``routes/index.py`` + ``routes/dashboard.py``
             # layout would otherwise render "5 (/ × 5)" which is noise.
-            non_root = sorted(
-                (k, v) for k, v in route_breakdown.items() if k
-            )
+            non_root = sorted((k, v) for k, v in route_breakdown.items() if k)
             root_count = route_breakdown.get("", 0)
             if non_root:
                 parts = [f"/{name} × {count}" for name, count in non_root]
@@ -1028,9 +1047,7 @@ class Parbaked:
                 # original "/ × N" noise we wanted to avoid).
                 if root_count:
                     parts.append(f"/ × {root_count}")
-                rows.append(
-                    f"  {'routes':<{label_width}}{route_total} ({', '.join(parts)})"
-                )
+                rows.append(f"  {'routes':<{label_width}}{route_total} ({', '.join(parts)})")
             else:
                 rows.append(f"  {'routes':<{label_width}}{route_total}")
         return rows

@@ -363,7 +363,11 @@ def _load_route_module(file_path: Path, module_name: str) -> Any:
         raise ImportError(f"Cannot build import spec for {file_path}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module
-    spec.loader.exec_module(module)
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(module_name, None)
+        raise
     return module
 
 
@@ -409,7 +413,12 @@ def _collides_with_parbaked(path: str, parbaked_paths: set[str]) -> str | None:
     return None
 
 
-def _discover_routes(app: FastAPI, routes_dir: Path) -> tuple[int, dict[str, int]]:
+def _discover_routes(
+    app: FastAPI,
+    routes_dir: Path,
+    *,
+    app_id: str | None = None,
+) -> tuple[int, dict[str, int]]:
     """Walk ``routes_dir``, mount any module-level ``router`` onto ``app``.
 
     Returns a tuple of ``(total_mounted, by_subdir)``. ``by_subdir`` maps
@@ -444,12 +453,15 @@ def _discover_routes(app: FastAPI, routes_dir: Path) -> tuple[int, dict[str, int
     }
     parbaked_paths.discard(None)  # type: ignore[arg-type]
 
+    import uuid
+
+    namespace = app_id or f"app_{uuid.uuid4().hex[:12]}"
     count = 0
     for file_path in sorted(routes_dir.rglob("*.py")):
         if file_path.name.startswith("_"):
             continue
         rel = file_path.relative_to(routes_dir)
-        module_name = "parbaked_routes." + ".".join(
+        module_name = f"parbaked_routes_{namespace}." + ".".join(
             p.replace("-", "_") for p in rel.with_suffix("").parts
         )
         try:
@@ -707,58 +719,36 @@ def create_app(
     """
     global _active
 
-    # If ``config_path`` is set AND no explicit ``config=`` was passed,
-    # the project root is somewhere other than cwd — every downstream
-    # discovery step (``models.py`` import, ``hooks.py`` import,
-    # routes/ walk, frontend source_dir lookup) must resolve relative
-    # to it. Pre-#519 we only chdir'd for the ``ParbakedConfig()``
-    # call and restored cwd before the autoload calls — leaving every
-    # other resolution looking at the wrong dir (route auto-discovery
-    # missed the project's routes/, models.py never imported, frontend
-    # source_dir warning fired). The fix is to shift cwd for the
-    # ENTIRE create_app body when config_path is the load-bearing
-    # input, restoring on a single outer finally.
-    #
-    # **When ``config=`` IS passed explicitly, ``config_path`` is
-    # ignored** — that's the documented contract from the docstring
-    # ("Ignored when config= is passed explicitly"). Pre-#546 review
-    # the chdir fired unconditionally when ``config_path`` was set,
-    # silently breaking that contract for callers passing both
-    # (e.g. test fixtures, embedding consumers). Devin caught the
-    # regression; the gate now matches the docstring.
-    #
-    # FastAPI itself doesn't touch cwd; the only callers that do are
-    # the discovery helpers we want to redirect anyway.
-    import os
-
-    prev_cwd = Path.cwd()
-    chdir_done = False
+    # Resolve ``project_root`` explicitly without mutating process-global
+    # cwd via ``os.chdir()`` (#801). When ``config=`` is passed explicitly,
+    # ``config_path`` is ignored (per docstring contract, #546) and
+    # discovery resolves from ``Path.cwd()``.
     if config_path is not None and config is None:
         target = Path(config_path)
         if target.is_file():
             target = target.parent
-        os.chdir(target.resolve())
-        chdir_done = True
-    try:
-        return _create_app_inner(
-            config=config,
-            routes_dir=routes_dir,
-            parbaked_kwargs=parbaked_kwargs,
-        )
-    finally:
-        if chdir_done:
-            os.chdir(prev_cwd)
+        project_root = target.resolve()
+    else:
+        project_root = Path.cwd().resolve()
+
+    return _create_app_inner(
+        config=config,
+        routes_dir=routes_dir,
+        project_root=project_root,
+        parbaked_kwargs=parbaked_kwargs,
+    )
 
 
 def _create_app_inner(
     *,
     config: ParbakedConfig | None,
     routes_dir: Path | str | None,
+    project_root: Path,
     parbaked_kwargs: dict[str, Any],
 ) -> FastAPI:
-    """Inner body of ``create_app`` — extracted so the cwd-restore
-    ``finally`` in ``create_app`` wraps every discovery step that
-    keys off the project root (#519)."""
+    """Inner body of ``create_app`` — threads ``project_root`` explicitly
+    through config loading, model/hook autoloading, route discovery, and
+    frontend mounting without mutating process-global cwd (#801)."""
     global _active
 
     if config is None:
@@ -782,7 +772,7 @@ def _create_app_inner(
         from sqlalchemy.exc import NoSuchModuleError as _NoSuchModuleError
 
         try:
-            config = ParbakedConfig()
+            config = ParbakedConfig.from_project_root(project_root)
         except _ValidationError as exc:
             from parbaked.cli._db import _format_validation_error
 
@@ -800,7 +790,7 @@ def _create_app_inner(
     # metadata until ``_discover_routes`` later imports a route file
     # that imports the model — by which time create_all has run and
     # the table never exists. See issue #122.
-    consumer_tables = _autoload_consumer_models()
+    consumer_tables = _autoload_consumer_models(project_root)
 
     # Auto-discover lifecycle hooks from ``hooks.py`` at the project
     # root (#288). Without this, ``parbaked dev`` users have no way to
@@ -810,7 +800,7 @@ def _create_app_inner(
     # unreachable. Explicit kwargs in ``create_app(on_signup=...)``
     # still win (precedence: explicit kwargs > hooks.py); tests and
     # advanced wiring keep the direct-kwarg path.
-    hooks_kwargs = _autoload_consumer_hooks(Path.cwd())
+    hooks_kwargs = _autoload_consumer_hooks(project_root)
     # Merge so explicit ``parbaked_kwargs`` overrides ``hooks.py``-
     # discovered callables for the same hook name. This lets
     # ``create_app(on_signup=mock)`` in a test fixture trump a stale
@@ -891,6 +881,7 @@ def _create_app_inner(
     # text + exit 1 envelope instead of a raw sqlalchemy traceback.
     from sqlalchemy.exc import NoSuchModuleError as _NoSuchModuleError_pb
 
+    merged_kwargs.setdefault("project_root", project_root)
     try:
         pb = Parbaked(app, config=config, banner=False, **merged_kwargs)
     except _NoSuchModuleError_pb as exc:
@@ -917,8 +908,17 @@ def _create_app_inner(
     # for removal in v1.5.
     _active = pb
 
-    resolved_routes_dir = Path(routes_dir) if routes_dir is not None else Path(config.routes_dir)
-    route_count, route_breakdown = _discover_routes(app, resolved_routes_dir)
+    raw_routes_dir = Path(routes_dir) if routes_dir is not None else Path(config.routes_dir)
+    resolved_routes_dir = (
+        raw_routes_dir if raw_routes_dir.is_absolute() else (project_root / raw_routes_dir)
+    )
+    routes_path_added = ensure_project_root_importable(project_root)
+    try:
+        route_count, route_breakdown = _discover_routes(app, resolved_routes_dir, app_id=pb.app_id)
+    finally:
+        if routes_path_added:
+            with contextlib.suppress(ValueError):
+                sys.path.remove(str(project_root.resolve()))
 
     # Framework-level trailing-slash alias pass (#618 for POST, #666
     # for GET). Runs AFTER every router is mounted (parbaked-owned +
@@ -932,7 +932,7 @@ def _create_app_inner(
     # routes; this pass does it once, here, for the whole app.
     _add_trailing_slash_aliases(app)
 
-    _mount_frontend(app, config)
+    _mount_frontend(app, config, project_root=project_root)
 
     # Durable job worker (#308 part 1 / #445) — start a background
     # polling thread iff the consumer has registered any
@@ -1073,9 +1073,10 @@ _BACKEND_EXACT = frozenset(
 )
 
 
-def _autoload_consumer_models() -> list[str]:
-    """Import ``models`` from cwd if it exists, so consumer SQLModel
-    tables register with metadata before Parbaked's create_all runs.
+def _autoload_consumer_models(project_root: Path | None = None) -> list[str]:
+    """Import ``models`` from ``project_root`` (or cwd) if it exists, so
+    consumer SQLModel tables register with metadata before Parbaked's
+    create_all runs.
 
     No ``models.py`` / ``models/`` → silent no-op (truly nothing to
     say); returns ``[]``. Otherwise the file exists and we MUST be able
@@ -1093,12 +1094,13 @@ def _autoload_consumer_models() -> list[str]:
 
     from sqlmodel import SQLModel
 
-    models_file = _P("models.py")
-    models_pkg = _P("models")
+    root = (project_root if project_root is not None else _P.cwd()).resolve()
+    models_file = root / "models.py"
+    models_pkg = root / "models"
     if not models_file.exists() and not models_pkg.is_dir():
         return []
     offender = models_file if models_file.exists() else models_pkg
-    # Make cwd importable in case the consumer's project isn't an
+    # Make project_root importable in case the consumer's project isn't an
     # installed package. Shared with the hooks autoload via
     # ``ensure_project_root_importable`` (#428) — both helpers need the
     # same sys.path scaffolding, and growing it in two places is what
@@ -1106,9 +1108,8 @@ def _autoload_consumer_models() -> list[str]:
     # tables are registered (single-shot import; sibling lookups
     # already resolved); the hooks branch leaves it behind for the
     # lifetime of the process (hook bodies fire later).
-    cwd = _P.cwd()
-    added = ensure_project_root_importable(cwd)
-    # Pop any cached models module from a different cwd (test/dev
+    added = ensure_project_root_importable(root)
+    # Pop any cached models module from a different root (test/dev
     # scenarios that boot multiple parbaked apps in one process).
     # Production sees this branch on second-and-onwards reloads.
     sys.modules.pop("models", None)
@@ -1126,7 +1127,7 @@ def _autoload_consumer_models() -> list[str]:
     finally:
         if added:
             with contextlib.suppress(ValueError):
-                sys.path.remove(str(cwd.resolve()))
+                sys.path.remove(str(root))
     # Compute consumer-side additions: tables registered during the
     # import that aren't parbaked-owned. Subtracting the ``before`` set
     # too means a test that imports ``models.py`` twice in one process
@@ -1275,7 +1276,12 @@ def _autoload_consumer_hooks(project_root: Path) -> dict[str, Any]:
     return discovered
 
 
-def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
+def _mount_frontend(
+    app: FastAPI,
+    config: ParbakedConfig,
+    *,
+    project_root: Path | None = None,
+) -> None:
     """Mount the user's frontend at ``/`` if a ``[frontend]`` block is
     configured (#115).
 
@@ -1309,7 +1315,11 @@ def _mount_frontend(app: FastAPI, config: ParbakedConfig) -> None:
 
     from parbaked.security_headers import CSP_NONCE_PLACEHOLDER
 
-    serve_root = Path(config.frontend.source_dir)
+    raw_source = Path(config.frontend.source_dir)
+    if not raw_source.is_absolute() and project_root is not None:
+        serve_root = project_root / raw_source
+    else:
+        serve_root = raw_source
     if config.frontend.build_command:
         serve_root = serve_root / config.frontend.dist_subpath
     if not serve_root.is_dir():
