@@ -20,6 +20,7 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlmodel import Session
 
+from parbaked._time import as_utc
 from parbaked.auth.jwt import InvalidTokenError, decode_jwt
 from parbaked.auth.models import User, UserStatus
 from parbaked.config import ParbakedConfig
@@ -65,16 +66,14 @@ def make_current_user(
         # (admin reject, password reset, future "log out everywhere" button)
         # and must be refused. SQLite returns naive datetimes — treat any
         # missing tzinfo as UTC, which is how we always write them.
-        if user.revoked_at is not None:
-            rev = user.revoked_at
-            if rev.tzinfo is None:
-                from datetime import UTC
-                rev = rev.replace(tzinfo=UTC)
-            if rev.timestamp() >= issued_at:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Session was revoked — sign in again.",
-                )
+        pwd_iat = payload.get("pwd_iat")
+        if (user.revoked_at is not None and as_utc(user.revoked_at).timestamp() >= issued_at) or (
+            pwd_iat is not None and int(as_utc(user.password_changed_at).timestamp()) > pwd_iat
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session was revoked — sign in again.",
+            )
 
         if user.status != UserStatus.active:
             raise HTTPException(

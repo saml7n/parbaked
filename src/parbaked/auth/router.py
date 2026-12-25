@@ -906,23 +906,26 @@ def build_auth_router(
         request: Request,
         response: Response,  # noqa: ARG001
         body: LoginRequest,
+        background_tasks: BackgroundTasks,
         session: Session = Depends(get_session),
-    ) -> LoginResponse:
+    ) -> LoginResponse | JSONResponse:
         outcome, user, token = authenticate_user(
             body.email,
             body.password,
             session=session,
             config=config,
+            email_transport=email,
+            templates=templates,
+            dispatch=background_tasks.add_task,
             ip=client_ip(request, config),
         )
-        # #425: service returns outcome enums rather than raising
-        # HTTPException. Translate each refusal outcome back to the same
-        # 401 / 403 the pre-refactor service raised directly so the HTTP
-        # contract stays byte-identical (status + detail).
+        # The invalid-credentials response carries any lockout notice as a
+        # background task so delivery doesn't delay or change the 401.
         if outcome is AuthenticateOutcome.invalid_credentials:
-            raise HTTPException(
+            return JSONResponse(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid credentials",
+                content={"detail": "Invalid credentials"},
+                background=background_tasks,
             )
         if outcome is AuthenticateOutcome.not_verified:
             raise HTTPException(
