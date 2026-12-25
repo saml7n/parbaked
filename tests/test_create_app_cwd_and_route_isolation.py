@@ -246,3 +246,100 @@ def test_create_app_resolves_explicit_sqlite_driver_relative_url(
 
     assert (proj / "custom.db").exists()
     assert not (outside / "custom.db").exists()
+
+
+def test_create_app_resolves_relative_sqlite_file_uri(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hermetic_parbaked_env,  # noqa: ARG001
+) -> None:
+    """Relative SQLite ``file:`` URIs resolve against project_root, not cwd (#801)."""
+    from parbaked.app import _resolve_relative_sqlite_url
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    proj = tmp_path / "proj_uri"
+    _write_project(proj, app_name="URI App", tag="uri")
+    (proj / "parbaked.toml").write_text(
+        'database_url = "sqlite:///file:relative-uri.db?mode=rwc&uri=true"\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(outside)
+    create_app(config_path=proj, banner=False)
+
+    assert (proj / "relative-uri.db").exists()
+    assert not (outside / "relative-uri.db").exists()
+
+    # In-memory and absolute file: URIs must remain untouched.
+    mem_uri = "sqlite:///file:memdb?mode=memory&cache=shared&uri=true"
+    assert _resolve_relative_sqlite_url(mem_uri, proj) == mem_uri
+    abs_uri = f"sqlite:///file:{(tmp_path / 'abs.db').resolve()}?mode=rwc&uri=true"
+    assert _resolve_relative_sqlite_url(abs_uri, proj) == abs_uri
+
+
+def test_worker_resolves_legacy_parbaked_routes_job_function_ref(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hermetic_parbaked_env,  # noqa: ARG001
+) -> None:
+    """Pending jobs persisted before #802 under ``parbaked_routes.<mod>.<fn>``
+    still execute after upgrade when a single app registers that route."""
+    import json
+
+    from sqlmodel import Session
+
+    from parbaked.queue import _REGISTRY, JobRecord, JobWorker
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    proj = tmp_path / "proj_legacy_job"
+    _write_project(proj, app_name="Legacy Job App", tag="legacy")
+    marker = proj / "ran.txt"
+    (proj / "routes" / "items.py").write_text(
+        f"""\
+from pathlib import Path
+from fastapi import APIRouter
+from parbaked.queue import register
+
+router = APIRouter()
+
+@register
+def process_order(order_id: int) -> None:
+    Path({str(marker)!r}).write_text(str(order_id), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+
+    saved_registry = dict(_REGISTRY)
+    _REGISTRY.clear()
+    try:
+        monkeypatch.chdir(outside)
+        app = create_app(config_path=proj, banner=False)
+        if getattr(app.state, "job_worker", None) is not None:
+            app.state.job_worker.stop()
+        engine = app.state.parbaked.engine
+
+        with Session(engine) as session:
+            job = JobRecord(
+                function_ref="parbaked_routes.items.process_order",
+                args_json=json.dumps({"order_id": 42}),
+                status="pending",
+            )
+            session.add(job)
+            session.commit()
+            session.refresh(job)
+            job_id = job.id
+
+        worker = JobWorker(engine)
+        assert worker._tick() is True
+
+        with Session(engine) as session:
+            updated = session.get(JobRecord, job_id)
+            assert updated is not None
+            assert updated.status == "done"
+            assert updated.last_error is None
+        assert marker.read_text(encoding="utf-8") == "42"
+    finally:
+        _REGISTRY.clear()
+        _REGISTRY.update(saved_registry)

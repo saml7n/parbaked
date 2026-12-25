@@ -91,7 +91,8 @@ def _install_sqlite_fk_pragma(engine: Engine) -> None:
 
 def _resolve_relative_sqlite_url(url: str, project_root: Path) -> str:
     """Resolve a relative SQLite file URL (including explicit drivers like
-    ``sqlite+pysqlite:///``) against ``project_root`` (#801)."""
+    ``sqlite+pysqlite:///`` and relative ``file:`` URIs) against
+    ``project_root`` (#801)."""
     try:
         parsed = make_url(url)
     except Exception:
@@ -99,7 +100,21 @@ def _resolve_relative_sqlite_url(url: str, project_root: Path) -> str:
     if parsed.get_backend_name() != "sqlite":
         return url
     db = parsed.database
-    if not db or db == ":memory:" or db.startswith("file:") or Path(db).is_absolute():
+    if not db or db == ":memory:":
+        return url
+    if db.startswith("file:"):
+        uri_path = db[len("file:") :]
+        if (
+            not uri_path
+            or uri_path == ":memory:"
+            or parsed.query.get("mode") == "memory"
+            or uri_path.startswith("/")
+            or Path(uri_path).is_absolute()
+        ):
+            return url
+        resolved = str((project_root / uri_path).resolve())
+        return parsed.set(database=f"file:{resolved}").render_as_string(hide_password=False)
+    if Path(db).is_absolute():
         return url
     resolved = str((project_root / db).resolve())
     return parsed.set(database=resolved).render_as_string(hide_password=False)
