@@ -316,8 +316,8 @@ def process_order(order_id: int) -> None:
     try:
         monkeypatch.chdir(outside)
         app = create_app(config_path=proj, banner=False)
-        if getattr(app.state, "job_worker", None) is not None:
-            app.state.job_worker.stop()
+        if getattr(app.state, "parbaked_worker", None) is not None:
+            app.state.parbaked_worker.stop()
         engine = app.state.parbaked.engine
 
         with Session(engine) as session:

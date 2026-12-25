@@ -103,17 +103,20 @@ def _resolve_relative_sqlite_url(url: str, project_root: Path) -> str:
     if not db or db == ":memory:":
         return url
     if db.startswith("file:"):
+        from urllib.parse import quote, unquote
+
         uri_path = db[len("file:") :]
         if (
             not uri_path
             or uri_path == ":memory:"
             or parsed.query.get("mode") == "memory"
             or uri_path.startswith("/")
-            or Path(uri_path).is_absolute()
+            or Path(unquote(uri_path)).is_absolute()
         ):
             return url
-        resolved = str((project_root / uri_path).resolve())
-        return parsed.set(database=f"file:{resolved}").render_as_string(hide_password=False)
+        resolved = str((project_root / unquote(uri_path)).resolve())
+        encoded = quote(resolved, safe="/:")
+        return parsed.set(database=f"file:{encoded}").render_as_string(hide_password=False)
     if Path(db).is_absolute():
         return url
     resolved = str((project_root / db).resolve())
