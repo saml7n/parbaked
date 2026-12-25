@@ -48,7 +48,7 @@ def make_current_user(
         try:
             payload = decode_jwt(creds.credentials, config)
             user_id = UUID(payload["sub"])
-            issued_at = int(payload["iat"])
+            issued_at = float(payload["iat"])
         except (InvalidTokenError, KeyError, ValueError, TypeError) as exc:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token"

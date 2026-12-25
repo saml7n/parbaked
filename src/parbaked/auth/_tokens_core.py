@@ -71,8 +71,10 @@ def mint(
     if audience is not None:
         payload["aud"] = audience
     payload["iss"] = _issuer(config)
-    payload["iat"] = now
-    payload["exp"] = now + expiry
+    # Session revocation needs fractional iat. Audienced tokens keep whole
+    # seconds for their exact exp - iat TTL; PyJWT validates exp as an int.
+    payload["iat"] = now.timestamp() if audience is None else int(now.timestamp())
+    payload["exp"] = int((now + expiry).timestamp())
     return jwt.encode(payload, secret, algorithm="HS256")
 
 
