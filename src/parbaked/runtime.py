@@ -1101,6 +1101,16 @@ _BACKEND_EXACT = frozenset(
 )
 
 
+def _is_consumer_models_module(name: str) -> bool:
+    return name == "models" or name.startswith("models.")
+
+
+def _unload_consumer_models_modules() -> None:
+    for name in tuple(sys.modules):
+        if _is_consumer_models_module(name):
+            sys.modules.pop(name, None)
+
+
 def _autoload_consumer_models(
     project_root: Path | None = None, *, force_reload: bool = False
 ) -> list[str]:
@@ -1122,6 +1132,7 @@ def _autoload_consumer_models(
     """
     import importlib
 
+    from sqlalchemy import Table
     from sqlmodel import SQLModel
 
     root = (project_root if project_root is not None else Path.cwd()).resolve()
@@ -1152,8 +1163,14 @@ def _autoload_consumer_models(
             )
 
         if force_reload or same_project:
-            for name, table in list(SQLModel.metadata.tables.items()):
-                if name not in _PARBAKED_OWNED_TABLES:
+            for mapper in SQLModel._sa_registry.mappers:
+                table = mapper.local_table
+                if (
+                    _is_consumer_models_module(mapper.class_.__module__)
+                    and isinstance(table, Table)
+                    and table.key not in _PARBAKED_OWNED_TABLES
+                    and SQLModel.metadata.tables.get(table.key) is table
+                ):
                     SQLModel.metadata.remove(table)
         if previous is not None:
             for path, signature in sources.items():
@@ -1162,12 +1179,16 @@ def _autoload_consumer_models(
                     with contextlib.suppress(OSError):
                         Path(importlib.util.cache_from_source(str(path))).unlink()
         importlib.invalidate_caches()
-        for name in tuple(sys.modules):
-            if name == "models" or name.startswith("models."):
-                sys.modules.pop(name, None)
+        _unload_consumer_models_modules()
         added = ensure_project_root_importable(root)
         before = set(SQLModel.metadata.tables)
-        module = importlib.import_module("models")
+        try:
+            module = importlib.import_module("models")
+        except Exception:
+            for name in set(SQLModel.metadata.tables) - before:
+                SQLModel.metadata.remove(SQLModel.metadata.tables[name])
+            _unload_consumer_models_modules()
+            raise
         module.__parbaked_model_sources__ = sources
     except Exception as exc:
         raise RuntimeError(

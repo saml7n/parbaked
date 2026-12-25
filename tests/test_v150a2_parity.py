@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlmodel import Session, SQLModel, create_engine, select
+from sqlmodel import Field, Session, SQLModel, create_engine, select
 
 from parbaked.auth._email_shape import DISPLAY_NAME_EMAIL_ERROR
 from parbaked.auth.models import User
@@ -31,6 +31,9 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def test_mcp_eject_exports_previously_imported_consumer_tables(
     project: Path, monkeypatch: pytest.MonkeyPatch, package: bool
 ) -> None:
+    class OutsideModelsNote(SQLModel, table=True):
+        id: int = Field(primary_key=True)
+
     monkeypatch.delitem(sys.modules, "models", raising=False)
     if package:
         (project / "models").mkdir()
@@ -90,14 +93,54 @@ def test_mcp_eject_exports_previously_imported_consumer_tables(
         assert after_edit["ok"] and not after_edit["warnings"], after_edit
         assert after_edit["skipped_tables"] == []
         assert {"data/exportparitynote.csv", "data/exportparitytag.csv"} <= set(after_edit["files"])
+        assert SQLModel.metadata.tables["outsidemodelsnote"] is OutsideModelsNote.__table__
+        assert "data/outsidemodelsnote.csv" in after_edit["files"]
         with (project / "after_edit/data/exportparitytag.csv").open(newline="") as dump:
             assert list(csv.DictReader(dump)) == [{"id": "2", "label": "new"}]
     finally:
         for name in ("models", "models.notes"):
             sys.modules.pop(name, None)
-        for name in ("exportparitynote", "exportparitytag"):
+        for name in ("exportparitynote", "exportparitytag", "outsidemodelsnote"):
             if (table := SQLModel.metadata.tables.get(name)) is not None:
                 SQLModel.metadata.remove(table)
+
+
+def test_mcp_eject_retries_after_partial_models_import(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delitem(sys.modules, "models", raising=False)
+    (project / "models").mkdir()
+    entry = project / "models/__init__.py"
+    imports = "from .retry import ReloadRetryNote\n"
+    entry.write_text(imports)
+    (project / "models/retry.py").write_text(
+        textwrap.dedent("""\
+        from sqlmodel import Field, SQLModel
+
+        class ReloadRetryNote(SQLModel, table=True):
+            id: int = Field(primary_key=True)
+        """)
+    )
+
+    try:
+        initial = tool_eject("initial")
+        assert initial["ok"] and not initial["warnings"], initial
+        entry.write_text(imports + 'raise RuntimeError("incomplete models edit")\n')
+        failed = tool_eject("broken")
+        assert failed["ok"] and any("incomplete models edit" in msg for msg in failed["warnings"])
+        assert "reloadretrynote" not in SQLModel.metadata.tables
+        assert "models" not in sys.modules
+        assert "models.retry" not in sys.modules
+
+        entry.write_text(imports + "# Fixed\n")
+        recovered = tool_eject("recovered")
+        assert recovered["ok"] and not recovered["warnings"], recovered
+        assert "data/reloadretrynote.csv" in recovered["files"]
+    finally:
+        for name in ("models", "models.retry"):
+            sys.modules.pop(name, None)
+        if (table := SQLModel.metadata.tables.get("reloadretrynote")) is not None:
+            SQLModel.metadata.remove(table)
 
 
 @pytest.mark.parametrize(
@@ -177,7 +220,10 @@ def test_http_signup_rejects_display_name_email(
     assert email_buffer.getvalue() == ""
 
 
-def test_ejected_standalone_signup_requires_bare_email(project: Path) -> None:
+def test_ejected_standalone_signup_requires_bare_email(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     out = tool_eject("standalone", standalone=True)
     assert out["ok"], out
     check = """
@@ -185,6 +231,7 @@ import sys
 from fastapi.testclient import TestClient
 from main import app
 
+assert str(app.state.engine.url) == "sqlite://"
 payload = {"email": "Alice <alice@example.com>", "name": "Alice", "password": "test-password"}
 with TestClient(app) as client:
     rejected = client.post("/auth/signup", json=payload)
