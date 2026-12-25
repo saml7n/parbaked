@@ -46,7 +46,8 @@ If you call `POST /auth/me/password` on a running parbaked you'll get a 405 (met
 
 ## Session tokens
 
-Session JWTs are minted by `POST /auth/login` and verified by `parbaked.current_user`.
+Session JWTs are minted by password login, invite redemption, and magic-link
+login, and verified by `parbaked.current_user`.
 
 - **Algorithm:** HS256 (HMAC-SHA256), per [RFC 7519](https://datatracker.ietf.org/doc/html/rfc7519).
 - **Signing key:** `PARBAKED_JWT_SECRET`. Required in production.
@@ -55,6 +56,7 @@ Session JWTs are minted by `POST /auth/login` and verified by `parbaked.current_
   - `iat` — issued-at, epoch seconds (UTC)
   - `exp` — expiry, epoch seconds (`iat + jwt_expiry_days * 86400`)
   - `iss` — issuer, the per-deployment string `parbaked:{app_name}`. Verified on decode so a token minted by one deployment is rejected by another even if `jwt_secret` is accidentally shared (#537).
+  - `pwd_iat` — password session generation, an integer epoch-second value that advances on password change or operator revocation. Older tokens may omit this claim.
 - **No audience claim** — these are session tokens, not magic links. Magic links (verify / approve / reset / admin sign-in) use the same HS256 algorithm with distinct `aud` values; see [`parbaked.auth.tokens`](../src/parbaked/auth/tokens.py) for the audience strings.
 - **No PII in the token.** Profile fields (email, name, …) are *not* carried in the JWT. Look the user up by `sub` in the local DB, or call `GET /auth/me` with the bearer token.
 
@@ -63,6 +65,7 @@ A `current_user`-protected request rejects a JWT when:
 - `exp` has passed,
 - the user row was deleted,
 - `user.revoked_at` is at or after the JWT's `iat` (the [revocation contract](../src/parbaked/auth/deps.py)),
+- the JWT includes `pwd_iat` and it predates the user's current password session generation,
 - `user.status` isn't `active`.
 
 You can validate any parbaked session JWT externally with the public claim format and the shared secret — there's nothing parbaked-specific in the structure.
@@ -84,6 +87,9 @@ The `users` table is part of parbaked's public API.
 | `created_at` | TEXT (ISO 8601, UTC) | ✓ stable | |
 | `approved_at` | TEXT (ISO 8601, UTC) | ✓ stable | NULL = never approved. |
 | `revoked_at` | TEXT (ISO 8601, UTC) | ✓ stable | NULL = no revocation event. See the session-token section. |
+| `password_changed_at` | TEXT (ISO 8601, UTC) | ⚠ internal | Non-null password session generation, advanced on password change or operator revocation. Migration 0013 initializes existing rows from their creation time, if available. |
+| `failed_login_attempts` | INTEGER | ⚠ internal | Number of failed password login attempts since the last successful password login or operator unlock. Defaults to 0. |
+| `locked_until` | TEXT (ISO 8601, UTC) | ⚠ internal | Password login is refused until this UTC time. NULL = no deadline set. |
 | `email_change_nonce` | TEXT (urlsafe base64) | ⚠ internal | Per-user nonce that gates email-change verify-link replay (#542). Rotated on every `POST /auth/me/email`; embedded in the minted token's `nonce` claim and checked at `GET /auth/me/email/verify/{token}`. Empty string on rows that have never requested an email change. **Do not** rely on the exact value — treat it as opaque kernel state, same as `_parbaked_admin_signin_nonce.nonce`. Added by migration 0010. |
 | `approval_decision_nonce` | TEXT (urlsafe base64) | ⚠ internal | Per-user nonce that gates admin approve/reject magic-link replay (#629). Minted into BOTH the approve and reject token at the same time when the admin-notification email goes out — both share the value by design so the first click rotates the row to empty string and burns its peer. Empty string on rows whose admin notification has not yet been sent, and on rows where a prior decision has already landed. **Do not** rely on the exact value — treat it as opaque kernel state, same as `email_change_nonce` and `_parbaked_admin_signin_nonce.nonce`. Added by migration 0011. |
 | `magic_link_nonce` | TEXT (urlsafe base64) | ⚠ internal | Per-user nonce for opt-in sign-in links (#1025). Rotated on issue and redemption; cleared when an account is rejected, deleted, changes email, or resets its password. Treat it as opaque kernel state. Added by migration 0012. |

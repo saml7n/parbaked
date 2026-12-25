@@ -18,9 +18,11 @@ from fastapi import (
 )
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, EmailStr, Field, ValidationError, field_validator
 from slowapi import Limiter
 from sqlmodel import Session
+from starlette.types import Receive, Scope, Send
 
 from parbaked._clientip import client_ip
 from parbaked._form_css import _FORM_CSS
@@ -541,6 +543,15 @@ def _magic_link_confirmation() -> HTMLResponse:
 # ---------------------------------------------------------------------------
 
 
+class _LoginRoute(APIRoute):
+    async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
+        await super().handle(scope, receive, send)
+        # FastAPI attaches background tasks only to responses returned by the endpoint.
+        tasks = getattr(Request(scope).state, "parbaked_login_failure_tasks", None)
+        if tasks is not None:
+            await tasks()
+
+
 def build_auth_router(
     config: ParbakedConfig,
     get_session: Callable[..., Session],
@@ -882,7 +893,9 @@ def build_auth_router(
     # below makes both shapes resolve identically; the trailing form is
     # hidden from /openapi.json so the canonical /login remains the
     # documented endpoint.
-    @router.post(
+    login_router = APIRouter(route_class=_LoginRoute)
+
+    @login_router.post(
         "/login",
         response_model=LoginResponse,
         responses={
@@ -891,7 +904,7 @@ def build_auth_router(
             status.HTTP_429_TOO_MANY_REQUESTS: _RATE_LIMIT_RESPONSE,
         },
     )
-    @router.post(
+    @login_router.post(
         "/login/",
         response_model=LoginResponse,
         include_in_schema=False,
@@ -908,18 +921,20 @@ def build_auth_router(
         body: LoginRequest,
         session: Session = Depends(get_session),
     ) -> LoginResponse:
+        failure_tasks = BackgroundTasks()
         outcome, user, token = authenticate_user(
             body.email,
             body.password,
             session=session,
             config=config,
+            email_transport=email,
+            templates=templates,
+            dispatch=failure_tasks.add_task,
             ip=client_ip(request, config),
         )
-        # #425: service returns outcome enums rather than raising
-        # HTTPException. Translate each refusal outcome back to the same
-        # 401 / 403 the pre-refactor service raised directly so the HTTP
-        # contract stays byte-identical (status + detail).
         if outcome is AuthenticateOutcome.invalid_credentials:
+            if failure_tasks.tasks:
+                request.state.parbaked_login_failure_tasks = failure_tasks
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid credentials",
@@ -949,6 +964,8 @@ def build_auth_router(
             expires_in=config.jwt_expiry_days * 86400,
             user=UserPublic(id=str(user.id), email=user.email, name=user.name, status=user.status),
         )
+
+    router.include_router(login_router)
 
     # Defense-in-depth (#665, same family as #653): the approve/reject
     # error branches must NOT distinguish ``user_not_found`` vs

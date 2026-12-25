@@ -45,11 +45,11 @@ def _resolve_secret(config: ParbakedConfig) -> str:
     return _EPHEMERAL_SECRET
 
 
-def create_jwt(user_id: UUID, config: ParbakedConfig) -> str:
+def create_jwt(user_id: UUID, config: ParbakedConfig, *, pwd_iat: int | None = None) -> str:
     """Mint a session JWT for ``user_id``.
 
-    The claim set is exactly ``{sub, iat, exp, iss}`` — the contract pinned
-    in ``docs/data-format-guarantees.md`` (#198). ``iss`` is the per-
+    The optional ``pwd_iat`` claim records the user's password generation.
+    ``iss`` is the per-
     deployment identifier ``parbaked:{app_name}`` (#537), checked on decode
     so a token minted by another deployment can't be replayed here even if
     ``jwt_secret`` is accidentally shared. Profile fields like email and
@@ -64,8 +64,11 @@ def create_jwt(user_id: UUID, config: ParbakedConfig) -> str:
     ``audience=None`` — it deliberately carries no ``aud`` claim, since
     audience separation is enforced at the token-type level.
     """
+    claims: dict[str, str | int] = {"sub": str(user_id)}
+    if pwd_iat is not None:
+        claims["pwd_iat"] = pwd_iat
     return mint(
-        {"sub": str(user_id)},
+        claims,
         secret=_resolve_secret(config),
         audience=None,
         expiry=timedelta(days=config.jwt_expiry_days),
@@ -83,7 +86,7 @@ def decode_jwt(token: str, config: ParbakedConfig) -> dict:
     public exception contract.
     """
     try:
-        return verify(
+        payload = verify(
             token,
             secret=_resolve_secret(config),
             audience=None,
@@ -91,3 +94,6 @@ def decode_jwt(token: str, config: ParbakedConfig) -> dict:
         )
     except (jwt.ExpiredSignatureError, jwt.InvalidTokenError) as exc:
         raise InvalidTokenError(str(exc)) from exc
+    if "pwd_iat" in payload and type(payload["pwd_iat"]) is not int:
+        raise InvalidTokenError("Invalid password generation claim")
+    return payload
