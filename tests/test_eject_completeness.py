@@ -184,7 +184,7 @@ def test_csv_round_trip_byte_identical_for_empty_datetime(tmp_path: Path) -> Non
     for row in rows[1:]:
         rebuilt_row = []
         for cell in row:
-            decoded = _deserialize_cell(cell)
+            decoded = _deserialize_cell(cell, format_version=2)
             rebuilt_row.append(_serialize_cell(decoded))
         rebuilt.append(rebuilt_row)
 

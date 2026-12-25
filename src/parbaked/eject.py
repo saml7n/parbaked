@@ -14,8 +14,10 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import os
 import re
 import shutil
+import tempfile
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -391,6 +393,8 @@ def _render_postgres_schema_sql(consumer_tables: list | None = None) -> str:
 def _render_sqlite_schema_sql(
     consumer_tables: list | None = None,
     live_indexes: dict[str, list[tuple[str, str]]] | None = None,
+    *,
+    live_inspector=None,
 ) -> str:
     """Return SQLite-dialect DDL for parbaked-owned + consumer tables.
 
@@ -445,11 +449,21 @@ def _render_sqlite_schema_sql(
     sqlite_tables = {
         table.key: _sqlite_friendly_table(table, metadata) for table in (*tables, *consumer_tables)
     }
-    for table in (*tables, *consumer_tables):
-        for foreign_key in table.foreign_keys:
-            target = foreign_key.column.table
-            if target.key not in metadata.tables:
-                target.to_metadata(metadata)
+    for table in consumer_tables:
+        copied = sqlite_tables[table.key]
+        for constraint in list(copied.foreign_key_constraints):
+            if any(
+                fk.target_fullname.rsplit(".", 1)[0] not in sqlite_tables
+                for fk in constraint.elements
+            ):
+                copied.constraints.remove(constraint)
+        if live_inspector is not None:
+            live_checks = live_inspector.get_check_constraints(table.name, schema=table.schema)
+            for constraint in list(copied.constraints):
+                if isinstance(constraint, CheckConstraint):
+                    copied.constraints.remove(constraint)
+            for check in live_checks:
+                copied.append_constraint(CheckConstraint(check["sqltext"], name=check["name"]))
 
     for table in tables:
         ddl = str(CreateTable(sqlite_tables[table.key]).compile(dialect=sqlite.dialect())).strip()
@@ -498,10 +512,8 @@ def _safe_csv_cell(value: str) -> str:
     cell is treated as text, not a formula, when opened in Excel /
     LibreOffice Calc / Google Sheets (#403, OWASP CSV Injection).
 
-    The single-quote prefix is consumed by the spreadsheet app and not
-    visible in the rendered cell — round-trips cleanly if the file is
-    re-imported by parbaked too (we strip leading apostrophes on a
-    'restore' path if/when that ships).
+    Double an original leading apostrophe so the v2 restore decoder
+    can distinguish it from an inserted spreadsheet prefix.
 
     Applied to every cell the eject writer emits — not just the
     user-controlled ``name`` field — for defence in depth. Other
@@ -509,7 +521,7 @@ def _safe_csv_cell(value: str) -> str:
     timestamps) shouldn't have formula prefixes in practice, but
     a per-cell call costs nothing.
     """
-    if value and value[0] in _CSV_FORMULA_PREFIXES:
+    if value.startswith((*_CSV_FORMULA_PREFIXES, "'")):
         return "'" + value
     return value
 
@@ -652,12 +664,15 @@ def _serialize_cell(value):
     return _safe_csv_cell(cell)
 
 
-def _deserialize_cell(value: str, *, format_version: int = 2) -> str | None:
-    """Decode NULL and undo its literal escape (only in v2 exports)."""
+def _deserialize_cell(value: str, *, format_version: int = 1) -> str | None:
+    """Decode a CSV cell using the archive version from the manifest."""
     if value == _NULL_MARKER:
         return None
-    if format_version >= 2 and _NULL_LIKE_CELL.fullmatch(value):
-        return value[1:]
+    if format_version == 2:
+        if _NULL_LIKE_CELL.fullmatch(value):
+            return value[1:]
+        if value.startswith("'") and value[1:].startswith((*_CSV_FORMULA_PREFIXES, "'")):
+            return value[1:]
     return value
 
 
@@ -1208,8 +1223,8 @@ from parbaked **v{__version__}**.
 - ``data/`` — one CSV per table, parbaked-owned and consumer-defined,
   UTF-8, quoted strings. SQL NULL is written as ``\\N``. Non-NULL values
   consisting of one or more backslashes followed by a capital N gain one
-  leading backslash. To restore, decode the exact NULL marker first, then
-  remove one leading backslash from the escaped literals. See
+  leading backslash. Text starting with an apostrophe or a spreadsheet
+  formula trigger gains a leading apostrophe. For restoration rules, see
   [CSV NULL marker](https://github.com/saml7n/parbaked/blob/main/docs/data-format-guarantees.md#csv-null-marker-811).
 
 ### Parbaked-owned tables
@@ -1395,6 +1410,77 @@ def _gate_output_dir(output_dir: Path, *, force: bool) -> None:
         "sentinel). Pass --force to overwrite (or `force=True` from the "
         "Python API), or point at an empty path."
     )
+
+
+def _publish_eject_data(staging: Path, output_dir: Path, table_names: list[str]) -> None:
+    manifest = Path("MANIFEST.md")
+    csvs = [Path("data") / f"{name}.csv" for name in table_names]
+    paths = [manifest, *csvs]
+    saved: dict[Path, Path] = {}
+    published: list[Path] = []
+    try:
+        # Withdraw the old manifest before publishing any CSV with a new encoding.
+        for index, relative in enumerate(paths):
+            destination = output_dir / relative
+            if destination.is_dir():
+                raise IsADirectoryError(str(destination))
+            if destination.exists() or destination.is_symlink():
+                backup = staging / f"backup-{index}"
+                destination.replace(backup)
+                saved[relative] = backup
+        for relative in (*csvs, manifest):
+            (staging / relative).replace(output_dir / relative)
+            published.append(relative)
+    except BaseException:
+        for relative in reversed(published):
+            (output_dir / relative).replace(staging / relative)
+        for relative in (*csvs, manifest):
+            if relative in saved:
+                saved[relative].replace(output_dir / relative)
+        raise
+
+
+def _write_eject_data(
+    engine,
+    config: ParbakedConfig,
+    output_dir: Path,
+    consumer_tables: list,
+    consumer_code_files: list[str],
+) -> dict[str, int]:
+    staging = Path(tempfile.mkdtemp(prefix=".eject-", dir=output_dir))
+    try:
+        row_counts: dict[str, int] = {}
+        for model in _EXPORTED_TABLES:
+            name = model.__tablename__
+            row_counts[name] = _dump_table_csv(engine, model, staging / "data" / f"{name}.csv")
+
+        consumer_table_names: list[str] = []
+        for table in consumer_tables:
+            name = table.name
+            csv_path = staging / "data" / f"{name}.csv"
+            row_counts[name] = _dump_consumer_table_csv(engine, table, csv_path)
+            consumer_table_names.append(name)
+
+        manifest_dialect = "postgres" if engine.dialect.name == "postgresql" else "sqlite"
+        (staging / "MANIFEST.md").write_text(
+            _render_manifest(
+                config,
+                row_counts,
+                consumer_table_names,
+                live_dialect=manifest_dialect,
+                consumer_code_files=consumer_code_files,
+            )
+        )
+        _publish_eject_data(staging, output_dir, list(row_counts))
+    finally:
+        # safety: lifetime — remove only this invocation's private staging tree.
+        for root, dirs, files in os.walk(staging, topdown=False):
+            for name in files:
+                (Path(root) / name).unlink()
+            for name in dirs:
+                (Path(root) / name).rmdir()
+        staging.rmdir()
+    return row_counts
 
 
 def eject(
@@ -1612,7 +1698,10 @@ def eject(
         warnings_out=warnings_out,
     )
     postgres_ddl = _render_postgres_schema_sql(consumer_tables)
-    sqlite_ddl = _render_sqlite_schema_sql(consumer_tables, live_indexes=live_indexes)
+    live_inspector = inspect(engine) if engine.dialect.name == "sqlite" else None
+    sqlite_ddl = _render_sqlite_schema_sql(
+        consumer_tables, live_indexes=live_indexes, live_inspector=live_inspector
+    )
     (output_dir / "schema.postgres.sql").write_text(postgres_ddl)
     (output_dir / "schema.sqlite.sql").write_text(sqlite_ddl)
     live_dialect = engine.dialect.name
@@ -1623,17 +1712,10 @@ def eject(
     fallback_ddl = sqlite_ddl if live_dialect != "postgresql" else postgres_ddl
     (output_dir / "schema.sql").write_text(fallback_ddl)
 
-    # Data CSVs — parbaked-owned first, then consumer.
-    row_counts: dict[str, int] = {}
-    for model in _EXPORTED_TABLES:
-        csv_path = output_dir / "data" / f"{model.__tablename__}.csv"
-        row_counts[model.__tablename__] = _dump_table_csv(engine, model, csv_path)
-
-    consumer_table_names: list[str] = []
-    for table in consumer_tables:
-        csv_path = output_dir / "data" / f"{table.name}.csv"
-        row_counts[table.name] = _dump_consumer_table_csv(engine, table, csv_path)
-        consumer_table_names.append(table.name)
+    generate_deploy_files(output_dir, config)
+    (output_dir / ".env.example").write_text(_render_env_example(config))
+    consumer_code_files = _copy_consumer_code(cwd, output_dir, warnings_out=warnings_out)
+    row_counts = _write_eject_data(engine, config, output_dir, consumer_tables, consumer_code_files)
 
     # Bounded stale-CSV sweep: only filenames the prior MANIFEST listed,
     # only inside ``data/``. Never a glob, never a parent traversal.
@@ -1664,41 +1746,5 @@ def eject(
             # confirmed to live under ``output_dir / "data"``.
             # safety: sandbox + sentinel — bounded path, known name.
             stale_csv.unlink()
-
-    # Deploy targets (Dockerfile + fly.toml) — same code path as #48.
-    generate_deploy_files(output_dir, config)
-
-    # Env-var contract.
-    (output_dir / ".env.example").write_text(_render_env_example(config))
-
-    # Consumer code (#812). Copy hooks.py / models.py / routes/ /
-    # pyproject.toml from the project root so the operator gets a
-    # self-contained project layout — not just the kernel runtime +
-    # DB. Whitelist of explicit names sidesteps secret bleed
-    # (``.env`` / ``.parbaked/`` / SQLite files); see
-    # :data:`_CONSUMER_CODE_FILES` / :data:`_CONSUMER_CODE_DIRS`
-    # and :func:`_copy_consumer_code` for the contract. Project
-    # root is cwd (the directory containing parbaked.toml — same
-    # convention as ``require_in_project`` / ``_autoload_consumer_models``).
-    project_root = Path.cwd()
-    consumer_code_files = _copy_consumer_code(
-        project_root,
-        output_dir,
-        warnings_out=warnings_out,
-    )
-
-    # Manifest pointing at the public Data Format Guarantees doc.
-    # ``live_dialect`` lets the manifest tell the operator which of the
-    # per-dialect schema files ``schema.sql`` is a copy of (#577).
-    manifest_dialect = "sqlite" if live_dialect != "postgresql" else "postgres"
-    (output_dir / "MANIFEST.md").write_text(
-        _render_manifest(
-            config,
-            row_counts,
-            consumer_table_names,
-            live_dialect=manifest_dialect,
-            consumer_code_files=consumer_code_files,
-        )
-    )
 
     return output_dir

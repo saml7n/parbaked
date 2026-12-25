@@ -160,15 +160,15 @@ See [#60](https://github.com/saml7n/parbaked/issues/60) for the eject command. T
 
 `shutil.rmtree` is never run on the output directory. Files are overwritten by name. When re-ejecting over a prior export, a bounded sweep deletes `data/<old-table>.csv` files that were in the prior `MANIFEST.md`'s table list but aren't in the new export — bounded to `data/`, never touching anything outside it. Sidecar files (deploy notes, hand-written READMEs) you keep alongside the export survive every re-eject.
 
-The versioned sentinel is part of the format contract. The leading `# parbaked-export` prefix stays so older consumers can recognise it as an eject archive. The version distinguishes the original v1 CSV encoding from the lossless NULL-marker escape in v2.
+The versioned sentinel is part of the format contract. The leading `# parbaked-export` prefix stays so older consumers can recognise it as an eject archive. CSVs and the manifest are staged together before replacing the previous files. The version distinguishes the original v1 CSV encoding from the reversible escapes in v2.
 
 ### CSV NULL marker (#811)
 
 After CSV parsing, a cell containing exactly **`\N` (backslash + capital N)** represents SQL NULL. In v2, any non-NULL value consisting entirely of backslashes followed by a capital N gets one extra leading backslash. For example, SQL NULL, literal `\N`, and literal `\\N` are written as `\N`, `\\N`, and `\\\N`, respectively. The empty string remains distinct from all of them.
 
-To load into PostgreSQL or SQLite, parse the CSV with a reader such as Python's `csv.DictReader`. Convert exact `\N` to `None` first. For v2 only, strip one leading backslash from remaining matches of the pattern `r"\\+N"` (full cell). Bind the decoded values in INSERT statements with your database driver. Direct CSV import with a NULL setting alone does not decode escaped literals; for bulk loading, stage the CSV in text columns and decode the cells before loading the final tables.
+In v2, text beginning with a spreadsheet formula trigger (`=`, `+`, `-`, `@`, tab, or carriage return) or an apostrophe gains one leading apostrophe. After parsing a v2 cell, remove one apostrophe if it is followed by a formula trigger or another apostrophe. Do not remove apostrophes from v1 cells, where inserted and literal apostrophes cannot always be distinguished.
 
-For a v1 archive, do not strip a leading backslash. Literal `\N` and SQL NULL were indistinguishable in v1, so the original value cannot be recovered from that cell alone. The shared Python decoder is `parbaked.eject._deserialize_cell` (pass `format_version=1` for v1 archives).
+To load into PostgreSQL or SQLite, parse the CSV with a reader such as Python's `csv.DictReader`. Convert exact `\N` to `None` first. For v2 only, strip one leading backslash from remaining full-cell matches of `r"\\+N"` and undo the apostrophe escape described above. The Python helper `parbaked.eject._deserialize_cell` uses v1 semantics by default; pass `format_version=2` only if the manifest says `(v2)`. Literal `\N` and SQL NULL are indistinguishable in v1. Bind the decoded values in INSERT statements, or stage the CSV in text columns for bulk loading. Direct CSV import with a NULL setting alone does not decode escaped literals.
 
 ### Consumer-code copy (#812)
 
