@@ -8,28 +8,28 @@ Starlette's `app.add_middleware(...)` is LIFO (last registered is outermost). `p
 
 | Execution order | Registration order | Middleware class | Owner | Mandatory / Optional | Purpose |
 |---|---|---|---|---|---|
-| 1 (outermost) | 6 | `_RateLimitPolicyHeaderMiddleware` | Kernel (`parbaked.ratelimit`) | **Mandatory** | Stamps `x-ratelimit-policy` on all responses, including 429s emitted by `_PreHandlerRateLimitMiddleware`. |
-| 2 | 5 | `_PreHandlerRateLimitMiddleware` | Kernel (`parbaked.ratelimit`) | **Mandatory** | Enforces per-IP rate limits before body parsing or validation so rejected requests still count against brute-force buckets (#922). |
-| 3 | 4 | `SecurityHeadersMiddleware` | Kernel (`parbaked.security_headers`) | **Mandatory** | Mints a per-request CSP nonce (`scope["state"]["csp_nonce"]`) on the way in; stamps `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` on all responses and `Content-Security-Policy` on `text/html` responses on the way out (#200, #262, #567). |
+| 1 (outermost) | 6 | `SecurityHeadersMiddleware` | Kernel (`parbaked.security_headers`) | **Mandatory** | Mints a per-request CSP nonce (`scope["state"]["csp_nonce"]`) on the way in; stamps `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` (plus production `Strict-Transport-Security`) on all responses — including short-circuited `429`s — and `Content-Security-Policy` on `text/html` responses on the way out (#200, #262, #567). |
+| 2 | 5 | `_RateLimitPolicyHeaderMiddleware` | Kernel (`parbaked.ratelimit`) | **Mandatory** | Stamps `x-ratelimit-policy` on all responses, including 429s emitted by `_PreHandlerRateLimitMiddleware`. |
+| 3 | 4 | `_PreHandlerRateLimitMiddleware` | Kernel (`parbaked.ratelimit`) | **Mandatory** | Enforces per-IP rate limits before body parsing or validation so rejected requests still count against brute-force buckets (#922). |
 | 4 | 3 | `ContentTypeGuardMiddleware` | Kernel (`parbaked.content_type_guard`) | **Mandatory** | Rejects non-`application/json` bodies on JSON-only `/auth/*` and `/admin/api/*` endpoints with HTTP 415 before Pydantic parses or echoes the body. |
 | 5 | 2 | `BodySizeLimitMiddleware` | Kernel (`parbaked.body_limit`) | **Mandatory** | Enforces chunked-encoding-safe request body byte caps (`config.max_body_kb`) and rejects oversize payloads with HTTP 413 (#533). |
-| 6 (innermost) | 1 | `SPAFallbackMiddleware` | Kernel (`parbaked.runtime`) | **Optional** | Only installed when `[frontend]` is configured and its static directory exists. Passes non-HTTP scopes (WebSocket, lifespan) and backend-reserved paths straight to FastAPI; intercepts 404s on `GET`/`HEAD` for non-reserved paths to serve static files or `index.html` with CSP nonce substitution (#797). |
+| 6 (innermost) | 1 | `SPAFallbackMiddleware` | Kernel (`parbaked.runtime`) | **Optional** | Only installed when `[frontend]` is configured and its static directory exists. Passes non-HTTP scopes (WebSocket, lifespan) and backend-reserved paths straight to FastAPI; intercepts unmatched `404`/`405` on `GET`/`HEAD` for non-reserved paths to serve static files or `index.html` with CSP nonce substitution (#797). |
 
 ## Required Ordering and Why
 
 Every adjacent ordering boundary is load-bearing. Reordering any pair reintroduces a concrete security or correctness bug:
 
-1. **`_RateLimitPolicyHeaderMiddleware` outside `_PreHandlerRateLimitMiddleware`**
+1. **`SecurityHeadersMiddleware` outermost (outside `_RateLimitPolicyHeaderMiddleware`, `_PreHandlerRateLimitMiddleware`, `ContentTypeGuardMiddleware`, `BodySizeLimitMiddleware`, and `SPAFallbackMiddleware`)**
+   - *Why:* (a) Every response — including short-circuited `429` rate-limit rejections, `415`, `413`, and `404` — must receive `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, and (in production) `Strict-Transport-Security` on the way out (#567); (b) `SecurityHeadersMiddleware` mints `scope["state"]["csp_nonce"]` before `SPAFallbackMiddleware` serves `index.html` so the nonce placeholder can be substituted (#262).
+   - *Attack / regression example:* If `SecurityHeadersMiddleware` sat inside `_PreHandlerRateLimitMiddleware`, `429` responses would lose HSTS and `X-Content-Type-Options: nosniff`; if `SPAFallbackMiddleware` sat outside `SecurityHeadersMiddleware`, `scope["state"]["csp_nonce"]` would not exist yet, leaving `{{__CSP_NONCE__}}` unreplaced in `index.html` and breaking every inline script under CSP.
+
+2. **`_RateLimitPolicyHeaderMiddleware` outside `_PreHandlerRateLimitMiddleware`**
    - *Why:* When `_PreHandlerRateLimitMiddleware` short-circuits a request with HTTP `429 Too Many Requests`, only middlewares outside it see the response.
    - *Attack / regression example:* If reversed, `429` responses lose their `x-ratelimit-policy` header, breaking client backoff and the #360 contract.
 
-2. **`_PreHandlerRateLimitMiddleware` outside `ContentTypeGuardMiddleware` and `BodySizeLimitMiddleware`**
+3. **`_PreHandlerRateLimitMiddleware` outside `ContentTypeGuardMiddleware` and `BodySizeLimitMiddleware`**
    - *Why:* Brute-force and DoS probes must consume rate-limit tokens even when they send malformed Content-Types (`415`) or oversize bodies (`413`).
    - *Attack / regression example:* An attacker sending `multipart/form-data` or 100 KB payloads to `/auth/login` would get `415`/`413` responses without ever tripping the per-IP rate limit (#922).
-
-3. **`SecurityHeadersMiddleware` outside `ContentTypeGuardMiddleware`, `BodySizeLimitMiddleware`, and `SPAFallbackMiddleware`**
-   - *Why:* (a) `SecurityHeadersMiddleware` mints `scope["state"]["csp_nonce"]` before `SPAFallbackMiddleware` serves `index.html` so the nonce placeholder can be substituted (#262); (b) every error response (`415`, `413`, `404`) receives `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy` on the way out (#567).
-   - *Attack / regression example:* If `SPAFallbackMiddleware` sat outside `SecurityHeadersMiddleware`, `scope["state"]["csp_nonce"]` would not exist yet, leaving `{{__CSP_NONCE__}}` unreplaced in `index.html` and breaking every inline script under CSP.
 
 4. **`ContentTypeGuardMiddleware` outside `BodySizeLimitMiddleware`**
    - *Why:* Requests with disallowed Content-Types (`multipart/form-data`, `text/plain`) on JSON-only auth endpoints are rejected immediately with `415` before buffering the request body.
