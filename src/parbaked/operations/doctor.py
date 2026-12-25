@@ -172,6 +172,13 @@ def _check_schema_drift(config: ParbakedConfig, project_root: Path) -> DoctorChe
             message="Skipped schema drift check (no database file yet).",
         )
 
+    if config.database_url.startswith("sqlite") and db_path is None:
+        return DoctorCheck(
+            name="schema_drift",
+            status="pass",
+            message="In-memory SQLite database — skipping schema drift check.",
+        )
+
     # Ensure core parbaked tables are registered in SQLModel.metadata.
     import parbaked.auth.models  # noqa: F401
     import parbaked.queue  # noqa: F401
@@ -322,8 +329,9 @@ def _check_secrets(config: ParbakedConfig, project_root: Path) -> DoctorCheck:
         if is_prod:
             fails.append("PARBAKED_APPROVAL_TOKEN_SECRET is missing")
     elif len(approval_secret) < MIN_JWT_SECRET_LEN:
-        msg = f"PARBAKED_APPROVAL_TOKEN_SECRET is shorter than {MIN_JWT_SECRET_LEN} characters"
-        (fails if is_prod else warns).append(msg)
+        warns.append(
+            f"PARBAKED_APPROVAL_TOKEN_SECRET is shorter than {MIN_JWT_SECRET_LEN} characters"
+        )
 
     if is_prod and not config.admin_email:
         admin_pw = getattr(config, "admin_password", None) or os.environ.get(
@@ -335,7 +343,12 @@ def _check_secrets(config: ParbakedConfig, project_root: Path) -> DoctorCheck:
     secrets_file = project_root / ".parbaked.json"
     if secrets_file.exists():
         if is_prod:
-            fails.append(".parbaked.json must not be used in prod (use env vars)")
+            if not jwt_secret or not approval_secret:
+                fails.append(".parbaked.json must not be used in prod (use env vars)")
+            else:
+                warns.append(
+                    ".parbaked.json exists on disk in prod (unused because env vars are set)"
+                )
         if os.name == "posix":
             with contextlib.suppress(OSError):
                 mode = stat.S_IMODE(secrets_file.stat().st_mode)
@@ -368,6 +381,12 @@ def _check_secrets(config: ParbakedConfig, project_root: Path) -> DoctorCheck:
 
 def _check_migrations(config: ParbakedConfig, project_root: Path) -> DoctorCheck:
     db_path = _resolve_sqlite_path(config.database_url, project_root)
+    if config.database_url.startswith("sqlite") and db_path is None:
+        return DoctorCheck(
+            name="migrations",
+            status="pass",
+            message="In-memory SQLite database — skipping migrations check.",
+        )
     if db_path is not None and not db_path.exists():
         return DoctorCheck(
             name="migrations",
@@ -431,7 +450,7 @@ def _check_email(config: ParbakedConfig) -> DoctorCheck:
         "transport": status.transport,
         "sandbox_sender": status.sandbox_sender,
     }
-    if status.sandbox_sender:
+    if status.mode == "resend" and status.sandbox_sender:
         return DoctorCheck(
             name="email",
             status="warn",
