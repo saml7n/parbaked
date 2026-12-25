@@ -391,6 +391,32 @@ class _EmailConfig(BaseModel):
     subjects: EmailSubjects = Field(default_factory=EmailSubjects)
 
 
+class BackupsConfig(BaseModel):
+    """``[backups]`` block in parbaked.toml (#704).
+
+    Single-word keys so the ``_`` env-nested delimiter maps
+    ``PARBAKED_BACKUPS_DIR`` / ``PARBAKED_BACKUPS_DAILY`` cleanly.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(
+        default=True,
+        description="Run the scheduled backup job on app boot. Env: PARBAKED_BACKUPS_ENABLED.",
+    )
+    dir: str = Field(
+        default=".parbaked/backups",
+        min_length=1,
+        description=(
+            "Backup directory. Relative paths resolve against the project "
+            "root. Env: PARBAKED_BACKUPS_DIR."
+        ),
+    )
+    daily: int = Field(default=7, ge=1, description="Daily backups to keep.")
+    weekly: int = Field(default=4, ge=0, description="Weekly backups to keep.")
+    hours: int = Field(default=24, ge=1, description="Hours between scheduled backups.")
+
+
 _RATELIMIT_RE = re.compile(r"^\d+/(second|seconds|minute|minutes|hour|hours|day|days)$")
 """Strict slowapi ``<count>/<period>`` shape (#622).
 
@@ -764,6 +790,15 @@ class ParbakedConfig(BaseSettings):
             "(if ``build_command`` is set) and the runtime mounts the "
             "frontend at ``/``. Absent = backend-only mode (no behaviour "
             "change). See :class:`FrontendConfig` for the field shape."
+        ),
+    )
+
+    # ---- Backups (#704) -------------------------------------------------
+    backups: BackupsConfig = Field(
+        default_factory=BackupsConfig,
+        description=(
+            "``[backups]`` block in parbaked.toml (#704): scheduled SQLite "
+            "backups and retention. See :class:`BackupsConfig`."
         ),
     )
 

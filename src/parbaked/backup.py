@@ -1,0 +1,441 @@
+"""SQLite backup, retention and restore (#704).
+
+Backups use SQLite's online backup API so they are consistent while the
+server is running. Files are plain SQLite databases, so they remain
+portable after ``parbaked eject``.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import os
+import re
+import shutil
+import sqlite3
+import threading
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import IO, Any
+
+from sqlalchemy.engine import make_url
+
+from parbaked.config import ParbakedConfig
+
+logger = logging.getLogger("parbaked.backup")
+
+SCHEDULED_NAME_RE = re.compile(r"^parbaked-(\d{4}-\d{2}-\d{2})\.db$")
+LOCK_SUFFIX = ".server.lock"
+
+
+class BackupError(Exception):
+    """Operator-facing backup/restore failure with a friendly message."""
+
+
+@dataclass(frozen=True)
+class BackupInfo:
+    name: str
+    path: Path
+    size_bytes: int
+    modified_at: datetime
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "path": str(self.path),
+            "size_bytes": self.size_bytes,
+            "modified_at": self.modified_at.isoformat(),
+        }
+
+
+def sqlite_db_path(database_url: str) -> Path:
+    """Return the on-disk SQLite file for ``database_url`` or raise."""
+    try:
+        url = make_url(database_url)
+    except Exception as exc:  # noqa: BLE001 — surface any parse failure uniformly
+        raise BackupError(f"PARBAKED_DATABASE_URL is not a valid URL: {exc}") from exc
+    if url.get_backend_name() != "sqlite":
+        raise BackupError(
+            "Backups support SQLite databases only; "
+            f"PARBAKED_DATABASE_URL uses {url.get_backend_name()!r}."
+        )
+    database = url.database or ""
+    if not database or database == ":memory:" or database.startswith("file::memory:"):
+        raise BackupError("Backups need a file-backed SQLite database, not an in-memory one.")
+    if database.startswith("file:"):
+        raise BackupError("Backups need a plain sqlite:///path database URL, not a file: URI.")
+    return Path(database)
+
+
+def backup_dir(config: ParbakedConfig, project_root: Path | None = None) -> Path:
+    """Resolve the configured backup directory against ``project_root``."""
+    path = Path(config.backups.dir).expanduser()
+    if path.is_absolute():
+        return path
+    return (project_root or Path.cwd()) / path
+
+
+def scheduled_backup_name(day: date) -> str:
+    return f"parbaked-{day.isoformat()}.db"
+
+
+def _connect_ro(path: Path) -> sqlite3.Connection:
+    return sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+
+
+def create_backup(db_path: Path, out_path: Path) -> BackupInfo:
+    """Write a consistent copy of ``db_path`` to ``out_path``.
+
+    Writes to a temporary sibling first and renames, so a crash never
+    leaves a truncated file under the final name.
+    """
+    if not db_path.is_file():
+        raise BackupError(f"Database file not found: {db_path}")
+    if out_path.exists() and out_path.is_dir():
+        raise BackupError(f"Backup output path is a directory: {out_path}")
+    if out_path.resolve() == db_path.resolve():
+        raise BackupError("Backup output path must differ from the live database.")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_name(f".{out_path.name}.tmp-{os.getpid()}")
+    with contextlib.suppress(FileNotFoundError):
+        tmp.unlink()
+    os.close(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    try:
+        src = _connect_ro(db_path)
+        try:
+            dst = sqlite3.connect(tmp)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+        os.replace(tmp, out_path)
+    except sqlite3.Error as exc:
+        raise BackupError(f"SQLite backup failed: {exc}") from exc
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            tmp.unlink()
+    with contextlib.suppress(OSError):
+        os.chmod(out_path, 0o600)
+    return _info(out_path)
+
+
+def _info(path: Path) -> BackupInfo:
+    stat = path.stat()
+    return BackupInfo(
+        name=path.name,
+        path=path,
+        size_bytes=stat.st_size,
+        modified_at=datetime.fromtimestamp(stat.st_mtime, tz=UTC),
+    )
+
+
+def list_backups(directory: Path) -> list[BackupInfo]:
+    """Return ``*.db`` files in ``directory``, newest first."""
+    if not directory.is_dir():
+        return []
+    items = [
+        _info(p)
+        for p in directory.iterdir()
+        if p.is_file() and p.suffix == ".db" and not p.name.startswith(".")
+    ]
+    return sorted(items, key=lambda i: (i.modified_at, i.name), reverse=True)
+
+
+def apply_retention(
+    directory: Path, *, daily: int, weekly: int, protect: Path | None = None
+) -> list[Path]:
+    """Delete scheduled backups outside the retention window.
+
+    Keeps the newest ``daily`` dated files plus the newest file of each of
+    the ``weekly`` most recent ISO weeks. Only ``parbaked-YYYY-MM-DD.db``
+    files are considered; manual ``--out`` and pre-restore files are kept.
+    ``protect`` (the live database) is never deleted.
+    """
+    if not directory.is_dir():
+        return []
+    dated: list[tuple[date, Path]] = []
+    for path in directory.iterdir():
+        match = SCHEDULED_NAME_RE.match(path.name)
+        if not match or not path.is_file():
+            continue
+        try:
+            dated.append((date.fromisoformat(match.group(1)), path))
+        except ValueError:
+            continue
+    dated.sort(reverse=True)
+    keep = {p for _, p in dated[:daily]}
+    weeks_seen: list[tuple[int, int]] = []
+    for day, path in dated:
+        week = day.isocalendar()[:2]
+        if week in weeks_seen:
+            continue
+        if len(weeks_seen) >= weekly:
+            break
+        weeks_seen.append(week)
+        keep.add(path)
+    protected = protect.resolve() if protect is not None else None
+    removed = []
+    for _, path in dated:
+        if path not in keep and path.resolve() != protected:
+            with contextlib.suppress(FileNotFoundError):
+                path.unlink()
+            removed.append(path)
+    return removed
+
+
+def run_scheduled_backup(
+    db_path: Path, directory: Path, *, daily: int, weekly: int, today: date | None = None
+) -> BackupInfo | None:
+    """Create today's scheduled backup if missing, then apply retention."""
+    target = directory / scheduled_backup_name(today or datetime.now(UTC).date())
+    info = None if target.exists() else create_backup(db_path, target)
+    apply_retention(directory, daily=daily, weekly=weekly, protect=db_path)
+    return info
+
+
+def backup_schema_version(path: Path) -> int:
+    """Validate ``path`` as a parbaked SQLite DB and return its schema version."""
+    if not path.is_file():
+        raise BackupError(f"Backup file not found: {path}")
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(16)
+    except OSError as exc:
+        raise BackupError(f"Cannot read backup file {path}: {exc}") from exc
+    if header != b"SQLite format 3\x00":
+        raise BackupError(f"{path} is not a SQLite database.")
+    try:
+        conn = _connect_ro(path)
+        try:
+            check = conn.execute("PRAGMA quick_check").fetchone()
+            if not check or check[0] != "ok":
+                raise BackupError(f"{path} failed SQLite integrity check: {check and check[0]}")
+            rows = conn.execute("SELECT version FROM _parbaked_schema_version").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        raise BackupError(
+            f"{path} is not a parbaked database (no readable _parbaked_schema_version): {exc}"
+        ) from exc
+    # Mirror migrations._runner._current_version: no row means version 0.
+    if not rows:
+        return 0
+    if len(rows) != 1 or not isinstance(rows[0][0], int) or rows[0][0] < 0:
+        raise BackupError(f"{path} has an unrecognised _parbaked_schema_version table.")
+    return rows[0][0]
+
+
+def lock_path(db_path: Path) -> Path:
+    return db_path.with_name(db_path.name + LOCK_SUFFIX)
+
+
+def _try_lock(fh: IO[str]) -> bool:
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _unlock(fh: IO[str]) -> None:
+    with contextlib.suppress(OSError):
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+class ServerLock:
+    """OS file lock a running server holds on ``<db>.server.lock``.
+
+    The kernel releases it automatically when the process exits, so a
+    crashed server never leaves a stale lock behind.
+    """
+
+    def __init__(self, db_path: Path) -> None:
+        self.path = lock_path(db_path)
+        self._fh: IO[str] | None = None
+
+    def acquire(self) -> bool:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fh = self.path.open("a+")
+        except OSError:
+            return False
+        if not _try_lock(fh):
+            fh.close()
+            return False
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"{os.getpid()}\n")
+        fh.flush()
+        self._fh = fh
+        return True
+
+    def release(self) -> None:
+        if self._fh is None:
+            return
+        with contextlib.suppress(OSError):
+            self.path.unlink()
+        _unlock(self._fh)
+        self._fh.close()
+        self._fh = None
+
+
+def server_running(db_path: Path) -> bool:
+    """True when another process holds the server lock for ``db_path``."""
+    path = lock_path(db_path)
+    if not path.exists():
+        return False
+    try:
+        fh = path.open("a+")
+    except OSError:
+        return False
+    try:
+        if _try_lock(fh):
+            _unlock(fh)
+            return False
+        return True
+    finally:
+        fh.close()
+
+
+def _raw_copy(db_path: Path, out_path: Path) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(db_path, out_path)
+    wal = db_path.with_name(db_path.name + "-wal")
+    if wal.is_file():
+        shutil.copy2(wal, out_path.with_name(out_path.name + "-wal"))
+    with contextlib.suppress(OSError):
+        os.chmod(out_path, 0o600)
+
+
+def _replace_db_file(backup_path: Path, db_path: Path) -> None:
+    """Swap the live file for a copy of ``backup_path`` when SQLite cannot
+    write into it (e.g. the live file is corrupt). Only safe with no server
+    running, which the caller has checked."""
+    tmp = db_path.with_name(f".{db_path.name}.restore-{os.getpid()}")
+    try:
+        create_backup(backup_path, tmp)
+        for suffix in ("-wal", "-shm"):
+            with contextlib.suppress(FileNotFoundError):
+                db_path.with_name(db_path.name + suffix).unlink()
+        os.replace(tmp, db_path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            tmp.unlink()
+
+
+def restore_backup(
+    backup_path: Path,
+    db_path: Path,
+    *,
+    latest_version: int,
+    pre_restore_dir: Path,
+) -> dict[str, Any]:
+    """Replace the live DB contents with ``backup_path``.
+
+    Refuses while a server holds the lock or when the backup's schema is
+    newer than this install. Saves a pre-restore copy of the current DB
+    first so the restore itself can be undone.
+    """
+    if backup_path.resolve() == db_path.resolve():
+        raise BackupError("Backup path is the live database; choose a backup file.")
+    version = backup_schema_version(backup_path)
+    if version > latest_version:
+        raise BackupError(
+            f"Backup is at schema version {version} but this parbaked install only "
+            f"knows up to version {latest_version}. Upgrade parbaked before restoring."
+        )
+    if server_running(db_path):
+        raise BackupError(
+            "A parbaked server is running against this database. Stop it "
+            "(`parbaked dev` / the deployed app) before restoring."
+        )
+    pre_restore: Path | None = None
+    if db_path.exists():
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+        pre_restore = pre_restore_dir / f"pre-restore-{stamp}.db"
+        try:
+            create_backup(db_path, pre_restore)
+        except BackupError:
+            # Live DB unreadable by SQLite (corrupt): keep its raw bytes.
+            _raw_copy(db_path, pre_restore)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        src = _connect_ro(backup_path)
+        try:
+            dst = sqlite3.connect(db_path)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+    except sqlite3.DatabaseError:
+        _replace_db_file(backup_path, db_path)
+    except sqlite3.Error as exc:
+        raise BackupError(f"SQLite restore failed: {exc}") from exc
+    return {
+        "restored_from": str(backup_path),
+        "database": str(db_path),
+        "schema_version": version,
+        "pre_restore_backup": str(pre_restore) if pre_restore else None,
+    }
+
+
+class BackupScheduler:
+    """Daemon thread that takes the scheduled backup every ``hours``."""
+
+    def __init__(
+        self, db_path: Path, directory: Path, *, daily: int, weekly: int, hours: int
+    ) -> None:
+        self.db_path = db_path
+        self.directory = directory
+        self.daily = daily
+        self.weekly = weekly
+        self.interval = hours * 3600
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def tick(self) -> BackupInfo | None:
+        try:
+            return run_scheduled_backup(
+                self.db_path, self.directory, daily=self.daily, weekly=self.weekly
+            )
+        except (BackupError, OSError) as exc:
+            logger.error("Scheduled backup failed: %s", exc)
+            return None
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self.tick()
+            self._stop.wait(self.interval)
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._run, name="parbaked-backups", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+            self._thread = None

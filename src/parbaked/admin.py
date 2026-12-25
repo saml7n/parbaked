@@ -29,10 +29,12 @@ import secrets as _secrets
 import time
 from collections.abc import Callable
 from html import escape
+from pathlib import Path
+from urllib.parse import quote
 from uuid import UUID
 
 from fastapi import APIRouter, Cookie, Depends, Form, HTTPException, Query, Request, status
-from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from slowapi import Limiter
 from sqlalchemy import text
 from sqlmodel import Session, select
@@ -239,6 +241,7 @@ _DASHBOARD_HTML = """\
   <nav class="admin-nav">
     <a class="active" href="{users_href}">Users</a>
     <a href="{jobs_href}">Jobs</a>
+    <a href="{backups_href}">Backups</a>
   </nav>
 
   <h2>Pending</h2>
@@ -453,6 +456,7 @@ _JOBS_DASHBOARD_HTML = """\
   <nav class="admin-nav">
     <a href="{users_href}">Users</a>
     <a class="active" href="{jobs_href}">Jobs</a>
+    <a href="{backups_href}">Backups</a>
   </nav>
   <div class="filters">
     {filter_chips}
@@ -571,6 +575,7 @@ def _render_jobs_dashboard(
             summary=escape(f"{total} job(s) — error loading rows"),
             users_href=escape(prefix, quote=True),
             jobs_href=escape(f"{prefix}/jobs", quote=True),
+            backups_href=escape(f"{prefix}/backups", quote=True),
             filter_chips="",
             table_html=(
                 '<p class="empty">_parbaked_jobs row failed to '
@@ -635,6 +640,7 @@ def _render_jobs_dashboard(
         summary=escape(summary),
         users_href=escape(prefix, quote=True),
         jobs_href=escape(f"{prefix}/jobs", quote=True),
+        backups_href=escape(f"{prefix}/backups", quote=True),
         filter_chips=filter_chips_html,
         table_html=table_html,
         pager_html=pager_html,
@@ -695,6 +701,83 @@ def _render_job_row(row) -> str:
         f'<td class="error">{last_activity}</td>'
         "</tr>"
     )
+
+
+_BACKUPS_DASHBOARD_HTML = """\
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>parbaked admin · backups · {app_name}</title>
+<style>
+  :root {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
+  body {{ max-width: 72rem; margin: 2rem auto; padding: 0 1.5rem; color: #111; }}
+  h1 {{ font-size: 1.4rem; margin-bottom: 0.25rem; }}
+  .sub {{ color: #666; font-size: 0.875rem; margin-bottom: 1rem; }}
+  nav.admin-nav {{ margin-bottom: 1rem; font-size: 0.875rem; }}
+  nav.admin-nav a {{ margin-right: 1rem; color: #2563eb; text-decoration: none; }}
+  nav.admin-nav a.active {{ color: #111; font-weight: 600; text-decoration: underline; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 0.875rem; }}
+  th, td {{ text-align: left; padding: 0.45rem 0.6rem; border-bottom: 1px solid #eee; }}
+  th {{ font-weight: 600; color: #555; background: #fafafa; }}
+  td.size {{ text-align: right; font-variant-numeric: tabular-nums; }}
+  .empty {{ color: #888; font-style: italic; padding: 0.75rem; }}
+  a.download {{ color: #2563eb; text-decoration: none; }}
+</style>
+</head>
+<body>
+  <h1>parbaked admin · backups</h1>
+  <p class="sub">{summary}</p>
+  <nav class="admin-nav">
+    <a href="{users_href}">Users</a>
+    <a href="{jobs_href}">Jobs</a>
+    <a class="active" href="{backups_href}">Backups</a>
+  </nav>
+  {table_html}
+</body>
+</html>
+"""
+
+
+def _backups_directory(request: Request, config: ParbakedConfig) -> Path:
+    """The dir the runtime resolved against the project root, else config."""
+    from parbaked.backup import backup_dir
+
+    resolved = getattr(request.app.state, "parbaked_backup_dir", None)
+    return resolved if resolved is not None else backup_dir(config)
+
+
+def _render_backups_dashboard(
+    *, config: ParbakedConfig, directory: Path, prefix: str
+) -> HTMLResponse:
+    """Render ``/auth/admin/backups`` (#704): name, size, timestamp, download."""
+    from parbaked.backup import list_backups
+
+    items = list_backups(directory)
+    if not items:
+        table_html = '<p class="empty">No backups yet.</p>'
+    else:
+        rows = []
+        for item in items:
+            href = escape(f"{prefix}/backups/{quote(item.name)}", quote=True)
+            rows.append(
+                "<tr>"
+                f"<td>{escape(item.name)}</td>"
+                f'<td class="size">{item.size_bytes:,} bytes</td>'
+                f"<td>{escape(item.modified_at.strftime('%Y-%m-%d %H:%M:%S UTC'))}</td>"
+                f'<td><a class="download" href="{href}" download>Download</a></td>'
+                "</tr>"
+            )
+        table_html = _table(rows, ["file", "size", "modified", ""])
+    body = _BACKUPS_DASHBOARD_HTML.format(
+        app_name=escape(config.app_name),
+        summary=escape(f"{len(items)} backup(s) in {directory}"),
+        users_href=escape(prefix, quote=True),
+        jobs_href=escape(f"{prefix}/jobs", quote=True),
+        backups_href=escape(f"{prefix}/backups", quote=True),
+        table_html=table_html,
+    )
+    return HTMLResponse(body)
 
 
 def build_admin_router(
@@ -1072,6 +1155,7 @@ def build_admin_router(
                 # routes to the new dashboard at ``/auth/admin/jobs``.
                 users_href=escape(prefix, quote=True),
                 jobs_href=escape(f"{prefix}/jobs", quote=True),
+                backups_href=escape(f"{prefix}/backups", quote=True),
             )
         )
         _set_csrf_cookie(response, csrf)
@@ -1161,5 +1245,31 @@ def build_admin_router(
             prefix=prefix,
         )
         return response
+
+    @router.get(
+        "/backups",
+        response_class=HTMLResponse,
+        dependencies=[Depends(_require_admin)],
+    )
+    def backups_dashboard(request: Request) -> HTMLResponse:
+        return _render_backups_dashboard(
+            config=config, directory=_backups_directory(request, config), prefix=prefix
+        )
+
+    @router.get("/backups/{name}", dependencies=[Depends(_require_admin)])
+    def backups_download(request: Request, name: str) -> FileResponse:
+        from parbaked.backup import list_backups
+
+        # Only names from the listing are served — never a caller-built path.
+        directory = _backups_directory(request, config)
+        match = next((item for item in list_backups(directory) if item.name == name), None)
+        if match is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Backup not found")
+        return FileResponse(
+            match.path,
+            media_type="application/vnd.sqlite3",
+            filename=match.name,
+            headers={"Cache-Control": "no-store"},
+        )
 
     return router

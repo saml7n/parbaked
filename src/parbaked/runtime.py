@@ -768,6 +768,53 @@ def create_app(
     )
 
 
+def _start_backup_services(
+    app: FastAPI, config: ParbakedConfig, database: str | None, project_root: Path
+) -> None:
+    """Hold the server lock and start scheduled backups (#704).
+
+    The lock lets ``parbaked restore`` refuse while a server is using the
+    database. Both are skipped for non-file SQLite databases.
+    """
+    from parbaked import backup as _backup
+
+    if not database or database == ":memory:":
+        return
+    if database.startswith("file:"):
+        logger.warning(
+            "Scheduled backups and the restore lock are off: %r is a SQLite file: URI; "
+            "use a plain sqlite:///path database URL to enable them.",
+            database,
+        )
+        return
+    db_path = Path(database)
+    backups_path = _backup.backup_dir(config, project_root)
+    app.state.parbaked_backup_dir = backups_path
+    lock = _backup.ServerLock(db_path)
+    if lock.acquire():
+        app.state.parbaked_server_lock = lock
+    else:
+        logger.warning("Could not acquire server lock %s; restore guard inactive.", lock.path)
+
+    scheduler = None
+    if config.backups.enabled:
+        scheduler = _backup.BackupScheduler(
+            db_path,
+            backups_path,
+            daily=config.backups.daily,
+            weekly=config.backups.weekly,
+            hours=config.backups.hours,
+        )
+        scheduler.start()
+        app.state.parbaked_backup_scheduler = scheduler
+
+    @app.on_event("shutdown")
+    def _stop_backup_services() -> None:
+        if scheduler is not None:
+            scheduler.stop()
+        lock.release()
+
+
 def _create_app_inner(
     *,
     config: ParbakedConfig | None,
@@ -983,6 +1030,8 @@ def _create_app_inner(
             # ``stop()`` is idempotent — safe even if uvicorn fires
             # shutdown twice during a noisy reload cycle.
             worker.stop()
+
+    _start_backup_services(app, pb.config, pb.engine.url.database, project_root)
 
     if show_banner:
         # Stash the discovery snapshot on the instance so the banner

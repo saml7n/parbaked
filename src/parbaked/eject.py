@@ -998,6 +998,7 @@ _ENV_FIELD_METADATA: dict[str, _EnvFieldMeta] = {
     # round-trips reliably (PARBAKED_EMAIL_SUBJECTS_USER_VERIFY=... lands
     # on config.email.subjects.user_verify). Expand into one line per leaf.
     "email": _EnvFieldMeta("nested_dunder"),
+    "backups": _EnvFieldMeta("nested_dunder"),
     # #926: ``frontend: FrontendConfig | None`` — env_nested_delimiter is
     # unreliable for ``Optional[BaseModel]`` in pydantic-settings (setting
     # one nested var instantiates the model but doesn't apply the value).

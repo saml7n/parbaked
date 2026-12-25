@@ -1,0 +1,573 @@
+"""Backup, retention, restore and admin backups page (#704)."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import threading
+from datetime import date, timedelta
+from io import StringIO
+from pathlib import Path
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlmodel import create_engine
+
+from parbaked import ParbakedConfig
+from parbaked.app import Parbaked
+from parbaked.backup import (
+    BackupError,
+    BackupScheduler,
+    ServerLock,
+    apply_retention,
+    backup_dir,
+    backup_schema_version,
+    create_backup,
+    list_backups,
+    restore_backup,
+    run_scheduled_backup,
+    scheduled_backup_name,
+    server_running,
+    sqlite_db_path,
+)
+from parbaked.email.console import ConsoleEmail
+from parbaked.migrations import LATEST_VERSION as _LATEST
+from parbaked.migrations import apply_migrations
+from tests._admin_helpers import admin_login
+
+LATEST_VERSION = _LATEST()
+
+pytestmark = pytest.mark.usefixtures("hermetic_parbaked_env")
+
+
+def _make_db(path: Path, marker: str = "original") -> Path:
+    engine = create_engine(f"sqlite:///{path}")
+    apply_migrations(engine)
+    engine.dispose()
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS marker (v TEXT)")
+        conn.execute("DELETE FROM marker")
+        conn.execute("INSERT INTO marker VALUES (?)", (marker,))
+    return path
+
+
+def _marker(path: Path) -> str:
+    with sqlite3.connect(path) as conn:
+        return conn.execute("SELECT v FROM marker").fetchone()[0]
+
+
+def _set_version(path: Path, version: int) -> None:
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE _parbaked_schema_version SET version = ?", (version,))
+
+
+# ---- core -----------------------------------------------------------
+
+
+def test_create_backup_is_consistent_sqlite_copy(tmp_path: Path) -> None:
+    db = _make_db(tmp_path / "app.db")
+    info = create_backup(db, tmp_path / "out" / "b.db")
+    assert info.path.read_bytes()[:16] == b"SQLite format 3\x00"
+    assert _marker(info.path) == "original"
+    assert backup_schema_version(info.path) == LATEST_VERSION
+    assert not [p for p in info.path.parent.iterdir() if p.name.startswith(".")]
+
+
+def test_create_backup_while_writer_holds_open_transaction(tmp_path: Path) -> None:
+    db = _make_db(tmp_path / "app.db")
+    writer = sqlite3.connect(db)
+    writer.execute("BEGIN")
+    writer.execute("INSERT INTO marker VALUES ('uncommitted')")
+    try:
+        info = create_backup(db, tmp_path / "b.db")
+    finally:
+        writer.rollback()
+        writer.close()
+    with sqlite3.connect(info.path) as conn:
+        assert [r[0] for r in conn.execute("SELECT v FROM marker")] == ["original"]
+
+
+def test_create_backup_rejects_missing_db_and_same_path(tmp_path: Path) -> None:
+    with pytest.raises(BackupError, match="not found"):
+        create_backup(tmp_path / "missing.db", tmp_path / "b.db")
+    db = _make_db(tmp_path / "app.db")
+    with pytest.raises(BackupError, match="differ"):
+        create_backup(db, db)
+
+
+@pytest.mark.parametrize(
+    "url", ["sqlite://", "sqlite:///:memory:", "postgresql://u@h/db", "not a url"]
+)
+def test_sqlite_db_path_rejects_unsupported_urls(url: str) -> None:
+    with pytest.raises(BackupError):
+        sqlite_db_path(url)
+
+
+def test_backups_enabled_by_default() -> None:
+    cfg = ParbakedConfig()
+    assert cfg.backups.enabled is True
+    assert (cfg.backups.daily, cfg.backups.weekly, cfg.backups.hours) == (7, 4, 24)
+
+
+def test_backup_dir_relative_and_absolute(tmp_path: Path) -> None:
+    assert backup_dir(ParbakedConfig(), tmp_path) == tmp_path / ".parbaked" / "backups"
+    cfg = ParbakedConfig(backups={"dir": str(tmp_path / "abs")})
+    assert backup_dir(cfg, Path("/elsewhere")) == tmp_path / "abs"
+
+
+def test_backups_config_env_and_toml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "parbaked.toml").write_text("[backups]\ndaily = 3\nweekly = 2\nhours = 6\n")
+    monkeypatch.setenv("PARBAKED_BACKUPS_DIR", "/data/backups")
+    cfg = ParbakedConfig.from_project_root(tmp_path)
+    assert (cfg.backups.daily, cfg.backups.weekly, cfg.backups.hours) == (3, 2, 6)
+    assert cfg.backups.dir == "/data/backups"
+    assert cfg.backups.enabled is True
+
+
+def test_backups_config_rejects_unknown_key(tmp_path: Path) -> None:
+    (tmp_path / "parbaked.toml").write_text("[backups]\nkeep = 3\n")
+    with pytest.raises(ValueError):
+        ParbakedConfig.from_project_root(tmp_path)
+
+
+def test_retention_keeps_daily_and_weekly(tmp_path: Path) -> None:
+    start = date(2026, 1, 1)
+    for i in range(60):
+        (tmp_path / scheduled_backup_name(start + timedelta(days=i))).write_bytes(b"x")
+    manual = tmp_path / "manual.db"
+    manual.write_bytes(b"x")
+    pre = tmp_path / "pre-restore-20260101T000000000000Z.db"
+    pre.write_bytes(b"x")
+
+    apply_retention(tmp_path, daily=7, weekly=4)
+
+    kept = sorted(p.name for p in tmp_path.glob("parbaked-*.db"))
+    newest = [scheduled_backup_name(start + timedelta(days=59 - i)) for i in range(7)]
+    assert set(newest) <= set(kept)
+    weeks = {date.fromisoformat(n[9:19]).isocalendar()[:2] for n in kept}
+    assert len(weeks) == 4
+    assert len(kept) <= 7 + 4
+    assert manual.exists() and pre.exists()
+
+
+def test_retention_weekly_zero_keeps_only_daily(tmp_path: Path) -> None:
+    for i in range(10):
+        (tmp_path / scheduled_backup_name(date(2026, 3, 1) + timedelta(days=i))).write_bytes(b"x")
+    apply_retention(tmp_path, daily=2, weekly=0)
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "parbaked-2026-03-09.db",
+        "parbaked-2026-03-10.db",
+    ]
+
+
+def test_run_scheduled_backup_idempotent_per_day(tmp_path: Path) -> None:
+    db = _make_db(tmp_path / "app.db")
+    out = tmp_path / "bk"
+    day = date(2026, 5, 4)
+    first = run_scheduled_backup(db, out, daily=7, weekly=4, today=day)
+    assert first is not None and first.name == "parbaked-2026-05-04.db"
+    assert run_scheduled_backup(db, out, daily=7, weekly=4, today=day) is None
+    assert [i.name for i in list_backups(out)] == ["parbaked-2026-05-04.db"]
+
+
+@pytest.mark.backup_scheduler
+def test_scheduler_runs_on_start_and_stops(tmp_path: Path) -> None:
+    db = _make_db(tmp_path / "app.db")
+    sched = BackupScheduler(db, tmp_path / "bk", daily=7, weekly=4, hours=24)
+    done = threading.Event()
+    orig = sched.tick
+
+    def tick():
+        result = orig()
+        done.set()
+        return result
+
+    sched.tick = tick  # type: ignore[method-assign]
+    sched.start()
+    try:
+        assert done.wait(10)
+    finally:
+        sched.stop()
+    assert len(list_backups(tmp_path / "bk")) == 1
+
+
+def test_scheduler_tick_logs_and_survives_failure(tmp_path: Path) -> None:
+    sched = BackupScheduler(tmp_path / "missing.db", tmp_path / "bk", daily=7, weekly=4, hours=1)
+    assert sched.tick() is None
+
+
+def test_schema_version_validation(tmp_path: Path) -> None:
+    junk = tmp_path / "junk.db"
+    junk.write_bytes(b"not sqlite at all, just text")
+    with pytest.raises(BackupError, match="not a SQLite database"):
+        backup_schema_version(junk)
+    plain = tmp_path / "plain.db"
+    sqlite3.connect(plain).execute("CREATE TABLE t (x)").connection.close()
+    with pytest.raises(BackupError, match="not a parbaked database"):
+        backup_schema_version(plain)
+
+
+def test_server_lock_detects_running_server(tmp_path: Path) -> None:
+    db = _make_db(tmp_path / "app.db")
+    assert not server_running(db)
+    lock = ServerLock(db)
+    assert lock.acquire()
+    try:
+        assert server_running(db)
+        assert not ServerLock(db).acquire()
+    finally:
+        lock.release()
+    assert not server_running(db)
+
+
+def test_restore_round_trip_saves_pre_restore_copy(tmp_path: Path) -> None:
+    db = _make_db(tmp_path / "app.db", "before")
+    backup = _make_db(tmp_path / "backup.db", "from-backup")
+    result = restore_backup(
+        backup, db, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path / "bk"
+    )
+    assert _marker(db) == "from-backup"
+    assert result["schema_version"] == LATEST_VERSION
+    assert _marker(Path(result["pre_restore_backup"])) == "before"
+
+
+def test_restore_refuses_newer_schema(tmp_path: Path) -> None:
+    db = _make_db(tmp_path / "app.db", "before")
+    backup = _make_db(tmp_path / "backup.db", "newer")
+    _set_version(backup, LATEST_VERSION + 1)
+    with pytest.raises(BackupError, match="Upgrade parbaked"):
+        restore_backup(backup, db, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path)
+    assert _marker(db) == "before"
+
+
+def test_restore_refuses_while_server_running(tmp_path: Path) -> None:
+    db = _make_db(tmp_path / "app.db", "before")
+    backup = _make_db(tmp_path / "backup.db", "b")
+    lock = ServerLock(db)
+    assert lock.acquire()
+    try:
+        with pytest.raises(BackupError, match="server is running"):
+            restore_backup(backup, db, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path)
+    finally:
+        lock.release()
+    assert _marker(db) == "before"
+
+
+# ---- runtime ---------------------------------------------------------
+
+
+@pytest.mark.backup_scheduler
+def test_create_app_holds_lock_and_takes_scheduled_backup(tmp_path: Path) -> None:
+    from parbaked.runtime import create_app
+
+    db = tmp_path / "app.db"
+    (tmp_path / "parbaked.toml").write_text(f'database_url = "sqlite:///{db.as_posix()}"\n')
+    (tmp_path / "routes").mkdir()
+    app = create_app(config_path=tmp_path / "parbaked.toml")
+    try:
+        assert server_running(db)
+        sched = app.state.parbaked_backup_scheduler
+        sched.stop()
+        sched.tick()
+        assert len(list_backups(tmp_path / ".parbaked" / "backups")) == 1
+    finally:
+        with TestClient(app):
+            pass  # lifespan shutdown releases the lock
+    assert not server_running(db)
+
+
+def test_create_app_skips_scheduler_when_disabled(tmp_path: Path) -> None:
+    from parbaked.runtime import create_app
+
+    db = tmp_path / "app.db"
+    (tmp_path / "parbaked.toml").write_text(
+        f'database_url = "sqlite:///{db.as_posix()}"\n[backups]\nenabled = false\n'
+    )
+    (tmp_path / "routes").mkdir()
+    app = create_app(config_path=tmp_path / "parbaked.toml")
+    with TestClient(app):
+        assert not hasattr(app.state, "parbaked_backup_scheduler")
+
+
+# ---- CLI (real subprocess: JSON errors go to stderr) ----------------
+
+
+def _cli(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("PARBAKED_")}
+    env["PYTHONUTF8"] = "1"
+    return subprocess.run(
+        [sys.executable, "-m", "parbaked.cli.main", *args],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+@pytest.fixture
+def project(tmp_path: Path) -> Path:
+    (tmp_path / "parbaked.toml").write_text('database_url = "sqlite:///./app.db"\n')
+    _make_db(tmp_path / "app.db", "live")
+    return tmp_path
+
+
+def test_cli_backup_default_path_json(project: Path) -> None:
+    r = _cli(project, "backup", "--json")
+    assert r.returncode == 0, r.stderr
+    payload = json.loads(r.stdout)
+    assert payload["ok"] is True
+    out = Path(payload["backup"]["path"])
+    assert out.parent == project / ".parbaked" / "backups"
+    assert out.name.startswith("parbaked-") and out.suffix == ".db"
+    assert _marker(out) == "live"
+
+
+def test_cli_backup_out_human(project: Path) -> None:
+    r = _cli(project, "backup", "--out", "snap.db")
+    assert r.returncode == 0, r.stderr
+    assert _marker(project / "snap.db") == "live"
+
+
+def test_cli_backup_outside_project_json(tmp_path: Path) -> None:
+    r = _cli(tmp_path, "backup", "--json")
+    assert r.returncode == 1
+    assert r.stdout == ""
+    assert json.loads(r.stderr)["ok"] is False
+
+
+def test_cli_backup_missing_db_json(tmp_path: Path) -> None:
+    (tmp_path / "parbaked.toml").write_text('database_url = "sqlite:///./none.db"\n')
+    r = _cli(tmp_path, "backup", "--json")
+    assert r.returncode == 1
+    assert "not found" in json.loads(r.stderr)["error"]
+
+
+def test_cli_restore_requires_yes(project: Path) -> None:
+    _make_db(project / "b.db", "backup")
+    r = _cli(project, "restore", "b.db", "--json")
+    assert r.returncode == 2
+    assert "--yes" in json.loads(r.stderr)["error"]
+    assert _marker(project / "app.db") == "live"
+
+
+def test_cli_restore_with_yes(project: Path) -> None:
+    _make_db(project / "b.db", "backup")
+    r = _cli(project, "restore", "b.db", "--yes", "--json")
+    assert r.returncode == 0, r.stderr
+    payload = json.loads(r.stdout)
+    assert _marker(project / "app.db") == "backup"
+    assert _marker(Path(payload["pre_restore_backup"])) == "live"
+
+
+def test_cli_restore_refuses_newer_schema(project: Path) -> None:
+    _make_db(project / "b.db", "backup")
+    _set_version(project / "b.db", LATEST_VERSION + 5)
+    r = _cli(project, "restore", "b.db", "--yes", "--json")
+    assert r.returncode == 1
+    assert "schema version" in json.loads(r.stderr)["error"]
+    assert _marker(project / "app.db") == "live"
+
+
+def test_cli_restore_refuses_while_locked(project: Path) -> None:
+    _make_db(project / "b.db", "backup")
+    lock = ServerLock(project / "app.db")
+    assert lock.acquire()
+    try:
+        r = _cli(project, "restore", "b.db", "--yes")
+    finally:
+        lock.release()
+    assert r.returncode == 1
+    assert "running" in (r.stdout + r.stderr)
+    assert _marker(project / "app.db") == "live"
+
+
+def test_cli_restore_rejects_non_sqlite(project: Path) -> None:
+    (project / "bad.db").write_text("nope")
+    r = _cli(project, "restore", "bad.db", "--yes", "--json")
+    assert r.returncode == 1
+    assert "not a SQLite database" in json.loads(r.stderr)["error"]
+
+
+# ---- admin page -------------------------------------------------------
+
+
+@pytest.fixture
+def admin_client(tmp_path: Path):
+    bk = tmp_path / "bk"
+    config = ParbakedConfig(backups={"dir": str(bk)})
+    app = FastAPI()
+    Parbaked(
+        app,
+        config=config,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'test.db'}",
+        admin_password="testadminpass",
+        email=ConsoleEmail(buffer=StringIO()),
+        banner=False,
+    )
+    (tmp_path / "secret.db").write_bytes(b"outside")
+    return TestClient(app), bk
+
+
+def test_admin_backups_requires_login(admin_client) -> None:
+    client, bk = admin_client
+    bk.mkdir()
+    (bk / "parbaked-2026-01-01.db").write_bytes(b"data")
+    r = client.get("/auth/admin/backups", follow_redirects=False)
+    assert r.status_code == 303
+    r = client.get("/auth/admin/backups/parbaked-2026-01-01.db", follow_redirects=False)
+    assert r.status_code in (303, 401)
+    assert r.content != b"data"
+
+
+def test_admin_backups_lists_and_downloads(admin_client) -> None:
+    client, bk = admin_client
+    bk.mkdir()
+    (bk / "parbaked-2026-01-01.db").write_bytes(b"backup-bytes")
+    (bk / "notes.txt").write_text("ignored")
+    assert admin_login(client, "testadminpass").status_code == 303
+    r = client.get("/auth/admin/backups")
+    assert r.status_code == 200
+    assert "parbaked-2026-01-01.db" in r.text
+    assert "12 bytes" in r.text
+    assert "notes.txt" not in r.text
+    assert "/auth/admin/backups/parbaked-2026-01-01.db" in r.text
+    d = client.get("/auth/admin/backups/parbaked-2026-01-01.db")
+    assert d.status_code == 200
+    assert d.content == b"backup-bytes"
+    assert "attachment" in d.headers["content-disposition"]
+
+
+def test_admin_backups_empty_state(admin_client) -> None:
+    client, _ = admin_client
+    admin_login(client, "testadminpass")
+    r = client.get("/auth/admin/backups")
+    assert r.status_code == 200
+    assert "No backups yet" in r.text
+
+
+@pytest.mark.parametrize(
+    "name", ["..%2Fsecret.db", "%2E%2E%2Fsecret.db", "notes.txt", "missing.db", ".hidden.db"]
+)
+def test_admin_backups_download_rejects_unlisted(admin_client, name: str) -> None:
+    client, bk = admin_client
+    bk.mkdir()
+    (bk / "notes.txt").write_text("x")
+    (bk / ".hidden.db").write_bytes(b"x")
+    admin_login(client, "testadminpass")
+    r = client.get(f"/auth/admin/backups/{name}")
+    assert r.status_code == 404
+    assert b"outside" not in r.content
+
+
+# ---- fly ----------------------------------------------------------------
+
+
+def test_fly_template_points_backups_at_data_volume() -> None:
+    from importlib.resources import files
+
+    tpl = (files("parbaked.cli") / "deploy_templates" / "fly.toml.tpl").read_text()
+    assert 'PARBAKED_BACKUPS_DIR = "/data/backups"' in tpl
+    assert tpl.count("[[mounts]]") == 1
+    assert 'destination = "/data"' in tpl
+
+
+# ---- review follow-ups ------------------------------------------------
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_create_backup_temp_file_is_private_before_data_lands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import parbaked.backup as backup_mod
+
+    db = _make_db(tmp_path / "app.db")
+    out = tmp_path / "bk" / "copy.db"
+    modes: list[int] = []
+    real_connect = sqlite3.connect
+
+    def spy(target, *args, **kwargs):
+        if isinstance(target, Path) and target.parent == out.parent:
+            modes.append(target.stat().st_mode & 0o777)
+        return real_connect(target, *args, **kwargs)
+
+    monkeypatch.setattr(backup_mod.sqlite3, "connect", spy)
+    old = os.umask(0o022)
+    try:
+        create_backup(db, out)
+    finally:
+        os.umask(old)
+    assert modes == [0o600]
+    assert out.stat().st_mode & 0o777 == 0o600
+
+
+def test_restore_replaces_corrupt_live_db(tmp_path: Path) -> None:
+    db = tmp_path / "app.db"
+    db.write_bytes(b"SQLite format 3\x00" + b"\xff" * 4000)
+    (tmp_path / "app.db-wal").write_bytes(b"stale wal")
+    backup = _make_db(tmp_path / "backup.db", "from-backup")
+    result = restore_backup(
+        backup, db, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path / "bk"
+    )
+    assert _marker(db) == "from-backup"
+    assert not (tmp_path / "app.db-wal").exists()
+    pre = Path(result["pre_restore_backup"])
+    assert pre.read_bytes().endswith(b"\xff" * 100)
+
+
+@pytest.mark.parametrize(
+    "url", ["sqlite:///file:app.db?mode=rwc&uri=true", "sqlite:///file:/tmp/app.db?uri=true"]
+)
+def test_sqlite_db_path_rejects_file_uris(url: str) -> None:
+    with pytest.raises(BackupError, match="file: URI"):
+        sqlite_db_path(url)
+
+
+def test_retention_never_unlinks_live_db(tmp_path: Path) -> None:
+    bk = tmp_path / "bk"
+    bk.mkdir()
+    live = _make_db(bk / scheduled_backup_name(date(2026, 1, 1)), "live")
+    run_scheduled_backup(live, bk, daily=1, weekly=0, today=date(2026, 1, 2))
+    assert live.exists() and _marker(live) == "live"
+    assert (bk / scheduled_backup_name(date(2026, 1, 2))).exists()
+
+
+def test_schema_version_matches_migration_runner(tmp_path: Path) -> None:
+    empty = _make_db(tmp_path / "empty.db")
+    with sqlite3.connect(empty) as conn:
+        conn.execute("DELETE FROM _parbaked_schema_version")
+    assert backup_schema_version(empty) == 0
+    negative = _make_db(tmp_path / "neg.db")
+    _set_version(negative, -1)
+    with pytest.raises(BackupError, match="unrecognised"):
+        backup_schema_version(negative)
+
+
+def test_admin_backups_use_project_dir_when_cwd_differs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from parbaked.runtime import create_app
+
+    project = tmp_path / "proj"
+    (project / "routes").mkdir(parents=True)
+    db = project / "app.db"
+    (project / "parbaked.toml").write_text(f'database_url = "sqlite:///{db.as_posix()}"\n')
+    monkeypatch.setenv("PARBAKED_ADMIN_PASSWORD", "testadminpass")
+    bk = project / ".parbaked" / "backups"
+    bk.mkdir(parents=True)
+    (bk / "parbaked-2026-01-01.db").write_bytes(b"project-backup")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    app = create_app(config_path=project / "parbaked.toml")
+    with TestClient(app) as client:
+        assert admin_login(client, "testadminpass").status_code == 303
+        assert "parbaked-2026-01-01.db" in client.get("/auth/admin/backups").text
+        d = client.get("/auth/admin/backups/parbaked-2026-01-01.db")
+        assert d.status_code == 200
+        assert d.content == b"project-backup"

@@ -17,6 +17,7 @@ primary_region = "{{FLY_REGION}}"
 [env]
   PARBAKED_ENV = "production"
   PARBAKED_DATABASE_URL = "sqlite:////data/parbaked.db"
+  PARBAKED_BACKUPS_DIR = "/data/backups"
 {{APP_URL_LINE}}  # PARBAKED_TRUST_PROXY_HEADERS is intentionally NOT set here (#726).
   # The previous default flipped it on with the justification "fly.io's
   # edge strips inbound X-Forwarded-For" — empirical testing on prod
@@ -35,6 +36,9 @@ primary_region = "{{FLY_REGION}}"
   # granularity returns in v1.5 via a rightmost-XFF + trusted-hop-count
   # model (option B in #726).
 
+# Backups (#704) live in /data/backups on this same volume: a Fly
+# Machine can mount only one volume, so a second mounts entry would
+# fail to deploy. PARBAKED_BACKUPS_DIR above points scheduled backups there.
 [[mounts]]
   source = "parbaked_data"
   destination = "/data"
