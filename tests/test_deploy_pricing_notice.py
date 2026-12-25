@@ -8,10 +8,12 @@ from unittest.mock import patch
 import pytest
 import typer
 
+from parbaked.cli._console import set_verbosity
 from parbaked.cli.deploy_wizard import run_wizard
 
 
 def test_wizard_surfaces_fly_pricing_note(tmp_path: Path, monkeypatch, capsys) -> None:
+    set_verbosity("normal")
     monkeypatch.chdir(tmp_path)
     with (
         patch("parbaked.cli.deploy_wizard._step_install_flyctl"),
