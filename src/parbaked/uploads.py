@@ -13,6 +13,7 @@ import hmac
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import time
 from pathlib import Path
@@ -175,8 +176,10 @@ def save_upload(
     safe_row_id = validate_segment(row_id, "row_id")
     safe_name = sanitize_filename(raw_name)
     validate_mime_type(file.content_type, safe_name, cfg.allowed_mime_types)
+    nonce = secrets.token_hex(8)
+    stored_name = sanitize_filename(f"{nonce}_{safe_name}")
 
-    dest = resolve_upload_path(root, safe_table, safe_row_id, safe_name)
+    dest = resolve_upload_path(root, safe_table, safe_row_id, stored_name)
 
     chunks: list[bytes] = []
     total = 0
@@ -196,21 +199,21 @@ def save_upload(
     dest.parent.mkdir(parents=True, exist_ok=True)
     # Disambiguate colliding filenames within the same row directory.
     if dest.exists():
-        stem, dot, ext = safe_name.rpartition(".")
-        base_stem = stem if dot and stem else safe_name
+        stem, dot, ext = stored_name.rpartition(".")
+        base_stem = stem if dot and stem else stored_name
         suffix = f".{ext}" if dot and stem else ""
         counter = 1
         while dest.exists():
             tag = f"_{counter}"
             max_stem = max(1, _MAX_FILENAME_LEN - len(suffix) - len(tag))
-            safe_name = f"{base_stem[:max_stem]}{tag}{suffix}"
-            dest = resolve_upload_path(root, safe_table, safe_row_id, safe_name)
+            stored_name = f"{base_stem[:max_stem]}{tag}{suffix}"
+            dest = resolve_upload_path(root, safe_table, safe_row_id, stored_name)
             counter += 1
     # Re-verify containment after directory creation (symlink defence).
     if not dest.resolve().is_relative_to(root.resolve()):
         raise UploadError("Resolved upload path escapes uploads root.", status_code=400)
     dest.write_bytes(b"".join(chunks))
-    return f"{safe_table}/{safe_row_id}/{safe_name}"
+    return f"{safe_table}/{safe_row_id}/{stored_name}"
 
 
 def delete_upload(

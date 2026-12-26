@@ -218,9 +218,10 @@ def save_upload(
     if not row_dir.is_relative_to(root):
         raise UploadError("Resolved upload path escapes uploads root.", status_code=400)
     row_dir.mkdir(parents=True, exist_ok=True)
-    candidate = safe_name
-    stem = Path(safe_name).stem
-    suffix = Path(safe_name).suffix
+    nonce = secrets.token_hex(8)
+    candidate = f"{nonce}_{safe_name}"
+    stem = Path(candidate).stem
+    suffix = Path(candidate).suffix
     idx = 1
     while (row_dir / candidate).exists():
         candidate = f"{stem}_{idx}{suffix}"

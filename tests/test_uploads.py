@@ -102,8 +102,8 @@ def test_size_cap_and_mime_validation(tmp_path: Path) -> None:
         row_id=7,
         config=cfg,
     )
-    assert rel == "notes/7/note.txt"
-    assert (tmp_path / "notes" / "7" / "note.txt").read_bytes() == b"hello"
+    assert rel.startswith("notes/7/") and rel.endswith("_note.txt")
+    assert (tmp_path / rel).read_bytes() == b"hello"
 
     # Over size cap fails with 413 and writes nothing
     with pytest.raises(UploadError) as exc_size:
@@ -336,7 +336,7 @@ def test_eject_copies_uploads_and_documents_manifest(
     monkeypatch.chdir(tmp_path)
 
     uploads_dir = tmp_path / "uploads"
-    save_upload(
+    rel_doc = save_upload(
         _make_upload("doc.txt", b"important doc", "text/plain"),
         table="documents",
         row_id=3,
@@ -357,7 +357,7 @@ def test_eject_copies_uploads_and_documents_manifest(
     export_dir = tmp_path / "export"
     eject(export_dir, config=pb.config)
 
-    exported_file = export_dir / "uploads" / "documents" / "3" / "doc.txt"
+    exported_file = export_dir / "uploads" / rel_doc
     assert exported_file.is_file()
     assert exported_file.read_bytes() == b"important doc"
 
