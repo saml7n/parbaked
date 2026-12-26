@@ -47,6 +47,7 @@ before the file lands.
 
 from __future__ import annotations
 
+import ast
 import keyword
 import os
 import re
@@ -109,12 +110,12 @@ def _reserved_path_collision(
     if claim is ClaimResult.KERNEL_OWNED:
         # Exact-match kernel paths echo the offender; subtree matches
         # name the rule.
-        if candidate in {"/auth", "/admin/api"} or candidate.startswith(
-            ("/auth/", "/admin/api/")
-        ):
-            label = "/auth/*" if (
-                candidate == "/auth" or candidate.startswith("/auth/")
-            ) else "/admin/api/*"
+        if candidate in {"/auth", "/admin/api"} or candidate.startswith(("/auth/", "/admin/api/")):
+            label = (
+                "/auth/*"
+                if (candidate == "/auth" or candidate.startswith("/auth/"))
+                else "/admin/api/*"
+            )
         else:
             label = candidate
         return (label, claim)
@@ -156,11 +157,86 @@ def _file_dir_collision_offender(path: str, routes_dir: Path) -> str | None:
     return None
 
 
+def _detect_file_model(
+    models_py: Path,
+    *,
+    model: str | None,
+    parts: list[str],
+) -> tuple[str, list[str], list[tuple[str, str]], bool] | None:
+    """Inspect ``models.py`` for a model with ``# parbaked:file`` fields (#705).
+
+    Returns ``(class_name, file_fields, other_fields, has_user_id)`` when a
+    matching model has at least one ``file`` field, else ``None``.
+    """
+    if not models_py.is_file():
+        return None
+    source = models_py.read_text()
+    lines = source.splitlines()
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+
+    candidates: list[str] = []
+    if model:
+        candidates.append(model.lower())
+    elif parts:
+        leaf = parts[-1].lower()
+        candidates.append(leaf)
+        if leaf.endswith("s") and len(leaf) > 1:
+            candidates.append(leaf[:-1])
+
+    if not candidates:
+        return None
+
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        if node.name.lower() not in candidates:
+            continue
+        file_fields: list[tuple[str, bool]] = []
+        other_fields: list[tuple[str, str]] = []
+        has_user_id = False
+        table_name = node.name.lower()
+        for stmt in node.body:
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+                and stmt.targets[0].id == "__tablename__"
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)
+            ):
+                table_name = stmt.value.value
+                continue
+            if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Name):
+                continue
+            fname = stmt.target.id
+            if fname == "id":
+                continue
+            if fname == "user_id":
+                has_user_id = True
+                continue
+            src_line = lines[stmt.lineno - 1] if 1 <= stmt.lineno <= len(lines) else ""
+            if "# parbaked:file" in src_line:
+                ann = ast.unparse(stmt.annotation)
+                is_optional = "None" in ann
+                file_fields.append((fname, is_optional))
+            else:
+                ann = ast.unparse(stmt.annotation)
+                is_optional = "None" in ann
+                other_fields.append((fname, ann, is_optional))
+        if file_fields:
+            return (node.name, table_name, file_fields, other_fields, has_user_id)
+    return None
+
+
 @with_config_error_envelope
 def tool_add_route(
     path: str,
     requires_auth: bool = False,
     http_method: str = "get",
+    model: str | None = None,
 ) -> dict[str, Any]:
     """Create a routes/*.py file from ``path``. The handler body is a
     placeholder the agent fills in by editing the file.
@@ -197,9 +273,7 @@ def tool_add_route(
     if not isinstance(http_method, str):
         return {
             "ok": False,
-            "error": (
-                f"http_method must be a str, got {type(http_method).__name__}"
-            ),
+            "error": (f"http_method must be a str, got {type(http_method).__name__}"),
         }
     # #695: type-guard ``requires_auth`` BEFORE the filesystem write below.
     # Pre-fix, ``tool_add_route("/x", requires_auth=None)`` (and 42 / "true"
@@ -211,10 +285,7 @@ def tool_add_route(
     if not isinstance(requires_auth, bool):
         return {
             "ok": False,
-            "error": (
-                f"requires_auth must be a bool, got "
-                f"{type(requires_auth).__name__}"
-            ),
+            "error": (f"requires_auth must be a bool, got {type(requires_auth).__name__}"),
         }
     # #755 Lift 1: shared path-arg guards (NUL / control chars,
     # surrogate codepoints, Unicode Cf/Cc) BEFORE the structural
@@ -226,7 +297,10 @@ def tool_add_route(
     # total-length caps (#641 / #648) are also threaded through here
     # so every guard lives in one place.
     reason = validate_path_arg(
-        path, "path", max_segment_len=100, max_total_len=240,
+        path,
+        "path",
+        max_segment_len=100,
+        max_total_len=240,
     )
     if reason is not None:
         return {"ok": False, "error": reason}
@@ -242,8 +316,7 @@ def tool_add_route(
         return {
             "ok": False,
             "error": (
-                f"path {path!r} contains consecutive slashes; "
-                "use a single '/' between segments"
+                f"path {path!r} contains consecutive slashes; use a single '/' between segments"
             ),
         }
     method = http_method.lower()
@@ -361,9 +434,7 @@ def tool_add_route(
     param_names: list[str] = []  # just the {name} bare names, in order
     seen_param = False
     for segment in parts:
-        is_param = (
-            len(segment) >= 2 and segment.startswith("{") and segment.endswith("}")
-        )
+        is_param = len(segment) >= 2 and segment.startswith("{") and segment.endswith("}")
         if is_param:
             inner = segment[1:-1]
             if not inner:
@@ -484,10 +555,7 @@ def tool_add_route(
     # the rejection — the filename ``index.py`` is what causes the
     # mount-prefix drift, regardless of what params hang off it (#15).
     if static_parts[-1] == "index":
-        mounted_at = (
-            "/" if len(static_parts) == 1
-            else "/" + "/".join(static_parts[:-1])
-        )
+        mounted_at = "/" if len(static_parts) == 1 else "/" + "/".join(static_parts[:-1])
         return {
             "ok": False,
             "error": (
@@ -555,7 +623,124 @@ def tool_add_route(
     # the generated file to widen to ``int`` / ``UUID`` / a Pydantic
     # model if they want stricter coercion.
     param_sig = ", ".join(f"{name}: str" for name in param_names)
-    if requires_auth:
+    file_model_info = (
+        _detect_file_model(Path("models.py"), model=model, parts=static_parts)
+        if method == "post"
+        else None
+    )
+    effective_requires_auth = requires_auth
+    if file_model_info is not None:
+        model_name, table_name, file_fields, other_fields, has_user_id = file_model_info
+        use_auth = requires_auth or has_user_id
+        effective_requires_auth = use_auth
+        param_name_set = set(param_names)
+        other_type_map = {fname: ftype for fname, ftype, _ in other_fields}
+        sig_parts: list[str] = ["_pb_request: Request"]
+        for pname in param_names:
+            ptype = other_type_map.get(pname, "str")
+            sig_parts.append(f"{pname}: {ptype}")
+        for fname, ftype, is_opt in other_fields:
+            if fname in param_name_set:
+                continue
+            default_expr = "Form(default=None)" if is_opt else "Form(...)"
+            sig_parts.append(f"{fname}: {ftype} = {default_expr}")
+        file_param_names: dict[str, str] = {}
+        for fname, is_optional in file_fields:
+            param_var = f"{fname}_file" if fname in param_name_set else fname
+            file_param_names[fname] = param_var
+            if is_optional:
+                sig_parts.append(f"{param_var}: UploadFile | None = File(default=None)")
+            else:
+                sig_parts.append(f"{param_var}: UploadFile = File(...)")
+        sig_parts.append("_pb_session = Depends(get_session)")
+        if use_auth:
+            sig_parts.append("_pb_user = Depends(current_user)")
+        sig = ", ".join(sig_parts)
+
+        extra_imports: list[str] = []
+        all_types = " ".join(ftype for _, ftype, _ in other_fields)
+        if "datetime" in all_types:
+            extra_imports.append("from datetime import datetime")
+        if "UUID" in all_types:
+            extra_imports.append("from uuid import UUID")
+        extra_import_block = ("\n".join(extra_imports) + "\n") if extra_imports else ""
+
+        pb_imports = "current_user, get_session" if use_auth else "get_session"
+        init_args = [f"{fname}={fname}" for fname, _, _ in other_fields]
+        if has_user_id:
+            init_args.append("user_id=_pb_user.id")
+        for fname, is_optional in file_fields:
+            init_args.append(f"{fname}=None" if is_optional else f'{fname}=""')
+        init_str = ", ".join(init_args)
+        has_form_fields = any(fname not in param_name_set for fname, _, _ in other_fields)
+        fi_list = ["APIRouter", "Depends", "File"]
+        if has_form_fields:
+            fi_list.append("Form")
+        fi_list.extend(["HTTPException", "Request", "UploadFile"])
+        fastapi_imports = ", ".join(fi_list)
+        save_lines: list[str] = []
+        for fname, is_optional in file_fields:
+            pvar = file_param_names[fname]
+            if is_optional:
+                save_lines.append(f"        if {pvar} is not None:")
+                save_lines.append(
+                    f"            _pb_path = save_upload("
+                    f'{pvar}, table="{table_name}", row_id=_pb_row.id, '
+                    "config=_pb_uploads_cfg, base_dir=_pb_uploads_root)"
+                )
+                save_lines.append("            _pb_saved_paths.append(_pb_path)")
+                save_lines.append(f"            _pb_row.{fname} = _pb_path")
+            else:
+                save_lines.append(
+                    f"        _pb_path = save_upload("
+                    f'{pvar}, table="{table_name}", row_id=_pb_row.id, '
+                    "config=_pb_uploads_cfg, base_dir=_pb_uploads_root)"
+                )
+                save_lines.append("        _pb_saved_paths.append(_pb_path)")
+                save_lines.append(f"        _pb_row.{fname} = _pb_path")
+        save_block = "\n".join(save_lines)
+        body = (
+            '"""Generated by parbaked MCP server."""\n\n'
+            f"{extra_import_block}"
+            f"from fastapi import {fastapi_imports}\n"
+            f"from models import {model_name}\n"
+            f"from parbaked import {pb_imports}\n"
+            "from parbaked.uploads import (\n"
+            "    UploadError,\n"
+            "    delete_upload,\n"
+            "    resolve_uploads_root,\n"
+            "    save_upload,\n"
+            ")\n\n"
+            "router = APIRouter()\n\n\n"
+            f'@router.post("{decorator_path}")\n'
+            f"def handler({sig}):\n"
+            "    _pb = getattr(_pb_request.app.state, 'parbaked', None)\n"
+            "    _pb_uploads_cfg = getattr(getattr(_pb, 'config', None), 'uploads', None)\n"
+            "    _pb_uploads_root = resolve_uploads_root(\n"
+            "        _pb_uploads_cfg, project_root=getattr(_pb, 'project_root', None)\n"
+            "    )\n"
+            f"    _pb_row = {model_name}({init_str})\n"
+            "    _pb_session.add(_pb_row)\n"
+            "    _pb_session.flush()\n"
+            "    _pb_saved_paths: list[str] = []\n"
+            "    try:\n"
+            f"{save_block}\n"
+            "        _pb_session.add(_pb_row)\n"
+            "        _pb_session.commit()\n"
+            "    except UploadError as exc:\n"
+            "        _pb_session.rollback()\n"
+            "        for _p in _pb_saved_paths:\n"
+            "            delete_upload(_p, config=_pb_uploads_cfg, base_dir=_pb_uploads_root)\n"
+            "        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc\n"
+            "    except Exception:\n"
+            "        _pb_session.rollback()\n"
+            "        for _p in _pb_saved_paths:\n"
+            "            delete_upload(_p, config=_pb_uploads_cfg, base_dir=_pb_uploads_root)\n"
+            "        raise\n"
+            "    _pb_session.refresh(_pb_row)\n"
+            "    return _pb_row\n"
+        )
+    elif requires_auth:
         # Path-params come first; the auth dependency stays last so
         # the generated signature reads left-to-right URL-order then
         # injected deps (the FastAPI idiom).
@@ -615,8 +800,11 @@ def tool_add_route(
         "file": str(rel),
         "mounted_at": mounted_at,
         "method": method.upper(),
-        "requires_auth": requires_auth,
+        "requires_auth": effective_requires_auth,
     }
+    if file_model_info is not None:
+        result["multipart"] = True
+        result["file_fields"] = [fname for fname, _ in file_model_info[2]]
     if param_names:
         # Surface the parsed param names so callers can confirm the
         # ``str``-typed signature lines up with what they expect, and

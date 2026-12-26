@@ -9,6 +9,7 @@ __pycache__/
 .parbaked/
 *.db
 *.sqlite
+uploads/
 
 # Env
 .env

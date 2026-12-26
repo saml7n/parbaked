@@ -1018,6 +1018,13 @@ _ENV_FIELD_METADATA: dict[str, _EnvFieldMeta] = {
             "override requires JSON because the field is Optional[BaseModel]"
         ),
     ),
+    "uploads": _EnvFieldMeta(
+        "json",
+        note=(
+            "uploads is a [uploads] block in parbaked.toml — configures local-disk "
+            "file upload root, size cap, allowed MIME types, and signed URL TTL"
+        ),
+    ),
     # ---- Durable queue --------------------------------------------------
     "queue_max_pending": _EnvFieldMeta("scalar"),
     # ---- Rate limiting --------------------------------------------------
@@ -1186,6 +1193,45 @@ def _render_env_example(config: ParbakedConfig) -> str:
     return "\n".join(lines)
 
 
+def _copy_uploads_dir(
+    project_root: Path,
+    output_dir: Path,
+    config: ParbakedConfig,
+) -> tuple[bool, int]:
+    """Copy the configured local uploads directory into ``output_dir / 'uploads'`` (#705).
+
+    Returns ``(exported, file_count)``. Skips symlinks that escape the uploads root.
+    """
+    raw_root = Path(config.uploads.root)
+    src_root = raw_root.resolve() if raw_root.is_absolute() else (project_root / raw_root).resolve()
+    if not src_root.is_dir():
+        return False, 0
+
+    dest_root = output_dir / "uploads"
+    resolved_dest = dest_root.resolve()
+    if src_root == resolved_dest or src_root.is_relative_to(resolved_dest):
+        return False, 0
+    if dest_root.exists():
+        shutil.rmtree(dest_root)
+    file_count = 0
+    for item in sorted(src_root.rglob("*")):
+        try:
+            resolved = item.resolve()
+            if not resolved.is_relative_to(src_root):
+                continue
+        except OSError:
+            continue
+        if item.is_file():
+            rel = item.relative_to(src_root)
+            target = dest_root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, target)
+            file_count += 1
+    if file_count == 0 and not dest_root.exists():
+        dest_root.mkdir(parents=True, exist_ok=True)
+    return True, file_count
+
+
 def _render_manifest(
     config: ParbakedConfig,
     row_counts: dict[str, int],
@@ -1194,6 +1240,8 @@ def _render_manifest(
     consumer_code_files: list[str] | None = None,
     *,
     standalone: bool = False,
+    uploads_exported: bool = False,
+    uploads_file_count: int = 0,
 ) -> str:
     consumer_table_names = consumer_table_names or []
     consumer_code_files = consumer_code_files or []
@@ -1300,6 +1348,17 @@ entrypoint and Dockerfile instead, run ``parbaked eject --standalone``.
         else "are generated from ``parbaked.toml``, as in ``parbaked deploy``."
     )
 
+    if uploads_exported:
+        uploads_block = (
+            f"\n- ``uploads/`` — {uploads_file_count} uploaded file(s) copied from "
+            f"``{config.uploads.root}``, laid out as ``uploads/<table>/<row-id>/<filename>``. "
+            "Model file columns store the relative path ``<table>/<row-id>/<filename>``; "
+            "to re-attach after ejecting, mount ``uploads/`` alongside your SQLite database "
+            "and point ``[uploads] root`` (or your app's file-serving directory) at it."
+        )
+    else:
+        uploads_block = ""
+
     return f"""\
 {MANIFEST_SENTINEL}
 
@@ -1337,7 +1396,7 @@ from parbaked **v{__version__}**.
   ``parbaked_data`` volume mount.
 - ``.env.example`` — every ``PARBAKED_*`` knob the deployed app expected.
   Secrets are listed by name only; copy your live values from your
-  secret store.{consumer_code_block}
+  secret store.{consumer_code_block}{uploads_block}
 
 ## Format details
 
@@ -1796,9 +1855,20 @@ def eject(
         output_dir,
         warnings_out=warnings_out,
     )
+    uploads_exported, uploads_file_count = _copy_uploads_dir(
+        project_root,
+        output_dir,
+        config,
+    )
     if standalone_metadata is not None:
         project_toml, dependencies = standalone_metadata
-        write_standalone(output_dir, project_toml, dependencies, consumer_code_files)
+        write_standalone(
+            output_dir,
+            project_toml,
+            dependencies,
+            consumer_code_files,
+            project_root=project_root,
+        )
 
     # Manifest pointing at the public Data Format Guarantees doc.
     # ``live_dialect`` lets the manifest tell the operator which of the
@@ -1812,6 +1882,8 @@ def eject(
             live_dialect=manifest_dialect,
             consumer_code_files=consumer_code_files,
             standalone=standalone,
+            uploads_exported=uploads_exported,
+            uploads_file_count=uploads_file_count,
         )
     )
 
