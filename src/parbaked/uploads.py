@@ -188,6 +188,16 @@ def save_upload(
         chunks.append(chunk)
 
     dest.parent.mkdir(parents=True, exist_ok=True)
+    # Disambiguate colliding filenames within the same row directory.
+    if dest.exists():
+        stem, dot, ext = safe_name.rpartition(".")
+        base_stem = stem if dot and stem else safe_name
+        suffix = f".{ext}" if dot and stem else ""
+        counter = 1
+        while dest.exists():
+            safe_name = f"{base_stem}_{counter}{suffix}"
+            dest = resolve_upload_path(root, safe_table, safe_row_id, safe_name)
+            counter += 1
     # Re-verify containment after directory creation (symlink defence).
     if not dest.resolve().is_relative_to(root.resolve()):
         raise UploadError("Resolved upload path escapes uploads root.", status_code=400)
@@ -236,7 +246,8 @@ def sign_upload_url(
     relative_path: str,
     *,
     secret: str,
-    expires_in: int = 3600,
+    expires_in: int | None = None,
+    config: UploadsConfig | None = None,
     now: int | None = None,
 ) -> str:
     """Build a time-bounded signed ``/uploads/...`` URL for public access."""
@@ -248,8 +259,13 @@ def sign_upload_url(
     safe_name = sanitize_filename(parts[2])
     norm = f"{safe_table}/{safe_row_id}/{safe_name}"
 
+    ttl = (
+        int(expires_in)
+        if expires_in is not None
+        else (config.signed_url_ttl_seconds if config is not None else 3600)
+    )
     current = int(time.time()) if now is None else int(now)
-    expires = current + int(expires_in)
+    expires = current + ttl
     sig = _compute_signature(norm, expires, secret)
     quoted = "/".join(quote(p, safe="") for p in (safe_table, safe_row_id, safe_name))
     return f"/uploads/{quoted}?expires={expires}&sig={sig}"
@@ -319,7 +335,7 @@ def build_uploads_router(pb: Parbaked) -> APIRouter:
         session_cookie: str | None = Cookie(default=None, alias="parbaked_admin_session"),
         creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
     ) -> FileResponse:
-        project_root = getattr(pb, "_project_root", None)
+        project_root = getattr(pb, "project_root", None)
         root = resolve_uploads_root(pb.config.uploads, project_root=project_root)
         try:
             safe_table = validate_segment(table, "table")
@@ -375,10 +391,25 @@ def build_uploads_router(pb: Parbaked) -> APIRouter:
             raise HTTPException(status_code=404, detail="Upload not found")
 
         media_type, _ = mimetypes.guess_type(path.name)
+        resolved_media = (media_type or "application/octet-stream").lower()
+        headers = {
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        }
+        if resolved_media in {
+            "text/html",
+            "application/xhtml+xml",
+            "image/svg+xml",
+            "application/javascript",
+            "text/javascript",
+            "text/xml",
+            "application/xml",
+        }:
+            headers["Content-Disposition"] = f'attachment; filename="{path.name}"'
         return FileResponse(
             path,
-            media_type=media_type or "application/octet-stream",
-            headers={"X-Content-Type-Options": "nosniff"},
+            media_type=resolved_media,
+            headers=headers,
         )
 
     return router

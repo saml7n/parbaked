@@ -178,11 +178,20 @@ _AUTO_IMPORTABLE_TYPES = (
 
 def _render_model_field(field_name: str, annotation: str) -> str:
     """Render a single SQLModel field line, mapping ``file`` to a ``str`` column (#705)."""
-    stripped = annotation.strip()
-    if stripped == "file":
-        return f"    {field_name}: str  # parbaked:file"
-    if stripped in {"file | None", "None | file"}:
-        return f"    {field_name}: str | None = None  # parbaked:file"
+    try:
+        node = ast.parse(f"x: {annotation}", mode="exec").body[0]
+    except SyntaxError:
+        return f"    {field_name}: {annotation}"
+    if isinstance(node, ast.AnnAssign):
+        ann = node.annotation
+        if isinstance(ann, ast.Name) and ann.id == "file":
+            return f"    {field_name}: str  # parbaked:file"
+        if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
+            sides = (ann.left, ann.right)
+            has_file = any(isinstance(s, ast.Name) and s.id == "file" for s in sides)
+            has_none = any(isinstance(s, ast.Constant) and s.value is None for s in sides)
+            if has_file and has_none:
+                return f"    {field_name}: str | None = None  # parbaked:file"
     return f"    {field_name}: {annotation}"
 
 

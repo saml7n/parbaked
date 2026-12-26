@@ -1199,6 +1199,8 @@ def _copy_uploads_dir(
         return False, 0
 
     dest_root = output_dir / "uploads"
+    if dest_root.exists():
+        shutil.rmtree(dest_root)
     file_count = 0
     for item in sorted(src_root.rglob("*")):
         try:

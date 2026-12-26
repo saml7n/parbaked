@@ -194,10 +194,21 @@ def _detect_file_model(
             continue
         if node.name.lower() not in candidates:
             continue
-        file_fields: list[str] = []
+        file_fields: list[tuple[str, bool]] = []
         other_fields: list[tuple[str, str]] = []
         has_user_id = False
+        table_name = node.name.lower()
         for stmt in node.body:
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+                and stmt.targets[0].id == "__tablename__"
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)
+            ):
+                table_name = stmt.value.value
+                continue
             if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Name):
                 continue
             fname = stmt.target.id
@@ -208,12 +219,14 @@ def _detect_file_model(
                 continue
             src_line = lines[stmt.lineno - 1] if 1 <= stmt.lineno <= len(lines) else ""
             if "# parbaked:file" in src_line:
-                file_fields.append(fname)
+                ann = ast.unparse(stmt.annotation)
+                is_optional = "None" in ann or stmt.value is not None
+                file_fields.append((fname, is_optional))
             else:
                 ann = ast.unparse(stmt.annotation)
                 other_fields.append((fname, ann))
         if file_fields:
-            return (node.name, file_fields, other_fields, has_user_id)
+            return (node.name, table_name, file_fields, other_fields, has_user_id)
     return None
 
 
@@ -614,52 +627,97 @@ def tool_add_route(
         if method == "post"
         else None
     )
+    effective_requires_auth = requires_auth
     if file_model_info is not None:
-        model_name, file_fields, other_fields, has_user_id = file_model_info
-        table_name = model_name.lower()
+        model_name, table_name, file_fields, other_fields, has_user_id = file_model_info
         use_auth = requires_auth or has_user_id
-        sig_parts: list[str] = []
+        effective_requires_auth = use_auth
+        sig_parts: list[str] = ["request: Request"]
         if param_sig:
             sig_parts.append(param_sig)
         for fname, ftype in other_fields:
             sig_parts.append(f"{fname}: {ftype} = Form(...)")
-        for fname in file_fields:
-            sig_parts.append(f"{fname}: UploadFile = File(...)")
+        for fname, is_optional in file_fields:
+            if is_optional:
+                sig_parts.append(f"{fname}: UploadFile | None = File(default=None)")
+            else:
+                sig_parts.append(f"{fname}: UploadFile = File(...)")
         sig_parts.append("session = Depends(get_session)")
         if use_auth:
             sig_parts.append("user = Depends(current_user)")
         sig = ", ".join(sig_parts)
 
+        extra_imports: list[str] = []
+        all_types = " ".join(ftype for _, ftype in other_fields)
+        if "datetime" in all_types:
+            extra_imports.append("from datetime import datetime")
+        if "UUID" in all_types:
+            extra_imports.append("from uuid import UUID")
+        extra_import_block = ("\n".join(extra_imports) + "\n") if extra_imports else ""
+
         pb_imports = "current_user, get_session" if use_auth else "get_session"
         init_args = [f"{fname}={fname}" for fname, _ in other_fields]
         if has_user_id:
             init_args.append("user_id=user.id")
-        for fname in file_fields:
-            init_args.append(f'{fname}=""')
+        for fname, is_optional in file_fields:
+            init_args.append(f"{fname}=None" if is_optional else f'{fname}=""')
         init_str = ", ".join(init_args)
         fastapi_imports = (
-            "APIRouter, Depends, File, Form, UploadFile"
+            "APIRouter, Depends, File, Form, HTTPException, Request, UploadFile"
             if other_fields
-            else "APIRouter, Depends, File, UploadFile"
+            else "APIRouter, Depends, File, HTTPException, Request, UploadFile"
         )
+        save_lines: list[str] = []
+        for fname, is_optional in file_fields:
+            if is_optional:
+                save_lines.append(f"        if {fname} is not None:")
+                save_lines.append(
+                    f"            saved_path = save_upload("
+                    f'{fname}, table="{table_name}", row_id=row.id, '
+                    "config=uploads_cfg, base_dir=uploads_root)"
+                )
+                save_lines.append("            saved_paths.append(saved_path)")
+                save_lines.append(f"            row.{fname} = saved_path")
+            else:
+                save_lines.append(
+                    f"        saved_path = save_upload("
+                    f'{fname}, table="{table_name}", row_id=row.id, '
+                    "config=uploads_cfg, base_dir=uploads_root)"
+                )
+                save_lines.append("        saved_paths.append(saved_path)")
+                save_lines.append(f"        row.{fname} = saved_path")
+        save_block = "\n".join(save_lines)
         body = (
             '"""Generated by parbaked MCP server."""\n\n'
+            f"{extra_import_block}"
             f"from fastapi import {fastapi_imports}\n"
             f"from models import {model_name}\n"
             f"from parbaked import {pb_imports}\n"
-            "from parbaked.uploads import save_upload\n\n"
+            "from parbaked.uploads import (\n"
+            "    UploadError,\n"
+            "    delete_upload,\n"
+            "    resolve_uploads_root,\n"
+            "    save_upload,\n"
+            ")\n\n"
             "router = APIRouter()\n\n\n"
             f'@router.post("{decorator_path}")\n'
             f"def handler({sig}):\n"
+            "    pb = request.app.state.parbaked\n"
+            "    uploads_cfg = pb.config.uploads\n"
+            "    uploads_root = resolve_uploads_root(\n"
+            "        uploads_cfg, project_root=getattr(pb, 'project_root', None)\n"
+            "    )\n"
             f"    row = {model_name}({init_str})\n"
             "    session.add(row)\n"
-            "    session.commit()\n"
-            "    session.refresh(row)\n"
-            + "\n".join(
-                f'    row.{fname} = save_upload({fname}, table="{table_name}", row_id=row.id)'
-                for fname in file_fields
-            )
-            + "\n"
+            "    session.flush()\n"
+            "    saved_paths: list[str] = []\n"
+            "    try:\n"
+            f"{save_block}\n"
+            "    except UploadError as exc:\n"
+            "        session.rollback()\n"
+            "        for path in saved_paths:\n"
+            "            delete_upload(path, config=uploads_cfg, base_dir=uploads_root)\n"
+            "        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc\n"
             "    session.add(row)\n"
             "    session.commit()\n"
             "    session.refresh(row)\n"
@@ -725,11 +783,11 @@ def tool_add_route(
         "file": str(rel),
         "mounted_at": mounted_at,
         "method": method.upper(),
-        "requires_auth": requires_auth,
+        "requires_auth": effective_requires_auth,
     }
     if file_model_info is not None:
         result["multipart"] = True
-        result["file_fields"] = list(file_model_info[1])
+        result["file_fields"] = [fname for fname, _ in file_model_info[2]]
     if param_names:
         # Surface the parsed param names so callers can confirm the
         # ``str``-typed signature lines up with what they expect, and
