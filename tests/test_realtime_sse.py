@@ -585,6 +585,39 @@ async def test_generated_stream_checks_imperative_route_registrations(project, m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("template", "blocked"),
+    [
+        ("/notes/{slug}", True),
+        ("/notes/{slug}/", True),
+        ("/{path:path}", True),
+        ("/notes/{note_id:int}", False),
+        ("/notes/{slug:unknown}", False),
+    ],
+)
+async def test_generated_stream_checks_parameterized_get_routes(project, template, blocked):
+    source = project / "routes" / "index.py"
+    source.write_text(
+        "from fastapi import APIRouter\n"
+        "router = APIRouter()\n"
+        f"@router.get({template!r})\n"
+        'def existing(): return {"existing": True}\n'
+    )
+
+    result = tool_add_route("/notes", stream=True)
+
+    assert result["ok"] is not blocked
+    assert (project / "routes" / "notes.py").exists() is not blocked
+    if blocked:
+        assert "GET /notes/_stream is already registered" in result["error"]
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=boot(project)), base_url="http://testserver"
+        ) as client:
+            response = await client.get("/notes/_stream", follow_redirects=True)
+            assert response.json() == {"existing": True}
+
+
+@pytest.mark.asyncio
 async def test_generated_routes_are_opt_in_and_static_stream_precedes_path_param(project):
     public = tool_add_route("/api/public_notes/{note_id}", stream=True)
     private = tool_add_route(
@@ -667,6 +700,7 @@ def test_eject_carries_runnable_realtime_without_parbaked(project):
     )
     app = boot(project)
     output = eject(project / "export", config=app.state.parbaked.config, standalone=True)
+    assert "uvicorn main:app --timeout-graceful-shutdown 5" in (output / "MANIFEST.md").read_text()
     assert (
         "from main import RealtimeBroker, RealtimeEvent, publish_event, sse_response"
         in (output / route["file"]).read_text()

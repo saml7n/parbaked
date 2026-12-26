@@ -56,6 +56,7 @@ from pathlib import Path
 from typing import Any
 
 from pydantic import StrictBool
+from starlette.routing import compile_path
 
 from parbaked._kernel_routes import (
     ClaimKind,
@@ -226,8 +227,18 @@ def _stream_collision(routes_dir: Path, stream_at: str) -> Path | None:
                 continue
             for call in calls:
                 path = _registered_get_path(call)
-                if path is not None and (prefix + router_prefix + path).rstrip("/") == stream_at:
+                if path is None:
+                    continue
+                mounted_path = prefix + router_prefix + path
+                if mounted_path.rstrip("/") == stream_at:
                     return source.relative_to(routes_dir)
+                if "{" in mounted_path:
+                    try:
+                        pattern, _, _ = compile_path(mounted_path)
+                    except (AssertionError, ValueError):
+                        continue
+                    if pattern.match(stream_at) or pattern.match(f"{stream_at}/"):
+                        return source.relative_to(routes_dir)
     return None
 
 
