@@ -157,6 +157,161 @@ def _get_session(request: Request) -> Iterator[Session]:
         yield session
 
 
+get_session = _get_session
+
+
+class UploadError(Exception):
+    def __init__(self, message: str, *, status_code: int = 400) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def resolve_uploads_root(config: object = None, *, project_root: Path | None = None) -> Path:
+    raw = os.getenv("PARBAKED_UPLOADS_ROOT") or getattr(config, "root", "./uploads")
+    p = Path(raw)
+    if p.is_absolute():
+        return p.resolve()
+    base = project_root.resolve() if project_root is not None else _ROOT.resolve()
+    return (base / p).resolve()
+
+
+_DEFAULT_MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+_DEFAULT_ALLOWED_MIME_TYPES: tuple[str, ...] = ()
+
+
+def _validate_upload_mime(content_type: str | None, allowed: tuple[str, ...] | list[str]) -> None:
+    if not allowed:
+        return
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    for pattern in allowed:
+        p = pattern.strip().lower()
+        if not p:
+            continue
+        if p == "*/*" or p == ct:
+            return
+        if p.endswith("/*") and ct.startswith(p[:-1]):
+            return
+    raise UploadError(f"Unsupported media type: {ct or 'unknown'}.", status_code=415)
+
+
+def save_upload(
+    file: object,
+    *,
+    table: str,
+    row_id: str | int,
+    config: object = None,
+    base_dir: Path | None = None,
+) -> str:
+    import re
+
+    root = base_dir.resolve() if base_dir is not None else resolve_uploads_root(config)
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", getattr(file, "filename", "") or "upload").strip(
+        "."
+    )
+    if not safe_name or ".." in safe_name:
+        raise UploadError("Invalid filename.", status_code=400)
+    allowed = getattr(config, "allowed_mime_types", None)
+    if allowed is None:
+        allowed = _DEFAULT_ALLOWED_MIME_TYPES
+    _validate_upload_mime(getattr(file, "content_type", None), allowed)
+    row_dir = (root / str(table) / str(row_id)).resolve()
+    if not row_dir.is_relative_to(root):
+        raise UploadError("Resolved upload path escapes uploads root.", status_code=400)
+    row_dir.mkdir(parents=True, exist_ok=True)
+    nonce = secrets.token_hex(8)
+    candidate = f"{nonce}_{safe_name}"
+    stem = Path(candidate).stem
+    suffix = Path(candidate).suffix
+    idx = 1
+    while (row_dir / candidate).exists():
+        candidate = f"{stem}_{idx}{suffix}"
+        idx += 1
+    dest = (row_dir / candidate).resolve()
+    if not dest.is_relative_to(root):
+        raise UploadError("Resolved upload path escapes uploads root.", status_code=400)
+    max_bytes = getattr(config, "max_size_bytes", None)
+    if max_bytes is None:
+        max_bytes = _DEFAULT_MAX_UPLOAD_BYTES
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = file.file.read(65536)  # type: ignore[attr-defined]
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise UploadError("File exceeds maximum allowed size.", status_code=413)
+        chunks.append(chunk)
+    dest.write_bytes(b"".join(chunks))
+    return f"{table}/{row_id}/{candidate}"
+
+
+def sign_upload_url(
+    relative_path: str,
+    *,
+    secret: str,
+    expires_in: int | None = None,
+    config: object = None,
+    now: int | None = None,
+) -> str:
+    import hashlib
+    import hmac
+    import time as _time
+    from urllib.parse import quote
+
+    ttl = (
+        int(expires_in)
+        if expires_in is not None
+        else int(getattr(config, "signed_url_ttl_seconds", 3600))
+    )
+    current = int(_time.time()) if now is None else int(now)
+    expires = current + ttl
+    sig = hmac.new(
+        secret.encode(), f"{relative_path}:{expires}".encode(), hashlib.sha256
+    ).hexdigest()
+    quoted = "/".join(quote(p, safe="") for p in relative_path.split("/"))
+    return f"/uploads/{quoted}?expires={expires}&sig={sig}"
+
+
+def verify_upload_signature(
+    relative_path: str,
+    *,
+    expires: str | int,
+    sig: str,
+    secret: str,
+    now: int | None = None,
+) -> bool:
+    import hashlib
+    import hmac
+    import time as _time
+
+    try:
+        exp_int = int(expires)
+    except (TypeError, ValueError):
+        return False
+    current = int(_time.time()) if now is None else int(now)
+    if exp_int < current:
+        return False
+    expected = hmac.new(
+        secret.encode(), f"{relative_path}:{exp_int}".encode(), hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(expected, str(sig))
+
+
+def delete_upload(
+    relative_path: str,
+    *,
+    config: object = None,
+    base_dir: Path | None = None,
+) -> bool:
+    root = base_dir.resolve() if base_dir is not None else resolve_uploads_root(config)
+    target = (root / relative_path).resolve()
+    if not target.is_relative_to(root) or not target.is_file():
+        return False
+    target.unlink()
+    return True
+
+
 _Session = Annotated[Session, Depends(_get_session)]
 _Credential = Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)]
 
@@ -618,9 +773,10 @@ def create_app() -> FastAPI:
                 "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
             )
         if response.headers.get("content-type", "").startswith("text/html"):
-            response.headers["Content-Security-Policy"] = (
+            response.headers.setdefault(
+                "Content-Security-Policy",
                 f"default-src 'self'; script-src 'self' 'nonce-{nonce}'; "
-                "style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'"
+                "style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'",
             )
         return response
 
@@ -638,6 +794,96 @@ def create_app() -> FastAPI:
     hooks = import_module("hooks") if (_ROOT / "hooks.py").is_file() else None
     _mount_accounts(app, hooks)
     _mount_routes(app)
+
+    @app.get("/uploads/{table}/{row_id}/{filename}")
+    def _serve_upload(
+        table: str,
+        row_id: str,
+        filename: str,
+        request: Request,
+        session: _Session,
+        credential: _Credential,
+        expires: str | None = None,
+        sig: str | None = None,
+    ) -> Response:
+        import mimetypes
+
+        from fastapi.responses import FileResponse
+
+        rel = f"{table}/{row_id}/{filename}"
+        user: User | None = None
+        if expires is not None or sig is not None:
+            if (
+                not expires
+                or not sig
+                or not verify_upload_signature(
+                    rel,
+                    expires=expires,
+                    sig=sig,
+                    secret=request.app.state.jwt_secret,
+                )
+            ):
+                raise HTTPException(403, "Invalid or expired upload signature")
+        else:
+            user = current_user(request, credential, session)
+
+        sa_table = SQLModel.metadata.tables.get(table)
+        if sa_table is None:
+            if user is not None:
+                raise HTTPException(403, "Forbidden")
+        else:
+            pk_cols = list(sa_table.primary_key.columns)
+            if len(pk_cols) != 1:
+                raise HTTPException(403, "Forbidden")
+            pk_col = pk_cols[0]
+            lookup_id: object = row_id
+            try:
+                py_type = pk_col.type.python_type
+            except NotImplementedError:
+                py_type = str
+            if py_type is int:
+                try:
+                    lookup_id = int(row_id)
+                except ValueError:
+                    raise HTTPException(404, "Upload not found") from None
+            elif py_type is UUID:
+                try:
+                    lookup_id = UUID(row_id)
+                except ValueError:
+                    raise HTTPException(404, "Upload not found") from None
+            row = session.execute(select(sa_table).where(pk_col == lookup_id)).first()
+            if row is None:
+                raise HTTPException(404, "Upload not found")
+            if user is not None and "user_id" in sa_table.c:
+                owner = row._mapping["user_id"]
+                if owner is None or str(owner) != str(user.id):
+                    raise HTTPException(403, "Forbidden")
+            values = {str(v) for v in row._mapping.values() if v is not None}
+            if rel not in values:
+                raise HTTPException(404, "Upload not found")
+
+        root = resolve_uploads_root()
+        target = (root / table / row_id / filename).resolve()
+        if not target.is_relative_to(root) or not target.is_file():
+            raise HTTPException(404, "Upload not found")
+        media_type, _ = mimetypes.guess_type(target.name)
+        resolved_media = (media_type or "application/octet-stream").lower()
+        headers = {
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        }
+        if resolved_media in {
+            "text/html",
+            "application/xhtml+xml",
+            "image/svg+xml",
+            "application/javascript",
+            "text/javascript",
+            "text/xml",
+            "application/xml",
+        }:
+            headers["Content-Disposition"] = f'attachment; filename="{target.name}"'
+        return FileResponse(target, media_type=resolved_media, headers=headers)
+
     _add_trailing_slash_aliases(app)
     web = _ROOT / "web"
     if web.is_dir():

@@ -91,6 +91,9 @@ _TOKEN_PATH_RE = re.compile(
 #: the bearer value.
 _BEARER_TOKEN_RE = re.compile(r"(?i)(?P<scheme>Bearer)\s+(?P<token>[A-Za-z0-9._\-+/=]+)")
 
+#: Regex matching signed upload URL signatures in ``/uploads/...`` query strings (#705).
+_UPLOAD_SIG_RE = re.compile(r"(?P<prefix>/uploads/[^?\s\"]+\?[^#\s\"]*?\bsig=)(?P<sig>[^&#\s\"]+)")
+
 #: The literal we substitute in place of any matched token. Bracketed
 #: so it's visually distinct from a real token in log output.
 _REDACTED = "<redacted>"
@@ -107,6 +110,7 @@ def redact_token_paths(text: str) -> str:
     """
     text = _TOKEN_PATH_RE.sub(lambda m: f"{m.group('prefix')}/{_REDACTED}", text)
     text = _BEARER_TOKEN_RE.sub(lambda m: f"{m.group('scheme')} {_REDACTED}", text)
+    text = _UPLOAD_SIG_RE.sub(lambda m: f"{m.group('prefix')}{_REDACTED}", text)
     return text
 
 

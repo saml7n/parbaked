@@ -168,7 +168,31 @@ _AUTO_IMPORTABLE_STDLIB_TYPES: dict[str, str] = {
     "UUID": "from uuid import UUID",
     "datetime": "from datetime import datetime",
 }
-_AUTO_IMPORTABLE_TYPES = _AUTO_IMPORTABLE_BUILTIN_TYPES | _AUTO_IMPORTABLE_STDLIB_TYPES.keys()
+_AUTO_IMPORTABLE_SPECIAL_TYPES: frozenset[str] = frozenset({"file"})
+_AUTO_IMPORTABLE_TYPES = (
+    _AUTO_IMPORTABLE_BUILTIN_TYPES
+    | _AUTO_IMPORTABLE_STDLIB_TYPES.keys()
+    | _AUTO_IMPORTABLE_SPECIAL_TYPES
+)
+
+
+def _render_model_field(field_name: str, annotation: str) -> str:
+    """Render a single SQLModel field line, mapping ``file`` to a ``str`` column (#705)."""
+    try:
+        node = ast.parse(f"x: {annotation}", mode="exec").body[0]
+    except SyntaxError:
+        return f"    {field_name}: {annotation}"
+    if isinstance(node, ast.AnnAssign):
+        ann = node.annotation
+        if isinstance(ann, ast.Name) and ann.id == "file":
+            return f"    {field_name}: str  # parbaked:file"
+        if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
+            sides = (ann.left, ann.right)
+            has_file = any(isinstance(s, ast.Name) and s.id == "file" for s in sides)
+            has_none = any(isinstance(s, ast.Constant) and s.value is None for s in sides)
+            if has_file and has_none:
+                return f"    {field_name}: str | None = None  # parbaked:file"
+    return f"    {field_name}: {annotation}"
 
 
 def _collect_annotation_root_names(value: str) -> set[str]:
@@ -934,7 +958,7 @@ def tool_add_model(
                 ),
             }
 
-    field_lines = "\n".join(f"    {k}: {v}" for k, v in fields.items())
+    field_lines = "\n".join(_render_model_field(k, v) for k, v in fields.items())
     if per_user:
         block = textwrap.dedent(f"""
 

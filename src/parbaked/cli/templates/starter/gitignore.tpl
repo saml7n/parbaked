@@ -10,6 +10,7 @@ __pycache__/
 *.db
 *.sqlite
 *.server.lock
+uploads/
 
 # Env
 .env

@@ -21,7 +21,15 @@ _DEPENDENCIES = (
     "python-multipart>=0.0.37",
     "email-validator>=2.1",
 )
-_HELPERS = {"BackgroundTasks", "current_user", "ratelimit", "require_admin"}
+_HELPERS = {"BackgroundTasks", "current_user", "get_session", "ratelimit", "require_admin"}
+_UPLOAD_HELPERS = {
+    "UploadError",
+    "delete_upload",
+    "resolve_uploads_root",
+    "save_upload",
+    "sign_upload_url",
+    "verify_upload_signature",
+}
 _DOCKERFILE = """\
 FROM python:3.12-slim
 WORKDIR /app
@@ -133,13 +141,16 @@ def _port_helpers(source_file: Path) -> None:
         key=lambda node: (node.lineno, node.col_offset),
         reverse=True,
     ):
-        if node.level or node.module != "parbaked":
+        if node.level or node.module not in {"parbaked", "parbaked.uploads"}:
             continue
-        if any(alias.name not in _HELPERS for alias in node.names):
+        allowed = _HELPERS if node.module == "parbaked" else _UPLOAD_HELPERS
+        if any(alias.name not in allowed for alias in node.names):
             continue
         start = offsets[node.lineno - 1] + node.col_offset
         end = offsets[node.end_lineno - 1] + node.end_col_offset
-        replacement = re.sub(rb"^(from[\s\\]+)parbaked\b", rb"\g<1>main", contents[start:end])
+        replacement = re.sub(
+            rb"^(from[\s\\]+)parbaked(?:\.uploads)?\b", rb"\g<1>main", contents[start:end]
+        )
         contents = contents[:start] + replacement + contents[end:]
         changed = True
     if changed:
@@ -147,24 +158,61 @@ def _port_helpers(source_file: Path) -> None:
 
 
 def write_standalone(
-    output_dir: Path, project_toml: str, dependencies: list[str], copied: list[str]
+    output_dir: Path,
+    project_toml: str,
+    dependencies: list[str],
+    copied: list[str],
+    *,
+    project_root: Path | None = None,
 ) -> None:
     """Write the standalone artifacts and port supported consumer imports."""
     try:
-        _write_standalone_files(output_dir, project_toml, dependencies, copied)
+        _write_standalone_files(
+            output_dir, project_toml, dependencies, copied, project_root=project_root
+        )
     except OSError as exc:
         raise EjectError(f"Cannot write standalone export: {exc}") from exc
 
 
 def _write_standalone_files(
-    output_dir: Path, project_toml: str, dependencies: list[str], copied: list[str]
+    output_dir: Path,
+    project_toml: str,
+    dependencies: list[str],
+    copied: list[str],
+    *,
+    project_root: Path | None = None,
 ) -> None:
+    main_source = Path(__file__).with_name("_eject_runtime.py").read_text(encoding="utf-8")
+    pb_toml = (
+        (project_root / "parbaked.toml")
+        if project_root is not None
+        else (output_dir / "parbaked.toml")
+    )
+    if pb_toml.is_file() and not pb_toml.is_symlink():
+        try:
+            pb_data = tomllib.loads(pb_toml.read_text(encoding="utf-8"))
+            uploads_cfg = pb_data.get("uploads", {})
+            if isinstance(uploads_cfg, dict):
+                max_b = uploads_cfg.get("max_size_bytes")
+                if isinstance(max_b, int) and max_b > 0:
+                    main_source = main_source.replace(
+                        "_DEFAULT_MAX_UPLOAD_BYTES = 10 * 1024 * 1024",
+                        f"_DEFAULT_MAX_UPLOAD_BYTES = {max_b}",
+                    )
+                mimes = uploads_cfg.get("allowed_mime_types")
+                if isinstance(mimes, list) and all(isinstance(m, str) for m in mimes):
+                    main_source = main_source.replace(
+                        "_DEFAULT_ALLOWED_MIME_TYPES: tuple[str, ...] = ()",
+                        f"_DEFAULT_ALLOWED_MIME_TYPES: tuple[str, ...] = {tuple(mimes)!r}",
+                    )
+        except Exception:
+            pass
     paths = {
-        "main.py": Path(__file__).with_name("_eject_runtime.py").read_text(encoding="utf-8"),
+        "main.py": main_source,
         "requirements.txt": "\n".join(dependencies) + "\n",
         "pyproject.toml": project_toml,
         "Dockerfile": _DOCKERFILE,
-        ".dockerignore": "data/\n.env\n.env.*\n*.db*\n*.sqlite*\n.venv/\n.git/\n",
+        ".dockerignore": "data/\nuploads/\n.env\n.env.*\n*.db*\n*.sqlite*\n.venv/\n.git/\n",
     }
     for name, content in paths.items():
         path = output_dir / name

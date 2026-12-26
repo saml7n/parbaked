@@ -35,9 +35,11 @@ means ``Transfer-Encoding: chunked`` without a declared
 
 from __future__ import annotations
 
+from starlette.datastructures import UploadFile
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
+from starlette.routing import Match
 from starlette.types import ASGIApp
 
 from parbaked._kernel_routes import (
@@ -46,6 +48,54 @@ from parbaked._kernel_routes import (
     claim_check,
     get_kernel_owned_prefixes,
 )
+
+
+def _upload_file_slots(ann: object) -> int:
+    """Return how many upload-file slots an annotation represents (0 if not an UploadFile)."""
+    import types
+    from collections.abc import Sequence
+    from typing import Union, get_args, get_origin
+
+    if isinstance(ann, type) and issubclass(ann, UploadFile):
+        return 1
+    origin = get_origin(ann)
+    args = get_args(ann)
+    if origin in (Union, types.UnionType):
+        return max((_upload_file_slots(a) for a in args), default=0)
+    if (
+        isinstance(origin, type)
+        and issubclass(origin, (list, tuple, set, Sequence))
+        and any(_upload_file_slots(a) > 0 for a in args)
+    ):
+        return 10
+    return 0
+
+
+def _count_dependant_upload_files(dependant: object) -> int:
+    count = 0
+    for param in getattr(dependant, "body_params", None) or ():
+        field_info = getattr(param, "field_info", None)
+        ann = getattr(field_info, "annotation", None)
+        count += _upload_file_slots(ann)
+    for sub in getattr(dependant, "dependencies", None) or ():
+        count += _count_dependant_upload_files(sub)
+    return count
+
+
+def _count_upload_file_params(request: Request) -> int:
+    """Count ``UploadFile`` parameters on the route matching ``request``."""
+    app = getattr(request, "app", None)
+    routes = getattr(app, "routes", None)
+    if not routes:
+        return 0
+    for route in routes:
+        match, _ = route.matches(request.scope)
+        if match != Match.FULL:
+            continue
+        dependant = getattr(route, "dependant", None)
+        return _count_dependant_upload_files(dependant) if dependant is not None else 0
+    return 0
+
 
 # 8KB is comfortably larger than every parbaked payload (longest is the
 # magic-link claim body, under 1KB) yet small enough that a flood can't
@@ -153,9 +203,16 @@ class BodySizeLimitMiddleware(BaseHTTPMiddleware):
     and ``test_signup_oversize_body_returns_413`` for the pin.
     """
 
-    def __init__(self, app: ASGIApp, max_bytes: int = MAX_BODY_BYTES) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        max_bytes: int = MAX_BODY_BYTES,
+        *,
+        upload_max_bytes: int | None = None,
+    ) -> None:
         super().__init__(app)
         self.max_bytes = max_bytes
+        self.upload_max_bytes = upload_max_bytes
 
     def _path_is_parbaked_owned(self, path: str) -> bool:
         """True if ``path`` falls under a parbaked-owned URL prefix.
@@ -224,9 +281,20 @@ class BodySizeLimitMiddleware(BaseHTTPMiddleware):
                         {"detail": "Invalid Content-Length header."},
                         status_code=400,
                     )
-                if declared > self.max_bytes:
+                effective_max = self.max_bytes
+                if (
+                    self.upload_max_bytes is not None
+                    and not self._path_is_parbaked_owned(request.url.path)
+                    and request.headers.get("content-type", "")
+                    .lower()
+                    .startswith("multipart/form-data")
+                ):
+                    file_count = _count_upload_file_params(request)
+                    if file_count > 0:
+                        effective_max = max(self.max_bytes, self.upload_max_bytes * file_count)
+                if declared > effective_max:
                     return JSONResponse(
-                        {"detail": (f"Request body too large (max {self.max_bytes} bytes).")},
+                        {"detail": (f"Request body too large (max {effective_max} bytes).")},
                         status_code=413,
                     )
         return await call_next(request)
