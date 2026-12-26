@@ -695,6 +695,7 @@ def _render_recurring_dashboard(session: Session, config, prefix: str, csrf: str
             summary="Recurring jobs",
             users_href=escape(prefix, quote=True),
             jobs_href=base_href,
+            backups_href=escape(f"{prefix}/backups", quote=True),
             filter_chips="",
             table_html=table,
             pager_html="",
