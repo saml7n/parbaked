@@ -208,6 +208,17 @@ def test_sqlite_restore_decodes_null_before_checking_constraints(
         Column("id", Integer, primary_key=True),
         Column("note", String, CheckConstraint("length(note) <= 1")),
     )
+    Table(
+        "bookmark",
+        SQLModel.metadata,
+        Column("owner", String, ForeignKey("users.id"), primary_key=True),
+        Column("label", String),
+    )
+    Table(
+        "bookmark_tags",
+        SQLModel.metadata,
+        Column("owner", String, ForeignKey("bookmark.owner"), primary_key=True),
+    )
     eject(project / "bootstrap")
     with sqlite3.connect(project / "source.db") as source:
         source.execute("INSERT INTO \"short note\" VALUES (1, NULL), (2, '')")
@@ -221,9 +232,15 @@ def test_sqlite_restore_decodes_null_before_checking_constraints(
         session.commit()
     engine.dispose()
 
+    with closing(sqlite3.connect(project / "source.db")) as source, source:
+        source.execute("INSERT INTO bookmark VALUES (?, ?)", (uid.hex, str(uid)))
+        source.execute("INSERT INTO bookmark_tags VALUES (?)", (uid.hex,))
+
     out = eject(project / "export", standalone=standalone)
     if fallback:
         (out / "data/restore.sqlite3").unlink()
+        (out / "data/bookmark.csv").write_text(f"owner,label\n{uid},{uid}\n", encoding="utf-8")
+        (out / "data/bookmark_tags.csv").write_text(f"owner\n{uid}\n", encoding="utf-8")
     database = project / "restored.db"
     assert "python restore_sqlite.py restored.db" in (out / "MANIFEST.md").read_text()
     command = [sys.executable, "-I", str(out / "restore_sqlite.py"), str(database)]
@@ -237,6 +254,10 @@ def test_sqlite_restore_decodes_null_before_checking_constraints(
         assert session.get(User, uid) is not None
     engine.dispose()
     with sqlite3.connect(database) as restored:
+        assert restored.execute("SELECT owner, label FROM bookmark").fetchall() == [
+            (uid.hex, str(uid))
+        ]
+        assert restored.execute("SELECT owner FROM bookmark_tags").fetchall() == [(uid.hex,)]
         assert restored.execute('SELECT * FROM "short note" ORDER BY id').fetchall() == [
             (1, None),
             (2, ""),

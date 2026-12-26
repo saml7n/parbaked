@@ -23,9 +23,52 @@ def _decode_csv_cell(cell: str, *, uuid_column: bool) -> str | None:
     return UUID(cell).hex if uuid_column else cell
 
 
-def _restore_table(connection: sqlite3.Connection, archive: Path, table: str, native: bool) -> None:
+def _csv_uuid_columns(connection: sqlite3.Connection, tables: list[str]) -> dict[str, set[str]]:
+    columns = {table: set(names) for table, names in _UUID_COLUMNS.items()}
+    primary_keys = {
+        table.casefold(): [
+            name.casefold()
+            for (name,) in connection.execute(
+                "SELECT name FROM pragma_table_info(?, 'main') WHERE pk > 0 ORDER BY pk", (table,)
+            )
+        ]
+        for table in tables
+    }
+    references = []
+    for table in tables:
+        for seq, parent, child_col, parent_col in connection.execute(
+            'SELECT seq, "table", "from", "to" FROM pragma_foreign_key_list(?, \'main\')',
+            (table,),
+        ):
+            parent = parent.casefold()
+            if parent_col is None:
+                key = primary_keys.get(parent, [])
+                if seq >= len(key):
+                    continue
+                parent_col = key[seq]
+            references.append(
+                (table.casefold(), child_col.casefold(), parent, parent_col.casefold())
+            )
+    changed = True
+    while changed:
+        changed = False
+        for child, child_col, parent, parent_col in references:
+            if parent_col in columns.get(parent, ()):
+                child_names = columns.setdefault(child, set())
+                if child_col not in child_names:
+                    child_names.add(child_col)
+                    changed = True
+    return columns
+
+
+def _restore_table(
+    connection: sqlite3.Connection,
+    archive: Path,
+    table: str,
+    csv_uuid_columns: set[str] | None,
+) -> None:
     name = _identifier(table)
-    if native:
+    if csv_uuid_columns is None:
         columns = ", ".join(
             _identifier(column)
             for (column,) in connection.execute(
@@ -47,7 +90,7 @@ def _restore_table(connection: sqlite3.Connection, archive: Path, table: str, na
                 f"INSERT INTO main.{name} ({columns}) VALUES ({placeholders})",
                 (
                     [
-                        _decode_csv_cell(cell, uuid_column=column in _UUID_COLUMNS.get(table, ()))
+                        _decode_csv_cell(cell, uuid_column=column.casefold() in csv_uuid_columns)
                         for column, cell in zip(header, row, strict=True)
                     ]
                     for row in rows
@@ -73,12 +116,21 @@ def restore(archive: Path, database: Path) -> None:
                 ):
                     raise sqlite3.DatabaseError("not a parbaked SQLite row payload")
             connection.executescript("PRAGMA foreign_keys = OFF; BEGIN;\n" + schema)
-            tables = connection.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table' "
-                "AND name NOT GLOB 'sqlite_*' ORDER BY name"
-            ).fetchall()
-            for (table,) in tables:
-                _restore_table(connection, archive, table, native)
+            tables = [
+                name
+                for (name,) in connection.execute(
+                    "SELECT name FROM main.sqlite_master WHERE type = 'table' "
+                    "AND name NOT GLOB 'sqlite_*' ORDER BY name"
+                )
+            ]
+            uuid_columns = {} if native else _csv_uuid_columns(connection, tables)
+            for table in tables:
+                _restore_table(
+                    connection,
+                    archive,
+                    table,
+                    None if native else uuid_columns.get(table.casefold(), set()),
+                )
             violation = connection.execute("PRAGMA foreign_key_check").fetchone()
             if violation is not None:
                 raise sqlite3.IntegrityError(f"foreign key violation in table {violation[0]!r}")
