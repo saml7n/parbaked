@@ -1994,6 +1994,11 @@ class JobWorker:
                 if not isinstance(row.attempts, int):
                     self._warn_corrupt_row(ValueError("orphaned job attempts must be an integer"))
                     continue
+                if row.attempts >= 2**63 - 1:
+                    self._warn_corrupt_row(
+                        ValueError("orphaned job attempts cannot be incremented")
+                    )
+                    continue
                 try:
                     policy = JobPolicy.from_json(row.policy_json)
                 except UnicodeDecodeError as exc:

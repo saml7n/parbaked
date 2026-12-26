@@ -2315,6 +2315,26 @@ def test_worker_recovers_valid_orphan_past_nonnumeric_attempts(engine, caplog) -
 
 
 @pytest.mark.usefixtures("hermetic_parbaked_env")
+def test_worker_recovers_valid_orphan_past_attempt_counter_overflow(engine, caplog) -> None:
+    _seed_corrupt_worker_row(
+        engine,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.overflow', '{}', '2026-05-01 00:00:00', 9223372036854775807, 'running'), "
+        "('m.good', '{}', '2026-05-01 00:00:00', 0, 'running')",
+    )
+
+    JobWorker(engine, clock=FakeClock())._recover_orphan_running()
+
+    with Session(engine) as session:
+        rows = {
+            row.function_ref: (row.status, row.attempts) for row in session.exec(select(JobRecord))
+        }
+    assert rows == {"m.overflow": ("running", 2**63 - 1), "m.good": ("pending", 1)}
+    assert "skipping corrupt _parbaked_jobs row(s)" in caplog.text
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
 def test_create_app_skips_orphan_with_undecodable_policy(tmp_path, caplog) -> None:
     from io import StringIO
 
