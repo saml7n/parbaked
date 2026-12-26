@@ -1580,3 +1580,18 @@ def test_backups_dir_rejects_nul_byte() -> None:
 
     with pytest.raises(ValidationError, match="NUL"):
         BackupsConfig(dir="bad\x00dir")
+
+
+@pytest.mark.parametrize("sidecar", ["-wal", "-journal"])
+def test_list_backups_hides_symlink_whose_target_has_sidecar(tmp_path: Path, sidecar: str) -> None:
+    store = tmp_path / "store"
+    store.mkdir()
+    listed = tmp_path / "backups"
+    listed.mkdir()
+    target = _make_db(store / "snap.db")
+    (store / f"snap.db{sidecar}").write_bytes(b"side")
+    try:
+        (listed / "snap.db").symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not supported")
+    assert list_backups(listed) == []

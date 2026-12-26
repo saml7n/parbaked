@@ -201,7 +201,11 @@ def _looks_live(path: Path) -> bool:
     data. Even a stale lock file counts: listing errs on the side of hiding."""
     if _lock_file_present(path):
         return True
-    return any(_exists(path.with_name(path.name + s)) for s in ("-wal", "-journal"))
+    return any(
+        _exists(p.with_name(p.name + s))
+        for p in (path, _resolve(path))
+        for s in ("-wal", "-journal")
+    )
 
 
 def list_backups(directory: Path, *, live: Path | None = None) -> list[BackupInfo]:
