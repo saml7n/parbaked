@@ -3,7 +3,9 @@
 import argparse
 import csv
 import os
+import re
 import sqlite3
+from collections.abc import Iterable, Iterator
 from contextlib import closing
 from pathlib import Path
 from typing import NamedTuple
@@ -11,10 +13,16 @@ from uuid import UUID
 
 SQLITE_PAYLOAD = Path("data/restore.sqlite3")
 SQLITE_PAYLOAD_ID = 0x5042454A
-_UUID_COLUMNS = {"users": {"id"}, "_parbaked_invites": {"used_by_user_id"}}
+_UUID_COLUMNS = {
+    "users": {"id"},
+    "_parbaked_invites": {"used_by_user_id"},
+    "_parbaked_api_keys": {"id"},
+}
 _NULL_MARKER = r"\N"
 _EXPORTED_UUID_COLUMNS: dict[str, list[str]] = {}
 _EXPORTED_UUID_OVERRIDES: dict[str, dict[int, dict[str, str]]] = {}
+_EXPORTED_BLOB_COLUMNS: dict[str, list[str]] = {}
+_CSV_FIELD = re.compile(r'("[^"]*(?:""[^"]*)*"|[^,\r\n]*)(?:,|\r\n|\r|\n|$)')
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _KeyValue = str | int | float | bytes | None
 
@@ -34,8 +42,27 @@ def _sqlite_name(name: str) -> str:
     return name.translate(_ASCII_LOWER)
 
 
-def _decode_csv_cell(cell: str, *, uuid_column: bool) -> str | None:
-    if cell == _NULL_MARKER:
+def _csv_rows(source: Iterable[str]) -> Iterator[list[str | None]]:
+    """``csv.reader`` that yields None only for an unquoted NULL marker."""
+    consumed: list[str] = []
+    csv.field_size_limit(2**31 - 1)  # Binary hex and JSON cells can exceed 128 KiB.
+
+    def lines() -> Iterator[str]:
+        for line in source:
+            consumed.append(line)
+            yield line
+
+    for row in csv.reader(lines()):
+        if _NULL_MARKER in row:
+            fields = _CSV_FIELD.findall("".join(consumed))
+            pairs = zip(row, fields[: len(row)], strict=True)
+            row = [None if raw == _NULL_MARKER else cell for cell, raw in pairs]
+        consumed.clear()
+        yield row
+
+
+def _decode_csv_cell(cell: str | None, *, uuid_column: bool) -> str | None:
+    if cell is None:
         return None
     if uuid_column:
         try:
@@ -119,7 +146,7 @@ class _CsvUuidColumns:
             with (self.archive / "data" / f"{filename}.csv").open(
                 encoding="utf-8", newline=""
             ) as source:
-                rows = csv.reader(source)
+                rows = _csv_rows(source)
                 header = next(rows)
                 folded_header = list(map(_sqlite_name, header))
                 columns = ", ".join(map(_identifier, header))
@@ -127,10 +154,7 @@ class _CsvUuidColumns:
                 self.staging.executemany(
                     f"INSERT INTO {_identifier(filename)} ({columns}) VALUES ({placeholders})",
                     (
-                        [
-                            None if cell == _NULL_MARKER else cell
-                            for cell in self._source_row(parent, folded_header, index, row)
-                        ]
+                        self._source_row(parent, folded_header, index, row)
                         for index, row in enumerate(rows)
                     ),
                 )
@@ -186,8 +210,8 @@ class _CsvUuidColumns:
         return False
 
     def _source_row(
-        self, table: str, header: list[str], index: int, values: list[str]
-    ) -> list[str]:
+        self, table: str, header: list[str], index: int, values: list[str | None]
+    ) -> list[str | None]:
         overrides = self.overrides.get(table, {}).get(index)
         if not overrides:
             return values
@@ -197,13 +221,10 @@ class _CsvUuidColumns:
         ]
 
     def decode(
-        self, table: str, header: list[str], index: int, values: list[str]
+        self, table: str, header: list[str], index: int, values: list[str | None]
     ) -> list[str | None]:
         values = self._source_row(table, header, index, values)
-        row: dict[str, _KeyValue] = {
-            name: None if value == _NULL_MARKER else value
-            for name, value in zip(header, values, strict=True)
-        }
+        row: dict[str, _KeyValue] = dict(zip(header, values, strict=True))
         return [
             _decode_csv_cell(value, uuid_column=self._is_uuid(table, name, row))
             for name, value in zip(header, values, strict=True)
@@ -242,6 +263,21 @@ def _foreign_keys(
     return references
 
 
+def _decode_blobs(table: str, header: list[str], values: list) -> list:
+    blobs = {
+        _sqlite_name(column)
+        for name, columns in _EXPORTED_BLOB_COLUMNS.items()
+        if _sqlite_name(name) == table
+        for column in columns
+    }
+    return [
+        bytes.fromhex(value[2:])
+        if name in blobs and isinstance(value, str) and value.startswith("\\x")
+        else value
+        for name, value in zip(header, values, strict=True)
+    ]
+
+
 def _restore_table(
     connection: sqlite3.Connection,
     archive: Path,
@@ -263,15 +299,20 @@ def _restore_table(
         )
     else:
         with (archive / "data" / f"{table}.csv").open(encoding="utf-8", newline="") as source:
-            rows = csv.reader(source)
+            rows = _csv_rows(source)
             header = next(rows)
             folded_header = list(map(_sqlite_name, header))
+            folded_table = _sqlite_name(table)
             columns = ", ".join(map(_identifier, header))
             placeholders = ", ".join("?" for _ in header)
             connection.executemany(
                 f"INSERT INTO main.{name} ({columns}) VALUES ({placeholders})",
                 (
-                    csv_uuid_columns.decode(_sqlite_name(table), folded_header, index, row)
+                    _decode_blobs(
+                        folded_table,
+                        folded_header,
+                        csv_uuid_columns.decode(folded_table, folded_header, index, row),
+                    )
                     for index, row in enumerate(rows)
                 ),
             )

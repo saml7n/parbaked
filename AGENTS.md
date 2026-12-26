@@ -739,6 +739,9 @@ parbaked-export/
 ├── Dockerfile              # parbaked-generated, edit freely
 ├── fly.toml                # parbaked-generated, edit freely
 ├── .env.example
+├── .dockerignore           # keeps data/ out of the image
+├── parbaked.toml
+├── uv.lock                 # not with --standalone
 ├── hooks.py                # your consumer code, copied verbatim (#812)
 ├── models.py
 ├── routes/
@@ -754,7 +757,7 @@ Every byte is in a public format — bcrypt 2b hashes, RFC 7519 JWTs, documented
 Plain `parbaked eject` exports your data, code, and deploy files:
 
 - **Data.** Parbaked-owned tables AND your `models.py` tables ship as CSVs with per-dialect DDL. Restore with `psql \copy` or `python restore_sqlite.py restored.db` from the export directory.
-- **Consumer code.** Per #812 the eject walks `hooks.py` / `models.py` / `routes/` / `web/` / `pyproject.toml` (plus the package-form `models/` directory) from your project root into the export, so the archive carries the same FastAPI route handlers + SQLModel definitions your live app was running.
+- **Consumer code.** Per #812 the eject walks `hooks.py` / `models.py` / `routes/` / `web/` / `parbaked.toml` / `pyproject.toml` / `uv.lock` (plus the package-form `models/` directory) from your project root into the export, so the archive carries the same FastAPI route handlers + SQLModel definitions your live app was running.
 - **Deploy files.** `Dockerfile` + `fly.toml` are parbaked-generated from `parbaked.toml` (the canonical "don't check these into your repo" pair — `parbaked deploy` regenerates them on demand). The eject copy is the same file the running deploy was built from; edit it freely post-eject.
 
 The net is concrete: at any point you can take your data + the eject archive + your cloud account and walk away. No parbaked-side cooperation, no per-deployment vendor blessing, no proprietary file format the OSS package wouldn't read.
