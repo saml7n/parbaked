@@ -124,6 +124,28 @@ class InviteLink(SQLModel, table=True):
     used_by_user_id: UUID | None = None
 
 
+class ApiKey(SQLModel, table=True):
+    """Per-user scoped API key for scripts, CLIs, and ops dashboards (#1028).
+
+    Only the SHA-256 hex digest (``key_hash``) and non-secret display prefix
+    (``key_prefix``) are persisted; the raw ``pbk_...`` secret is returned once
+    at creation time and never stored or retrievable afterward.
+    """
+
+    __tablename__ = "_parbaked_api_keys"
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    user_id: UUID = Field(foreign_key="users.id", index=True)
+    name: str = Field(max_length=100)
+    key_prefix: str = Field(index=True, max_length=24)
+    key_hash: str = Field(unique=True, index=True, max_length=64)
+    scopes: str = Field(default="", max_length=1000)
+    created_at: datetime = Field(default_factory=_utcnow)
+    expires_at: datetime | None = Field(default=None)
+    last_used_at: datetime | None = Field(default=None)
+    revoked_at: datetime | None = Field(default=None)
+
+
 class SchemaVersion(SQLModel, table=True):
     """One-row table that records the highest applied migration index (#10).
 

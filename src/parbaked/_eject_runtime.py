@@ -1,5 +1,7 @@
 """Independent ASGI entrypoint. Run with uvicorn main:app."""
 
+import hashlib
+import hmac
 import logging
 import os
 import secrets
@@ -21,7 +23,7 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Respons
 from fastapi import BackgroundTasks as BackgroundTasks
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.routing import APIRoute
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, EmailStr, TypeAdapter, ValidationError, field_validator
 from pydantic import Field as InputField
@@ -55,6 +57,12 @@ _ERASED_HASH = "!deleted!"
 _EMAIL_VALIDATOR = TypeAdapter(EmailStr)
 _logger = logging.getLogger(__name__)
 _bearer = HTTPBearer(auto_error=False)
+_api_key_header = APIKeyHeader(
+    name="X-API-Key",
+    scheme_name="ParbakedApiKey",
+    auto_error=False,
+)
+_API_KEY_PREFIX = "pbk_"
 _limiter = Limiter(key_func=get_remote_address, key_style="endpoint")
 ratelimit = _limiter.limit
 
@@ -90,6 +98,21 @@ class User(SQLModel, table=True):
     magic_link_nonce: str = Field(
         default="", max_length=64, sa_column_kwargs={"server_default": ""}
     )
+
+
+class ApiKey(SQLModel, table=True):
+    __tablename__ = "_parbaked_api_keys"
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    user_id: UUID = Field(foreign_key="users.id", index=True)
+    name: str = Field(max_length=100)
+    key_prefix: str = Field(index=True, max_length=24)
+    key_hash: str = Field(unique=True, index=True, max_length=64)
+    scopes: str = Field(default="", max_length=1000)
+    created_at: datetime = Field(default_factory=_now)
+    expires_at: datetime | None = Field(default=None)
+    last_used_at: datetime | None = Field(default=None)
+    revoked_at: datetime | None = Field(default=None)
 
 
 class _Login(BaseModel):
@@ -314,6 +337,7 @@ def delete_upload(
 
 _Session = Annotated[Session, Depends(_get_session)]
 _Credential = Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)]
+_ApiKeyCredential = Annotated[str | None, Depends(_api_key_header)]
 
 
 def _encode(request: Request, subject: str, audience: str, seconds: int) -> str:
@@ -360,8 +384,77 @@ def _find_user_by_id(session: Session, user_id: UUID) -> User | None:
     return session.exec(select(User).where(stored_id.in_((user_id.hex, str(user_id))))).first()
 
 
-def current_user(request: Request, credential: _Credential, session: _Session) -> User:
-    """Resolve the active user for a standalone Bearer token."""
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _resolve_user(
+    request: Request,
+    credential: _Credential,
+    x_api_key: _ApiKeyCredential,
+    session: _Session,
+    *,
+    required_scopes: tuple[str, ...] = (),
+) -> User:
+    has_auth_header = "authorization" in request.headers
+    api_key_token: str | None = None
+    if credential is not None:
+        if credential.credentials.startswith(_API_KEY_PREFIX):
+            api_key_token = credential.credentials
+    elif has_auth_header:
+        raise _unauthenticated()
+    elif x_api_key is not None:
+        api_key_token = x_api_key.strip()
+
+    if api_key_token is not None:
+        if (
+            not api_key_token.startswith(_API_KEY_PREFIX)
+            or len(api_key_token) > 128
+            or not api_key_token.isascii()
+        ):
+            raise _unauthenticated()
+        digest = hashlib.sha256(api_key_token.encode("utf-8")).hexdigest()
+        api_key = session.exec(select(ApiKey).where(ApiKey.key_hash == digest)).first()
+        now = _now()
+        if (
+            api_key is None
+            or not hmac.compare_digest(api_key.key_hash, digest)
+            or api_key.revoked_at is not None
+            or (api_key.expires_at is not None and _as_utc(api_key.expires_at) <= now)
+        ):
+            raise _unauthenticated()
+        user_id = api_key.user_id
+        user = _find_user_by_id(session, user_id)
+        if user is None or user.password_hash == _ERASED_HASH:
+            raise _unauthenticated()
+        if user.revoked_at is not None and _as_utc(api_key.created_at) <= _as_utc(user.revoked_at):
+            raise _unauthenticated()
+        if user.status != UserStatus.active:
+            raise HTTPException(403, "Account not active")
+        if required_scopes:
+            granted = {s.strip() for s in api_key.scopes.split(",") if s.strip()}
+            missing = [s for s in required_scopes if s not in granted]
+            if missing:
+                raise HTTPException(
+                    403, f"Insufficient API key scope (missing: {', '.join(missing)})"
+                )
+        if (
+            api_key.last_used_at is None
+            or (now - _as_utc(api_key.last_used_at)).total_seconds() >= 60
+        ):
+            stamped = max(now, _as_utc(api_key.created_at))
+            session.exec(
+                update(ApiKey)
+                .where(ApiKey.key_hash == digest)
+                .values(last_used_at=stamped)
+                .execution_options(synchronize_session=False)
+            )
+            session.commit()
+            user = _find_user_by_id(session, user_id)
+            if user is None:
+                raise _unauthenticated()
+        return user
+
     claims = _decode(request, credential, _USER_AUDIENCE)
     try:
         user = _find_user_by_id(session, UUID(claims["sub"]))
@@ -369,15 +462,46 @@ def current_user(request: Request, credential: _Credential, session: _Session) -
         raise _unauthenticated() from exc
     if user is None or user.password_hash == _ERASED_HASH:
         raise _unauthenticated()
-    if user.revoked_at is not None:
-        revoked_at = user.revoked_at
-        if revoked_at.tzinfo is None:
-            revoked_at = revoked_at.replace(tzinfo=UTC)
-        if claims["iat"] <= revoked_at.timestamp():
-            raise _unauthenticated()
+    if user.revoked_at is not None and claims["iat"] <= _as_utc(user.revoked_at).timestamp():
+        raise _unauthenticated()
     if user.status != UserStatus.active:
         raise HTTPException(403, "Account not active")
     return user
+
+
+def current_user(
+    request: Request,
+    credential: _Credential,
+    x_api_key: _ApiKeyCredential = None,
+) -> User:
+    """Resolve the active user for a standalone Bearer JWT or per-user API key."""
+    resolved_x_api_key = (
+        x_api_key if isinstance(x_api_key, str) else request.headers.get("x-api-key")
+    )
+    with Session(request.app.state.engine) as session:
+        return _resolve_user(request, credential, resolved_x_api_key, session)
+
+
+def require_scopes(*scopes: str) -> Callable[..., User]:
+    """Return a user dependency enforcing API key scopes in a standalone export."""
+    cleaned = tuple(sorted({s.strip() for s in scopes if isinstance(s, str) and s.strip()}))
+    if not cleaned:
+        raise ValueError("require_scopes requires at least one non-empty scope")
+
+    def _scoped_user(
+        request: Request,
+        credential: _Credential,
+        x_api_key: _ApiKeyCredential = None,
+    ) -> User:
+        resolved_x_api_key = (
+            x_api_key if isinstance(x_api_key, str) else request.headers.get("x-api-key")
+        )
+        with Session(request.app.state.engine) as session:
+            return _resolve_user(
+                request, credential, resolved_x_api_key, session, required_scopes=cleaned
+            )
+
+    return _scoped_user
 
 
 def require_admin(request: Request, credential: _Credential) -> dict:
@@ -825,7 +949,7 @@ def create_app() -> FastAPI:
             ):
                 raise HTTPException(403, "Invalid or expired upload signature")
         else:
-            user = current_user(request, credential, session)
+            user = _resolve_user(request, credential, request.headers.get("x-api-key"), session)
 
         sa_table = SQLModel.metadata.tables.get(table)
         if sa_table is None:

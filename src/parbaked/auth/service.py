@@ -1160,6 +1160,9 @@ def complete_password_reset(
     # signal. Revoke every existing session at the same time we rotate
     # the password (#37) so the attacker holding a stolen JWT is kicked.
     revoke_user_sessions(user)
+    from parbaked.operations.api_keys import revoke_all_user_api_keys
+
+    revoke_all_user_api_keys(session, user.id, now=user.revoked_at, commit=False)
     session.add(user)
     session.commit()
     # Rotating the hash invalidates this token and any other outstanding
@@ -1283,6 +1286,9 @@ def delete_user(
 
     user.sqlmodel_update(scrubbed_fields)
     session.add(user)
+    from parbaked.operations.api_keys import delete_user_api_keys
+
+    delete_user_api_keys(session, user.id, commit=False)
     session.commit()
     session.refresh(user)
 
@@ -1627,8 +1633,11 @@ def complete_email_change(
     # inbox; anything that authenticated under the old address should
     # have to re-login.
     user.revoked_at = datetime.now(UTC)
+    from parbaked.operations.api_keys import revoke_all_user_api_keys
+
     session.add(user)
     try:
+        revoke_all_user_api_keys(session, user.id, now=user.revoked_at, commit=False)
         session.commit()
     except IntegrityError:
         # TOCTOU: another user grabbed the destination email between

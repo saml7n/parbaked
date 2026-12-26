@@ -27,7 +27,7 @@ from parbaked.cli.main import app as cli_app
 from parbaked.config import ParbakedConfig
 from parbaked.email import ConsoleEmail
 from parbaked.exceptions import ParbakedConfigError
-from parbaked.migrations import apply_migrations
+from parbaked.migrations import LATEST_VERSION, apply_migrations
 from parbaked.migrations._013_lockout_and_pwd_iat import up
 
 pytestmark = pytest.mark.usefixtures("hermetic_parbaked_env")
@@ -429,8 +429,14 @@ def test_migration_013_enforces_not_null_and_backfills(tmp_path):
         )
         conn.execute(text("INSERT INTO _parbaked_schema_version VALUES (1, 12)"))
     result = apply_migrations(engine)
-    assert (result.from_version, result.to_version, result.applied) == (12, 14, 2)
+    assert (result.from_version, result.to_version, result.applied) == (
+        12,
+        LATEST_VERSION(),
+        LATEST_VERSION() - 12,
+    )
     with engine.begin() as conn:
+        cols_after_apply = {row[1] for row in conn.execute(text("PRAGMA table_info(users)")).all()}
+        assert {"failed_login_attempts", "locked_until", "password_changed_at"} <= cols_after_apply
         up(conn)
         rows = conn.execute(
             text(

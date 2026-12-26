@@ -649,6 +649,18 @@ class ParbakedConfig(BaseSettings):
     invite_token_expiry_hours: int = Field(default=168, ge=1, le=720)
     login_failure_threshold: int = Field(default=5, ge=0, description="0 disables new lockouts.")
     login_lockout_duration_minutes: int = Field(default=15, ge=1, le=525_600)
+    api_keys_max_per_user: int = Field(
+        default=25,
+        ge=1,
+        le=500,
+        description="Maximum number of active (non-revoked) API keys a user may hold.",
+    )
+    api_key_max_expiry_days: int = Field(
+        default=365,
+        ge=1,
+        le=3650,
+        description="Maximum allowed expiry in days when creating an API key.",
+    )
     email_subject_magic_link: str | None = Field(
         default=None, description="Override the magic-link login email subject."
     )
