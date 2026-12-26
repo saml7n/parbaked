@@ -436,6 +436,58 @@ def test_removing_schedule_cancels_pending_run(database, keep_as_plain_job):
         assert not queue.resume_recurring_job(session, key)["ok"]
 
 
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+def test_stopping_before_launch_cancels_claimed_run_if_paused(database, monkeypatch):
+    calls = []
+
+    @queue.register(every="5s", max_attempts=1)
+    def job():
+        calls.append(clock.now())
+
+    clock = Clock()
+    worker = queue.JobWorker(database, clock=clock)
+    worker.sync_recurring_jobs()
+    key = recurring(database)["recurring_key"]
+    clock.advance(5)
+    claimed = Event()
+    original_claim = worker._claim
+
+    def claim(job_id):
+        won = original_claim(job_id)
+        claimed.set()
+        worker._stop_event.wait(10)
+        return won
+
+    monkeypatch.setattr(worker, "_claim", claim)
+    worker.start()
+    try:
+        assert claimed.wait(10)
+        assert jobs(database)[0].status == "running"
+        with Session(database) as session:
+            assert queue.pause_recurring_job(session, key)["ok"]
+    finally:
+        worker.stop(timeout=10)
+
+    assert worker._thread is None
+    assert not calls
+    (cancelled,) = jobs(database)
+    assert (cancelled.status, cancelled.attempts, cancelled.started_at) == ("cancelled", 0, None)
+    assert as_utc(cancelled.completed_at) == clock.now()
+
+    with Session(database) as session:
+        assert queue.resume_recurring_job(session, key, clock=clock)["ok"]
+    cancelled, successor = jobs(database)
+    assert cancelled.status == "cancelled"
+    assert successor.status == "pending"
+    assert as_utc(successor.run_after) == clock.now() + timedelta(seconds=5)
+    restarted = queue.JobWorker(database, clock=clock)
+    restarted.sync_recurring_jobs()
+    assert not restarted._tick()
+    clock.advance(5)
+    assert restarted._tick()
+    assert calls == [clock.now()]
+
+
 def test_catch_up_and_advance_after_restart(database):
     calls = []
 
