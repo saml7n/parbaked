@@ -42,7 +42,7 @@ from parbaked.cli.deploy_gen import generate as generate_deploy_files
 from parbaked.config import ParbakedConfig
 from parbaked.exceptions import EjectError
 from parbaked.migrations._009_jobs_idem_unique import _ACTIVE_STATUSES
-from parbaked.queue import JobRecord
+from parbaked.queue import JobRecord, RecurringJobRecord
 
 logger = logging.getLogger("parbaked.eject")
 
@@ -70,6 +70,7 @@ _PARBAKED_OWNED_TABLES = frozenset(
         "_parbaked_admin_revocations",  # post-#424
         "_parbaked_invites",
         "_parbaked_jobs",  # post-#308 part 1 / #445 — durable job queue
+        "_parbaked_jobs_recurring",
     }
 )
 
@@ -105,6 +106,7 @@ _EXPORTED_TABLES = [
     User,
     SchemaVersion,
     JobRecord,
+    RecurringJobRecord,
     AdminRevocation,
     AdminSigninNonce,
     InviteLink,

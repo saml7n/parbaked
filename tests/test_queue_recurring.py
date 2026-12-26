@@ -1,0 +1,364 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from json import loads
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy.exc import IntegrityError
+from sqlmodel import Session, create_engine, select
+from typer.testing import CliRunner
+
+from parbaked import ParbakedConfig, queue, runtime
+from parbaked._time import as_utc
+from parbaked.app import Parbaked
+from parbaked.cli.main import app
+from parbaked.mcp import server as mcp
+from parbaked.migrations import apply_migrations
+from parbaked.migrations._014_jobs_recurring import up
+from parbaked.queue import JobRecord, RecurringJobRecord
+from tests._admin_helpers import admin_login
+
+MONDAY = datetime(2026, 6, 15, 8, tzinfo=UTC)
+
+
+class Clock:
+    time = MONDAY
+
+    def now(self):
+        return self.time
+
+    def advance(self, seconds):
+        self.time += timedelta(seconds=seconds)
+
+    sleep = advance
+
+
+@pytest.fixture(autouse=True)
+def registry():
+    queue.clear_registry()
+    yield
+    queue.clear_registry()
+
+
+@pytest.fixture
+def database(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'jobs.db'}")
+    apply_migrations(engine)
+    yield engine
+    engine.dispose()
+
+
+def jobs(engine):
+    with Session(engine) as session:
+        return list(session.exec(select(JobRecord).order_by(JobRecord.id)))
+
+
+def recurring(engine):
+    with Session(engine) as session:
+        return queue.list_recurring_jobs(session)[0]
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({"cron": "0 0 * * *"}, datetime(2026, 6, 16, tzinfo=UTC)),
+        ({"every": "5s"}, MONDAY + timedelta(seconds=5)),
+        ({"every": "30m"}, MONDAY + timedelta(minutes=30)),
+        ({"every": "1h"}, MONDAY + timedelta(hours=1)),
+        ({"every": "1d"}, MONDAY + timedelta(days=1)),
+        ({"every": "1d", "at": "09:00"}, MONDAY + timedelta(hours=1)),
+        ({"every": "weekly", "at": "Mon 09:00"}, MONDAY + timedelta(hours=1)),
+        ({"every": "weekly"}, datetime(2026, 6, 22, tzinfo=UTC)),
+        ({"every": "monthly"}, datetime(2026, 7, 1, tzinfo=UTC)),
+        ({"every": "monthly", "at": "09:00"}, datetime(2026, 7, 1, 9, tzinfo=UTC)),
+        ({"every": "monthly", "at": "31 09:00"}, datetime(2026, 7, 31, 9, tzinfo=UTC)),
+    ],
+)
+def test_schedules(database, options, expected):
+    @queue.register(**options)
+    def job():
+        pytest.fail("job ran before its scheduled time")
+
+    worker = queue.JobWorker(database, clock=Clock())
+    worker.sync_recurring_jobs()
+    assert len(jobs(database)) == 1
+    assert as_utc(jobs(database)[0].run_after) == expected
+    assert recurring(database)["next_run_at"] == expected.isoformat()
+    assert worker._tick() is False
+    with pytest.raises(ValueError, match="cannot be manually enqueued"):
+        queue.enqueue(job)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"cron": "0 0 * * *", "every": "1h"},
+        {"cron": "0 0 * * *", "at": "09:00"},
+        {"cron": "@daily"},
+        {"cron": "0 0 0 * * *"},
+        {"cron": "0 99 * * *"},
+        {"cron": "0 0 30 2 *"},
+        {"every": "0s"},
+        {"every": "5x"},
+        {"every": ""},
+        {"every": "1d", "at": "24:00"},
+        {"every": "weekly", "at": "Moon 09:00"},
+        {"every": "monthly", "at": "32 09:00"},
+        {"every": "1h", "at": "09:00"},
+        {"at": "09:00"},
+    ],
+)
+def test_invalid_schedule(options):
+    with pytest.raises(ValueError):
+        queue.register(**options)
+    assert not queue._REGISTRY
+    assert not queue._RECURRING_REGISTRY
+
+
+def test_catch_up_and_advance_after_restart(database):
+    calls = []
+
+    @queue.register(cron="* * * * *")
+    def job():
+        calls.append(clock.now())
+
+    clock = Clock()
+    queue.JobWorker(database, clock=clock).sync_recurring_jobs()
+    first = jobs(database)[0]
+    clock.advance(745)
+    database.dispose()
+    queue.clear_registry()
+    queue.register(cron="* * * * *")(job)
+    restarted = queue.JobWorker(database, clock=clock)
+    restarted.sync_recurring_jobs()
+    restarted.sync_recurring_jobs()
+    assert [row.id for row in jobs(database)] == [first.id]
+    assert restarted._tick() is True
+    assert restarted._tick() is False
+    assert calls == [clock.now()]
+    assert [row.status for row in jobs(database)] == ["done", "pending"]
+    record = recurring(database)
+    assert record["last_run_at"] == clock.now().isoformat()
+    assert record["next_run_at"] == (MONDAY + timedelta(minutes=13)).isoformat()
+    second = jobs(database)[1]
+    assert len(jobs(database)) == 2
+    restarted.sync_recurring_jobs()
+    assert jobs(database)[1].id == second.id
+
+
+def test_kernel_worker_syncs_recurring_decorators_at_boot(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    routes = tmp_path / "routes"
+    routes.mkdir()
+    (routes / "digest.py").write_text(
+        "from parbaked.queue import register\n\n"
+        '@register(every="1d")\ndef send_digest():\n    pass\n'
+    )
+    kernel = runtime.create_app(
+        routes_dir=routes,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'kernel.db'}",
+        admin_password="testadmin",
+        banner=False,
+    )
+    worker = kernel.state.parbaked_worker
+    try:
+        with TestClient(kernel):
+            assert recurring(worker.engine)["function_ref"].endswith(".send_digest")
+            assert [job.status for job in jobs(worker.engine)] == ["pending"]
+    finally:
+        worker.stop()
+        runtime._reset_for_tests()
+
+
+def test_schedule_advances_after_final_failure_not_after_retry(database):
+    @queue.register(every="5s", max_attempts=2)
+    def fail():
+        raise RuntimeError("failed")
+
+    clock = Clock()
+    worker = queue.JobWorker(database, clock=clock)
+    worker.sync_recurring_jobs()
+    clock.advance(5)
+    assert worker._tick() is True
+    worker.sync_recurring_jobs()
+    assert [(row.status, row.attempts) for row in jobs(database)] == [("pending", 1)]
+    assert recurring(database)["last_run_at"] is None
+    assert worker._tick() is False
+    clock.advance(2)
+    assert worker._tick() is True
+    assert [(row.status, row.attempts) for row in jobs(database)] == [
+        ("failed", 2),
+        ("pending", 0),
+    ]
+    assert recurring(database)["last_run_at"] == clock.now().isoformat()
+    assert recurring(database)["next_run_at"] == (clock.now() + timedelta(seconds=5)).isoformat()
+
+
+def test_pause_while_running_and_resume_after_restart(database):
+    clock = Clock()
+    worker = queue.JobWorker(database, clock=clock)
+
+    @queue.register(every="5s")
+    def job():
+        with Session(database) as session:
+            assert queue.pause_recurring_job(session, key)["paused"]
+        worker.sync_recurring_jobs()
+        assert [row.status for row in jobs(database)] == ["running"]
+
+    worker.sync_recurring_jobs()
+    key = recurring(database)["recurring_key"]
+    clock.advance(5)
+    assert worker._tick() is True
+    assert [row.status for row in jobs(database)] == ["done"]
+    assert recurring(database)["next_run_at"] is None
+    assert recurring(database)["last_run_at"] == clock.now().isoformat()
+
+    clock.advance(300)
+    database.dispose()
+    worker = queue.JobWorker(database, clock=clock)
+    worker.sync_recurring_jobs()
+    assert recurring(database)["paused"]
+    with Session(database) as session:
+        assert queue.resume_recurring_job(session, key, clock=clock)["changed"]
+        assert not queue.resume_recurring_job(session, key, clock=clock)["changed"]
+    assert [row.status for row in jobs(database)] == ["done", "pending"]
+    assert recurring(database)["next_run_at"] == (clock.now() + timedelta(seconds=5)).isoformat()
+
+
+def test_pausing_running_attempt_prevents_retry(database):
+    @queue.register(every="5s")
+    def fail():
+        with Session(database) as session:
+            queue.pause_recurring_job(session, key)
+        raise RuntimeError("failed")
+
+    clock = Clock()
+    worker = queue.JobWorker(database, clock=clock)
+    worker.sync_recurring_jobs()
+    key = recurring(database)["recurring_key"]
+    clock.advance(5)
+    assert worker._tick() is True
+    assert [row.status for row in jobs(database)] == ["cancelled"]
+    assert recurring(database)["paused"]
+
+
+def test_contending_resumes_and_sqlite_unique_index(database):
+    @queue.register(every="5s")
+    def job():
+        pass
+
+    worker = queue.JobWorker(database, clock=Clock())
+    worker.sync_recurring_jobs()
+    key = recurring(database)["recurring_key"]
+    with Session(database) as session:
+        assert queue.pause_recurring_job(session, key)["paused"]
+
+    def resume():
+        with Session(database) as session:
+            return queue.resume_recurring_job(session, key, clock=worker.clock)["changed"]
+
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(pool.map(lambda _: resume(), range(2))) == [False, True]
+    assert [row.status for row in jobs(database)] == ["cancelled", "pending"]
+    with Session(database) as session, pytest.raises(IntegrityError):
+        session.add(JobRecord(function_ref=key, recurring_key=key, args_json="{}"))
+        session.commit()
+
+
+def test_forward_migration_is_idempotent_and_preserves_jobs(database):
+    with database.begin() as conn:
+        conn.exec_driver_sql("DROP INDEX idx_jobs_recurring_active")
+        conn.exec_driver_sql("ALTER TABLE _parbaked_jobs DROP COLUMN recurring_key")
+        conn.exec_driver_sql("DROP TABLE _parbaked_jobs_recurring")
+        conn.exec_driver_sql(
+            "INSERT INTO _parbaked_jobs (function_ref, args_json, enqueued_at, attempts, status) "
+            "VALUES ('old.job', '{}', '2026-06-15 08:00:00', 0, 'pending')"
+        )
+        up(conn)
+        up(conn)
+    assert jobs(database)[0].function_ref == "old.job"
+    assert jobs(database)[0].recurring_key is None
+    with Session(database) as session:
+        assert session.exec(select(RecurringJobRecord)).all() == []
+
+
+def test_cli_and_mcp_share_empty_success_and_error_envelopes(database, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").touch()
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", str(database.url))
+    runner = CliRunner()
+
+    def cli(verb, *args, code=0):
+        result = runner.invoke(app, ["jobs", verb, *args, "--json"])
+        assert result.exit_code == code, result.output
+        return loads(result.stdout if code == 0 else result.stderr)
+
+    assert cli("recurring") == mcp.tool_jobs_recurring() == {"ok": True, "jobs": []}
+    assert cli("pause", "absent", code=1) == mcp.tool_jobs_pause("absent")
+    assert cli("resume", "absent", code=1) == mcp.tool_jobs_resume("absent")
+
+    @queue.register(every="1d")
+    def job():
+        pass
+
+    queue.JobWorker(database).sync_recurring_jobs()
+    key = recurring(database)["recurring_key"]
+    assert (
+        cli("recurring")
+        == mcp.tool_jobs_recurring()
+        == {
+            "ok": True,
+            "jobs": [recurring(database)],
+        }
+    )
+    assert cli("pause", key)["paused"] is True
+    assert mcp.tool_jobs_resume(key)["paused"] is False
+    assert mcp.tool_jobs_pause(key)["paused"] is True
+    assert cli("resume", key)["paused"] is False
+    monkeypatch.chdir(tmp_path.parent)
+    assert cli("recurring", code=1) == mcp.tool_jobs_recurring()
+
+
+def test_admin_recurring_tab_and_controls(tmp_path):
+    web_app = FastAPI()
+    pb = Parbaked(
+        web_app,
+        config=ParbakedConfig(),
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=f"sqlite:///{tmp_path / 'admin.db'}",
+        admin_password="testadmin",
+        banner=False,
+    )
+    client = TestClient(web_app)
+    url = "/auth/admin/jobs?type=recurring"
+    action = "/auth/admin/jobs/recurring"
+    assert client.get(url, follow_redirects=False).status_code in (302, 303)
+    assert admin_login(client).status_code == 303
+    assert "No recurring jobs registered." in client.get(url).text
+
+    @queue.register(every="1d")
+    def job():
+        pass
+
+    queue.JobWorker(pb.engine).sync_recurring_jobs()
+    key = recurring(pb.engine)["recurring_key"]
+    assert url in client.get("/auth/admin/jobs").text
+    page = client.get(url)
+    assert page.status_code == 200
+    assert key.replace("<", "&lt;").replace(">", "&gt;") in page.text
+    assert recurring(pb.engine)["next_run_at"] in page.text
+    assert ">Pause<" in page.text
+    csrf = client.cookies["parbaked_admin_csrf"]
+    data = {"key": key, "_csrf": csrf}
+    assert client.post(f"{action}/pause", data={**data, "_csrf": "wrong"}).status_code == 403
+    assert client.post(f"{action}/pause", data={**data, "key": "missing"}).status_code == 404
+    paused = client.post(f"{action}/pause", data=data, follow_redirects=False)
+    assert paused.status_code == 303
+    assert paused.headers["location"] == url
+    assert [row.status for row in jobs(pb.engine)] == ["cancelled"]
+    assert ">Resume<" in client.get(url).text
+    data["_csrf"] = client.cookies["parbaked_admin_csrf"]
+    assert client.post(f"{action}/resume", data=data, follow_redirects=False).status_code == 303
+    assert [row.status for row in jobs(pb.engine)] == ["cancelled", "pending"]
