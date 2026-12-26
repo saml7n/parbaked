@@ -1366,3 +1366,63 @@ def test_cli_backup_refuses_locked_default_destination(project: Path) -> None:
     assert r.returncode == 1
     assert "running parbaked server" in (r.stdout + r.stderr)
     assert _marker(other) == "other-app"
+
+
+def test_create_app_holds_db_lock_while_migrating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import parbaked.app as app_mod
+    from parbaked.runtime import create_app
+
+    db = tmp_path / "app.db"
+    (tmp_path / "parbaked.toml").write_text(
+        f'database_url = "sqlite:///{db.as_posix()}"\n[backups]\nenabled = false\n'
+    )
+    (tmp_path / "routes").mkdir()
+    seen: list[bool] = []
+    real = app_mod.apply_migrations
+
+    def spy(engine):
+        seen.append(server_running(db))  # a restore starting now must be refused
+        return real(engine)
+
+    monkeypatch.setattr(app_mod, "apply_migrations", spy)
+    app = create_app(config_path=tmp_path / "parbaked.toml")
+    with TestClient(app):
+        pass
+    assert seen and all(seen)
+    assert not server_running(db)
+
+
+def test_create_app_with_engine_refuses_while_lock_held(tmp_path: Path) -> None:
+    from parbaked.runtime import create_app
+
+    db = tmp_path / "app.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE marker (v TEXT)")
+    (tmp_path / "parbaked.toml").write_text("")
+    (tmp_path / "routes").mkdir()
+    engine = create_engine(f"sqlite:///{db}")
+    holder = ServerLock(db)
+    assert holder.acquire()
+    try:
+        with pytest.raises(RuntimeError, match="database is locked"):
+            create_app(config_path=tmp_path / "parbaked.toml", engine=engine)
+    finally:
+        holder.release()
+        engine.dispose()
+    with sqlite3.connect(db) as conn:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
+    assert tables == {"marker"}
+
+
+def test_failed_create_app_releases_boot_lock(tmp_path: Path) -> None:
+    from parbaked.runtime import create_app
+
+    db = tmp_path / "app.db"
+    (tmp_path / "parbaked.toml").write_text(f'database_url = "sqlite:///{db.as_posix()}"\n')
+    (tmp_path / "routes").mkdir()
+    (tmp_path / "routes" / "broken.py").write_text("raise ImportError('boom')\n")
+    with pytest.raises(Exception):  # noqa: B017
+        create_app(config_path=tmp_path / "parbaked.toml")
+    assert not server_running(db)

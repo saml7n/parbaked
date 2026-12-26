@@ -30,6 +30,7 @@ multiple parbaked apps in the same process stay isolated (#793 Lift 6).
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import importlib.util
 import inspect
 import logging
@@ -761,12 +762,19 @@ def create_app(
     else:
         project_root = Path.cwd().resolve()
 
-    return _create_app_inner(
-        config=config,
-        routes_dir=routes_dir,
-        project_root=project_root,
-        parbaked_kwargs=parbaked_kwargs,
-    )
+    holds: list[Path] = []
+    token = _BOOT_LOCKS.set(holds)
+    try:
+        return _create_app_inner(
+            config=config,
+            routes_dir=routes_dir,
+            project_root=project_root,
+            parbaked_kwargs=parbaked_kwargs,
+        )
+    finally:
+        _BOOT_LOCKS.reset(token)
+        for key in holds:
+            _drop_db_lock(key)
 
 
 # Server locks held by apps in this process, shared by apps on the same DB
@@ -782,25 +790,76 @@ def _lock_held_message(path: Path) -> str:
     )
 
 
-def _refuse_boot_while_locked(
+def _take_db_lock(db_path: Path) -> Path | None:
+    """Hold the server lock for ``db_path``, shared by apps in this process.
+
+    Returns the lock key, or None when the lock file can't be created.
+    Raises when another process (a server or ``parbaked restore``) holds it.
+    """
+    from parbaked import backup as _backup
+
+    key = _backup.lock_path(db_path)
+    with _APP_LOCKS_GUARD:
+        entry = _APP_LOCKS.get(key)
+        if entry is None:
+            lock = _backup.ServerLock(db_path)
+            if lock.acquire():
+                entry = _APP_LOCKS[key] = [lock, 0]
+            elif lock.unavailable:
+                logger.warning(
+                    "Could not create server lock %s; restore guard inactive.", lock.path
+                )
+                return None
+            else:
+                raise RuntimeError(_lock_held_message(lock.path))
+        entry[1] += 1
+    return key
+
+
+def _drop_db_lock(key: Path) -> None:
+    with _APP_LOCKS_GUARD:
+        entry = _APP_LOCKS.get(key)
+        if entry is None:
+            return
+        entry[1] -= 1
+        if entry[1] <= 0:
+            del _APP_LOCKS[key]
+            entry[0].release()
+
+
+# Locks held while ``create_app`` builds the app, released when it returns.
+_BOOT_LOCKS: contextvars.ContextVar[list[Path] | None] = contextvars.ContextVar(
+    "parbaked_boot_locks", default=None
+)
+
+
+def _hold_db_lock_for_boot(
     config: ParbakedConfig, kwargs: dict[str, Any], project_root: Path
 ) -> None:
-    """Fail closed before migrations touch a database a restore or another
-    server holds (#704)."""
+    """Take the DB lock before migrations, so boot fails closed while a
+    restore or another server holds it (#704)."""
     from parbaked import backup as _backup
     from parbaked.app import _resolve_relative_sqlite_url
 
-    if kwargs.get("engine") is not None:
-        return  # checked against the engine's own URL once it exists
-    url = _resolve_relative_sqlite_url(
-        kwargs.get("database_url") or config.database_url, project_root.resolve()
-    )
+    engine = kwargs.get("engine")
+    if engine is not None:
+        url = engine.url.render_as_string(hide_password=False)
+    else:
+        url = _resolve_relative_sqlite_url(
+            kwargs.get("database_url") or config.database_url, project_root.resolve()
+        )
     try:
         db_path = _backup.sqlite_db_path(url)
     except _backup.BackupError:
         return
-    if _backup.lock_path(db_path) not in _APP_LOCKS and _backup.server_running(db_path):
-        raise RuntimeError(_lock_held_message(_backup.lock_path(db_path)))
+    holds = _BOOT_LOCKS.get()
+    if holds is None:  # not called via create_app: nothing would release it
+        if _backup.lock_path(db_path) not in _APP_LOCKS and _backup.server_running(db_path):
+            raise RuntimeError(_lock_held_message(_backup.lock_path(db_path)))
+        return
+    key = _take_db_lock(db_path)
+    if key is not None:
+        holds.append(key)
 
 
 def _start_backup_services(
@@ -826,23 +885,10 @@ def _start_backup_services(
     backups_path = _backup.backup_dir(config, project_root)
     app.state.parbaked_backup_dir = backups_path
     app.state.parbaked_db_path = db_path
-    key = _backup.lock_path(db_path)
-    with _APP_LOCKS_GUARD:
-        entry = _APP_LOCKS.get(key)
-        if entry is None:
-            lock = _backup.ServerLock(db_path)
-            if lock.acquire():
-                entry = _APP_LOCKS[key] = [lock, 0]
-            elif lock.unavailable:
-                logger.warning(
-                    "Could not create server lock %s; restore guard inactive.", lock.path
-                )
-            else:
-                raise RuntimeError(_lock_held_message(lock.path))
-        if entry is not None:
-            entry[1] += 1
-            app.state.parbaked_server_lock = entry[0]
-    held = entry is not None
+    key = _take_db_lock(db_path)
+    if key is not None:
+        app.state.parbaked_server_lock = _APP_LOCKS[key][0]
+    held = key is not None
 
     scheduler = None
     if config.backups.enabled:
@@ -864,14 +910,7 @@ def _start_backup_services(
         if not held:
             return
         held = False
-        with _APP_LOCKS_GUARD:
-            entry = _APP_LOCKS.get(key)
-            if entry is None:
-                return
-            entry[1] -= 1
-            if entry[1] <= 0:
-                del _APP_LOCKS[key]
-                entry[0].release()
+        _drop_db_lock(key)
 
 
 def _create_app_inner(
@@ -1019,7 +1058,7 @@ def _create_app_inner(
     merged_kwargs.setdefault("project_root", project_root)
     try:
         spa_root = _resolve_frontend_root(config, project_root=project_root)
-        _refuse_boot_while_locked(config, merged_kwargs, project_root)
+        _hold_db_lock_for_boot(config, merged_kwargs, project_root)
         pb = Parbaked(app, config=config, banner=False, _spa_root=spa_root, **merged_kwargs)
     except _NoSuchModuleError_pb as exc:
         from parbaked.cli._db import _format_no_such_module
