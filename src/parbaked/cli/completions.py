@@ -41,10 +41,7 @@ def completions(
     shell: Annotated[
         str,
         typer.Argument(
-            help=(
-                "Shell to generate completion for: "
-                "bash, zsh, fish, powershell."
-            ),
+            help=("Shell to generate completion for: bash, zsh, fish, powershell."),
         ),
     ],
 ) -> None:
@@ -66,10 +63,7 @@ def completions(
     convention every Unix CLI (docker, gh, fly, kubectl, …) ships.
     """
     if shell not in _VALID_SHELLS:
-        error(
-            f"Unsupported shell: {shell!r}. "
-            f"Choose one of: {', '.join(_VALID_SHELLS)}."
-        )
+        error(f"Unsupported shell: {shell!r}. Choose one of: {', '.join(_VALID_SHELLS)}.")
         # #933: exit 1 (parbaked user-error convention) rather than 2.
         # The shell name parses fine as a string — it's the *semantic*
         # value that's rejected by our explicit allow-list, which puts

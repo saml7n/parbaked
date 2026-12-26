@@ -55,17 +55,13 @@ def up(conn: Connection) -> None:
         # bounded by the dataclass field set, not by an arbitrary
         # column-length cap. SQLite stores TEXT inline; no advantage to
         # the VARCHAR ceiling for a serialised policy.
-        conn.execute(
-            text("ALTER TABLE _parbaked_jobs ADD COLUMN policy_json TEXT")
-        )
+        conn.execute(text("ALTER TABLE _parbaked_jobs ADD COLUMN policy_json TEXT"))
     if "idempotency_key" not in cols:
         # VARCHAR(255) is the conventional dedupe-key shape — long
         # enough for the spec's recipes (``welcome-{user_id}``,
         # ``order-{uuid}``, ``housekeeping-{date}``) without inviting
         # operators to stuff a 64KB payload into the key field.
-        conn.execute(
-            text("ALTER TABLE _parbaked_jobs ADD COLUMN idempotency_key VARCHAR(255)")
-        )
+        conn.execute(text("ALTER TABLE _parbaked_jobs ADD COLUMN idempotency_key VARCHAR(255)"))
     # Composite index for the dedupe lookup in :func:`enqueue`. Both
     # columns are nullable; SQLite's index will skip rows where either
     # side is NULL during a ``WHERE function_ref=? AND idempotency_key=?``

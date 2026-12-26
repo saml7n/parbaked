@@ -123,6 +123,7 @@ from parbaked.cli._shell_completion import (  # noqa: E402
     _shell_detection_error,  # noqa: F401 — back-compat re-export
     _show_completion_callback,
 )
+from parbaked.cli.cmd_backup import backup, restore  # noqa: E402
 from parbaked.cli.cmd_deploy_status import (  # noqa: E402
     _deploy_callback,  # noqa: F401 — back-compat re-export
     deploy_app,
@@ -264,6 +265,8 @@ app.command(name="destroy", help="Permanently destroy this project's fly.io app.
 app.command(name="eject", help="Export parbaked data + deploy files (off-board).")(eject_cmd)
 app.command()(status)
 app.command()(doctor)
+app.command()(backup)
+app.command()(restore)
 
 # Subcommand groups: scoped by domain, ordered after the top-level
 # verbs so users see the journey commands first.

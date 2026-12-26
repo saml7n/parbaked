@@ -17,6 +17,4 @@ def up(conn: Connection) -> None:
     cols = existing_columns(conn)
     if "is_admin" not in cols:
         # SQLite ALTER TABLE only takes literal defaults — ``0`` for boolean.
-        conn.execute(
-            text("ALTER TABLE users ADD COLUMN is_admin BOOLEAN NOT NULL DEFAULT 0")
-        )
+        conn.execute(text("ALTER TABLE users ADD COLUMN is_admin BOOLEAN NOT NULL DEFAULT 0"))

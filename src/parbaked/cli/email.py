@@ -81,9 +81,9 @@ def setup(
         "--json",
         help=(
             "Emit a structured JSON envelope on stdout instead of the "
-            "human banner — ``{\"ok\": true, \"env_file\": \"...\", "
-            "\"mail_from\": \"...\"}`` on success, ``{\"ok\": false, "
-            "\"error\": \"...\"}`` on failure. The API key value is NEVER "
+            'human banner — ``{"ok": true, "env_file": "...", '
+            '"mail_from": "..."}`` on success, ``{"ok": false, '
+            '"error": "..."}`` on failure. The API key value is NEVER '
             "included in either surface (mirrors ``admin reset-password "
             "--json``: write to the file, return the path)."
         ),
@@ -128,13 +128,15 @@ def setup(
             # Refuse with the standard envelope shape so the caller
             # branches structurally rather than hangs on stdin.
             print(
-                _json.dumps({
-                    "ok": False,
-                    "error": (
-                        "--key is required under --json (no interactive "
-                        "prompt). Pass --key re_... explicitly."
-                    ),
-                }),
+                _json.dumps(
+                    {
+                        "ok": False,
+                        "error": (
+                            "--key is required under --json (no interactive "
+                            "prompt). Pass --key re_... explicitly."
+                        ),
+                    }
+                ),
                 file=_sys.stderr,
             )
             raise typer.Exit(1)
@@ -205,9 +207,9 @@ def test(
         "--json",
         help=(
             "Emit a structured JSON envelope on stdout instead of the "
-            "human banner — ``{\"ok\": true, \"recipient\": \"...\", "
-            "\"mail_from\": \"...\"}`` on success, ``{\"ok\": false, "
-            "\"error\": \"...\"}`` on failure (outside-project, "
+            'human banner — ``{"ok": true, "recipient": "...", '
+            '"mail_from": "..."}`` on success, ``{"ok": false, '
+            '"error": "..."}`` on failure (outside-project, '
             "missing key, Resend rejection)."
         ),
     ),
@@ -311,11 +313,13 @@ def test(
 
     if as_json:
         print(
-            _json.dumps({
-                "ok": True,
-                "recipient": recipient,
-                "mail_from": mail_from,
-            })
+            _json.dumps(
+                {
+                    "ok": True,
+                    "recipient": recipient,
+                    "mail_from": mail_from,
+                }
+            )
         )
         return
     success(f"sent. Check the inbox for {recipient!r}.")
@@ -419,8 +423,7 @@ def status(
         info("Dashboard-only mode. Run `parbaked email setup` to enable real email.")
     elif status.mode == "console":
         info(
-            "Emails print to stdout (no Resend key). "
-            "Run `parbaked email setup` for real delivery."
+            "Emails print to stdout (no Resend key). Run `parbaked email setup` for real delivery."
         )
     elif status.sandbox_sender:
         info(

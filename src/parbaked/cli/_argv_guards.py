@@ -100,11 +100,7 @@ def _argv_check_verbosity_mutex() -> None:
             has_q = True
         elif token in ("--verbose", "-v"):
             has_v = True
-        elif (
-            len(token) >= 2
-            and token.startswith("-")
-            and not token.startswith("--")
-        ):
+        elif len(token) >= 2 and token.startswith("-") and not token.startswith("--"):
             # Combined short flags (Devin caught — #401 review): click
             # parses ``-qv`` as ``-q -v``, but as a single argv token
             # neither equality check above matches. Scan the
@@ -174,7 +170,7 @@ def _argv_hint_leading_hyphen_name() -> None:
         new_idx = argv.index("new")
     except ValueError:
         return
-    rest = argv[new_idx + 1:]
+    rest = argv[new_idx + 1 :]
     if not rest:
         return
     first = rest[0]
@@ -184,13 +180,16 @@ def _argv_hint_leading_hyphen_name() -> None:
     # exactly "the operator passed a short-flag-looking token". Keep
     # in sync with the typer.Option declarations above.
     known_new_flags = {
-        "--parent", "-p",
-        "--force", "-f",
+        "--parent",
+        "-p",
+        "--force",
+        "-f",
         "--deploy",
         "--skip-onboarding",
         "--open",
         "--no-install",
-        "-h", "--help",
+        "-h",
+        "--help",
     }
     # Tolerate ``--flag=value`` form by splitting on the first ``=``.
     bare = first.split("=", 1)[0]
@@ -243,7 +242,7 @@ def _argv_check_new_path_args() -> None:
         new_idx = argv.index("new")
     except ValueError:
         return
-    rest = argv[new_idx + 1:]
+    rest = argv[new_idx + 1 :]
     # Honour ``--`` terminator — everything after is a positional.
     # We still want to validate the name positional (it can sit after
     # ``--``), but we should stop looking for ``--parent`` past the
@@ -272,13 +271,16 @@ def _argv_check_new_path_args() -> None:
         # Skip other recognised ``new`` flags so we don't mistake a
         # flag-token like ``--no-install`` for the positional name.
         if not saw_terminator and tok in {
-            "--force", "-f",
+            "--force",
+            "-f",
             "--deploy",
             "--skip-onboarding",
             "--open",
-            "--yes", "-y",
+            "--yes",
+            "-y",
             "--no-install",
-            "-h", "--help",
+            "-h",
+            "--help",
         }:
             i += 1
             continue

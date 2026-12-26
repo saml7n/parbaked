@@ -158,9 +158,10 @@ def up(conn: Connection) -> None:
         # that out but we belt-and-braces both. The actionable signal
         # for the operator is the names of the conflicting rows.
         conflicts = _find_conflicting_pairs(conn)
-        formatted = ", ".join(
-            f"({r[0]!r}, key={r[1]!r}, count={r[2]})" for r in conflicts
-        ) or "(unable to enumerate — inspect _parbaked_jobs by hand)"
+        formatted = (
+            ", ".join(f"({r[0]!r}, key={r[1]!r}, count={r[2]})" for r in conflicts)
+            or "(unable to enumerate — inspect _parbaked_jobs by hand)"
+        )
         logger.warning(
             "Migration _009: cannot create UNIQUE partial index on "
             "_parbaked_jobs(function_ref, idempotency_key) because of "
@@ -172,7 +173,10 @@ def up(conn: Connection) -> None:
             "``parbaked jobs list``, cancel the older row(s) of each "
             "pair, then re-run migrations. Raw DDL the migration would "
             "have run: %s. Underlying error: %r",
-            len(conflicts), formatted, sql, exc,
+            len(conflicts),
+            formatted,
+            sql,
+            exc,
         )
         # Recreate the non-unique index so dedupe lookups still hit an
         # index rather than degenerating to a full-table scan.

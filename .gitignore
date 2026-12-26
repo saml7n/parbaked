@@ -31,6 +31,7 @@ htmlcov/
 .env
 .env.local
 *.db
+*.server.lock
 *.sqlite
 
 # OS

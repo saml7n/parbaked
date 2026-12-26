@@ -35,7 +35,7 @@ def tool_dev(port: Annotated[int, Field(strict=True)] = 8000) -> dict[str, Any]:
     from parbaked.mcp import server as _srv
 
     if not _srv._in_parbaked_project():
-        return _srv._outside_project('dev')
+        return _srv._outside_project("dev")
     # #966: surface a broken ``parbaked.toml`` BEFORE spawning uvicorn.
     # Pre-fix, ``tool_dev(port)`` against a malformed parbaked.toml
     # returned ``ok: True`` with a pid + URL — but the spawned uvicorn
@@ -84,8 +84,7 @@ def tool_dev(port: Annotated[int, Field(strict=True)] = 8000) -> dict[str, Any]:
         return {
             "ok": False,
             "error": (
-                f"port {port} requires elevated privileges "
-                "(privileged port; try a port >= 1024)"
+                f"port {port} requires elevated privileges (privileged port; try a port >= 1024)"
             ),
         }
     # Idempotency guard (#184): if something's already listening on this
@@ -102,8 +101,16 @@ def tool_dev(port: Annotated[int, Field(strict=True)] = 8000) -> dict[str, Any]:
     log_path = Path(".parbaked/dev.log")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_file = log_path.open("a")
-    cmd = ["uvicorn", "parbaked.runtime:create_app", "--factory",
-           "--port", str(port), "--host", "127.0.0.1", "--reload"]
+    cmd = [
+        "uvicorn",
+        "parbaked.runtime:create_app",
+        "--factory",
+        "--port",
+        str(port),
+        "--host",
+        "127.0.0.1",
+        "--reload",
+    ]
     # Mirror `parbaked dev` (cli/ops.py): prefer `uv run uvicorn` so we
     # pin to the project pyproject + auto-recover from "no .venv yet"
     # rather than launching whatever ``uvicorn`` happens to be first on

@@ -64,5 +64,5 @@ router = APIRouter()
 
 
 @router.get("")
-def view(user = Depends(current_user)):
+def view(user=Depends(current_user)):
     return {"email": user.email, "name": user.name}

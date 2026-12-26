@@ -25,7 +25,7 @@ def tool_deploy_status() -> dict[str, Any]:
     from parbaked.mcp import server as _srv
 
     if not _srv._in_parbaked_project():
-        return _srv._outside_project('deploy status')
+        return _srv._outside_project("deploy status")
     state_path = Path(".parbaked/deploy.json")
     if not state_path.exists():
         return {"ok": True, "deployed": False}
@@ -58,9 +58,10 @@ def tool_deploy() -> dict[str, Any]:
     from parbaked.mcp import server as _srv
 
     if not _srv._in_parbaked_project():
-        return _srv._outside_project('deploy')
+        return _srv._outside_project("deploy")
     # Reuse the wizard's state to grab the fly app name.
     from parbaked.cli.deploy_wizard import _load_state, already_onboarded
+
     if not already_onboarded():
         return {
             "ok": False,

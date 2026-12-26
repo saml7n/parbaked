@@ -9,6 +9,8 @@ __pycache__/
 .parbaked/
 *.db
 *.sqlite
+*.server.lock
+*.restore.lock
 uploads/
 
 # Env

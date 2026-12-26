@@ -96,9 +96,7 @@ def get_verbosity() -> str:
     return _VERBOSITY
 
 
-def _print_with_glyph(
-    target: Console, glyph: str, style: str, message: str
-) -> None:
+def _print_with_glyph(target: Console, glyph: str, style: str, message: str) -> None:
     """Render ``<colored-glyph> <message>`` with markup parsing OFF.
 
     Critical: parbaked CLI messages routinely contain literal square
