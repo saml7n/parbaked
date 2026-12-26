@@ -1381,6 +1381,8 @@ def _lookup_idempotent_row(
     session: Session,
     function_ref: str,
     idempotency_key: str,
+    *,
+    legacy_compatible: bool = False,
 ) -> JobRecord | None:
     """Run the idempotency dedupe SELECT and return the row (expunged).
 
@@ -1394,14 +1396,18 @@ def _lookup_idempotent_row(
     without ``DetachedInstanceError``. Mirrors the discipline in
     :meth:`JobWorker._pick_eligible_job`.
     """
-    existing = session.exec(
+    query = (
         select(JobRecord)
         .where(JobRecord.function_ref == function_ref)
         .where(JobRecord.idempotency_key == idempotency_key)
         .where(JobRecord.status.in_(list(_IDEMPOTENT_STATUSES)))  # type: ignore[attr-defined]
         .order_by(JobRecord.enqueued_at)
         .limit(1)
-    ).first()
+    )
+    if legacy_compatible:
+        existing = next(iter(_load_job_records(session, query)), None)
+    else:
+        existing = session.exec(query).first()
     if existing is None:
         return None
     # Force every column the projection might read to load while the
@@ -1582,7 +1588,9 @@ def resume_recurring_job(
 def _set_recurring_paused(
     session: Session, key: str, *, paused: bool, now: datetime
 ) -> dict[str, Any]:
-    session.execute(text("BEGIN IMMEDIATE"))
+    session.connection().exec_driver_sql(
+        "UPDATE _parbaked_jobs_recurring SET paused = paused WHERE 0"
+    )
     record = session.get(RecurringJobRecord, key, populate_existing=True)
     if record is None:
         session.rollback()
@@ -1749,7 +1757,9 @@ class JobWorker:
         }
         now = self.clock.now()
         with Session(self.engine) as session:
-            session.execute(text("BEGIN IMMEDIATE"))
+            session.connection().exec_driver_sql(
+                "UPDATE _parbaked_jobs_recurring SET paused = paused WHERE 0"
+            )
             persisted = {row.recurring_key: row for row in session.exec(select(RecurringJobRecord))}
             for key, record in persisted.items():
                 if key not in registrations and record.function_ref:
@@ -1807,7 +1817,7 @@ class JobWorker:
         "magically" came back to life.
         """
         with Session(self.engine) as session:
-            session.execute(text("BEGIN IMMEDIATE"))
+            session.connection().exec_driver_sql("UPDATE _parbaked_jobs SET id = id WHERE 0")
             try:
                 stuck = session.exec(select(JobRecord).where(JobRecord.status == "running")).all()
             except _CORRUPT_ROW_EXC as exc:
@@ -2578,6 +2588,7 @@ def retry_job(job_id: int, engine: Engine) -> dict[str, Any]:
         if row.recurring_key is not None:
             return {"ok": False, "error": "recurring runs cannot be retried manually"}
         previous = row.status
+        function_ref, idempotency_key = row.function_ref, row.idempotency_key
         if previous == "running":
             return {
                 "ok": False,
@@ -2637,8 +2648,10 @@ def retry_job(job_id: int, engine: Engine) -> dict[str, Any]:
             # Look up the active duplicate so the error message can
             # name it — operators want to know which row is in the way.
             active = (
-                _lookup_idempotent_row(session, row.function_ref, row.idempotency_key)
-                if row.idempotency_key
+                _lookup_idempotent_row(
+                    session, function_ref, idempotency_key, legacy_compatible=True
+                )
+                if idempotency_key
                 else None
             )
             blocker_msg = (

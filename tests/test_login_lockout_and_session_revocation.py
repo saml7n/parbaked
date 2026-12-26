@@ -429,7 +429,7 @@ def test_migration_013_enforces_not_null_and_backfills(tmp_path):
         )
         conn.execute(text("INSERT INTO _parbaked_schema_version VALUES (1, 12)"))
     result = apply_migrations(engine)
-    assert (result.from_version, result.to_version, result.applied) == (12, 13, 1)
+    assert (result.from_version, result.to_version, result.applied) == (12, 14, 2)
     with engine.begin() as conn:
         up(conn)
         rows = conn.execute(

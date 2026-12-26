@@ -1,4 +1,5 @@
 import re
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from json import loads
@@ -413,6 +414,48 @@ def test_forward_migration_is_idempotent_and_preserves_jobs(version_13):
         assert session.exec(select(RecurringJobRecord)).all() == []
 
 
+def test_retry_conflict_on_version_13_returns_blocking_job(version_13):
+    with version_13.begin() as conn:
+        conn.exec_driver_sql("UPDATE _parbaked_jobs SET idempotency_key = 'shared' WHERE id = 1")
+        conn.exec_driver_sql(
+            "INSERT INTO _parbaked_jobs "
+            "(function_ref, args_json, enqueued_at, attempts, status, idempotency_key) "
+            "VALUES ('old.job', '{}', '2026-06-15 08:00:00', 3, 'failed', 'shared')"
+        )
+
+    result = queue.retry_job(2, version_13)
+    assert not result["ok"]
+    assert result["status"] == "failed"
+    assert "Active row blocking the retry: id=1 (status='pending')." in result["error"]
+    assert queue.cancel_job(1, version_13)["ok"]
+    assert queue.retry_job(2, version_13)["ok"]
+
+
+@pytest.mark.skipif(
+    not hasattr(sqlite3, "LEGACY_TRANSACTION_CONTROL"), reason="requires Python 3.12 sqlite3"
+)
+def test_recurring_worker_supports_sqlite_autocommit_false(database):
+    engine = create_engine(database.url, connect_args={"autocommit": False})
+
+    @queue.register(every="5s")
+    def job():
+        pass
+
+    worker = queue.JobWorker(engine, clock=Clock())
+    try:
+        worker._recover_orphan_running()
+        worker.sync_recurring_jobs()
+        worker.sync_recurring_jobs()
+        assert [row.status for row in jobs(engine)] == ["pending"]
+        key = recurring(engine)["recurring_key"]
+        with Session(engine) as session:
+            assert queue.pause_recurring_job(session, key)["ok"]
+            assert queue.resume_recurring_job(session, key, clock=Clock())["ok"]
+        assert [row.status for row in jobs(engine)] == ["cancelled", "pending"]
+    finally:
+        engine.dispose()
+
+
 def test_version_13_queue_tools_and_eject_preserve_jobs(version_13, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "parbaked.toml").touch()
@@ -519,7 +562,10 @@ def test_admin_recurring_tab_and_controls(tmp_path):
 
     users = client.get("/auth/admin")
     token = re.search(r'name="_csrf" value="([^"]+)"', users.text)[1]
-    assert client.get(url).status_code == 200
+    recurring_page = client.get(url)
+    assert recurring_page.status_code == 200
+    assert "set-cookie" not in recurring_page.headers
+    assert client.cookies["parbaked_admin_csrf"] == token
     assert (
         client.post(
             "/auth/admin/maintenance",
