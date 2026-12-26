@@ -1746,7 +1746,9 @@ def test_offline_write_mid_restore_is_refused_not_lost(
     restore_backup(backup, db, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path / "pre")
     assert seen["mcp"]["ok"] is False  # type: ignore[index]
     assert _status(db) == "pending"
-    assert not (tmp_path / "parbaked.db.restore.lock").exists()
+    probe = backup_mod.RestoreLock(db)
+    assert probe.acquire()
+    probe.release()
     assert mcp.tool_users_approve("pending@example.com")["ok"] is True
 
 
