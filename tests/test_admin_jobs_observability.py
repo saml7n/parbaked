@@ -83,7 +83,7 @@ def test_long_running_job_does_not_mark_worker_stale(
                 id=1,
                 worker_last_polled_at=now - timedelta(minutes=8),
                 poll_interval_seconds=2.0,
-                worker_pid=4242,
+                worker_pid=os.getpid(),
             )
         )
         session.add(

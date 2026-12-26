@@ -24,6 +24,7 @@ path, there is no shadow password.
 from __future__ import annotations
 
 import logging
+import os
 import random as _random
 import secrets as _secrets
 import time
@@ -661,7 +662,7 @@ def _render_heartbeat_badge(session: Session, now: datetime, *, running_count: i
     if age_seconds < 30:
         cls = "heartbeat heartbeat-ok"
         label = f"● Worker: last polled {age_label} ago"
-    elif running_count > 0:
+    elif running_count > 0 and hb["worker_pid"] == os.getpid():
         cls = "heartbeat heartbeat-ok"
         label = f"● Worker: running job (last polled {age_label} ago)"
     elif age_seconds < 300:
