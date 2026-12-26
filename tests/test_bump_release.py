@@ -127,6 +127,71 @@ def test_bump_runs_validation_after_updating(checkout: Path, validator_passes: b
     assert ("1 passed" if validator_passes else "1 failed") in result.stdout
 
 
+def test_bump_consumes_fragments_only_after_validation_succeeds(checkout: Path) -> None:
+    changelog = checkout / "CHANGELOG.md"
+    changelog.write_text("# Changelog\n\n## [1.5.0] — 2026-06-01\n", encoding="utf-8")
+    fragment = checkout / "CHANGELOG.d" / "123.fixed.md"
+    fragment.parent.mkdir()
+    fragment.write_text("- Keep versions in sync.\n", encoding="utf-8")
+    validator = checkout / "tests" / "test_release_consistency.py"
+    validator.parent.mkdir()
+    checks = (
+        "from pathlib import Path\n"
+        "def test_release():\n"
+        "    assert '## [1.6.0] — 2026-06-15' in Path('CHANGELOG.md').read_text()\n"
+        "    assert Path('CHANGELOG.d/123.fixed.md').is_file()\n"
+    )
+    validator.write_text(checks + "    assert False\n", encoding="utf-8")
+    args = ("1.6.0", "--assemble-changelog", "--date", "2026-06-15")
+
+    failed = run_bump(checkout, *args)
+
+    assert failed.returncode == 1, failed.stdout + failed.stderr
+    assert "1 failed" in failed.stdout
+    assert fragment.is_file()
+    assembled = changelog.read_bytes()
+    assert b"## [1.6.0]" in assembled
+
+    validator.write_text(checks, encoding="utf-8")
+    retried = run_bump(checkout, *args)
+
+    assert retried.returncode == 0, retried.stdout + retried.stderr
+    assert "1 passed" in retried.stdout
+    assert not fragment.exists()
+    assert changelog.read_bytes() == assembled
+
+
+@pytest.mark.parametrize(("version", "expected_exit"), [("1.6.0", 1), ("1.6.0a1", 0)])
+def test_bump_validates_scaffold_tests_only_for_stable_versions(
+    checkout: Path, version: str, expected_exit: int
+) -> None:
+    tests = checkout / "tests"
+    tests.mkdir()
+    (tests / "test_release_consistency.py").write_text("def test_consistency(): pass\n")
+    (tests / "test_operations_scaffold.py").write_text(
+        "from parbaked.operations.scaffold import _SCAFFOLD_PARBAKED_PIN\n"
+        "def test_scaffold_pin():\n"
+        "    assert _SCAFFOLD_PARBAKED_PIN == '1.5.0'\n"
+    )
+
+    result = run_bump(checkout, version)
+
+    assert result.returncode == expected_exit, result.stdout + result.stderr
+    if expected_exit:
+        assert "test_scaffold_pin" in result.stdout
+    else:
+        assert "1 passed" in result.stdout
+
+
+def test_bump_rejects_semver_only_prerelease_suffix(checkout: Path) -> None:
+    result = run_bump(checkout, "1.6.0-foo", "--skip-validate")
+
+    assert result.returncode == 2
+    assert "invalid release version" in result.stderr
+    for name, content in ORIGINALS.items():
+        assert (checkout / name).read_bytes() == content
+
+
 @pytest.mark.parametrize(
     ("version", "broken_file", "error"),
     [

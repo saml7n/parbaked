@@ -5,14 +5,18 @@ import json
 import re
 import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
-from assemble_changelog import RELEASE_VERSION, write_text_atomically
+from assemble_changelog import write_text_atomically
 
 ROOT = Path(__file__).resolve().parents[1]
 INIT = Path("src/parbaked/__init__.py")
 SCAFFOLD = Path("src/parbaked/operations/scaffold.py")
 STABLE_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+RELEASE_VERSION = re.compile(
+    STABLE_VERSION.pattern + r"(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?"
+)
 PROJECT_VERSION = re.compile(
     r"(^[ \t]*\[project\][ \t]*(?:#[^\r\n]*)?\r?\n(?:(?![ \t]*\[)[^\r\n]*\r?\n)*?"
     r"""[ \t]*version[ \t]*=[ \t]*["'])[^"'\r\n]+(?=["'])""",
@@ -81,7 +85,7 @@ def plan_updates(root: Path, version: str) -> dict[Path, str]:
     return updates
 
 
-def assemble_changelog(args: argparse.Namespace, version: str) -> None:
+def assemble_changelog(args: argparse.Namespace, version: str, *, keep_fragments: bool) -> None:
     command = [
         sys.executable,
         str(Path(__file__).with_name("assemble_changelog.py").resolve()),
@@ -92,11 +96,23 @@ def assemble_changelog(args: argparse.Namespace, version: str) -> None:
         command.extend(["--date", args.date])
     if args.summary is not None:
         command.extend(["--summary", args.summary])
-    if args.keep_fragments:
+    if keep_fragments:
         command.append("--keep-fragments")
     if args.dry_run:
         command.append("--dry-run")
     subprocess.run(command, cwd=args.repo_root, check=True)
+
+
+def validate_release(root: Path, version: str) -> None:
+    tests = ["tests/test_release_consistency.py"]
+    scaffold_tests = "tests/test_operations_scaffold.py"
+    if STABLE_VERSION.fullmatch(version) and (root / scaffold_tests).is_file():
+        tests.append(scaffold_tests)
+    subprocess.run(
+        [sys.executable, "-m", "pytest", "-o", "pythonpath=src", *tests],
+        cwd=root,
+        check=True,
+    )
 
 
 def main() -> None:
@@ -109,25 +125,35 @@ def main() -> None:
     parser.add_argument("--repo-root", default=ROOT, type=Path, help="checkout to update")
     parser.add_argument("--dry-run", action="store_true", help="preview without writing")
     parser.add_argument("--assemble-changelog", action="store_true", help="assemble fragments")
-    parser.add_argument("--date", help="changelog release date in YYYY-MM-DD format")
+    parser.add_argument(
+        "--date", help="changelog release date (YYYY-MM-DD); specify it for retries across days"
+    )
     parser.add_argument("--summary", help="optional changelog summary")
     parser.add_argument("--keep-fragments", action="store_true", help="keep assembled fragments")
     parser.add_argument(
-        "--skip-validate", action="store_true", help="skip release-consistency tests"
+        "--skip-validate", action="store_true", help="skip release validation tests"
     )
     args = parser.parse_args()
     version = args.version.removeprefix("v")
     if not RELEASE_VERSION.fullmatch(version):
-        parser.error(f"invalid release version {args.version!r}: expected MAJOR.MINOR.PATCH")
+        parser.error(
+            f"invalid release version {args.version!r}: expected a PEP 440 "
+            "MAJOR.MINOR.PATCH with optional pre/post/dev suffixes"
+        )
     if not args.assemble_changelog and (
         args.date is not None or args.summary is not None or args.keep_fragments
     ):
         parser.error("--date, --summary and --keep-fragments require --assemble-changelog")
 
+    validate = not args.dry_run and not args.skip_validate
+    defer_cleanup = args.assemble_changelog and validate and not args.keep_fragments
+    if defer_cleanup and args.date is None:
+        args.date = datetime.now(UTC).date().isoformat()
+
     try:
         updates = plan_updates(args.repo_root, version)
         if args.assemble_changelog:
-            assemble_changelog(args, version)
+            assemble_changelog(args, version, keep_fragments=args.keep_fragments or defer_cleanup)
         for path, updated in updates.items():
             if not args.dry_run:
                 write_text_atomically(args.repo_root / path, updated)
@@ -135,19 +161,10 @@ def main() -> None:
             print(f"{action} {path} to {version}", flush=True)
         if not updates:
             print(f"Version files already match {version}.", flush=True)
-        if not args.dry_run and not args.skip_validate:
-            subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "pytest",
-                    "-o",
-                    "pythonpath=src",
-                    "tests/test_release_consistency.py",
-                ],
-                cwd=args.repo_root,
-                check=True,
-            )
+        if validate:
+            validate_release(args.repo_root, version)
+        if defer_cleanup:
+            assemble_changelog(args, version, keep_fragments=False)
     except subprocess.CalledProcessError as exc:
         parser.exit(exc.returncode)
     except (OSError, ValueError) as exc:
