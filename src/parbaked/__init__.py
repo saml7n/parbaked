@@ -70,6 +70,7 @@ from parbaked.exceptions import (
     ParbakedError,
 )
 from parbaked.queue import JobPolicy
+from parbaked.realtime import RealtimeBroker, RealtimeEvent, publish_event, sse_response
 from parbaked.runtime import create_app, current_user, get_session, send_email, session_scope
 from parbaked.webhook import verify_hmac, webhook
 
@@ -96,17 +97,21 @@ __all__ = [
     "ParbakedConfigError",
     "ParbakedDeployError",
     "ParbakedError",
+    "RealtimeBroker",
+    "RealtimeEvent",
     "User",
     "UserStatus",
     "create_app",
     "current_user",
     "eject",
     "get_session",
+    "publish_event",
     "ratelimit",
     "require_admin",
     "require_scopes",
     "send_email",
     "session_scope",
+    "sse_response",
     "verify_hmac",
     "webhook",
 ]

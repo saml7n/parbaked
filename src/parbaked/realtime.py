@@ -1,0 +1,207 @@
+"""In-process, per-app Server-Sent Events."""
+
+import asyncio
+import json
+from collections import deque
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from threading import Lock
+from typing import Any
+
+from fastapi import Request
+from fastapi.responses import StreamingResponse
+from starlette.types import Send
+
+
+@dataclass(frozen=True)
+class RealtimeEvent:
+    id: int
+    channel: str
+    event: str
+    data: Any
+    owner_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.event or any(char in self.event for char in "\r\n\0"):
+            raise ValueError("event must be a non-empty, single-line SSE name")
+
+
+def _json_data(data: Any) -> str:
+    dump = getattr(data, "model_dump", None)
+    return json.dumps(dump(mode="json") if callable(dump) else data, default=str)
+
+
+def format_sse_event(ev: RealtimeEvent) -> str:
+    return f"id: {ev.id}\nevent: {ev.event}\ndata: {_json_data(ev.data)}\n\n"
+
+
+@dataclass(eq=False)
+class _Subscriber:
+    loop: asyncio.AbstractEventLoop
+    queue: asyncio.Queue[RealtimeEvent]
+    owner_id: str | None
+    pending: deque[RealtimeEvent]
+
+
+@dataclass
+class _Channel:
+    history: deque[RealtimeEvent]
+    last_id: int = 0
+    subscribers: set[_Subscriber] = field(default_factory=set)
+
+
+def _visible(ev: RealtimeEvent, owner_id: str | None) -> bool:
+    return ev.owner_id is None or ev.owner_id == owner_id
+
+
+class RealtimeBroker:
+    """Bounded history and live delivery for each channel, within one process."""
+
+    def __init__(self, history_size: int = 100, max_queue_size: int = 100) -> None:
+        if history_size < 0 or max_queue_size < 1:
+            raise ValueError("history_size must be non-negative and max_queue_size positive")
+        self._history_size = history_size
+        self._max_queue_size = max_queue_size
+        self._channels: dict[str, _Channel] = {}
+        self._lock = Lock()
+
+    def _channel(self, name: str) -> _Channel:
+        if name not in self._channels:
+            self._channels[name] = _Channel(deque(maxlen=self._history_size))
+        return self._channels[name]
+
+    def publish(
+        self, channel: str, event: str, data: Any, *, owner_id: str | None = None
+    ) -> RealtimeEvent:
+        """Publish without waiting for any subscriber to read."""
+        snapshot = json.loads(_json_data(data))
+        with self._lock:
+            state = self._channel(channel)
+            ev = RealtimeEvent(state.last_id + 1, channel, event, snapshot, owner_id)
+            state.last_id = ev.id
+            state.history.append(ev)
+            for subscriber in state.subscribers.copy():
+                if not _visible(ev, subscriber.owner_id):
+                    continue
+                schedule = not subscriber.pending
+                subscriber.pending.append(ev)
+                if schedule:
+                    # One scheduled drain, even if a producer bursts while the loop is busy.
+                    try:
+                        subscriber.loop.call_soon_threadsafe(self._drain, subscriber)
+                    except RuntimeError:
+                        state.subscribers.discard(subscriber)
+            return ev
+
+    def _drain(self, subscriber: _Subscriber) -> None:
+        with self._lock:
+            for ev in subscriber.pending:
+                if subscriber.queue.full():
+                    subscriber.queue.get_nowait()
+                subscriber.queue.put_nowait(ev)
+            subscriber.pending.clear()
+
+    def _replay(
+        self, state: _Channel, last_event_id: int, owner_id: str | None
+    ) -> list[RealtimeEvent]:
+        return [ev for ev in state.history if ev.id > last_event_id and _visible(ev, owner_id)]
+
+    def replay_since(
+        self, channel: str, last_event_id: int, *, owner_id: str | None = None
+    ) -> list[RealtimeEvent]:
+        """Return visible retained events newer than the cursor."""
+        with self._lock:
+            state = self._channels.get(channel)
+            return [] if state is None else self._replay(state, last_event_id, owner_id)
+
+    def _subscribe(
+        self, channel: str, last_event_id: int | None, owner_id: str | None
+    ) -> tuple[_Subscriber, list[RealtimeEvent]]:
+        subscriber = _Subscriber(
+            asyncio.get_running_loop(),
+            asyncio.Queue(maxsize=self._max_queue_size),
+            owner_id,
+            deque(maxlen=self._max_queue_size),
+        )
+        with self._lock:
+            state = self._channel(channel)
+            replay = [] if last_event_id is None else self._replay(state, last_event_id, owner_id)
+            state.subscribers.add(subscriber)
+        return subscriber, replay
+
+    def _unsubscribe(self, channel: str, subscriber: _Subscriber) -> None:
+        with self._lock:
+            self._channels[channel].subscribers.discard(subscriber)
+
+
+_app_state_lock = Lock()
+
+
+def get_realtime_broker(request: Request) -> RealtimeBroker:
+    state = request.app.state
+    with _app_state_lock:
+        if not hasattr(state, "_parbaked_realtime"):
+            state._parbaked_realtime = RealtimeBroker()
+        return state._parbaked_realtime
+
+
+def publish_event(
+    request: Request, channel: str, event: str, data: Any, *, owner_id: str | None = None
+) -> RealtimeEvent:
+    """Publish a row snapshot after a successful write."""
+    return get_realtime_broker(request).publish(channel, event, data, owner_id=owner_id)
+
+
+class _SSEResponse(StreamingResponse):
+    def __init__(self, body: AsyncIterator[str]) -> None:
+        super().__init__(
+            body,
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    async def stream_response(self, send: Send) -> None:
+        try:
+            await super().stream_response(send)
+        finally:
+            await self.body_iterator.aclose()
+
+
+def sse_response(
+    request: Request,
+    channel: str,
+    *,
+    owner_id: str | None = None,
+    last_event_id: str | int | None = None,
+    heartbeat_seconds: float = 15.0,
+) -> StreamingResponse:
+    """Stream live events, optionally replaying retained events on reconnect."""
+    if heartbeat_seconds <= 0:
+        raise ValueError("heartbeat_seconds must be positive")
+    cursor = last_event_id if last_event_id is not None else request.headers.get("last-event-id")
+    try:
+        after = int(cursor) if cursor is not None else None
+    except ValueError:
+        after = None
+    broker = get_realtime_broker(request)
+
+    async def stream() -> AsyncIterator[str]:
+        subscriber, replay = broker._subscribe(channel, after, owner_id)
+        try:
+            for ev in replay:
+                yield format_sse_event(ev)
+            while True:
+                try:
+                    ev = await asyncio.wait_for(subscriber.queue.get(), heartbeat_seconds)
+                except TimeoutError:
+                    yield ": keepalive\n\n"
+                else:
+                    yield format_sse_event(ev)
+        finally:
+            broker._unsubscribe(channel, subscriber)
+
+    return _SSEResponse(stream())

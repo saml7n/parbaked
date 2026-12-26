@@ -1,0 +1,369 @@
+import asyncio
+import json
+import os
+import subprocess
+import sys
+from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from textwrap import dedent
+
+import httpx
+import pytest
+from fastapi import Depends, Request
+from pydantic import BaseModel
+from sqlmodel import Session, SQLModel, select
+from starlette.types import ASGIApp, Message
+
+from parbaked import (
+    RealtimeBroker,
+    RealtimeEvent,
+    User,
+    UserStatus,
+    create_app,
+    current_user,
+    publish_event,
+    sse_response,
+)
+from parbaked.auth.jwt import create_jwt, decode_jwt
+from parbaked.eject import eject
+from parbaked.mcp.tools.add_model import tool_add_model
+from parbaked.mcp.tools.add_route import tool_add_route
+from parbaked.realtime import format_sse_event, get_realtime_broker
+
+pytestmark = pytest.mark.usefixtures("hermetic_parbaked_env")
+
+
+class Row(BaseModel):
+    id: int
+    updated_at: datetime
+
+
+def test_replay_is_bounded_per_channel_and_filters_owners():
+    broker = RealtimeBroker(history_size=2)
+    assert broker.replay_since("one", 0) == []
+    payload = {"value": ["before"]}
+    first = broker.publish("one", "created", payload, owner_id="alice")
+    payload["value"].append("after")
+    assert first.data == {"value": ["before"]}
+    second = broker.publish(
+        "one", "updated", Row(id=1, updated_at=datetime(2026, 1, 1, tzinfo=UTC))
+    )
+    third = broker.publish("one", "deleted", {"id": 1}, owner_id="bob")
+    other = broker.publish("two", "custom", {"id": 2})
+
+    assert [first.id, second.id, third.id, other.id] == [1, 2, 3, 1]
+    assert broker.replay_since("one", 0, owner_id="alice") == [second]
+    assert broker.replay_since("one", 0, owner_id="bob") == [second, third]
+    assert broker.replay_since("one", 0) == [second]
+    assert broker.replay_since("one", 3, owner_id="bob") == []
+    assert format_sse_event(second) == (
+        'id: 2\nevent: updated\ndata: {"id": 1, "updated_at": "2026-01-01T00:00:00Z"}\n\n'
+    )
+
+
+@pytest.mark.parametrize("event", ["", "bad\nevent", "bad\revent", "\0"])
+def test_invalid_event_name_does_not_advance_cursor(event):
+    broker = RealtimeBroker()
+    with pytest.raises(ValueError, match="single-line"):
+        broker.publish("notes", event, {"id": 1})
+    assert broker.replay_since("notes", 0) == []
+    assert broker.publish("notes", "created", {"id": 1}).id == 1
+
+
+@pytest.mark.asyncio
+async def test_threaded_burst_drops_oldest_without_blocking():
+    broker = RealtimeBroker(max_queue_size=2)
+    subscriber, replay = broker._subscribe("notes", None, "alice")
+    assert replay == []
+    try:
+        # Stalls this loop during publication to exercise bounded delivery
+        # from a thread, not just a queue that has already been filled.
+        with ThreadPoolExecutor() as executor:
+            events = executor.submit(
+                lambda: [broker.publish("notes", "created", i, owner_id="alice") for i in range(20)]
+            ).result(timeout=2)
+        assert [ev.id for ev in subscriber.pending] == [19, 20]
+        await asyncio.sleep(0)
+        assert subscriber.queue.get_nowait() == events[-2]
+        assert subscriber.queue.get_nowait() == events[-1]
+        assert subscriber.queue.empty()
+    finally:
+        broker._unsubscribe("notes", subscriber)
+
+
+@asynccontextmanager
+async def open_stream(
+    app: ASGIApp, path: str, headers: dict[str, str] | None = None
+) -> AsyncIterator[asyncio.Queue[Message]]:
+    inbound: asyncio.Queue[Message] = asyncio.Queue()
+    outbound: asyncio.Queue[Message] = asyncio.Queue()
+    inbound.put_nowait({"type": "http.request", "body": b"", "more_body": False})
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [
+            (key.lower().encode(), value.encode()) for key, value in (headers or {}).items()
+        ],
+        "server": ("testserver", 80),
+        "client": ("127.0.0.1", 1234),
+    }
+    task = asyncio.create_task(app(scope, inbound.get, outbound.put))
+    try:
+        yield outbound
+    finally:
+        inbound.put_nowait({"type": "http.disconnect"})
+        await asyncio.wait_for(task, timeout=2)
+
+
+async def start(messages: asyncio.Queue[Message]) -> dict[bytes, bytes]:
+    message = await asyncio.wait_for(messages.get(), timeout=2)
+    assert message["type"] == "http.response.start"
+    assert message["status"] == 200
+    return dict(message["headers"])
+
+
+async def chunk(messages: asyncio.Queue[Message]) -> str:
+    message = await asyncio.wait_for(messages.get(), timeout=2)
+    assert message["type"] == "http.response.body"
+    assert message["more_body"]
+    return message["body"].decode()
+
+
+async def frame(messages: asyncio.Queue[Message]) -> tuple[int, str, dict]:
+    async with asyncio.timeout(2):
+        while (body := await chunk(messages)) == ": keepalive\n\n":
+            pass
+    assert body.endswith("\n\n")
+    cursor, name, data = body.strip().split("\n")
+    return (
+        int(cursor.removeprefix("id: ")),
+        name.removeprefix("event: "),
+        json.loads(data.removeprefix("data: ")),
+    )
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'db.sqlite3'}")
+    (tmp_path / "parbaked.toml").write_text('app_name = "realtime-test"\n')
+    (tmp_path / "routes").mkdir()
+    previous_tables = set(SQLModel.metadata.tables)
+    previous_models = sys.modules.get("models")
+    yield tmp_path
+    for table in set(SQLModel.metadata.tables) - previous_tables:
+        SQLModel.metadata.remove(SQLModel.metadata.tables[table])
+    if previous_models is None:
+        sys.modules.pop("models", None)
+    else:
+        sys.modules["models"] = previous_models
+
+
+def boot(project: Path):
+    return create_app(secrets_file=project / ".secrets", banner=False)
+
+
+def bearer(app, name: str) -> dict[str, str]:
+    pb = app.state.parbaked
+    with Session(pb.engine) as session:
+        user = User(
+            email=f"{name}@example.com", name=name, password_hash="unused", status=UserStatus.active
+        )
+        session.add(user)
+        session.commit()
+        return {"Authorization": f"Bearer {create_jwt(user.id, pb.config)}"}
+
+
+@pytest.mark.asyncio
+async def test_kernel_stream_live_events_reconnect_and_owner_isolation(project):
+    app = boot(project)
+    alice = bearer(app, "alice")
+    bob = bearer(app, "bob")
+
+    @app.get("/api/notes/_stream")
+    async def stream(request: Request, user: User = Depends(current_user)):
+        return sse_response(request, "notes", owner_id=str(user.id), heartbeat_seconds=0.02)
+
+    @app.post("/api/notes/{event}/{row_id}")
+    def write(event: str, row_id: int, request: Request, user: User = Depends(current_user)):
+        return publish_event(request, "notes", event, {"id": row_id}, owner_id=str(user.id))
+
+    path = "/api/notes/_stream"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        assert (await client.get(path)).status_code == 401
+        async with (
+            open_stream(app, path, alice) as stream_alice,
+            open_stream(app, path, {**bob, "Last-Event-ID": "invalid"}) as stream_bob,
+        ):
+            headers = await start(stream_alice)
+            await start(stream_bob)
+            assert headers[b"content-type"].startswith(b"text/event-stream")
+            assert headers[b"cache-control"] == b"no-cache"
+            assert headers[b"x-accel-buffering"] == b"no"
+            assert await chunk(stream_alice) == ": keepalive\n\n"
+            assert await chunk(stream_bob) == ": keepalive\n\n"
+
+            for cursor, event in enumerate(("created", "updated", "deleted"), start=1):
+                response = await client.post(f"/api/notes/{event}/1", headers=alice)
+                assert response.status_code == 200
+                assert await frame(stream_alice) == (cursor, event, {"id": 1})
+            assert (await client.post("/api/notes/created/2", headers=bob)).status_code == 200
+            assert await frame(stream_bob) == (4, "created", {"id": 2})
+            assert await chunk(stream_alice) == ": keepalive\n\n"
+
+        broker = app.state._parbaked_realtime
+        assert not broker._channels["notes"].subscribers
+        async with open_stream(app, path, {**alice, "Last-Event-ID": "1"}) as reconnect:
+            await start(reconnect)
+            assert await frame(reconnect) == (2, "updated", {"id": 1})
+            # Publish while the client still has replay to consume.
+            assert (await client.post("/api/notes/created/3", headers=alice)).status_code == 200
+            assert await frame(reconnect) == (3, "deleted", {"id": 1})
+            assert await frame(reconnect) == (5, "created", {"id": 3})
+        async with open_stream(app, path, {**bob, "Last-Event-ID": "1"}) as reconnect:
+            await start(reconnect)
+            assert await frame(reconnect) == (4, "created", {"id": 2})
+            assert await chunk(reconnect) == ": keepalive\n\n"
+
+
+@pytest.mark.parametrize("value", ["true", 1, None])
+def test_generator_rejects_non_boolean_without_writes(project, value):
+    assert tool_add_route("/api/notes", stream=value) == {
+        "ok": False,
+        "error": f"stream must be a bool, got {type(value).__name__}",
+    }
+    assert list((project / "routes").iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_generated_routes_are_opt_in_and_static_stream_precedes_path_param(project):
+    public = tool_add_route("/api/public_notes/{note_id}", stream=True)
+    private = tool_add_route(
+        "/api/private_notes", http_method="delete", requires_auth=True, stream=True
+    )
+    plain = tool_add_route("/api/plain")
+    assert public["stream"] is private["stream"] is True
+    assert public["stream_at"] == "/api/public_notes/_stream"
+    assert private["stream_at"] == "/api/private_notes/_stream"
+    assert "stream" not in plain and "stream_at" not in plain
+    assert (
+        "# publish_event(_pb_request, '/api/public_notes', 'created', row)"
+        in (project / public["file"]).read_text()
+    )
+    assert "row, owner_id=str(user.id))" in (project / private["file"]).read_text()
+
+    app = boot(project)
+    alice = bearer(app, "alice")
+    broker = get_realtime_broker(Request({"type": "http", "app": app}))
+    another_app = boot(project)
+    another_broker = get_realtime_broker(Request({"type": "http", "app": another_app}))
+    assert broker is not another_broker
+    event = broker.publish("/api/public_notes", "created", {"id": 1})
+    assert isinstance(event, RealtimeEvent)
+    assert another_broker.replay_since("/api/public_notes", 0) == []
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        assert (await client.get(private["stream_at"])).status_code == 401
+        assert (await client.get("/api/plain/_stream")).status_code == 404
+        assert (await client.get("/api/public_notes/1")).json() == {"ok": True}
+    async with open_stream(app, public["stream_at"], {"Last-Event-ID": "0"}) as messages:
+        await start(messages)
+        assert await frame(messages) == (1, "created", {"id": 1})
+    async with open_stream(app, private["stream_at"], alice) as messages:
+        await start(messages)
+
+
+@pytest.mark.asyncio
+async def test_multipart_post_emits_created_after_commit_and_only_for_owner(project):
+    (project / "models.py").write_text("from sqlmodel import Field, SQLModel\n")
+    assert tool_add_model("SsePhoto", {"image": "file"}, per_user=True)["ok"]
+    route = tool_add_route("/api/sse_photos", http_method="post", model="SsePhoto", stream=True)
+    assert route["multipart"] and route["requires_auth"]
+    app = boot(project)
+    alice = bearer(app, "alice")
+    bob = bearer(app, "bob")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+    ) as client:
+        assert (await client.post(route["mounted_at"], headers=alice)).status_code == 422
+        assert (await client.get(route["stream_at"])).status_code == 401
+        response = await client.post(
+            route["mounted_at"], headers=alice, files={"image": ("test.png", b"png", "image/png")}
+        )
+        assert response.status_code == 200, response.text
+    async with open_stream(app, route["stream_at"], {**alice, "Last-Event-ID": "0"}) as messages:
+        await start(messages)
+        assert await frame(messages) == (1, "created", response.json())
+    broker = app.state._parbaked_realtime
+    with Session(app.state.parbaked.engine) as session:
+        assert len(session.exec(select(sys.modules["models"].SsePhoto)).all()) == 1
+    bob_id = decode_jwt(bob["Authorization"].split()[1], app.state.parbaked.config)["sub"]
+    assert not broker.replay_since("/api/sse_photos", 0, owner_id=bob_id)
+
+
+def test_eject_carries_runnable_realtime_without_parbaked(project):
+    route = tool_add_route("/api/notes", stream=True)
+    source = project / route["file"]
+    source.write_text(
+        source.read_text().replace(
+            "from parbaked import sse_response",
+            "from parbaked import RealtimeBroker, RealtimeEvent, publish_event, sse_response",
+        )
+    )
+    app = boot(project)
+    output = eject(project / "export", config=app.state.parbaked.config, standalone=True)
+    assert (
+        "from main import RealtimeBroker, RealtimeEvent, publish_event, sse_response"
+        in (output / route["file"]).read_text()
+    )
+    code = dedent("""\
+        import asyncio
+        import importlib.abc
+        import sys
+        from pathlib import Path
+
+        from fastapi import Request
+
+        class DenyParbaked(importlib.abc.MetaPathFinder):
+            def find_spec(self, fullname, path, target=None):
+                if fullname.split(".")[0] == "parbaked":
+                    raise AssertionError("standalone app imported parbaked")
+
+        sys.meta_path.insert(0, DenyParbaked())
+        sys.path.insert(0, str(Path.cwd()))
+        from main import app, publish_event, sse_response
+
+        assert "/api/notes/_stream" in app.openapi()["paths"]
+
+        async def verify():
+            request = Request({"type": "http", "app": app, "headers": [(b"last-event-id", b"0")]})
+            publish_event(request, "/api/notes", "created", {"id": 1})
+            response = sse_response(request, "/api/notes")
+            expected = 'id: 1\\nevent: created\\ndata: {"id": 1}\\n\\n'
+            assert await anext(response.body_iterator) == expected
+            await response.body_iterator.aclose()
+
+        asyncio.run(verify())
+        """)
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", code],
+        cwd=output,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "DATABASE_URL": f"sqlite:///{output / 'standalone.sqlite3'}"},
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr

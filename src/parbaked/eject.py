@@ -1472,6 +1472,7 @@ added secrets to ``pyproject.toml`` or to a route module.
 
 - ``main.py`` — independent FastAPI entrypoint. Install dependencies
   with ``pip install -r requirements.txt``, then run ``uvicorn main:app``.
+- ``_standalone_realtime.py`` — in-process SSE helpers used by the entrypoint.
 - ``requirements.txt`` — runtime and consumer dependencies.
 - ``pyproject.toml`` — de-parbaked project metadata and dependencies.
 - ``Dockerfile`` — installs from ``requirements.txt`` and runs on port 8080.

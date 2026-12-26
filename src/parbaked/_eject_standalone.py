@@ -23,11 +23,15 @@ _DEPENDENCIES = (
 )
 _HELPERS = {
     "BackgroundTasks",
+    "RealtimeBroker",
+    "RealtimeEvent",
     "current_user",
     "get_session",
+    "publish_event",
     "ratelimit",
     "require_admin",
     "require_scopes",
+    "sse_response",
 }
 _UPLOAD_HELPERS = {
     "UploadError",
@@ -216,6 +220,9 @@ def _write_standalone_files(
             pass
     paths = {
         "main.py": main_source,
+        "_standalone_realtime.py": Path(__file__)
+        .with_name("realtime.py")
+        .read_text(encoding="utf-8"),
         "requirements.txt": "\n".join(dependencies) + "\n",
         "pyproject.toml": project_toml,
         "Dockerfile": _DOCKERFILE,
