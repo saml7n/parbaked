@@ -443,14 +443,16 @@ def _resolve_user(
             or (now - _as_utc(api_key.last_used_at)).total_seconds() >= 60
         ):
             stamped = max(now, _as_utc(api_key.created_at))
-            with Session(request.app.state.engine) as stamp_session:
-                stamp_session.exec(
-                    update(ApiKey)
-                    .where(ApiKey.key_hash == digest)
-                    .values(last_used_at=stamped)
-                    .execution_options(synchronize_session=False)
-                )
-                stamp_session.commit()
+            session.exec(
+                update(ApiKey)
+                .where(ApiKey.key_hash == digest)
+                .values(last_used_at=stamped)
+                .execution_options(synchronize_session=False)
+            )
+            session.commit()
+            user = _find_user_by_id(session, user_id)
+            if user is None:
+                raise _unauthenticated()
         return user
 
     claims = _decode(request, credential, _USER_AUDIENCE)
@@ -470,11 +472,14 @@ def _resolve_user(
 def current_user(
     request: Request,
     credential: _Credential,
-    x_api_key: _ApiKeyCredential,
-    session: _Session,
+    x_api_key: _ApiKeyCredential = None,
 ) -> User:
     """Resolve the active user for a standalone Bearer JWT or per-user API key."""
-    return _resolve_user(request, credential, x_api_key, session)
+    resolved_x_api_key = (
+        x_api_key if isinstance(x_api_key, str) else request.headers.get("x-api-key")
+    )
+    with Session(request.app.state.engine) as session:
+        return _resolve_user(request, credential, resolved_x_api_key, session)
 
 
 def require_scopes(*scopes: str) -> Callable[..., User]:
@@ -486,10 +491,15 @@ def require_scopes(*scopes: str) -> Callable[..., User]:
     def _scoped_user(
         request: Request,
         credential: _Credential,
-        x_api_key: _ApiKeyCredential,
-        session: _Session,
+        x_api_key: _ApiKeyCredential = None,
     ) -> User:
-        return _resolve_user(request, credential, x_api_key, session, required_scopes=cleaned)
+        resolved_x_api_key = (
+            x_api_key if isinstance(x_api_key, str) else request.headers.get("x-api-key")
+        )
+        with Session(request.app.state.engine) as session:
+            return _resolve_user(
+                request, credential, resolved_x_api_key, session, required_scopes=cleaned
+            )
 
     return _scoped_user
 
@@ -939,7 +949,7 @@ def create_app() -> FastAPI:
             ):
                 raise HTTPException(403, "Invalid or expired upload signature")
         else:
-            user = current_user(request, credential, session)
+            user = _resolve_user(request, credential, request.headers.get("x-api-key"), session)
 
         sa_table = SQLModel.metadata.tables.get(table)
         if sa_table is None:
