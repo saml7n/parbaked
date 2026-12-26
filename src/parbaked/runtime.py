@@ -833,6 +833,13 @@ _BOOT_LOCKS: contextvars.ContextVar[list[Path] | None] = contextvars.ContextVar(
 )
 
 
+def _effective_root(kwargs: dict[str, Any], project_root: Path) -> Path:
+    """The root ``Parbaked`` resolves relative paths against: an explicit
+    ``project_root`` kwarg (``None`` meaning cwd), else the discovered root."""
+    root = kwargs.get("project_root", project_root)
+    return Path(root).resolve() if root is not None else Path.cwd().resolve()
+
+
 def _hold_db_lock_for_boot(
     config: ParbakedConfig, kwargs: dict[str, Any], project_root: Path
 ) -> None:
@@ -847,7 +854,7 @@ def _hold_db_lock_for_boot(
     else:
         url = _resolve_relative_sqlite_url(
             kwargs.get("database_url") or config.database_url,
-            Path(kwargs.get("project_root") or project_root).resolve(),
+            _effective_root(kwargs, project_root),
         )
     try:
         db_path = _backup.sqlite_db_path(url)
@@ -1145,7 +1152,7 @@ def _create_app_inner(
         app,
         pb.config,
         sqlite_database,
-        Path(merged_kwargs.get("project_root") or project_root).resolve(),
+        _effective_root(merged_kwargs, project_root),
     )
 
     if show_banner:
