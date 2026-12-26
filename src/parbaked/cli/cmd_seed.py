@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
-from contextlib import nullcontext, redirect_stdout
+from contextlib import nullcontext
 from pathlib import Path
 
 import typer
@@ -20,12 +20,12 @@ def seed(
     as_json: bool = typer.Option(False, "--json", help="Emit a JSON envelope."),
 ) -> None:
     """Run the project's idempotent fixture hook against its configured database."""
-    from parbaked.seed import SeedError, run_seed
+    from parbaked.seed import SeedError, run_seed, suppress_seed_stdout
 
     require_in_project("seed", as_json=as_json)
     config = load_config(as_json=as_json)
     try:
-        with redirect_stdout(sys.stderr) if as_json else nullcontext():
+        with suppress_seed_stdout() if as_json else nullcontext():
             payload = run_seed(Path.cwd(), config=config, seed_file=file, force=force)
     except SeedError as exc:
         if as_json:

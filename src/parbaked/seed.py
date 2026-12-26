@@ -5,8 +5,10 @@ from __future__ import annotations
 import importlib.util
 import inspect
 import json
+import os
 import sys
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from datetime import UTC, datetime
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -14,10 +16,12 @@ from types import ModuleType
 from typing import Any, TypeVar
 from urllib.parse import unquote
 
+from sqlalchemy import func
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.engine import make_url
 from sqlmodel import Session, SQLModel, select
 
+from parbaked._seed_imports import project_seed_imports
 from parbaked.auth.models import SchemaVersion, User, UserStatus
 from parbaked.auth.passwords import hash_password
 from parbaked.config import ParbakedConfig
@@ -41,7 +45,7 @@ def ensure_user(
 ) -> tuple[User, bool]:
     """Find or create a fixture user by email without changing existing users."""
     email = email.strip().lower()
-    user = session.exec(select(User).where(User.email == email)).one_or_none()
+    user = session.exec(select(User).where(func.lower(User.email) == email)).one_or_none()
     if user is not None:
         return user, False
     resolved_status = UserStatus(status)
@@ -86,6 +90,31 @@ def _import_seed(target: Path) -> ModuleType:
     return module
 
 
+@contextmanager
+def suppress_seed_stdout() -> Iterator[None]:
+    """Keep Python and inherited child-process stdout out of machine output."""
+    stdout = sys.stdout
+    with Path(os.devnull).open("w", encoding="utf-8") as sink, redirect_stdout(sink):
+        try:
+            stdout.flush()
+            stdout.fileno()
+            saved_fd = os.dup(1)
+        except (AttributeError, OSError, ValueError):
+            yield
+            return
+        try:
+            os.dup2(sink.fileno(), 1)
+            yield
+        finally:
+            try:
+                stdout.flush()
+            finally:
+                try:
+                    os.dup2(saved_fd, 1)
+                finally:
+                    os.close(saved_fd)
+
+
 def run_seed(
     project_root: Path,
     *,
@@ -100,13 +129,12 @@ def run_seed(
             "Pass --force to override."
         )
 
-    from parbaked._path_utils import ensure_project_root_importable
     from parbaked.app import _install_sqlite_fk_pragma, _resolve_relative_sqlite_url
     from parbaked.cli._db import create_project_engine, hold_restore_lock
     from parbaked.migrations import LATEST_VERSION, apply_migrations, current_version
     from parbaked.runtime import _autoload_consumer_models
 
-    added = False
+    imports = ExitStack()
     try:
         project_root = project_root.resolve()
         database_url = _resolve_relative_sqlite_url(config.database_url, project_root)
@@ -129,7 +157,7 @@ def run_seed(
             raise SeedError(
                 f"No seed file at {target}. Define `def seed(session): ...` in seed.py."
             )
-        added = ensure_project_root_importable(project_root)
+        imports.enter_context(project_seed_imports(project_root))
         _autoload_consumer_models(project_root)
         seed = getattr(_import_seed(target), "seed", None)
         if (
@@ -171,8 +199,14 @@ def run_seed(
                             "Run `parbaked admin migrate` before seeding."
                         )
                     SQLModel.metadata.create_all(engine)
-                with Session(engine) as session:
-                    try:
+                with engine.begin() as connection:
+                    # SQLite's legacy transaction mode does not BEGIN before SAVEPOINT.
+                    if (
+                        connection.dialect.name == "sqlite"
+                        and not connection.connection.driver_connection.in_transaction
+                    ):
+                        connection.exec_driver_sql("BEGIN")
+                    with Session(connection, join_transaction_mode="create_savepoint") as session:
                         result = seed(session) if takes_session else seed()
                         if inspect.isawaitable(result):
                             if inspect.iscoroutine(result):
@@ -183,9 +217,6 @@ def run_seed(
                         except (TypeError, ValueError):
                             result = str(result)
                         session.commit()
-                    except (Exception, SystemExit):
-                        session.rollback()
-                        raise
         finally:
             engine.dispose()
     except SeedError:
@@ -194,8 +225,6 @@ def run_seed(
         raise SeedError(f"Seed failed: {exc}") from exc
     finally:
         sys.modules.pop(_SEED_MODULE, None)
-        if added:
-            with suppress(ValueError):
-                sys.path.remove(str(project_root))
+        imports.close()
 
     return {"seed_file": str(target), "database": config.database_url, "result": result}

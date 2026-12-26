@@ -256,15 +256,17 @@ def open_engine(*, as_json: bool | None = None) -> Engine:
 
 
 def create_project_engine(url: str) -> Engine:
+    from parbaked.maintenance import _database_path
+
     connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
     engine = create_engine(url, connect_args=connect_args)
-    database = engine.url.database if engine.url.get_backend_name() == "sqlite" else None
-    if database and database != ":memory:" and not database.startswith("file:"):
+    db_path = _database_path(engine.url)
+    if db_path is not None:
         from parbaked.backup import guard_offline_writes
 
         # A write mid-restore would be overwritten by the swap (#704).
-        guard_offline_writes(engine, Path(database))
-        _GUARDED_DBS[engine] = Path(database)
+        guard_offline_writes(engine, db_path)
+        _GUARDED_DBS[engine] = db_path
     return engine
 
 

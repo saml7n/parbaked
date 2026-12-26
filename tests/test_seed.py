@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 from contextlib import closing
 from pathlib import Path
@@ -42,6 +44,17 @@ def _cli_json(*args: str, fail: bool = False) -> dict:
     payload = json.loads(result.stderr if fail else result.stdout)
     assert payload["ok"] is not fail
     return payload
+
+
+def _run_python(project: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, *args],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
 
 
 def test_idempotent_seed_creates_and_preserves_fixtures(project: Path) -> None:
@@ -116,6 +129,25 @@ def test_idempotent_seed_creates_and_preserves_fixtures(project: Path) -> None:
             SQLModel.metadata.remove(SQLModel.metadata.tables["seednote"])
 
 
+def test_ensure_user_reuses_mixed_case_email(project: Path) -> None:
+    (project / "seed.py").write_text(
+        "from parbaked.seed import ensure_user\n"
+        "def seed(session):\n"
+        "    user, created = ensure_user(session, ' Demo@example.COM ', name='Original')\n"
+        "    return {'id': str(user.id), 'email': user.email, 'created': created}\n",
+        encoding="utf-8",
+    )
+    first = _cli_json()["result"]
+    assert first["created"] is True
+    with closing(sqlite3.connect(project / "parbaked.db")) as db, db:
+        db.execute("UPDATE users SET email = 'DeMo@Example.com'")
+    assert _cli_json()["result"] == {
+        "id": first["id"],
+        "email": "DeMo@Example.com",
+        "created": False,
+    }
+
+
 def test_zero_arg_hook_can_return_nothing_and_print_without_polluting_json(
     project: Path,
 ) -> None:
@@ -126,7 +158,47 @@ def test_zero_arg_hook_can_return_nothing_and_print_without_polluting_json(
     result = runner.invoke(app, ["seed", "--json"])
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["result"] is None
-    assert result.stderr.splitlines() == ["loading fixtures", "running fixtures"]
+    assert result.stderr == ""
+
+
+def test_json_hook_error_does_not_mix_prints_with_stderr(project: Path) -> None:
+    (project / "seed.py").write_text(
+        "print('loading fixtures')\n"
+        "def seed():\n"
+        "    print('running fixtures')\n"
+        "    raise RuntimeError('fixture aborted')\n",
+        encoding="utf-8",
+    )
+    result = _run_python(
+        project, "-c", "from parbaked.cli.main import cli_entry; cli_entry()", "seed", "--json"
+    )
+    assert result.returncode == 1, result
+    assert result.stdout == ""
+    assert json.loads(result.stderr) == {"ok": False, "error": "Seed failed: fixture aborted"}
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ("from parbaked.cli.main import cli_entry; cli_entry()", "seed", "--json"),
+        ("import json; from parbaked.mcp.server import tool_seed; print(json.dumps(tool_seed()))",),
+    ],
+    ids=["cli", "mcp-tool"],
+)
+def test_child_stdout_does_not_pollute_json(project: Path, command: tuple[str, ...]) -> None:
+    (project / "seed.py").write_text(
+        "import subprocess, sys\n"
+        "def seed():\n"
+        "    subprocess.run([sys.executable, '-c', \"print('child noise')\"], check=True)\n"
+        "    return 'seed result'\n",
+        encoding="utf-8",
+    )
+    result = _run_python(project, "-c", *command)
+    assert result.returncode == 0, result
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is True
+    assert payload["result"] == "seed result"
+    assert "child noise" not in result.stderr
 
 
 def test_seed_human_output(project: Path) -> None:
@@ -190,11 +262,48 @@ def test_hook_error_rolls_back_flushed_inserts(project: Path) -> None:
         assert db.execute("SELECT COUNT(*) FROM users").fetchone() == (0,)
 
 
-def test_seed_respects_restore_lock(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("end_hook_transaction", ["savepoint", "commit"])
+@pytest.mark.parametrize("raises", [False, True])
+def test_seed_owns_outer_transaction(
+    project: Path, end_hook_transaction: str, raises: bool
+) -> None:
+    before_insert = (
+        "    session.connection().exec_driver_sql('SAVEPOINT fixture')\n"
+        if end_hook_transaction == "savepoint"
+        else ""
+    )
+    after_insert = (
+        "    session.connection().exec_driver_sql('RELEASE SAVEPOINT fixture')\n"
+        if end_hook_transaction == "savepoint"
+        else "    session.commit()\n"
+    )
+    finish = "    raise RuntimeError('fixture aborted')\n" if raises else ""
+    (project / "seed.py").write_text(
+        "from parbaked.seed import ensure_user\n"
+        "def seed(session):\n"
+        f"{before_insert}"
+        "    ensure_user(session, 'demo@example.com')\n"
+        f"{after_insert}{finish}",
+        encoding="utf-8",
+    )
+    payload = _cli_json(fail=raises)
+    if raises:
+        assert payload["error"] == "Seed failed: fixture aborted"
+    with closing(sqlite3.connect(project / "parbaked.db")) as db:
+        assert db.execute("SELECT COUNT(*) FROM users").fetchone() == (int(not raises),)
+
+
+@pytest.mark.parametrize("sqlite_uri", [False, True])
+def test_seed_respects_restore_lock(
+    project: Path, monkeypatch: pytest.MonkeyPatch, sqlite_uri: bool
+) -> None:
     (project / "seed.py").write_text(
         "def seed():\n    raise AssertionError('hook must not run')\n", encoding="utf-8"
     )
     db_path = project / "parbaked.db"
+    if sqlite_uri:
+        db_path = project / "fixture data.db"
+        monkeypatch.setenv("PARBAKED_DATABASE_URL", "sqlite:///file:fixture%20data.db?uri=true")
     lock = backup.RestoreLock(db_path)
     assert lock.acquire()
     monkeypatch.setattr(backup, "OFFLINE_WRITE_WAIT", 0)
@@ -226,6 +335,49 @@ def test_mcp_runs_current_source_after_same_size_edit(project: Path) -> None:
     target.write_text("def seed():\n    return 2\n", encoding="utf-8")
     os.utime(target, ns=(original.st_atime_ns, original.st_mtime_ns))
     assert mcp.tool_seed()["result"] == 2
+
+
+def test_mcp_reloads_cached_helper_even_after_same_size_edit(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    helper = project / "seed_test_helper.py"
+    helper.write_text("VALUE = 'old'\n", encoding="utf-8")
+    (project / "seed.py").write_text(
+        "import seed_test_helper\ndef seed():\n    return seed_test_helper.VALUE\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(project))
+    monkeypatch.delitem(sys.modules, helper.stem, raising=False)
+    try:
+        previously_loaded = importlib.import_module(helper.stem)
+        original = helper.stat()
+        assert mcp.tool_seed()["result"] == "old"
+        helper.write_text("VALUE = 'new'\n", encoding="utf-8")
+        os.utime(helper, ns=(original.st_atime_ns, original.st_mtime_ns))
+        assert mcp.tool_seed()["result"] == "new"
+        assert sys.modules[helper.stem] is previously_loaded
+    finally:
+        sys.modules.pop(helper.stem, None)
+
+
+@pytest.mark.parametrize("windows_layout", [False, True])
+def test_seed_can_import_project_venv_dependency(project: Path, windows_layout: bool) -> None:
+    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    package_dir = (
+        project / ".venv" / ("Lib" if windows_layout else f"lib/{version}") / "site-packages"
+    )
+    package_dir.mkdir(parents=True)
+    module = f"seed_test_venv_dep_{int(windows_layout)}"
+    (package_dir / f"{module}.py").write_text("VALUE = 'external dependency'\n", encoding="utf-8")
+    (project / "seed.py").write_text(
+        f"from {module} import VALUE\ndef seed():\n    return VALUE\n",
+        encoding="utf-8",
+    )
+    try:
+        assert mcp.tool_seed()["result"] == "external dependency"
+        assert str(package_dir) not in sys.path
+    finally:
+        sys.modules.pop(module, None)
 
 
 def test_mcp_rejects_seed_file_outside_project(project: Path) -> None:

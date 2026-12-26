@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import sys
-from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +12,7 @@ from parbaked.mcp._shared import load_config, with_config_error_envelope
 def tool_seed(file: str | None = None, force: bool = False) -> dict[str, Any]:
     """Run seed.py (or another seed file inside the project root)."""
     from parbaked.mcp import server
-    from parbaked.seed import run_seed
+    from parbaked.seed import run_seed, suppress_seed_stdout
 
     if not server._in_parbaked_project():
         return server._outside_project("seed")
@@ -24,7 +22,7 @@ def tool_seed(file: str | None = None, force: bool = False) -> dict[str, Any]:
         target = (root / (file if file is not None else "seed.py")).resolve()
         if not target.is_relative_to(root):
             return {"ok": False, "error": "The MCP seed file must be inside the project root."}
-        with redirect_stdout(sys.stderr):
+        with suppress_seed_stdout():
             payload = run_seed(root, config=config, seed_file=target, force=force)
     except (ValueError, OSError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}

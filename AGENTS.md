@@ -52,9 +52,9 @@ def seed(session):
     return {"note_created": created}
 ```
 
-Both helpers return `(row, created)` without changing an existing row. Use stable lookup fields, ideally with a uniqueness constraint. The command requires a persistent database file, creates missing tables, and commits on success, so the hook should not commit itself. With `PARBAKED_AUTO_MIGRATE=false`, run `parbaked admin migrate` first if migrations are pending. `seed()` with no arguments is also supported.
+Both helpers return `(row, created)` without changing an existing row. Use stable lookup fields, ideally with a uniqueness constraint. The command requires a persistent database file and creates missing tables. It commits fixture changes only on success, even if the hook calls `session.commit()`. With `PARBAKED_AUTO_MIGRATE=false`, run `parbaked admin migrate` first if migrations are pending. `seed()` with no arguments is also supported.
 
-Use `--file PATH` for an alternate fixture file and `--json` for an envelope. The MCP `seed` tool supports project-local files. Production requires an explicit `--force` (MCP: `force=true`); don't use fixture credentials for real accounts.
+Use `--file PATH` for an alternate fixture file and `--json` for an envelope. JSON and MCP runs suppress fixture stdout; return a value from the hook to include it in the result. The MCP `seed` tool supports project-local files. Production requires an explicit `--force` (MCP: `force=true`); don't use fixture credentials for real accounts.
 
 ## Wiring a route
 
