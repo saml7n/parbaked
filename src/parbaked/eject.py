@@ -180,6 +180,9 @@ def _collect_enum_types(consumer_tables: list | None = None) -> list[SAEnum]:
             found.setdefault((col_type.schema, col_type.name), []).append(col_type)
     enums: list[SAEnum] = []
     for (schema, name), col_types in found.items():
+        # ``create_type=False`` marks a type managed outside the table DDL.
+        if not any(getattr(col_type, "create_type", True) for col_type in col_types):
+            continue
         labels = dict.fromkeys(label for col_type in col_types for label in col_type.enums)
         enums.append(postgresql.ENUM(*labels, name=name, schema=schema))
     return enums

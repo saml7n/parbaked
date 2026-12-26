@@ -14,6 +14,7 @@ import pytest
 from fastapi import FastAPI
 from sqlalchemy import JSON, Column, LargeBinary, TypeDecorator
 from sqlalchemy import Enum as SAEnum
+from sqlalchemy.dialects import postgresql
 from sqlmodel import Field, Session, SQLModel, create_engine
 
 from parbaked import ParbakedConfig
@@ -209,4 +210,19 @@ def test_postgres_schema_unions_labels_of_a_shared_enum_name(tmp_path):
     schema = (eject(tmp_path / "out", config=config) / "schema.postgres.sql").read_text()
 
     assert schema.count("CREATE TYPE garment") == 1
-    assert "CREATE TYPE garment AS ENUM ('large', 'huge', 'small')" in schema
+    assert "CREATE TYPE garment AS ENUM ('small', 'large', 'huge')" in schema
+
+
+def test_postgres_schema_skips_enum_types_with_create_type_disabled(tmp_path):
+    class Parcel(SQLModel, table=True):
+        id: int | None = Field(default=None, primary_key=True)
+        carrier: str = Field(
+            sa_column=Column(postgresql.ENUM("air", "sea", name="carrier", create_type=False))
+        )
+
+    config = _boot(tmp_path)
+    schema = (eject(tmp_path / "out", config=config) / "schema.postgres.sql").read_text()
+
+    assert "CREATE TABLE parcel" in schema
+    assert "CREATE TYPE carrier" not in schema
+    assert "CREATE TYPE userstatus" in schema
