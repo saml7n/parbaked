@@ -168,17 +168,24 @@ async def finished(messages: asyncio.Queue[Message]) -> None:
             assert message["body"] == b": keepalive\n\n"
 
 
-async def frame(messages: asyncio.Queue[Message]) -> tuple[int, str, dict]:
+async def wire_frame(messages: asyncio.Queue[Message]) -> tuple[str, str, dict]:
     async with asyncio.timeout(2):
         while (body := await chunk(messages)) == ": keepalive\n\n":
             pass
     assert body.endswith("\n\n")
     cursor, name, data = body.strip().split("\n")
     return (
-        int(cursor.removeprefix("id: ")),
+        cursor.removeprefix("id: "),
         name.removeprefix("event: "),
         json.loads(data.removeprefix("data: ")),
     )
+
+
+async def frame(messages: asyncio.Queue[Message]) -> tuple[int, str, dict]:
+    cursor, name, data = await wire_frame(messages)
+    nonce, sequence = cursor.split(":")
+    assert len(nonce) == 16
+    return int(sequence), name, data
 
 
 @pytest.fixture
@@ -247,14 +254,21 @@ async def test_kernel_stream_live_events_reconnect_and_owner_isolation(project):
             for cursor, event in enumerate(("created", "updated", "deleted"), start=1):
                 response = await client.post(f"/api/notes/{event}/1", headers=alice)
                 assert response.status_code == 200
-                assert await frame(stream_alice) == (cursor, event, {"id": 1})
+                event_id, name, data = await wire_frame(stream_alice)
+                assert (event_id, name, data) == (
+                    f"{app.state._parbaked_realtime.boot_nonce}:{cursor}",
+                    event,
+                    {"id": 1},
+                )
+                if cursor == 1:
+                    first_event_id = event_id
             assert (await client.post("/api/notes/created/2", headers=bob)).status_code == 200
             assert await frame(stream_bob) == (4, "created", {"id": 2})
             assert await chunk(stream_alice) == ": keepalive\n\n"
 
         broker = app.state._parbaked_realtime
         assert not broker._channels["notes"].subscribers
-        async with open_stream(app, path, {**alice, "Last-Event-ID": "1"}) as reconnect:
+        async with open_stream(app, path, {**alice, "Last-Event-ID": first_event_id}) as reconnect:
             await start(reconnect)
             assert await frame(reconnect) == (2, "updated", {"id": 1})
             # Publish while the client still has replay to consume.
@@ -265,6 +279,35 @@ async def test_kernel_stream_live_events_reconnect_and_owner_isolation(project):
             await start(reconnect)
             assert await frame(reconnect) == (4, "created", {"id": 2})
             assert await chunk(reconnect) == ": keepalive\n\n"
+
+
+@pytest.mark.asyncio
+async def test_stale_sse_cursor_replays_fresh_events_after_broker_restart(project):
+    app = boot(project)
+
+    @app.get("/events")
+    async def stream(request: Request):
+        return sse_response(request, "events", heartbeat_seconds=0.02)
+
+    request = Request({"type": "http", "app": app})
+    publish_event(request, "events", "created", {"old": True})
+    publish_event(request, "events", "updated", {"old": True})
+    async with open_stream(app, "/events", {"Last-Event-ID": "1"}) as messages:
+        await start(messages)
+        stale_cursor, name, data = await wire_frame(messages)
+        assert (name, data) == ("updated", {"old": True})
+
+    app.state._parbaked_realtime = RealtimeBroker()
+    fresh = publish_event(request, "events", "created", {"fresh": True})
+    assert fresh.id == 1
+    async with open_stream(app, "/events", {"Last-Event-ID": stale_cursor}) as messages:
+        await start(messages)
+        new_cursor, name, data = await wire_frame(messages)
+        assert new_cursor == f"{app.state._parbaked_realtime.boot_nonce}:1"
+        assert (name, data) == ("created", {"fresh": True})
+    async with open_stream(app, "/events", {"Last-Event-ID": "invalid:2"}) as messages:
+        await start(messages)
+        assert await chunk(messages) == ": keepalive\n\n"
 
 
 @pytest.mark.asyncio
@@ -490,7 +533,7 @@ async def test_registered_mcp_tool_requires_a_boolean_stream_flag(project):
             True,
         ),
         ('router = APIRouter()\n@router.post("/notes/_stream")', False),
-        ('router = APIRouter()\n@router.get("/notes/_stream/")', False),
+        ('router = APIRouter()\n@router.get("/notes/_stream/")', True),
     ],
 )
 def test_generated_stream_does_not_collide_with_existing_get(project, route_source, blocked):
@@ -508,6 +551,37 @@ def test_generated_stream_does_not_collide_with_existing_get(project, route_sour
     if blocked:
         assert "GET /api/notes/_stream is already registered" in result["error"]
         assert "index.py" in result["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("methods", "blocked"),
+    [
+        (', methods=["GET"]', True),
+        ("", True),
+        (', methods=["get", "POST"]', True),
+        (', methods=["POST"]', False),
+    ],
+)
+async def test_generated_stream_checks_imperative_route_registrations(project, methods, blocked):
+    (project / "routes" / "index.py").write_text(
+        "from fastapi import APIRouter\n"
+        "router = APIRouter()\n"
+        'def existing(): return {"existing": True}\n'
+        f'router.add_api_route("/notes/_stream", existing{methods})\n'
+    )
+
+    result = tool_add_route("/notes", stream=True)
+
+    assert result["ok"] is not blocked
+    assert (project / "routes" / "notes.py").exists() is not blocked
+    if blocked:
+        assert "GET /notes/_stream is already registered" in result["error"]
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=boot(project)), base_url="http://testserver"
+        ) as client:
+            response = await client.get("/notes/_stream")
+            assert response.json() == {"existing": True}
 
 
 @pytest.mark.asyncio
@@ -619,8 +693,9 @@ def test_eject_carries_runnable_realtime_without_parbaked(project):
         async def verify():
             request = Request({"type": "http", "app": app, "headers": [(b"last-event-id", b"0")]})
             publish_event(request, "/api/notes", "created", {"id": 1})
-            response = sse_response(request, "/api/notes")
-            expected = 'id: 1\\nevent: created\\ndata: {"id": 1}\\n\\n'
+            response = sse_response(request, "/api/notes", last_event_id=0)
+            nonce = app.state._parbaked_realtime.boot_nonce
+            expected = f"id: {nonce}:1\\nevent: created\\ndata: {{\\"id\\": 1}}\\n\\n"
             async with app.router.lifespan_context(app):
                 assert await anext(response.body_iterator) == expected
             try:

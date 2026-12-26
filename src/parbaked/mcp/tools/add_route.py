@@ -160,7 +160,40 @@ def _file_dir_collision_offender(path: str, routes_dir: Path) -> str | None:
     return None
 
 
+def _registered_get_path(node: ast.expr) -> str | None:
+    if not isinstance(node, ast.Call):
+        return None
+    func = node.func
+    if not (
+        isinstance(func, ast.Attribute)
+        and isinstance(func.value, ast.Name)
+        and func.value.id == "router"
+        and func.attr in {"get", "api_route", "add_api_route"}
+    ):
+        return None
+    keywords = {kw.arg: kw.value for kw in node.keywords}
+    methods = keywords.get("methods")
+    if (
+        func.attr != "get"
+        and methods is not None
+        and not (isinstance(methods, ast.Constant) and methods.value is None)
+        and not (
+            isinstance(methods, (ast.List, ast.Tuple, ast.Set))
+            and any(
+                isinstance(item, ast.Constant)
+                and isinstance(item.value, str)
+                and item.value.upper() == "GET"
+                for item in methods.elts
+            )
+        )
+    ):
+        return None
+    path = node.args[0] if node.args else keywords.get("path")
+    return path.value if isinstance(path, ast.Constant) and isinstance(path.value, str) else None
+
+
 def _stream_collision(routes_dir: Path, stream_at: str) -> Path | None:
+    stream_at = stream_at.rstrip("/")
     for source in sorted(routes_dir.rglob("*.py")):
         if source.name.startswith("_"):
             continue
@@ -185,40 +218,15 @@ def _stream_collision(routes_dir: Path, stream_at: str) -> Path | None:
                     ):
                         router_prefix = argument.value.value
         for statement in tree.body:
-            if not isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                calls = statement.decorator_list
+            elif isinstance(statement, ast.Expr):
+                calls = [statement.value]
+            else:
                 continue
-            for decorator in statement.decorator_list:
-                if not isinstance(decorator, ast.Call):
-                    continue
-                func = decorator.func
-                if not (
-                    isinstance(func, ast.Attribute)
-                    and isinstance(func.value, ast.Name)
-                    and func.value.id == "router"
-                ):
-                    continue
-                keywords = {kw.arg: kw.value for kw in decorator.keywords}
-                methods = keywords.get("methods")
-                if func.attr != "get" and not (
-                    func.attr == "api_route"
-                    and (
-                        methods is None
-                        or isinstance(methods, (ast.List, ast.Tuple, ast.Set))
-                        and any(
-                            isinstance(item, ast.Constant)
-                            and isinstance(item.value, str)
-                            and item.value.upper() == "GET"
-                            for item in methods.elts
-                        )
-                    )
-                ):
-                    continue
-                path = decorator.args[0] if decorator.args else keywords.get("path")
-                if (
-                    isinstance(path, ast.Constant)
-                    and isinstance(path.value, str)
-                    and prefix + router_prefix + path.value == stream_at
-                ):
+            for call in calls:
+                path = _registered_get_path(call)
+                if path is not None and (prefix + router_prefix + path).rstrip("/") == stream_at:
                     return source.relative_to(routes_dir)
     return None
 

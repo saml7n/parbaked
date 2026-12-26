@@ -401,7 +401,8 @@ for (const type of ["created", "updated", "deleted"]) {
 `EventSource` reconnects automatically and supplies `Last-Event-ID` when
 it has received an event. The server replays newer retained events visible
 to that subscriber; without a cursor it streams only new events. Clients
-using `fetch` must reconnect and send the cursor themselves. Replay and
+using `fetch` must resend the opaque cursor unchanged. A cursor from an
+earlier process replays all events still retained by the new broker. Replay and
 live queues are bounded and in memory: a slow client can miss events,
 and a restart clears all history. Re-fetch current state with REST when
 you need to recover from a gap. The broker is per app and process, not

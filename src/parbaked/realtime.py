@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import re
+import secrets
 from collections import deque
 from collections.abc import AsyncIterator
 from contextlib import suppress
@@ -38,8 +40,9 @@ def _json_data(data: Any) -> str:
     return json.dumps(dump(mode="json", by_alias=True) if callable(dump) else data, default=str)
 
 
-def format_sse_event(ev: RealtimeEvent) -> str:
-    return f"id: {ev.id}\nevent: {ev.event}\ndata: {_json_data(ev.data)}\n\n"
+def format_sse_event(ev: RealtimeEvent, *, boot_nonce: str | None = None) -> str:
+    cursor = str(ev.id) if boot_nonce is None else f"{boot_nonce}:{ev.id}"
+    return f"id: {cursor}\nevent: {ev.event}\ndata: {_json_data(ev.data)}\n\n"
 
 
 @dataclass(eq=False)
@@ -70,6 +73,7 @@ class RealtimeBroker:
             raise ValueError("history_size must be non-negative and max_queue_size positive")
         self._history_size = history_size
         self._max_queue_size = max_queue_size
+        self.boot_nonce = secrets.token_hex(8)
         self._channels: dict[str, _Channel] = {}
         self._lock = Lock()
 
@@ -220,6 +224,19 @@ class _SSEResponse(StreamingResponse):
             await self.body_iterator.aclose()
 
 
+def _parse_last_event_id(cursor: str | int | None, boot_nonce: str) -> int | None:
+    if cursor is None:
+        return None
+    if isinstance(cursor, str) and (match := re.fullmatch(r"([0-9a-f]{16}):([0-9]+)", cursor)):
+        nonce, cursor = match.groups()
+        if nonce != boot_nonce:
+            return 0
+    try:
+        return int(cursor)
+    except ValueError:
+        return None
+
+
 def sse_response(
     request: Request,
     channel: str,
@@ -232,11 +249,8 @@ def sse_response(
     if heartbeat_seconds <= 0:
         raise ValueError("heartbeat_seconds must be positive")
     cursor = last_event_id if last_event_id is not None else request.headers.get("last-event-id")
-    try:
-        after = int(cursor) if cursor is not None else None
-    except ValueError:
-        after = None
     broker = get_realtime_broker(request)
+    after = _parse_last_event_id(cursor, broker.boot_nonce)
     resolve_user = getattr(request.app.state, "_parbaked_realtime_user", None)
     revalidate = (
         owner_id is not None
@@ -259,7 +273,7 @@ def sse_response(
             for ev in replay:
                 if not await owner_is_authorized() or subscriber.closed:
                     return
-                yield format_sse_event(ev)
+                yield format_sse_event(ev, boot_nonce=broker.boot_nonce)
             while not subscriber.closed:
                 try:
                     ev = await asyncio.wait_for(subscriber.queue.get(), heartbeat_seconds)
@@ -270,7 +284,7 @@ def sse_response(
                 else:
                     if ev is _CLOSE or not await owner_is_authorized() or subscriber.closed:
                         break
-                    yield format_sse_event(ev)
+                    yield format_sse_event(ev, boot_nonce=broker.boot_nonce)
         finally:
             broker._unsubscribe(channel, subscriber)
 
