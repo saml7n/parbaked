@@ -568,7 +568,6 @@ for retries, scheduling, and idempotency.</p>
 
 _JOB_ROW_ACTIONS = {
     "pending": ("cancel", "purge"),
-    "running": ("cancel",),
     "done": ("purge",),
     "failed": ("retry", "purge"),
     "cancelled": ("purge",),

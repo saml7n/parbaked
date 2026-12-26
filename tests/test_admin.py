@@ -628,7 +628,7 @@ def test_jobs_dashboard_empty_filter_is_not_onboarding_when_jobs_exist(setup, mo
     [
         ("pending", False, None, ["cancel", "purge"]),
         ("pending", True, None, ["cancel", "purge"]),
-        ("running", False, None, ["cancel"]),
+        ("running", False, None, []),
         ("failed", False, None, ["retry", "purge"]),
         ("done", False, None, ["purge"]),
         ("cancelled", False, None, ["purge"]),
