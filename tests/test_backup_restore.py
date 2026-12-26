@@ -651,8 +651,8 @@ def test_restore_uses_validated_snapshot(tmp_path: Path, monkeypatch: pytest.Mon
     _set_version(newer, LATEST_VERSION + 1)
     real_create = backup_mod.create_backup
 
-    def swap_after_snapshot(src: Path, dst: Path):
-        info = real_create(src, dst)
+    def swap_after_snapshot(src: Path, dst: Path, **kw):
+        info = real_create(src, dst, **kw)
         if src == backup:
             os.replace(newer, backup)  # attacker swaps the file after the copy
         return info
@@ -1213,3 +1213,62 @@ def test_retention_waits_for_manual_reservation(tmp_path: Path) -> None:
     old.write_bytes(b"manual")
     assert apply_retention(bk, daily=1, weekly=0) == []
     assert old.exists()
+
+
+def test_create_app_refuses_to_boot_while_lock_held(tmp_path: Path) -> None:
+    from parbaked.runtime import create_app
+
+    db = _make_db(tmp_path / "app.db", "live")
+    (tmp_path / "parbaked.toml").write_text(f'database_url = "sqlite:///{db.as_posix()}"\n')
+    (tmp_path / "routes").mkdir()
+    holder = ServerLock(db)  # e.g. a running `parbaked restore`
+    assert holder.acquire()
+    try:
+        with pytest.raises(RuntimeError, match="database is locked"):
+            create_app(config_path=tmp_path / "parbaked.toml")
+    finally:
+        holder.release()
+    assert _marker(db) == "live"
+
+
+def test_restore_of_wal_backup_leaves_no_sidecars(tmp_path: Path) -> None:
+    db = _make_db(tmp_path / "app.db", "live")
+    bk = tmp_path / "bk"
+    bk.mkdir()
+    wal = _make_db(bk / "wal-backup.db", "from-wal")
+    with sqlite3.connect(wal) as conn:
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    for s in ("-wal", "-shm"):
+        wal.with_name(wal.name + s).unlink(missing_ok=True)
+    before = sorted(p.name for p in bk.iterdir())
+    restore_backup(wal, db, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path / "pre")
+    assert _marker(db) == "from-wal"
+    assert sorted(p.name for p in bk.iterdir()) == before
+    assert not [p for p in tmp_path.iterdir() if ".incoming-" in p.name]
+    assert [b.name for b in list_backups(bk)] == ["wal-backup.db"]
+
+
+def test_created_backups_are_rollback_mode(tmp_path: Path) -> None:
+    db = _make_db(tmp_path / "app.db")
+    with sqlite3.connect(db) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+    out = create_backup(db, tmp_path / "out.db").path
+    with open(out, "rb") as fh:
+        header = fh.read(20)
+    assert header[18:20] == b"\x01\x01"  # legacy (rollback) read/write versions
+
+
+def test_restore_keeps_admin_session_revocations(tmp_path: Path) -> None:
+    db = _make_db(tmp_path / "app.db", "live")
+    old = create_backup(db, tmp_path / "old.db").path
+    future = time.time() + 3600
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO _parbaked_admin_revocations (jti, exp) VALUES (?, ?), (?, ?)",
+            ("logged-out", future, "expired", time.time() - 10),
+        )
+    restore_backup(old, db, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path / "pre")
+    assert _marker(db) == "live"  # old snapshot was taken from the same marker
+    with sqlite3.connect(db) as conn:
+        rows = dict(conn.execute("SELECT jti, exp FROM _parbaked_admin_revocations"))
+    assert rows == {"logged-out": future}

@@ -35,6 +35,7 @@ import inspect
 import logging
 import re
 import sys
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -768,6 +769,32 @@ def create_app(
     )
 
 
+# Server locks held by apps in this process, shared by apps on the same DB
+# (tests, restarts in one process): lock path -> [lock, holder count].
+_APP_LOCKS: dict[Path, list[Any]] = {}
+_APP_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_held_message(path: Path) -> str:
+    return (
+        f"The database is locked ({path}): another parbaked server or a "
+        "`parbaked restore` is using it. Stop it, or wait for the restore to finish."
+    )
+
+
+def _refuse_boot_while_locked(config: ParbakedConfig) -> None:
+    """Fail closed before migrations touch a database a restore or another
+    server holds (#704)."""
+    from parbaked import backup as _backup
+
+    try:
+        db_path = _backup.sqlite_db_path(config.database_url)
+    except _backup.BackupError:
+        return
+    if _backup.lock_path(db_path) not in _APP_LOCKS and _backup.server_running(db_path):
+        raise RuntimeError(_lock_held_message(_backup.lock_path(db_path)))
+
+
 def _start_backup_services(
     app: FastAPI, config: ParbakedConfig, database: str | None, project_root: Path
 ) -> None:
@@ -791,11 +818,23 @@ def _start_backup_services(
     backups_path = _backup.backup_dir(config, project_root)
     app.state.parbaked_backup_dir = backups_path
     app.state.parbaked_db_path = db_path
-    lock = _backup.ServerLock(db_path)
-    if lock.acquire():
-        app.state.parbaked_server_lock = lock
-    else:
-        logger.warning("Could not acquire server lock %s; restore guard inactive.", lock.path)
+    key = _backup.lock_path(db_path)
+    with _APP_LOCKS_GUARD:
+        entry = _APP_LOCKS.get(key)
+        if entry is None:
+            lock = _backup.ServerLock(db_path)
+            if lock.acquire():
+                entry = _APP_LOCKS[key] = [lock, 0]
+            elif lock.unavailable:
+                logger.warning(
+                    "Could not create server lock %s; restore guard inactive.", lock.path
+                )
+            else:
+                raise RuntimeError(_lock_held_message(lock.path))
+        if entry is not None:
+            entry[1] += 1
+            app.state.parbaked_server_lock = entry[0]
+    held = entry is not None
 
     scheduler = None
     if config.backups.enabled:
@@ -811,9 +850,20 @@ def _start_backup_services(
 
     @app.on_event("shutdown")
     def _stop_backup_services() -> None:
+        nonlocal held
         if scheduler is not None:
             scheduler.stop()
-        lock.release()
+        if not held:
+            return
+        held = False
+        with _APP_LOCKS_GUARD:
+            entry = _APP_LOCKS.get(key)
+            if entry is None:
+                return
+            entry[1] -= 1
+            if entry[1] <= 0:
+                del _APP_LOCKS[key]
+                entry[0].release()
 
 
 def _create_app_inner(
@@ -961,6 +1011,7 @@ def _create_app_inner(
     merged_kwargs.setdefault("project_root", project_root)
     try:
         spa_root = _resolve_frontend_root(config, project_root=project_root)
+        _refuse_boot_while_locked(config)
         pb = Parbaked(app, config=config, banner=False, _spa_root=spa_root, **merged_kwargs)
     except _NoSuchModuleError_pb as exc:
         from parbaked.cli._db import _format_no_such_module

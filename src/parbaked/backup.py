@@ -83,15 +83,22 @@ def scheduled_backup_name(day: date) -> str:
     return f"parbaked-{day.isoformat()}.db"
 
 
-def _connect_ro(path: Path) -> sqlite3.Connection:
-    return sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+def _connect_ro(path: Path, *, immutable: bool = False) -> sqlite3.Connection:
+    """Read-only connection. ``immutable`` (only for files nothing writes,
+    and only when no ``-wal`` exists) stops SQLite creating ``-wal``/``-shm``."""
+    flags = "mode=ro"
+    if immutable and not path.with_name(path.name + "-wal").exists():
+        flags += "&immutable=1"
+    return sqlite3.connect(f"{path.resolve().as_uri()}?{flags}", uri=True)
 
 
-def create_backup(db_path: Path, out_path: Path) -> BackupInfo:
+def create_backup(db_path: Path, out_path: Path, *, quiescent: bool = False) -> BackupInfo:
     """Write a consistent copy of ``db_path`` to ``out_path``.
 
     Writes to a temporary sibling first and renames, so a crash never
-    leaves a truncated file under the final name.
+    leaves a truncated file under the final name. The copy is always in
+    rollback-journal mode, so reading it never creates sidecar files.
+    ``quiescent`` marks a source nothing is writing (a backup file).
     """
     if not db_path.is_file():
         raise BackupError(f"Database file not found: {db_path}")
@@ -107,11 +114,12 @@ def create_backup(db_path: Path, out_path: Path) -> BackupInfo:
         tmp.unlink()
     os.close(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
     try:
-        src = _connect_ro(db_path)
+        src = _connect_ro(db_path, immutable=quiescent)
         try:
             dst = sqlite3.connect(tmp)
             try:
                 src.backup(dst)
+                dst.execute("PRAGMA journal_mode=DELETE")
             finally:
                 dst.close()
         finally:
@@ -366,7 +374,7 @@ def backup_schema_version(path: Path) -> int:
     if header != b"SQLite format 3\x00":
         raise BackupError(f"{path} is not a SQLite database.")
     try:
-        conn = _connect_ro(path)
+        conn = _connect_ro(path, immutable=True)
         try:
             check = conn.execute("PRAGMA quick_check").fetchone()
             if not check or check[0] != "ok":
@@ -592,7 +600,7 @@ def restore_backup(
     target.parent.mkdir(parents=True, exist_ok=True)
     snapshot = target.parent / f".{target.name}.incoming-{os.getpid()}"
     try:
-        create_backup(backup_path, snapshot)
+        create_backup(backup_path, snapshot, quiescent=True)
         result = _restore_snapshot(
             snapshot,
             backup_path,
@@ -625,6 +633,8 @@ def _restore_snapshot(
             f"Backup is at schema version {version} but this parbaked install only "
             f"knows up to version {latest_version}. Upgrade parbaked before restoring."
         )
+    if db_path.exists():
+        _carry_revocations(db_path, snapshot)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     if not db_path.exists():
         # Nothing to preserve but orphaned WAL/journal files, which SQLite
@@ -676,6 +686,36 @@ def _restore_snapshot(
     except sqlite3.Error as exc:
         raise BackupError(f"SQLite restore failed: {exc}") from exc
     return _restore_result(backup_path, db_path, version, pre_restore)
+
+
+def _carry_revocations(live: Path, snapshot: Path) -> None:
+    """Copy unexpired admin-session revocations from the live DB into the
+    snapshot, so restoring an older backup can't revive a logged-out session."""
+    try:
+        with contextlib.closing(_connect_ro(live)) as conn:
+            rows = conn.execute(
+                "SELECT jti, exp FROM _parbaked_admin_revocations WHERE exp > ?", (time.time(),)
+            ).fetchall()
+    except sqlite3.Error as exc:
+        logger.warning("Could not read admin-session revocations from %s: %s", live, exc)
+        return
+    if not rows:
+        return
+    try:
+        with contextlib.closing(sqlite3.connect(snapshot)) as conn, conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS _parbaked_admin_revocations ("
+                "jti VARCHAR(64) PRIMARY KEY, exp FLOAT NOT NULL)"
+            )
+            conn.executemany(
+                "INSERT INTO _parbaked_admin_revocations (jti, exp) VALUES (?, ?) "
+                "ON CONFLICT(jti) DO UPDATE SET exp = max(exp, excluded.exp)",
+                rows,
+            )
+    except sqlite3.Error as exc:
+        raise BackupError(
+            f"Could not carry admin-session revocations into the restore: {exc}"
+        ) from exc
 
 
 def _restore_result(
