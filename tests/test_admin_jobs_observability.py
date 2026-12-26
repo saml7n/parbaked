@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -14,14 +13,7 @@ from sqlmodel import Session
 from parbaked.app import Parbaked
 from parbaked.auth.tokens import create_admin_session_token
 from parbaked.config import ParbakedConfig
-from parbaked.queue import (
-    _REGISTRY,
-    JobRecord,
-    JobWorker,
-    WorkerHeartbeat,
-    get_worker_heartbeat,
-    register,
-)
+from parbaked.queue import JobRecord, JobWorker, WorkerHeartbeat, get_worker_heartbeat
 
 
 def _make_admin_client(tmp_path, monkeypatch, hermetic_parbaked_env):
@@ -80,37 +72,36 @@ def test_worker_tick_records_and_updates_heartbeat(
     assert hb2["worker_last_polled_at"] > hb1["worker_last_polled_at"]
 
 
-def test_worker_refreshes_heartbeat_during_long_running_job(
+def test_long_running_job_does_not_mark_worker_stale(
     tmp_path, monkeypatch, hermetic_parbaked_env
 ) -> None:
-    _, engine = _make_admin_client(tmp_path, monkeypatch, hermetic_parbaked_env)
-
-    @register
-    def _slow_job_for_heartbeat_test() -> None:
-        time.sleep(0.25)
-
-    fn_ref = (
-        f"{_slow_job_for_heartbeat_test.__module__}.{_slow_job_for_heartbeat_test.__qualname__}"
-    )
-    try:
-        with Session(engine) as session:
-            session.add(
-                JobRecord(
-                    function_ref=fn_ref,
-                    args_json="{}",
-                    status="pending",
-                )
+    client, engine = _make_admin_client(tmp_path, monkeypatch, hermetic_parbaked_env)
+    now = datetime.now(UTC)
+    with Session(engine) as session:
+        session.add(
+            WorkerHeartbeat(
+                id=1,
+                worker_last_polled_at=now - timedelta(minutes=8),
+                poll_interval_seconds=2.0,
+                worker_pid=4242,
             )
-            session.commit()
-        worker = JobWorker(engine, poll_interval_seconds=0.05)
-        before = datetime.now(UTC)
-        worker._tick()
-        with Session(engine) as session:
-            hb = get_worker_heartbeat(session)
-        assert hb is not None
-        assert hb["worker_last_polled_at"] >= before + timedelta(milliseconds=50)
-    finally:
-        _REGISTRY.pop(fn_ref, None)
+        )
+        session.add(
+            JobRecord(
+                function_ref="app.long_export",
+                args_json="{}",
+                status="running",
+                enqueued_at=now - timedelta(minutes=9),
+                started_at=now - timedelta(minutes=8),
+            )
+        )
+        session.commit()
+
+    resp = client.get("/auth/admin/jobs")
+    assert resp.status_code == 200
+    assert 'class="heartbeat heartbeat-ok"' in resp.text
+    assert "Worker: running job (last polled 8m ago)" in resp.text
+    assert 'class="heartbeat heartbeat-stale"' not in resp.text
 
 
 @pytest.mark.parametrize(

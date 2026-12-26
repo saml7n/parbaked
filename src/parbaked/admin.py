@@ -649,7 +649,7 @@ def _jobs_url(
     return f"{base_href}?{urlencode(params)}" if params else base_href
 
 
-def _render_heartbeat_badge(session: Session, now: datetime) -> str:
+def _render_heartbeat_badge(session: Session, now: datetime, *, running_count: int = 0) -> str:
     from parbaked.queue import get_worker_heartbeat
 
     hb = get_worker_heartbeat(session)
@@ -661,6 +661,9 @@ def _render_heartbeat_badge(session: Session, now: datetime) -> str:
     if age_seconds < 30:
         cls = "heartbeat heartbeat-ok"
         label = f"● Worker: last polled {age_label} ago"
+    elif running_count > 0:
+        cls = "heartbeat heartbeat-ok"
+        label = f"● Worker: running job (last polled {age_label} ago)"
     elif age_seconds < 300:
         cls = "heartbeat heartbeat-warn"
         label = f"● Worker: last polled {age_label} ago"
@@ -738,7 +741,7 @@ def _render_health_strip(
             parts.append(f"<span>oldest pending: {escape(age_label)} ago</span>")
 
     sep = ' <span class="sep">·</span> '
-    heartbeat_html = _render_heartbeat_badge(session, now)
+    heartbeat_html = _render_heartbeat_badge(session, now, running_count=running_count)
     return f'<div class="health-strip">{heartbeat_html}{sep}{sep.join(parts)}</div>'
 
 
