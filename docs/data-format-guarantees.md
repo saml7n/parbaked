@@ -167,7 +167,7 @@ The format is stable across versions — only the value (`version`) changes as p
 - A `MANIFEST.md` listing what's inside and pointing back at this page. The first line is the sentinel `# parbaked-export (v1)` — see "Output-directory contract" below for why the shape is pinned.
 - The generated `Dockerfile` and `fly.toml` (so you can take ownership and stop regenerating).
 - A `.env.example` listing every `PARBAKED_*` knob the running app respected (secrets shown by name only).
-- **Your consumer code** — `hooks.py`, `models.py`, `pyproject.toml`, `routes/`, `models/`, `web/` (whichever you scaffolded). Whitelist-driven; see "Consumer-code copy (#812)" below for the explicit exclusion list.
+- **Your consumer code** — `hooks.py`, `models.py`, `parbaked.toml`, `pyproject.toml`, `uv.lock`, `routes/`, `models/`, `web/` (whichever you scaffolded). Whitelist-driven; see "Consumer-code copy (#812)" below for the explicit exclusion list.
 
 See [#60](https://github.com/saml7n/parbaked/issues/60) for the eject command. The point of this page is that you can verify every byte in that archive against the formats above with off-the-shelf tools — no parbaked-specific decoder needed.
 
@@ -184,13 +184,15 @@ The sentinel shape (`# parbaked-export (v1)`) is part of the format contract. A 
 
 ### CSV NULL marker (#811)
 
-The eject CSVs use **`\N` (backslash + capital N) as the canonical NULL marker** — the PostgreSQL `COPY` convention. Every SQL NULL serialises to `\N`; every other value (including the genuine empty string `""`) serialises to itself. This applies uniformly to all nullable column types — datetime, integer, string, decimal, UUID — so the read side has one rule.
+The eject CSVs use **`\N` (backslash + capital N) as the canonical NULL marker** — the PostgreSQL `COPY` convention. Every SQL NULL is written as an unquoted `\N`; strings are always quoted, so the empty string `""` and a literal `"\N"` stay strings. This applies uniformly to all nullable column types — datetime, integer, string, decimal, UUID — so the read side has one rule.
 
 - **Loading into Postgres** with no parbaked tooling: `\copy users FROM 'users.csv' WITH (FORMAT csv, HEADER, NULL '\N')`. The marker is the COPY default; the syntax is verbatim from the [Postgres docs](https://www.postgresql.org/docs/current/sql-copy.html).
 - **Loading into SQLite**: run `python restore_sqlite.py restored.db` from the export directory to create a new database and validate its foreign keys. SQLite-source archives restore from the native row payload, not the spreadsheet-safe CSVs. When there is no native payload, the script falls back to CSV, binds `\N` as SQL NULL, and converts UUID columns and active references to them to SQLite's unhyphenated form. Text keys and references to them are left alone unless a non-NULL foreign-key chain connects those values to a UUID column. SQLite's `.import` inserts the marker as text.
-- **Loading via `csv.DictReader`** in Python: cells equal to `'\N'` are SQL NULL; convert to `None` before constructing your model. The shared decoder lives at `parbaked.eject._deserialize_cell` (paired with the writer's `_serialize_cell`).
+- **Loading via `csv.DictReader`** in Python: cells equal to `'\N'` are SQL NULL; convert to `None` before constructing your model. Python's `csv` module drops quoting, so it cannot tell a literal `\N` string from NULL; use `restore_sqlite.py` or Postgres `COPY` if your data contains one. The shared decoder lives at `parbaked.eject._deserialize_cell` (paired with the writer's `_serialize_cell`).
 
 This contract distinguishes "the value is SQL NULL" from "the value is the empty string" — both are valid states in nullable columns, and pre-#811 they collided in the CSV (both wrote as `""`). The marker is symmetric: the writer emits it, the documented decoder consumes it, every nullable type rides on the same one rule.
+
+Consumer JSON columns are written as their stored JSON text, enum columns as their stored labels, and binary columns as `\x`-prefixed hex (Postgres `bytea` input; `restore_sqlite.py` decodes it back to bytes).
 
 ### Consumer-code copy (#812)
 
@@ -198,7 +200,7 @@ The export carries your application source alongside the kernel runtime artifact
 
 **Copied** (when present at the project root):
 
-- Top-level files: `hooks.py`, `models.py`, `pyproject.toml`.
+- Top-level files: `hooks.py`, `models.py`, `parbaked.toml`, `pyproject.toml`, and `uv.lock` (not with `--standalone`, whose dependencies differ).
 - Top-level directories (recursive): `routes/`, `models/` (the package form of `models.py`), `web/`.
 
 **Never copied** (security):
@@ -213,7 +215,7 @@ The export carries your application source alongside the kernel runtime artifact
 
 Symlinks are NOT followed: a symlinked `hooks.py` pointing at `/etc/passwd` is skipped with a warning rather than traversed. The exclusion list applies at every level of every directory walk — a `.env` three levels deep inside `routes/` is excluded by the same rule as a top-level `.env`.
 
-Audit before redistributing: parbaked excludes the common-case secrets paths, but if you added secrets to `pyproject.toml` (a real API key in `[tool.myapp]`, for example) or to a route module the whitelist will still copy it. Treat `parbaked eject` output as no more sensitive than your repo's public files.
+Audit before redistributing: parbaked excludes the common-case secrets paths, but if you added secrets to `parbaked.toml`, `pyproject.toml` (a real API key in `[tool.myapp]`, for example) or to a route module the whitelist will still copy it. Treat `parbaked eject` output as no more sensitive than your repo's public files.
 
 ---
 

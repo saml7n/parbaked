@@ -12,6 +12,8 @@ __pycache__/
 *.server.lock
 *.restore.lock
 uploads/
+# `parbaked eject` output holds password hashes.
+parbaked-export/
 
 # Env
 .env
