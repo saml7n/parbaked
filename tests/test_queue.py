@@ -2348,16 +2348,24 @@ def test_create_app_skips_orphan_with_undecodable_policy(tmp_path, caplog) -> No
 
     db_url = f"sqlite:///{tmp_path / 'pb.db'}"
     engine = create_engine(db_url)
+    original_digits_limit = sys.get_int_max_str_digits()
+    digits_limit = sys.int_info.str_digits_check_threshold
+    payloads = [
+        b"\xff",
+        '{"max_attempts":' + "9" * (digits_limit + 1) + "}",
+        "[" * 10_000 + "0" + "]" * 10_000,
+    ]
     runtime._reset_for_tests()
     worker = None
     try:
+        sys.set_int_max_str_digits(digits_limit)
         apply_migrations(engine)
         with engine.begin() as conn:
             conn.exec_driver_sql(
                 "INSERT INTO _parbaked_jobs "
                 "(function_ref, args_json, enqueued_at, attempts, status, policy_json) "
-                "VALUES (?, '{}', '2026-05-01 00:00:00', 0, 'running', X'FF')",
-                (f"{noop.__module__}.{noop.__qualname__}",),
+                "VALUES (?, '{}', '2026-05-01 00:00:00', 0, 'running', ?)",
+                [(f"{noop.__module__}.{noop.__qualname__}", payload) for payload in payloads],
             )
 
         app = runtime.create_app(
@@ -2371,10 +2379,15 @@ def test_create_app_skips_orphan_with_undecodable_policy(tmp_path, caplog) -> No
         worker = app.state.parbaked_worker
         assert worker._thread.is_alive()
         with Session(engine) as session:
-            row = session.exec(select(JobRecord)).one()
-            assert (row.status, row.attempts, row.policy_json) == ("running", 0, b"\xff")
-        assert "skipping corrupt _parbaked_jobs row(s)" in caplog.text
+            rows = session.exec(select(JobRecord).order_by(JobRecord.id)).all()
+            assert [(row.status, row.attempts, row.policy_json) for row in rows] == [
+                ("running", 0, payload) for payload in payloads
+            ]
+        assert caplog.text.count("skipping corrupt _parbaked_jobs row(s)") == len(payloads)
+        for error in ("UnicodeDecodeError", "ValueError", "RecursionError"):
+            assert f"Underlying error: {error}:" in caplog.text
     finally:
+        sys.set_int_max_str_digits(original_digits_limit)
         if worker is not None:
             worker.stop()
         runtime._reset_for_tests()

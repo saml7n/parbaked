@@ -2001,7 +2001,7 @@ class JobWorker:
                     continue
                 try:
                     policy = JobPolicy.from_json(row.policy_json)
-                except UnicodeDecodeError as exc:
+                except (ValueError, RecursionError) as exc:
                     self._warn_corrupt_row(exc)
                     continue
                 record = (
