@@ -135,6 +135,7 @@ def test_standalone_eject_surfaces(project: Path, surface: str) -> None:
     manifest = (out / "MANIFEST.md").read_text()
     assert all(name in manifest for name in ("main.py", "requirements.txt", "uvicorn main:app"))
     assert "de-parbaked project metadata" in manifest
+    assert "parbaked.runtime:create_app" not in manifest
 
 
 @pytest.mark.parametrize("value", [None, "true", 1])
