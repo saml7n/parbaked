@@ -226,3 +226,17 @@ def test_postgres_schema_skips_enum_types_with_create_type_disabled(tmp_path):
     assert "CREATE TABLE parcel" in schema
     assert "CREATE TYPE carrier" not in schema
     assert "CREATE TYPE userstatus" in schema
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+def test_re_eject_removes_a_stale_lock(tmp_path, standalone):
+    _project(tmp_path)
+    config = _boot(tmp_path)
+    out = eject(tmp_path / "out", config=config)
+    assert (out / "uv.lock").is_file()
+
+    if not standalone:
+        (tmp_path / "uv.lock").unlink()
+    eject(out, config=config, force=True, standalone=standalone)
+
+    assert not (out / "uv.lock").exists()

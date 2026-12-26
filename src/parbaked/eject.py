@@ -1176,6 +1176,7 @@ def _prepare_runtime_image(
     output_dir: Path,
     copied: list[str],
     *,
+    standalone: bool = False,
     warnings_out: list[str] | None = None,
 ) -> None:
     """Make ``docker build`` work in a kernel-runtime export without baking in its data."""
@@ -1183,11 +1184,16 @@ def _prepare_runtime_image(
         if (output_dir / name).is_symlink():
             raise EjectError(f"Refusing to overwrite symlink {output_dir / name}")
     lock = project_root / "uv.lock"
-    if lock.is_file() and not lock.is_symlink():
+    has_lock = not standalone and lock.is_file() and not lock.is_symlink()
+    if has_lock:
         shutil.copy2(lock, output_dir / "uv.lock")
         copied.append("uv.lock")
         copied.sort()
-    elif (project_root / "pyproject.toml").is_file():
+    else:
+        (output_dir / "uv.lock").unlink(missing_ok=True)
+    if standalone:
+        return
+    if not has_lock and (project_root / "pyproject.toml").is_file():
         dockerfile = output_dir / "Dockerfile"
         dockerfile.write_text(
             dockerfile.read_text().replace(
@@ -2224,10 +2230,13 @@ def eject(
             consumer_code_files,
             project_root=project_root,
         )
-    else:
-        _prepare_runtime_image(
-            project_root, output_dir, consumer_code_files, warnings_out=warnings_out
-        )
+    _prepare_runtime_image(
+        project_root,
+        output_dir,
+        consumer_code_files,
+        standalone=standalone,
+        warnings_out=warnings_out,
+    )
 
     # Manifest pointing at the public Data Format Guarantees doc.
     # ``live_dialect`` lets the manifest tell the operator which of the
