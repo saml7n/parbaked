@@ -787,6 +787,55 @@ def test_worker_stop_before_launch_preserves_retry_budget(
 
 
 @pytest.mark.usefixtures("hermetic_parbaked_env")
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires fork")
+def test_worker_stop_during_child_setup_preserves_retry_budget(
+    patched_active_file, file_engine, monkeypatch, tmp_path
+) -> None:
+    from parbaked import app as app_module
+
+    setup_started = tmp_path / "setup_started"
+    job_ran = tmp_path / "job_ran"
+
+    @pq.register(timeout=30, max_attempts=1)
+    def run() -> None:
+        job_ran.touch()
+
+    install_fk_pragma = app_module._install_sqlite_fk_pragma
+
+    def block_child_setup(engine) -> None:
+        install_fk_pragma(engine)
+        setup_started.touch()
+        time.sleep(30)
+
+    job = pq.enqueue(run)
+    worker = JobWorker(file_engine, poll_interval_seconds=0.01)
+    with monkeypatch.context() as patch:
+        patch.setattr(app_module, "_install_sqlite_fk_pragma", block_child_setup)
+        worker.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not setup_started.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert setup_started.exists()
+        finally:
+            worker.stop(timeout=5)
+
+    assert worker._thread is None
+    assert not job_ran.exists()
+    with Session(file_engine) as session:
+        row = session.get(JobRecord, job.id)
+        assert (row.status, row.attempts, row.started_at) == ("pending", 0, None)
+
+    restarted = JobWorker(file_engine)
+    restarted._recover_orphan_running()
+    assert restarted._tick()
+    assert job_ran.exists()
+    with Session(file_engine) as session:
+        row = session.get(JobRecord, job.id)
+        assert (row.status, row.attempts) == ("done", 0)
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
 def test_worker_stop_kills_active_child_and_leaves_job_recoverable(
     patched_active_file, file_engine, tmp_path
 ) -> None:

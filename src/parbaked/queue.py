@@ -152,6 +152,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from ctypes import c_ubyte
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from multiprocessing.connection import Connection, wait
@@ -1094,11 +1095,10 @@ class _JobProcessError(Exception):
 
 
 class _JobInterruptedError(Exception):
-    """Leave an interrupted job for startup recovery."""
+    """Report whether a shutdown-interrupted job may have run."""
 
-
-class _JobNotStartedError(_JobInterruptedError):
-    """Shutdown prevented the job from launching."""
+    def __init__(self, function_started: c_ubyte | None = None) -> None:
+        self.function_started = function_started
 
 
 def _run_job_process(
@@ -1108,6 +1108,7 @@ def _run_job_process(
     database_url: str | None,
     deadline: float,
     job_services: bytes | None = None,
+    function_started: c_ubyte | None = None,
 ) -> None:
     from parbaked.app import _install_sqlite_fk_pragma
     from parbaked.runtime import _cli_active_scope
@@ -1121,18 +1122,23 @@ def _run_job_process(
             parent.join(remaining)
         os._exit(1)
 
+    def invoke() -> None:
+        if function_started is not None:
+            function_started.value = 1
+        fn(**kwargs)
+
     threading.Thread(target=watch_parent, daemon=True).start()
     with sender:
         engine = None
         try:
             if database_url is None:
-                fn(**kwargs)
+                invoke()
             else:
                 engine = create_engine(database_url)
                 _install_sqlite_fk_pragma(engine)
                 services = pickle.loads(job_services) if job_services is not None else None
                 with _cli_active_scope(engine, replace_engine=True, job_services=services):
-                    fn(**kwargs)
+                    invoke()
         except BaseException as exc:  # noqa: BLE001 — report consumer failures to the worker
             # Keep the payload within pipe capacity while the parent joins.
             sender.send_bytes(b"!" + repr(exc)[:500].encode("utf-8", errors="replace"))
@@ -2039,9 +2045,10 @@ class JobWorker:
 
         ``timeout`` bounds the join so a worker stuck inside a
         consumer's function body can't hang FastAPI's shutdown
-        forever. An interrupted child that's already launched leaves
-        its row for startup recovery. An inline or fallback thread
-        cannot be killed.
+        forever. Shutdown releases a claim if the job function has
+        not started. An interrupted child that may have run leaves its
+        row for startup recovery. An inline or fallback thread cannot
+        be killed.
 
         Safe to call repeatedly: if the thread already exited the
         second call is a no-op.
@@ -2525,12 +2532,11 @@ class JobWorker:
                 self._run_with_timeout(fn, kwargs, policy.timeout, function_ref, recurring_key)
             else:
                 if self._stop_event.is_set():
-                    raise _JobNotStartedError
+                    raise _JobInterruptedError
                 fn(**kwargs)
-        except _JobNotStartedError:
-            self._release_claim(job_id, previous_started_at, recurring_key)
-            return
-        except _JobInterruptedError:
+        except _JobInterruptedError as exc:
+            if exc.function_started is None or not exc.function_started.value:
+                self._release_claim(job_id, previous_started_at, recurring_key)
             return
         except Exception as exc:  # noqa: BLE001 — consumer code, must not crash worker
             self._record_failure(job_id, exc, policy)
@@ -2586,18 +2592,19 @@ class JobWorker:
 
         ctx = multiprocessing.get_context(method)
         receiver, sender = ctx.Pipe(duplex=False)
+        function_started = ctx.RawValue(c_ubyte)
         database_url = url.render_as_string(hide_password=False)
         with receiver, sender:
             deadline = time.monotonic() + timeout
             proc = ctx.Process(
                 target=_run_job_process,
-                args=(fn, kwargs, sender, database_url, deadline, job_services),
+                args=(fn, kwargs, sender, database_url, deadline, job_services, function_started),
                 daemon=True,
             )
             try:
                 with self._process_lock:
                     if self._stop_event.is_set():
-                        raise _JobNotStartedError
+                        raise _JobInterruptedError
                     proc.start()
                     self._active_process = proc
                 sender.close()
@@ -2606,13 +2613,13 @@ class JobWorker:
                     if wait([proc.sentinel], timeout=min(0.05, remaining)):
                         break
                     if self._stop_event.is_set():
-                        raise _JobInterruptedError
+                        raise _JobInterruptedError(function_started)
                     if not remaining:
                         raise _JobTimeoutError(function_ref, timeout)
                 proc.join()
                 if proc.exitcode != 0:
                     if self._stop_event.is_set():
-                        raise _JobInterruptedError
+                        raise _JobInterruptedError(function_started)
                     if time.monotonic() >= deadline:
                         raise _JobTimeoutError(function_ref, timeout)
                     raise _JobProcessError(f"Job process exited with status {proc.exitcode}")
@@ -2656,7 +2663,7 @@ class JobWorker:
         )
         with self._process_lock:
             if self._stop_event.is_set():
-                raise _JobNotStartedError
+                raise _JobInterruptedError
             thread.start()
         thread.join(timeout)
         if thread.is_alive():
