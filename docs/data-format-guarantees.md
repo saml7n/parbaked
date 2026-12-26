@@ -167,7 +167,7 @@ The format is stable across versions — only the value (`version`) changes as p
 - A `MANIFEST.md` listing what's inside and pointing back at this page. The first line is the sentinel `# parbaked-export (v1)` — see "Output-directory contract" below for why the shape is pinned.
 - The generated `Dockerfile` and `fly.toml` (so you can take ownership and stop regenerating).
 - A `.env.example` listing every `PARBAKED_*` knob the running app respected (secrets shown by name only).
-- **Your consumer code** — `hooks.py`, `models.py`, `pyproject.toml`, `routes/`, `models/`, `web/` (whichever you scaffolded). Whitelist-driven; see "Consumer-code copy (#812)" below for the explicit exclusion list.
+- **Your consumer code** — `hooks.py`, `models.py`, `pyproject.toml`, `seed.py`, `routes/`, `models/`, `web/` (whichever exist). Whitelist-driven; see "Consumer-code copy (#812)" below for the explicit exclusion list.
 
 See [#60](https://github.com/saml7n/parbaked/issues/60) for the eject command. The point of this page is that you can verify every byte in that archive against the formats above with off-the-shelf tools — no parbaked-specific decoder needed.
 
@@ -198,7 +198,7 @@ The export carries your application source alongside the kernel runtime artifact
 
 **Copied** (when present at the project root):
 
-- Top-level files: `hooks.py`, `models.py`, `pyproject.toml`.
+- Top-level files: `hooks.py`, `models.py`, `pyproject.toml`, `seed.py`.
 - Top-level directories (recursive): `routes/`, `models/` (the package form of `models.py`), `web/`.
 
 **Never copied** (security):
