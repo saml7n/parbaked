@@ -733,7 +733,13 @@ def _source_uuid_formats(conn, table, columns):
             compact.append(column.name)
         else:
             for row_number, raw in spellings:
-                if isinstance(raw, str) and re.fullmatch(r"[0-9a-fA-F]{32}", raw):
+                if not isinstance(raw, str):
+                    continue
+                try:
+                    canonical = str(UUID(raw))
+                except ValueError:
+                    continue
+                if raw != canonical:
                     overrides.setdefault(row_number, {})[column.name] = raw
     return [row[:column_count] for row in result], compact, overrides
 

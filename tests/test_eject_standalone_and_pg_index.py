@@ -665,7 +665,9 @@ runpy.run_path("restore_sqlite.py", run_name="__main__")
 
 
 @pytest.mark.parametrize("standalone", [False, True], ids=["default", "standalone"])
-@pytest.mark.parametrize("storage", ["compact", "hyphenated", "mixed", "postgres-shaped"])
+@pytest.mark.parametrize(
+    "storage", ["compact", "hyphenated", "mixed", "mixed-uppercase", "postgres-shaped"]
+)
 def test_sqlite_csv_restore_recognizes_uuid_type_override(
     project: Path, standalone: bool, storage: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -676,7 +678,8 @@ def test_sqlite_csv_restore_recognizes_uuid_type_override(
         def process_result_value(self, value, dialect):
             return None if value is None else UUID(value)
 
-    widths = "32, 36" if storage == "mixed" else ("36" if storage == "hyphenated" else "32")
+    mixed = storage in {"mixed", "mixed-uppercase"}
+    widths = "32, 36" if mixed else ("36" if storage == "hyphenated" else "32")
     Table(
         "notes",
         SQLModel.metadata,
@@ -684,19 +687,22 @@ def test_sqlite_csv_restore_recognizes_uuid_type_override(
         Column("Masse", Text),
         CheckConstraint(f'length("Maße") IN ({widths})', name="uuid_storage_length"),
     )
+    child_table = "middle" if storage == "mixed-uppercase" else "replies"
     Table(
-        "replies",
+        child_table,
         SQLModel.metadata,
         Column("owner", Text, ForeignKey("notes.Maße")),
     )
     eject(project / "bootstrap")
-    uid = uuid4()
+    uid = UUID("abcdef12-1234-4321-8000-abcdef123456") if storage == "mixed-uppercase" else uuid4()
     stored = str(uid) if storage == "hyphenated" else uid.hex
-    keys = [stored, str(uid)] if storage == "mixed" else [stored]
+    keys = [stored, str(uid)] if mixed else [stored]
+    if storage == "mixed-uppercase":
+        keys[1] = str(uid).upper()
     with closing(sqlite3.connect(project / "source.db")) as source, source:
         source.execute("PRAGMA foreign_keys = ON")
         source.executemany("INSERT INTO notes VALUES (?, ?)", [(key, str(uid)) for key in keys])
-        source.executemany("INSERT INTO replies VALUES (?)", [(key,) for key in keys])
+        source.executemany(f"INSERT INTO {child_table} VALUES (?)", [(key,) for key in keys])
 
     if storage == "postgres-shaped":
         eject_module = import_module("parbaked.eject")
@@ -736,7 +742,7 @@ def test_sqlite_csv_restore_recognizes_uuid_type_override(
         assert restored.execute("SELECT * FROM notes ORDER BY rowid").fetchall() == [
             (key, str(uid)) for key in keys
         ]
-        assert restored.execute("SELECT * FROM replies ORDER BY rowid").fetchall() == [
+        assert restored.execute(f"SELECT * FROM {child_table} ORDER BY rowid").fetchall() == [
             (key,) for key in keys
         ]
         assert restored.execute("PRAGMA foreign_key_check").fetchall() == []
