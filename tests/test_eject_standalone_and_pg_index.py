@@ -90,7 +90,11 @@ def test_sqlite_eject_round_trip_preserves_consumer_constraints(
         ),
         Column("quantity", Integer, nullable=False),
         Column("label", String, CheckConstraint("label <> 'not\tallowed'"), nullable=False),
-        Column("state", Enum("ready", "held", native_enum=False), nullable=False),
+        Column(
+            "state",
+            Enum("ready", "held", native_enum=False, create_constraint=True),
+            nullable=False,
+        ),
         Column("owner_id", String, ForeignKey("users.id", ondelete="CASCADE")),
         CheckConstraint("quantity > 0", name="positive_quantity"),
         ForeignKeyConstraint(
@@ -159,7 +163,11 @@ def test_sqlite_eject_preserves_conditional_checks_on_enum_tables(
         SQLModel.metadata,
         Column("id", Integer, primary_key=True),
         Column("score", Integer, nullable=False),
-        Column("state", Enum("ready", "held", native_enum=False), nullable=False),
+        Column(
+            "state",
+            Enum("ready", "held", native_enum=False, create_constraint=True),
+            nullable=False,
+        ),
         CheckConstraint("score > 0", name="postgres_score").ddl_if(dialect="postgresql"),
         CheckConstraint("score < -1", name="disabled_score").ddl_if(
             callable_=lambda ddl, target, bind, *, state, **kw: state, state=False
@@ -186,6 +194,76 @@ def test_sqlite_eject_preserves_conditional_checks_on_enum_tables(
         assert restored.execute("SELECT * FROM rating").fetchall() == [(1, -1, "ready")]
         with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
             restored.execute("UPDATE rating SET state = 'unknown'")
+
+
+@pytest.mark.parametrize("standalone", [False, True], ids=["default", "standalone"])
+def test_sqlite_restore_decodes_null_before_checking_constraints(
+    project: Path, standalone: bool
+) -> None:
+    Table(
+        "short note",
+        SQLModel.metadata,
+        Column("id", Integer, primary_key=True),
+        Column("note", String, CheckConstraint("length(note) <= 1")),
+    )
+    eject(project / "bootstrap")
+    with sqlite3.connect(project / "source.db") as source:
+        source.execute("INSERT INTO \"short note\" VALUES (1, NULL), (2, '')")
+
+    out = eject(project / "export", standalone=standalone)
+    database = project / "restored.db"
+    assert "python restore_sqlite.py restored.db" in (out / "MANIFEST.md").read_text()
+    command = [sys.executable, "-I", str(out / "restore_sqlite.py"), str(database)]
+    proc = subprocess.run(command, cwd=project, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    refused = subprocess.run(command, cwd=project, capture_output=True, text=True)
+    assert refused.returncode == 1
+    assert "SQLite restore failed:" in refused.stderr
+    with sqlite3.connect(database) as restored:
+        assert restored.execute('SELECT * FROM "short note" ORDER BY id').fetchall() == [
+            (1, None),
+            (2, ""),
+        ]
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+            restored.execute('UPDATE "short note" SET note = ?', ("ab",))
+
+
+@pytest.mark.parametrize("standalone", [False, True], ids=["default", "standalone"])
+def test_sqlite_eject_restores_rows_with_unmigrated_model_checks(
+    project: Path, standalone: bool
+) -> None:
+    eject(project / "bootstrap")
+    with sqlite3.connect(project / "source.db") as source:
+        source.execute(
+            "CREATE TABLE inventory (id INTEGER PRIMARY KEY, quantity INTEGER NOT NULL, "
+            "CONSTRAINT quantity_limit CHECK (\nquantity <= 100\n))"
+        )
+        source.execute("INSERT INTO inventory VALUES (1, 0)")
+    Table(
+        "inventory",
+        SQLModel.metadata,
+        Column("id", Integer, primary_key=True),
+        Column("quantity", Integer, nullable=False),
+        CheckConstraint("quantity > 0", name="positive_quantity"),
+    )
+
+    out = eject(project / "export", standalone=standalone)
+    ddl = (out / "schema.sqlite.sql").read_text()
+    assert (out / "schema.sql").read_text() == ddl
+    assert "positive_quantity" not in ddl
+    assert "CONSTRAINT quantity_limit CHECK (\nquantity <= 100\n)" in ddl
+    database = project / "restored.db"
+    proc = subprocess.run(
+        [sys.executable, "-I", "restore_sqlite.py", str(database)],
+        cwd=out,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    with sqlite3.connect(database) as restored:
+        assert restored.execute("SELECT * FROM inventory").fetchall() == [(1, 0)]
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+            restored.execute("UPDATE inventory SET quantity = 101")
 
 
 def test_postgres_export_omits_unique_job_index_after_sqlite_migration_conflict(project: Path):

@@ -201,6 +201,17 @@ def _consumer_tables_in_live_db(engine) -> tuple[list, list[str]]:
     return consumer, skipped
 
 
+def _live_sqlite_table_ddl(engine, tables: list[Table]) -> dict[str, str]:
+    if not tables or engine.dialect.name != "sqlite":
+        return {}
+    names = {table.name for table in tables}
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL")
+        )
+        return {name: sql for name, sql in rows if name in names}
+
+
 def _live_sqlite_indexes(
     engine,
     exported_table_columns: dict[str, set[str]],
@@ -411,6 +422,8 @@ def _render_postgres_schema_sql(
 def _render_sqlite_schema_sql(
     consumer_tables: list | None = None,
     live_indexes: dict[str, list[tuple[str, str]]] | None = None,
+    *,
+    live_table_ddl: dict[str, str] | None = None,
 ) -> str:
     """Return SQLite-dialect DDL for parbaked-owned + consumer tables.
 
@@ -443,6 +456,8 @@ def _render_sqlite_schema_sql(
         consumer_tables = []
     if live_indexes is None:
         live_indexes = {}
+    if live_table_ddl is None:
+        live_table_ddl = {}
 
     dialect = _EjectSQLiteDialect()
     chunks = []
@@ -475,9 +490,11 @@ def _render_sqlite_schema_sql(
         )
         chunks.append("")
         for table in consumer_tables:
-            ddl = str(CreateTable(table).compile(dialect=dialect)).strip()
-            # Leave whitespace inside consumer CHECK expressions untouched.
-            chunks.append(ddl + ";")
+            # The live definition excludes model constraints that have not been migrated.
+            ddl = live_table_ddl.get(table.name)
+            if ddl is None:
+                ddl = str(CreateTable(table).compile(dialect=dialect)).strip()
+            chunks.append(ddl.rstrip(";") + ";")
             _emit_indexes_for(table.name)
             chunks.append("")
 
@@ -1185,10 +1202,9 @@ def _render_manifest(
 ### Consumer tables — defined by your ``models.py``
 
 You defined these tables; parbaked just exported them. No
-column-by-column stability contract — the shape is whatever your
-models.py declared at eject time. Per-dialect DDL is in
-``schema.postgres.sql`` and ``schema.sqlite.sql``; reload locally
-with ``sqlite3 <db> < schema.sqlite.sql``.
+column-by-column stability contract. Per-dialect DDL is in
+``schema.postgres.sql`` and ``schema.sqlite.sql``. For a SQLite source,
+``schema.sqlite.sql`` uses the live consumer table definitions.
 
 {consumer_rows}"""
     else:
@@ -1292,14 +1308,16 @@ from parbaked **v{__version__}**.
 - ``schema.sql`` — a copy of ``schema.{live_dialect}.sql`` (the dialect
   of the parbaked engine you ejected from). Kept for back-compat; prefer
   the dialect-suffixed files for new tooling.
+- ``restore_sqlite.py`` — run ``python restore_sqlite.py restored.db``
+  to load the SQLite schema and CSVs into a new database. Requires only
+  Python's standard library. It converts NULL markers before inserting rows.
 - ``data/`` — one CSV per table, parbaked-owned and consumer-defined,
   UTF-8, quoted strings. **NULL marker:** SQL NULL cells are written
   as ``\\N`` (the PostgreSQL ``COPY`` default) so the empty-string
   value and the NULL value can be told apart on re-import. Load with
   ``\\copy <table> FROM '<table>.csv' WITH (FORMAT csv, HEADER, NULL
-  '\\N')`` for native Postgres semantics; for SQLite, import normally
-  then ``UPDATE <table> SET <col> = NULL WHERE <col> = '\\N'`` for each
-  nullable column (#811).
+  '\\N')`` for native Postgres semantics. For SQLite, use
+  ``restore_sqlite.py`` rather than ``.import``, which inserts the marker as text.
 
 ### Parbaked-owned tables
 
@@ -1696,15 +1714,22 @@ def eject(
     postgres_ddl = _render_postgres_schema_sql(
         consumer_tables, include_jobs_idem_unique=include_jobs_idem_unique
     )
-    sqlite_ddl = _render_sqlite_schema_sql(consumer_tables, live_indexes=live_indexes)
-    (output_dir / "schema.postgres.sql").write_text(postgres_ddl)
-    (output_dir / "schema.sqlite.sql").write_text(sqlite_ddl)
+    sqlite_ddl = _render_sqlite_schema_sql(
+        consumer_tables,
+        live_indexes=live_indexes,
+        live_table_ddl=_live_sqlite_table_ddl(engine, consumer_tables),
+    )
+    (output_dir / "schema.postgres.sql").write_bytes(postgres_ddl.encode("utf-8"))
+    (output_dir / "schema.sqlite.sql").write_bytes(sqlite_ddl.encode("utf-8"))
     # ``schema.sql`` mirrors the live engine's dialect. Postgres/SQLite
     # map straight through; anything else (MySQL etc — not currently a
     # supported parbaked engine) falls back to the SQLite copy because
     # it's the closer of the two to a generic SQL dump.
     fallback_ddl = sqlite_ddl if live_dialect != "postgresql" else postgres_ddl
-    (output_dir / "schema.sql").write_text(fallback_ddl)
+    (output_dir / "schema.sql").write_bytes(fallback_ddl.encode("utf-8"))
+    shutil.copyfile(
+        Path(__file__).with_name("_eject_restore_sqlite.py"), output_dir / "restore_sqlite.py"
+    )
 
     # Data CSVs — parbaked-owned first, then consumer.
     row_counts: dict[str, int] = {}

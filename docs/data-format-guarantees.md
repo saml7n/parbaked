@@ -162,6 +162,7 @@ The format is stable across versions — only the value (`version`) changes as p
 `parbaked eject` produces an archive containing:
 
 - Per-dialect schema DDL (`schema.postgres.sql`, `schema.sqlite.sql`) and a back-compat `schema.sql` (a copy of whichever dialect the live engine speaks).
+- A standard-library `restore_sqlite.py` script for loading the SQLite schema and CSVs.
 - One CSV per table under `data/` — parbaked-owned tables (`users`, `_parbaked_*`) and consumer-defined tables (declared in your `models.py`). NULL handling is the `\N` marker contract below.
 - A `MANIFEST.md` listing what's inside and pointing back at this page. The first line is the sentinel `# parbaked-export (v1)` — see "Output-directory contract" below for why the shape is pinned.
 - The generated `Dockerfile` and `fly.toml` (so you can take ownership and stop regenerating).
@@ -186,7 +187,7 @@ The sentinel shape (`# parbaked-export (v1)`) is part of the format contract. A 
 The eject CSVs use **`\N` (backslash + capital N) as the canonical NULL marker** — the PostgreSQL `COPY` convention. Every SQL NULL serialises to `\N`; every other value (including the genuine empty string `""`) serialises to itself. This applies uniformly to all nullable column types — datetime, integer, string, decimal, UUID — so the read side has one rule.
 
 - **Loading into Postgres** with no parbaked tooling: `\copy users FROM 'users.csv' WITH (FORMAT csv, HEADER, NULL '\N')`. The marker is the COPY default; the syntax is verbatim from the [Postgres docs](https://www.postgresql.org/docs/current/sql-copy.html).
-- **Loading into SQLite**: import normally, then `UPDATE users SET email_verified_at = NULL WHERE email_verified_at = '\N'` for each nullable column. SQLite's `.import` doesn't have native NULL-marker recognition.
+- **Loading into SQLite**: run `python restore_sqlite.py restored.db` from the export directory to create a new database. The script decodes `\N` before inserting rows so `CHECK` constraints see SQL NULL, and validates foreign keys before committing. SQLite's `.import` inserts the marker as text.
 - **Loading via `csv.DictReader`** in Python: cells equal to `'\N'` are SQL NULL; convert to `None` before constructing your model. The shared decoder lives at `parbaked.eject._deserialize_cell` (paired with the writer's `_serialize_cell`).
 
 This contract distinguishes "the value is SQL NULL" from "the value is the empty string" — both are valid states in nullable columns, and pre-#811 they collided in the CSV (both wrote as `""`). The marker is symmetric: the writer emits it, the documented decoder consumes it, every nullable type rides on the same one rule.

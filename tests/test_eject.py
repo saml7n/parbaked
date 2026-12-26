@@ -82,6 +82,7 @@ def test_eject_writes_every_expected_file(tmp_path: Path) -> None:
     out = eject(tmp_path / "export", config=config)
     expected = [
         "schema.sql",
+        "restore_sqlite.py",
         "Dockerfile",
         "fly.toml",
         ".env.example",
