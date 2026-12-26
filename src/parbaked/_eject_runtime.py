@@ -443,16 +443,14 @@ def _resolve_user(
             or (now - _as_utc(api_key.last_used_at)).total_seconds() >= 60
         ):
             stamped = max(now, _as_utc(api_key.created_at))
-            session.exec(
-                update(ApiKey)
-                .where(ApiKey.key_hash == digest)
-                .values(last_used_at=stamped)
-                .execution_options(synchronize_session=False)
-            )
-            session.commit()
-            user = _find_user_by_id(session, user_id)
-            if user is None:
-                raise _unauthenticated()
+            with Session(request.app.state.engine) as stamp_session:
+                stamp_session.exec(
+                    update(ApiKey)
+                    .where(ApiKey.key_hash == digest)
+                    .values(last_used_at=stamped)
+                    .execution_options(synchronize_session=False)
+                )
+                stamp_session.commit()
         return user
 
     claims = _decode(request, credential, _USER_AUDIENCE)
