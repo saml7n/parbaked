@@ -1,0 +1,8 @@
+{
+  "name": "parbaked",
+  "version": "1.5.0",
+  "description": "Build invite-only Python hobby apps with Parbaked's agent skill and MCP server.",
+  "author": {
+    "name": "Sam Leighton"
+  }
+}
