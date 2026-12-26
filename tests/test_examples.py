@@ -2,9 +2,7 @@
 kernel-runtime project, never the deprecated ``Parbaked(app)`` library-mode
 shape (#147).
 
-The tests intentionally don't try to *boot* the examples — that would
-require running migrations / engines under pytest. Instead we assert
-the contract every example has to honour:
+We assert the contract every example has to honour:
 
 * a ``parbaked.toml`` at the root,
 * a ``pyproject.toml`` pinning ``parbaked==<some-version>``,
@@ -14,22 +12,29 @@ the contract every example has to honour:
 * no example source mentions ``Parbaked(app)`` or
   ``from parbaked import Parbaked`` — those shapes are exactly what
   AGENTS.md tells agents to stop using.
+
+The deployable hobby apps also boot against isolated SQLite files.
 """
 
 from __future__ import annotations
 
 import contextlib
+import gc
 import os
 import re
+import shutil
 import sys
 import tomllib
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
+from sqlmodel import SQLModel
 
 from parbaked import __version__
-from parbaked.runtime import _load_route_module
+from parbaked.runtime import _load_route_module, create_app
+from tests._admin_helpers import admin_login, admin_post
 
 EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples"
 
@@ -40,6 +45,8 @@ EXPECTED_EXAMPLES = {
     "per_user_data",
     "with_hooks",
     "custom_emails",
+    "bookmark_board",
+    "club_rsvp",
 }
 
 
@@ -64,17 +71,11 @@ def test_expected_examples_present() -> None:
 @pytest.mark.parametrize("example", EXAMPLE_DIRS, ids=lambda p: p.name)
 def test_example_has_required_files(example: Path) -> None:
     """Every example is a complete kernel-runtime project shape."""
-    assert (example / "parbaked.toml").is_file(), (
-        f"{example.name} is missing parbaked.toml"
-    )
-    assert (example / "pyproject.toml").is_file(), (
-        f"{example.name} is missing pyproject.toml"
-    )
+    assert (example / "parbaked.toml").is_file(), f"{example.name} is missing parbaked.toml"
+    assert (example / "pyproject.toml").is_file(), f"{example.name} is missing pyproject.toml"
     routes_dir = example / "routes"
     assert routes_dir.is_dir(), f"{example.name} is missing routes/"
-    py_files = [
-        p for p in routes_dir.rglob("*.py") if not p.name.startswith("_")
-    ]
+    py_files = [p for p in routes_dir.rglob("*.py") if not p.name.startswith("_")]
     assert py_files, f"{example.name}/routes/ has no route files"
 
 
@@ -90,9 +91,7 @@ def test_example_pyproject_pins_parbaked(example: Path) -> None:
     data = tomllib.loads(pyproject.read_text())
     deps = data.get("project", {}).get("dependencies", [])
     pinned = [d for d in deps if re.match(r"^parbaked==", d)]
-    assert pinned, (
-        f"{example.name}/pyproject.toml must pin parbaked==<version>, got {deps}"
-    )
+    assert pinned, f"{example.name}/pyproject.toml must pin parbaked==<version>, got {deps}"
     # Pin must match the live package version — otherwise the example
     # claims to be for a version that doesn't exist anywhere yet.
     expected = f"parbaked=={__version__}"
@@ -103,7 +102,7 @@ def test_example_pyproject_pins_parbaked(example: Path) -> None:
 
 
 @pytest.mark.parametrize("example", EXAMPLE_DIRS, ids=lambda p: p.name)
-def test_example_routes_import_cleanly(example: Path, tmp_path: Path) -> None:
+def test_example_routes_import_cleanly(example: Path, isolated_example_models: None) -> None:
     """Run each ``routes/*.py`` through the same loader the kernel
     runtime uses (``_load_route_module``). If a route file has a syntax
     error or a missing import, ``parbaked dev`` would also blow up at
@@ -125,16 +124,13 @@ def test_example_routes_import_cleanly(example: Path, tmp_path: Path) -> None:
             if py_file.name.startswith("_"):
                 continue
             rel = py_file.relative_to(routes_dir)
-            module_name = (
-                f"parbaked_example_{example.name}__"
-                + ".".join(p.replace("-", "_") for p in rel.with_suffix("").parts)
+            module_name = f"parbaked_example_{example.name}__" + ".".join(
+                p.replace("-", "_") for p in rel.with_suffix("").parts
             )
             try:
                 _load_route_module(py_file, module_name)
             except Exception as exc:  # noqa: BLE001
-                pytest.fail(
-                    f"{py_file.relative_to(EXAMPLES_DIR)} failed to import: {exc}"
-                )
+                pytest.fail(f"{py_file.relative_to(EXAMPLES_DIR)} failed to import: {exc}")
             finally:
                 sys.modules.pop(module_name, None)
     finally:
@@ -142,6 +138,28 @@ def test_example_routes_import_cleanly(example: Path, tmp_path: Path) -> None:
             with contextlib.suppress(ValueError):
                 sys.path.remove(str(example))
         os.chdir(prev_cwd)
+
+
+@pytest.fixture
+def isolated_example_models() -> Iterator[None]:
+    existing_modules = {
+        name: module
+        for name, module in sys.modules.copy().items()
+        if name == "models" or name.startswith("models.")
+    }
+    tables = set(SQLModel.metadata.tables)
+    for name in existing_modules:
+        del sys.modules[name]
+    try:
+        yield
+    finally:
+        for name in tuple(sys.modules):
+            if name == "models" or name.startswith("models."):
+                del sys.modules[name]
+        sys.modules.update(existing_modules)
+        for name in set(SQLModel.metadata.tables) - tables:
+            SQLModel.metadata.remove(SQLModel.metadata.tables[name])
+        gc.collect()
 
 
 _FORBIDDEN_PATTERNS = (
@@ -163,3 +181,127 @@ def test_example_does_not_use_deprecated_library_mode(example: Path) -> None:
                 f"library-mode pattern matching {pattern.pattern!r} — "
                 "rewrite as a kernel-runtime project (see AGENTS.md)."
             )
+
+
+@pytest.fixture(params=["bookmark_board", "club_rsvp"])
+def hobby_example(request: pytest.FixtureRequest) -> Path:
+    return EXAMPLES_DIR / request.param
+
+
+def test_hobby_example_deploy_files(hobby_example: Path) -> None:
+    assert (hobby_example / "README.md").is_file()
+    fly = tomllib.loads((hobby_example / "fly.toml").read_text())
+    assert fly["mounts"] == [{"source": "parbaked_data", "destination": "/data"}]
+    assert fly["http_service"]["checks"][0]["path"] == "/health"
+    assert fly["env"]["PARBAKED_DATABASE_URL"] == "sqlite:////data/parbaked.db"
+    assert "--no-proxy-headers" in (hobby_example / "Dockerfile").read_text()
+
+
+ADMIN_PASSWORD = "synthetic-admin-password"
+
+
+@pytest.fixture
+def hobby_app(
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_example_models: None,
+) -> Iterator[TestClient]:
+    example = shutil.copytree(
+        EXAMPLES_DIR / request.param,
+        tmp_path / request.param,
+        ignore=shutil.ignore_patterns(".env", ".parbaked.json", ".venv", "__pycache__", "*.db*"),
+    )
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'hobby.db'}")
+    monkeypatch.setenv("PARBAKED_ADMIN_PASSWORD", ADMIN_PASSWORD)
+    with TestClient(create_app(config_path=example / "parbaked.toml")) as client:
+        assert client.get("/health").status_code == 200
+        page = client.get("/")
+        assert page.status_code == 200
+        assert page.headers["content-type"].startswith("text/html")
+        assert "Request access" in page.text
+        assert '<script type="module" src="/app.js"></script>' in page.text
+        script = client.get("/app.js")
+        assert script.status_code == 200
+        assert script.headers["content-type"].startswith("text/javascript")
+        yield client
+
+
+def member_headers(client: TestClient, name: str) -> dict[str, str]:
+    credentials = {"email": f"{name}@example.com", "password": "synthetic-member-password"}
+    signup = client.post("/auth/signup", json={"name": name, **credentials})
+    assert signup.status_code == 201, signup.text
+    assert client.post("/auth/login", json=credentials).status_code == 403
+    assert admin_login(client, ADMIN_PASSWORD).status_code == 303
+    assert admin_post(client, f"/auth/admin/{signup.json()['user_id']}/approve").status_code == 303
+    login = client.post("/auth/login", json=credentials)
+    assert login.status_code == 200, login.text
+    return {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+
+@pytest.mark.parametrize("hobby_app", ["bookmark_board"], indirect=True)
+def test_bookmark_board(hobby_app: TestClient) -> None:
+    link = {"title": "Example", "url": "https://example.com/", "note": "Read later"}
+    assert hobby_app.get("/bookmarks/").status_code == 401
+    assert hobby_app.post("/bookmarks/", json=link).status_code == 401
+    assert hobby_app.delete("/bookmarks/1").status_code == 401
+
+    owner = member_headers(hobby_app, "owner")
+    guest = member_headers(hobby_app, "guest")
+    assert hobby_app.get("/bookmarks/", headers=owner).json() == []
+    assert (
+        hobby_app.post(
+            "/bookmarks/", json={**link, "url": "javascript:alert(1)"}, headers=owner
+        ).status_code
+        == 422
+    )
+    created = hobby_app.post("/bookmarks/", json=link, headers=owner)
+    assert created.status_code == 201, created.text
+    bookmark = created.json()
+    assert bookmark["can_delete"]
+    assert bookmark["created_at"]
+    assert {key: bookmark[key] for key in link} == link
+    assert hobby_app.get("/bookmarks/", headers=guest).json() == [{**bookmark, "can_delete": False}]
+
+    path = f"/bookmarks/{bookmark['id']}"
+    assert hobby_app.delete(path, headers=guest).status_code == 403
+    assert hobby_app.delete(path, headers=owner).status_code == 204
+    assert hobby_app.delete(path, headers=owner).status_code == 404
+    assert hobby_app.get("/bookmarks/", headers=guest).json() == []
+
+
+@pytest.mark.parametrize("hobby_app", ["club_rsvp"], indirect=True)
+def test_club_rsvp(hobby_app: TestClient) -> None:
+    event = {"title": "First club meeting", "day": "2030-06-08"}
+    assert hobby_app.get("/events/").status_code == 401
+    assert hobby_app.post("/events/", json=event).status_code == 401
+    assert hobby_app.post("/events/1/rsvp", json={"status": "going"}).status_code == 401
+
+    first = member_headers(hobby_app, "first")
+    second = member_headers(hobby_app, "second")
+    assert hobby_app.get("/events/", headers=first).json() == []
+    assert hobby_app.post("/events/", json=event, headers=first).status_code == 403
+    created = hobby_app.post("/events/", json=event)
+    assert created.status_code == 201, created.text
+    event = created.json()
+    path = f"/events/{event['id']}/rsvp"
+    assert hobby_app.get("/events/", headers=first).json() == [
+        {**event, "counts": {"going": 0, "maybe": 0, "no": 0}, "my_status": None}
+    ]
+    assert hobby_app.post(path, json={"status": "invalid"}, headers=first).status_code == 422
+    assert (
+        hobby_app.post("/events/999/rsvp", json={"status": "going"}, headers=first).status_code
+        == 404
+    )
+
+    for headers, status in [(first, "going"), (second, "no"), (first, "maybe")]:
+        rsvp = hobby_app.post(path, json={"status": status}, headers=headers)
+        assert rsvp.status_code == 200, rsvp.text
+        assert rsvp.json() == {"status": status}
+    counts = {"going": 0, "maybe": 1, "no": 1}
+    assert hobby_app.get("/events/", headers=first).json() == [
+        {**event, "counts": counts, "my_status": "maybe"}
+    ]
+    assert hobby_app.get("/events/", headers=second).json() == [
+        {**event, "counts": counts, "my_status": "no"}
+    ]

@@ -1,0 +1,6 @@
+.env
+.parbaked.json
+.venv/
+__pycache__/
+*.db
+*.db-*
