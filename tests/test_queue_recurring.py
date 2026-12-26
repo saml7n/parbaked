@@ -468,7 +468,8 @@ def test_catch_up_and_advance_after_restart(database):
 
 
 @pytest.mark.usefixtures("hermetic_parbaked_env")
-def test_exhausted_recurring_orphan_advances_schedule_on_restart(database):
+@pytest.mark.parametrize("interrupted_before_sync", [False, True])
+def test_exhausted_recurring_orphan_advances_schedule_on_restart(database, interrupted_before_sync):
     @queue.register(every="5s", max_attempts=1)
     def job():
         pass
@@ -483,14 +484,19 @@ def test_exhausted_recurring_orphan_advances_schedule_on_restart(database):
     clock.advance(30)
     restarted = queue.JobWorker(database, clock=clock)
     restarted._recover_orphan_running()
+    recovered_at = clock.now()
+    if interrupted_before_sync:
+        clock.advance(30)
+        restarted = queue.JobWorker(database, clock=clock)
+        restarted._recover_orphan_running()
     restarted.sync_recurring_jobs()
 
     failed, successor = jobs(database)
     assert (failed.id, failed.status, failed.attempts) == (first.id, "failed", 1)
-    assert as_utc(failed.completed_at) == clock.now()
-    assert recurring(database)["last_run_at"] == clock.now().isoformat()
+    assert as_utc(failed.completed_at) == recovered_at
+    assert recurring(database)["last_run_at"] == recovered_at.isoformat()
     assert (successor.status, successor.attempts) == ("pending", 0)
-    assert as_utc(successor.run_after) == clock.now() + timedelta(seconds=5)
+    assert as_utc(successor.run_after) == recovered_at + timedelta(seconds=5)
 
 
 def test_kernel_worker_syncs_recurring_decorators_at_boot(tmp_path, monkeypatch):

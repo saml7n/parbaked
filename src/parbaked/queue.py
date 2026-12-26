@@ -2002,8 +2002,11 @@ class JobWorker:
                     row.status = "failed"
                     row.completed_at = self.clock.now()
                     if record is not None:
-                        record.last_run_at = row.completed_at
+                        record.last_run_at = record.updated_at = row.completed_at
                         record.next_run_at = None
+                        if record.function_ref and not record.paused:
+                            with contextlib.suppress(ValueError, OverflowError):
+                                record.next_run_at = next_run(record.schedule, row.completed_at)
                 elif record is not None and record.paused:
                     row.status = "cancelled"
                     row.completed_at = self.clock.now()
