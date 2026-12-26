@@ -21,7 +21,14 @@ _DEPENDENCIES = (
     "python-multipart>=0.0.37",
     "email-validator>=2.1",
 )
-_HELPERS = {"BackgroundTasks", "current_user", "get_session", "ratelimit", "require_admin"}
+_HELPERS = {
+    "BackgroundTasks",
+    "current_user",
+    "get_session",
+    "ratelimit",
+    "require_admin",
+    "require_scopes",
+}
 _UPLOAD_HELPERS = {
     "UploadError",
     "delete_upload",

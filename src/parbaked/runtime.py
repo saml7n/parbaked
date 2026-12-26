@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, FastAPI, Request
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from sqlmodel import Session
 
 from parbaked._kernel_routes import ClaimKind, ClaimResult, claim_check
@@ -65,6 +65,11 @@ logger = logging.getLogger("parbaked.runtime")
 
 _active: Parbaked | None = None
 _bearer = HTTPBearer(auto_error=False)
+_api_key_header = APIKeyHeader(
+    name="X-API-Key",
+    scheme_name="ParbakedApiKey",
+    auto_error=False,
+)
 
 
 #: Deprecation message emitted from :func:`_get_active` (#793 Lift 6).
@@ -211,6 +216,7 @@ def _cli_active_scope(
 def current_user(
     request: Request,
     creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
+    x_api_key: str | None = Depends(_api_key_header),
 ) -> User:
     """FastAPI dependency for the authenticated active user.
 
@@ -229,8 +235,13 @@ def current_user(
     the bcrypt / DB calls don't stall the event loop (#206).
     """
     pb = _pb_from_request(request)
+    resolved_x_api_key = (
+        x_api_key if isinstance(x_api_key, str) else request.headers.get("x-api-key")
+    )
     with Session(pb.engine) as session:
-        return pb.current_user(creds=creds, session=session)
+        return pb.current_user(
+            request=request, creds=creds, x_api_key=resolved_x_api_key, session=session
+        )
 
 
 def get_session(request: Request = None):  # type: ignore[assignment]
@@ -1029,6 +1040,7 @@ _PARBAKED_OWNED_TABLES = frozenset(
         "_parbaked_admin_signin_nonce",
         "_parbaked_admin_revocations",
         "_parbaked_invites",
+        "_parbaked_api_keys",
         "_parbaked_jobs",  # #308 part 1 / #445 — durable job queue
         "_parbaked_jobs_recurring",
     }

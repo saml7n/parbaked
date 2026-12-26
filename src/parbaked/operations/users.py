@@ -288,6 +288,9 @@ def reject_user(
     # burned the moment this reject commits.
     user.approval_decision_nonce = ""
     session.add(user)
+    from parbaked.operations.api_keys import revoke_all_user_api_keys
+
+    revoke_all_user_api_keys(session, user.id, now=user.revoked_at, commit=False)
     session.commit()
     session.refresh(user)
 
