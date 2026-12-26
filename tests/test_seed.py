@@ -1,0 +1,270 @@
+"""Regression tests for the optional seed.py fixture convention (#1029)."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+from sqlmodel import SQLModel
+from typer.testing import CliRunner
+
+from parbaked import backup
+from parbaked.auth.passwords import verify_password
+from parbaked.cli.main import app
+from parbaked.config import ParbakedConfig
+from parbaked.mcp import server as mcp
+from parbaked.migrations import LATEST_VERSION
+from parbaked.seed import run_seed
+
+pytestmark = pytest.mark.usefixtures("hermetic_parbaked_env")
+runner = CliRunner()
+
+
+@pytest.fixture
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "seed-test"\n', encoding="utf-8")
+    return tmp_path
+
+
+def _cli_json(*args: str, fail: bool = False) -> dict:
+    result = runner.invoke(app, ["seed", *args, "--json"])
+    assert result.exit_code == int(fail), result.output
+    if fail:
+        assert result.stdout == ""
+    payload = json.loads(result.stderr if fail else result.stdout)
+    assert payload["ok"] is not fail
+    return payload
+
+
+def test_idempotent_seed_creates_and_preserves_fixtures(project: Path) -> None:
+    (project / "models.py").write_text(
+        "from sqlmodel import Field, SQLModel\n"
+        "from uuid import UUID\n"
+        "class SeedNote(SQLModel, table=True):\n"
+        "    owner_id: UUID = Field(primary_key=True, foreign_key='users.id')\n"
+        "    title: str\n",
+        encoding="utf-8",
+    )
+    (project / "seed.py").write_text(
+        "from parbaked.seed import ensure_user, get_or_create\n"
+        "def seed(session):\n"
+        "    from models import SeedNote\n"
+        "    user, user_created = ensure_user(session, ' Demo@Example.test ', name='Demo')\n"
+        "    _, note_created = get_or_create(session, SeedNote, owner_id=user.id, "
+        "defaults={'title': 'Welcome'})\n"
+        "    ensure_user(session, 'pending@example.test', status='pending', verified=False)\n"
+        "    return {'user': user_created, 'note': note_created}\n",
+        encoding="utf-8",
+    )
+
+    previous_models = sys.modules.get("models")
+    try:
+        first = _cli_json()
+        assert first == {
+            "ok": True,
+            "seed_file": str(project / "seed.py"),
+            "database": "sqlite:///./parbaked.db",
+            "result": {"user": True, "note": True},
+        }
+        with closing(sqlite3.connect(project / "parbaked.db")) as db:
+            user_id, password_hash, status, verified_at = db.execute(
+                "SELECT id, password_hash, status, email_verified_at FROM users WHERE email = ?",
+                ("demo@example.test",),
+            ).fetchone()
+            assert status == "active"
+            assert verified_at is not None
+            assert verify_password("password123", password_hash)
+            assert db.execute(
+                "SELECT status, email_verified_at FROM users WHERE email = 'pending@example.test'"
+            ).fetchone() == ("pending", None)
+            with db:
+                db.execute("UPDATE users SET name = 'Changed' WHERE id = ?", (user_id,))
+                db.execute("UPDATE seednote SET title = 'Edited'")
+
+            second = _cli_json()
+            assert second["result"] == {"user": False, "note": False}
+            assert db.execute("SELECT COUNT(*) FROM users").fetchone() == (2,)
+            assert db.execute("SELECT owner_id, title FROM seednote").fetchall() == [
+                (user_id, "Edited")
+            ]
+            assert db.execute(
+                "SELECT name, password_hash, email_verified_at FROM users WHERE id = ?", (user_id,)
+            ).fetchone() == ("Changed", password_hash, verified_at)
+            assert db.execute("SELECT version FROM _parbaked_schema_version").fetchone() == (
+                LATEST_VERSION(),
+            )
+    finally:
+        if previous_models is None:
+            sys.modules.pop("models", None)
+        else:
+            sys.modules["models"] = previous_models
+        if "seednote" in SQLModel.metadata.tables:
+            SQLModel.metadata.remove(SQLModel.metadata.tables["seednote"])
+
+
+def test_zero_arg_hook_can_return_nothing_and_print_without_polluting_json(
+    project: Path,
+) -> None:
+    (project / "seed.py").write_text(
+        "print('loading fixtures')\ndef seed():\n    print('running fixtures')\n",
+        encoding="utf-8",
+    )
+    result = runner.invoke(app, ["seed", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["result"] is None
+    assert result.stderr.splitlines() == ["loading fixtures", "running fixtures"]
+
+
+def test_seed_human_output(project: Path) -> None:
+    (project / "seed.py").write_text("def seed(session):\n    pass\n", encoding="utf-8")
+    result = runner.invoke(app, ["seed"])
+    assert result.exit_code == 0, result.output
+    assert "Ran seed hook" in result.stdout
+
+
+def test_outside_project_error_matches_mcp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    payload = _cli_json(fail=True)
+    assert payload == mcp.tool_seed()
+    assert "parbaked.toml" in payload["error"]
+    assert "parbaked seed" in payload["error"]
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_missing_seed_file(project: Path, directory: bool) -> None:
+    if directory:
+        (project / "seed.py").mkdir()
+    payload = _cli_json(fail=True)
+    assert payload == mcp.tool_seed()
+    assert str(project / "seed.py") in payload["error"]
+    assert "def seed(session)" in payload["error"]
+    assert not (project / "parbaked.db").exists()
+
+
+@pytest.mark.parametrize(
+    ("source", "message"),
+    [
+        ("def seed(:\n", "invalid syntax"),
+        ("import no_such_fixture_module\n", "no_such_fixture_module"),
+        ("raise SystemExit('fixture import aborted')\n", "fixture import aborted"),
+        ("message = 'nothing to run'\n", "must define a synchronous seed"),
+        ("seed = True\n", "must define a synchronous seed"),
+        ("async def seed(session):\n    pass\n", "must define a synchronous seed"),
+        ("def seed(session, extra):\n    pass\n", "must define seed(session) or seed()"),
+    ],
+)
+def test_invalid_seed_file(project: Path, source: str, message: str) -> None:
+    target = project / "seed.py"
+    target.write_text(source, encoding="utf-8")
+    error = _cli_json(fail=True)["error"]
+    assert str(target) in error
+    assert message in error
+    assert "parbaked_consumer_seed" not in sys.modules
+    assert not (project / "parbaked.db").exists()
+
+
+def test_hook_error_rolls_back_flushed_inserts(project: Path) -> None:
+    (project / "seed.py").write_text(
+        "from parbaked.seed import ensure_user\n"
+        "def seed(session):\n"
+        "    ensure_user(session, 'demo@example.test')\n"
+        "    raise RuntimeError('fixture aborted')\n",
+        encoding="utf-8",
+    )
+    assert _cli_json(fail=True)["error"] == "Seed failed: fixture aborted"
+    with closing(sqlite3.connect(project / "parbaked.db")) as db:
+        assert db.execute("SELECT COUNT(*) FROM users").fetchone() == (0,)
+
+
+def test_seed_respects_restore_lock(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (project / "seed.py").write_text(
+        "def seed():\n    raise AssertionError('hook must not run')\n", encoding="utf-8"
+    )
+    db_path = project / "parbaked.db"
+    lock = backup.RestoreLock(db_path)
+    assert lock.acquire()
+    monkeypatch.setattr(backup, "OFFLINE_WRITE_WAIT", 0)
+    try:
+        assert "`parbaked restore` is running" in _cli_json(fail=True)["error"]
+        assert not db_path.exists()
+    finally:
+        lock.release()
+
+
+def test_custom_file_and_non_json_result_match_mcp(project: Path) -> None:
+    target = project / "fixtures" / "demo.py"
+    target.parent.mkdir()
+    target.write_text(
+        "from datetime import date\ndef seed():\n    return date(2030, 1, 2)\n",
+        encoding="utf-8",
+    )
+    payload = _cli_json("-f", "fixtures/demo.py")
+    assert payload["seed_file"] == str(target)
+    assert payload["result"] == "2030-01-02"
+    assert mcp.tool_seed(file="fixtures/demo.py") == payload
+
+
+def test_mcp_runs_current_source_after_same_size_edit(project: Path) -> None:
+    target = project / "seed.py"
+    target.write_text("def seed():\n    return 1\n", encoding="utf-8")
+    original = target.stat()
+    assert mcp.tool_seed()["result"] == 1
+    target.write_text("def seed():\n    return 2\n", encoding="utf-8")
+    os.utime(target, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert mcp.tool_seed()["result"] == 2
+
+
+def test_mcp_rejects_seed_file_outside_project(project: Path) -> None:
+    (project / "seed.py").symlink_to(project.parent / "external.py")
+    assert mcp.tool_seed() == {
+        "ok": False,
+        "error": "The MCP seed file must be inside the project root.",
+    }
+
+
+def test_direct_runner_resolves_database_against_project_root(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "seed.py").write_text("def seed(*args):\n    return len(args)\n", encoding="utf-8")
+    assert (
+        run_seed(root, config=ParbakedConfig(database_url="sqlite:///fixtures.db"))["result"] == 1
+    )
+    assert (root / "fixtures.db").is_file()
+    assert str(root) not in sys.path
+
+
+def test_production_requires_force(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PARBAKED_ENV", "production")
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "synthetic-test-secret-at-least-32-bytes")
+    (project / "seed.py").write_text("def seed(session):\n    return 42\n", encoding="utf-8")
+    payload = _cli_json(fail=True)
+    assert payload == mcp.tool_seed()
+    assert "production" in payload["error"]
+    assert "--force" in payload["error"]
+    assert not (project / "parbaked.db").exists()
+    assert _cli_json("--force")["result"] == 42
+    assert mcp.tool_seed(force=True)["result"] == 42
+
+
+def test_invalid_config_error_matches_mcp(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PARBAKED_ENV", "prod")
+    payload = _cli_json(fail=True)
+    assert payload == mcp.tool_seed()
+    assert "PARBAKED_ENV" in payload["error"]
+
+
+@pytest.mark.parametrize("flags", [[], ["--standalone"]])
+def test_eject_preserves_seed_file_and_lists_it(project: Path, flags: list[str]) -> None:
+    script = "from parbaked.seed import ensure_user\ndef seed(session):\n    pass\n"
+    (project / "seed.py").write_text(script, encoding="utf-8")
+    result = runner.invoke(app, ["eject", *flags, "--json"])
+    assert result.exit_code == 0, result.output
+    export = project / "parbaked-export"
+    assert (export / "seed.py").read_text(encoding="utf-8") == script
+    assert "- ``seed.py``" in (export / "MANIFEST.md").read_text(encoding="utf-8")

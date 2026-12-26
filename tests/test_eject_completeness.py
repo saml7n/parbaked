@@ -471,7 +471,7 @@ def test_whitelist_constants_are_intentionally_narrow() -> None:
     explicit assertion makes "we accidentally widened the surface"
     a loud test failure.
     """
-    assert _CONSUMER_CODE_FILES == ("hooks.py", "models.py", "pyproject.toml")
+    assert _CONSUMER_CODE_FILES == ("hooks.py", "models.py", "pyproject.toml", "seed.py")
     assert _CONSUMER_CODE_DIRS == ("routes", "models", "web")
 
 

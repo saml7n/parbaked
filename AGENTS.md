@@ -31,6 +31,31 @@ That scaffolds a kernel project — `parbaked.toml`, `routes/`, `models.py`, `py
 
 If you're tempted to write `app = FastAPI(); parbaked = Parbaked(app)`, stop — that pattern was the v0.7/v0.8 path and is no longer the supported entry. Tests and internals still use the `Parbaked` class at `parbaked.app.Parbaked`, but you should be using `parbaked new` to scaffold and the kernel runtime to wire things up.
 
+## Seeding local fixtures
+
+Add an optional `seed.py` at the project root and run `parbaked seed` before starting local development or browser tests. For example:
+
+```python
+from parbaked.seed import ensure_user, get_or_create
+from models import Note
+
+
+def seed(session):
+    user, _ = ensure_user(session, "demo@example.test", name="Demo")
+    _, created = get_or_create(
+        session,
+        Note,
+        user_id=user.id,
+        title="Welcome",
+        defaults={"body": "Sample note"},
+    )
+    return {"note_created": created}
+```
+
+Both helpers return `(row, created)` without changing an existing row. Use stable lookup fields, ideally with a uniqueness constraint. The command creates missing tables in the configured database and commits on success, so the hook should not commit itself. `seed()` with no arguments is also supported.
+
+Use `--file PATH` for an alternate fixture file and `--json` for an envelope. The MCP `seed` tool supports project-local files. Production requires an explicit `--force` (MCP: `force=true`); don't use fixture credentials for real accounts.
+
 ## Wiring a route
 
 Drop a `.py` file in `routes/` with a module-level `router`:
@@ -741,6 +766,7 @@ parbaked-export/
 ├── .env.example
 ├── hooks.py                # your consumer code, copied verbatim (#812)
 ├── models.py
+├── seed.py                 # optional fixture hook, copied verbatim
 ├── routes/
 ├── web/
 ├── pyproject.toml
@@ -754,7 +780,7 @@ Every byte is in a public format — bcrypt 2b hashes, RFC 7519 JWTs, documented
 Plain `parbaked eject` exports your data, code, and deploy files:
 
 - **Data.** Parbaked-owned tables AND your `models.py` tables ship as CSVs with per-dialect DDL. Restore with `psql \copy` or `python restore_sqlite.py restored.db` from the export directory.
-- **Consumer code.** Per #812 the eject walks `hooks.py` / `models.py` / `routes/` / `web/` / `pyproject.toml` (plus the package-form `models/` directory) from your project root into the export, so the archive carries the same FastAPI route handlers + SQLModel definitions your live app was running.
+- **Consumer code.** Per #812 the eject walks `hooks.py` / `models.py` / `seed.py` / `routes/` / `web/` / `pyproject.toml` (plus the package-form `models/` directory) from your project root into the export, so the archive carries your FastAPI route handlers, SQLModel definitions, and fixtures.
 - **Deploy files.** `Dockerfile` + `fly.toml` are parbaked-generated from `parbaked.toml` (the canonical "don't check these into your repo" pair — `parbaked deploy` regenerates them on demand). The eject copy is the same file the running deploy was built from; edit it freely post-eject.
 
 The net is concrete: at any point you can take your data + the eject archive + your cloud account and walk away. No parbaked-side cooperation, no per-deployment vendor blessing, no proprietary file format the OSS package wouldn't read.
@@ -914,6 +940,7 @@ The canonical list of MCP tools the `parbaked mcp` server registers. Names here 
 | `dev` | Start the local dev server in the background; returns the URL |
 | `status` | Single-screen project state — app config, email mode, deploy status, migration version, secret names (never values) |
 | `doctor` | Preflight health check — SQLite integrity, model-vs-DB schema drift, disk headroom, secrets, pending migrations, email config, and Fly readiness |
+| `seed` | Load idempotent fixtures from the project's `seed.py` into its configured database |
 | `users_list` | Every parbaked user as structured JSON |
 | `users_show` | Look up a single user by email |
 | `users_approve` | Approve a pending user by email |

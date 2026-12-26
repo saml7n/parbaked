@@ -256,6 +256,7 @@ from parbaked.mcp.tools.jobs import (  # noqa: E402
     tool_jobs_retry,
 )
 from parbaked.mcp.tools.scaffold import tool_eject, tool_scaffold  # noqa: E402
+from parbaked.mcp.tools.seed import tool_seed  # noqa: E402
 from parbaked.mcp.tools.status import (  # noqa: E402
     tool_admin_bearer,
     tool_email_setup_status,
@@ -344,6 +345,10 @@ TOOLS: dict[str, tuple[str, Callable[..., dict[str, Any]]]] = {
         "schema drift, disk headroom, secrets, pending migrations, "
         "email config, and Fly readiness. Mirrors `parbaked doctor --json` (#1026).",
         tool_doctor,
+    ),
+    "seed": (
+        "Run the project's idempotent fixture hook. Mirrors `parbaked seed --json`.",
+        tool_seed,
     ),
     "users_list": ("Every parbaked user as structured JSON", tool_users_list),
     "users_show": (

@@ -242,10 +242,8 @@ def open_engine(*, as_json: bool | None = None) -> Engine:
     without ever touching ``load_config`` directly (#734). See
     :func:`load_config` for the three-mode contract on ``as_json``.
     """
-    url = load_config(as_json=as_json).database_url
     try:
-        connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
-        engine = create_engine(url, connect_args=connect_args)
+        return create_project_engine(load_config(as_json=as_json).database_url)
     except NoSuchModuleError as exc:
         # Belt-and-braces: pydantic-settings may not eagerly parse the URL
         # on every version path — catch the same error one layer down if
@@ -255,6 +253,11 @@ def open_engine(*, as_json: bool | None = None) -> Engine:
             raise ParbakedConfigError(message) from exc
         _emit_load_error(message, as_json=as_json)
         raise ParbakedConfigError(message) from exc
+
+
+def create_project_engine(url: str) -> Engine:
+    connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
+    engine = create_engine(url, connect_args=connect_args)
     database = engine.url.database if engine.url.get_backend_name() == "sqlite" else None
     if database and database != ":memory:" and not database.startswith("file:"):
         from parbaked.backup import guard_offline_writes

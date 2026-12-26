@@ -1,0 +1,169 @@
+"""Idempotent fixtures for a Parbaked project's local SQLite database."""
+
+from __future__ import annotations
+
+import importlib.util
+import inspect
+import json
+import sys
+from contextlib import suppress
+from datetime import UTC, datetime
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+from types import ModuleType
+from typing import Any, TypeVar
+
+from sqlmodel import Session, SQLModel, select
+
+from parbaked.auth.models import User, UserStatus
+from parbaked.auth.passwords import hash_password
+from parbaked.config import ParbakedConfig
+
+T = TypeVar("T", bound=SQLModel)
+_SEED_MODULE = "parbaked_consumer_seed"
+
+
+class SeedError(RuntimeError):
+    """A seed script could not be loaded or run."""
+
+
+def ensure_user(
+    session: Session,
+    email: str,
+    *,
+    name: str = "",
+    password: str = "password123",
+    status: str = "active",
+    verified: bool = True,
+) -> tuple[User, bool]:
+    """Find or create a fixture user by email without changing existing users."""
+    email = email.strip().lower()
+    user = session.exec(select(User).where(User.email == email)).one_or_none()
+    if user is not None:
+        return user, False
+    user = User(
+        email=email,
+        name=name,
+        password_hash=hash_password(password),
+        status=UserStatus(status),
+        email_verified_at=datetime.now(UTC) if verified else None,
+    )
+    session.add(user)
+    session.flush()
+    return user, True
+
+
+def get_or_create(
+    session: Session, model: type[T], *, defaults: dict[str, Any] | None = None, **lookup: Any
+) -> tuple[T, bool]:
+    """Find a row by its lookup fields, or create it with the supplied defaults."""
+    instance = session.exec(select(model).filter_by(**lookup)).one_or_none()
+    if instance is not None:
+        return instance, False
+    instance = model(**{**(defaults or {}), **lookup})
+    session.add(instance)
+    session.flush()
+    return instance, True
+
+
+def _import_seed(target: Path) -> ModuleType:
+    sys.modules.pop(_SEED_MODULE, None)
+    try:
+        spec = importlib.util.spec_from_file_location(_SEED_MODULE, target)
+        if spec is None or not isinstance(spec.loader, SourceFileLoader):
+            raise ImportError(f"Expected a Python source file at {target}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[_SEED_MODULE] = module
+        exec(compile(target.read_bytes(), str(target), "exec"), module.__dict__)
+    except (Exception, SystemExit) as exc:
+        raise SeedError(f"Failed to import seed file {target}: {exc}") from exc
+    return module
+
+
+def run_seed(
+    project_root: Path,
+    *,
+    config: ParbakedConfig,
+    seed_file: Path | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Load and run a project's seed hook, owning its session transaction."""
+    if config.env == "production" and not force:
+        raise SeedError(
+            "Refusing to run seed in production (PARBAKED_ENV=production). "
+            "Pass --force to override."
+        )
+
+    from parbaked._path_utils import ensure_project_root_importable
+    from parbaked.app import _install_sqlite_fk_pragma, _resolve_relative_sqlite_url
+    from parbaked.cli._db import create_project_engine, hold_restore_lock
+    from parbaked.migrations import apply_migrations
+    from parbaked.runtime import _autoload_consumer_models
+
+    added = False
+    try:
+        project_root = project_root.resolve()
+        target = (project_root / (seed_file if seed_file is not None else "seed.py")).resolve()
+        if not target.is_file():
+            raise SeedError(
+                f"No seed file at {target}. Define `def seed(session): ...` in seed.py."
+            )
+        added = ensure_project_root_importable(project_root)
+        _autoload_consumer_models(project_root)
+        seed = getattr(_import_seed(target), "seed", None)
+        if (
+            not callable(seed)
+            or inspect.iscoroutinefunction(seed)
+            or inspect.isasyncgenfunction(seed)
+            or inspect.isgeneratorfunction(seed)
+        ):
+            raise SeedError(f"{target} must define a synchronous seed(session) or seed() function.")
+        signature = inspect.signature(seed)
+        takes_session = any(
+            parameter.kind
+            in (
+                parameter.POSITIONAL_ONLY,
+                parameter.POSITIONAL_OR_KEYWORD,
+                parameter.VAR_POSITIONAL,
+            )
+            for parameter in signature.parameters.values()
+        )
+        try:
+            signature.bind(*((None,) if takes_session else ()))
+        except TypeError as exc:
+            raise SeedError(f"{target} must define seed(session) or seed(): {exc}") from exc
+
+        url = _resolve_relative_sqlite_url(config.database_url, project_root)
+        engine = create_project_engine(url)
+        try:
+            _install_sqlite_fk_pragma(engine)
+            with hold_restore_lock(engine):
+                apply_migrations(engine)
+                with Session(engine) as session:
+                    try:
+                        result = seed(session) if takes_session else seed()
+                        if inspect.isawaitable(result):
+                            if inspect.iscoroutine(result):
+                                result.close()
+                            raise SeedError("The seed hook must run synchronously.")
+                        try:
+                            result = json.loads(json.dumps(result, allow_nan=False))
+                        except (TypeError, ValueError):
+                            result = str(result)
+                        session.commit()
+                    except (Exception, SystemExit):
+                        session.rollback()
+                        raise
+        finally:
+            engine.dispose()
+    except SeedError:
+        raise
+    except (Exception, SystemExit) as exc:
+        raise SeedError(f"Seed failed: {exc}") from exc
+    finally:
+        sys.modules.pop(_SEED_MODULE, None)
+        if added:
+            with suppress(ValueError):
+                sys.path.remove(str(project_root))
+
+    return {"seed_file": str(target), "database": config.database_url, "result": result}
