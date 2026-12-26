@@ -125,7 +125,9 @@ def _handler_accepts_request(func: Callable[..., Any]) -> bool:
         if annotation is Request:
             return True
         if isinstance(annotation, str) and annotation in (
-            "Request", "fastapi.Request", "starlette.requests.Request"
+            "Request",
+            "fastapi.Request",
+            "starlette.requests.Request",
         ):
             return True
     return False

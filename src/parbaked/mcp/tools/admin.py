@@ -41,7 +41,7 @@ def tool_admin_signin() -> dict[str, Any]:
     from parbaked.mcp import server as _srv
 
     if not _srv._in_parbaked_project():
-        return _srv._outside_project('admin signin')
+        return _srv._outside_project("admin signin")
     from sqlalchemy.exc import OperationalError
     from sqlmodel import Session
 

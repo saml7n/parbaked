@@ -104,3 +104,29 @@ def app(config: ParbakedConfig, session_factory, email: ConsoleEmail) -> FastAPI
 @pytest.fixture
 def client(app: FastAPI) -> TestClient:
     return TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _no_scheduled_backup_thread(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Keep the boot-time backup thread (#704) from writing into the cwd of
+    tests that boot an app against the default ./parbaked.db. Opt back in
+    with ``@pytest.mark.backup_scheduler``.
+
+    Uses a private ``MonkeyPatch`` rather than the shared ``monkeypatch``
+    fixture: requesting it here would instantiate it before module-level
+    ``unittest.mock.patch`` fixtures, so its teardown would re-apply their
+    patched values after they had been restored."""
+    if request.node.get_closest_marker("backup_scheduler"):
+        yield
+        return
+    from parbaked.backup import BackupScheduler
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(BackupScheduler, "start", lambda self: None)
+        yield
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers", "backup_scheduler: let BackupScheduler.start() run its thread (#704)"
+    )

@@ -45,10 +45,7 @@ _MAX_HOSTNAME_LENGTH = 253
 _MAX_LABEL_LENGTH = 63
 # RFC 952 / 1123 LDH (letters, digits, hyphens). Dots separate labels.
 _ALLOWED_HOSTNAME_CHARS = frozenset(
-    "abcdefghijklmnopqrstuvwxyz"
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-    "0123456789"
-    "-."
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-."
 )
 
 
@@ -104,16 +101,12 @@ def validate_host(value: str) -> str | None:
     # which is never what an operator types into ``--host``).
     if "." in value and all(c.isdigit() or c == "." for c in value):
         return (
-            "looks like an IPv4 address but is not a valid one "
-            "(check octet count and 0-255 range)"
+            "looks like an IPv4 address but is not a valid one (check octet count and 0-255 range)"
         )
 
     # Not an IP — validate as RFC 1123 hostname.
     if len(value) > _MAX_HOSTNAME_LENGTH:
-        return (
-            f"hostname exceeds RFC 1035 length cap "
-            f"({len(value)} chars > {_MAX_HOSTNAME_LENGTH})"
-        )
+        return f"hostname exceeds RFC 1035 length cap ({len(value)} chars > {_MAX_HOSTNAME_LENGTH})"
 
     # Interior whitespace gets its own message — pre-lift the #743 path
     # had a dedicated "contains whitespace" gate for inputs like
@@ -140,10 +133,7 @@ def validate_host(value: str) -> str | None:
     labels = value.split(".")
     for label in labels:
         if not label:
-            return (
-                "must not contain empty labels "
-                "(consecutive dots or leading/trailing dot)"
-            )
+            return "must not contain empty labels (consecutive dots or leading/trailing dot)"
         if len(label) > _MAX_LABEL_LENGTH:
             return (
                 f"hostname label exceeds RFC 1035 length cap "
@@ -151,8 +141,6 @@ def validate_host(value: str) -> str | None:
             )
         # RFC 952 / 1123: labels cannot begin or end with a hyphen.
         if label.startswith("-") or label.endswith("-"):
-            return (
-                "hostname labels must not start or end with a hyphen"
-            )
+            return "hostname labels must not start or end with a hyphen"
 
     return None

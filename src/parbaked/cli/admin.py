@@ -327,7 +327,7 @@ def migrate(
 
         from sqlalchemy.exc import IntegrityError, OperationalError
 
-        from parbaked.cli._db import load_config, open_engine
+        from parbaked.cli._db import hold_restore_lock, load_config, open_engine
         from parbaked.migrations import (
             LATEST_VERSION,
             MigrationStateCorrupt,
@@ -337,7 +337,8 @@ def migrate(
         try:
             config = load_config(as_json=True)
             engine = open_engine(as_json=True)
-            result = apply_migrations(engine)
+            with hold_restore_lock(engine):
+                result = apply_migrations(engine)
         except typer.Exit:
             # ``load_config``/``open_engine`` with ``as_json=True`` already
             # printed the standard ``{"ok": false, "error": "..."}``
@@ -407,7 +408,7 @@ def migrate(
 
     require_in_project("admin migrate")
 
-    from parbaked.cli._db import load_config, open_engine
+    from parbaked.cli._db import hold_restore_lock, load_config, open_engine
     from parbaked.migrations import MigrationStateCorrupt, apply_migrations
 
     # ``load_config()`` so the log line shows the same URL ``open_engine`` is
@@ -419,7 +420,8 @@ def migrate(
     engine = open_engine(as_json=False)
     info(f"Running migrations against {config.database_url}…")
     try:
-        result = apply_migrations(engine)
+        with hold_restore_lock(engine):
+            result = apply_migrations(engine)
     except MigrationStateCorrupt as exc:
         # #807 STABLE-BLOCKER — surface the friendly error + recovery
         # steps that the exception message already carries, NOT a raw

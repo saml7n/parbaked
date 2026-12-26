@@ -175,10 +175,12 @@ _KERNEL_OWNED_PREFIXES: tuple[str, ...] = (
 #: deliberate: this helper tracks what the parbaked KERNEL mounts; the
 #: MCP tool's collision check unions the two sets when checking
 #: collisions.
-_KERNEL_EXACT_PATHS: frozenset[str] = frozenset({
-    "/health",
-    "/healthz",
-})
+_KERNEL_EXACT_PATHS: frozenset[str] = frozenset(
+    {
+        "/health",
+        "/healthz",
+    }
+)
 
 #: FastAPI-owned EXACT paths the consumer can't claim (#929 lift —
 #: pulled out of :mod:`parbaked.mcp.tools.add_route`'s local literal
@@ -188,11 +190,13 @@ _KERNEL_EXACT_PATHS: frozenset[str] = frozenset({
 #: ``Parbaked(...)`` wraps the app — listing them here keeps the
 #: claim-check registry able to attribute the offending path correctly
 #: without a live FastAPI instance.
-_FASTAPI_OWNED_EXACT_PATHS: frozenset[str] = frozenset({
-    "/docs",
-    "/redoc",
-    "/openapi.json",
-})
+_FASTAPI_OWNED_EXACT_PATHS: frozenset[str] = frozenset(
+    {
+        "/docs",
+        "/redoc",
+        "/openapi.json",
+    }
+)
 
 
 def get_reserved_route_prefixes() -> tuple[str, ...]:
@@ -377,8 +381,7 @@ def _matches_reserved_subtree(path: str) -> bool:
     """
     p = path if path.endswith("/") else path + "/"
     return any(
-        p.startswith(prefix) or p == prefix.rstrip("/") + "/"
-        for prefix in _RESERVED_ROUTE_PREFIXES
+        p.startswith(prefix) or p == prefix.rstrip("/") + "/" for prefix in _RESERVED_ROUTE_PREFIXES
     )
 
 

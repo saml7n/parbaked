@@ -58,9 +58,6 @@ def up(conn: Connection) -> None:
     # would silently invalidate every outstanding magic link the admin
     # might be holding.
     conn.execute(
-        text(
-            "INSERT OR IGNORE INTO _parbaked_admin_signin_nonce (id, nonce) "
-            "VALUES (1, :nonce)"
-        ),
+        text("INSERT OR IGNORE INTO _parbaked_admin_signin_nonce (id, nonce) VALUES (1, :nonce)"),
         {"nonce": _fresh_nonce()},
     )

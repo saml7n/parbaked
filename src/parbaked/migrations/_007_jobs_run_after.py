@@ -46,6 +46,4 @@ def up(conn: Connection) -> None:
         # SQLAlchemy adapter, so the round-trip with the Python
         # ``datetime`` on :class:`JobRecord.run_after` stays type-safe
         # — same shape as ``started_at`` / ``completed_at``.
-        conn.execute(
-            text("ALTER TABLE _parbaked_jobs ADD COLUMN run_after TIMESTAMP")
-        )
+        conn.execute(text("ALTER TABLE _parbaked_jobs ADD COLUMN run_after TIMESTAMP"))

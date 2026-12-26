@@ -498,7 +498,7 @@ parbaked is built for **one process, one machine**. Scaling horizontally (`uvico
 - **`parbaked.hooks.Hooks.fire`** — `on_signup` / `on_verify` / `on_approve` / `on_reject` run in-process on the node that handled the request, **on the request path** — a blocking network call inside a hook adds its full latency to the response. No fan-out, no retry.
 - **FastAPI `BackgroundTasks`** (used by `/auth/signup` to dispatch the verify email — see `parbaked/auth/router.py`) — in-process queue that runs the task after the response is sent. If the worker dies between response and task completion the task is lost; there's no on-disk queue or retry. Verify emails in particular: a crash mid-send means the user never receives the link and has to sign up again.
 
-The boot-time check in `Parbaked._enforce_production_safety` warns on `WEB_CONCURRENCY > 1` but `uvicorn --workers 4` bypasses it. If you outgrow one machine, `parbaked eject` and migrate to a system with shared state.
+The boot-time check in `Parbaked._enforce_production_safety` warns on `WEB_CONCURRENCY > 1`, and a second worker against the same SQLite file (e.g. `uvicorn --workers 4`) refuses to boot while the first holds the database lock. If you outgrow one machine, `parbaked eject` and migrate to a system with shared state.
 
 ## The routes parbaked exposes
 
@@ -788,7 +788,7 @@ app = create_app()
 Then:
 
 ```bash
-gunicorn -k uvicorn.workers.UvicornWorker wsgi:app --workers 4
+gunicorn -k uvicorn.workers.UvicornWorker wsgi:app --workers 1
 ```
 
 parbaked still owns route discovery, auth, admin, DB. `create_app()` is the same function `parbaked dev` invokes — it is **not** a path back to library mode.

@@ -63,8 +63,8 @@ def _deploy_callback(
         help=(
             "Emit a structured JSON envelope on stdout for pre-flight "
             "gate failures and a trailing envelope after `fly deploy` "
-            "exits — same ``{\"ok\": true|false, \"exit_code\": N, "
-            "\"fly_app_name\": \"...\"}`` shape every other ``--json`` "
+            'exits — same ``{"ok": true|false, "exit_code": N, '
+            '"fly_app_name": "..."}`` shape every other ``--json`` '
             "verb honours. Live fly output streams to stderr in this "
             "mode (no JSON parser would parse it anyway); the final "
             "stdout envelope is what agents branch on."

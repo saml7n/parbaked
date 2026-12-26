@@ -7,7 +7,9 @@ resolves both from the cwd's `.env` / env vars / `.parbaked.json`.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import weakref
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -243,7 +245,7 @@ def open_engine(*, as_json: bool | None = None) -> Engine:
     url = load_config(as_json=as_json).database_url
     try:
         connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
-        return create_engine(url, connect_args=connect_args)
+        engine = create_engine(url, connect_args=connect_args)
     except NoSuchModuleError as exc:
         # Belt-and-braces: pydantic-settings may not eagerly parse the URL
         # on every version path — catch the same error one layer down if
@@ -253,6 +255,30 @@ def open_engine(*, as_json: bool | None = None) -> Engine:
             raise ParbakedConfigError(message) from exc
         _emit_load_error(message, as_json=as_json)
         raise ParbakedConfigError(message) from exc
+    database = engine.url.database if engine.url.get_backend_name() == "sqlite" else None
+    if database and database != ":memory:" and not database.startswith("file:"):
+        from parbaked.backup import guard_offline_writes
+
+        # A write mid-restore would be overwritten by the swap (#704).
+        guard_offline_writes(engine, Path(database))
+        _GUARDED_DBS[engine] = Path(database)
+    return engine
+
+
+_GUARDED_DBS: weakref.WeakKeyDictionary[Engine, Path] = weakref.WeakKeyDictionary()
+
+
+@contextlib.contextmanager
+def hold_restore_lock(engine: Engine) -> Iterator[None]:
+    """Keep a restore out for a whole multi-transaction job on ``engine``."""
+    db_path = _GUARDED_DBS.get(engine)
+    if db_path is None:
+        yield
+        return
+    from parbaked.backup import offline_write_lock
+
+    with offline_write_lock(db_path):
+        yield
 
 
 def open_session(*, as_json: bool | None = None) -> Iterator[Session]:

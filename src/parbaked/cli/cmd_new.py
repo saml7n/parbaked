@@ -137,9 +137,7 @@ def _bootstrap_project_venv(target: Path) -> None:
 
 def new(
     name: str = typer.Argument(..., help="Project name (becomes the directory)"),
-    parent: str = typer.Option(
-        ".", "--parent", "-p", help="Parent directory for the new project"
-    ),
+    parent: str = typer.Option(".", "--parent", "-p", help="Parent directory for the new project"),
     force: bool = typer.Option(
         False,
         "--force",
@@ -311,14 +309,10 @@ def new(
             # from the template manifest — same source the per-file
             # render below uses, so the INFO line and the actual
             # overwrites can't drift.
-            manifest_paths = [
-                str(p) for p in scaffold_template_manifest()
-                if (target / p).exists()
-            ]
+            manifest_paths = [str(p) for p in scaffold_template_manifest() if (target / p).exists()]
             if manifest_paths:
                 info(
-                    f"Overwriting scaffold files in {target}: "
-                    + ", ".join(sorted(manifest_paths))
+                    f"Overwriting scaffold files in {target}: " + ", ".join(sorted(manifest_paths))
                 )
 
     src = _starter_templates_dir()
@@ -416,6 +410,7 @@ def new(
         import os as _os
 
         from parbaked.cli.deploy_wizard import pick_fly_app_name, run_wizard
+
         prev_cwd = Path.cwd()
         try:
             _os.chdir(target)
@@ -437,5 +432,5 @@ def new(
     info("with the password from the terminal banner.")
     info("")
     info("Add routes in routes/. Add SQLModel tables in models.py.")
-    info("Replacing [cyan]web/[/cyan]? See AGENTS.md → \"Replacing the starter\" (#316).")
+    info('Replacing [cyan]web/[/cyan]? See AGENTS.md → "Replacing the starter" (#316).')
     info("Ship to fly.io when ready: `parbaked init` walks you through it.")
