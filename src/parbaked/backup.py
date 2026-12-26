@@ -111,6 +111,8 @@ def create_backup(db_path: Path, out_path: Path, *, quiescent: bool = False) -> 
     reserved = {live} | {live.with_name(live.name + s) for s in ("-wal", "-shm", "-journal")}
     if out_path.resolve() in reserved:
         raise BackupError("Backup output path must differ from the live database and its files.")
+    if _locked(out_path):
+        raise BackupError(f"Backup output path {out_path} is a running parbaked server's database.")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_name(f".{out_path.name}.tmp-{os.getpid()}")
     with contextlib.suppress(FileNotFoundError):

@@ -1351,3 +1351,18 @@ def test_boot_lock_check_uses_project_relative_database(
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
     assert tables == {"marker"}  # no migrations ran against the locked database
     assert not (elsewhere / "app.db").exists()
+
+
+def test_cli_backup_refuses_locked_default_destination(project: Path) -> None:
+    bk = project / ".parbaked" / "backups"
+    bk.mkdir(parents=True)
+    other = _make_db(bk / scheduled_backup_name(datetime.now(UTC).date()), "other-app")
+    holder = ServerLock(other)
+    assert holder.acquire()
+    try:
+        r = _cli(project, "backup", "--json")
+    finally:
+        holder.release()
+    assert r.returncode == 1
+    assert "running parbaked server" in (r.stdout + r.stderr)
+    assert _marker(other) == "other-app"
