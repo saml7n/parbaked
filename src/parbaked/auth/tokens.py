@@ -40,7 +40,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import secrets as _secrets
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -48,6 +48,7 @@ import jwt
 from sqlalchemy import text
 from sqlmodel import Session
 
+from parbaked._time import as_utc
 from parbaked.auth._tokens_core import mint, verify
 from parbaked.config import ParbakedConfig
 
@@ -519,6 +520,7 @@ def verify_password_reset_token(
     config: ParbakedConfig,
     *,
     email: str | None = None,
+    revoked_at: datetime | None = None,
 ) -> UUID:
     """Validate a reset link against the user's current account state.
 
@@ -532,12 +534,18 @@ def verify_password_reset_token(
         raise InvalidPasswordResetToken(str(exc)) from exc
     if not hmac.compare_digest(payload.get("fp", ""), _hash_fingerprint(password_hash, secret)):
         raise InvalidPasswordResetToken("Token already used or password changed.")
-    if email is not None and "efp" in payload:
+    if "efp" in payload:
         fingerprint = payload["efp"]
-        if not isinstance(fingerprint, str) or not hmac.compare_digest(
-            fingerprint, _reset_email_fingerprint(email, secret)
+        if email is not None and (
+            not isinstance(fingerprint, str)
+            or not hmac.compare_digest(fingerprint, _reset_email_fingerprint(email, secret))
         ):
             raise InvalidPasswordResetToken("Password reset email changed.")
+    elif revoked_at is not None:
+        # Legacy links have only a whole-second issuance time, so reject ties.
+        issued_at = payload.get("iat")
+        if type(issued_at) is not int or issued_at <= as_utc(revoked_at).timestamp():
+            raise InvalidPasswordResetToken("Password reset link revoked.")
     try:
         return UUID(payload["sub"])
     except (KeyError, ValueError) as exc:

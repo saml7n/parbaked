@@ -1109,7 +1109,9 @@ def complete_password_reset(
         return ResetOutcome.invalid_token, None
 
     try:
-        verify_password_reset_token(token, user.password_hash, config, email=user.email)
+        verify_password_reset_token(
+            token, user.password_hash, config, email=user.email, revoked_at=user.revoked_at
+        )
     except InvalidPasswordResetToken as exc:
         log_event(
             "password_reset.fail",

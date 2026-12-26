@@ -33,6 +33,7 @@ from parbaked.app import Parbaked
 from parbaked.auth.models import User
 from parbaked.auth.passwords import verify_password
 from parbaked.auth.service import revoke_user_sessions
+from parbaked.auth.tokens import create_password_reset_token
 from parbaked.email import ConsoleEmail
 
 # ---------------------------------------------------------------------------
@@ -455,7 +456,13 @@ def test_verified_email_change_revokes_outstanding_password_reset(setup) -> None
     old_email = "alice@example.com"
     new_email = "alice.new@example.com"
     password = "originalpassword"
-    _sign_up_and_get_token(client, buf, pb, old_email, password)
+    user_id, _ = _sign_up_and_get_token(client, buf, pb, old_email, password)
+    with Session(pb.engine) as session:
+        user = session.get(User, uuid.UUID(user_id))
+        assert user is not None
+        legacy_token = create_password_reset_token(user.id, user.password_hash, pb.config)
+    legacy_reset_url = f"/auth/reset/{legacy_token}"
+    assert client.get(legacy_reset_url).status_code == 200
 
     def request_reset(email: str) -> str:
         response = client.post("/auth/forgot-password", json={"email": email})
@@ -482,6 +489,14 @@ def test_verified_email_change_revokes_outstanding_password_reset(setup) -> None
         data={"password": "replacementpassword", "confirm": "replacementpassword"},
     )
     assert reset.status_code == 400
+    assert client.get(legacy_reset_url).status_code == 400
+    assert (
+        client.post(
+            legacy_reset_url,
+            data={"password": "replacementpassword", "confirm": "replacementpassword"},
+        ).status_code
+        == 400
+    )
     assert (
         client.post("/auth/login", json={"email": new_email, "password": password}).status_code
         == 200

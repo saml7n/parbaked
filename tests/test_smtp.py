@@ -338,6 +338,15 @@ def test_smtp_preserves_international_local_parts(smtp: MagicMock, address: str)
     assert sent.kwargs["from_addr"] == address
 
 
+def test_smtp_accepts_comma_in_quoted_sender_local_part(smtp: MagicMock) -> None:
+    sender = '"ops,alerts"@example.com'
+    config = ParbakedConfig(smtp_host=HOST, mail_from=sender)
+    SmtpEmail(config).send(MESSAGE)
+    sent = smtp.smtp.return_value.send_message.call_args
+    assert sent.kwargs["from_addr"] == sender
+    assert sent.args[0]["From"].addresses[0].addr_spec == sender
+
+
 @pytest.mark.parametrize("domain", ["straße.example.com", "xn--strae-oqa.example.com"])
 def test_signup_sends_to_idna2008_domain(tmp_path: Path, smtp: MagicMock, domain: str) -> None:
     app = FastAPI()

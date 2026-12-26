@@ -735,7 +735,7 @@ class ParbakedConfig(BaseSettings):
         if (
             not at
             or not _MAIL_LOCAL.fullmatch(local)
-            or any(c in "<>," or unicodedata.category(c).startswith("C") for c in sender)
+            or any(c in "<>" or unicodedata.category(c).startswith("C") for c in sender)
             or (not local.startswith('"') and any(c.isspace() for c in local))
         ):
             raise ParbakedConfigError(message)
