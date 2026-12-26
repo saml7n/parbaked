@@ -79,7 +79,8 @@ def test_non_sqlite(index, monkeypatch):
         (" \n\t", ""),
         (' - "* () :', ""),
         ('C++, "rock-n-roll" OR dogs*', '"C" "rock" "n" "roll" "OR" "dogs"'),
-        ("Cafe\u0301 naïve 東京", '"Café" "naïve" "東京"'),
+        ("Cafe\u0301 naïve 東京", '"Cafe\u0301" "naïve" "東京"'),
+        ("q\u0307x / क़लम", '"q\u0307x" "क़लम"'),
     ],
 )
 def test_escape_fts_query(query, escaped):
@@ -111,6 +112,32 @@ def test_ensure_backfills_and_triggers_sync(notes_db, note_model, index):
         session.commit()
         assert index.search(session, "updated") == []
         assert [item.id for item in index.search(session, "seed")] == [1]
+
+
+def test_ensure_backfills_after_source_table_is_replaced(notes_db, note_model, index):
+    index.ensure(notes_db)
+    with Session(notes_db) as session:
+        session.add(note_model(id=1, title="oldword"))
+        session.commit()
+    with notes_db.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE new_note (id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT)"
+        )
+        conn.exec_driver_sql("INSERT INTO new_note (id, title) VALUES (1, 'newword')")
+        conn.exec_driver_sql("DROP TABLE fts_test_note")
+        conn.exec_driver_sql("ALTER TABLE new_note RENAME TO fts_test_note")
+    index.ensure(notes_db)
+    with Session(notes_db) as session:
+        assert index.search(session, "oldword") == []
+        assert [item.id for item in index.search(session, "newword")] == [1]
+
+
+def test_search_preserves_combining_marks(notes_db, note_model):
+    index = FTSIndex(note_model, ["title"], tokenizer="trigram")
+    index.ensure(notes_db)
+    with Session(notes_db) as session:
+        session.add(note_model(id=1, title="e\u0301x q\u0307y"))
+        assert [item.id for item in index.search(session, "e\u0301x q\u0307y")] == [1]
 
 
 def test_search_rank_pagination_and_snippets(notes_db, note_model, index):
@@ -221,6 +248,38 @@ def test_lifecycle_respects_session_rollback(notes_db, note_model, index):
         assert index.search(session, "transaction") == []
 
 
+@pytest.mark.skipif(not hasattr(sqlite3.Connection, "autocommit"), reason="requires Python 3.12")
+def test_engine_lifecycle_ends_explicit_transactions_in_autocommit(tmp_path, note_model, index):
+    path = tmp_path / "notes.db"
+    engine = create_engine(f"sqlite:///{path}", connect_args={"autocommit": True})
+    try:
+        note_model.__table__.create(engine)
+        with closing(sqlite3.connect(path)) as reader:
+            reader.executescript(
+                "CREATE TRIGGER fts_test_note_fts_update AFTER UPDATE ON fts_test_note "
+                "BEGIN SELECT 1; END;"
+            )
+            with pytest.raises(FTSError, match="trigger.*does not match"):
+                index.ensure(engine)
+            reader.executescript(
+                "DROP TRIGGER fts_test_note_fts_update;"
+                "INSERT INTO fts_test_note (title) VALUES ('visible');"
+            )
+            index.ensure(engine)
+            assert reader.execute(
+                "SELECT rowid FROM fts_test_note_fts WHERE fts_test_note_fts MATCH 'visible'"
+            ).fetchall() == [(1,)]
+            index.drop(engine)
+            assert (
+                reader.execute(
+                    "SELECT name FROM sqlite_schema WHERE name GLOB 'fts_test_note_fts*'"
+                ).fetchall()
+                == []
+            )
+    finally:
+        engine.dispose()
+
+
 def test_ensure_does_not_take_over_existing_table(notes_db, index):
     with notes_db.begin() as conn:
         conn.exec_driver_sql("CREATE TABLE fts_test_note_fts (value TEXT)")
@@ -281,10 +340,12 @@ def test_requires_table_model():
         (["body", "body"], {}, "distinct"),
         (["missing"], {}, "Unknown FTS5 source column"),
         (["title"], {"rowid_column": "missing"}, "Unknown FTS5 source column"),
+        (["title"], {"rowid_column": "body"}, "must not be nullable"),
         (["bad name"], {}, "identifier"),
         (["body"], {"rowid_column": "ID)"}, "identifier"),
         (["title"], {"table_name": "bad;name"}, "identifier"),
         (["title"], {"table_name": "FTS_TEST_NOTE"}, "source table name"),
+        (["body"], {"table_name": "TiTLe"}, "source column names"),
         (["title"], {"tokenizer": "unicode61'"}, "tokenizer"),
     ],
 )

@@ -7,6 +7,7 @@ import unicodedata
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import groupby
 from typing import Generic, TypeVar
 
 from sqlalchemy import Column, column, func, literal_column, table
@@ -72,7 +73,11 @@ def escape_fts_query(query: str, *, prefix: bool = False) -> str:
     Punctuation is ignored, and words such as OR never become operators.
     For phrases, column filters or custom tokenizer syntax, use raw search.
     """
-    words = re.findall(r"[^\W_]+", unicodedata.normalize("NFC", query))
+    words = (
+        "".join(chars)
+        for is_word, chars in groupby(query, key=lambda ch: unicodedata.category(ch)[0] in "LNM")
+        if is_word
+    )
     suffix = "*" if prefix else ""
     return " ".join(f'"{word}"{suffix}' for word in words)
 
@@ -121,10 +126,14 @@ class FTSIndex(Generic[T]):
         if len(set(self.columns)) != len(self.columns):
             raise FTSError("FTS5 indexed columns must be distinct")
         by_name = {col.name: col for col in model.__table__.columns}
+        if self.table_name.lower() in {name.lower() for name in by_name}:
+            raise FTSError("FTS5 index name must differ from the source column names")
         for name in (*self.columns, rowid_column):
             if name not in by_name:
                 raise FTSError(f"Unknown FTS5 source column {name!r} on {source_name!r}")
         self._rowid_column: Column = by_name[rowid_column]
+        if self._rowid_column.nullable and not self._rowid_column.primary_key:
+            raise FTSError("FTS5 row ID column must not be nullable")
         if not isinstance(tokenizer, str) or not re.fullmatch(r"\w+(?: \w+)*", tokenizer, re.ASCII):
             raise FTSError(f"Invalid FTS5 tokenizer: {tokenizer!r}")
         self._tokenizer = tokenizer
@@ -138,10 +147,20 @@ class FTSIndex(Generic[T]):
                 if not _fts5_available(conn):
                     raise FTSError("FTS5 is not available in this SQLite connection")
                 # sqlite3 legacy transaction mode does not begin on DDL or SAVEPOINT.
-                if not conn.connection.dbapi_connection.in_transaction:
+                driver = conn.connection.driver_connection
+                needs_begin = not driver.in_transaction
+                if needs_begin:
                     conn.exec_driver_sql("BEGIN")
-                with conn.begin_nested():
-                    yield conn
+                explicit_end = needs_begin and isinstance(bind, Engine)
+                try:
+                    with conn.begin_nested():
+                        yield conn
+                    if explicit_end:
+                        conn.exec_driver_sql("COMMIT")
+                except BaseException:
+                    if explicit_end and driver.in_transaction:
+                        conn.exec_driver_sql("ROLLBACK")
+                    raise
         except OperationalError as exc:
             raise FTSError(f"SQLite FTS5 operation failed: {exc.orig}") from exc
 
@@ -192,14 +211,13 @@ class FTSIndex(Generic[T]):
         conn.exec_driver_sql(f"INSERT INTO main.{self._fts} ({self._fts}) VALUES ('rebuild')")
 
     def ensure(self, engine_or_session: Engine | Session) -> None:
-        """Create the virtual table and its sync triggers; backfill on first creation."""
+        """Create the virtual table and sync triggers; backfill if any were missing."""
         with self._write(engine_or_session) as conn:
             backfill = False
             for kind, name, ddl in self._definitions():
                 if not self._exists(conn, kind, name, ddl):
                     conn.exec_driver_sql(ddl)
-                    if kind == "TABLE":
-                        backfill = True
+                    backfill = True
             if backfill:
                 self._rebuild(conn)
 
