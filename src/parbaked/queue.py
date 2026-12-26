@@ -681,6 +681,45 @@ class RecurringJobRecord(SQLModel, table=True):
     updated_at: datetime = Field(default_factory=_utcnow)
 
 
+class WorkerHeartbeat(SQLModel, table=True):
+    __tablename__ = "_parbaked_worker_heartbeat"
+
+    id: int = Field(default=1, primary_key=True)
+    worker_last_polled_at: datetime = Field(default_factory=_utcnow, nullable=False)
+    poll_interval_seconds: float = Field(default=2.0, nullable=False)
+    worker_pid: int | None = Field(default=None, nullable=True)
+
+
+def get_worker_heartbeat(session: Session) -> dict[str, Any] | None:
+    """Return the latest worker heartbeat row, or ``None`` if absent/unreadable."""
+    try:
+        row = session.execute(
+            text(
+                "SELECT worker_last_polled_at, poll_interval_seconds, worker_pid "
+                "FROM _parbaked_worker_heartbeat WHERE id = 1"
+            )
+        ).first()
+    except Exception:  # noqa: BLE001 — table may not exist on unmigrated test DB
+        return None
+    if row is None or not row[0]:
+        return None
+    raw_ts, poll_interval, worker_pid = row[0], row[1], row[2]
+    if isinstance(raw_ts, datetime):
+        polled_at = _as_utc(raw_ts)
+    elif isinstance(raw_ts, str):
+        try:
+            polled_at = _as_utc(datetime.fromisoformat(raw_ts))
+        except ValueError:
+            return None
+    else:
+        return None
+    return {
+        "worker_last_polled_at": polled_at,
+        "poll_interval_seconds": float(poll_interval) if poll_interval is not None else None,
+        "worker_pid": int(worker_pid) if worker_pid is not None else None,
+    }
+
+
 # ---------------------------------------------------------------- registry
 
 
@@ -2069,8 +2108,34 @@ class JobWorker:
             exc,
         )
 
+    def _record_heartbeat(self) -> None:
+        """Persist the worker's last-polled timestamp to ``_parbaked_worker_heartbeat``."""
+        now_iso = _as_utc(self.clock.now()).isoformat()
+        try:
+            with Session(self.engine) as session:
+                session.execute(
+                    text(
+                        "INSERT INTO _parbaked_worker_heartbeat "
+                        "(id, worker_last_polled_at, poll_interval_seconds, worker_pid) "
+                        "VALUES (1, :now, :poll_interval, :pid) "
+                        "ON CONFLICT(id) DO UPDATE SET "
+                        "worker_last_polled_at = excluded.worker_last_polled_at, "
+                        "poll_interval_seconds = excluded.poll_interval_seconds, "
+                        "worker_pid = excluded.worker_pid"
+                    ),
+                    {
+                        "now": now_iso,
+                        "poll_interval": float(self.poll_interval_seconds),
+                        "pid": os.getpid(),
+                    },
+                )
+                session.commit()
+        except Exception:  # noqa: BLE001 — never let heartbeat failure stall polling
+            logger.debug("Could not write worker heartbeat", exc_info=True)
+
     def _tick(self) -> bool:
         """Do one poll cycle. Returns True if a job was processed."""
+        self._record_heartbeat()
         self._refill_recurring()
         candidate = self._pick_eligible_job()
         if candidate is None:
