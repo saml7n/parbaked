@@ -66,8 +66,7 @@ def no_such_table_response(exc: Exception) -> dict[str, Any] | None:
     return {
         "ok": False,
         "error": (
-            "required parbaked table not initialized — run `parbaked dev` "
-            "once to apply migrations."
+            "required parbaked table not initialized — run `parbaked dev` once to apply migrations."
         ),
     }
 

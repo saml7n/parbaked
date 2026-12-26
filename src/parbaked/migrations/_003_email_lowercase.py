@@ -57,8 +57,4 @@ def up(conn: Connection) -> None:
     #    metadata.create_all output); the IF EXISTS guard makes the
     #    DROP idempotent in case a future schema rev renames it.
     conn.execute(text("DROP INDEX IF EXISTS ix_users_email"))
-    conn.execute(
-        text(
-            "CREATE UNIQUE INDEX ix_users_email ON users (email COLLATE NOCASE)"
-        )
-    )
+    conn.execute(text("CREATE UNIQUE INDEX ix_users_email ON users (email COLLATE NOCASE)"))

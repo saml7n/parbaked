@@ -86,10 +86,13 @@ def scheduled_backup_name(day: date) -> str:
 def _connect_ro(path: Path, *, immutable: bool = False) -> sqlite3.Connection:
     """Read-only connection. ``immutable`` (only for files nothing writes,
     and only when no ``-wal`` exists) stops SQLite creating ``-wal``/``-shm``."""
+    real = path.resolve()
     flags = "mode=ro"
-    if immutable and not path.with_name(path.name + "-wal").exists():
+    if immutable and not any(real.with_name(real.name + s).exists() for s in ("-wal", "-journal")):
+        # A WAL or hot journal needs SQLite's normal recovery, so only
+        # sidecar-free files are opened immutable.
         flags += "&immutable=1"
-    return sqlite3.connect(f"{path.resolve().as_uri()}?{flags}", uri=True)
+    return sqlite3.connect(f"{real.as_uri()}?{flags}", uri=True)
 
 
 def create_backup(db_path: Path, out_path: Path, *, quiescent: bool = False) -> BackupInfo:

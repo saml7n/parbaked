@@ -18,9 +18,15 @@ from sqlalchemy.exc import InvalidRequestError as _InvalidRequestError
 
 from parbaked.mcp._shared import with_config_error_envelope
 
-_VALID_JOBS_LIST_STATUSES = frozenset({
-    "pending", "running", "done", "failed", "cancelled",
-})
+_VALID_JOBS_LIST_STATUSES = frozenset(
+    {
+        "pending",
+        "running",
+        "done",
+        "failed",
+        "cancelled",
+    }
+)
 
 
 # Mirrors :data:`parbaked.cli.jobs._CORRUPT_ROW_EXC` — kept in sync so
@@ -51,7 +57,7 @@ def _corrupt_row_envelope(exc: Exception, *, verb: str) -> dict[str, Any]:
             f"_parbaked_jobs row failed to deserialise during jobs "
             f"{verb} — likely off-band row corruption (hand-edited "
             f"DB or raw SQL write). Open the DB directly to inspect: "
-            f"`sqlite3 parbaked.db \"SELECT * FROM _parbaked_jobs\"`. "
+            f'`sqlite3 parbaked.db "SELECT * FROM _parbaked_jobs"`. '
             f"Underlying error: {type(exc).__name__}: {exc}"
         ),
     }
@@ -78,7 +84,7 @@ def tool_jobs_list(status: str | None = None) -> dict[str, Any]:
     from parbaked.mcp import server as _srv
 
     if not _srv._in_parbaked_project():
-        return _srv._outside_project('jobs list')
+        return _srv._outside_project("jobs list")
     # #676: type-guard ``status`` up front. Pre-fix, ``tool_jobs_list(42)``
     # leaked a raw SQLAlchemy ``InvalidRequestError`` from the
     # ``JobRecord.status == status`` filter (same #661 family, different
@@ -93,8 +99,7 @@ def tool_jobs_list(status: str | None = None) -> dict[str, Any]:
         return {
             "ok": False,
             "error": (
-                f"unknown status {status!r}. Allowed: "
-                "pending, running, done, failed, cancelled."
+                f"unknown status {status!r}. Allowed: pending, running, done, failed, cancelled."
             ),
         }
     from sqlalchemy.exc import OperationalError
@@ -156,7 +161,7 @@ def tool_jobs_retry(id: Annotated[int, Field(strict=True)]) -> dict[str, Any]:
     from parbaked.mcp import server as _srv
 
     if not _srv._in_parbaked_project():
-        return _srv._outside_project('jobs retry')
+        return _srv._outside_project("jobs retry")
     # #676: type-guard ``id`` up front. Pre-fix, ``tool_jobs_retry(None)``
     # / ``tool_jobs_retry("abc")`` leaked a raw SQLAlchemy
     # ``InvalidRequestError`` from ``session.get(JobRecord, id)`` instead
@@ -223,7 +228,7 @@ def tool_jobs_cancel(id: Annotated[int, Field(strict=True)]) -> dict[str, Any]:
     from parbaked.mcp import server as _srv
 
     if not _srv._in_parbaked_project():
-        return _srv._outside_project('jobs cancel')
+        return _srv._outside_project("jobs cancel")
     # #676: type-guard ``id`` up front. Same #661 family as
     # ``tool_jobs_retry`` — a non-int leaked ``InvalidRequestError`` from
     # the ``session.get(JobRecord, id)`` PK lookup.
@@ -300,7 +305,7 @@ def tool_jobs_purge(
     from parbaked.mcp import server as _srv
 
     if not _srv._in_parbaked_project():
-        return _srv._outside_project('jobs purge')
+        return _srv._outside_project("jobs purge")
     # #676: type-guard ``status`` and ``older_than`` up front. Pre-fix,
     # ``tool_jobs_purge(status=42)`` leaked raw ``AttributeError`` from
     # ``status.split(",")`` and ``tool_jobs_purge(older_than=None)``
@@ -323,10 +328,7 @@ def tool_jobs_purge(
     if not isinstance(include_corrupt, bool):
         return {
             "ok": False,
-            "error": (
-                f"include_corrupt must be a bool, got "
-                f"{type(include_corrupt).__name__}"
-            ),
+            "error": (f"include_corrupt must be a bool, got {type(include_corrupt).__name__}"),
         }
     from sqlalchemy.exc import OperationalError
 

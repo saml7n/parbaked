@@ -61,7 +61,8 @@ def backup(
             try:
                 info = create_backup(db_path, target)
             except BaseException:
-                if added:
+                # Another write may have published this name meanwhile; keep its exemption.
+                if added and not target.exists():
                     unprotect_manual_backup(target, backup_dir(config))
                 raise
     except (BackupError, OSError, RuntimeError) as exc:

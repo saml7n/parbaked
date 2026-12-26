@@ -782,13 +782,21 @@ def _lock_held_message(path: Path) -> str:
     )
 
 
-def _refuse_boot_while_locked(config: ParbakedConfig) -> None:
+def _refuse_boot_while_locked(
+    config: ParbakedConfig, kwargs: dict[str, Any], project_root: Path
+) -> None:
     """Fail closed before migrations touch a database a restore or another
     server holds (#704)."""
     from parbaked import backup as _backup
+    from parbaked.app import _resolve_relative_sqlite_url
 
+    if kwargs.get("engine") is not None:
+        return  # checked against the engine's own URL once it exists
+    url = _resolve_relative_sqlite_url(
+        kwargs.get("database_url") or config.database_url, project_root.resolve()
+    )
     try:
-        db_path = _backup.sqlite_db_path(config.database_url)
+        db_path = _backup.sqlite_db_path(url)
     except _backup.BackupError:
         return
     if _backup.lock_path(db_path) not in _APP_LOCKS and _backup.server_running(db_path):
@@ -1011,7 +1019,7 @@ def _create_app_inner(
     merged_kwargs.setdefault("project_root", project_root)
     try:
         spa_root = _resolve_frontend_root(config, project_root=project_root)
-        _refuse_boot_while_locked(config)
+        _refuse_boot_while_locked(config, merged_kwargs, project_root)
         pb = Parbaked(app, config=config, banner=False, _spa_root=spa_root, **merged_kwargs)
     except _NoSuchModuleError_pb as exc:
         from parbaked.cli._db import _format_no_such_module

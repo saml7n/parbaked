@@ -109,12 +109,12 @@ def _reserved_path_collision(
     if claim is ClaimResult.KERNEL_OWNED:
         # Exact-match kernel paths echo the offender; subtree matches
         # name the rule.
-        if candidate in {"/auth", "/admin/api"} or candidate.startswith(
-            ("/auth/", "/admin/api/")
-        ):
-            label = "/auth/*" if (
-                candidate == "/auth" or candidate.startswith("/auth/")
-            ) else "/admin/api/*"
+        if candidate in {"/auth", "/admin/api"} or candidate.startswith(("/auth/", "/admin/api/")):
+            label = (
+                "/auth/*"
+                if (candidate == "/auth" or candidate.startswith("/auth/"))
+                else "/admin/api/*"
+            )
         else:
             label = candidate
         return (label, claim)
@@ -197,9 +197,7 @@ def tool_add_route(
     if not isinstance(http_method, str):
         return {
             "ok": False,
-            "error": (
-                f"http_method must be a str, got {type(http_method).__name__}"
-            ),
+            "error": (f"http_method must be a str, got {type(http_method).__name__}"),
         }
     # #695: type-guard ``requires_auth`` BEFORE the filesystem write below.
     # Pre-fix, ``tool_add_route("/x", requires_auth=None)`` (and 42 / "true"
@@ -211,10 +209,7 @@ def tool_add_route(
     if not isinstance(requires_auth, bool):
         return {
             "ok": False,
-            "error": (
-                f"requires_auth must be a bool, got "
-                f"{type(requires_auth).__name__}"
-            ),
+            "error": (f"requires_auth must be a bool, got {type(requires_auth).__name__}"),
         }
     # #755 Lift 1: shared path-arg guards (NUL / control chars,
     # surrogate codepoints, Unicode Cf/Cc) BEFORE the structural
@@ -226,7 +221,10 @@ def tool_add_route(
     # total-length caps (#641 / #648) are also threaded through here
     # so every guard lives in one place.
     reason = validate_path_arg(
-        path, "path", max_segment_len=100, max_total_len=240,
+        path,
+        "path",
+        max_segment_len=100,
+        max_total_len=240,
     )
     if reason is not None:
         return {"ok": False, "error": reason}
@@ -242,8 +240,7 @@ def tool_add_route(
         return {
             "ok": False,
             "error": (
-                f"path {path!r} contains consecutive slashes; "
-                "use a single '/' between segments"
+                f"path {path!r} contains consecutive slashes; use a single '/' between segments"
             ),
         }
     method = http_method.lower()
@@ -361,9 +358,7 @@ def tool_add_route(
     param_names: list[str] = []  # just the {name} bare names, in order
     seen_param = False
     for segment in parts:
-        is_param = (
-            len(segment) >= 2 and segment.startswith("{") and segment.endswith("}")
-        )
+        is_param = len(segment) >= 2 and segment.startswith("{") and segment.endswith("}")
         if is_param:
             inner = segment[1:-1]
             if not inner:
@@ -484,10 +479,7 @@ def tool_add_route(
     # the rejection — the filename ``index.py`` is what causes the
     # mount-prefix drift, regardless of what params hang off it (#15).
     if static_parts[-1] == "index":
-        mounted_at = (
-            "/" if len(static_parts) == 1
-            else "/" + "/".join(static_parts[:-1])
-        )
+        mounted_at = "/" if len(static_parts) == 1 else "/" + "/".join(static_parts[:-1])
         return {
             "ok": False,
             "error": (

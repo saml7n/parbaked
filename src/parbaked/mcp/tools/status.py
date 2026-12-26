@@ -31,7 +31,7 @@ def tool_email_setup_status() -> dict[str, Any]:
     from parbaked.mcp import server as _srv
 
     if not _srv._in_parbaked_project():
-        return _srv._outside_project('email status')
+        return _srv._outside_project("email status")
     from parbaked.cli._db import load_config
     from parbaked.operations.email_status import email_status_dict
 
@@ -60,7 +60,7 @@ def tool_status() -> dict[str, Any]:
     from parbaked.mcp import server as _srv
 
     if not _srv._in_parbaked_project():
-        return _srv._outside_project('status')
+        return _srv._outside_project("status")
 
     from parbaked import __version__
     from parbaked.cli._db import load_config

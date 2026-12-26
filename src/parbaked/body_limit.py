@@ -199,9 +199,7 @@ class BodySizeLimitMiddleware(BaseHTTPMiddleware):
             # values keep their on-wire case; lowercase for the
             # comparison so ``Chunked`` / ``CHUNKED`` are caught too.
             tokens = {tok.strip().lower() for tok in transfer_encoding.split(",")}
-            if "chunked" in tokens and self._path_is_parbaked_owned(
-                request.url.path
-            ):
+            if "chunked" in tokens and self._path_is_parbaked_owned(request.url.path):
                 return JSONResponse(
                     {
                         "detail": (
@@ -228,12 +226,7 @@ class BodySizeLimitMiddleware(BaseHTTPMiddleware):
                     )
                 if declared > self.max_bytes:
                     return JSONResponse(
-                        {
-                            "detail": (
-                                f"Request body too large "
-                                f"(max {self.max_bytes} bytes)."
-                            )
-                        },
+                        {"detail": (f"Request body too large (max {self.max_bytes} bytes).")},
                         status_code=413,
                     )
         return await call_next(request)

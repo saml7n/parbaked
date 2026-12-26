@@ -76,8 +76,7 @@ def verify_password(password: str, hashed: str) -> bool:
 #: through the same 422 + ``detail[*].msg`` channel as every other
 #: composition / length refusal.
 PWNED_PASSWORD_ERROR_MESSAGE: str = (
-    "This password appears in a known-breached password list. "
-    "Please choose a different password."
+    "This password appears in a known-breached password list. Please choose a different password."
 )
 
 

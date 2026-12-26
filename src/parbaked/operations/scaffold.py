@@ -121,11 +121,7 @@ def _parbaked_install_spec() -> str:
                 # can't drift. Fall back to the requested branch / tag if
                 # the installer didn't record a commit (older pip), and
                 # finally to ``main`` if even that's missing.
-                ref = (
-                    vcs.get("commit_id")
-                    or vcs.get("requested_revision")
-                    or "main"
-                )
+                ref = vcs.get("commit_id") or vcs.get("requested_revision") or "main"
                 return f"parbaked[mcp] @ git+{url}@{ref}"
 
     return f"parbaked[mcp]=={_SCAFFOLD_PARBAKED_PIN}"

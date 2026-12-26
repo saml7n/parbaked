@@ -94,10 +94,7 @@ def validate_path_arg(
     # POSIX argv (the #736 trigger) and produce unreadable directory
     # names on disk for non-NUL control bytes (BEL, ESC, etc.).
     if any(ord(c) < 0x20 or c == "\x7f" for c in value):
-        return (
-            f"{field} must not contain NUL bytes or other ASCII "
-            "control characters"
-        )
+        return f"{field} must not contain NUL bytes or other ASCII control characters"
     # Surrogate codepoints (U+D800–U+DFFF) — valid Python str but
     # invalid UTF-8, so the filesystem write raises raw
     # ``UnicodeEncodeError`` past the friendly-error envelope.
@@ -129,8 +126,5 @@ def validate_path_arg(
     if max_segment_len is not None:
         for segment in (s for s in value.split("/") if s):
             if len(segment) > max_segment_len:
-                return (
-                    f"{field} segment too long: {len(segment)} chars "
-                    f"(max {max_segment_len})"
-                )
+                return f"{field} segment too long: {len(segment)} chars (max {max_segment_len})"
     return None

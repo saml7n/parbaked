@@ -140,9 +140,16 @@ def generate_deploy_files(
 # build output directory itself is also excluded so a freshly built
 # ``dist/`` doesn't always count as "newer than itself" via filesystem
 # timestamp quirks.
-_FRONTEND_PREFLIGHT_IGNORED_DIRS: frozenset[str] = frozenset({
-    "node_modules", ".git", ".svelte-kit", ".next", ".vite", ".cache",
-})
+_FRONTEND_PREFLIGHT_IGNORED_DIRS: frozenset[str] = frozenset(
+    {
+        "node_modules",
+        ".git",
+        ".svelte-kit",
+        ".next",
+        ".vite",
+        ".cache",
+    }
+)
 
 
 def _newest_mtime(root: Path, *, ignore_dirs: frozenset[str], skip: Path) -> float:
@@ -163,9 +170,9 @@ def _newest_mtime(root: Path, *, ignore_dirs: frozenset[str], skip: Path) -> flo
         # In-place mutate ``dirnames`` so os.walk doesn't descend into
         # the ignored dirs. Cheaper than the post-hoc filter.
         dirnames[:] = [
-            d for d in dirnames
-            if d not in ignore_dirs
-            and (Path(dirpath) / d).resolve() != skip_resolved
+            d
+            for d in dirnames
+            if d not in ignore_dirs and (Path(dirpath) / d).resolve() != skip_resolved
         ]
         for name in filenames:
             fp = Path(dirpath) / name
@@ -238,6 +245,7 @@ def frontend_preflight(
     npm run build")`` would mis-feed the ``&&`` as an argv token to
     ``npm`` and fail noisily for the wrong reason).
     """
+
     def _emit(level: str, msg: str) -> None:
         if on_message is not None:
             on_message(level, msg)
@@ -274,8 +282,7 @@ def frontend_preflight(
         if dist_newest > 0 and dist_newest >= source_newest:
             _emit(
                 "info",
-                f"Frontend pre-flight: {dist_dir} is up to date — "
-                "skipping local build.",
+                f"Frontend pre-flight: {dist_dir} is up to date — skipping local build.",
             )
             return
     if shutil.which("npm") is None:
@@ -371,9 +378,12 @@ def run_deploy(
     files = generate_deploy_files(config)
     return subprocess.run(
         [
-            "fly", "deploy",
-            "--config", str(files.fly_toml),
-            "--dockerfile", str(files.dockerfile),
+            "fly",
+            "deploy",
+            "--config",
+            str(files.fly_toml),
+            "--dockerfile",
+            str(files.dockerfile),
         ],
         check=False,
     ).returncode

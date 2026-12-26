@@ -43,8 +43,5 @@ def up(conn: Connection) -> None:
     cols = existing_columns(conn)
     if "email_change_nonce" not in cols:
         conn.execute(
-            text(
-                "ALTER TABLE users "
-                "ADD COLUMN email_change_nonce VARCHAR(64) NOT NULL DEFAULT ''"
-            )
+            text("ALTER TABLE users ADD COLUMN email_change_nonce VARCHAR(64) NOT NULL DEFAULT ''")
         )

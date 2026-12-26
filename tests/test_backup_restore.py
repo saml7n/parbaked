@@ -1272,3 +1272,82 @@ def test_restore_keeps_admin_session_revocations(tmp_path: Path) -> None:
     with sqlite3.connect(db) as conn:
         rows = dict(conn.execute("SELECT jti, exp FROM _parbaked_admin_revocations"))
     assert rows == {"logged-out": future}
+
+
+def test_cli_backup_out_failure_keeps_concurrent_writers_exemption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import parbaked.backup as backup_mod
+    from parbaked.backup import MANUAL_MANIFEST
+    from parbaked.cli.cmd_backup import backup as backup_cmd
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('database_url = "sqlite:///./app.db"\n')
+    _make_db(tmp_path / "app.db", "live")
+    bk = tmp_path / ".parbaked" / "backups"
+    out = bk / "parbaked-2020-01-01.db"
+    real = backup_mod.create_backup
+
+    def other_writer_wins_then_fail(db_path: Path, target: Path, **kw):
+        real(db_path, target, **kw)  # an overlapping `backup --out` publishes first
+        raise backup_mod.BackupError("disk full")
+
+    monkeypatch.setattr(backup_mod, "create_backup", other_writer_wins_then_fail)
+    with pytest.raises(BaseException):  # noqa: B017 — typer.Exit
+        backup_cmd(out=out, as_json=True)
+    assert (bk / MANUAL_MANIFEST).read_text() == "parbaked-2020-01-01.db\n"
+    apply_retention(bk, daily=0, weekly=0)
+    assert out.exists()
+
+
+def test_restore_reads_wal_beside_symlink_target(tmp_path: Path) -> None:
+    db = _make_db(tmp_path / "app.db", "live")
+    src_dir = tmp_path / "src"
+    src_dir.mkdir()
+    writer = sqlite3.connect(_make_db(src_dir / "w.db", "checkpointed"))
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("UPDATE marker SET v = 'in-wal'")
+        writer.commit()
+        copy_dir = tmp_path / "copy"
+        copy_dir.mkdir()
+        for suffix in ("", "-wal"):
+            (copy_dir / f"w.db{suffix}").write_bytes((src_dir / f"w.db{suffix}").read_bytes())
+    finally:
+        writer.close()
+    link = tmp_path / "link.db"
+    try:
+        link.symlink_to(copy_dir / "w.db")
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    restore_backup(link, db, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path / "pre")
+    assert _marker(db) == "in-wal"
+
+
+def test_boot_lock_check_uses_project_relative_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from parbaked.runtime import create_app
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "routes").mkdir()
+    (proj / "parbaked.toml").write_text('database_url = "sqlite:///./app.db"\n')
+    db = proj / "app.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE marker (v TEXT)")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    holder = ServerLock(db)
+    assert holder.acquire()
+    try:
+        with pytest.raises(RuntimeError, match="database is locked"):
+            create_app(config_path=proj / "parbaked.toml")
+    finally:
+        holder.release()
+    with sqlite3.connect(db) as conn:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
+    assert tables == {"marker"}  # no migrations ran against the locked database
+    assert not (elsewhere / "app.db").exists()

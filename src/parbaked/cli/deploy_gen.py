@@ -189,7 +189,7 @@ def _validate_frontend_inside_project_root(config: ParbakedConfig) -> None:
             f"    parbaked.toml         # at the repo root, not in server/\n"
             f"    server/               # backend: routes/, models.py\n"
             f"    web/                  # frontend\n\n"
-            f"Then set [frontend] source_dir = \"web\" (no ../)."
+            f'Then set [frontend] source_dir = "web" (no ../).'
         )
 
 
@@ -371,10 +371,16 @@ def ensure_volume(config: ParbakedConfig) -> bool:
     # ``--region`` picks the same region the generated fly.toml uses.
     create = subprocess.run(
         [
-            "fly", "volumes", "create", VOLUME_NAME,
-            "-a", fly_app_name,
-            "--size", "1",
-            "--region", config.fly_region,
+            "fly",
+            "volumes",
+            "create",
+            VOLUME_NAME,
+            "-a",
+            fly_app_name,
+            "--size",
+            "1",
+            "--region",
+            config.fly_region,
             "--yes",
         ],
         check=False,

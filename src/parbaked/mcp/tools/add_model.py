@@ -50,9 +50,7 @@ def _is_safe_annotation(value: str) -> bool:
     if len(tree.body) != 1 or not isinstance(tree.body[0], ast.AnnAssign):
         return False
     annotation = tree.body[0].annotation
-    return all(
-        isinstance(node, _SAFE_ANNOTATION_NODES) for node in ast.walk(annotation)
-    )
+    return all(isinstance(node, _SAFE_ANNOTATION_NODES) for node in ast.walk(annotation))
 
 
 # Field names ``tool_add_model`` auto-generates on every per-user class:
@@ -93,23 +91,25 @@ _PYDANTIC_RESERVED_FIELD_NAMES = frozenset(
 # *SQLAlchemy* half of SQLModel's parentage rather than the Pydantic
 # half. Hand-pinned because these attributes are stable across SQLModel
 # / SQLAlchemy minor versions, unlike Pydantic's ``model_*`` prefix.
-_SQLALCHEMY_RESERVED_FIELD_NAMES = frozenset({
-    "metadata",
-    "registry",
-    "__tablename__",
-    "__table__",
-    "__mapper__",
-    "__table_args__",
-    "__abstract__",
-    # #612: SQLAlchemy private state names that the metaclass silently
-    # swallows at class construction. Worse than #599's crash: the field
-    # vanishes from the class body, ``CREATE TABLE`` runs without the
-    # column, and any consumer write to ``obj._sa_instance_state`` then
-    # corrupts the ORM's session-tracking machinery.
-    "_sa_instance_state",
-    "_sa_class_manager",
-    "_sa_registry",
-})
+_SQLALCHEMY_RESERVED_FIELD_NAMES = frozenset(
+    {
+        "metadata",
+        "registry",
+        "__tablename__",
+        "__table__",
+        "__mapper__",
+        "__table_args__",
+        "__abstract__",
+        # #612: SQLAlchemy private state names that the metaclass silently
+        # swallows at class construction. Worse than #599's crash: the field
+        # vanishes from the class body, ``CREATE TABLE`` runs without the
+        # column, and any consumer write to ``obj._sa_instance_state`` then
+        # corrupts the ORM's session-tracking machinery.
+        "_sa_instance_state",
+        "_sa_class_manager",
+        "_sa_registry",
+    }
+)
 
 # #612: Python dunder names (``__init__`` / ``__init_subclass__`` /
 # ``__class_getitem__`` / ``__set_name__`` / etc.) are class-protocol
@@ -130,9 +130,7 @@ _DUNDER_FIELD_NAME_RE = re.compile(r"^__\w+__$")
 _PRIVATE_FIELD_NAME_RE = re.compile(r"^_[^_]")
 
 # Combined reserved set used by ``tool_add_model``'s field-name check.
-_RESERVED_FIELD_NAMES = (
-    _PYDANTIC_RESERVED_FIELD_NAMES | _SQLALCHEMY_RESERVED_FIELD_NAMES
-)
+_RESERVED_FIELD_NAMES = _PYDANTIC_RESERVED_FIELD_NAMES | _SQLALCHEMY_RESERVED_FIELD_NAMES
 
 
 # Names ``tool_add_model`` is willing to write into a field annotation
@@ -150,27 +148,27 @@ _RESERVED_FIELD_NAMES = (
 # but the alternative is writing a class body that crashes on the next
 # ``parbaked dev`` reload with ``NameError``. Hand-editing ``models.py``
 # is the documented escape hatch.
-_AUTO_IMPORTABLE_BUILTIN_TYPES = frozenset({
-    "str",
-    "int",
-    "float",
-    "bool",
-    "bytes",
-    # #623: ``list`` / ``dict`` / ``tuple`` / ``set`` (and their generics)
-    # are deliberately omitted. SQLAlchemy's column-type inference has no
-    # mapping for raw Python containers and the next ``parbaked dev``
-    # boot crashes with ``ValueError: <class 'list'> has no matching
-    # SQLAlchemy type`` — same write-then-fail family as #524 / #522 /
-    # #617. Hand-editing ``models.py`` with a ``sa_column=Column(JSON)``
-    # is the documented escape hatch.
-})
+_AUTO_IMPORTABLE_BUILTIN_TYPES = frozenset(
+    {
+        "str",
+        "int",
+        "float",
+        "bool",
+        "bytes",
+        # #623: ``list`` / ``dict`` / ``tuple`` / ``set`` (and their generics)
+        # are deliberately omitted. SQLAlchemy's column-type inference has no
+        # mapping for raw Python containers and the next ``parbaked dev``
+        # boot crashes with ``ValueError: <class 'list'> has no matching
+        # SQLAlchemy type`` — same write-then-fail family as #524 / #522 /
+        # #617. Hand-editing ``models.py`` with a ``sa_column=Column(JSON)``
+        # is the documented escape hatch.
+    }
+)
 _AUTO_IMPORTABLE_STDLIB_TYPES: dict[str, str] = {
     "UUID": "from uuid import UUID",
     "datetime": "from datetime import datetime",
 }
-_AUTO_IMPORTABLE_TYPES = (
-    _AUTO_IMPORTABLE_BUILTIN_TYPES | _AUTO_IMPORTABLE_STDLIB_TYPES.keys()
-)
+_AUTO_IMPORTABLE_TYPES = _AUTO_IMPORTABLE_BUILTIN_TYPES | _AUTO_IMPORTABLE_STDLIB_TYPES.keys()
 
 
 def _collect_annotation_root_names(value: str) -> set[str]:
@@ -261,9 +259,7 @@ def _top_level_unsupported_annotation(value: str) -> str | None:
         (ast.Attribute, ast.Tuple, ast.Constant, ast.Subscript),
     ):
         return ast.unparse(annotation)
-    if isinstance(annotation, ast.BinOp) and not _is_safe_optional_binop(
-        annotation
-    ):
+    if isinstance(annotation, ast.BinOp) and not _is_safe_optional_binop(annotation):
         return ast.unparse(annotation)
     return None
 
@@ -335,14 +331,16 @@ def _collect_top_level_class_names(source: str) -> set[str]:
 #
 # Tests pin the full set so a future kernel-owned SQLModel can't slip
 # past this guard.
-_RESERVED_MODEL_NAMES = frozenset({
-    "User",
-    "UserStatus",
-    "SchemaVersion",
-    "AdminSigninNonce",
-    "AdminRevocation",
-    "JobRecord",
-})
+_RESERVED_MODEL_NAMES = frozenset(
+    {
+        "User",
+        "UserStatus",
+        "SchemaVersion",
+        "AdminSigninNonce",
+        "AdminRevocation",
+        "JobRecord",
+    }
+)
 
 
 # #928: SQLModel / SQLAlchemy / Pydantic framework symbols that the
@@ -399,16 +397,18 @@ _RESERVED_MODEL_NAMES = frozenset({
 # at the same registry key. An agent capitalizing or mis-casing the name
 # (a plausible vibe-coding move) still gets the reservation rejection
 # on iteration #1.
-_FRAMEWORK_RESERVED_MODEL_NAMES = frozenset({
-    "Users",
-    "Session",
-    "Base",
-    "BaseModel",
-    "Field",
-    "Column",
-    "Relationship",
-    "SQLModel",
-})
+_FRAMEWORK_RESERVED_MODEL_NAMES = frozenset(
+    {
+        "Users",
+        "Session",
+        "Base",
+        "BaseModel",
+        "Field",
+        "Column",
+        "Relationship",
+        "SQLModel",
+    }
+)
 
 
 def _reserved_collision(name: str) -> tuple[str, str] | None:
@@ -656,9 +656,7 @@ def tool_add_model(
     if not isinstance(fields, dict):
         return {
             "ok": False,
-            "error": (
-                f"fields must be a dict, got {type(fields).__name__}"
-            ),
+            "error": (f"fields must be a dict, got {type(fields).__name__}"),
         }
     # #682: non-string keys leaked ``AttributeError`` from the downstream
     # ``.isidentifier()`` / ``.startswith()`` validators (same #642 family).
@@ -666,10 +664,7 @@ def tool_add_model(
         if not isinstance(k, str):
             return {
                 "ok": False,
-                "error": (
-                    f"every field name must be a str, got "
-                    f"{type(k).__name__}"
-                ),
+                "error": (f"every field name must be a str, got {type(k).__name__}"),
             }
     # #695: type-guard ``per_user`` BEFORE the models.py write below.
     # Pre-fix, ``tool_add_model("X", {}, per_user=None)`` (and 42 / "true"
@@ -679,9 +674,7 @@ def tool_add_model(
     if not isinstance(per_user, bool):
         return {
             "ok": False,
-            "error": (
-                f"per_user must be a bool, got {type(per_user).__name__}"
-            ),
+            "error": (f"per_user must be a bool, got {type(per_user).__name__}"),
         }
     if not name:
         return {
@@ -731,11 +724,7 @@ def tool_add_model(
                 f"a domain-specific noun)."
             ),
         }
-    if (
-        not name.isidentifier()
-        or not name[0].isupper()
-        or keyword.iskeyword(name)
-    ):
+    if not name.isidentifier() or not name[0].isupper() or keyword.iskeyword(name):
         return {
             "ok": False,
             "error": (
@@ -757,9 +746,7 @@ def tool_add_model(
     # ``user_id`` is only generated on per_user=True tables — rejecting
     # ``user_id`` on a global table would be a false positive.
     auto_field_set = (
-        _RESERVED_AUTO_FIELD_NAMES_PER_USER
-        if per_user
-        else _RESERVED_AUTO_FIELD_NAMES_GLOBAL
+        _RESERVED_AUTO_FIELD_NAMES_PER_USER if per_user else _RESERVED_AUTO_FIELD_NAMES_GLOBAL
     )
     for field_name in fields:
         if field_name in auto_field_set:
@@ -889,7 +876,8 @@ def tool_add_model(
         offending = _top_level_unsupported_annotation(annotation)
         if offending is None:
             unsupported = sorted(
-                n for n in _collect_annotation_root_names(annotation)
+                n
+                for n in _collect_annotation_root_names(annotation)
                 if n not in _AUTO_IMPORTABLE_TYPES
             )
             if unsupported:
@@ -948,20 +936,20 @@ def tool_add_model(
 
     field_lines = "\n".join(f"    {k}: {v}" for k, v in fields.items())
     if per_user:
-        block = textwrap.dedent(f'''
+        block = textwrap.dedent(f"""
 
             class {name}(SQLModel, table=True):
                 id: int | None = Field(default=None, primary_key=True)
                 user_id: UUID = Field(foreign_key="users.id")
-            ''')
+            """)
     else:
         # Global table — no user_id foreign key. Caller adds whatever
         # columns make sense via ``fields``.
-        block = textwrap.dedent(f'''
+        block = textwrap.dedent(f"""
 
             class {name}(SQLModel, table=True):
                 id: int | None = Field(default=None, primary_key=True)
-            ''')
+            """)
     if field_lines:
         block += field_lines + "\n"
 
@@ -993,9 +981,9 @@ def tool_add_model(
             required_imports[stdlib_name] = stdlib_import
 
     have = _collect_imported_names(existing_source)
-    missing_statements = sorted({
-        stmt for name_, stmt in required_imports.items() if name_ not in have
-    })
+    missing_statements = sorted(
+        {stmt for name_, stmt in required_imports.items() if name_ not in have}
+    )
 
     new_source = _insert_imports(existing_source, missing_statements) + block
 

@@ -61,9 +61,15 @@ jobs_app = typer.Typer(
 )
 
 
-_VALID_STATUS_FILTERS = frozenset({
-    "pending", "running", "done", "failed", "cancelled",
-})
+_VALID_STATUS_FILTERS = frozenset(
+    {
+        "pending",
+        "running",
+        "done",
+        "failed",
+        "cancelled",
+    }
+)
 
 
 # Family of exceptions that can fire when SQLAlchemy materialises a
@@ -112,8 +118,8 @@ def _corrupt_row_error(exc: Exception) -> str:
     return (
         "_parbaked_jobs row failed to deserialise — likely off-band "
         "row corruption (hand-edited DB or raw SQL write). Open the "
-        "DB directly to inspect: `sqlite3 parbaked.db \"SELECT * FROM "
-        f"_parbaked_jobs\"`. Underlying error: {type(exc).__name__}: "
+        'DB directly to inspect: `sqlite3 parbaked.db "SELECT * FROM '
+        f'_parbaked_jobs"`. Underlying error: {type(exc).__name__}: '
         f"{exc}"
     )
 
@@ -161,10 +167,7 @@ def list_jobs(
         # CLI ``--json`` and MCP responses are textually identical for
         # the same input — agents grepping either surface match the
         # same string. Tester filed as #516.
-        msg = (
-            f"unknown status {status!r}. Allowed: "
-            "pending, running, done, failed, cancelled."
-        )
+        msg = f"unknown status {status!r}. Allowed: pending, running, done, failed, cancelled."
         if as_json:
             print(_json.dumps({"ok": False, "error": msg}), file=_sys.stderr)
             raise typer.Exit(1)
@@ -180,13 +183,15 @@ def list_jobs(
         if "no such table" in str(exc).lower():
             if as_json:
                 print(
-                    _json.dumps({
-                        "ok": False,
-                        "error": (
-                            "_parbaked_jobs table not initialized — run "
-                            "`parbaked dev` once to apply migrations"
-                        ),
-                    }),
+                    _json.dumps(
+                        {
+                            "ok": False,
+                            "error": (
+                                "_parbaked_jobs table not initialized — run "
+                                "`parbaked dev` once to apply migrations"
+                            ),
+                        }
+                    ),
                     file=_sys.stderr,
                 )
                 raise typer.Exit(1) from exc
