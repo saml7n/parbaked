@@ -194,13 +194,11 @@ def _locked(path: Path) -> bool:
 def _looks_live(path: Path) -> bool:
     """A DB a server has open (lock file) or with uncheckpointed sidecars.
 
-    A server lock always means live, whatever the name. Without one,
-    pre-restore copies may keep a WAL/journal for recovery. Even a stale
-    lock file counts here: listing errs on the side of hiding."""
+    Files with a WAL/journal (including pre-restore copies kept for
+    recovery) are hidden: a single-file download would miss committed
+    data. Even a stale lock file counts: listing errs on the side of hiding."""
     if _lock_file_present(path):
         return True
-    if path.name.startswith("pre-restore-"):
-        return False
     return any(_exists(path.with_name(path.name + s)) for s in ("-wal", "-journal"))
 
 
