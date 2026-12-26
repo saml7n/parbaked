@@ -2,11 +2,11 @@
 
 > Parbaked v1.5.0 scaffolds a Python 3.11+ FastAPI backend for invite-only hobby apps and small private tools. It is designed for one instance with SQLite, not public self-service signup or horizontal scaling.
 
-- Scaffold in one command: `uvx parbaked new myapp`. Then run `cd myapp` and `uv run parbaked dev` (or `parbaked dev` if the CLI is on PATH).
-- Ordinary signups require approval in the admin UI at `/auth/admin`; operators can also create single-use, pre-approved invite links with `parbaked users invite`.
+- Scaffold in one command: `uvx parbaked new myapp`. Then run `cd myapp`, `uv add 'parbaked[mcp]==1.5.0'` to update the scaffold's older runtime pin, and `uv run parbaked dev`.
+- Ordinary signups require approval in the admin UI at `/auth/admin`; operators can also create single-use, pre-approved invite links with `uv run parbaked users invite`.
 - Define SQLite-backed SQLModel tables in `models.py`, add FastAPI routers under `routes/`, and use the durable SQLite job queue in `parbaked.queue`. The kernel owns the FastAPI entrypoint.
-- Run the local stdio MCP server with `uvx parbaked mcp` to give agents project tools. Run `parbaked doctor` from the project root for preflight checks.
-- Run `parbaked eject --standalone` to export code and data with a FastAPI entrypoint that does not require Parbaked. Plain `parbaked eject` exports without generating that independent runtime.
+- Run the local stdio MCP server with `uvx parbaked mcp` to give agents project tools. Run `uv run parbaked doctor` from the project root for preflight checks.
+- Run `uv run parbaked eject --standalone` to export code and data with a FastAPI entrypoint that does not require Parbaked. Without `--standalone`, eject exports without generating that independent runtime.
 
 ## Documentation
 

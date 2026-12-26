@@ -14,8 +14,11 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and use Py
 ```sh
 uvx parbaked==1.5.0 new myapp
 cd myapp
+uv add 'parbaked[mcp]==1.5.0'
 uv run parbaked dev
 ```
+
+The v1.5.0 scaffolder still pins an older runtime. Update the project pin with `uv add` as shown before using v1.5.0 features.
 
 Open `http://localhost:8000/` for the starter and `http://localhost:8000/auth/admin` for admin. With the default local password flow, use the admin password shown in the terminal. Ordinary signups cannot sign in until approved; for a pre-approved signup link, use `uv run parbaked users invite` and share the link privately.
 
