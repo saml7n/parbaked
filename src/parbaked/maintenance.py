@@ -8,9 +8,9 @@ from enum import StrEnum
 from html import escape
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.engine import URL, make_url
 from starlette._utils import get_route_path
 from starlette.concurrency import run_in_threadpool
@@ -31,6 +31,12 @@ class MaintenanceOptions(BaseModel):
     message: str | None = None
     retry_after: int | None = Field(default=None, ge=0)
 
+    @model_validator(mode="after")
+    def _validate_enabled_mode(self) -> MaintenanceOptions:
+        if self.enabled and self.mode == MaintenanceMode.off:
+            raise ValueError("mode cannot be 'off' when enabled is True")
+        return self
+
 
 class MaintenanceState(BaseModel, frozen=True):
     enabled: bool = False
@@ -46,10 +52,15 @@ def _state_path(database_url: str | URL) -> Path | None:
     if url.get_backend_name() != "sqlite" or not database or database == ":memory:":
         return None
     if database.startswith("file:") and url.query.get("uri") in {"true", "1", "yes", "on"}:
+        if database.startswith("file://"):
+            uri = urlparse(database)
+            if uri.netloc not in {"", "localhost"}:
+                return None
+            database = f"file:{uri.path}"
         database = unquote(database.removeprefix("file:"))
         if not database or database == ":memory:" or url.query.get("mode") == "memory":
             return None
-    return Path(f"{database}.maintenance.json").absolute()
+    return Path(f"{Path(database).resolve()}.maintenance.json")
 
 
 class MaintenanceStore:
@@ -67,10 +78,15 @@ class MaintenanceStore:
         return MaintenanceState.model_validate_json(data)
 
     def update(self, options: MaintenanceOptions) -> MaintenanceState:
-        mode = (options.mode or MaintenanceMode.full) if options.enabled else MaintenanceMode.off
+        if not options.enabled:
+            if self.path is not None:
+                self.path.unlink(missing_ok=True)
+            self._state = MaintenanceState()
+            return self._state
+
         state = MaintenanceState(
-            enabled=mode != MaintenanceMode.off,
-            mode=mode,
+            enabled=True,
+            mode=options.mode or MaintenanceMode.full,
             message=options.message,
             retry_after=options.retry_after,
             updated_at=datetime.now(UTC).isoformat(),
@@ -83,6 +99,7 @@ class MaintenanceStore:
                 try:
                     temp.write(state.model_dump_json().encode("utf-8"))
                     temp.close()
+                    os.chmod(temp_path, 0o644)
                     os.replace(temp_path, self.path)
                 finally:
                     temp_path.unlink(missing_ok=True)
@@ -134,10 +151,13 @@ class MaintenanceModeMiddleware:
 
         store: MaintenanceStore = scope["app"].state.maintenance
         state = await run_in_threadpool(store.read) if store.path is not None else store.read()
+        invite_token = (
+            path.removeprefix("/auth/invite/") if path.startswith("/auth/invite/") else ""
+        )
         blocked = state.mode == MaintenanceMode.full or (
             state.mode == MaintenanceMode.signups
             and scope["method"] == "POST"
-            and path == "/auth/signup"
+            and (path == "/auth/signup" or (invite_token and "/" not in invite_token))
         )
         if not state.enabled or not blocked:
             await self.app(scope, receive, send)

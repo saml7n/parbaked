@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 from datetime import datetime, timedelta
 from io import StringIO
 from pathlib import Path
@@ -74,7 +76,25 @@ def test_file_store_defaults_and_replacement_without_sqlite(tmp_path):
     assert store.read() == state
     store.update(MaintenanceOptions(enabled=False))
     assert store.read().mode == "off"
-    assert list(tmp_path.iterdir()) == [tmp_path / "app.db.maintenance.json"]
+    assert list(tmp_path.iterdir()) == []
+    assert store.update(MaintenanceOptions(enabled=False)) == store.read()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits")
+def test_sidecar_is_readable_by_server_running_as_a_different_user(tmp_path):
+    store = MaintenanceStore(f"sqlite:///{tmp_path / 'app.db'}")
+    store.update(MaintenanceOptions(enabled=True))
+    assert stat.S_IMODE(store.path.stat().st_mode) == 0o644
+
+
+def test_localhost_sqlite_uri_shares_state_with_plain_path(tmp_path):
+    db = tmp_path / "app with spaces.db"
+    store = MaintenanceStore(f"sqlite:///{db}")
+    localhost = db.as_uri().replace("file://", "file://localhost", 1)
+    uri_store = MaintenanceStore(f"sqlite:///{localhost}?uri=true")
+    assert uri_store.path == store.path
+    enabled = uri_store.update(MaintenanceOptions(enabled=True))
+    assert store.read() == enabled
 
 
 @pytest.mark.parametrize(
@@ -131,6 +151,26 @@ def test_signup_pause_only_blocks_signup_posts(setup):
     assert client.get("/custom").status_code == 200
     store.update(MaintenanceOptions(enabled=False))
     assert client.post("/auth/signup", json={}).status_code == 422
+
+
+def test_signup_pause_blocks_invite_redemption_but_not_invite_pages(setup):
+    client, pb, store = setup
+    signup = {
+        "email": "invitee@example.com",
+        "name": "Invitee",
+        "password": "Example-parbaked-534!",
+    }
+    invite = client.post(
+        "/admin/api/users/invite", headers=_bearer(pb), json={"email": signup["email"]}
+    )
+    assert invite.status_code == 200
+    url = invite.json()["invite_url"]
+    store.update(MaintenanceOptions(enabled=True, mode="signups"))
+    assert client.get(url).status_code == 200
+    assert client.post(url, json=signup).status_code == 503
+    assert client.post(f"{url}/", data=signup).status_code == 503
+    store.update(MaintenanceOptions(enabled=False))
+    assert client.post(url, json=signup).status_code == 201
 
 
 @pytest.mark.parametrize(
@@ -193,6 +233,15 @@ def test_invalid_api_updates_leave_state_unchanged(setup, payload):
     if payload:
         payload = {"enabled": True, **payload}
     assert client.post(API, headers=_bearer(pb), json=payload).status_code == 422
+    assert store.read() == original
+
+
+def test_enabling_with_mode_off_is_rejected_without_changing_live_state(setup):
+    client, pb, store = setup
+    original = store.update(MaintenanceOptions(enabled=True))
+    response = client.post(API, headers=_bearer(pb), json={"enabled": True, "mode": "off"})
+    assert response.status_code == 422
+    assert "mode cannot be 'off' when enabled is True" in response.json()["detail"][0]["msg"]
     assert store.read() == original
 
 
@@ -271,3 +320,27 @@ def test_cli_rejects_invalid_options_and_unsupported_context(tmp_path, monkeypat
         "ok": False,
         "error": "Maintenance CLI requires file-backed SQLite.",
     }
+
+
+def test_cli_via_sqlite_symlink_updates_running_app(setup, tmp_path, monkeypatch):
+    client, _, store = setup
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").touch()
+    try:
+        (tmp_path / "alias.db").symlink_to("test.db")
+    except (NotImplementedError, OSError) as exc:
+        if os.name != "nt":
+            raise
+        pytest.skip(f"SQLite symlink unavailable: {exc}")
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", "sqlite:///alias.db")
+
+    result = RUNNER.invoke(cli_app, ["maintenance", "on", "--json"])
+    assert result.exit_code == 0, result.output
+    assert client.get("/custom").status_code == 503
+    assert store.path.exists()
+    assert not (tmp_path / "alias.db.maintenance.json").exists()
+
+    result = RUNNER.invoke(cli_app, ["maintenance", "off", "--json"])
+    assert result.exit_code == 0, result.output
+    assert client.get("/custom").status_code == 200
+    assert not store.path.exists()
