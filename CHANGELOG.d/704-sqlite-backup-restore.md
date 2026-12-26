@@ -9,7 +9,8 @@
 
 - Generated `fly.toml` sets `PARBAKED_BACKUPS_DIR=/data/backups` so backups persist on the existing `parbaked_data` volume. A second `[[mounts]]` entry is not used because a Fly Machine can mount only one volume (#704).
 - The scaffolded `.gitignore` ignores `*.server.lock` (#704).
-- The server refuses to boot while another server or `parbaked restore` holds the database lock (#704).
+- The server refuses to boot while another server or `parbaked restore` holds the database lock, so a second worker on the same SQLite file (e.g. `--workers 4`) no longer starts; the README and AGENTS.md examples now use one worker (#704).
+- The admin Backups page hides pre-restore copies that kept a WAL or journal file, since a single-file download would miss committed data; the copy and its sidecars stay on disk for recovery (#704).
 - Backups are written in rollback-journal mode, and restore validates backups without creating `-wal`/`-shm` files (#704).
 - Restore keeps unexpired admin-session revocations from the live database, so restoring an older snapshot cannot revive a logged-out admin session (#704).
 

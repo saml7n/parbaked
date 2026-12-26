@@ -911,10 +911,12 @@ def test_orphan_move_across_filesystems_is_private(
     assert not (tmp_path / "app.db-wal").exists()
 
 
-def test_list_backups_shows_pre_restore_copy_with_sidecar(tmp_path: Path) -> None:
+@pytest.mark.parametrize("sidecar", ["-wal", "-journal"])
+def test_list_backups_hides_pre_restore_copy_with_sidecar(tmp_path: Path, sidecar: str) -> None:
     (tmp_path / "pre-restore-20260101T000000Z.db").write_bytes(b"raw")
-    (tmp_path / "pre-restore-20260101T000000Z.db-wal").write_bytes(b"wal")
-    assert [b.name for b in list_backups(tmp_path)] == ["pre-restore-20260101T000000Z.db"]
+    (tmp_path / "pre-restore-20260102T000000Z.db").write_bytes(b"raw")
+    (tmp_path / f"pre-restore-20260101T000000Z.db{sidecar}").write_bytes(b"side")
+    assert [b.name for b in list_backups(tmp_path)] == ["pre-restore-20260102T000000Z.db"]
 
 
 def test_server_lock_with_too_long_name_does_not_raise(tmp_path: Path) -> None:
@@ -998,7 +1000,6 @@ def test_list_backups_hides_live_db_named_pre_restore(tmp_path: Path) -> None:
         assert list_backups(tmp_path) == []
     finally:
         lock.release()
-    (tmp_path / "pre-restore-live.db-wal").write_bytes(b"wal")
     assert list_backups(tmp_path, live=live) == []
     assert [b.name for b in list_backups(tmp_path)] == ["pre-restore-live.db"]
 
@@ -1407,6 +1408,34 @@ def test_create_app_accepts_none_project_root(tmp_path: Path) -> None:
     app = create_app(config_path=tmp_path / "parbaked.toml", project_root=None)
     with TestClient(app):
         assert app.state.parbaked_db_path == (tmp_path / "app.db").resolve()
+
+
+def test_none_project_root_locks_the_database_it_migrates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from parbaked.runtime import create_app
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "routes").mkdir()
+    (proj / "parbaked.toml").write_text('database_url = "sqlite:///./app.db"\n')
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    db = cwd / "app.db"  # Parbaked resolves against cwd when project_root=None
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE marker (v TEXT)")
+    holder = ServerLock(db)
+    assert holder.acquire()
+    try:
+        with pytest.raises(RuntimeError, match="database is locked"):
+            create_app(config_path=proj / "parbaked.toml", project_root=None)
+    finally:
+        holder.release()
+    with sqlite3.connect(db) as conn:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
+    assert tables == {"marker"}  # no migrations ran against the locked database
+    assert not (proj / "app.db").exists()
 
 
 def test_cli_backup_refuses_locked_default_destination(project: Path) -> None:
