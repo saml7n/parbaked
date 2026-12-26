@@ -534,7 +534,7 @@ def _render_jobs_dashboard(
     from pydantic import ValidationError as _PydValidationError
     from sqlalchemy.exc import InvalidRequestError as _InvalidRequestError
 
-    from parbaked.queue import JobRecord
+    from parbaked.queue import JobRecord, _load_job_records
 
     if status_filter not in _JOBS_DASHBOARD_FILTERS:
         # Silently coerce — see docstring. An invalid filter shows the
@@ -571,12 +571,11 @@ def _render_jobs_dashboard(
     # structural-discipline default (Sam 2026-05-24) widens it
     # alongside the headline fix.
     try:
-        rows = list(
-            session.exec(
-                base_query.order_by(JobRecord.enqueued_at.desc())
-                .limit(_JOBS_DASHBOARD_PAGE_SIZE)
-                .offset(offset)
-            ).all()
+        rows = _load_job_records(
+            session,
+            base_query.order_by(JobRecord.enqueued_at.desc())
+            .limit(_JOBS_DASHBOARD_PAGE_SIZE)
+            .offset(offset),
         )
     except (ValueError, _PydValidationError, _InvalidRequestError) as exc:
         logger.error("Admin jobs dashboard could not load job rows (%s)", type(exc).__name__)
@@ -1244,6 +1243,7 @@ def build_admin_router(
         dependencies=[Depends(_require_admin)],
     )
     def jobs_dashboard(
+        request: Request,
         session: Session = Depends(get_session),
         # ``status`` collides with the FastAPI ``status`` module imported
         # at the top — alias to ``status_filter`` internally but expose
@@ -1255,9 +1255,11 @@ def build_admin_router(
         job_type: str = Query("all", alias="type"),
     ) -> HTMLResponse:
         if job_type == "recurring":
-            csrf = _mint_csrf()
-            response = _render_recurring_dashboard(session, config, prefix, csrf)
-            _set_csrf_cookie(response, csrf)
+            csrf = request.cookies.get(_CSRF_COOKIE)
+            response_csrf = csrf or _mint_csrf()
+            response = _render_recurring_dashboard(session, config, prefix, response_csrf)
+            if not csrf:
+                _set_csrf_cookie(response, response_csrf)
             return response
         response = _render_jobs_dashboard(
             session,

@@ -35,6 +35,7 @@ from parbaked.cli._project import NoDoubleSuggestionGroup, require_in_project
 from parbaked.operations.recurring_jobs import recurring_jobs_operation
 from parbaked.queue import (
     JobRecord,
+    _load_job_records,
     _record_to_dict,
 )
 from parbaked.queue import (
@@ -179,7 +180,7 @@ def list_jobs(
         query = select(JobRecord)
         if status is not None:
             query = query.where(JobRecord.status == status)
-        rows = session.exec(query.order_by(JobRecord.enqueued_at)).all()
+        rows = _load_job_records(session, query.order_by(JobRecord.enqueued_at))
     except OperationalError as exc:
         if "no such table" in str(exc).lower():
             if as_json:

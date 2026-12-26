@@ -133,14 +133,14 @@ def tool_jobs_list(status: str | None = None) -> dict[str, Any]:
     from sqlmodel import select
 
     from parbaked.cli._db import open_session
-    from parbaked.queue import JobRecord, _record_to_dict
+    from parbaked.queue import JobRecord, _load_job_records, _record_to_dict
 
     session = next(open_session())
     try:
         query = select(JobRecord)
         if status is not None:
             query = query.where(JobRecord.status == status)
-        rows = session.exec(query.order_by(JobRecord.enqueued_at)).all()
+        rows = _load_job_records(session, query.order_by(JobRecord.enqueued_at))
     except OperationalError as exc:
         if "no such table" in str(exc).lower():
             return {

@@ -141,6 +141,7 @@ is time-based.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import json
 import logging
 import multiprocessing
@@ -158,9 +159,12 @@ from typing import Any, Literal, Protocol
 
 from pydantic import ValidationError as _PydValidationError
 from sqlalchemy import Index, create_engine, func, text, update
+from sqlalchemy import inspect as inspect_db
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.exc import InvalidRequestError as _InvalidRequestError
+from sqlalchemy.orm import defer
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlmodel import Field, Session, SQLModel, select
 
 # #1009 hoist: the canonical naive-is-UTC coercion moved to the
@@ -689,6 +693,13 @@ def clear_registry() -> None:
     _RECURRING_REGISTRY.clear()
 
 
+def _recurring_key(path: str) -> str:
+    module, sep, suffix = path.partition(".")
+    if sep and module.startswith("parbaked_routes_"):
+        return f"parbaked_routes.{suffix}"
+    return path
+
+
 def _resolve_registered_function(function_ref: str) -> Callable[..., Any] | None:
     """Look up ``function_ref`` in ``_REGISTRY``, with a backwards-compatible
     fallback for legacy ``parbaked_routes.<module>.<func>`` refs persisted
@@ -944,7 +955,11 @@ def register(
             raise TypeError(f"register() requires a callable; got {type(target).__name__}.")
         path = _dotted_path(target)
         if schedule is not None:
-            if len(path) > 256:
+            try:
+                inspect.signature(target).bind()
+            except (TypeError, ValueError) as exc:
+                raise ValueError("recurring jobs must be callable without arguments") from exc
+            if len(_recurring_key(path)) > 256:
                 raise ValueError("recurring job function path must be at most 256 characters")
             _RECURRING_REGISTRY[path] = (schedule, policy)
         else:
@@ -1462,6 +1477,32 @@ def _record_to_dict(job: JobRecord) -> dict[str, Any]:
     }
 
 
+def _job_record_options(session: Session) -> tuple:
+    db = inspect_db(session.connection())
+    if db.has_table(JobRecord.__tablename__) and not any(
+        col["name"] == "recurring_key" for col in db.get_columns(JobRecord.__tablename__)
+    ):
+        return (defer(JobRecord.recurring_key),)
+    return ()
+
+
+def _load_job_records(session: Session, query) -> list[JobRecord]:
+    options = _job_record_options(session)
+    rows = list(session.exec(query.options(*options)))
+    if options:
+        for row in rows:
+            set_committed_value(row, "recurring_key", None)
+    return rows
+
+
+def _get_operator_job(session: Session, job_id: int) -> JobRecord | None:
+    options = _job_record_options(session)
+    row = session.get(JobRecord, job_id, options=options)
+    if row is not None and options:
+        set_committed_value(row, "recurring_key", None)
+    return row
+
+
 def _recurring_to_dict(record: RecurringJobRecord) -> dict[str, Any]:
     return {
         "recurring_key": record.recurring_key,
@@ -1474,7 +1515,11 @@ def _recurring_to_dict(record: RecurringJobRecord) -> dict[str, Any]:
 
 
 def list_recurring_jobs(session: Session) -> list[dict[str, Any]]:
-    rows = session.exec(select(RecurringJobRecord).order_by(RecurringJobRecord.recurring_key))
+    rows = session.exec(
+        select(RecurringJobRecord)
+        .where(RecurringJobRecord.function_ref != "")
+        .order_by(RecurringJobRecord.recurring_key)
+    )
     return [_recurring_to_dict(row) for row in rows]
 
 
@@ -1514,6 +1559,14 @@ def _cancel_pending_recurring(session: Session, key: str, now: datetime) -> None
     )
 
 
+def _retarget_pending_recurring(session: Session, key: str, function_ref: str) -> None:
+    session.execute(
+        update(JobRecord)
+        .where(JobRecord.recurring_key == key, JobRecord.status == "pending")
+        .values(function_ref=function_ref)
+    )
+
+
 def pause_recurring_job(session: Session, recurring_key: str) -> dict[str, Any]:
     return _set_recurring_paused(session, recurring_key, paused=True, now=_utcnow())
 
@@ -1534,6 +1587,9 @@ def _set_recurring_paused(
     if record is None:
         session.rollback()
         return {"ok": False, "error": f"no recurring job with key {key!r}"}
+    if not record.function_ref:
+        session.rollback()
+        return {"ok": False, "error": f"recurring job {key!r} is no longer registered"}
     changed = record.paused != paused
     record.paused = paused
     record.updated_at = now
@@ -1633,11 +1689,13 @@ class JobWorker:
         clock: Clock | None = None,
         poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+        route_namespace: str | None = None,
     ) -> None:
         self.engine = engine
         self.clock: Clock = clock if clock is not None else RealClock()
         self.poll_interval_seconds = poll_interval_seconds
         self.max_attempts = max_attempts
+        self._route_namespace = route_namespace
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._process_lock = threading.Lock()
@@ -1680,21 +1738,41 @@ class JobWorker:
 
     def sync_recurring_jobs(self) -> None:
         """Ensure each registered, unpaused schedule has an active run."""
-        if not _RECURRING_REGISTRY:
+        if not inspect_db(self.engine).has_table(RecurringJobRecord.__tablename__):
             return
+        registrations = {
+            _recurring_key(path): (path, schedule, policy)
+            for path, (schedule, policy) in _RECURRING_REGISTRY.items()
+            if self._route_namespace is None
+            or not path.startswith("parbaked_routes_")
+            or path.startswith(f"parbaked_routes_{self._route_namespace}.")
+        }
         now = self.clock.now()
         with Session(self.engine) as session:
             session.execute(text("BEGIN IMMEDIATE"))
-            for key, (schedule, policy) in _RECURRING_REGISTRY.items():
-                record = session.get(RecurringJobRecord, key)
+            persisted = {row.recurring_key: row for row in session.exec(select(RecurringJobRecord))}
+            for key, record in persisted.items():
+                if key not in registrations and record.function_ref:
+                    _cancel_pending_recurring(session, key, now)
+                    record.function_ref = ""
+                    record.next_run_at = None
+                    record.updated_at = now
+            for key, (path, schedule, policy) in registrations.items():
+                record = persisted.get(key)
                 if record is None:
                     record = RecurringJobRecord(
                         recurring_key=key,
-                        function_ref=key,
+                        function_ref=path,
                         schedule=schedule,
                         policy_json=policy.to_json(),
                     )
                     session.add(record)
+                elif record.schedule != schedule:
+                    _cancel_pending_recurring(session, key, now)
+                    record.next_run_at = None
+                elif record.function_ref != path:
+                    _retarget_pending_recurring(session, key, path)
+                record.function_ref = path
                 record.schedule = schedule
                 record.policy_json = policy.to_json()
                 record.updated_at = now
@@ -1894,8 +1972,8 @@ class JobWorker:
     def _pick_eligible_job(self) -> JobRecord | None:
         """Return the next eligible row, or ``None``.
 
-        Pulls a small batch (10) of pending rows ordered by
-        ``enqueued_at`` and applies three Python-side filters:
+        Skips future scheduled rows before selecting a small batch (10)
+        ordered by ``enqueued_at`` and applying Python-side filters:
 
         1. **Attempt-budget filter** — a row whose ``attempts`` is at
            or past its per-row :class:`JobPolicy.max_attempts` should
@@ -1945,26 +2023,34 @@ class JobWorker:
         # head of every batch forever and blocked all rows behind it
         # (head-of-line stall), while the poll loop logged a misleading
         # "skipping" WARN it never actually acted on. Fix mirrors the #968
-        # raw-walk: pull ``(id, enqueued_at)`` via raw SQL (no datetime
-        # decode), validate each sort key in Python, SKIP corrupt rows
+        # raw-walk: pull the ID and scheduling timestamps via raw SQL
+        # (no datetime decode), validate them in Python, SKIP corrupt rows
         # (with the rate-limited recovery WARN — now accurate), then
         # materialise only the good candidates by id so one bad row can't
         # abort the batch.
         with Session(self.engine) as session:
             id_rows = session.execute(
                 text(
-                    "SELECT id, enqueued_at FROM _parbaked_jobs "
+                    "SELECT id, enqueued_at, run_after FROM _parbaked_jobs "
                     "WHERE status = 'pending' AND attempts < :ceiling"
                 ),
                 {"ceiling": sql_ceiling},
             ).all()
         candidates: list[tuple[str, Any]] = []
-        for row_id, enqueued_raw in id_rows:
+        for row_id, enqueued_raw, run_after_raw in id_rows:
             try:
                 # Validate the sort key parses. A corrupt ``enqueued_at``
                 # is the row that used to wedge the queue; skip it.
                 if not isinstance(enqueued_raw, datetime):
                     datetime.fromisoformat(enqueued_raw)
+                if run_after_raw is not None:
+                    run_after = (
+                        run_after_raw
+                        if isinstance(run_after_raw, datetime)
+                        else datetime.fromisoformat(run_after_raw)
+                    )
+                    if _as_utc(run_after) > _as_utc(now):
+                        continue
             except _CORRUPT_ROW_EXC as exc:
                 self._warn_corrupt_row(exc)
                 continue
@@ -2340,7 +2426,7 @@ class JobWorker:
             return
         record.last_run_at = record.updated_at = row.completed_at
         record.next_run_at = None
-        if row.recurring_key in _RECURRING_REGISTRY:
+        if record.function_ref:
             _schedule_recurring(session, record, row.completed_at)
 
     def _record_failure(
@@ -2406,7 +2492,7 @@ class JobWorker:
             elif row.recurring_key is not None:
                 session.flush()
                 record = session.get(RecurringJobRecord, row.recurring_key)
-                if record is not None and record.paused:
+                if record is not None and (record.paused or not record.function_ref):
                     row.status = "cancelled"
                     row.completed_at = self.clock.now()
             session.commit()
@@ -2486,7 +2572,7 @@ def retry_job(job_id: int, engine: Engine) -> dict[str, Any]:
     - Missing id → ``{"ok": False, "error": "no job with id N"}``.
     """
     with Session(engine) as session:
-        row = session.get(JobRecord, job_id)
+        row = _get_operator_job(session, job_id)
         if row is None:
             return {"ok": False, "error": f"no job with id {job_id}"}
         if row.recurring_key is not None:
@@ -2599,7 +2685,7 @@ def cancel_job(job_id: int, engine: Engine) -> dict[str, Any]:
     - Missing id → ``{"ok": False, "error": "no job with id N"}``.
     """
     with Session(engine) as session:
-        row = session.get(JobRecord, job_id)
+        row = _get_operator_job(session, job_id)
         if row is None:
             return {"ok": False, "error": f"no job with id {job_id}"}
         if row.recurring_key is not None:

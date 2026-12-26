@@ -33,6 +33,7 @@ import contextlib
 import importlib.util
 import inspect
 import logging
+import os
 import re
 import sys
 from pathlib import Path
@@ -437,6 +438,12 @@ def _collides_with_parbaked(path: str, parbaked_paths: set[str]) -> str | None:
     return None
 
 
+def _route_namespace(routes_dir: Path) -> str:
+    import hashlib
+
+    return "app_" + hashlib.sha256(os.fsencode(routes_dir.resolve())).hexdigest()[:12]
+
+
 def _discover_routes(
     app: FastAPI,
     routes_dir: Path,
@@ -477,14 +484,7 @@ def _discover_routes(
     }
     parbaked_paths.discard(None)  # type: ignore[arg-type]
 
-    import hashlib
-    import os as _os
-
-    if app_id is not None:
-        namespace = app_id
-    else:
-        digest = hashlib.sha256(_os.fsencode(routes_dir.resolve())).hexdigest()[:12]
-        namespace = f"app_{digest}"
+    namespace = app_id if app_id is not None else _route_namespace(routes_dir)
     count = 0
     for file_path in sorted(routes_dir.rglob("*.py")):
         if file_path.name.startswith("_"):
@@ -942,9 +942,12 @@ def _create_app_inner(
     resolved_routes_dir = (
         raw_routes_dir if raw_routes_dir.is_absolute() else (project_root / raw_routes_dir)
     )
+    route_namespace = _route_namespace(resolved_routes_dir)
     routes_path_added = ensure_project_root_importable(project_root)
     try:
-        route_count, route_breakdown = _discover_routes(app, resolved_routes_dir)
+        route_count, route_breakdown = _discover_routes(
+            app, resolved_routes_dir, app_id=route_namespace
+        )
     finally:
         if routes_path_added:
             with contextlib.suppress(ValueError):
@@ -973,8 +976,8 @@ def _create_app_inner(
     # a chance to populate the registry.
     from parbaked import queue as _queue
 
+    worker = _queue.JobWorker(pb.engine, route_namespace=route_namespace)
     if _queue._REGISTRY:
-        worker = _queue.JobWorker(pb.engine)
         worker.start()
         app.state.parbaked_worker = worker
 
@@ -983,6 +986,8 @@ def _create_app_inner(
             # ``stop()`` is idempotent — safe even if uvicorn fires
             # shutdown twice during a noisy reload cycle.
             worker.stop()
+    else:
+        worker.sync_recurring_jobs()
 
     if show_banner:
         # Stash the discovery snapshot on the instance so the banner

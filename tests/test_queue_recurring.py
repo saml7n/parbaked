@@ -1,3 +1,4 @@
+import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from json import loads
@@ -13,6 +14,7 @@ from parbaked import ParbakedConfig, queue, runtime
 from parbaked._time import as_utc
 from parbaked.app import Parbaked
 from parbaked.cli.main import app
+from parbaked.eject import eject
 from parbaked.mcp import server as mcp
 from parbaked.migrations import apply_migrations
 from parbaked.migrations._014_jobs_recurring import up
@@ -116,6 +118,89 @@ def test_invalid_schedule(options):
     assert not queue._RECURRING_REGISTRY
 
 
+def test_recurring_signature_must_accept_no_arguments():
+    def required(positional, /, *, keyword):
+        pass
+
+    with pytest.raises(ValueError, match="without arguments"):
+        queue.register(every="5s")(required)
+    assert not queue._REGISTRY
+    assert queue.register(required) is required
+
+    @queue.register(every="5s")
+    def optional(value=None, /, *args, option=None, **kwargs):
+        pass
+
+    assert optional() is None
+
+
+def test_future_recurring_runs_do_not_hide_ready_jobs(database):
+    for i in range(12):
+
+        def future():
+            pytest.fail("a future job was run")
+
+        future.__qualname__ = f"future_{i}"
+        queue.register(every="1h")(future)
+
+    calls = []
+
+    @queue.register
+    def ready():
+        calls.append("ready")
+
+    clock = Clock()
+    worker = queue.JobWorker(database, clock=clock)
+    worker.sync_recurring_jobs()
+    clock.advance(1)
+    with Session(database) as session:
+        session.add(
+            JobRecord(
+                function_ref=queue._dotted_path(ready), args_json="{}", enqueued_at=clock.now()
+            )
+        )
+        session.commit()
+    assert worker._tick()
+    assert calls == ["ready"]
+
+
+def test_schedule_edit_replaces_pending_run(database):
+    @queue.register(every="1h")
+    def job():
+        pass
+
+    clock = Clock()
+    worker = queue.JobWorker(database, clock=clock)
+    worker.sync_recurring_jobs()
+    queue.register(cron="0 0 * * *")(job)
+    worker.sync_recurring_jobs()
+    assert [row.status for row in jobs(database)] == ["cancelled", "pending"]
+    assert recurring(database)["next_run_at"] == datetime(2026, 6, 16, tzinfo=UTC).isoformat()
+
+
+@pytest.mark.parametrize("keep_as_plain_job", [False, True])
+def test_removing_schedule_cancels_pending_run(database, keep_as_plain_job):
+    @queue.register(every="5s")
+    def job():
+        pytest.fail("removed scheduled run was executed")
+
+    clock = Clock()
+    queue.JobWorker(database, clock=clock).sync_recurring_jobs()
+    key = recurring(database)["recurring_key"]
+    queue.clear_registry()
+    if keep_as_plain_job:
+        queue.register(job)
+    clock.advance(100)
+    worker = queue.JobWorker(database, clock=clock)
+    worker.sync_recurring_jobs()
+    assert worker._tick() is False
+    assert [row.status for row in jobs(database)] == ["cancelled"]
+    with Session(database) as session:
+        assert session.get(RecurringJobRecord, key).next_run_at is None
+        assert queue.list_recurring_jobs(session) == []
+        assert not queue.resume_recurring_job(session, key)["ok"]
+
+
 def test_catch_up_and_advance_after_restart(database):
     calls = []
 
@@ -170,6 +255,42 @@ def test_kernel_worker_syncs_recurring_decorators_at_boot(tmp_path, monkeypatch)
     finally:
         worker.stop()
         runtime._reset_for_tests()
+
+
+@pytest.mark.parametrize("paused", [False, True])
+def test_project_move_preserves_route_schedule(database, tmp_path, paused):
+    original = tmp_path / "original"
+    moved = tmp_path / "moved"
+    original.mkdir()
+    (original / "digest.py").write_text(
+        'from parbaked.queue import register\n@register(every="5s")\ndef send_digest():\n    pass\n'
+    )
+    clock = Clock()
+    runtime._discover_routes(FastAPI(), original)
+    queue.JobWorker(
+        database, clock=clock, route_namespace=runtime._route_namespace(original)
+    ).sync_recurring_jobs()
+    first = recurring(database)
+    first_id = jobs(database)[0].id
+    if paused:
+        with Session(database) as session:
+            queue.pause_recurring_job(session, first["recurring_key"])
+
+    original.rename(moved)
+    runtime._discover_routes(FastAPI(), moved)
+    worker = queue.JobWorker(database, clock=clock, route_namespace=runtime._route_namespace(moved))
+    worker.sync_recurring_jobs()
+    after = recurring(database)
+    assert after["recurring_key"] == first["recurring_key"] == "parbaked_routes.digest.send_digest"
+    assert after["function_ref"] != first["function_ref"]
+    assert after["paused"] is paused
+    assert [job.id for job in jobs(database)] == [first_id]
+    if not paused:
+        assert after["next_run_at"] == first["next_run_at"]
+        assert jobs(database)[0].function_ref == after["function_ref"]
+        clock.advance(5)
+        assert worker._tick()
+        assert [row.status for row in jobs(database)] == ["done", "pending"]
 
 
 def test_schedule_advances_after_final_failure_not_after_retry(database):
@@ -267,21 +388,54 @@ def test_contending_resumes_and_sqlite_unique_index(database):
         session.commit()
 
 
-def test_forward_migration_is_idempotent_and_preserves_jobs(database):
+@pytest.fixture
+def version_13(database):
     with database.begin() as conn:
         conn.exec_driver_sql("DROP INDEX idx_jobs_recurring_active")
         conn.exec_driver_sql("ALTER TABLE _parbaked_jobs DROP COLUMN recurring_key")
         conn.exec_driver_sql("DROP TABLE _parbaked_jobs_recurring")
+        conn.exec_driver_sql("UPDATE _parbaked_schema_version SET version = 13")
         conn.exec_driver_sql(
             "INSERT INTO _parbaked_jobs (function_ref, args_json, enqueued_at, attempts, status) "
             "VALUES ('old.job', '{}', '2026-06-15 08:00:00', 0, 'pending')"
         )
+    return database
+
+
+def test_forward_migration_is_idempotent_and_preserves_jobs(version_13):
+    with version_13.begin() as conn:
         up(conn)
         up(conn)
+    database = version_13
     assert jobs(database)[0].function_ref == "old.job"
     assert jobs(database)[0].recurring_key is None
     with Session(database) as session:
         assert session.exec(select(RecurringJobRecord)).all() == []
+
+
+def test_version_13_queue_tools_and_eject_preserve_jobs(version_13, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").touch()
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", str(version_13.url))
+    runner = CliRunner()
+
+    def cli(verb, *args):
+        result = runner.invoke(app, ["jobs", verb, *args, "--json"])
+        assert result.exit_code == 0, result.output
+        return loads(result.stdout)
+
+    listed = cli("list")
+    assert listed == mcp.tool_jobs_list()
+    assert listed["jobs"][0]["recurring_key"] is None
+    assert cli("retry", "1") == mcp.tool_jobs_retry(1)
+    assert mcp.tool_jobs_cancel(1)["status"] == "cancelled"
+    assert cli("retry", "1")["status"] == "pending"
+    out = eject(tmp_path / "export", config=ParbakedConfig(database_url=str(version_13.url)))
+    assert "old.job" in (out / "data/_parbaked_jobs.csv").read_text()
+    assert len((out / "data/_parbaked_jobs_recurring.csv").read_text().splitlines()) == 1
+    assert cli("cancel", "1")["status"] == "cancelled"
+    with version_13.connect() as conn:
+        assert conn.exec_driver_sql("SELECT version FROM _parbaked_schema_version").scalar() == 13
 
 
 def test_cli_and_mcp_share_empty_success_and_error_envelopes(database, tmp_path, monkeypatch):
@@ -362,3 +516,15 @@ def test_admin_recurring_tab_and_controls(tmp_path):
     data["_csrf"] = client.cookies["parbaked_admin_csrf"]
     assert client.post(f"{action}/resume", data=data, follow_redirects=False).status_code == 303
     assert [row.status for row in jobs(pb.engine)] == ["cancelled", "pending"]
+
+    users = client.get("/auth/admin")
+    token = re.search(r'name="_csrf" value="([^"]+)"', users.text)[1]
+    assert client.get(url).status_code == 200
+    assert (
+        client.post(
+            "/auth/admin/maintenance",
+            data={"_csrf": token, "mode": "off"},
+            follow_redirects=False,
+        ).status_code
+        == 303
+    )
