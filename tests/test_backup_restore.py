@@ -1595,3 +1595,15 @@ def test_list_backups_hides_symlink_whose_target_has_sidecar(tmp_path: Path, sid
     except (OSError, NotImplementedError):
         pytest.skip("symlinks not supported")
     assert list_backups(listed) == []
+
+
+@pytest.mark.parametrize("sidecar", ["-wal", "-shm", "-journal"])
+def test_create_backup_removes_stale_destination_sidecars(tmp_path: Path, sidecar: str) -> None:
+    live = _make_db(tmp_path / "app.db", "fresh")
+    out = tmp_path / "out" / "snap.db"
+    out.parent.mkdir()
+    _make_db(out, "old")
+    (out.parent / f"snap.db{sidecar}").write_bytes(b"stale")
+    create_backup(live, out)
+    assert not (out.parent / f"snap.db{sidecar}").exists()
+    assert [b.name for b in list_backups(out.parent)] == ["snap.db"]

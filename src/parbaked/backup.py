@@ -132,6 +132,9 @@ def create_backup(db_path: Path, out_path: Path, *, quiescent: bool = False) -> 
                 dst.close()
         finally:
             src.close()
+        for suffix in ("-wal", "-shm", "-journal"):
+            with contextlib.suppress(FileNotFoundError):
+                out_path.with_name(out_path.name + suffix).unlink()
         os.replace(tmp, out_path)
     except sqlite3.Error as exc:
         raise BackupError(f"SQLite backup failed: {exc}") from exc
