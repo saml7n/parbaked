@@ -274,6 +274,29 @@ def test_drop_stale_index_after_column_rename(notes_db, note_model, index):
         assert replacement.search(session, "stale") == []
 
 
+@pytest.mark.parametrize("source_name", ["fts_test_note", "fts_test_note_v2"])
+def test_drop_cleans_up_triggers_after_recasing_or_source_rename(
+    notes_db, note_model, index, source_name
+):
+    index.ensure(notes_db)
+    if source_name == "fts_test_note_v2":
+        with notes_db.begin() as conn:
+            conn.exec_driver_sql("ALTER TABLE fts_test_note RENAME TO fts_test_note_v2")
+        index.drop(notes_db)
+    else:
+        FTSIndex(note_model, ["title", "body"], table_name="FTS_Test_Note_FTS").drop(notes_db)
+
+    with notes_db.begin() as conn:
+        conn.exec_driver_sql(f"INSERT INTO {source_name} (id, title) VALUES (1, 'new')")
+        conn.exec_driver_sql(f"UPDATE {source_name} SET title = 'edited' WHERE id = 1")
+        assert conn.exec_driver_sql(f"SELECT title FROM {source_name}").scalar_one() == "edited"
+        conn.exec_driver_sql(f"DELETE FROM {source_name} WHERE id = 1")
+        assert conn.exec_driver_sql(f"SELECT count(*) FROM {source_name}").scalar_one() == 0
+        assert not conn.exec_driver_sql(
+            "SELECT name FROM sqlite_schema WHERE lower(name) GLOB 'fts_test_note_fts*'"
+        ).all()
+
+
 @pytest.mark.parametrize(
     "args",
     [

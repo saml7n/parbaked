@@ -235,7 +235,7 @@ class FTSIndex(Generic[T]):
     @staticmethod
     def _schema_entry(conn: Connection, kind: str, name: str):
         return conn.exec_driver_sql(
-            "SELECT sql, tbl_name FROM main.sqlite_schema "
+            "SELECT name, sql, tbl_name FROM main.sqlite_schema "
             "WHERE type = ? AND name = ? COLLATE NOCASE",
             (kind.lower(), name),
         ).one_or_none()
@@ -283,7 +283,8 @@ class FTSIndex(Generic[T]):
             r"""(?:[^,"'`\[]+|"(?:[^"]|"")*"|'(?:[^']|'')*'|`(?:[^`]|``)*`|\[[^\]]*\])+""",
             args,
         )
-        return any(option[0].strip() == f"content={self._source}" for option in options)
+        source_option = f"content={self._source}".lower()
+        return any(option[0].strip().lower() == source_option for option in options)
 
     def drop(self, engine_or_session: Engine | Session) -> None:
         """Remove the index and its triggers, leaving source rows untouched."""
@@ -293,18 +294,20 @@ class FTSIndex(Generic[T]):
                 raise FTSError(
                     f"Existing SQLite table {self.table_name!r} does not match an FTS5 index"
                 )
-            source_name = self._rowid_column.table.name.lower()
-            for kind, name, ddl in reversed(tuple(self._definitions())):
-                if kind == "TRIGGER":
-                    trigger = self._schema_entry(conn, kind, name)
-                    if trigger is None or trigger.tbl_name.lower() != source_name:
-                        continue
-                    header = ddl.partition(" BEGIN ")[0]
-                    if not trigger.sql.startswith(f"{header} BEGIN INSERT INTO {self._fts} "):
-                        continue
-                    conn.exec_driver_sql(f"DROP TRIGGER main.{_identifier(name)}")
+            target = _identifier(existing.name) if existing is not None else self._fts
+            for event in ("INSERT", "UPDATE", "DELETE"):
+                trigger = self._schema_entry(conn, "TRIGGER", f"{self.table_name}_{event.lower()}")
+                if trigger is None:
+                    continue
+                name = _identifier(trigger.name)
+                source = trigger.tbl_name.replace('"', '""')
+                prefix = (
+                    f'CREATE TRIGGER {name} AFTER {event} ON "{source}" BEGIN INSERT INTO {target} '
+                )
+                if trigger.sql.lower().startswith(prefix.lower()):
+                    conn.exec_driver_sql(f"DROP TRIGGER main.{name}")
             if existing is not None:
-                conn.exec_driver_sql(f"DROP TABLE main.{self._fts}")
+                conn.exec_driver_sql(f"DROP TABLE main.{target}")
 
     def _search(
         self,
