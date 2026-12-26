@@ -62,6 +62,7 @@ def _run_mcp_stdio_handshake(
     assert proc.stderr is not None
 
     stdout_lines: queue.Queue[str | None] = queue.Queue()
+    stderr_chunks: list[str] = []
 
     def _drain_stdout() -> None:
         assert proc.stdout is not None
@@ -69,8 +70,14 @@ def _run_mcp_stdio_handshake(
             stdout_lines.put(line)
         stdout_lines.put(None)
 
+    def _drain_stderr() -> None:
+        assert proc.stderr is not None
+        stderr_chunks.append(proc.stderr.read())
+
     reader = threading.Thread(target=_drain_stdout, daemon=True)
+    stderr_reader = threading.Thread(target=_drain_stderr, daemon=True)
     reader.start()
+    stderr_reader.start()
 
     def _read_response(expected_id: int) -> dict:
         while True:
@@ -124,8 +131,9 @@ def _run_mcp_stdio_handshake(
         tools_resp = _read_response(2)
 
         proc.stdin.close()
-        stderr_out = proc.stderr.read()
         returncode = proc.wait(timeout=15)
+        stderr_reader.join(timeout=2)
+        stderr_out = "".join(stderr_chunks)
         assert returncode == 0, f"Command {cmd!r} exited {returncode}.\nstderr:\n{stderr_out}"
         return init_resp, tools_resp
     finally:
@@ -133,6 +141,7 @@ def _run_mcp_stdio_handshake(
             proc.kill()
             proc.wait(timeout=5)
         reader.join(timeout=2)
+        stderr_reader.join(timeout=2)
 
 
 def test_pyproject_declares_parbaked_mcp_console_script() -> None:
@@ -158,7 +167,6 @@ def test_installed_console_scripts_metadata_registers_parbaked_mcp() -> None:
 
 def test_parbaked_mcp_stdio_handshake_in_empty_directory(tmp_path: Path) -> None:
     """``parbaked-mcp`` with no args must start the MCP stdio server cleanly in an empty dir."""
-    pytest.importorskip("mcp")
     script = _venv_script("parbaked-mcp")
 
     init_resp, tools_resp = _run_mcp_stdio_handshake([str(script)], cwd=tmp_path)
@@ -196,7 +204,6 @@ def test_parbaked_mcp_stdio_handshake_under_ascii_io_encoding(tmp_path: Path) ->
 
 def test_parbaked_mcp_matches_parbaked_mcp_subcommand(tmp_path: Path) -> None:
     """``parbaked-mcp`` and ``parbaked mcp`` must advertise identical serverInfo and tools."""
-    pytest.importorskip("mcp")
     alias_script = _venv_script("parbaked-mcp")
     cli_script = _venv_script("parbaked")
 
