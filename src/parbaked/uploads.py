@@ -310,8 +310,14 @@ def _check_row_access(
     if "user_id" not in sa_table.c or "id" not in sa_table.c:
         return
 
-    # Match both integer and string primary keys cleanly.
-    lookup_id: int | str = int(row_id) if row_id.isdigit() else row_id
+    # Match both integer and string primary keys cleanly based on column type.
+    lookup_id: int | str = row_id
+    try:
+        if sa_table.c.id.type.python_type is int and row_id.isdigit():
+            lookup_id = int(row_id)
+    except NotImplementedError:
+        if row_id.isdigit():
+            lookup_id = int(row_id)
     with Session(pb.engine) as session:
         stmt = select(sa_table.c.user_id).where(sa_table.c.id == lookup_id)
         owner_id = session.execute(stmt).scalar_one_or_none()

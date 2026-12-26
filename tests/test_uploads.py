@@ -197,6 +197,12 @@ def test_http_multipart_upload_serving_auth_and_signed_urls(
         banner=False,
     )
     pb = app.state.parbaked
+    if _PhotoUploadTestModel.__tablename__ not in SQLModel.metadata.tables:
+        SQLModel.metadata._add_table(
+            _PhotoUploadTestModel.__tablename__,
+            None,
+            _PhotoUploadTestModel.__table__,
+        )
     SQLModel.metadata.create_all(pb.engine)
 
     # Mount a consumer multipart POST route at /api/photos (>8KB tests BodySizeLimitMiddleware)
