@@ -7,7 +7,9 @@ resolves both from the cwd's `.env` / env vars / `.parbaked.json`.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import weakref
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -258,7 +260,24 @@ def open_engine(*, as_json: bool | None = None) -> Engine:
 
         # A write mid-restore would be overwritten by the swap (#704).
         guard_offline_writes(engine, Path(database))
+        _GUARDED_DBS[engine] = Path(database)
     return engine
+
+
+_GUARDED_DBS: weakref.WeakKeyDictionary[Engine, Path] = weakref.WeakKeyDictionary()
+
+
+@contextlib.contextmanager
+def hold_restore_lock(engine: Engine) -> Iterator[None]:
+    """Keep a restore out for a whole multi-transaction job on ``engine``."""
+    db_path = _GUARDED_DBS.get(engine)
+    if db_path is None:
+        yield
+        return
+    from parbaked.backup import offline_write_lock
+
+    with offline_write_lock(db_path):
+        yield
 
 
 def open_session(*, as_json: bool | None = None) -> Iterator[Session]:

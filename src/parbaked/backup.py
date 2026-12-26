@@ -559,9 +559,34 @@ def _drop_write_lock(key: Path) -> None:
             entry[0].release()
 
 
+@contextlib.contextmanager
+def offline_write_lock(db_path: Path) -> Iterator[None]:
+    """Hold the restore lock across several transactions (e.g. a migration
+    run, whose schema change and version bump commit separately)."""
+    key = _hold_write_lock(db_path)
+    try:
+        yield
+    finally:
+        if key is not None:
+            _drop_write_lock(key)
+
+
+_LOCK_KEY = "parbaked_restore_lock"
+_LOCK_DONE = "parbaked_restore_lock_done"
+
+
+def _release_finished(info: dict[Any, Any]) -> None:
+    # The ``commit`` event fires before SQLite commits, so the lock is let
+    # go only once the connection is reused or returned to the pool.
+    if info.pop(_LOCK_DONE, False) and _LOCK_KEY in info:
+        key = info.pop(_LOCK_KEY)
+        if key is not None:
+            _drop_write_lock(key)
+
+
 def guard_offline_writes(engine: Any, db_path: Path) -> None:
     """Make each write transaction on ``engine`` hold the restore lock until
-    it commits or rolls back.
+    it has committed or rolled back.
 
     The lock is taken at the transaction's first write statement; one that
     can't get it within ``OFFLINE_WRITE_WAIT`` seconds raises
@@ -570,23 +595,29 @@ def guard_offline_writes(engine: Any, db_path: Path) -> None:
     from sqlalchemy import event
 
     def _before_execute(conn: Any, _cursor: Any, statement: str, *_a: Any) -> None:
-        if "parbaked_restore_lock" in conn.info:
+        _release_finished(conn.info)
+        if _LOCK_KEY in conn.info:
             return
         words = statement.lstrip().split(None, 1)
         if not words or words[0].upper() in _READ_ONLY_STATEMENTS:
             return
-        conn.info["parbaked_restore_lock"] = _hold_write_lock(db_path)
+        conn.info[_LOCK_KEY] = _hold_write_lock(db_path)
 
     def _end(conn: Any) -> None:
-        if "parbaked_restore_lock" not in conn.info:
-            return
-        key = conn.info.pop("parbaked_restore_lock")
-        if key is not None:
-            _drop_write_lock(key)
+        if _LOCK_KEY in conn.info:
+            conn.info[_LOCK_DONE] = True
+
+    def _begin(conn: Any) -> None:
+        _release_finished(conn.info)
+
+    def _checkin(_dbapi_conn: Any, record: Any) -> None:
+        _release_finished(record.info)
 
     event.listen(engine, "before_cursor_execute", _before_execute)
+    event.listen(engine, "begin", _begin)
     event.listen(engine, "commit", _end)
     event.listen(engine, "rollback", _end)
+    event.listen(engine, "checkin", _checkin)
 
 
 def _same_file(fh: IO[str], path: Path) -> bool:

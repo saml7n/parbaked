@@ -1748,3 +1748,45 @@ def test_offline_write_mid_restore_is_refused_not_lost(
     assert _status(db) == "pending"
     assert not (tmp_path / "parbaked.db.restore.lock").exists()
     assert mcp.tool_users_approve("pending@example.com")["ok"] is True
+
+
+def test_offline_write_keeps_restore_lock_until_commit_finished(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from parbaked.backup import RestoreLock
+    from parbaked.cli._db import open_engine
+
+    _offline_project(tmp_path, monkeypatch)
+    engine = open_engine()
+    probe = RestoreLock(tmp_path / "parbaked.db")
+    conn = engine.connect()
+    conn.exec_driver_sql("UPDATE users SET name = 'n'")
+    conn.commit()
+    # The commit event fires before SQLite commits: still held here.
+    assert not probe.acquire()
+    conn.close()
+    assert probe.acquire()
+    probe.release()
+    engine.dispose()
+
+
+def test_migrate_holds_restore_lock_across_transactions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import parbaked.migrations as migrations_mod
+    from parbaked.backup import RestoreLock
+
+    _offline_project(tmp_path, monkeypatch)
+    probe = RestoreLock(tmp_path / "parbaked.db")
+    held: list[bool] = []
+    real = migrations_mod.apply_migrations
+
+    def spy(engine: object) -> object:
+        held.append(not probe.acquire())
+        return real(engine)
+
+    monkeypatch.setattr(migrations_mod, "apply_migrations", spy)
+    assert _run_cli(monkeypatch, "admin", "migrate", "--json") == 0
+    assert held == [True]
+    assert probe.acquire()
+    probe.release()
