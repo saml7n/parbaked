@@ -464,6 +464,10 @@ _JOBS_DASHBOARD_HTML = """\
     <a href="{users_href}">Users</a>
     <a class="active" href="{jobs_href}">Jobs</a>
   </nav>
+  <nav class="admin-nav" aria-label="Job views">
+    <a href="{jobs_href}">All Jobs</a>
+    <a href="{jobs_href}?type=recurring">Recurring</a>
+  </nav>
   <div class="filters">
     {filter_chips}
   </div>
@@ -530,7 +534,7 @@ def _render_jobs_dashboard(
     from pydantic import ValidationError as _PydValidationError
     from sqlalchemy.exc import InvalidRequestError as _InvalidRequestError
 
-    from parbaked.queue import JobRecord
+    from parbaked.queue import JobRecord, _load_job_records
 
     if status_filter not in _JOBS_DASHBOARD_FILTERS:
         # Silently coerce — see docstring. An invalid filter shows the
@@ -567,12 +571,11 @@ def _render_jobs_dashboard(
     # structural-discipline default (Sam 2026-05-24) widens it
     # alongside the headline fix.
     try:
-        rows = list(
-            session.exec(
-                base_query.order_by(JobRecord.enqueued_at.desc())
-                .limit(_JOBS_DASHBOARD_PAGE_SIZE)
-                .offset(offset)
-            ).all()
+        rows = _load_job_records(
+            session,
+            base_query.order_by(JobRecord.enqueued_at.desc())
+            .limit(_JOBS_DASHBOARD_PAGE_SIZE)
+            .offset(offset),
         )
     except (ValueError, _PydValidationError, _InvalidRequestError) as exc:
         logger.error("Admin jobs dashboard could not load job rows (%s)", type(exc).__name__)
@@ -650,6 +653,47 @@ def _render_jobs_dashboard(
         pager_html=pager_html,
     )
     return HTMLResponse(body)
+
+
+def _render_recurring_dashboard(session: Session, config, prefix: str, csrf: str) -> HTMLResponse:
+    from parbaked.queue import list_recurring_jobs
+
+    base_href = escape(f"{prefix}/jobs", quote=True)
+    csrf = escape(csrf, quote=True)
+    rows = []
+    for job in list_recurring_jobs(session):
+        action = "resume" if job["paused"] else "pause"
+        state = "Paused" if job["paused"] else "Active"
+        key = escape(job["recurring_key"], quote=True)
+        schedule = escape(job["schedule"])
+        timestamps = "".join(
+            f"<td>{escape(job[field] or '—')}</td>" for field in ("next_run_at", "last_run_at")
+        )
+        rows.append(
+            f'<tr><td class="fn">{key}</td><td>{schedule}</td><td>{state}</td>{timestamps}'
+            f'<td><form method="post" action="{base_href}/recurring/{action}">'
+            f'<input type="hidden" name="_csrf" value="{csrf}">'
+            f'<input type="hidden" name="key" value="{key}">'
+            f'<button type="submit">{action.title()}</button></form></td></tr>'
+        )
+    table = '<p class="empty">No recurring jobs registered.</p>'
+    if rows:
+        table = (
+            "<table><thead><tr><th>Function / key</th><th>Schedule</th><th>Status</th>"
+            "<th>Next run (UTC)</th><th>Last run (UTC)</th><th>Action</th></tr></thead>"
+            f"<tbody>{''.join(rows)}</tbody></table>"
+        )
+    return HTMLResponse(
+        _JOBS_DASHBOARD_HTML.format(
+            app_name=escape(config.app_name),
+            summary="Recurring jobs",
+            users_href=escape(prefix, quote=True),
+            jobs_href=base_href,
+            filter_chips="",
+            table_html=table,
+            pager_html="",
+        )
+    )
 
 
 def _render_job_row(row) -> str:
@@ -1208,7 +1252,15 @@ def build_admin_router(
         # name otherwise).
         status_filter: str = Query("all", alias="status"),
         page: int = Query(1, ge=1),
+        job_type: str = Query("all", alias="type"),
     ) -> HTMLResponse:
+        if job_type == "recurring":
+            csrf = request.cookies.get(_CSRF_COOKIE)
+            response_csrf = csrf or _mint_csrf()
+            response = _render_recurring_dashboard(session, config, prefix, response_csrf)
+            if not csrf:
+                _set_csrf_cookie(response, response_csrf)
+            return response
         response = _render_jobs_dashboard(
             session,
             status_filter=status_filter,
@@ -1217,5 +1269,29 @@ def build_admin_router(
             prefix=prefix,
         )
         return response
+
+    @router.post("/jobs/recurring/{action}", dependencies=[Depends(_require_admin)])
+    def change_recurring_job(
+        request: Request,
+        action: str,
+        key: str = Form(...),
+        csrf_token: str = Form(..., alias="_csrf"),
+        session: Session = Depends(get_session),
+    ) -> Response:
+        from parbaked.queue import QueueFullError, pause_recurring_job, resume_recurring_job
+
+        _check_csrf(request, csrf_token)
+        if action == "pause":
+            result = pause_recurring_job(session, key)
+        elif action == "resume":
+            try:
+                result = resume_recurring_job(session, key, max_pending=config.queue_max_pending)
+            except QueueFullError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+        else:
+            raise HTTPException(status_code=404, detail="Unknown recurring job action")
+        if not result["ok"]:
+            raise HTTPException(status_code=404, detail=result["error"])
+        return RedirectResponse(f"{prefix}/jobs?type=recurring", status_code=303)
 
     return router
