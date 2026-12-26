@@ -713,10 +713,18 @@ def get_worker_heartbeat(session: Session) -> dict[str, Any] | None:
             return None
     else:
         return None
+    try:
+        parsed_interval = float(poll_interval) if poll_interval is not None else None
+    except (TypeError, ValueError):
+        parsed_interval = None
+    try:
+        parsed_pid = int(worker_pid) if worker_pid is not None else None
+    except (TypeError, ValueError):
+        parsed_pid = None
     return {
         "worker_last_polled_at": polled_at,
-        "poll_interval_seconds": float(poll_interval) if poll_interval is not None else None,
-        "worker_pid": int(worker_pid) if worker_pid is not None else None,
+        "poll_interval_seconds": parsed_interval,
+        "worker_pid": parsed_pid,
     }
 
 
