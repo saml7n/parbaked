@@ -460,6 +460,59 @@ def test_drop_allows_temp_trigger_that_references_only_a_shadowing_view(notes_db
         conn.exec_driver_sql("INSERT INTO fts_test_note (title) VALUES ('still works')")
 
 
+def test_drop_refuses_to_strand_writable_view(notes_db, index):
+    index.ensure(notes_db)
+    with notes_db.begin() as conn:
+        conn.exec_driver_sql("CREATE VIEW note_titles AS SELECT title FROM fts_test_note_fts")
+        conn.exec_driver_sql(
+            "CREATE TRIGGER write_note INSTEAD OF INSERT ON note_titles BEGIN "
+            "INSERT INTO fts_test_note (title) VALUES (new.title); END"
+        )
+    with pytest.raises(FTSError, match="custom trigger 'write_note'"):
+        index.drop(notes_db)
+    with notes_db.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO note_titles (title) VALUES ('through the view')")
+        assert conn.exec_driver_sql("SELECT title FROM fts_test_note").scalar_one() == (
+            "through the view"
+        )
+
+
+def test_drop_refuses_to_strand_trigger_with_view_in_when_condition(notes_db, index):
+    index.ensure(notes_db)
+    with notes_db.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO fts_test_note (title) VALUES ('indexed')")
+        conn.exec_driver_sql('CREATE VIEW "note`titles" AS SELECT title FROM fts_test_note_fts')
+        conn.exec_driver_sql("CREATE TABLE report_request (title TEXT)")
+        conn.exec_driver_sql("CREATE TABLE report_log (title TEXT)")
+        conn.exec_driver_sql(
+            "CREATE TRIGGER prepare_report AFTER INSERT ON report_request "
+            "WHEN new.title IN `note``titles` BEGIN "
+            "INSERT INTO report_log VALUES (new.title); END"
+        )
+    with pytest.raises(FTSError, match="custom trigger 'prepare_report'"):
+        index.drop(notes_db)
+    with notes_db.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO report_request (title) VALUES ('indexed')")
+        assert conn.exec_driver_sql("SELECT title FROM report_log").scalar_one() == "indexed"
+
+
+def test_drop_ignores_index_name_in_trigger_comments_and_string(notes_db, index):
+    index.ensure(notes_db)
+    with notes_db.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE report_log (title TEXT)")
+        conn.exec_driver_sql(
+            "CREATE TRIGGER log_note AFTER INSERT ON fts_test_note BEGIN "
+            "-- fts_test_note_fts\n"
+            "/* fts_test_note_fts */ INSERT INTO report_log VALUES ('it''s fts_test_note_fts'); END"
+        )
+    index.drop(notes_db)
+    with notes_db.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO fts_test_note (title) VALUES ('still works')")
+        assert conn.exec_driver_sql("SELECT title FROM report_log").scalar_one() == (
+            "it's fts_test_note_fts"
+        )
+
+
 def test_drop_without_index_only_cleans_up_triggers_on_source_table(notes_db, index):
     index.ensure(notes_db)
     with notes_db.begin() as conn:

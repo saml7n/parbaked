@@ -21,7 +21,8 @@ from parbaked.exceptions import ParbakedError
 
 T = TypeVar("T", bound=SQLModel)
 _SQL_TOKENS = re.compile(
-    r"""--[^\n]*|/\*.*?\*/|"(?:[^"]|"")*"|'(?:[^']|'')*'|`(?:[^`]|``)*`|\[[^\]]*\]|[\w$]+|\S""",
+    r"""(?P<comment>--[^\n]*|/\*.*?\*/)|'(?:[^']|'')*'|"""
+    r"""(?P<identifier>"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[\w$\x80-\U0010ffff]+)|\S""",
     re.DOTALL,
 )
 
@@ -45,80 +46,54 @@ def _identifier(value: str) -> str:
     return f'"{value}"'
 
 
-def _referenced_tables(ddl: str, kind: str) -> Iterator[tuple[str | None, str]]:
-    tokens = [t.lower() for t in _SQL_TOKENS.findall(ddl) if not t.startswith(("--", "/*"))]
-    body_markers = {"as"} if kind == "view" else {"when", "begin"}
-    start = next((i for i, t in enumerate(tokens) if t in body_markers), len(tokens))
-    from_levels: set[int] = set()
-    depth = 0
-    for pos in range(start, len(tokens)):
-        token = tokens[pos]
-        if token == "(":
-            depth += 1
-        elif token == ")":
-            from_levels.discard(depth)
-            depth -= 1
-        elif token in {
-            "where",
-            "group",
-            "order",
-            "having",
-            "limit",
-            "returning",
-            "union",
-            "except",
-            "intersect",
-            ";",
-        } or (token == "window" and tokens[pos + 2 : pos + 3] == ["as"]):
-            from_levels.discard(depth)
-        elif token == "from":
-            from_levels.add(depth)
-        from_source = token in {"from", "join"} or (token == "," and depth in from_levels)
-        if not from_source and token not in {"into", "update"}:
-            continue
+def _sql_identifiers(ddl: str, kind: str) -> Iterator[tuple[str | None, str]]:
+    tokens = [
+        (match[0].lower(), match.lastgroup == "identifier")
+        for match in _SQL_TOKENS.finditer(ddl)
+        if match.lastgroup != "comment"
+    ]
+    pos = tokens.index((kind, True)) + 1
+    if tokens[pos : pos + 3] == [("if", True), ("not", True), ("exists", True)]:
+        pos += 3
+    pos += 3 if tokens[pos + 1 : pos + 2] == [(".", False)] else 1
 
-        name_pos = pos + 1
-        if token == "update" and tokens[name_pos : name_pos + 1] == ["or"]:
-            name_pos += 2
-        while name_pos < len(tokens) and tokens[name_pos] == "(":
-            if from_source and tokens[name_pos + 1 : name_pos + 2] not in (
-                ["select"],
-                ["with"],
-                ["values"],
-            ):
-                from_levels.add(depth + name_pos - pos)
-            name_pos += 1
-        schema = None
-        if name_pos + 2 < len(tokens) and tokens[name_pos + 1] == ".":
-            schema = _unquote_sql_name(tokens[name_pos])
-            name_pos += 2
-        if name_pos < len(tokens):
-            yield schema, _unquote_sql_name(tokens[name_pos])
+    while pos < len(tokens):
+        token, is_identifier = tokens[pos]
+        if is_identifier:
+            if pos + 2 < len(tokens) and tokens[pos + 1] == (".", False) and tokens[pos + 2][1]:
+                yield _unquote_sql_name(token), _unquote_sql_name(tokens[pos + 2][0])
+                pos += 3
+                continue
+            yield None, _unquote_sql_name(token)
+        pos += 1
 
 
 def _unquote_sql_name(token: str) -> str:
     if token.startswith("["):
         return token[1:-1]
-    if token[0] in "\"'`":
+    if token[0] in '"`':
         return token[1:-1].replace(token[0] * 2, token[0])
     return token
 
 
 def _dependent_trigger(conn: Connection, table_name: str, owned_triggers: set[str]) -> str | None:
     objects = conn.exec_driver_sql(
-        "SELECT 'main' AS db, type, name, sql FROM main.sqlite_schema "
+        "SELECT 'main' AS db, type, name, tbl_name, sql FROM main.sqlite_schema "
         "WHERE type IN ('table', 'view', 'trigger') "
-        "UNION ALL SELECT 'temp', type, name, sql FROM temp.sqlite_schema "
+        "UNION ALL SELECT 'temp', type, name, tbl_name, sql FROM temp.sqlite_schema "
         "WHERE type IN ('table', 'view', 'trigger') ORDER BY db, name"
     ).all()
     temp_relations = {
         obj.name.lower() for obj in objects if obj.db == "temp" and obj.type != "trigger"
     }
 
+    def resolve(db: str, name: str) -> tuple[str, str]:
+        return ("temp" if db == "temp" and name in temp_relations else "main", name)
+
     def references(obj) -> set[tuple[str, str]]:
         return {
-            (schema or ("temp" if obj.db == "temp" and name in temp_relations else "main"), name)
-            for schema, name in _referenced_tables(obj.sql, obj.type)
+            (schema, name) if schema else resolve(obj.db, name)
+            for schema, name in _sql_identifiers(obj.sql, obj.type)
         }
 
     dependent = {("main", table_name.lower())}
@@ -129,7 +104,7 @@ def _dependent_trigger(conn: Connection, table_name: str, owned_triggers: set[st
         if (
             obj.type == "trigger"
             and not (obj.db == "main" and obj.name in owned_triggers)
-            and references(obj) & dependent
+            and (resolve(obj.db, obj.tbl_name.lower()) in dependent or references(obj) & dependent)
         ):
             return obj.name
     return None
@@ -383,7 +358,7 @@ class FTSIndex(Generic[T]):
         return any(option[0].strip().lower() == source_option for option in options)
 
     def drop(self, engine_or_session: Engine | Session) -> None:
-        """Remove the index and its triggers unless a custom trigger uses it."""
+        """Remove the index and its triggers unless a custom trigger may depend on it."""
         with self._write(engine_or_session) as conn:
             existing = self._schema_entry(conn, "TABLE", self.table_name)
             if existing is not None and not self._owns_virtual_table(existing.sql):
