@@ -1278,13 +1278,16 @@ def build_admin_router(
         csrf_token: str = Form(..., alias="_csrf"),
         session: Session = Depends(get_session),
     ) -> Response:
-        from parbaked.queue import pause_recurring_job, resume_recurring_job
+        from parbaked.queue import QueueFullError, pause_recurring_job, resume_recurring_job
 
         _check_csrf(request, csrf_token)
         if action == "pause":
             result = pause_recurring_job(session, key)
         elif action == "resume":
-            result = resume_recurring_job(session, key)
+            try:
+                result = resume_recurring_job(session, key, max_pending=config.queue_max_pending)
+            except QueueFullError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
         else:
             raise HTTPException(status_code=404, detail="Unknown recurring job action")
         if not result["ok"]:

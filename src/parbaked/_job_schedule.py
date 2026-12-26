@@ -37,16 +37,29 @@ def parse_schedule(cron: str | None, every: str | None, at: str | None) -> str |
     return schedule
 
 
+def _interval_seconds(schedule: str) -> int | None:
+    kind, _, value = schedule.partition(" ")
+    interval = _INTERVAL.fullmatch(value) if kind == "every" else None
+    if interval:
+        count, unit = interval.groups()
+        return int(count) * _SECONDS[unit]
+    return None
+
+
+def schedules_equivalent(first: str, second: str) -> bool:
+    seconds = _interval_seconds(first)
+    return first == second or (seconds is not None and seconds == _interval_seconds(second))
+
+
 def next_run(schedule: str, now: datetime) -> datetime:
     now = as_utc(now)
     kind, _, value = schedule.partition(" ")
     if kind == "cron":
         return croniter(value, now).get_next(datetime)
     every, sep, at = value.partition(" at ")
-    interval = _INTERVAL.fullmatch(every)
-    if interval and not sep:
-        count, unit = interval.groups()
-        return now + timedelta(seconds=int(count) * _SECONDS[unit])
+    seconds = _interval_seconds(schedule)
+    if seconds is not None:
+        return now + timedelta(seconds=seconds)
     if every == "weekly":
         weekday, _, at = (at if sep else "Mon 00:00").partition(" ")
         if weekday.lower() not in _WEEKDAYS:

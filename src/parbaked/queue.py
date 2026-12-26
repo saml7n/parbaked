@@ -172,8 +172,9 @@ from sqlmodel import Field, Session, SQLModel, select
 # (admin API / MCP / CLI) needed the same rule the queue pioneered.
 # Imported under the historical name so the queue's call sites and
 # any pinned tests keep resolving unchanged.
-from parbaked._job_schedule import next_run, parse_schedule
+from parbaked._job_schedule import next_run, parse_schedule, schedules_equivalent
 from parbaked._time import as_utc as _as_utc
+from parbaked.config import ParbakedConfig
 from parbaked.exceptions import QueueFullError as QueueFullError
 
 # Family of exceptions that fire when SQLAlchemy materialises a
@@ -528,7 +529,10 @@ class JobRecord(SQLModel, table=True):
             "idx_jobs_recurring_active",
             "recurring_key",
             unique=True,
-            sqlite_where=text("recurring_key IS NOT NULL AND status IN ('pending', 'running')"),
+            sqlite_where=text(
+                r"recurring_key IS NOT NULL AND recurring_key != '\N' "
+                "AND status IN ('pending', 'running')"
+            ),
             postgresql_where=text("recurring_key IS NOT NULL AND status IN ('pending', 'running')"),
         ),
     )
@@ -1265,7 +1269,6 @@ def enqueue(
 
     # Late import to avoid the queue module importing runtime at module
     # load time (runtime imports queue from create_app — circular).
-    from parbaked.config import ParbakedConfig
     from parbaked.runtime import _get_active
 
     # #475 (3): treat empty string as no-key. A consumer who writes
@@ -1314,12 +1317,7 @@ def enqueue(
                 )
                 return existing
 
-        if max_pending:
-            pending = session.exec(
-                select(func.count()).select_from(JobRecord).where(JobRecord.status == "pending")
-            ).one()
-            if pending >= max_pending:
-                raise QueueFullError(f"Queue has {pending} pending jobs (limit: {max_pending})")
+        _check_pending_capacity(session, max_pending)
 
         job = JobRecord(
             function_ref=path,
@@ -1538,13 +1536,28 @@ def _active_recurring_run(session: Session, key: str) -> bool:
     return session.exec(query).first() is not None
 
 
+def _check_pending_capacity(session: Session, max_pending: int) -> None:
+    if max_pending:
+        pending = session.exec(
+            select(func.count()).select_from(JobRecord).where(JobRecord.status == "pending")
+        ).one()
+        if pending >= max_pending:
+            raise QueueFullError(f"Queue has {pending} pending jobs (limit: {max_pending})")
+
+
 def _schedule_recurring(
-    session: Session, record: RecurringJobRecord, now: datetime, *, keep_next: bool = False
+    session: Session,
+    record: RecurringJobRecord,
+    now: datetime,
+    *,
+    max_pending: int,
+    keep_next: bool = False,
 ) -> None:
     if record.paused or _active_recurring_run(session, record.recurring_key):
         return
     if not keep_next or record.next_run_at is None:
         record.next_run_at = next_run(record.schedule, now)
+    _check_pending_capacity(session, max_pending)
     session.add(
         JobRecord(
             function_ref=record.function_ref,
@@ -1578,15 +1591,23 @@ def pause_recurring_job(session: Session, recurring_key: str) -> dict[str, Any]:
 
 
 def resume_recurring_job(
-    session: Session, recurring_key: str, *, clock: Clock | None = None
+    session: Session,
+    recurring_key: str,
+    *,
+    clock: Clock | None = None,
+    max_pending: int | None = None,
 ) -> dict[str, Any]:
     return _set_recurring_paused(
-        session, recurring_key, paused=False, now=clock.now() if clock else _utcnow()
+        session,
+        recurring_key,
+        paused=False,
+        now=clock.now() if clock else _utcnow(),
+        max_pending=ParbakedConfig().queue_max_pending if max_pending is None else max_pending,
     )
 
 
 def _set_recurring_paused(
-    session: Session, key: str, *, paused: bool, now: datetime
+    session: Session, key: str, *, paused: bool, now: datetime, max_pending: int = 0
 ) -> dict[str, Any]:
     session.connection().exec_driver_sql(
         "UPDATE _parbaked_jobs_recurring SET paused = paused WHERE 0"
@@ -1605,7 +1626,11 @@ def _set_recurring_paused(
         _cancel_pending_recurring(session, key, now)
         record.next_run_at = None
     else:
-        _schedule_recurring(session, record, now)
+        try:
+            _schedule_recurring(session, record, now, max_pending=max_pending)
+        except QueueFullError:
+            session.rollback()
+            raise
     result = {"ok": True, **_recurring_to_dict(record), "changed": changed}
     session.commit()
     return result
@@ -1698,14 +1723,21 @@ class JobWorker:
         poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
         max_attempts: int = DEFAULT_MAX_ATTEMPTS,
         route_namespace: str | None = None,
+        max_pending: int | None = None,
     ) -> None:
         self.engine = engine
         self.clock: Clock = clock if clock is not None else RealClock()
         self.poll_interval_seconds = poll_interval_seconds
         self.max_attempts = max_attempts
         self._route_namespace = route_namespace
+        self._max_pending = (
+            ParbakedConfig().queue_max_pending if max_pending is None else max_pending
+        )
+        self._has_recurring_table = False
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._timed_out_threads: dict[str, threading.Thread] = {}
+        self._timed_out_threads_lock = threading.Lock()
         self._process_lock = threading.Lock()
         self._active_process: BaseProcess | None = None
         # #937 — last logged ``(exc_type, exc_message)`` signature for
@@ -1748,6 +1780,7 @@ class JobWorker:
         """Ensure each registered, unpaused schedule has an active run."""
         if not inspect_db(self.engine).has_table(RecurringJobRecord.__tablename__):
             return
+        self._has_recurring_table = True
         registrations = {
             _recurring_key(path): (path, schedule, policy)
             for path, (schedule, policy) in _RECURRING_REGISTRY.items()
@@ -1777,7 +1810,7 @@ class JobWorker:
                         policy_json=policy.to_json(),
                     )
                     session.add(record)
-                elif record.schedule != schedule:
+                elif not schedules_equivalent(record.schedule, schedule):
                     _cancel_pending_recurring(session, key, now)
                     record.next_run_at = None
                 elif record.function_ref != path:
@@ -1789,7 +1822,53 @@ class JobWorker:
                 if record.paused:
                     _cancel_pending_recurring(session, key, now)
                 else:
-                    _schedule_recurring(session, record, now, keep_next=True)
+                    try:
+                        _schedule_recurring(
+                            session, record, now, max_pending=self._max_pending, keep_next=True
+                        )
+                    except QueueFullError:
+                        continue
+            session.commit()
+
+    def _deferred_recurring(self):
+        active = (
+            select(JobRecord.id)
+            .where(
+                JobRecord.recurring_key == RecurringJobRecord.recurring_key,
+                JobRecord.status.in_(("pending", "running")),
+            )
+            .exists()
+        )
+        return (
+            select(RecurringJobRecord)
+            .where(
+                RecurringJobRecord.paused.is_(False),
+                RecurringJobRecord.function_ref != "",
+                RecurringJobRecord.next_run_at.is_not(None),
+                ~active,
+            )
+            .order_by(RecurringJobRecord.next_run_at, RecurringJobRecord.recurring_key)
+        )
+
+    def _refill_recurring(self) -> None:
+        if not self._has_recurring_table or not self._max_pending:
+            return
+        query = self._deferred_recurring()
+        with Session(self.engine) as session:
+            if session.exec(query.limit(1)).first() is None:
+                return
+        with Session(self.engine) as session:
+            session.connection().exec_driver_sql(
+                "UPDATE _parbaked_jobs_recurring SET paused = paused WHERE 0"
+            )
+            now = self.clock.now()
+            for record in session.exec(query).all():
+                try:
+                    _schedule_recurring(
+                        session, record, now, max_pending=self._max_pending, keep_next=True
+                    )
+                except QueueFullError:
+                    break
             session.commit()
 
     def _recover_orphan_running(self) -> None:
@@ -1966,6 +2045,7 @@ class JobWorker:
 
     def _tick(self) -> bool:
         """Do one poll cycle. Returns True if a job was processed."""
+        self._refill_recurring()
         candidate = self._pick_eligible_job()
         if candidate is None:
             return False
@@ -2038,16 +2118,23 @@ class JobWorker:
         # (with the rate-limited recovery WARN — now accurate), then
         # materialise only the good candidates by id so one bad row can't
         # abort the batch.
+        with self._timed_out_threads_lock:
+            self._timed_out_threads = {
+                key: thread for key, thread in self._timed_out_threads.items() if thread.is_alive()
+            }
+            blocked_keys = set(self._timed_out_threads)
         with Session(self.engine) as session:
             id_rows = session.execute(
                 text(
-                    "SELECT id, enqueued_at, run_after FROM _parbaked_jobs "
+                    "SELECT id, enqueued_at, run_after, recurring_key FROM _parbaked_jobs "
                     "WHERE status = 'pending' AND attempts < :ceiling"
                 ),
                 {"ceiling": sql_ceiling},
             ).all()
         candidates: list[tuple[str, Any]] = []
-        for row_id, enqueued_raw, run_after_raw in id_rows:
+        for row_id, enqueued_raw, run_after_raw, recurring_key in id_rows:
+            if recurring_key in blocked_keys:
+                continue
             try:
                 # Validate the sort key parses. A corrupt ``enqueued_at``
                 # is the row that used to wedge the queue; skip it.
@@ -2277,6 +2364,7 @@ class JobWorker:
             # its ``_JobTimeoutError`` message without re-querying.
             policy = JobPolicy.from_json(row.policy_json)
             function_ref = row.function_ref
+            recurring_key = row.recurring_key
 
         # Run OUTSIDE the session so a long-running function doesn't
         # hold a transaction open. The result is recorded in a fresh
@@ -2287,7 +2375,7 @@ class JobWorker:
         # exceptions consume the normal retry budget.
         try:
             if policy.timeout is not None:
-                self._run_with_timeout(fn, kwargs, policy.timeout, function_ref)
+                self._run_with_timeout(fn, kwargs, policy.timeout, function_ref, recurring_key)
             else:
                 fn(**kwargs)
         except _JobInterruptedError:
@@ -2303,6 +2391,7 @@ class JobWorker:
         kwargs: dict[str, Any],
         timeout: float,
         function_ref: str,
+        recurring_key: str | None,
     ) -> None:
         """Stop timed-out children before returning to the poll loop."""
         url = self.engine.url
@@ -2310,7 +2399,7 @@ class JobWorker:
             url.database in (None, "", ":memory:", "file::memory:")
             or url.query.get("mode") == "memory"
         ):
-            self._run_with_thread_timeout(fn, kwargs, timeout, function_ref)
+            self._run_with_thread_timeout(fn, kwargs, timeout, function_ref, recurring_key)
             return
 
         method = "spawn"
@@ -2336,7 +2425,7 @@ class JobWorker:
                     method = "fork"
         if method not in multiprocessing.get_all_start_methods():
             logger.warning("Cannot isolate job %r in a process; using a thread", function_ref)
-            self._run_with_thread_timeout(fn, kwargs, timeout, function_ref)
+            self._run_with_thread_timeout(fn, kwargs, timeout, function_ref, recurring_key)
             return
 
         ctx = multiprocessing.get_context(method)
@@ -2396,6 +2485,7 @@ class JobWorker:
         kwargs: dict[str, Any],
         timeout: float,
         function_ref: str,
+        recurring_key: str | None,
     ) -> None:
         result: list[Exception] = []
 
@@ -2411,6 +2501,9 @@ class JobWorker:
         thread.start()
         thread.join(timeout)
         if thread.is_alive():
+            if recurring_key is not None:
+                with self._timed_out_threads_lock:
+                    self._timed_out_threads[recurring_key] = thread
             raise _JobTimeoutError(function_ref, timeout)
         if result:
             raise result[0]
@@ -2436,8 +2529,13 @@ class JobWorker:
             return
         record.last_run_at = record.updated_at = row.completed_at
         record.next_run_at = None
-        if record.function_ref:
-            _schedule_recurring(session, record, row.completed_at)
+        if not record.function_ref or record.paused:
+            return
+        if self._max_pending and session.exec(self._deferred_recurring().limit(1)).first():
+            record.next_run_at = next_run(record.schedule, row.completed_at)
+            return
+        with contextlib.suppress(QueueFullError):
+            _schedule_recurring(session, record, row.completed_at, max_pending=self._max_pending)
 
     def _record_failure(
         self,

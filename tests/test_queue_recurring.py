@@ -3,6 +3,7 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from json import loads
+from threading import Event
 
 import pytest
 from fastapi import FastAPI
@@ -177,6 +178,167 @@ def test_schedule_edit_replaces_pending_run(database):
     worker.sync_recurring_jobs()
     assert [row.status for row in jobs(database)] == ["cancelled", "pending"]
     assert recurring(database)["next_run_at"] == datetime(2026, 6, 16, tzinfo=UTC).isoformat()
+
+
+@pytest.mark.parametrize(("first", "second"), [("60s", "1m"), ("60m", "1h"), ("24h", "1d")])
+def test_equivalent_intervals_keep_overdue_run(database, first, second):
+    calls = []
+
+    @queue.register(every=first)
+    def job():
+        calls.append(True)
+
+    clock = Clock()
+    queue.JobWorker(database, clock=clock).sync_recurring_jobs()
+    pending = jobs(database)[0]
+    clock.time = as_utc(pending.run_after) + timedelta(seconds=1)
+    queue.register(every=second)(job)
+    worker = queue.JobWorker(database, clock=clock)
+    worker.sync_recurring_jobs()
+    assert recurring(database)["schedule"] == f"every {second}"
+    assert [row.id for row in jobs(database)] == [pending.id]
+    assert worker._tick()
+    assert calls == [True]
+
+
+def test_timed_out_recurring_thread_blocks_only_its_own_next_run():
+    engine = create_engine("sqlite://")
+    apply_migrations(engine)
+    release = Event()
+    calls = []
+    concurrent = max_concurrent = 0
+
+    @queue.register(every="1s", timeout=1)
+    def job():
+        nonlocal concurrent, max_concurrent
+        concurrent += 1
+        max_concurrent = max(max_concurrent, concurrent)
+        calls.append("recurring")
+        try:
+            if calls == ["recurring"]:
+                release.wait(10)
+        finally:
+            concurrent -= 1
+
+    @queue.register
+    def ready():
+        calls.append("ready")
+
+    clock = Clock()
+    worker = queue.JobWorker(engine, clock=clock)
+    try:
+        worker.sync_recurring_jobs()
+        clock.advance(1)
+        assert worker._tick()
+        assert [row.status for row in jobs(engine)] == ["failed", "pending"]
+        clock.advance(1)
+        assert not worker._tick()
+        with Session(engine) as session:
+            session.add(JobRecord(function_ref=queue._dotted_path(ready), args_json="{}"))
+            session.commit()
+        assert worker._tick()
+        assert calls == ["recurring", "ready"]
+        thread = next(iter(worker._timed_out_threads.values()))
+        release.set()
+        thread.join(3)
+        assert worker._tick()
+        assert calls == ["recurring", "ready", "recurring"]
+        assert max_concurrent == 1
+        assert not worker._timed_out_threads
+    finally:
+        release.set()
+        engine.dispose()
+
+
+def test_recurring_capacity_at_boot_resume_and_completion(database, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text("queue_max_pending = 1\n")
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", str(database.url))
+    clock = Clock()
+    calls = []
+
+    @queue.register
+    def one_off():
+        calls.append("once")
+
+    def add_one_off():
+        with Session(database) as session:
+            session.add(JobRecord(function_ref=queue._dotted_path(one_off), args_json="{}"))
+            session.commit()
+
+    @queue.register(every="5s")
+    def first():
+        calls.append("first")
+        add_one_off()
+
+    @queue.register(every="5s")
+    def second():
+        calls.append("second")
+
+    def pending():
+        return [row for row in jobs(database) if row.status == "pending"]
+
+    worker = queue.JobWorker(database, clock=clock)
+    add_one_off()
+    worker.sync_recurring_jobs()
+    assert len(pending()) == 1 and pending()[0].recurring_key is None
+    key = queue._dotted_path(second)
+    with Session(database) as session:
+        assert queue.pause_recurring_job(session, key)["ok"]
+        with pytest.raises(queue.QueueFullError, match="limit: 1"):
+            queue.resume_recurring_job(session, key, clock=clock)
+    error = mcp.tool_jobs_resume(key)
+    cli = CliRunner().invoke(app, ["jobs", "resume", key, "--json"])
+    assert cli.exit_code == 1 and loads(cli.stderr) == error
+    assert error == {"ok": False, "error": "Queue has 1 pending jobs (limit: 1)"}
+    with Session(database) as session:
+        assert session.get(RecurringJobRecord, key).paused
+
+    assert worker._tick()  # clear the one-off, making capacity available
+    clock.advance(5)
+    assert worker._tick()  # refill and run first; first fills the queue itself
+    assert calls == ["once", "first"]
+    assert len(pending()) == 1 and pending()[0].recurring_key is None
+    assert worker._tick()
+    with Session(database) as session:
+        assert queue.resume_recurring_job(session, key, clock=clock)["ok"]
+    assert len(pending()) == 1 and pending()[0].recurring_key == key
+    clock.advance(5)
+    assert worker._tick()
+    assert worker._tick()  # the deferred first job gets its turn
+    assert calls == ["once", "first", "once", "second", "first"]
+    assert len(pending()) == 1
+
+
+@pytest.mark.parametrize("migrated", [False, True])
+def test_csv_restore_preserves_active_one_off_jobs(database, migrated):
+    from sqlmodel import SQLModel
+
+    engine = database if migrated else create_engine("sqlite://")
+    if not migrated:
+        SQLModel.metadata.create_all(engine, tables=[JobRecord.__table__])
+    try:
+        with engine.begin() as conn:
+            statement = (
+                "INSERT INTO _parbaked_jobs "
+                "(function_ref, args_json, enqueued_at, attempts, status, recurring_key) "
+                "VALUES (?, '{}', '2026-06-15 08:00:00', 0, ?, ?)"
+            )
+            conn.exec_driver_sql(statement, [("one", "pending", r"\N"), ("two", "running", r"\N")])
+            conn.exec_driver_sql(
+                "UPDATE _parbaked_jobs SET recurring_key = NULL WHERE recurring_key = ?", (r"\N",)
+            )
+            conn.exec_driver_sql(statement, ("three", "pending", "real.key"))
+            with pytest.raises(IntegrityError):
+                conn.exec_driver_sql(statement, ("three", "running", "real.key"))
+        assert [(row.function_ref, row.recurring_key) for row in jobs(engine)] == [
+            ("one", None),
+            ("two", None),
+            ("three", "real.key"),
+        ]
+    finally:
+        if not migrated:
+            engine.dispose()
 
 
 @pytest.mark.parametrize("keep_as_plain_job", [False, True])
@@ -522,7 +684,7 @@ def test_admin_recurring_tab_and_controls(tmp_path):
     web_app = FastAPI()
     pb = Parbaked(
         web_app,
-        config=ParbakedConfig(),
+        config=ParbakedConfig(queue_max_pending=1),
         secrets_file=tmp_path / ".parbaked.json",
         database_url=f"sqlite:///{tmp_path / 'admin.db'}",
         admin_password="testadmin",
@@ -557,8 +719,16 @@ def test_admin_recurring_tab_and_controls(tmp_path):
     assert [row.status for row in jobs(pb.engine)] == ["cancelled"]
     assert ">Resume<" in client.get(url).text
     data["_csrf"] = client.cookies["parbaked_admin_csrf"]
+    with Session(pb.engine) as session:
+        session.add(JobRecord(function_ref="one.off", args_json="{}"))
+        session.commit()
+    full = client.post(f"{action}/resume", data=data, follow_redirects=False)
+    assert full.status_code == 409
+    assert full.json()["detail"] == "Queue has 1 pending jobs (limit: 1)"
+    assert recurring(pb.engine)["paused"]
+    assert queue.cancel_job(jobs(pb.engine)[-1].id, pb.engine)["ok"]
     assert client.post(f"{action}/resume", data=data, follow_redirects=False).status_code == 303
-    assert [row.status for row in jobs(pb.engine)] == ["cancelled", "pending"]
+    assert [row.status for row in jobs(pb.engine)] == ["cancelled", "cancelled", "pending"]
 
     users = client.get("/auth/admin")
     token = re.search(r'name="_csrf" value="([^"]+)"', users.text)[1]

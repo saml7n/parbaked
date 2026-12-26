@@ -9,6 +9,7 @@ from sqlmodel import Session
 
 from parbaked.queue import (
     _CORRUPT_ROW_EXC,
+    QueueFullError,
     list_recurring_jobs,
     pause_recurring_job,
     resume_recurring_job,
@@ -27,6 +28,8 @@ def recurring_jobs_operation(
                 return {"ok": True, "jobs": list_recurring_jobs(session)}
             assert key is not None
             return (pause_recurring_job if paused else resume_recurring_job)(session, key)
+    except QueueFullError as exc:
+        return {"ok": False, "error": str(exc)}
     except OperationalError as exc:
         if "no such table" not in str(exc).lower():
             raise

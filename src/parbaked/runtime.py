@@ -976,7 +976,9 @@ def _create_app_inner(
     # a chance to populate the registry.
     from parbaked import queue as _queue
 
-    worker = _queue.JobWorker(pb.engine, route_namespace=route_namespace)
+    worker = _queue.JobWorker(
+        pb.engine, route_namespace=route_namespace, max_pending=pb.config.queue_max_pending
+    )
     if _queue._REGISTRY:
         worker.start()
         app.state.parbaked_worker = worker

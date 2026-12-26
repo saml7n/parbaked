@@ -22,6 +22,7 @@ def up(conn: Connection) -> None:
         text(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_recurring_active "
             "ON _parbaked_jobs (recurring_key) "
-            "WHERE recurring_key IS NOT NULL AND status IN ('pending', 'running')"
+            r"WHERE recurring_key IS NOT NULL AND recurring_key != '\N' "
+            "AND status IN ('pending', 'running')"
         )
     )
