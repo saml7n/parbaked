@@ -1557,3 +1557,26 @@ def test_restore_rolls_back_hot_journal_without_touching_source(
         assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     assert {p.name: p.read_bytes() for p in bk.iterdir()} == before
     assert not [p for p in tmp_path.iterdir() if ".incoming-" in p.name]
+
+
+def test_create_backup_refuses_server_lock_file_output(tmp_path: Path) -> None:
+    live = _make_db(tmp_path / "app.db")
+    lock = ServerLock(live)
+    assert lock.acquire()
+    try:
+        lock_file = tmp_path / "app.db.server.lock"
+        before = os.stat(lock_file).st_ino
+        with pytest.raises(BackupError, match="server lock file"):
+            create_backup(live, lock_file)
+        assert os.stat(lock_file).st_ino == before
+    finally:
+        lock.release()
+
+
+def test_backups_dir_rejects_nul_byte() -> None:
+    from pydantic import ValidationError
+
+    from parbaked.config import BackupsConfig
+
+    with pytest.raises(ValidationError, match="NUL"):
+        BackupsConfig(dir="bad\x00dir")

@@ -416,6 +416,13 @@ class BackupsConfig(BaseModel):
     weekly: int = Field(default=4, ge=0, description="Weekly backups to keep.")
     hours: int = Field(default=24, ge=1, description="Hours between scheduled backups.")
 
+    @field_validator("dir")
+    @classmethod
+    def _validate_dir(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("backups.dir must not contain NUL bytes")
+        return value
+
 
 class UploadsConfig(BaseModel):
     """``[uploads]`` block in parbaked.toml (#705).
