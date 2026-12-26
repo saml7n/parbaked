@@ -867,6 +867,8 @@ def _render_jobs_dashboard(
         total = total[0]
     total = int(total)
 
+    total_pages = max(1, (total + _JOBS_DASHBOARD_PAGE_SIZE - 1) // _JOBS_DASHBOARD_PAGE_SIZE)
+    page = min(page, total_pages)
     offset = (page - 1) * _JOBS_DASHBOARD_PAGE_SIZE
     # #896 — off-band ``_parbaked_jobs`` row corruption (raw-sqlite
     # tampering) makes the row-materialisation here raise
@@ -922,8 +924,23 @@ def _render_jobs_dashboard(
     chip_links = []
     for name in _JOBS_DASHBOARD_FILTERS:
         cls = "chip active" if name == status_filter else "chip"
-        href = _jobs_url(base_href, status_filter=name, function_filter=function_filter)
+        href = _jobs_url(
+            base_href,
+            status_filter=name,
+            function_filter=function_filter,
+            since_filter=since_filter,
+        )
         chip_links.append(f'<a class="{cls}" href="{escape(href, quote=True)}">{escape(name)}</a>')
+    if since_filter == "24h":
+        clear_since_href = _jobs_url(
+            base_href,
+            status_filter=status_filter,
+            function_filter=function_filter,
+        )
+        chip_links.append(
+            f'<a class="chip active" href="{escape(clear_since_href, quote=True)}">'
+            "last 24h &times;</a>"
+        )
     filter_chips_html = "\n    ".join(chip_links)
 
     # ---- table ------------------------------------------------------

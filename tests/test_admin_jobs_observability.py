@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -13,7 +14,14 @@ from sqlmodel import Session
 from parbaked.app import Parbaked
 from parbaked.auth.tokens import create_admin_session_token
 from parbaked.config import ParbakedConfig
-from parbaked.queue import JobRecord, JobWorker, WorkerHeartbeat, get_worker_heartbeat
+from parbaked.queue import (
+    _REGISTRY,
+    JobRecord,
+    JobWorker,
+    WorkerHeartbeat,
+    get_worker_heartbeat,
+    register,
+)
 
 
 def _make_admin_client(tmp_path, monkeypatch, hermetic_parbaked_env):
@@ -41,15 +49,68 @@ def test_worker_tick_records_and_updates_heartbeat(
     tmp_path, monkeypatch, hermetic_parbaked_env
 ) -> None:
     _, engine = _make_admin_client(tmp_path, monkeypatch, hermetic_parbaked_env)
-    worker = JobWorker(engine, poll_interval_seconds=2.5)
+
+    class _FakeClock:
+        def __init__(self, t: datetime) -> None:
+            self.t = t
+
+        def now(self) -> datetime:
+            return self.t
+
+    t0 = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    clock = _FakeClock(t0)
+    worker = JobWorker(engine, poll_interval_seconds=2.5, clock=clock)
     worker._tick()
 
     with Session(engine) as session:
-        hb = get_worker_heartbeat(session)
-    assert hb is not None
-    assert hb["poll_interval_seconds"] == 2.5
-    assert hb["worker_pid"] == os.getpid()
-    assert (datetime.now(UTC) - hb["worker_last_polled_at"]).total_seconds() < 10
+        hb1 = get_worker_heartbeat(session)
+    assert hb1 is not None
+    assert hb1["poll_interval_seconds"] == 2.5
+    assert hb1["worker_pid"] == os.getpid()
+    assert hb1["worker_last_polled_at"] == t0
+
+    t1 = t0 + timedelta(seconds=15)
+    clock.t = t1
+    worker._tick()
+
+    with Session(engine) as session:
+        hb2 = get_worker_heartbeat(session)
+    assert hb2 is not None
+    assert hb2["worker_last_polled_at"] == t1
+    assert hb2["worker_last_polled_at"] > hb1["worker_last_polled_at"]
+
+
+def test_worker_refreshes_heartbeat_during_long_running_job(
+    tmp_path, monkeypatch, hermetic_parbaked_env
+) -> None:
+    _, engine = _make_admin_client(tmp_path, monkeypatch, hermetic_parbaked_env)
+
+    @register
+    def _slow_job_for_heartbeat_test() -> None:
+        time.sleep(0.25)
+
+    fn_ref = (
+        f"{_slow_job_for_heartbeat_test.__module__}.{_slow_job_for_heartbeat_test.__qualname__}"
+    )
+    try:
+        with Session(engine) as session:
+            session.add(
+                JobRecord(
+                    function_ref=fn_ref,
+                    args_json="{}",
+                    status="pending",
+                )
+            )
+            session.commit()
+        worker = JobWorker(engine, poll_interval_seconds=0.05)
+        before = datetime.now(UTC)
+        worker._tick()
+        with Session(engine) as session:
+            hb = get_worker_heartbeat(session)
+        assert hb is not None
+        assert hb["worker_last_polled_at"] >= before + timedelta(milliseconds=50)
+    finally:
+        _REGISTRY.pop(fn_ref, None)
 
 
 @pytest.mark.parametrize(
@@ -244,3 +305,19 @@ def test_jobs_dashboard_function_filter_combines_with_status(
     assert "digest_email" not in tbody
     # Status chips preserve active function filter
     assert "/auth/admin/jobs?status=done&amp;function=welcome_email" in combined.text
+
+    # Status chips preserve since=24h and offer a clear chip
+    since_resp = client.get("/auth/admin/jobs?status=failed&function=welcome_email&since=24h")
+    assert since_resp.status_code == 200
+    expected_since_chip = "/auth/admin/jobs?status=done&amp;function=welcome_email&amp;since=24h"
+    assert expected_since_chip in since_resp.text
+    assert (
+        '<a class="chip active" href="/auth/admin/jobs?status=failed&amp;function=welcome_email">'
+        "last 24h &times;</a>" in since_resp.text
+    )
+
+    # Out-of-range page clamps to the last valid page instead of showing an empty page
+    clamped = client.get("/auth/admin/jobs?status=failed&function=welcome_email&since=24h&page=2")
+    assert clamped.status_code == 200
+    assert "No jobs match this filter." not in clamped.text
+    assert "welcome_email" in clamped.text.split("<tbody>")[1].split("</tbody>")[0]

@@ -2464,6 +2464,19 @@ class JobWorker:
         # Timeouts (#474) raise :class:`_JobTimeoutError`, which
         # :meth:`_record_failure` recognises as non-retryable. Other
         # exceptions consume the normal retry budget.
+        stop_hb = threading.Event()
+        hb_interval = max(0.05, min(float(self.poll_interval_seconds), 15.0))
+
+        def _keep_heartbeat_alive() -> None:
+            while not stop_hb.wait(hb_interval):
+                self._record_heartbeat()
+
+        hb_thread = threading.Thread(
+            target=_keep_heartbeat_alive,
+            name="parbaked-worker-heartbeat",
+            daemon=True,
+        )
+        hb_thread.start()
         try:
             if policy.timeout is not None:
                 self._run_with_timeout(fn, kwargs, policy.timeout, function_ref, recurring_key)
@@ -2474,6 +2487,10 @@ class JobWorker:
         except Exception as exc:  # noqa: BLE001 — consumer code, must not crash worker
             self._record_failure(job_id, exc, policy)
             return
+        finally:
+            stop_hb.set()
+            hb_thread.join(timeout=1.0)
+            self._record_heartbeat()
         self._record_success(job_id)
 
     def _run_with_timeout(
