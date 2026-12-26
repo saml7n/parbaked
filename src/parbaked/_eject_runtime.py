@@ -194,12 +194,19 @@ def save_upload(
     dest = (root / str(table) / str(row_id) / safe_name).resolve()
     if not dest.is_relative_to(root):
         raise UploadError("Resolved upload path escapes uploads root.", status_code=400)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    data = file.file.read()  # type: ignore[attr-defined]
     max_bytes = getattr(config, "max_size_bytes", 10 * 1024 * 1024)
-    if len(data) > max_bytes:
-        raise UploadError("File exceeds maximum allowed size.", status_code=413)
-    dest.write_bytes(data)
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = file.file.read(65536)  # type: ignore[attr-defined]
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise UploadError("File exceeds maximum allowed size.", status_code=413)
+        chunks.append(chunk)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(b"".join(chunks))
     return f"{table}/{row_id}/{safe_name}"
 
 
@@ -678,9 +685,10 @@ def create_app() -> FastAPI:
                 "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
             )
         if response.headers.get("content-type", "").startswith("text/html"):
-            response.headers["Content-Security-Policy"] = (
+            response.headers.setdefault(
+                "Content-Security-Policy",
                 f"default-src 'self'; script-src 'self' 'nonce-{nonce}'; "
-                "style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'"
+                "style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'",
             )
         return response
 
@@ -704,21 +712,65 @@ def create_app() -> FastAPI:
         table: str,
         row_id: str,
         filename: str,
-        _user: User = Depends(current_user),
+        user: User = Depends(current_user),
     ) -> Response:
+        import mimetypes
+
         from fastapi.responses import FileResponse
+
+        sa_table = SQLModel.metadata.tables.get(table)
+        if sa_table is None:
+            raise HTTPException(403, "Forbidden")
+        if "user_id" in sa_table.c:
+            pk_cols = list(sa_table.primary_key.columns)
+            if len(pk_cols) != 1:
+                raise HTTPException(403, "Forbidden")
+            pk_col = pk_cols[0]
+            lookup_id: object = row_id
+            try:
+                py_type = pk_col.type.python_type
+            except NotImplementedError:
+                py_type = str
+            if py_type is int:
+                try:
+                    lookup_id = int(row_id)
+                except ValueError:
+                    raise HTTPException(404, "Upload not found") from None
+            elif py_type is UUID:
+                try:
+                    lookup_id = UUID(row_id)
+                except ValueError:
+                    raise HTTPException(404, "Upload not found") from None
+            with Session(app.state.engine) as session:
+                owner = session.execute(
+                    select(sa_table.c.user_id).where(pk_col == lookup_id)
+                ).scalar_one_or_none()
+            if owner is None:
+                raise HTTPException(404, "Upload not found")
+            if str(owner) != str(user.id):
+                raise HTTPException(403, "Forbidden")
 
         root = resolve_uploads_root()
         target = (root / table / row_id / filename).resolve()
         if not target.is_relative_to(root) or not target.is_file():
             raise HTTPException(404, "Upload not found")
-        return FileResponse(
-            target,
-            headers={
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": "default-src 'none'; sandbox",
-            },
-        )
+        media_type, _ = mimetypes.guess_type(target.name)
+        resolved_media = (media_type or "application/octet-stream").lower()
+        headers = {
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        }
+        if resolved_media in {
+            "text/html",
+            "application/xhtml+xml",
+            "image/svg+xml",
+            "application/javascript",
+            "text/javascript",
+            "text/xml",
+            "application/xml",
+        }:
+            headers["Content-Disposition"] = f'attachment; filename="{target.name}"'
+        return FileResponse(target, media_type=resolved_media, headers=headers)
 
     _add_trailing_slash_aliases(app)
     web = _ROOT / "web"

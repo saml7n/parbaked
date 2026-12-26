@@ -1268,15 +1268,11 @@ def build_auth_router(
         user: User = Depends(current_user),
         session: Session = Depends(get_session),
     ) -> Response:
-        from parbaked.uploads import delete_user_uploads
+        from parbaked.uploads import collect_user_upload_rows, delete_row_uploads
 
         pb_inst = getattr(request.app.state, "parbaked", None)
-        delete_user_uploads(
-            user.id,
-            session=session,
-            config=config.uploads,
-            project_root=getattr(pb_inst, "project_root", None),
-        )
+        project_root = getattr(pb_inst, "project_root", None)
+        user_upload_rows = collect_user_upload_rows(user.id, session=session)
         try:
             delete_user(
                 user,
@@ -1290,6 +1286,13 @@ def build_auth_router(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Account deletion failed.",
             ) from exc
+        for table_name, rid in user_upload_rows:
+            delete_row_uploads(
+                table_name,
+                rid,
+                config=config.uploads,
+                project_root=project_root,
+            )
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     # ----- change me/email (GDPR Article 16 rectification, #275) ----

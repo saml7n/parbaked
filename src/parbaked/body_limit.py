@@ -50,6 +50,20 @@ from parbaked._kernel_routes import (
 )
 
 
+def _count_dependant_upload_files(dependant: object) -> int:
+    count = 0
+    for param in getattr(dependant, "body_params", None) or ():
+        field_info = getattr(param, "field_info", None)
+        ann = getattr(field_info, "annotation", None)
+        if (isinstance(ann, type) and issubclass(ann, UploadFile)) or any(
+            isinstance(a, type) and issubclass(a, UploadFile) for a in getattr(ann, "__args__", ())
+        ):
+            count += 1
+    for sub in getattr(dependant, "dependencies", None) or ():
+        count += _count_dependant_upload_files(sub)
+    return count
+
+
 def _count_upload_file_params(request: Request) -> int:
     """Count ``UploadFile`` parameters on the route matching ``request``."""
     app = getattr(request, "app", None)
@@ -61,19 +75,7 @@ def _count_upload_file_params(request: Request) -> int:
         if match != Match.FULL:
             continue
         dependant = getattr(route, "dependant", None)
-        body_params = getattr(dependant, "body_params", None) if dependant is not None else None
-        if not body_params:
-            return 0
-        count = 0
-        for param in body_params:
-            field_info = getattr(param, "field_info", None)
-            ann = getattr(field_info, "annotation", None)
-            if (isinstance(ann, type) and issubclass(ann, UploadFile)) or any(
-                isinstance(a, type) and issubclass(a, UploadFile)
-                for a in getattr(ann, "__args__", ())
-            ):
-                count += 1
-        return count
+        return _count_dependant_upload_files(dependant) if dependant is not None else 0
     return 0
 
 

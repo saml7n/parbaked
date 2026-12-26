@@ -280,15 +280,13 @@ def delete_row_uploads(
     return removed
 
 
-def delete_user_uploads(
+def collect_user_upload_rows(
     user_id: str | UUID,
     *,
     session: Session,
-    config: UploadsConfig | None = None,
-    project_root: Path | None = None,
-) -> int:
-    """Delete all uploaded files owned by ``user_id`` across consumer tables (#705)."""
-    removed = 0
+) -> list[tuple[str, str]]:
+    """Return ``(table_name, row_id)`` pairs owned by ``user_id`` across consumer tables."""
+    found: list[tuple[str, str]] = []
     user_id_str = str(user_id)
     for table_name, sa_table in list(SQLModel.metadata.tables.items()):
         if "user_id" not in sa_table.c:
@@ -315,12 +313,26 @@ def delete_user_uploads(
         except Exception:
             continue
         for rid in rows:
-            removed += delete_row_uploads(
-                table_name,
-                str(rid),
-                config=config,
-                project_root=project_root,
-            )
+            found.append((table_name, str(rid)))
+    return found
+
+
+def delete_user_uploads(
+    user_id: str | UUID,
+    *,
+    session: Session,
+    config: UploadsConfig | None = None,
+    project_root: Path | None = None,
+) -> int:
+    """Delete all uploaded files owned by ``user_id`` across consumer tables (#705)."""
+    removed = 0
+    for table_name, rid in collect_user_upload_rows(user_id, session=session):
+        removed += delete_row_uploads(
+            table_name,
+            rid,
+            config=config,
+            project_root=project_root,
+        )
     return removed
 
 
