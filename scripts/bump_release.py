@@ -13,6 +13,8 @@ from assemble_changelog import write_text_atomically
 ROOT = Path(__file__).resolve().parents[1]
 INIT = Path("src/parbaked/__init__.py")
 SCAFFOLD = Path("src/parbaked/operations/scaffold.py")
+SCAFFOLD_TEST = Path("tests/test_operations_scaffold.py")
+DEPENDENCY_BOUNDS_TEST = Path("tests/test_dependency_bounds.py")
 STABLE_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 RELEASE_VERSION = re.compile(
     STABLE_VERSION.pattern + r"(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?(?:\.dev[0-9]+)?"
@@ -24,6 +26,14 @@ PROJECT_VERSION = re.compile(
 )
 EXAMPLE_PIN = re.compile(r"""(["']parbaked==)[^"'\r\n]+(?=["'])""")
 SERVER_VERSION = re.compile(r'("version"\s*:\s*)"[^"\\]*"')
+SCAFFOLD_ASSERTION = re.compile(
+    r"""(^[ \t]*assert[ \t]+_SCAFFOLD_PARBAKED_PIN[ \t]*==[ \t]*["'])[^"'\r\n]+(?=["'])""",
+    re.MULTILINE,
+)
+DEPENDENCY_BOUNDS_PIN = re.compile(
+    r"""(^[ \t]*\(None,[ \t]*["']parbaked\[mcp\]==)[^"'\r\n]+(?=["'])""",
+    re.MULTILINE,
+)
 
 
 def assignment(name: str) -> re.Pattern[str]:
@@ -57,7 +67,7 @@ def update_server(path: Path, content: str, version: str) -> str:
     return updated
 
 
-def plan_updates(root: Path, version: str) -> dict[Path, str]:
+def plan_updates(root: Path, version: str, *, bump_scaffold_pin: bool) -> dict[Path, str]:
     examples = root / "examples"
     targets = {
         Path("pyproject.toml"): PROJECT_VERSION,
@@ -69,8 +79,10 @@ def plan_updates(root: Path, version: str) -> dict[Path, str]:
             if (path := example / "pyproject.toml").is_file()
         },
     }
-    if STABLE_VERSION.fullmatch(version):
+    if bump_scaffold_pin:
         targets[SCAFFOLD] = assignment("_SCAFFOLD_PARBAKED_PIN")
+        targets[SCAFFOLD_TEST] = SCAFFOLD_ASSERTION
+        targets[DEPENDENCY_BOUNDS_TEST] = DEPENDENCY_BOUNDS_PIN
 
     updates = {}
     for path, pattern in targets.items():
@@ -80,6 +92,12 @@ def plan_updates(root: Path, version: str) -> dict[Path, str]:
             if path == Path("server.json")
             else replace_version(path, content, pattern, version)
         )
+        if path == SCAFFOLD_TEST:
+            updated = re.sub(
+                rf"(#[^\r\n]*last PyPI release \(){STABLE_VERSION.pattern}(?=\))",
+                rf"\g<1>{version}",
+                updated,
+            )
         if updated != content:
             updates[path] = updated
     return updates
@@ -105,9 +123,10 @@ def assemble_changelog(args: argparse.Namespace, version: str, *, keep_fragments
 
 def validate_release(root: Path, version: str) -> None:
     tests = ["tests/test_release_consistency.py"]
-    scaffold_tests = "tests/test_operations_scaffold.py"
-    if STABLE_VERSION.fullmatch(version) and (root / scaffold_tests).is_file():
-        tests.append(scaffold_tests)
+    if STABLE_VERSION.fullmatch(version):
+        tests.extend(
+            str(path) for path in (SCAFFOLD_TEST, DEPENDENCY_BOUNDS_TEST) if (root / path).is_file()
+        )
     subprocess.run(
         [sys.executable, "-m", "pytest", "-o", "pythonpath=src", *tests],
         cwd=root,
@@ -118,8 +137,7 @@ def validate_release(root: Path, version: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog="A stable X.Y.Z bump changes the scaffold pin; use it only for a version "
-        "that will be available on PyPI. This helper does not publish anything.",
+        epilog="The scaffold pin stays on the last PyPI-published version by default.",
     )
     parser.add_argument("version", help="release version (optional leading v)")
     parser.add_argument("--repo-root", default=ROOT, type=Path, help="checkout to update")
@@ -131,6 +149,11 @@ def main() -> None:
     parser.add_argument("--summary", help="optional changelog summary")
     parser.add_argument("--keep-fragments", action="store_true", help="keep assembled fragments")
     parser.add_argument(
+        "--bump-scaffold-pin",
+        action="store_true",
+        help="also update the scaffold pin and its test expectations after publishing to PyPI",
+    )
+    parser.add_argument(
         "--skip-validate", action="store_true", help="skip release validation tests"
     )
     args = parser.parse_args()
@@ -140,6 +163,8 @@ def main() -> None:
             f"invalid release version {args.version!r}: expected a PEP 440 "
             "MAJOR.MINOR.PATCH with optional pre/post/dev suffixes"
         )
+    if args.bump_scaffold_pin and not STABLE_VERSION.fullmatch(version):
+        parser.error("--bump-scaffold-pin requires a stable MAJOR.MINOR.PATCH version")
     if not args.assemble_changelog and (
         args.date is not None or args.summary is not None or args.keep_fragments
     ):
@@ -151,7 +176,7 @@ def main() -> None:
         args.date = datetime.now(UTC).date().isoformat()
 
     try:
-        updates = plan_updates(args.repo_root, version)
+        updates = plan_updates(args.repo_root, version, bump_scaffold_pin=args.bump_scaffold_pin)
         if args.assemble_changelog:
             assemble_changelog(args, version, keep_fragments=args.keep_fragments or defer_cleanup)
         for path, updated in updates.items():

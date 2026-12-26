@@ -1,11 +1,16 @@
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "bump_release.py"
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts" / "bump_release.py"
 SCAFFOLD = "src/parbaked/operations/scaffold.py"
+SCAFFOLD_TEST = "tests/test_operations_scaffold.py"
+DEPENDENCY_BOUNDS_TEST = "tests/test_dependency_bounds.py"
+RELEASE_TEST = "tests/test_release_consistency.py"
 ORIGINALS = {
     "pyproject.toml": b'[project]\r\nname = "parbaked"\r\nversion = "1.5.0"\r\n',
     "server.json": (
@@ -40,25 +45,48 @@ def checkout(tmp_path: Path) -> Path:
     return tmp_path
 
 
-@pytest.mark.parametrize(
-    ("version", "stable"),
-    [("1.6.0", True), ("1.6.0a1", False), ("1.6.0rc1.dev1", False), ("1.5.0.post1", False)],
-)
-def test_bump_updates_version_fields_in_place(checkout: Path, version: str, stable: bool) -> None:
+@pytest.mark.parametrize("version", ["1.6.0", "1.6.0a1", "1.6.0rc1.dev1", "1.5.0.post1"])
+def test_bump_updates_version_fields_in_place(checkout: Path, version: str) -> None:
     result = run_bump(checkout, f"v{version}", "--skip-validate")
     assert result.returncode == 0, result.stderr
 
     for name, content in ORIGINALS.items():
-        expected = (
-            content
-            if name == SCAFFOLD and not stable
-            else content.replace(b"1.5.0", version.encode())
-        )
+        expected = content if name == SCAFFOLD else content.replace(b"1.5.0", version.encode())
         assert (checkout / name).read_bytes() == expected
 
     rerun = run_bump(checkout, version, "--skip-validate")
     assert rerun.returncode == 0, rerun.stderr
     assert rerun.stdout == f"Version files already match {version}.\n"
+
+
+def test_opt_in_updates_scaffold_pin_and_test_expectations(checkout: Path) -> None:
+    pins = {
+        SCAFFOLD: ORIGINALS[SCAFFOLD],
+        SCAFFOLD_TEST: (
+            b"    # Hard-pinned to the last PyPI release (1.5.0).\n"
+            b'    assert _SCAFFOLD_PARBAKED_PIN == "1.5.0"\n'
+        ),
+        DEPENDENCY_BOUNDS_TEST: b'    (None, "parbaked[mcp]==1.5.0"),\n',
+    }
+    (checkout / "tests").mkdir()
+    for path, content in pins.items():
+        (checkout / path).write_bytes(content)
+
+    result = run_bump(checkout, "1.6.0", "--bump-scaffold-pin", "--skip-validate")
+
+    assert result.returncode == 0, result.stderr
+    for path, content in pins.items():
+        assert (checkout / path).read_bytes() == content.replace(b"1.5.0", b"1.6.0")
+
+
+@pytest.mark.parametrize("version", ["1.6.0a1", "1.6.0.post1"])
+def test_opt_in_requires_a_stable_version(checkout: Path, version: str) -> None:
+    result = run_bump(checkout, version, "--bump-scaffold-pin", "--skip-validate")
+
+    assert result.returncode == 2
+    assert "--bump-scaffold-pin requires a stable" in result.stderr
+    for name, content in ORIGINALS.items():
+        assert (checkout / name).read_bytes() == content
 
 
 def test_bump_handles_empty_examples_and_manifest_without_package_version(checkout: Path) -> None:
@@ -162,16 +190,17 @@ def test_bump_consumes_fragments_only_after_validation_succeeds(checkout: Path) 
 
 
 @pytest.mark.parametrize(("version", "expected_exit"), [("1.6.0", 1), ("1.6.0a1", 0)])
-def test_bump_validates_scaffold_tests_only_for_stable_versions(
-    checkout: Path, version: str, expected_exit: int
+@pytest.mark.parametrize("pin_test", [SCAFFOLD_TEST, DEPENDENCY_BOUNDS_TEST])
+def test_bump_validates_scaffold_pin_tests_only_for_stable_versions(
+    checkout: Path, version: str, expected_exit: int, pin_test: str
 ) -> None:
     tests = checkout / "tests"
     tests.mkdir()
     (tests / "test_release_consistency.py").write_text("def test_consistency(): pass\n")
-    (tests / "test_operations_scaffold.py").write_text(
+    (checkout / pin_test).write_text(
         "from parbaked.operations.scaffold import _SCAFFOLD_PARBAKED_PIN\n"
         "def test_scaffold_pin():\n"
-        "    assert _SCAFFOLD_PARBAKED_PIN == '1.5.0'\n"
+        "    assert _SCAFFOLD_PARBAKED_PIN == '0.0.0'\n"
     )
 
     result = run_bump(checkout, version)
@@ -181,6 +210,56 @@ def test_bump_validates_scaffold_tests_only_for_stable_versions(
         assert "test_scaffold_pin" in result.stdout
     else:
         assert "1 passed" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "pin_args", [(), ("--bump-scaffold-pin",)], ids=["pre-tag", "post-publish"]
+)
+def test_stable_bump_passes_real_release_validation(
+    tmp_path: Path, pin_args: tuple[str, ...]
+) -> None:
+    checkout = tmp_path / "checkout"
+    if (ROOT / ".git").exists():
+        subprocess.run(
+            ["git", "clone", "--quiet", "--shared", "--no-checkout", str(ROOT), str(checkout)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    shutil.copytree(ROOT / "src", checkout / "src", ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(ROOT / "CHANGELOG.d", checkout / "CHANGELOG.d")
+    checks = (RELEASE_TEST, SCAFFOLD_TEST, DEPENDENCY_BOUNDS_TEST)
+    files = (
+        "pyproject.toml",
+        "server.json",
+        "CHANGELOG.md",
+        "tests/conftest.py",
+        *checks,
+        *(path.relative_to(ROOT) for path in (ROOT / "examples").glob("*/pyproject.toml")),
+    )
+    for name in files:
+        path = checkout / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / name, path)
+
+    assembly_args = ()
+    if "\n## [1.6.0] " not in (checkout / "CHANGELOG.md").read_text(encoding="utf-8"):
+        (checkout / "CHANGELOG.d/1063-stable-bump-test.changed.md").write_text(
+            "- Exercise stable release validation.\n", encoding="utf-8"
+        )
+        assembly_args = ("--assemble-changelog", "--date", "2026-06-15")
+    pin_files = (SCAFFOLD, SCAFFOLD_TEST, DEPENDENCY_BOUNDS_TEST)
+    previous_pins = {name: (checkout / name).read_bytes() for name in pin_files}
+
+    result = run_bump(checkout, "1.6.0", *assembly_args, *pin_args)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    for name in checks:
+        assert Path(name).name in result.stdout
+    if not pin_args:
+        assert {name: (checkout / name).read_bytes() for name in pin_files} == previous_pins
+    else:
+        assert b'_SCAFFOLD_PARBAKED_PIN = "1.6.0"' in (checkout / SCAFFOLD).read_bytes()
 
 
 def test_bump_rejects_semver_only_prerelease_suffix(checkout: Path) -> None:
@@ -206,7 +285,8 @@ def test_bump_rejects_invalid_input_before_editing(
     if broken_file:
         (checkout / broken_file).unlink()
 
-    result = run_bump(checkout, version, "--skip-validate")
+    options = ["--bump-scaffold-pin"] if broken_file == SCAFFOLD else []
+    result = run_bump(checkout, version, "--skip-validate", *options)
 
     assert result.returncode != 0
     assert error in result.stderr
