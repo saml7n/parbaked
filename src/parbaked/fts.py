@@ -14,6 +14,7 @@ from sqlalchemy import Column, Integer, UniqueConstraint, column, func, literal_
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.sql import quoted_name
+from sqlalchemy.sql.elements import UnaryExpression
 from sqlmodel import Session, SQLModel, select
 
 from parbaked.exceptions import ParbakedError
@@ -42,7 +43,7 @@ def _identifier(value: str) -> str:
 
 def _unique_column(col: Column) -> bool:
     source = col.table
-    return bool(
+    if (
         (col.primary_key and len(source.primary_key.columns) == 1)
         or col.unique
         or any(
@@ -51,14 +52,21 @@ def _unique_column(col: Column) -> bool:
             and constraint.columns.contains_column(col)
             for constraint in source.constraints
         )
-        or any(
-            index.unique
-            and len(index.expressions) == 1
-            and index.expressions[0] is col
-            and index.dialect_options["sqlite"].get("where") is None
-            for index in source.indexes
-        )
-    )
+    ):
+        return True
+    for index in source.indexes:
+        if (
+            not index.unique
+            or len(index.expressions) != 1
+            or index.dialect_options["sqlite"].get("where") is not None
+        ):
+            continue
+        expr = index.expressions[0]
+        while isinstance(expr, UnaryExpression):
+            expr = expr.element
+        if expr is col:
+            return True
+    return False
 
 
 def _dialect(bind: Engine | Session):
@@ -113,7 +121,8 @@ class FTSIndex(Generic[T]):
 
     Eject exports the source rows, not the index. Call `ensure` again after
     restoring a SQLite export. Lifecycle methods commit when given an Engine;
-    with a Session, the caller owns the transaction.
+    with a Session, the caller owns the transaction, unless the SQLite
+    connection uses autocommit, in which case each operation commits on success.
     """
 
     def __init__(
@@ -173,7 +182,10 @@ class FTSIndex(Generic[T]):
                     raise FTSError("FTS5 is not available in this SQLite connection")
                 # sqlite3 legacy transaction mode does not begin on DDL or SAVEPOINT.
                 driver = conn.connection.driver_connection
-                needs_begin = not driver.in_transaction
+                autocommit_session = (
+                    isinstance(bind, Session) and getattr(driver, "autocommit", False) is True
+                )
+                needs_begin = not driver.in_transaction and not autocommit_session
                 if needs_begin:
                     conn.exec_driver_sql("BEGIN")
                 explicit_end = needs_begin and isinstance(bind, Engine)
@@ -257,16 +269,27 @@ class FTSIndex(Generic[T]):
                 raise FTSError(f"FTS5 index {self.table_name!r} has not been created")
             self._rebuild(conn)
 
+    def _owns_virtual_table(self, ddl: str) -> bool:
+        name = re.escape(self.table_name)
+        prefix = (
+            rf"""CREATE\s+VIRTUAL\s+TABLE\s+(?:"{name}"|'{name}'|`{name}`|\[{name}\]|{name})"""
+            r"""\s+USING\s+(?:"fts5"|'fts5'|`fts5`|\[fts5\]|fts5)\s*\("""
+        )
+        match = re.match(prefix, ddl, re.IGNORECASE)
+        if match is None:
+            return False
+        args = ddl[match.end() : -1]
+        options = re.finditer(
+            r"""(?:[^,"'`\[]+|"(?:[^"]|"")*"|'(?:[^']|'')*'|`(?:[^`]|``)*`|\[[^\]]*\])+""",
+            args,
+        )
+        return any(option[0].strip() == f"content={self._source}" for option in options)
+
     def drop(self, engine_or_session: Engine | Session) -> None:
         """Remove the index and its triggers, leaving source rows untouched."""
         with self._write(engine_or_session) as conn:
             existing = self._schema_entry(conn, "TABLE", self.table_name)
-            name = re.escape(self.table_name)
-            ddl_prefix = (
-                rf"""CREATE\s+VIRTUAL\s+TABLE\s+(?:"{name}"|'{name}'|`{name}`|\[{name}\]|{name})"""
-                r"""\s+USING\s+(?:"fts5"|'fts5'|`fts5`|\[fts5\]|fts5)\s*\("""
-            )
-            if existing is not None and not re.match(ddl_prefix, existing.sql, re.IGNORECASE):
+            if existing is not None and not self._owns_virtual_table(existing.sql):
                 raise FTSError(
                     f"Existing SQLite table {self.table_name!r} does not match an FTS5 index"
                 )
@@ -276,7 +299,8 @@ class FTSIndex(Generic[T]):
                     trigger = self._schema_entry(conn, kind, name)
                     if trigger is None or trigger.tbl_name.lower() != source_name:
                         continue
-                    if existing is None and trigger.sql != ddl:
+                    header = ddl.partition(" BEGIN ")[0]
+                    if not trigger.sql.startswith(f"{header} BEGIN INSERT INTO {self._fts} "):
                         continue
                     conn.exec_driver_sql(f"DROP TRIGGER main.{_identifier(name)}")
             if existing is not None:

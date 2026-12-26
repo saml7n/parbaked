@@ -274,6 +274,45 @@ def test_drop_stale_index_after_column_rename(notes_db, note_model, index):
         assert replacement.search(session, "stale") == []
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        "title",
+        'title, content="another_source"',
+        '"content=""fts_test_note"""',
+    ],
+)
+def test_drop_refuses_fts5_tables_not_owned_by_index(notes_db, index, args):
+    with notes_db.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE another_source (title TEXT)")
+        conn.exec_driver_sql(f"CREATE VIRTUAL TABLE fts_test_note_fts USING fts5({args})")
+    with pytest.raises(FTSError, match="does not match"):
+        index.drop(notes_db)
+    with notes_db.connect() as conn:
+        assert (
+            conn.exec_driver_sql(
+                "SELECT name FROM sqlite_schema WHERE name = 'fts_test_note_fts'"
+            ).scalar_one()
+            == "fts_test_note_fts"
+        )
+
+
+def test_drop_preserves_unrelated_trigger_with_reserved_trigger_name(notes_db, index):
+    index.ensure(notes_db)
+    with notes_db.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE update_log (title TEXT)")
+        conn.exec_driver_sql("DROP TRIGGER fts_test_note_fts_update")
+        conn.exec_driver_sql(
+            'CREATE TRIGGER "fts_test_note_fts_update" AFTER UPDATE ON "fts_test_note" '
+            "BEGIN INSERT INTO update_log VALUES ('INSERT INTO \"fts_test_note_fts\" '); END"
+        )
+        conn.exec_driver_sql("INSERT INTO fts_test_note (title) VALUES ('old')")
+    index.drop(notes_db)
+    with notes_db.begin() as conn:
+        conn.exec_driver_sql("UPDATE fts_test_note SET title = 'new'")
+        assert conn.exec_driver_sql("SELECT count(*) FROM update_log").scalar_one() == 1
+
+
 @pytest.mark.skipif(not hasattr(sqlite3.Connection, "autocommit"), reason="requires Python 3.12")
 def test_engine_lifecycle_ends_explicit_transactions_in_autocommit(tmp_path, note_model, index):
     path = tmp_path / "notes.db"
@@ -302,6 +341,27 @@ def test_engine_lifecycle_ends_explicit_transactions_in_autocommit(tmp_path, not
                 ).fetchall()
                 == []
             )
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.skipif(not hasattr(sqlite3.Connection, "autocommit"), reason="requires Python 3.12")
+@pytest.mark.parametrize("finish", ["commit", "rollback"])
+def test_session_autocommit_leaves_index_visible_and_releases_lock(
+    tmp_path, note_model, index, finish
+):
+    path = tmp_path / "notes.db"
+    engine = create_engine(f"sqlite:///{path}", connect_args={"autocommit": True})
+    try:
+        note_model.__table__.create(engine)
+        with Session(engine) as session, closing(sqlite3.connect(path, timeout=0.1)) as reader:
+            index.ensure(session)
+            getattr(session, finish)()
+            with reader:
+                reader.execute("INSERT INTO fts_test_note (title) VALUES ('visible')")
+            assert reader.execute(
+                "SELECT rowid FROM fts_test_note_fts WHERE fts_test_note_fts MATCH 'visible'"
+            ).fetchall() == [(1,)]
     finally:
         engine.dispose()
 
@@ -376,16 +436,22 @@ def rowid_model():
         flagged: int = Field(unique=True)
         constrained: int
         indexed: int
+        descending: int
+        ascending: int
         partial: int
         composite: int
         string_key: str = Field(unique=True)
         title: str
 
+    Index("ix_search_keys_desc", SearchKeys.__table__.c.descending.desc(), unique=True)
+    Index("ix_search_keys_asc", SearchKeys.__table__.c.ascending.asc(), unique=True)
     yield SearchKeys
     SQLModel.metadata.remove(SearchKeys.__table__)
 
 
-@pytest.mark.parametrize("rowid_column", ["flagged", "constrained", "indexed"])
+@pytest.mark.parametrize(
+    "rowid_column", ["flagged", "constrained", "indexed", "descending", "ascending"]
+)
 def test_accepts_single_column_integer_unique_keys(rowid_model, rowid_column):
     engine = create_engine("sqlite://")
     try:
@@ -400,6 +466,8 @@ def test_accepts_single_column_integer_unique_keys(rowid_model, rowid_column):
                     flagged=2,
                     constrained=3,
                     indexed=4,
+                    descending=7,
+                    ascending=8,
                     partial=5,
                     composite=6,
                     string_key="unique",
