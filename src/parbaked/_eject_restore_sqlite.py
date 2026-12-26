@@ -14,6 +14,7 @@ SQLITE_PAYLOAD_ID = 0x5042454A
 _UUID_COLUMNS = {"users": {"id"}, "_parbaked_invites": {"used_by_user_id"}}
 _NULL_MARKER = r"\N"
 _EXPORTED_UUID_COLUMNS: dict[str, list[str]] = {}
+_EXPORTED_UUID_OVERRIDES: dict[str, dict[int, dict[str, str]]] = {}
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _KeyValue = str | int | float | bytes | None
 
@@ -61,6 +62,13 @@ class _CsvUuidColumns:
         self.declared = {
             _sqlite_name(table): set(map(_sqlite_name, names))
             for table, names in _EXPORTED_UUID_COLUMNS.items()
+        }
+        self.overrides = {
+            _sqlite_name(table): {
+                index: {_sqlite_name(name): value for name, value in columns.items()}
+                for index, columns in rows.items()
+            }
+            for table, rows in _EXPORTED_UUID_OVERRIDES.items()
         }
         for table, names in _UUID_COLUMNS.items():
             self.declared.setdefault(table, set()).update(names)
@@ -113,11 +121,18 @@ class _CsvUuidColumns:
             ) as source:
                 rows = csv.reader(source)
                 header = next(rows)
+                folded_header = list(map(_sqlite_name, header))
                 columns = ", ".join(map(_identifier, header))
                 placeholders = ", ".join("?" for _ in header)
                 self.staging.executemany(
                     f"INSERT INTO {_identifier(filename)} ({columns}) VALUES ({placeholders})",
-                    (tuple(None if cell == _NULL_MARKER else cell for cell in row) for row in rows),
+                    (
+                        [
+                            None if cell == _NULL_MARKER else cell
+                            for cell in self._source_row(parent, folded_header, index, row)
+                        ]
+                        for index, row in enumerate(rows)
+                    ),
                 )
             self.loaded[parent] = list(map(_sqlite_name, header))
         return self.loaded[parent]
@@ -170,7 +185,21 @@ class _CsvUuidColumns:
                 )
         return False
 
-    def decode(self, table: str, header: list[str], values: list[str]) -> list[str | None]:
+    def _source_row(
+        self, table: str, header: list[str], index: int, values: list[str]
+    ) -> list[str]:
+        overrides = self.overrides.get(table, {}).get(index)
+        if not overrides:
+            return values
+        return [
+            raw if (raw := overrides.get(name)) is not None and str(UUID(raw)) == value else value
+            for name, value in zip(header, values, strict=True)
+        ]
+
+    def decode(
+        self, table: str, header: list[str], index: int, values: list[str]
+    ) -> list[str | None]:
+        values = self._source_row(table, header, index, values)
         row: dict[str, _KeyValue] = {
             name: None if value == _NULL_MARKER else value
             for name, value in zip(header, values, strict=True)
@@ -241,7 +270,10 @@ def _restore_table(
             placeholders = ", ".join("?" for _ in header)
             connection.executemany(
                 f"INSERT INTO main.{name} ({columns}) VALUES ({placeholders})",
-                (csv_uuid_columns.decode(_sqlite_name(table), folded_header, row) for row in rows),
+                (
+                    csv_uuid_columns.decode(_sqlite_name(table), folded_header, index, row)
+                    for index, row in enumerate(rows)
+                ),
             )
 
 

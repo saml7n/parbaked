@@ -26,7 +26,7 @@ from pathlib import Path
 from uuid import UUID
 
 from pydantic import ValidationError as _PydValidationError
-from sqlalchemy import CheckConstraint, Table, Uuid, func, inspect, text
+from sqlalchemy import CheckConstraint, Table, Text, Uuid, cast, inspect, text, type_coerce
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy import column as sa_column
 from sqlalchemy.dialects import postgresql, sqlite
@@ -34,6 +34,7 @@ from sqlalchemy.dialects.postgresql import CreateEnumType
 from sqlalchemy.dialects.sqlite.base import SQLiteDDLCompiler
 from sqlalchemy.exc import InvalidRequestError as _InvalidRequestError
 from sqlalchemy.schema import CreateIndex, CreateTable
+from sqlalchemy.types import NullType
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from parbaked import __version__
@@ -667,7 +668,7 @@ def _dump_table_csv(engine, model, csv_path: Path) -> int:
     return len(rows)
 
 
-def _compact_uuid_columns(conn, table, rows) -> list[str]:
+def _uuid_column_formats(conn, table, rows):
     uuid_samples: dict[str, UUID] = {}
     other_values: set[str] = set()
     for row in rows:
@@ -682,43 +683,63 @@ def _compact_uuid_columns(conn, table, rows) -> list[str]:
         if isinstance(column.type, Uuid)
         or (column.name in uuid_samples and column.name not in other_values)
     ]
-    if not candidates:
-        return []
-    if conn.dialect.name == "sqlite":
-        compact = [
-            func.min(
-                column.is_(None)
-                | (
-                    (func.typeof(column) == "text")
-                    & (func.length(column) == 32)
-                    & ~func.lower(column).op("GLOB")("*[^0-9a-f]*")
-                )
-            )
-            for column in candidates
-        ]
-        formats = conn.execute(select(*compact)).one()
-        return [column.name for column, valid in zip(candidates, formats, strict=True) if valid]
-
     dialect = sqlite.dialect()
-    names = []
+    compact = []
+    use_source = []
     for column in candidates:
-        processor = column.type.dialect_impl(dialect).bind_processor(dialect)
-        if processor is None:
+        if conn.dialect.name == "sqlite":
+            use_source.append(column)
             continue
         sample = uuid_samples.get(column.name, UUID(int=0))
+        processor = column.type.dialect_impl(dialect).bind_processor(dialect)
         try:
-            value = processor(
+            value = processor and processor(
                 str(sample) if isinstance(column.type, Uuid) and not column.type.as_uuid else sample
             )
         except (AttributeError, TypeError, ValueError, NotImplementedError):
-            continue
+            value = None
         if isinstance(value, str) and value.lower() == sample.hex:
-            names.append(column.name)
-    return names
+            compact.append(column.name)
+        elif not isinstance(value, str) or value.lower() != str(sample):
+            source_type = column.type.dialect_impl(conn.dialect)
+            if isinstance(getattr(source_type, "impl", source_type), Uuid):
+                compact.append(column.name)
+            else:
+                use_source.append(column)
+    return compact, use_source
 
 
-def _dump_consumer_table_csv(engine, table, csv_path: Path) -> tuple[int, list[str]]:
-    """Write consumer rows to CSV. Return row count and compact UUID column names.
+def _source_uuid_formats(conn, table, columns):
+    column_count = len(table.columns)
+    # Read typed CSV values and their storage spellings from the same rows.
+    raw_columns = (
+        [type_coerce(col, NullType) for col in columns]
+        if conn.dialect.name == "sqlite"
+        else [cast(col, Text) for col in columns]
+    )
+    statement = select(*table.columns, *raw_columns)
+    result = conn.execute(statement).all()
+    compact = []
+    overrides = {}
+    for index, column in enumerate(columns, start=column_count):
+        spellings = [
+            (row_number, row[index])
+            for row_number, row in enumerate(result)
+            if row[index] is not None
+        ]
+        if spellings and all(
+            isinstance(raw, str) and re.fullmatch(r"[0-9a-f]{32}", raw) for _, raw in spellings
+        ):
+            compact.append(column.name)
+        else:
+            for row_number, raw in spellings:
+                if isinstance(raw, str) and re.fullmatch(r"[0-9a-fA-F]{32}", raw):
+                    overrides.setdefault(row_number, {})[column.name] = raw
+    return [row[:column_count] for row in result], compact, overrides
+
+
+def _dump_consumer_table_csv(engine, table, csv_path: Path):
+    """Write consumer rows to CSV. Return the row count and UUID storage metadata.
 
     Mirrors :func:`_dump_table_csv` but operates on a raw SQLAlchemy
     ``Table`` (no ORM model class to ``select()`` against). Same
@@ -729,18 +750,24 @@ def _dump_consumer_table_csv(engine, table, csv_path: Path) -> tuple[int, list[s
     for user-controlled text columns, so the mitigation must apply
     globally.
     """
-    column_names = [c.name for c in table.columns]
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     with engine.connect() as conn:
-        result = conn.execute(table.select())
-        rows = result.mappings().all()
-        uuid_columns = _compact_uuid_columns(conn, table, rows)
+        result = conn.execute(table.select()).all()
+        uuid_columns, use_source = _uuid_column_formats(
+            conn, table, (row._mapping for row in result)
+        )
+        overrides = {}
+        if use_source:
+            rows, source_columns, overrides = _source_uuid_formats(conn, table, use_source)
+            uuid_columns.extend(source_columns)
+        else:
+            rows = result
     with csv_path.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.writer(fh, quoting=csv.QUOTE_NONNUMERIC)
-        writer.writerow(column_names)
+        writer.writerow([column.name for column in table.columns])
         for row in rows:
-            writer.writerow([_serialize_cell(row[name]) for name in column_names])
-    return len(rows), uuid_columns
+            writer.writerow([_serialize_cell(value) for value in row])
+    return len(rows), uuid_columns, overrides
 
 
 # Canonical NULL marker for the eject CSV format (#811).
@@ -1865,11 +1892,14 @@ def eject(
 
     consumer_table_names: list[str] = []
     uuid_columns = {}
+    uuid_overrides = {}
     for table in consumer_tables:
         csv_path = output_dir / "data" / f"{table.name}.csv"
-        row_counts[table.name], names = _dump_consumer_table_csv(engine, table, csv_path)
+        row_counts[table.name], names, overrides = _dump_consumer_table_csv(engine, table, csv_path)
         if names:
             uuid_columns[table.name] = sorted(names)
+        if overrides:
+            uuid_overrides[table.name] = overrides
         consumer_table_names.append(table.name)
 
     restore_script = (
@@ -1880,7 +1910,13 @@ def eject(
             "_EXPORTED_UUID_COLUMNS: dict[str, list[str]] = {}",
             f"_EXPORTED_UUID_COLUMNS: dict[str, list[str]] = {uuid_columns!r}",
             1,
-        ).encode("utf-8")
+        )
+        .replace(
+            "_EXPORTED_UUID_OVERRIDES: dict[str, dict[int, dict[str, str]]] = {}",
+            f"_EXPORTED_UUID_OVERRIDES: dict[str, dict[int, dict[str, str]]] = {uuid_overrides!r}",
+            1,
+        )
+        .encode("utf-8")
     )
 
     if live_dialect == "sqlite":

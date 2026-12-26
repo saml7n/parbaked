@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tomllib
 from contextlib import closing
+from importlib import import_module
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -29,6 +30,7 @@ from sqlalchemy import (
     UniqueConstraint,
     Uuid,
 )
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import registry
 from sqlalchemy.types import TypeDecorator
 from sqlmodel import Session, SQLModel, create_engine
@@ -663,9 +665,9 @@ runpy.run_path("restore_sqlite.py", run_name="__main__")
 
 
 @pytest.mark.parametrize("standalone", [False, True], ids=["default", "standalone"])
-@pytest.mark.parametrize("storage", ["compact", "hyphenated"])
+@pytest.mark.parametrize("storage", ["compact", "hyphenated", "mixed", "postgres-shaped"])
 def test_sqlite_csv_restore_recognizes_uuid_type_override(
-    project: Path, standalone: bool, storage: str
+    project: Path, standalone: bool, storage: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     class TextUuid(TypeDecorator):
         impl = Text
@@ -674,13 +676,13 @@ def test_sqlite_csv_restore_recognizes_uuid_type_override(
         def process_result_value(self, value, dialect):
             return None if value is None else UUID(value)
 
-    width = 32 if storage == "compact" else 36
+    widths = "32, 36" if storage == "mixed" else ("36" if storage == "hyphenated" else "32")
     Table(
         "notes",
         SQLModel.metadata,
         Column("Maße", TextUuid, primary_key=True),
         Column("Masse", Text),
-        CheckConstraint(f'length("Maße") = {width}', name="uuid_storage_length"),
+        CheckConstraint(f'length("Maße") IN ({widths})', name="uuid_storage_length"),
     )
     Table(
         "replies",
@@ -689,16 +691,39 @@ def test_sqlite_csv_restore_recognizes_uuid_type_override(
     )
     eject(project / "bootstrap")
     uid = uuid4()
-    stored = uid.hex if storage == "compact" else str(uid)
+    stored = str(uid) if storage == "hyphenated" else uid.hex
+    keys = [stored, str(uid)] if storage == "mixed" else [stored]
     with closing(sqlite3.connect(project / "source.db")) as source, source:
         source.execute("PRAGMA foreign_keys = ON")
-        source.execute("INSERT INTO notes VALUES (?, ?)", (stored, str(uid)))
-        source.execute("INSERT INTO replies VALUES (?)", (stored,))
+        source.executemany("INSERT INTO notes VALUES (?, ?)", [(key, str(uid)) for key in keys])
+        source.executemany("INSERT INTO replies VALUES (?)", [(key,) for key in keys])
+
+    if storage == "postgres-shaped":
+        eject_module = import_module("parbaked.eject")
+        classify = eject_module._uuid_column_formats
+        source_formats = eject_module._source_uuid_formats
+
+        class PostgresConnection:
+            dialect = postgresql.dialect()
+
+            def __init__(self, connection):
+                self.execute = connection.execute
+
+        monkeypatch.setattr(
+            eject_module,
+            "_uuid_column_formats",
+            lambda conn, table, rows: classify(PostgresConnection(conn), table, rows),
+        )
+        monkeypatch.setattr(
+            eject_module,
+            "_source_uuid_formats",
+            lambda conn, table, columns: source_formats(PostgresConnection(conn), table, columns),
+        )
 
     out = eject(project / "export", standalone=standalone)
     (out / "data/restore.sqlite3").unlink()
     with (out / "data/notes.csv").open(newline="", encoding="utf-8") as stream:
-        assert next(csv.DictReader(stream)) == {"Maße": str(uid), "Masse": str(uid)}
+        assert list(csv.DictReader(stream)) == [{"Maße": str(uid), "Masse": str(uid)}] * len(keys)
     database = project / "restored.db"
     proc = subprocess.run(
         [sys.executable, "-I", "restore_sqlite.py", str(database)],
@@ -708,8 +733,12 @@ def test_sqlite_csv_restore_recognizes_uuid_type_override(
     )
     assert proc.returncode == 0, proc.stderr
     with closing(sqlite3.connect(database)) as restored:
-        assert restored.execute("SELECT * FROM notes").fetchall() == [(stored, str(uid))]
-        assert restored.execute("SELECT * FROM replies").fetchall() == [(stored,)]
+        assert restored.execute("SELECT * FROM notes ORDER BY rowid").fetchall() == [
+            (key, str(uid)) for key in keys
+        ]
+        assert restored.execute("SELECT * FROM replies ORDER BY rowid").fetchall() == [
+            (key,) for key in keys
+        ]
         assert restored.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
