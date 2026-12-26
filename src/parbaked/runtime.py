@@ -846,7 +846,8 @@ def _hold_db_lock_for_boot(
         url = engine.url.render_as_string(hide_password=False)
     else:
         url = _resolve_relative_sqlite_url(
-            kwargs.get("database_url") or config.database_url, project_root.resolve()
+            kwargs.get("database_url") or config.database_url,
+            Path(kwargs.get("project_root") or project_root).resolve(),
         )
     try:
         db_path = _backup.sqlite_db_path(url)

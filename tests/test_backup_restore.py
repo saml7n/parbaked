@@ -1355,6 +1355,31 @@ def test_boot_lock_check_uses_project_relative_database(
     assert not (elsewhere / "app.db").exists()
 
 
+def test_boot_lock_check_uses_explicit_project_root(tmp_path: Path) -> None:
+    from parbaked.runtime import create_app
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "routes").mkdir()
+    (proj / "parbaked.toml").write_text('database_url = "sqlite:///./app.db"\n')
+    other = tmp_path / "other"
+    other.mkdir()
+    db = other / "app.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE marker (v TEXT)")
+    holder = ServerLock(db)
+    assert holder.acquire()
+    try:
+        with pytest.raises(RuntimeError, match="database is locked"):
+            create_app(config_path=proj / "parbaked.toml", project_root=other)
+    finally:
+        holder.release()
+    with sqlite3.connect(db) as conn:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
+    assert tables == {"marker"}  # no migrations ran against the locked database
+    assert not (proj / "app.db").exists()
+
+
 def test_cli_backup_refuses_locked_default_destination(project: Path) -> None:
     bk = project / ".parbaked" / "backups"
     bk.mkdir(parents=True)
