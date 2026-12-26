@@ -1,0 +1,16 @@
+# Parbaked
+
+> Parbaked v1.5.0 scaffolds a Python 3.11+ FastAPI backend for invite-only hobby apps and small private tools. It is designed for one instance with SQLite, not public self-service signup or horizontal scaling.
+
+- Scaffold in one command: `uvx parbaked new myapp`. Then run `cd myapp` and `uv run parbaked dev` (or `parbaked dev` if the CLI is on PATH).
+- Ordinary signups require approval in the admin UI at `/auth/admin`; operators can also create single-use, pre-approved invite links with `parbaked users invite`.
+- Define SQLite-backed SQLModel tables in `models.py`, add FastAPI routers under `routes/`, and use the durable SQLite job queue in `parbaked.queue`. The kernel owns the FastAPI entrypoint.
+- Run the local stdio MCP server with `uvx parbaked mcp` to give agents project tools. Run `parbaked doctor` from the project root for preflight checks.
+- Run `parbaked eject --standalone` to export code and data with a FastAPI entrypoint that does not require Parbaked. Plain `parbaked eject` exports without generating that independent runtime.
+
+## Documentation
+
+- [Agent skill](https://github.com/saml7n/parbaked/blob/main/skills/parbaked/SKILL.md): Scaffold, build, and verify an app with any coding agent.
+- [Quickstart](https://github.com/saml7n/parbaked/blob/v1.5.0/README.md#30-second-quickstart): Project layout and development workflow.
+- [Agent guide](https://github.com/saml7n/parbaked/blob/v1.5.0/AGENTS.md): Auth, models, routes, jobs, and MCP tools.
+- [Data format guarantees](https://github.com/saml7n/parbaked/blob/v1.5.0/docs/data-format-guarantees.md): Portable schema, data, and export contract.
