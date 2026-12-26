@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import re
+import sys
 from datetime import UTC, datetime
 from enum import StrEnum
 from html import escape
@@ -17,6 +20,8 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.responses import HTMLResponse, JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
+
+logger = logging.getLogger(__name__)
 
 
 class MaintenanceMode(StrEnum):
@@ -46,7 +51,7 @@ class MaintenanceState(BaseModel, frozen=True):
     updated_at: str | None = None
 
 
-def _state_path(database_url: str | URL) -> Path | None:
+def _database_path(database_url: str | URL) -> Path | None:
     url = make_url(database_url)
     database = url.database
     if url.get_backend_name() != "sqlite" or not database or database == ":memory:":
@@ -60,27 +65,45 @@ def _state_path(database_url: str | URL) -> Path | None:
         database = unquote(database.removeprefix("file:"))
         if not database or database == ":memory:" or url.query.get("mode") == "memory":
             return None
-    return Path(f"{Path(database).resolve()}.maintenance.json")
+        if sys.platform == "win32" and re.match(r"^/[A-Za-z]:/", database):
+            database = database[1:]
+    return Path(database).absolute()
 
 
 class MaintenanceStore:
     def __init__(self, database_url: str | URL) -> None:
-        self.path = _state_path(database_url)
+        self._database_path = _database_path(database_url)
         self._state = MaintenanceState()
 
+    @property
+    def file_backed(self) -> bool:
+        return self._database_path is not None
+
+    @property
+    def path(self) -> Path | None:
+        if self._database_path is None:
+            return None
+        return Path(f"{self._database_path.resolve()}.maintenance.json")
+
     def read(self) -> MaintenanceState:
-        if self.path is None:
-            return self._state
         try:
-            data = self.path.read_bytes()
+            path = self.path
+            if path is None:
+                return self._state
+            return MaintenanceState.model_validate_json(path.read_bytes())
         except FileNotFoundError:
             return MaintenanceState()
-        return MaintenanceState.model_validate_json(data)
+        except (OSError, ValueError, TypeError, RuntimeError) as exc:
+            logger.warning(
+                "Could not read maintenance state (%s); treating it as off.", type(exc).__name__
+            )
+            return MaintenanceState()
 
     def update(self, options: MaintenanceOptions) -> MaintenanceState:
+        path = self.path
         if not options.enabled:
-            if self.path is not None:
-                self.path.unlink(missing_ok=True)
+            if path is not None:
+                path.unlink(missing_ok=True)
             self._state = MaintenanceState()
             return self._state
 
@@ -91,16 +114,16 @@ class MaintenanceStore:
             retry_after=options.retry_after,
             updated_at=datetime.now(UTC).isoformat(),
         )
-        if self.path is None:
+        if path is None:
             self._state = state
         else:
-            with NamedTemporaryFile(dir=self.path.parent, delete=False) as temp:
+            with NamedTemporaryFile(dir=path.parent, delete=False) as temp:
                 temp_path = Path(temp.name)
                 try:
                     temp.write(state.model_dump_json().encode("utf-8"))
                     temp.close()
                     os.chmod(temp_path, 0o644)
-                    os.replace(temp_path, self.path)
+                    os.replace(temp_path, path)
                 finally:
                     temp_path.unlink(missing_ok=True)
         return state
@@ -150,7 +173,7 @@ class MaintenanceModeMiddleware:
             return
 
         store: MaintenanceStore = scope["app"].state.maintenance
-        state = await run_in_threadpool(store.read) if store.path is not None else store.read()
+        state = await run_in_threadpool(store.read) if store.file_backed else store.read()
         invite_token = (
             path.removeprefix("/auth/invite/") if path.startswith("/auth/invite/") else ""
         )

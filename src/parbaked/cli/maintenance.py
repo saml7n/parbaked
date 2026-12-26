@@ -33,11 +33,11 @@ def _run(verb: str, as_json: bool, options: MaintenanceOptions | None = None) ->
     except ArgumentError:
         _emit_load_error("PARBAKED_DATABASE_URL is not a valid database URL.", as_json=as_json)
         return
-    if store.path is None:
+    if not store.file_backed:
         _emit_load_error("Maintenance CLI requires file-backed SQLite.", as_json=as_json)
     try:
         state = store.read() if options is None else store.update(options)
-    except (OSError, ValidationError):
+    except (OSError, RuntimeError, ValidationError):
         _emit_load_error("Could not read or write the maintenance state file.", as_json=as_json)
         return
     if as_json:

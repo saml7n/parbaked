@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import sys
 from datetime import datetime, timedelta
 from io import StringIO
 from pathlib import Path
@@ -95,6 +96,38 @@ def test_localhost_sqlite_uri_shares_state_with_plain_path(tmp_path):
     assert uri_store.path == store.path
     enabled = uri_store.update(MaintenanceOptions(enabled=True))
     assert store.read() == enabled
+
+
+def test_windows_drive_sqlite_uri_shares_state_with_plain_path(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    store = MaintenanceStore("sqlite:///C:/maintenance-test/app.db")
+    uri_store = MaintenanceStore("sqlite:///file:///C:/maintenance-test/app.db?uri=true")
+    assert uri_store.path == store.path
+
+
+@pytest.mark.parametrize("failure", ["corrupt_json", "read_error"])
+def test_unreadable_sidecar_does_not_break_requests(setup, monkeypatch, caplog, failure):
+    client, pb, store = setup
+    store.update(MaintenanceOptions(enabled=True))
+    if failure == "corrupt_json":
+        store.path.write_text('{"message":"private input",')
+    else:
+        read_bytes = Path.read_bytes
+        sidecar = store.path
+
+        def fail_for_sidecar(path):
+            if path == sidecar:
+                raise PermissionError("private input")
+            return read_bytes(path)
+
+        monkeypatch.setattr(Path, "read_bytes", fail_for_sidecar)
+
+    assert client.get("/custom").status_code == 200
+    assert client.get(API, headers=_bearer(pb)).json()["mode"] == "off"
+    assert admin_login(client).status_code == 303
+    assert '<option value="off" selected>' in client.get("/auth/admin").text
+    assert "Could not read maintenance state" in caplog.text
+    assert "private input" not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -344,3 +377,27 @@ def test_cli_via_sqlite_symlink_updates_running_app(setup, tmp_path, monkeypatch
     assert result.exit_code == 0, result.output
     assert client.get("/custom").status_code == 200
     assert not store.path.exists()
+
+
+def test_repointed_sqlite_symlink_is_resolved_on_every_operation(tmp_path):
+    link = tmp_path / "app.db"
+    try:
+        link.symlink_to("first.db")
+    except (NotImplementedError, OSError) as exc:
+        if os.name != "nt":
+            raise
+        pytest.skip(f"SQLite symlink unavailable: {exc}")
+    database_url = f"sqlite:///{link}"
+    running = MaintenanceStore(database_url)
+    original = running.update(MaintenanceOptions(enabled=True, message="First database"))
+    assert running.path == tmp_path / "first.db.maintenance.json"
+
+    link.unlink()
+    link.symlink_to("second.db")
+    cli = MaintenanceStore(database_url)
+    assert not running.read().enabled
+    changed = cli.update(MaintenanceOptions(enabled=True, message="Second database"))
+    assert running.read() == changed
+    running.update(MaintenanceOptions(enabled=False))
+    assert not cli.read().enabled
+    assert MaintenanceStore(f"sqlite:///{tmp_path / 'first.db'}").read() == original
