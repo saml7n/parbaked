@@ -44,6 +44,7 @@ import importlib.util
 import shutil
 import socket
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -313,8 +314,22 @@ def build_server():
     return server
 
 
+def _ensure_utf8_stdio() -> None:
+    """Reconfigure stdout/stderr to UTF-8 for standalone ``parbaked-mcp`` under ASCII locales."""
+    for stream in (sys.stdout, sys.stderr):
+        encoding = (getattr(stream, "encoding", None) or "").lower()
+        if encoding.replace("-", "") in {"utf8", ""}:
+            continue
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        with contextlib.suppress(OSError, ValueError):
+            reconfigure(encoding="utf-8", errors="replace")
+
+
 def run() -> None:
     """Entry point for ``parbaked-mcp`` and ``parbaked mcp``. Blocks on stdio."""
+    _ensure_utf8_stdio()
     server = build_server()
     server.run()
 

@@ -40,15 +40,20 @@ def _venv_script(name: str) -> Path:
     pytest.fail(f"Expected console script {name!r} in {scripts_dir}")
 
 
-def _run_mcp_stdio_handshake(cmd: list[str], cwd: Path) -> tuple[dict, dict]:
+def _run_mcp_stdio_handshake(
+    cmd: list[str], cwd: Path, *, env_overrides: dict[str, str] | None = None
+) -> tuple[dict, dict]:
     """Run an MCP server over stdio, perform initialize + tools/list, and return both responses."""
+    env = dict(os.environ)
+    if env_overrides:
+        env.update(env_overrides)
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         cwd=cwd,
-        env=dict(os.environ),
+        env=env,
         text=True,
         encoding="utf-8",
     )
@@ -163,6 +168,27 @@ def test_parbaked_mcp_stdio_handshake_in_empty_directory(tmp_path: Path) -> None
     assert server_info["name"] == "parbaked"
     assert server_info["version"] == parbaked.__version__
 
+    assert "error" not in tools_resp, tools_resp
+    tool_names = {tool["name"] for tool in tools_resp["result"]["tools"]}
+    assert tool_names == set(mcp_server.TOOLS.keys())
+
+
+def test_parbaked_mcp_stdio_handshake_under_ascii_io_encoding(tmp_path: Path) -> None:
+    """``parbaked-mcp`` must reconfigure ASCII stdio to UTF-8 so Unicode tool descriptions work."""
+    script = _venv_script("parbaked-mcp")
+    overrides = {
+        "PYTHONIOENCODING": "ascii",
+        "PYTHONUTF8": "0",
+    }
+    if sys.platform != "win32":
+        overrides["LC_ALL"] = "C"
+
+    init_resp, tools_resp = _run_mcp_stdio_handshake(
+        [str(script)], cwd=tmp_path, env_overrides=overrides
+    )
+
+    assert "error" not in init_resp, init_resp
+    assert init_resp["result"]["serverInfo"]["name"] == "parbaked"
     assert "error" not in tools_resp, tools_resp
     tool_names = {tool["name"] for tool in tools_resp["result"]["tools"]}
     assert tool_names == set(mcp_server.TOOLS.keys())
