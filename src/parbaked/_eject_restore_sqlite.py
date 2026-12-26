@@ -65,7 +65,11 @@ def _csv_uuid_columns(connection: sqlite3.Connection, tables: list[str]) -> dict
     while changed:
         changed = False
         for child, child_col, parent, parent_col, group in references:
-            if parent_col in columns.get(parent, {}):
+            parent_rules = columns.get(parent, {}).get(parent_col)
+            if parent_rules is not None:
+                # An inbound reference must see a canonical target even when its
+                # target row's own outgoing composite reference is inactive.
+                parent_rules.add(())
                 rules = columns.setdefault(child, {}).setdefault(child_col, set())
                 if group not in rules:
                     rules.add(group)

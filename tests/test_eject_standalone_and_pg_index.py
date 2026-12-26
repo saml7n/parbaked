@@ -24,7 +24,9 @@ from sqlalchemy import (
     String,
     Table,
     UniqueConstraint,
+    Uuid,
 )
+from sqlalchemy.orm import registry
 from sqlmodel import Session, SQLModel, create_engine
 from typer.testing import CliRunner
 
@@ -456,6 +458,69 @@ def test_sqlite_csv_restore_preserves_partly_null_composite_keys(
     assert proc.returncode == 1
     assert "foreign key violation in table 'entry'" in proc.stderr
     assert not database.exists()
+
+
+@pytest.mark.parametrize("standalone", [False, True], ids=["default", "standalone"])
+def test_sqlite_csv_restore_normalizes_partly_null_parent_key(
+    project: Path, standalone: bool
+) -> None:
+    Table(
+        "collection",
+        SQLModel.metadata,
+        Column("owner", Uuid, ForeignKey("users.id"), primary_key=True),
+        Column("label", String, primary_key=True),
+    )
+    posts = Table(
+        "posts",
+        SQLModel.metadata,
+        Column("owner", Uuid, primary_key=True),
+        Column("label", String),
+        ForeignKeyConstraint(["owner", "label"], ["collection.owner", "collection.label"]),
+    )
+    Table(
+        "replies",
+        SQLModel.metadata,
+        Column("id", Integer, primary_key=True),
+        Column("owner", Uuid, ForeignKey("posts.owner"), nullable=False),
+    )
+    eject(project / "bootstrap")
+    uid = uuid4()
+    with closing(sqlite3.connect(project / "source.db")) as source, source:
+        source.execute("PRAGMA foreign_keys = ON")
+        source.execute("INSERT INTO posts VALUES (?, NULL)", (uid.hex,))
+        source.execute("INSERT INTO replies VALUES (1, ?)", (uid.hex,))
+
+    out = eject(project / "export", standalone=standalone)
+    (out / "data/restore.sqlite3").unlink()
+    with (out / "data/posts.csv").open(newline="", encoding="utf-8") as stream:
+        assert next(csv.DictReader(stream)) == {"owner": str(uid), "label": r"\N"}
+    database = project / "restored.db"
+    proc = subprocess.run(
+        [sys.executable, "-I", "restore_sqlite.py", str(database)],
+        cwd=out,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    with closing(sqlite3.connect(database)) as restored:
+        assert restored.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert restored.execute("SELECT owner FROM replies").fetchall() == [(uid.hex,)]
+
+    class Post:
+        pass
+
+    mapper = registry()
+    mapper.map_imperatively(Post, posts)
+    engine = create_engine(f"sqlite:///{database}")
+    try:
+        with Session(engine) as session:
+            post = session.get(Post, uid)
+            assert post is not None
+            assert post.owner == uid
+            assert post.label is None
+    finally:
+        engine.dispose()
+        mapper.dispose()
 
 
 @pytest.mark.parametrize("standalone", [False, True], ids=["default", "standalone"])
