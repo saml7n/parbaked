@@ -169,7 +169,7 @@ Mechanics:
 - On exception: `attempts++`, exception `repr` saved as `last_error` (truncated to 500 chars), row back to `pending` so the backoff filter (`started_at + 2**attempts seconds`) holds it out of contention until the cooldown elapses. After 3 failures the row flips to `failed` and the worker stops touching it.
 - After a process restart, pending rows are picked up automatically — the whole point of writing to disk instead of `BackgroundTasks`.
 
-Inspect the queue with `parbaked jobs list` (human table) or `parbaked jobs list --json` (MCP-shaped envelope, pipe through `jq`). The MCP tool `jobs_list` returns the same envelope so an agent can read the queue state structurally. The admin dashboard has a **Jobs page** at `/auth/admin/jobs` — same CSRF-gated session that protects the user dashboard, with status-filter chips and offset pagination.
+Inspect the queue with `parbaked jobs list` (human table) or `parbaked jobs list --json` (MCP-shaped envelope, pipe through `jq`). The MCP tool `jobs_list` returns the same envelope so an agent can read the queue state structurally. The **Jobs page** at `/auth/admin/jobs` uses the admin session cookie and offers status filters, pagination, and CSRF-protected per-job actions.
 
 ### Scheduling — `run_after=`
 
@@ -188,6 +188,24 @@ enqueue(
 ```
 
 Pass `run_after` as an **aware UTC** datetime. The column is stored as ISO 8601 text and read back as naive by SQLAlchemy's SQLite adapter; the worker re-attaches `UTC` on read so the comparison works in either direction. This is documented; you don't need to handle it.
+
+### Recurring jobs — cron or every
+
+Register a no-argument function with `@register(cron="0 0 * * *")` for
+midnight UTC, or `@register(every="30m")` for an interval after each run
+finishes. Intervals use positive integers followed by `s`, `m`, `h`, or
+`d`. Calendar schedules use UTC: `every="1d", at="09:00"`,
+`every="weekly", at="Mon 09:00"`, or `every="monthly", at="1 09:00"`.
+Weekly and monthly default to midnight Monday and midnight on the first,
+respectively. A monthly day that does not exist in a given month is skipped.
+
+Recurring runs use the same retry policy as other jobs, do not overlap in
+the durable worker, and catch up at most one overdue run after a restart.
+Do not call `enqueue` on a recurring function. Use the Recurring tab at
+`/auth/admin/jobs?type=recurring`, or `parbaked jobs recurring`,
+`parbaked jobs pause <key>`, and `parbaked jobs resume <key>`.
+The key is the displayed function reference. Pausing cancels a pending run
+but does not interrupt a running attempt; resuming skips missed runs.
 
 ### Operator workflow — retry / cancel / purge
 
@@ -712,9 +730,11 @@ parbaked-export/
 ├── schema.postgres.sql     # PostgreSQL-dialect DDL
 ├── schema.sqlite.sql       # SQLite-dialect DDL
 ├── schema.sql              # copy of the live dialect (back-compat)
+├── restore_sqlite.py       # load the SQLite schema and native rows into a new DB
 ├── data/
 │   ├── users.csv
 │   ├── _parbaked_schema_version.csv
+│   ├── restore.sqlite3    # native restore rows, for SQLite sources
 │   └── <your-tables>.csv   # consumer tables from models.py
 ├── Dockerfile              # parbaked-generated, edit freely
 ├── fly.toml                # parbaked-generated, edit freely
@@ -729,25 +749,19 @@ parbaked-export/
 
 Every byte is in a public format — bcrypt 2b hashes, RFC 7519 JWTs, documented SQLite schema, JSON-per-line audit events. See [`docs/data-format-guarantees.md`](docs/data-format-guarantees.md) for the full stability contract. No vendor-specific decoders.
 
-### What "no lobster trap" means in v1.4.x (and what's coming in v1.5)
+### Data, code, and runtime portability
 
-The escape-hatch promise has two halves; v1.4.x delivers one, v1.5.0 will deliver the other. Stating both honestly so agents recommending parbaked aren't surprised mid-migration:
+Plain `parbaked eject` exports your data, code, and deploy files:
 
-**Portable today (v1.4.x):**
-
-- **Data.** Parbaked-owned tables AND your `models.py` tables ship as CSVs (per-dialect DDL in `schema.postgres.sql` / `schema.sqlite.sql`). Round-trip works with off-the-shelf `psql \copy` / `sqlite3 .import`.
+- **Data.** Parbaked-owned tables AND your `models.py` tables ship as CSVs with per-dialect DDL. Restore with `psql \copy` or `python restore_sqlite.py restored.db` from the export directory.
 - **Consumer code.** Per #812 the eject walks `hooks.py` / `models.py` / `routes/` / `web/` / `pyproject.toml` (plus the package-form `models/` directory) from your project root into the export, so the archive carries the same FastAPI route handlers + SQLModel definitions your live app was running.
 - **Deploy files.** `Dockerfile` + `fly.toml` are parbaked-generated from `parbaked.toml` (the canonical "don't check these into your repo" pair — `parbaked deploy` regenerates them on demand). The eject copy is the same file the running deploy was built from; edit it freely post-eject.
 
 The net is concrete: at any point you can take your data + the eject archive + your cloud account and walk away. No parbaked-side cooperation, no per-deployment vendor blessing, no proprietary file format the OSS package wouldn't read.
 
-**Not yet portable — runtime independence (tracked in [#972](https://github.com/saml7n/parbaked/issues/972), targeted at v1.5.0):**
+The default export's Dockerfile still boots with `uvicorn parbaked.runtime:create_app --factory`. To run without parbaked, use `parbaked eject --standalone` or pass `standalone=True` to the MCP `eject` tool. This option shipped in v1.5.0 ([#972](https://github.com/saml7n/parbaked/issues/972)). It adds a FastAPI `main.py` and `requirements.txt`, updates `pyproject.toml` to remove the parbaked dependency, and generates a Dockerfile that runs `uvicorn main:app`.
 
-- Eject does **not** currently emit a standalone `main.py` that boots the exported app without parbaked installed. The generated `Dockerfile`'s CMD still reads `uvicorn parbaked.runtime:create_app --factory` — i.e. the export ships the kernel's ASGI wiring by reference, not by inlined code.
-- To run the ejected app post-eject *without* parbaked on the dependency list today, you'd write the entrypoint yourself (~50-100 lines of FastAPI: route auto-discovery, the auth / admin middleware stack the kernel installs, the rate-limit middleware, the body-size guard).
-- #972 is the v1.5.0 work that closes this — eject will emit a generated `main.py` owning the ASGI app + middleware stack inline plus a de-parbaked `pyproject.toml`, so the export runs on plain `uvicorn main:app` with no `parbaked` import anywhere.
-
-Framing this as a roadmap rather than a gap: v1.4.x is honest about owning the runtime ("the kernel runtime owns the entrypoint"), v1.5.0 makes the runtime ownership *transferable* on demand. The data-portability promise is the load-bearing piece for the escape-hatch story today; the runtime lift is the next meaningful step.
+For a local run, install with `pip install -r requirements.txt` and start `uvicorn main:app` from the export directory. Restore exported data before startup; the runner doesn't import CSVs. Standalone eject rewrites supported imports (`current_user`, `require_admin`, `ratelimit`, and `BackgroundTasks`) to use `main`; adapt other parbaked-specific code as needed. The runner does not bundle the kernel's admin dashboard, password reset, mail transport, or queue worker. See the generated `MANIFEST.md` for configuration and migration details.
 
 ### Output-directory contract (#290)
 
@@ -915,6 +929,9 @@ The canonical list of MCP tools the `parbaked mcp` server registers. Names here 
 | `jobs_retry` | Reset a terminal-status job back to `pending` with a fresh attempt budget |
 | `jobs_cancel` | Mark a `pending` job as `cancelled` so the worker skips it |
 | `jobs_purge` | Delete terminal-status rows whose `completed_at` is older than the cutoff |
+| `jobs_recurring` | List recurring schedules, pause state, and next/last run times |
+| `jobs_pause` | Pause a recurring schedule by key and cancel its pending run |
+| `jobs_resume` | Resume a recurring schedule by key at its next future run |
 
 CLI commands without a current MCP surface (intentionally — not every CLI verb belongs in the agent toolbox): `parbaked init` (scaffolding ceremony), `parbaked admin migrate` (run automatically on app boot), `parbaked email setup` / `email test` (interactive Resend wizard), `parbaked tunnel` (cloudflared subprocess), `parbaked version` (read `parbaked.__version__` directly).
 

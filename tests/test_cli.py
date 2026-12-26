@@ -89,9 +89,7 @@ def project_dir(tmp_path: Path, monkeypatch):
 # -------------------- users list — outside-project guard (#470) --------------------
 
 
-def test_users_list_outside_project_errors_friendly(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_users_list_outside_project_errors_friendly(tmp_path: Path, monkeypatch) -> None:
     """Pre-1.4 regression: `parbaked users list` run outside a parbaked
     project dumped a raw SQLAlchemy traceback. Now it should report the
     standard "No parbaked.toml found" error like every other
@@ -106,9 +104,7 @@ def test_users_list_outside_project_errors_friendly(
     assert "Traceback" not in result.output  # no raw stack trace
 
 
-def test_users_list_outside_project_json_emits_clean_envelope(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_users_list_outside_project_json_emits_clean_envelope(tmp_path: Path, monkeypatch) -> None:
     """The JSON envelope mode must surface the same friendly error in
     structured form, not a raw traceback (#470). The remediation names
     the command the user typed (#499)."""
@@ -136,7 +132,10 @@ def test_users_list_outside_project_json_emits_clean_envelope(
     ],
 )
 def test_outside_project_json_envelope_goes_to_stderr_not_stdout(
-    tmp_path: Path, monkeypatch, argv: list[str], cmd_name: str,
+    tmp_path: Path,
+    monkeypatch,
+    argv: list[str],
+    cmd_name: str,
 ) -> None:
     """The outside-project `--json` error envelope must land on STDERR,
     not stdout. The documented `users show --json` contract (and every
@@ -157,8 +156,7 @@ def test_outside_project_json_envelope_goes_to_stderr_not_stdout(
     assert result.exit_code == 1
     # stdout must be empty so `| jq` doesn't see the error envelope.
     assert result.stdout == "", (
-        f"expected empty stdout for outside-project {argv!r} error envelope, "
-        f"got: {result.stdout!r}"
+        f"expected empty stdout for outside-project {argv!r} error envelope, got: {result.stdout!r}"
     )
     payload = json.loads(result.stderr.strip().split("\n")[-1])
     assert payload == {
@@ -168,7 +166,8 @@ def test_outside_project_json_envelope_goes_to_stderr_not_stdout(
 
 
 def test_eject_outside_project_uses_standard_guard_wording(
-    tmp_path: Path, monkeypatch,
+    tmp_path: Path,
+    monkeypatch,
 ) -> None:
     """Pre-#510-review, `parbaked eject` used its own custom guard
     message ("eject must run at the project root") — different
@@ -217,9 +216,7 @@ def test_users_subcmd_outside_project_errors_friendly(
 # -------------------- users list — never-booted DB (#500) --------------------
 
 
-def test_users_list_in_project_no_db_errors_friendly(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_users_list_in_project_no_db_errors_friendly(tmp_path: Path, monkeypatch) -> None:
     """#500: in a freshly scaffolded project that hasn't been booted
     with ``parbaked dev`` (no DB yet, or one without the ``users``
     table), ``parbaked users list`` surfaces the same friendly hint
@@ -263,6 +260,7 @@ def test_admin_subcmd_outside_project_uses_standard_guard(
     # Clear PARBAKED_ env so admin signin's secret check would otherwise
     # be the first failure — proves the project-context guard fires first.
     import os
+
     for k in list(os.environ):
         if k.startswith("PARBAKED_"):
             monkeypatch.delenv(k, raising=False)
@@ -300,9 +298,7 @@ def test_users_list_marks_verified(project_dir: Path) -> None:
     assert "✓" not in bob_line
 
 
-def test_users_list_escapes_rich_markup_in_user_names(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_users_list_escapes_rich_markup_in_user_names(tmp_path: Path, monkeypatch) -> None:
     """#221 Devin: rich.Table parses cell values as markup, so a user
     with name ``[red]Evil[/red]`` would render as styled "Evil" instead
     of the literal string. The CLI escapes user-supplied fields so the
@@ -333,22 +329,29 @@ def test_users_list_escapes_rich_markup_in_user_names(
     pb.engine = engine
 
     with Session(engine) as s:
-        s.add(User(
-            email="evil@example.com",
-            name="[red]Evil[/red]",
-            password_hash="x" * 60,
-            status=UserStatus.active,
-        ))
+        s.add(
+            User(
+                email="evil@example.com",
+                name="[red]Evil[/red]",
+                password_hash="x" * 60,
+                status=UserStatus.active,
+            )
+        )
         s.commit()
 
     # Force the CLI to point at this DB.
     monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'pb.db'}")
     # Write a .parbaked.json so load_config doesn't fail.
     import json
-    (tmp_path / ".parbaked.json").write_text(json.dumps({
-        "jwt_secret": "x" * 32,
-        "approval_token_secret": "x" * 32,
-    }))
+
+    (tmp_path / ".parbaked.json").write_text(
+        json.dumps(
+            {
+                "jwt_secret": "x" * 32,
+                "approval_token_secret": "x" * 32,
+            }
+        )
+    )
     # Mark the directory as a parbaked project so the #470 / #467
     # in-project guard added in v1.4.0a7 is satisfied.
     (tmp_path / "parbaked.toml").write_text('app_name = "testapp"\n')
@@ -363,8 +366,7 @@ def test_users_list_escapes_rich_markup_in_user_names(
     # The literal bracketed name must appear in the output — if rich
     # parsed it as markup, the brackets would be gone.
     assert "[red]Evil[/red]" in stripped, (
-        f"rich markup leaked through; user name was parsed as style: "
-        f"{stripped!r}"
+        f"rich markup leaked through; user name was parsed as style: {stripped!r}"
     )
 
 
@@ -427,9 +429,7 @@ def test_users_list_json_strips_ansi(project_dir: Path) -> None:
 
 
 def test_users_show_json_emits_full_user_dict(project_dir: Path) -> None:
-    result = runner.invoke(
-        cli_app, ["users", "show", "alice@example.com", "--json"]
-    )
+    result = runner.invoke(cli_app, ["users", "show", "alice@example.com", "--json"])
     assert result.exit_code == 0, result.output
     payload = json.loads(result.stdout)
     assert payload["ok"] is True
@@ -458,9 +458,7 @@ def test_users_show_json_emits_full_user_dict(project_dir: Path) -> None:
 
 
 def test_users_show_json_strips_ansi(project_dir: Path) -> None:
-    result = runner.invoke(
-        cli_app, ["users", "show", "alice@example.com", "--json"]
-    )
+    result = runner.invoke(cli_app, ["users", "show", "alice@example.com", "--json"])
     assert result.exit_code == 0, result.output
     assert "\x1b[" not in result.stdout
 
@@ -484,9 +482,7 @@ def test_users_show_json_missing_user_exits_nonzero_with_json_error(
         # click 8.2+ removed the ``mix_stderr`` kwarg — stderr is
         # always separate, default-constructed runner is fine.
         split_runner = CliRunner()
-    result = split_runner.invoke(
-        cli_app, ["users", "show", "nobody@example.com", "--json"]
-    )
+    result = split_runner.invoke(cli_app, ["users", "show", "nobody@example.com", "--json"])
     assert result.exit_code == 1, result.output
     assert result.stdout == ""
     # The stderr payload must itself be valid JSON — an agent watching
@@ -519,7 +515,9 @@ def test_users_show_json_missing_user_exits_nonzero_with_json_error(
     ],
 )
 def test_users_subcommands_friendly_on_never_booted_db(
-    tmp_path: Path, monkeypatch, argv: list[str],
+    tmp_path: Path,
+    monkeypatch,
+    argv: list[str],
 ) -> None:
     """In-project but never-booted (no DB file or no ``users`` table)
     → friendly hint pointing at ``parbaked dev``, not a 60-line
@@ -587,7 +585,8 @@ def test_users_issue_reset_json_envelope_matches_mcp(project_dir: Path) -> None:
     """issue-reset --json returns the same envelope as
     ``tool_users_issue_reset``: ok / email / url / valid_for_hours."""
     result = runner.invoke(
-        cli_app, ["users", "issue-reset", "alice@example.com", "--json"],
+        cli_app,
+        ["users", "issue-reset", "alice@example.com", "--json"],
     )
     assert result.exit_code == 0, result.output
     payload = None
@@ -643,8 +642,7 @@ def test_users_approve_json_stdout_is_pure_json(project_dir: Path) -> None:
     # stderr (or the captured-non-stdout surface), not silently dropped.
     combined_non_stdout = result.stderr if hasattr(result, "stderr") else ""
     assert "Subject:" in combined_non_stdout, (
-        f"console-email body should land on stderr under --json, "
-        f"got stderr={combined_non_stdout!r}"
+        f"console-email body should land on stderr under --json, got stderr={combined_non_stdout!r}"
     )
 
 
@@ -662,8 +660,7 @@ def test_users_reject_json_stdout_is_pure_json(project_dir: Path) -> None:
     assert payload["changed"] is True
     combined_non_stdout = result.stderr if hasattr(result, "stderr") else ""
     assert "Subject:" in combined_non_stdout, (
-        f"console-email body should land on stderr under --json, "
-        f"got stderr={combined_non_stdout!r}"
+        f"console-email body should land on stderr under --json, got stderr={combined_non_stdout!r}"
     )
 
 
@@ -704,8 +701,7 @@ def _failing_resend_transport_factory():
     class _Failing401Transport:
         def send(self, message) -> None:
             raise RuntimeError(
-                "Resend API returned 401: invalid_api_key — "
-                "API key is missing or invalid"
+                "Resend API returned 401: invalid_api_key — API key is missing or invalid"
             )
 
     return _Failing401Transport()
@@ -735,9 +731,7 @@ def test_users_approve_json_no_traceback_when_email_fails(
     # both ``cli.users`` (where the import lands) and ``cli._db`` (the
     # symbol's definition site) so neither path escapes the override.
     failing = _failing_resend_transport_factory()
-    monkeypatch.setattr(
-        "parbaked.cli.users.make_email_transport", lambda _cfg: failing
-    )
+    monkeypatch.setattr("parbaked.cli.users.make_email_transport", lambda _cfg: failing)
 
     # Run with a split stdout/stderr so we can assert the streams
     # separately — see ``test_users_show_outside_project_json_envelope``
@@ -748,9 +742,7 @@ def test_users_approve_json_no_traceback_when_email_fails(
         split_runner = CliRunner()
 
     with caplog.at_level(_logging.WARNING, logger="parbaked.auth"):
-        result = split_runner.invoke(
-            cli_app, ["users", "approve", "alice@example.com", "--json"]
-        )
+        result = split_runner.invoke(cli_app, ["users", "approve", "alice@example.com", "--json"])
 
     # (1) Exit 0 — the DB transition still committed.
     assert result.exit_code == 0, (result.stdout, result.stderr)
@@ -775,7 +767,8 @@ def test_users_approve_json_no_traceback_when_email_fails(
     # And the failure IS logged (we don't want a silent swallow either) —
     # one-line warning, no ``exc_info`` attached.
     matching = [
-        r for r in caplog.records
+        r
+        for r in caplog.records
         if r.name.startswith("parbaked.auth") and "Email send failed" in r.message
     ]
     assert matching, [(r.name, r.message) for r in caplog.records]
@@ -821,13 +814,10 @@ def test_users_issue_reset_json_missing_secret_emits_envelope(
         split_runner = CliRunner(mix_stderr=False)
     except TypeError:
         split_runner = CliRunner()
-    result = split_runner.invoke(
-        cli_app, ["users", "issue-reset", "alice@example.com", "--json"]
-    )
+    result = split_runner.invoke(cli_app, ["users", "issue-reset", "alice@example.com", "--json"])
     assert result.exit_code == 1, (result.stdout, result.stderr)
     assert result.stdout == "", (
-        f"stdout must stay JSON-parseable / empty under --json on "
-        f"failure; got {result.stdout!r}"
+        f"stdout must stay JSON-parseable / empty under --json on failure; got {result.stdout!r}"
     )
     assert "Traceback" not in result.stderr, result.stderr
     payload = json.loads(result.stderr.strip().splitlines()[-1])
@@ -843,9 +833,7 @@ def test_users_issue_reset_json_happy_path_still_works(
 ) -> None:
     """#662 sanity-check: the happy path is unchanged — wrapping the
     JWT-mint in try/except must NOT corrupt the success envelope."""
-    result = runner.invoke(
-        cli_app, ["users", "issue-reset", "alice@example.com", "--json"]
-    )
+    result = runner.invoke(cli_app, ["users", "issue-reset", "alice@example.com", "--json"])
     assert result.exit_code == 0, result.output
     payload = json.loads(result.stdout.strip())
     assert payload["ok"] is True
@@ -954,6 +942,7 @@ def test_users_approve_does_not_claim_email_sent_when_transport_fails(
     send not raising; after the refactor ``safe_send`` swallows the
     exception, so the CLI needed a recording-transport to stay honest.
     """
+
     # Patch make_email_transport to return one that always raises.
     class _Boom:
         def send(self, message):
@@ -969,7 +958,7 @@ def test_users_approve_does_not_claim_email_sent_when_transport_fails(
     # CRUCIAL: must NOT lie about a successful email send
     assert "welcome email sent" not in result.output
     # SHOULD report the failure so the operator can find it in the log
-    combined = (result.output + (result.stderr if hasattr(result, 'stderr') else ""))
+    combined = result.output + (result.stderr if hasattr(result, "stderr") else "")
     assert "welcome email failed" in combined or "email failed" in combined
 
 
@@ -986,9 +975,7 @@ def test_users_approve_does_not_claim_email_sent_when_transport_fails(
     ("subcommand", "hook_name"),
     [("approve", "on_approve"), ("reject", "on_reject")],
 )
-def test_users_cli_fires_consumer_hook(
-    project_dir: Path, subcommand: str, hook_name: str
-) -> None:
+def test_users_cli_fires_consumer_hook(project_dir: Path, subcommand: str, hook_name: str) -> None:
     sentinel = project_dir / f"{hook_name}_fired.txt"
     (project_dir / "hooks.py").write_text(
         "from pathlib import Path\n"
@@ -997,9 +984,7 @@ def test_users_cli_fires_consumer_hook(
         f"    Path({str(sentinel)!r}).write_text(user.email)\n"
     )
 
-    result = runner.invoke(
-        cli_app, ["users", subcommand, "alice@example.com", "--no-email"]
-    )
+    result = runner.invoke(cli_app, ["users", subcommand, "alice@example.com", "--no-email"])
     assert result.exit_code == 0, result.output
     assert sentinel.exists(), (
         f"{hook_name} did NOT fire on the CLI path — autoload missing, "
@@ -1014,9 +999,7 @@ def test_users_approve_cli_no_hooks_py_does_not_crash(project_dir: Path) -> None
     CLI path).
     """
     assert not (project_dir / "hooks.py").exists()
-    result = runner.invoke(
-        cli_app, ["users", "approve", "alice@example.com", "--no-email"]
-    )
+    result = runner.invoke(cli_app, ["users", "approve", "alice@example.com", "--no-email"])
     assert result.exit_code == 0, result.output
     assert "approved alice@example.com" in result.output
 
@@ -1027,13 +1010,10 @@ def test_users_approve_cli_hook_exception_does_not_crash(project_dir: Path) -> N
     still commits.
     """
     (project_dir / "hooks.py").write_text(
-        "def on_approve(user):\n"
-        "    raise RuntimeError('consumer hook is broken')\n"
+        "def on_approve(user):\n    raise RuntimeError('consumer hook is broken')\n"
     )
 
-    result = runner.invoke(
-        cli_app, ["users", "approve", "alice@example.com", "--no-email"]
-    )
+    result = runner.invoke(cli_app, ["users", "approve", "alice@example.com", "--no-email"])
     assert result.exit_code == 0, result.output
     assert "approved alice@example.com" in result.output
 
@@ -1058,8 +1038,7 @@ def test_users_approve_cli_hook_can_import_project_root_siblings(
     # else on PYTHONPATH can't hide a real regression.
     helper_name = "cli_sibling_409_helper"
     (project_dir / f"{helper_name}.py").write_text(
-        "def slack_ping(email):\n"
-        '    return f"pinged {email}"\n'
+        'def slack_ping(email):\n    return f"pinged {email}"\n'
     )
     sentinel = project_dir / "sibling_fired.txt"
     (project_dir / "hooks.py").write_text(
@@ -1070,9 +1049,7 @@ def test_users_approve_cli_hook_can_import_project_root_siblings(
         f"    Path({str(sentinel)!r}).write_text(slack_ping(user.email))\n"
     )
 
-    result = runner.invoke(
-        cli_app, ["users", "approve", "alice@example.com", "--no-email"]
-    )
+    result = runner.invoke(cli_app, ["users", "approve", "alice@example.com", "--no-email"])
     assert result.exit_code == 0, result.output
     assert "approved alice@example.com" in result.output
     assert sentinel.exists(), (
@@ -1129,8 +1106,7 @@ def test_users_approve_already_active_is_informational_no_email(
     assert "already active" in second.output
     assert "approved alice@example.com" not in second.output
     assert len(sent) == 1, (
-        "duplicate approve must NOT re-send the welcome email "
-        f"(got {len(sent)} sends, expected 1)"
+        f"duplicate approve must NOT re-send the welcome email (got {len(sent)} sends, expected 1)"
     )
 
 
@@ -1161,14 +1137,12 @@ def test_users_reject_already_rejected_is_informational_no_email(
     assert "rejected alice@example.com" not in (
         # Only match the success line; the "already rejected" message
         # legitimately contains the email after a different word.
-        "\n".join(
-            line for line in second.output.splitlines() if "✓" in line
-        )
+        "\n".join(line for line in second.output.splitlines() if "✓" in line)
     )
     assert len(sent) == 1, (
-        "duplicate reject must NOT re-send the rejection email "
-        f"(got {len(sent)} sends, expected 1)"
+        f"duplicate reject must NOT re-send the rejection email (got {len(sent)} sends, expected 1)"
     )
+
 
 # -------------------- admin reset-password --------------------
 
@@ -1223,9 +1197,7 @@ def test_admin_reset_password_preserves_other_secrets(project_dir: Path) -> None
     assert after["admin_password"] != before.get("admin_password")
 
 
-def test_admin_reset_password_outside_project_refuses(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_admin_reset_password_outside_project_refuses(tmp_path: Path, monkeypatch) -> None:
     """#390: running `admin reset-password` outside a parbaked project
     must refuse with the same `No parbaked.toml in this directory`
     error every other long-running command uses — and must NOT write
@@ -1314,9 +1286,7 @@ def test_email_status_reports_console_when_admin_email_set(
     assert "parbaked email setup" in result.output
 
 
-def test_email_status_reports_resend_when_key_set(
-    email_project: Path, monkeypatch
-) -> None:
+def test_email_status_reports_resend_when_key_set(email_project: Path, monkeypatch) -> None:
     """resend_key set = Resend transport. With the default mail_from
     that's the sandbox sender — the hint must call that out.
     """
@@ -1327,9 +1297,7 @@ def test_email_status_reports_resend_when_key_set(
     assert "sandbox" in result.output.lower()
 
 
-def test_email_status_no_sandbox_hint_when_mail_from_set(
-    email_project: Path, monkeypatch
-) -> None:
+def test_email_status_no_sandbox_hint_when_mail_from_set(email_project: Path, monkeypatch) -> None:
     """A non-default ``PARBAKED_MAIL_FROM`` flips off the sandbox flag —
     the operator has presumably verified a domain at this point.
     """
@@ -1343,9 +1311,7 @@ def test_email_status_no_sandbox_hint_when_mail_from_set(
     assert "Resend sandbox sender" not in result.output
 
 
-def test_email_status_never_prints_resend_key(
-    email_project: Path, monkeypatch
-) -> None:
+def test_email_status_never_prints_resend_key(email_project: Path, monkeypatch) -> None:
     """The key value itself must NOT appear in human output, only
     whether one is configured. Admin tooling that prints secrets is
     how secrets end up in shell history.
@@ -1357,9 +1323,7 @@ def test_email_status_never_prints_resend_key(
     assert "re_supersecret" not in result.output
 
 
-def test_email_status_json_matches_mcp_tool_shape(
-    email_project: Path, monkeypatch
-) -> None:
+def test_email_status_json_matches_mcp_tool_shape(email_project: Path, monkeypatch) -> None:
     """``--json`` emits the exact dict the MCP tool returns — the two
     surfaces share :func:`parbaked.operations.email_status.email_status_dict`
     so an agent can read the CLI's JSON output without re-learning a
@@ -1434,18 +1398,25 @@ def status_project(tmp_path: Path, monkeypatch) -> Path:
     monkeypatch.setenv("PARBAKED_APP_URL", "http://localhost:8000")
 
     (tmp_path / "parbaked.toml").write_text(
-        'app_name = "demo"\n'
-        'app_url = "http://localhost:8000"\n'
+        'app_name = "demo"\napp_url = "http://localhost:8000"\n'
     )
-    (tmp_path / ".parbaked.json").write_text(json.dumps({
-        "jwt_secret": "S3CRET-NOT-PRINTED",
-        "approval_token_secret": "S3CRET-NOT-PRINTED-EITHER",
-    }))
+    (tmp_path / ".parbaked.json").write_text(
+        json.dumps(
+            {
+                "jwt_secret": "S3CRET-NOT-PRINTED",
+                "approval_token_secret": "S3CRET-NOT-PRINTED-EITHER",
+            }
+        )
+    )
     (tmp_path / ".parbaked").mkdir()
-    (tmp_path / ".parbaked" / "deploy.json").write_text(json.dumps({
-        "fly_app_name": "demo-abc12",
-        "first_deploy_at": "2025-01-01T00:00:00Z",
-    }))
+    (tmp_path / ".parbaked" / "deploy.json").write_text(
+        json.dumps(
+            {
+                "fly_app_name": "demo-abc12",
+                "first_deploy_at": "2025-01-01T00:00:00Z",
+            }
+        )
+    )
     return tmp_path
 
 
@@ -1602,10 +1573,12 @@ def deployed_project(tmp_path: Path, monkeypatch) -> Path:
     (tmp_path / "parbaked.toml").write_text('app_name = "demo"\n')
     (tmp_path / ".parbaked").mkdir()
     (tmp_path / ".parbaked" / "deploy.json").write_text(
-        json.dumps({
-            "fly_app_name": "demo-abc12",
-            "first_deploy_at": "2025-01-01T00:00:00Z",
-        })
+        json.dumps(
+            {
+                "fly_app_name": "demo-abc12",
+                "first_deploy_at": "2025-01-01T00:00:00Z",
+            }
+        )
     )
     return tmp_path
 
@@ -1716,12 +1689,9 @@ def test_deploy_no_subcommand_still_invokes_deploy(tmp_path: Path, monkeypatch) 
     # Any of the three proves the deploy command was actually invoked
     # (vs click's "missing subcommand" error, which is what we're
     # explicitly testing isn't happening).
-    assert (
-        "parbaked.toml" in combined
-        or "Dockerfile" in combined
-        or "fly not found" in combined
-    ), combined
-
+    assert "parbaked.toml" in combined or "Dockerfile" in combined or "fly not found" in combined, (
+        combined
+    )
 
 
 # -------------------- --help surface (doc-vs-reality fixes #148) --------------------
@@ -1805,6 +1775,7 @@ def test_no_help_output_leaks_github_issue_numbers() -> None:
 # CI gotcha: rich/typer wraps long output at the terminal width, so
 # version output may contain ANSI escapes / line-wrapping whitespace.
 # We strip ANSI and collapse whitespace before asserting.
+
 
 def _flatten(text: str) -> str:
     """Strip ANSI escapes and collapse whitespace for terminal-width-safe
@@ -2283,15 +2254,11 @@ def test_argv_mutex_helper_honours_double_dash_separator(monkeypatch) -> None:
 
     from parbaked.cli import main as cli_main
 
-    monkeypatch.setattr(
-        _sys, "argv", ["parbaked", "some-cmd", "--", "--quiet", "--verbose"]
-    )
+    monkeypatch.setattr(_sys, "argv", ["parbaked", "some-cmd", "--", "--quiet", "--verbose"])
     cli_main._argv_check_verbosity_mutex()  # no exception expected
 
 
-def test_argv_mutex_caught_through_cli_entry_with_version_flag(
-    monkeypatch, capsys
-) -> None:
+def test_argv_mutex_caught_through_cli_entry_with_version_flag(monkeypatch, capsys) -> None:
     """End-to-end: ``parbaked --quiet --verbose --version`` through
     ``cli_entry`` exits 2, never prints the version (#401). Pre-#401
     the eager ``--version`` callback fired first and printed the
@@ -2306,9 +2273,7 @@ def test_argv_mutex_caught_through_cli_entry_with_version_flag(
 
     from parbaked.cli import main as cli_main
 
-    monkeypatch.setattr(
-        _sys, "argv", ["parbaked", "--quiet", "--verbose", "--version"]
-    )
+    monkeypatch.setattr(_sys, "argv", ["parbaked", "--quiet", "--verbose", "--version"])
     with pytest.raises(SystemExit) as excinfo:
         cli_main.cli_entry()
     assert excinfo.value.code == 2
@@ -2321,9 +2286,7 @@ def test_argv_mutex_caught_through_cli_entry_with_version_flag(
     assert "mutually exclusive" in out_err.err
 
 
-def test_argv_mutex_caught_through_cli_entry_with_install_completion(
-    monkeypatch, capsys
-) -> None:
+def test_argv_mutex_caught_through_cli_entry_with_install_completion(monkeypatch, capsys) -> None:
     """``parbaked --quiet --verbose --install-completion`` exits 2
     too — every eager-callback path inherits the mutex from the
     pre-``app()`` argv scan (#401). This case was silently accepted
@@ -2334,9 +2297,7 @@ def test_argv_mutex_caught_through_cli_entry_with_install_completion(
 
     from parbaked.cli import main as cli_main
 
-    monkeypatch.setattr(
-        _sys, "argv", ["parbaked", "--quiet", "--verbose", "--install-completion"]
-    )
+    monkeypatch.setattr(_sys, "argv", ["parbaked", "--quiet", "--verbose", "--install-completion"])
     with pytest.raises(SystemExit) as excinfo:
         cli_main.cli_entry()
     assert excinfo.value.code == 2
@@ -2434,10 +2395,14 @@ def _project_with_secrets(tmp_path: Path) -> None:
     holding the JWT secret so ``create_admin_signin_token`` doesn't bail.
     """
     (tmp_path / "parbaked.toml").write_text('app_name = "demo"\n')
-    (tmp_path / ".parbaked.json").write_text(json.dumps({
-        "jwt_secret": "x" * 32,
-        "approval_token_secret": "x" * 32,
-    }))
+    (tmp_path / ".parbaked.json").write_text(
+        json.dumps(
+            {
+                "jwt_secret": "x" * 32,
+                "approval_token_secret": "x" * 32,
+            }
+        )
+    )
 
 
 def _seed_dev_port_file(
@@ -2462,9 +2427,7 @@ def _seed_dev_port_file(
     """
     (tmp_path / ".parbaked").mkdir(exist_ok=True)
     if legacy_pid is not None:
-        (tmp_path / ".parbaked" / "dev_port").write_text(
-            f"{legacy_pid}\n{port}\n"
-        )
+        (tmp_path / ".parbaked" / "dev_port").write_text(f"{legacy_pid}\n{port}\n")
     else:
         (tmp_path / ".parbaked" / "dev_port").write_text(f"{port}\n")
 
@@ -2489,14 +2452,10 @@ def _bind_loopback_port(monkeypatch, port: int) -> None:
             return True
         return real(host, p)
 
-    monkeypatch.setattr(
-        "parbaked.cli.ops._port_in_use", _fake_port_in_use
-    )
+    monkeypatch.setattr("parbaked.cli.ops._port_in_use", _fake_port_in_use)
 
 
-def test_admin_signin_uses_dev_port_file_when_set(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_admin_signin_uses_dev_port_file_when_set(tmp_path: Path, monkeypatch) -> None:
     """`parbaked dev --port 8765` + `parbaked admin signin` (other shell)
     must produce a URL at ``:8765``, not the ``:8000`` default — #333.
     """
@@ -2536,9 +2495,7 @@ def test_admin_signin_uses_dev_port_file_when_set(
     assert ":8000/" not in result.output
 
 
-def test_admin_signin_explicit_app_url_beats_dev_port_file(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_admin_signin_explicit_app_url_beats_dev_port_file(tmp_path: Path, monkeypatch) -> None:
     """An explicit ``PARBAKED_APP_URL`` (env / .env / parbaked.toml)
     always wins — the dev_port file is only a fallback when the user
     didn't say which URL to use.
@@ -2654,6 +2611,7 @@ def test_admin_signin_ignores_stale_dev_port_file_when_port_closed(
     # Belt-and-braces: explicitly assert nothing's listening at the
     # moment the test runs.
     from parbaked._net import port_in_use as _real_probe
+
     assert not _real_probe("127.0.0.1", 59765), (
         "test precondition: port 59765 must be free on the test host"
     )
@@ -2699,6 +2657,7 @@ def test_admin_signin_ignores_stale_dev_port_file_legacy_two_line_format(
     # Two-line a7 format on disk, no listener: still falls back.
     _seed_dev_port_file(tmp_path, 59765, legacy_pid=2**31 - 1)
     from parbaked._net import port_in_use as _real_probe
+
     assert not _real_probe("127.0.0.1", 59765)
 
     result = runner.invoke(cli_app, ["admin", "signin"])
@@ -2707,9 +2666,7 @@ def test_admin_signin_ignores_stale_dev_port_file_legacy_two_line_format(
     assert "http://localhost:8000/auth/admin/signin/" in result.output
 
 
-def test_users_issue_reset_uses_dev_port_file_when_set(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_users_issue_reset_uses_dev_port_file_when_set(tmp_path: Path, monkeypatch) -> None:
     """``parbaked users issue-reset`` mirrors ``admin signin``: it must
     target the running dev server's port when known (#333).
     """
@@ -2800,9 +2757,7 @@ def _seed_pending_verified_user(tmp_path: Path, email: str) -> None:
         s.commit()
 
 
-def test_users_approve_welcome_email_uses_dev_port_file(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_users_approve_welcome_email_uses_dev_port_file(tmp_path: Path, monkeypatch) -> None:
     """``parbaked users approve`` from the CLI must respect the
     running ``parbaked dev`` port (#491). Pre-fix, the welcome
     email's "sign in" link was minted from ``config.app_url`` —
@@ -2852,9 +2807,7 @@ def test_users_approve_welcome_email_uses_dev_port_file(
 
     import parbaked.cli.users as users_mod
 
-    monkeypatch.setattr(
-        users_mod, "make_email_transport", lambda config: _Capture()
-    )
+    monkeypatch.setattr(users_mod, "make_email_transport", lambda config: _Capture())
 
     result = runner.invoke(cli_app, ["users", "approve", "foo@example.com"])
     assert result.exit_code == 0, result.output
@@ -2867,9 +2820,7 @@ def test_users_approve_welcome_email_uses_dev_port_file(
     # text parts carry the URL.
     message = captured[0]
     body = (message.body or "") + (message.html or "")
-    assert "localhost:8907" in body, (
-        f"welcome email URL missed dev_port file (#491):\n{body}"
-    )
+    assert "localhost:8907" in body, f"welcome email URL missed dev_port file (#491):\n{body}"
     assert "localhost:8000" not in body, (
         f"welcome email still pointing at default :8000 — #491 regressed:\n{body}"
     )
@@ -2910,9 +2861,7 @@ def test_users_approve_welcome_email_falls_back_to_config_app_url(
 
     import parbaked.cli.users as users_mod
 
-    monkeypatch.setattr(
-        users_mod, "make_email_transport", lambda config: _Capture()
-    )
+    monkeypatch.setattr(users_mod, "make_email_transport", lambda config: _Capture())
 
     result = runner.invoke(cli_app, ["users", "approve", "bar@example.com"])
     assert result.exit_code == 0, result.output
@@ -2922,9 +2871,7 @@ def test_users_approve_welcome_email_falls_back_to_config_app_url(
     body = (message.body or "") + (message.html or "")
     # Explicit env var beats any auto-detection — see
     # ``resolved_localhost_base_url`` precedence rule 1.
-    assert "prod.example.com" in body, (
-        f"welcome email lost the configured app_url:\n{body}"
-    )
+    assert "prod.example.com" in body, f"welcome email lost the configured app_url:\n{body}"
 
 
 def test_users_approve_welcome_email_with_real_listening_socket(
@@ -3007,15 +2954,11 @@ def test_users_approve_welcome_email_with_real_listening_socket(
 
         import parbaked.cli.users as users_mod
 
-        monkeypatch.setattr(
-            users_mod, "make_email_transport", lambda config: _Capture()
-        )
+        monkeypatch.setattr(users_mod, "make_email_transport", lambda config: _Capture())
 
         result = runner.invoke(cli_app, ["users", "approve", "scripted@example.com"])
         assert result.exit_code == 0, result.output
-        assert len(captured) == 1, (
-            f"expected one welcome email, got {captured!r}"
-        )
+        assert len(captured) == 1, f"expected one welcome email, got {captured!r}"
 
         message = captured[0]
         body = (message.body or "") + (message.html or "")
@@ -3060,11 +3003,25 @@ def test_dev_writes_and_removes_dev_port_file(tmp_path: Path, monkeypatch) -> No
         """Mirror ``test_cli_ops._fake_socket(1)`` — claim the bind port is
         free so the dev pre-flight check doesn't trip the lsof code path on
         a machine where port 8765 is actually held."""
-        def __init__(self, *a, **k) -> None: pass
-        def __enter__(self): return self
-        def __exit__(self, *exc) -> None: pass
-        def settimeout(self, _t) -> None: pass
-        def connect_ex(self, _addr) -> int: return 1
+
+        def __init__(self, *a, **k) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc) -> None:
+            pass
+
+        def settimeout(self, _t) -> None:
+            pass
+
+        def connect_ex(self, _addr) -> int:
+            return 1
+
+        def setsockopt(self, *_args) -> None:
+            pass
+
         def bind(self, _addr) -> None:
             # #876 bind-tightening pre-flight: `_port_bindable` does a real
             # bind to close the concurrent-dev race window. The "free" stub
@@ -3078,31 +3035,31 @@ def test_dev_writes_and_removes_dev_port_file(tmp_path: Path, monkeypatch) -> No
         # the finally block after this returns.
         if port_file.exists():
             seen_content["content"] = port_file.read_text()
+
         class _R:
             returncode = 0
             stdout = ""
             stderr = ""
+
         return _R()
 
-    with _patch("parbaked.cli.ops.socket.socket", _FreePortSocket), \
-         _patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         _patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run):
+    with (
+        _patch("parbaked.cli.ops.socket.socket", _FreePortSocket),
+        _patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        _patch("parbaked.cli.ops.subprocess.run", side_effect=fake_run),
+    ):
         result = runner.invoke(cli_app, ["dev", "--port", "8765"])
     assert result.exit_code == 0, result.output
 
     # The file was present during the run with the bound port only.
-    assert "content" in seen_content, (
-        ".parbaked/dev_port not present while uvicorn was running"
-    )
+    assert "content" in seen_content, ".parbaked/dev_port not present while uvicorn was running"
     lines = [ln for ln in seen_content["content"].splitlines() if ln.strip()]
     assert lines == ["8765"], (
         f"unexpected dev_port file content (#508 expects single-line "
         f"port): {seen_content['content']!r}"
     )
     # And it was cleaned up after exit.
-    assert not port_file.exists(), (
-        ".parbaked/dev_port leaked past dev exit"
-    )
+    assert not port_file.exists(), ".parbaked/dev_port leaked past dev exit"
 
 
 # -------------------- `parbaked completions <shell>` (#318 partial) --------------------
@@ -3238,9 +3195,7 @@ def _seed_job(project_dir: Path, **kwargs) -> int:
 # -------------------- jobs * — outside-project guard (#467) --------------------
 
 
-def test_jobs_list_outside_project_errors_friendly(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_jobs_list_outside_project_errors_friendly(tmp_path: Path, monkeypatch) -> None:
     """1.4.0a3 regression: `parbaked jobs list` outside a parbaked
     project errored with "_parbaked_jobs table not initialized — run
     `parbaked dev` once to apply migrations" — wrong diagnosis (the
@@ -3260,9 +3215,7 @@ def test_jobs_list_outside_project_errors_friendly(
     assert "Traceback" not in result.output
 
 
-def test_jobs_list_outside_project_json_envelope(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_jobs_list_outside_project_json_envelope(tmp_path: Path, monkeypatch) -> None:
     """Same #467 guard via the --json envelope. The remediation names
     the command the user typed (#499)."""
     monkeypatch.chdir(tmp_path)
@@ -3286,7 +3239,9 @@ def test_jobs_list_outside_project_json_envelope(
     ],
 )
 def test_other_project_commands_outside_project_errors_friendly(
-    tmp_path: Path, monkeypatch, argv: list[str],
+    tmp_path: Path,
+    monkeypatch,
+    argv: list[str],
 ) -> None:
     """The same in-project guard applies to `admin migrate`,
     `email setup`, `email test`, and `tunnel` — running them outside a
@@ -3301,14 +3256,17 @@ def test_other_project_commands_outside_project_errors_friendly(
     assert "No parbaked.toml found" in result.output
     assert "Traceback" not in result.output
     # And the destructive side-effects didn't happen:
-    assert not (tmp_path / "parbaked.db").exists(), \
+    assert not (tmp_path / "parbaked.db").exists(), (
         "admin migrate should not have created a DB outside a project"
-    assert not (tmp_path / ".env").exists(), \
+    )
+    assert not (tmp_path / ".env").exists(), (
         "email setup should not have written .env outside a project"
+    )
 
 
 def test_admin_group_help_does_not_promise_invite_command(
-    tmp_path: Path, monkeypatch,
+    tmp_path: Path,
+    monkeypatch,
 ) -> None:
     """Pre-1.4 the `admin` group help said "Manage the admin password,
     invite admins, run pending DB migrations" — but `admin invite`
@@ -3323,7 +3281,8 @@ def test_admin_group_help_does_not_promise_invite_command(
     ["pending", "running", "done", "failed", "cancelled"],
 )
 def test_jobs_list_status_filter_narrows(
-    project_dir: Path, status_value: str,
+    project_dir: Path,
+    status_value: str,
 ) -> None:
     """`parbaked jobs list --status <s>` was promised in the a4
     CHANGELOG but never wired (only --json + --help were on the
@@ -3348,7 +3307,9 @@ def test_jobs_list_rejects_unknown_status(project_dir: Path) -> None:
 
 @pytest.mark.parametrize("subcommand", ["retry", "cancel", "purge"])
 def test_jobs_mutators_outside_project_errors_friendly(
-    tmp_path: Path, monkeypatch, subcommand: str,
+    tmp_path: Path,
+    monkeypatch,
+    subcommand: str,
 ) -> None:
     """The `jobs retry/cancel/purge` mutators added in a4 inherit the
     same `_require_in_project` guard — running them outside a parbaked
@@ -3368,7 +3329,10 @@ def test_jobs_mutators_outside_project_errors_friendly(
 def test_jobs_retry_flips_failed_row_to_pending(project_dir: Path) -> None:
     """End-to-end: ``parbaked jobs retry <id>`` resets a failed row."""
     job_id = _seed_job(
-        project_dir, status="failed", attempts=3, last_error="boom",
+        project_dir,
+        status="failed",
+        attempts=3,
+        last_error="boom",
     )
     result = runner.invoke(cli_app, ["jobs", "retry", str(job_id)])
     assert result.exit_code == 0, result.output
@@ -3455,18 +3419,14 @@ def test_jobs_purge_explicit_older_than(project_dir: Path) -> None:
     _seed_job(project_dir, status="done", completed_at=just_old)
     _seed_job(project_dir, status="done", completed_at=fresh)
 
-    result = runner.invoke(
-        cli_app, ["jobs", "purge", "--older-than", "1h"]
-    )
+    result = runner.invoke(cli_app, ["jobs", "purge", "--older-than", "1h"])
     assert result.exit_code == 0, result.output
     assert "purged 1 row(s)" in result.output
 
 
 def test_jobs_purge_rejects_bad_older_than(project_dir: Path) -> None:
     """An invalid ``--older-than`` value exits non-zero before touching the DB."""
-    result = runner.invoke(
-        cli_app, ["jobs", "purge", "--older-than", "7min"]
-    )
+    result = runner.invoke(cli_app, ["jobs", "purge", "--older-than", "7min"])
     assert result.exit_code == 1
     assert "suffix" in result.output
 
@@ -3484,9 +3444,7 @@ def test_jobs_purge_status_explicit_cancelled(project_dir: Path) -> None:
     result_default = runner.invoke(cli_app, ["jobs", "purge"])
     assert "purged 0 row(s)" in result_default.output
     # Now opt in.
-    result_explicit = runner.invoke(
-        cli_app, ["jobs", "purge", "--status", "cancelled"]
-    )
+    result_explicit = runner.invoke(cli_app, ["jobs", "purge", "--status", "cancelled"])
     assert result_explicit.exit_code == 0
     assert "purged 1 row(s)" in result_explicit.output
 
@@ -3537,7 +3495,8 @@ def _split_runner() -> CliRunner:
     ids=["retry", "cancel"],
 )
 def test_jobs_mutator_json_error_envelope_lands_on_stderr(
-    project_dir: Path, argv: list[str],
+    project_dir: Path,
+    argv: list[str],
 ) -> None:
     """#643: an unknown-id retry/cancel under --json emits the error
     envelope on stderr (not stdout), so `parbaked jobs retry 999 --json
@@ -3560,9 +3519,7 @@ def test_jobs_purge_json_error_envelope_lands_on_stderr(
     """#643: a `--older-than` parse failure under --json emits the
     error envelope on stderr, never on stdout. Exit 1."""
     split_runner = _split_runner()
-    result = split_runner.invoke(
-        cli_app, ["jobs", "purge", "--older-than", "7min", "--json"]
-    )
+    result = split_runner.invoke(cli_app, ["jobs", "purge", "--older-than", "7min", "--json"])
     assert result.exit_code == 1, result.output
     assert result.stdout.strip() == "", (
         f"expected empty stdout under --json error, got {result.stdout!r}"
@@ -3589,7 +3546,8 @@ def test_jobs_purge_json_error_envelope_lands_on_stderr(
     ids=["retry", "cancel"],
 )
 def test_jobs_mutator_huge_id_json_envelope(
-    project_dir: Path, argv: list[str],
+    project_dir: Path,
+    argv: list[str],
 ) -> None:
     """#718: a huge-int id under --json emits the standard envelope on
     stderr (stdout empty) and exits 1 — never leaks the raw
@@ -3637,7 +3595,8 @@ def test_jobs_purge_huge_older_than_json_envelope(project_dir: Path) -> None:
     ids=["retry", "cancel", "purge"],
 )
 def test_jobs_huge_int_plain_output_no_traceback(
-    project_dir: Path, argv: list[str],
+    project_dir: Path,
+    argv: list[str],
 ) -> None:
     """#718 (non-JSON path): a huge int yields a clean error line and
     exit 1, no raw traceback."""
@@ -3812,9 +3771,7 @@ def test_jobs_purge_corrupt_completed_at_surfaces_skipped_count(
         "(function_ref, args_json, enqueued_at, attempts, status, completed_at) "
         "VALUES ('m.fn', '{}', '2020-01-01T00:00:00+00:00', 0, 'done', 'also-bad')",
     )
-    result = runner.invoke(
-        cli_app, ["jobs", "purge", "--older-than", "1s", "--json"]
-    )
+    result = runner.invoke(cli_app, ["jobs", "purge", "--older-than", "1s", "--json"])
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
     assert payload["ok"] is True
@@ -3888,9 +3845,7 @@ def test_eject_json_success_envelope(project_dir: Path, monkeypatch) -> None:
     — same keys, same value types, byte-for-byte interchangeable with
     the MCP surface (#551). ANSI styling is suppressed."""
     out = project_dir / "myexport"
-    result = runner.invoke(
-        cli_app, ["eject", "--output", str(out), "--json"]
-    )
+    result = runner.invoke(cli_app, ["eject", "--output", str(out), "--json"])
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
     assert payload["ok"] is True
@@ -3903,9 +3858,7 @@ def test_eject_json_success_envelope(project_dir: Path, monkeypatch) -> None:
     assert (out / "MANIFEST.md").exists()
 
 
-def test_eject_json_outside_project_envelope_on_stderr(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_eject_json_outside_project_envelope_on_stderr(tmp_path: Path, monkeypatch) -> None:
     """``parbaked eject --json`` outside a project must emit the
     ``{"ok": false, "error": "..."}`` envelope on STDERR (stdout
     empty), exit 1 — same contract every other ``--json`` outside-
@@ -3915,9 +3868,7 @@ def test_eject_json_outside_project_envelope_on_stderr(
         split_runner = CliRunner(mix_stderr=False)
     except TypeError:
         split_runner = CliRunner()
-    result = split_runner.invoke(
-        cli_app, ["eject", "--output", str(tmp_path / "out"), "--json"]
-    )
+    result = split_runner.invoke(cli_app, ["eject", "--output", str(tmp_path / "out"), "--json"])
     assert result.exit_code == 1
     assert result.stdout == ""
     payload = json.loads(result.stderr.strip())
@@ -3942,9 +3893,7 @@ def test_eject_json_refused_overwrite_envelope_on_stderr(
         split_runner = CliRunner(mix_stderr=False)
     except TypeError:
         split_runner = CliRunner()
-    result = split_runner.invoke(
-        cli_app, ["eject", "--output", str(target), "--json"]
-    )
+    result = split_runner.invoke(cli_app, ["eject", "--output", str(target), "--json"])
     assert result.exit_code == 1
     assert result.stdout == ""
     payload = json.loads(result.stderr.strip())
@@ -3956,14 +3905,13 @@ def test_eject_json_refused_overwrite_envelope_on_stderr(
 # -------------------- admin signin --json (#555) --------------------
 
 
-def test_admin_signin_json_outside_project_envelope_on_stderr(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_admin_signin_json_outside_project_envelope_on_stderr(tmp_path: Path, monkeypatch) -> None:
     """``parbaked admin signin --json`` outside a project emits the
     canonical outside-project envelope on STDERR, exit 1, stdout
     empty (#555 + #550). Same contract every other ``--json``
     outside-project path follows."""
     import os
+
     monkeypatch.chdir(tmp_path)
     for k in list(os.environ):
         if k.startswith("PARBAKED_"):
@@ -3998,7 +3946,10 @@ def test_admin_signin_json_outside_project_envelope_on_stderr(
     ],
 )
 def test_outside_project_json_envelope_canonical_text(
-    tmp_path: Path, monkeypatch, argv: list[str], cmd_name: str,
+    tmp_path: Path,
+    monkeypatch,
+    argv: list[str],
+    cmd_name: str,
 ) -> None:
     """All ``--json`` outside-project envelopes use the same canonical
     text (#550): ``"No parbaked.toml found. Run `parbaked <cmd>` at
@@ -4009,6 +3960,7 @@ def test_outside_project_json_envelope_canonical_text(
     CLI-shape — two strings for the same condition, depending on
     which subcommand the agent ran. Lock the parity here."""
     import os
+
     monkeypatch.chdir(tmp_path)
     for k in list(os.environ):
         if k.startswith("PARBAKED_"):
@@ -4020,9 +3972,7 @@ def test_outside_project_json_envelope_canonical_text(
     result = split_runner.invoke(cli_app, argv)
     assert result.exit_code == 1, result.stderr or result.output
     # stdout stays empty so ``| jq`` doesn't see the error envelope.
-    assert result.stdout == "", (
-        f"expected empty stdout for {argv!r}, got: {result.stdout!r}"
-    )
+    assert result.stdout == "", f"expected empty stdout for {argv!r}, got: {result.stdout!r}"
     payload = json.loads(result.stderr.strip().split("\n")[-1])
     assert payload == {
         "ok": False,
@@ -4047,9 +3997,7 @@ def test_users_show_missing_email_json_wraps_email_in_quotes(
         split_runner = CliRunner(mix_stderr=False)
     except TypeError:
         split_runner = CliRunner()
-    result = split_runner.invoke(
-        cli_app, ["users", "show", "nobody@example.com", "--json"]
-    )
+    result = split_runner.invoke(cli_app, ["users", "show", "nobody@example.com", "--json"])
     assert result.exit_code == 1
     payload = json.loads(result.stderr.strip())
     assert payload == {
@@ -4062,7 +4010,8 @@ def test_users_show_missing_email_json_wraps_email_in_quotes(
 
 
 def test_typo_top_level_subcommand_emits_one_suggestion_line(
-    tmp_path: Path, monkeypatch,
+    tmp_path: Path,
+    monkeypatch,
 ) -> None:
     """``parbaked usrers list`` prints ONE "Did you mean X?" line, not
     two (#557). Pre-fix the rendered error contained both
@@ -4124,9 +4073,7 @@ def bad_config_project(tmp_path: Path, monkeypatch) -> Path:
         if k.startswith("PARBAKED_") or "JWT_SECRET" in k:
             monkeypatch.delenv(k, raising=False)
     (tmp_path / "parbaked.toml").write_text(
-        'app_name = "demo"\n'
-        'env = "production"\n'
-        'jwt_secret = ""\n'
+        'app_name = "demo"\nenv = "production"\njwt_secret = ""\n'
     )
     return tmp_path
 
@@ -4141,9 +4088,7 @@ def _rich_artefacts_absent(text: str) -> None:
     """
     forbidden = ["Traceback", "╭", "╰", "❱"]
     for marker in forbidden:
-        assert marker not in text, (
-            f"unexpected Rich-traceback artefact {marker!r} in: {text!r}"
-        )
+        assert marker not in text, f"unexpected Rich-traceback artefact {marker!r} in: {text!r}"
 
 
 def _run_cli_entry(argv_tail: list[str], capsys) -> tuple[int, str, str]:
@@ -4190,9 +4135,7 @@ def test_status_bad_config_clean_error_no_traceback(
     assert "production" in err.lower()
 
 
-def test_status_json_bad_config_envelope_on_stderr(
-    bad_config_project: Path, capsys
-) -> None:
+def test_status_json_bad_config_envelope_on_stderr(bad_config_project: Path, capsys) -> None:
     """#678: ``parbaked status --json`` against a bad config must emit
     the standard ``{"ok": false, "error": "..."}`` envelope on stderr,
     leaving stdout empty / JSON-parseable; exit 1. No Rich traceback.
@@ -4207,9 +4150,7 @@ def test_status_json_bad_config_envelope_on_stderr(
     assert "jwt_secret" in payload["error"]
 
 
-def test_users_list_bad_config_clean_error_no_traceback(
-    bad_config_project: Path, capsys
-) -> None:
+def test_users_list_bad_config_clean_error_no_traceback(bad_config_project: Path, capsys) -> None:
     """#678: ``parbaked users list`` against a bad config must surface
     the same clean envelope — every CLI verb that lazily constructs
     ``ParbakedConfig()`` is covered by the dispatch-level catch.
@@ -4221,9 +4162,7 @@ def test_users_list_bad_config_clean_error_no_traceback(
     assert "jwt_secret" in err
 
 
-def test_users_list_json_bad_config_envelope_on_stderr(
-    bad_config_project: Path, capsys
-) -> None:
+def test_users_list_json_bad_config_envelope_on_stderr(bad_config_project: Path, capsys) -> None:
     """#678: ``--json`` envelope discipline holds for ``users list``
     too — same shape as ``status --json`` on bad config.
     """
@@ -4257,9 +4196,7 @@ def test_jobs_cancel_json_missing_id_returns_rc1(project_dir: Path) -> None:
     treats the failure as success — the failure mode #11 names.
     """
     split_runner = _split_runner()
-    result = split_runner.invoke(
-        cli_app, ["jobs", "cancel", "999999", "--json"]
-    )
+    result = split_runner.invoke(cli_app, ["jobs", "cancel", "999999", "--json"])
     assert result.exit_code == 1, (result.stdout, result.stderr)
     assert result.stdout.strip() == "", (
         f"stdout must stay empty under --json on failure; got {result.stdout!r}"
@@ -4274,9 +4211,7 @@ def test_jobs_retry_json_missing_id_returns_rc1(project_dir: Path) -> None:
     with the ``{"ok": false, "error": "..."}`` envelope on stderr.
     """
     split_runner = _split_runner()
-    result = split_runner.invoke(
-        cli_app, ["jobs", "retry", "999999", "--json"]
-    )
+    result = split_runner.invoke(cli_app, ["jobs", "retry", "999999", "--json"])
     assert result.exit_code == 1, (result.stdout, result.stderr)
     assert result.stdout.strip() == "", (
         f"stdout must stay empty under --json on failure; got {result.stdout!r}"
@@ -4292,9 +4227,7 @@ def test_jobs_cancel_json_done_row_returns_rc1(project_dir: Path) -> None:
     """
     job_id = _seed_job(project_dir, status="done")
     split_runner = _split_runner()
-    result = split_runner.invoke(
-        cli_app, ["jobs", "cancel", str(job_id), "--json"]
-    )
+    result = split_runner.invoke(cli_app, ["jobs", "cancel", str(job_id), "--json"])
     assert result.exit_code == 1, (result.stdout, result.stderr)
     payload = json.loads(result.stderr)
     assert payload["ok"] is False
@@ -4307,9 +4240,7 @@ def test_jobs_retry_json_running_row_returns_rc1(project_dir: Path) -> None:
     """
     job_id = _seed_job(project_dir, status="running")
     split_runner = _split_runner()
-    result = split_runner.invoke(
-        cli_app, ["jobs", "retry", str(job_id), "--json"]
-    )
+    result = split_runner.invoke(cli_app, ["jobs", "retry", str(job_id), "--json"])
     assert result.exit_code == 1, (result.stdout, result.stderr)
     payload = json.loads(result.stderr)
     assert payload["ok"] is False
@@ -4322,9 +4253,7 @@ def test_jobs_purge_json_invalid_status_returns_rc1(project_dir: Path) -> None:
     surface that as the documented RC=1.
     """
     split_runner = _split_runner()
-    result = split_runner.invoke(
-        cli_app, ["jobs", "purge", "--status", "pending", "--json"]
-    )
+    result = split_runner.invoke(cli_app, ["jobs", "purge", "--status", "pending", "--json"])
     assert result.exit_code == 1, (result.stdout, result.stderr)
     payload = json.loads(result.stderr)
     assert payload["ok"] is False
@@ -4337,9 +4266,7 @@ def test_jobs_cancel_json_success_returns_rc0(project_dir: Path) -> None:
     that rely on RC=0 meaning "did the thing.".
     """
     job_id = _seed_job(project_dir, status="pending")
-    result = runner.invoke(
-        cli_app, ["jobs", "cancel", str(job_id), "--json"]
-    )
+    result = runner.invoke(cli_app, ["jobs", "cancel", str(job_id), "--json"])
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
     assert payload["ok"] is True
@@ -4348,9 +4275,7 @@ def test_jobs_cancel_json_success_returns_rc0(project_dir: Path) -> None:
 def test_jobs_retry_json_success_returns_rc0(project_dir: Path) -> None:
     """#11 regression: retry success path must still exit 0."""
     job_id = _seed_job(project_dir, status="failed")
-    result = runner.invoke(
-        cli_app, ["jobs", "retry", str(job_id), "--json"]
-    )
+    result = runner.invoke(cli_app, ["jobs", "retry", str(job_id), "--json"])
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
     assert payload["ok"] is True
@@ -4361,9 +4286,7 @@ def test_jobs_list_json_invalid_status_returns_rc1(project_dir: Path) -> None:
     error path on this verb — MUST exit 1 with the envelope on stderr.
     """
     split_runner = _split_runner()
-    result = split_runner.invoke(
-        cli_app, ["jobs", "list", "--status", "garbage", "--json"]
-    )
+    result = split_runner.invoke(cli_app, ["jobs", "list", "--status", "garbage", "--json"])
     assert result.exit_code == 1, (result.stdout, result.stderr)
     payload = json.loads(result.stderr)
     assert payload["ok"] is False
@@ -4382,9 +4305,7 @@ def test_users_show_json_missing_returns_rc1(project_dir: Path) -> None:
     enforces RC=1 (#380). Pin it explicitly under the #11 contract.
     """
     split_runner = _split_runner()
-    result = split_runner.invoke(
-        cli_app, ["users", "show", "nobody@example.com", "--json"]
-    )
+    result = split_runner.invoke(cli_app, ["users", "show", "nobody@example.com", "--json"])
     assert result.exit_code == 1, (result.stdout, result.stderr)
     payload = json.loads(result.stderr)
     assert payload["ok"] is False
@@ -4425,9 +4346,7 @@ def test_users_reject_json_missing_returns_rc1(project_dir: Path) -> None:
 def test_users_issue_reset_json_missing_returns_rc1(project_dir: Path) -> None:
     """#11 sibling: users issue-reset --json on a missing user → RC=1."""
     split_runner = _split_runner()
-    result = split_runner.invoke(
-        cli_app, ["users", "issue-reset", "nobody@example.com", "--json"]
-    )
+    result = split_runner.invoke(cli_app, ["users", "issue-reset", "nobody@example.com", "--json"])
     assert result.exit_code == 1, (result.stdout, result.stderr)
     payload = json.loads(result.stderr)
     assert payload["ok"] is False
@@ -4446,9 +4365,7 @@ def test_status_json_outside_project_returns_rc1(tmp_path: Path, monkeypatch) ->
     assert payload["ok"] is False
 
 
-def test_deploy_status_json_outside_project_returns_rc1(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_deploy_status_json_outside_project_returns_rc1(tmp_path: Path, monkeypatch) -> None:
     """#11 sibling: parbaked deploy status --json outside a project → RC=1."""
     monkeypatch.chdir(tmp_path)
     split_runner = _split_runner()
@@ -4458,9 +4375,7 @@ def test_deploy_status_json_outside_project_returns_rc1(
     assert payload["ok"] is False
 
 
-def test_email_status_json_outside_project_returns_rc1(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_email_status_json_outside_project_returns_rc1(tmp_path: Path, monkeypatch) -> None:
     """#11 sibling: parbaked email status --json outside a project → RC=1."""
     monkeypatch.chdir(tmp_path)
     split_runner = _split_runner()
@@ -4470,9 +4385,7 @@ def test_email_status_json_outside_project_returns_rc1(
     assert payload["ok"] is False
 
 
-def test_admin_signin_json_outside_project_returns_rc1(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_admin_signin_json_outside_project_returns_rc1(tmp_path: Path, monkeypatch) -> None:
     """#11 sibling: parbaked admin signin --json outside a project → RC=1."""
     monkeypatch.chdir(tmp_path)
     split_runner = _split_runner()
@@ -4482,9 +4395,7 @@ def test_admin_signin_json_outside_project_returns_rc1(
     assert payload["ok"] is False
 
 
-def test_admin_migrate_json_outside_project_returns_rc1(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_admin_migrate_json_outside_project_returns_rc1(tmp_path: Path, monkeypatch) -> None:
     """#11 sibling: parbaked admin migrate --json outside a project → RC=1.
     Reference implementation per the bug report (admin migrate already
     honoured the contract; #11 calls for parity across the sweep).
@@ -4497,23 +4408,17 @@ def test_admin_migrate_json_outside_project_returns_rc1(
     assert payload["ok"] is False
 
 
-def test_admin_reset_password_json_outside_project_returns_rc1(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_admin_reset_password_json_outside_project_returns_rc1(tmp_path: Path, monkeypatch) -> None:
     """#11 sibling: parbaked admin reset-password --json outside a project → RC=1."""
     monkeypatch.chdir(tmp_path)
     split_runner = _split_runner()
-    result = split_runner.invoke(
-        cli_app, ["admin", "reset-password", "--json"]
-    )
+    result = split_runner.invoke(cli_app, ["admin", "reset-password", "--json"])
     assert result.exit_code == 1, (result.stdout, result.stderr)
     payload = json.loads(result.stderr.strip().splitlines()[-1])
     assert payload["ok"] is False
 
 
-def test_eject_json_outside_project_returns_rc1(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_eject_json_outside_project_returns_rc1(tmp_path: Path, monkeypatch) -> None:
     """#11 sibling: parbaked eject --json outside a project → RC=1."""
     monkeypatch.chdir(tmp_path)
     split_runner = _split_runner()

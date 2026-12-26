@@ -1,5 +1,7 @@
 """Independent ASGI entrypoint. Run with uvicorn main:app."""
 
+import hashlib
+import hmac
 import logging
 import os
 import secrets
@@ -21,9 +23,9 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Respons
 from fastapi import BackgroundTasks as BackgroundTasks
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.routing import APIRoute
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, EmailStr, field_validator
+from pydantic import BaseModel, EmailStr, TypeAdapter, ValidationError, field_validator
 from pydantic import Field as InputField
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -52,8 +54,15 @@ _BACKEND_PATHS = (
     "/openapi.json",
 )
 _ERASED_HASH = "!deleted!"
+_EMAIL_VALIDATOR = TypeAdapter(EmailStr)
 _logger = logging.getLogger(__name__)
 _bearer = HTTPBearer(auto_error=False)
+_api_key_header = APIKeyHeader(
+    name="X-API-Key",
+    scheme_name="ParbakedApiKey",
+    auto_error=False,
+)
+_API_KEY_PREFIX = "pbk_"
 _limiter = Limiter(key_func=get_remote_address, key_style="endpoint")
 ratelimit = _limiter.limit
 
@@ -91,6 +100,21 @@ class User(SQLModel, table=True):
     )
 
 
+class ApiKey(SQLModel, table=True):
+    __tablename__ = "_parbaked_api_keys"
+
+    id: UUID = Field(default_factory=uuid4, primary_key=True)
+    user_id: UUID = Field(foreign_key="users.id", index=True)
+    name: str = Field(max_length=100)
+    key_prefix: str = Field(index=True, max_length=24)
+    key_hash: str = Field(unique=True, index=True, max_length=64)
+    scopes: str = Field(default="", max_length=1000)
+    created_at: datetime = Field(default_factory=_now)
+    expires_at: datetime | None = Field(default=None)
+    last_used_at: datetime | None = Field(default=None)
+    revoked_at: datetime | None = Field(default=None)
+
+
 class _Login(BaseModel):
     email: EmailStr
     password: str = InputField(min_length=1, max_length=72)
@@ -99,6 +123,20 @@ class _Login(BaseModel):
 class _Signup(_Login):
     name: str = InputField(min_length=1, max_length=255)
     password: str = InputField(min_length=8, max_length=72)
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def _require_bare_email(cls, value: object) -> object:
+        if isinstance(value, str) and ("<" in value or ">" in value):
+            try:
+                _EMAIL_VALIDATOR.validate_python(value)
+            except ValidationError:
+                return value
+            raise ValueError(
+                "email must be a bare address - display-name forms "
+                "(Name <addr>) are composed by parbaked, not passed in"
+            )
+        return value
 
     @field_validator("name")
     @classmethod
@@ -142,8 +180,164 @@ def _get_session(request: Request) -> Iterator[Session]:
         yield session
 
 
+get_session = _get_session
+
+
+class UploadError(Exception):
+    def __init__(self, message: str, *, status_code: int = 400) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def resolve_uploads_root(config: object = None, *, project_root: Path | None = None) -> Path:
+    raw = os.getenv("PARBAKED_UPLOADS_ROOT") or getattr(config, "root", "./uploads")
+    p = Path(raw)
+    if p.is_absolute():
+        return p.resolve()
+    base = project_root.resolve() if project_root is not None else _ROOT.resolve()
+    return (base / p).resolve()
+
+
+_DEFAULT_MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+_DEFAULT_ALLOWED_MIME_TYPES: tuple[str, ...] = ()
+
+
+def _validate_upload_mime(content_type: str | None, allowed: tuple[str, ...] | list[str]) -> None:
+    if not allowed:
+        return
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    for pattern in allowed:
+        p = pattern.strip().lower()
+        if not p:
+            continue
+        if p == "*/*" or p == ct:
+            return
+        if p.endswith("/*") and ct.startswith(p[:-1]):
+            return
+    raise UploadError(f"Unsupported media type: {ct or 'unknown'}.", status_code=415)
+
+
+def save_upload(
+    file: object,
+    *,
+    table: str,
+    row_id: str | int,
+    config: object = None,
+    base_dir: Path | None = None,
+) -> str:
+    import re
+
+    root = base_dir.resolve() if base_dir is not None else resolve_uploads_root(config)
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", getattr(file, "filename", "") or "upload").strip(
+        "."
+    )
+    if not safe_name or ".." in safe_name:
+        raise UploadError("Invalid filename.", status_code=400)
+    allowed = getattr(config, "allowed_mime_types", None)
+    if allowed is None:
+        allowed = _DEFAULT_ALLOWED_MIME_TYPES
+    _validate_upload_mime(getattr(file, "content_type", None), allowed)
+    row_dir = (root / str(table) / str(row_id)).resolve()
+    if not row_dir.is_relative_to(root):
+        raise UploadError("Resolved upload path escapes uploads root.", status_code=400)
+    row_dir.mkdir(parents=True, exist_ok=True)
+    nonce = secrets.token_hex(8)
+    candidate = f"{nonce}_{safe_name}"
+    stem = Path(candidate).stem
+    suffix = Path(candidate).suffix
+    idx = 1
+    while (row_dir / candidate).exists():
+        candidate = f"{stem}_{idx}{suffix}"
+        idx += 1
+    dest = (row_dir / candidate).resolve()
+    if not dest.is_relative_to(root):
+        raise UploadError("Resolved upload path escapes uploads root.", status_code=400)
+    max_bytes = getattr(config, "max_size_bytes", None)
+    if max_bytes is None:
+        max_bytes = _DEFAULT_MAX_UPLOAD_BYTES
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = file.file.read(65536)  # type: ignore[attr-defined]
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise UploadError("File exceeds maximum allowed size.", status_code=413)
+        chunks.append(chunk)
+    dest.write_bytes(b"".join(chunks))
+    return f"{table}/{row_id}/{candidate}"
+
+
+def sign_upload_url(
+    relative_path: str,
+    *,
+    secret: str,
+    expires_in: int | None = None,
+    config: object = None,
+    now: int | None = None,
+) -> str:
+    import hashlib
+    import hmac
+    import time as _time
+    from urllib.parse import quote
+
+    ttl = (
+        int(expires_in)
+        if expires_in is not None
+        else int(getattr(config, "signed_url_ttl_seconds", 3600))
+    )
+    current = int(_time.time()) if now is None else int(now)
+    expires = current + ttl
+    sig = hmac.new(
+        secret.encode(), f"{relative_path}:{expires}".encode(), hashlib.sha256
+    ).hexdigest()
+    quoted = "/".join(quote(p, safe="") for p in relative_path.split("/"))
+    return f"/uploads/{quoted}?expires={expires}&sig={sig}"
+
+
+def verify_upload_signature(
+    relative_path: str,
+    *,
+    expires: str | int,
+    sig: str,
+    secret: str,
+    now: int | None = None,
+) -> bool:
+    import hashlib
+    import hmac
+    import time as _time
+
+    try:
+        exp_int = int(expires)
+    except (TypeError, ValueError):
+        return False
+    current = int(_time.time()) if now is None else int(now)
+    if exp_int < current:
+        return False
+    expected = hmac.new(
+        secret.encode(), f"{relative_path}:{exp_int}".encode(), hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(expected, str(sig))
+
+
+def delete_upload(
+    relative_path: str,
+    *,
+    config: object = None,
+    base_dir: Path | None = None,
+) -> bool:
+    root = base_dir.resolve() if base_dir is not None else resolve_uploads_root(config)
+    target = (root / relative_path).resolve()
+    if not target.is_relative_to(root) or not target.is_file():
+        return False
+    target.unlink()
+    return True
+
+
 _Session = Annotated[Session, Depends(_get_session)]
 _Credential = Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)]
+_ApiKeyCredential = Annotated[str | None, Depends(_api_key_header)]
 
 
 def _encode(request: Request, subject: str, audience: str, seconds: int) -> str:
@@ -190,8 +384,77 @@ def _find_user_by_id(session: Session, user_id: UUID) -> User | None:
     return session.exec(select(User).where(stored_id.in_((user_id.hex, str(user_id))))).first()
 
 
-def current_user(request: Request, credential: _Credential, session: _Session) -> User:
-    """Resolve the active user for a standalone Bearer token."""
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def _resolve_user(
+    request: Request,
+    credential: _Credential,
+    x_api_key: _ApiKeyCredential,
+    session: _Session,
+    *,
+    required_scopes: tuple[str, ...] = (),
+) -> User:
+    has_auth_header = "authorization" in request.headers
+    api_key_token: str | None = None
+    if credential is not None:
+        if credential.credentials.startswith(_API_KEY_PREFIX):
+            api_key_token = credential.credentials
+    elif has_auth_header:
+        raise _unauthenticated()
+    elif x_api_key is not None:
+        api_key_token = x_api_key.strip()
+
+    if api_key_token is not None:
+        if (
+            not api_key_token.startswith(_API_KEY_PREFIX)
+            or len(api_key_token) > 128
+            or not api_key_token.isascii()
+        ):
+            raise _unauthenticated()
+        digest = hashlib.sha256(api_key_token.encode("utf-8")).hexdigest()
+        api_key = session.exec(select(ApiKey).where(ApiKey.key_hash == digest)).first()
+        now = _now()
+        if (
+            api_key is None
+            or not hmac.compare_digest(api_key.key_hash, digest)
+            or api_key.revoked_at is not None
+            or (api_key.expires_at is not None and _as_utc(api_key.expires_at) <= now)
+        ):
+            raise _unauthenticated()
+        user_id = api_key.user_id
+        user = _find_user_by_id(session, user_id)
+        if user is None or user.password_hash == _ERASED_HASH:
+            raise _unauthenticated()
+        if user.revoked_at is not None and _as_utc(api_key.created_at) <= _as_utc(user.revoked_at):
+            raise _unauthenticated()
+        if user.status != UserStatus.active:
+            raise HTTPException(403, "Account not active")
+        if required_scopes:
+            granted = {s.strip() for s in api_key.scopes.split(",") if s.strip()}
+            missing = [s for s in required_scopes if s not in granted]
+            if missing:
+                raise HTTPException(
+                    403, f"Insufficient API key scope (missing: {', '.join(missing)})"
+                )
+        if (
+            api_key.last_used_at is None
+            or (now - _as_utc(api_key.last_used_at)).total_seconds() >= 60
+        ):
+            stamped = max(now, _as_utc(api_key.created_at))
+            session.exec(
+                update(ApiKey)
+                .where(ApiKey.key_hash == digest)
+                .values(last_used_at=stamped)
+                .execution_options(synchronize_session=False)
+            )
+            session.commit()
+            user = _find_user_by_id(session, user_id)
+            if user is None:
+                raise _unauthenticated()
+        return user
+
     claims = _decode(request, credential, _USER_AUDIENCE)
     try:
         user = _find_user_by_id(session, UUID(claims["sub"]))
@@ -199,15 +462,46 @@ def current_user(request: Request, credential: _Credential, session: _Session) -
         raise _unauthenticated() from exc
     if user is None or user.password_hash == _ERASED_HASH:
         raise _unauthenticated()
-    if user.revoked_at is not None:
-        revoked_at = user.revoked_at
-        if revoked_at.tzinfo is None:
-            revoked_at = revoked_at.replace(tzinfo=UTC)
-        if claims["iat"] <= revoked_at.timestamp():
-            raise _unauthenticated()
+    if user.revoked_at is not None and claims["iat"] <= _as_utc(user.revoked_at).timestamp():
+        raise _unauthenticated()
     if user.status != UserStatus.active:
         raise HTTPException(403, "Account not active")
     return user
+
+
+def current_user(
+    request: Request,
+    credential: _Credential,
+    x_api_key: _ApiKeyCredential = None,
+) -> User:
+    """Resolve the active user for a standalone Bearer JWT or per-user API key."""
+    resolved_x_api_key = (
+        x_api_key if isinstance(x_api_key, str) else request.headers.get("x-api-key")
+    )
+    with Session(request.app.state.engine) as session:
+        return _resolve_user(request, credential, resolved_x_api_key, session)
+
+
+def require_scopes(*scopes: str) -> Callable[..., User]:
+    """Return a user dependency enforcing API key scopes in a standalone export."""
+    cleaned = tuple(sorted({s.strip() for s in scopes if isinstance(s, str) and s.strip()}))
+    if not cleaned:
+        raise ValueError("require_scopes requires at least one non-empty scope")
+
+    def _scoped_user(
+        request: Request,
+        credential: _Credential,
+        x_api_key: _ApiKeyCredential = None,
+    ) -> User:
+        resolved_x_api_key = (
+            x_api_key if isinstance(x_api_key, str) else request.headers.get("x-api-key")
+        )
+        with Session(request.app.state.engine) as session:
+            return _resolve_user(
+                request, credential, resolved_x_api_key, session, required_scopes=cleaned
+            )
+
+    return _scoped_user
 
 
 def require_admin(request: Request, credential: _Credential) -> dict:
@@ -603,9 +897,10 @@ def create_app() -> FastAPI:
                 "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
             )
         if response.headers.get("content-type", "").startswith("text/html"):
-            response.headers["Content-Security-Policy"] = (
+            response.headers.setdefault(
+                "Content-Security-Policy",
                 f"default-src 'self'; script-src 'self' 'nonce-{nonce}'; "
-                "style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'"
+                "style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'",
             )
         return response
 
@@ -623,6 +918,96 @@ def create_app() -> FastAPI:
     hooks = import_module("hooks") if (_ROOT / "hooks.py").is_file() else None
     _mount_accounts(app, hooks)
     _mount_routes(app)
+
+    @app.get("/uploads/{table}/{row_id}/{filename}")
+    def _serve_upload(
+        table: str,
+        row_id: str,
+        filename: str,
+        request: Request,
+        session: _Session,
+        credential: _Credential,
+        expires: str | None = None,
+        sig: str | None = None,
+    ) -> Response:
+        import mimetypes
+
+        from fastapi.responses import FileResponse
+
+        rel = f"{table}/{row_id}/{filename}"
+        user: User | None = None
+        if expires is not None or sig is not None:
+            if (
+                not expires
+                or not sig
+                or not verify_upload_signature(
+                    rel,
+                    expires=expires,
+                    sig=sig,
+                    secret=request.app.state.jwt_secret,
+                )
+            ):
+                raise HTTPException(403, "Invalid or expired upload signature")
+        else:
+            user = _resolve_user(request, credential, request.headers.get("x-api-key"), session)
+
+        sa_table = SQLModel.metadata.tables.get(table)
+        if sa_table is None:
+            if user is not None:
+                raise HTTPException(403, "Forbidden")
+        else:
+            pk_cols = list(sa_table.primary_key.columns)
+            if len(pk_cols) != 1:
+                raise HTTPException(403, "Forbidden")
+            pk_col = pk_cols[0]
+            lookup_id: object = row_id
+            try:
+                py_type = pk_col.type.python_type
+            except NotImplementedError:
+                py_type = str
+            if py_type is int:
+                try:
+                    lookup_id = int(row_id)
+                except ValueError:
+                    raise HTTPException(404, "Upload not found") from None
+            elif py_type is UUID:
+                try:
+                    lookup_id = UUID(row_id)
+                except ValueError:
+                    raise HTTPException(404, "Upload not found") from None
+            row = session.execute(select(sa_table).where(pk_col == lookup_id)).first()
+            if row is None:
+                raise HTTPException(404, "Upload not found")
+            if user is not None and "user_id" in sa_table.c:
+                owner = row._mapping["user_id"]
+                if owner is None or str(owner) != str(user.id):
+                    raise HTTPException(403, "Forbidden")
+            values = {str(v) for v in row._mapping.values() if v is not None}
+            if rel not in values:
+                raise HTTPException(404, "Upload not found")
+
+        root = resolve_uploads_root()
+        target = (root / table / row_id / filename).resolve()
+        if not target.is_relative_to(root) or not target.is_file():
+            raise HTTPException(404, "Upload not found")
+        media_type, _ = mimetypes.guess_type(target.name)
+        resolved_media = (media_type or "application/octet-stream").lower()
+        headers = {
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+        }
+        if resolved_media in {
+            "text/html",
+            "application/xhtml+xml",
+            "image/svg+xml",
+            "application/javascript",
+            "text/javascript",
+            "text/xml",
+            "application/xml",
+        }:
+            headers["Content-Disposition"] = f'attachment; filename="{target.name}"'
+        return FileResponse(target, media_type=resolved_media, headers=headers)
+
     _add_trailing_slash_aliases(app)
     web = _ROOT / "web"
     if web.is_dir():

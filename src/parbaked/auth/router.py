@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from html import escape
+from uuid import UUID
 
 from fastapi import (
     APIRouter,
@@ -19,13 +20,14 @@ from fastapi import (
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, EmailStr, Field, ValidationError, field_validator
+from pydantic import BaseModel, EmailStr, Field, StrictInt, ValidationError, field_validator
 from slowapi import Limiter
 from sqlmodel import Session
 from starlette.types import Receive, Scope, Send
 
 from parbaked._clientip import client_ip
 from parbaked._form_css import _FORM_CSS
+from parbaked.auth._email_shape import DISPLAY_NAME_EMAIL_ERROR, is_display_name_form
 from parbaked.auth.deps import make_current_user
 from parbaked.auth.models import User, UserStatus
 from parbaked.auth.passwords import PWNED_PASSWORD_ERROR_MESSAGE
@@ -67,6 +69,14 @@ from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailTransport
 from parbaked.email.templates import Templates
 from parbaked.hooks import DeleteHookError, Hooks
+from parbaked.operations.api_keys import (
+    ApiKeyLimitExceededError,
+    ApiKeyNotFoundError,
+    api_key_view_dict,
+    create_api_key,
+    list_api_keys,
+    revoke_api_key,
+)
 from parbaked.operations.users import (
     approve_user,
     reject_user,
@@ -101,6 +111,13 @@ class SignupRequest(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     password: str = Field(min_length=8, max_length=128)
     invite_token: str | None = Field(default=None, min_length=1, max_length=2048)
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def _require_bare_email(cls, value: object) -> object:
+        if isinstance(value, str) and is_display_name_form(value):
+            raise ValueError(DISPLAY_NAME_EMAIL_ERROR)
+        return value
 
     # Reject lone Unicode surrogates on every user-controlled string field
     # before downstream str-to-bytes encoders see them (#414). A name or
@@ -273,6 +290,54 @@ class ChangeEmailRequest(BaseModel):
     """
 
     new_email: EmailStr = Field(max_length=254)
+
+
+class CreateApiKeyRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    scopes: list[str] = Field(default_factory=list)
+    expires_in_days: StrictInt | None = Field(default=None, ge=1)
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _clean_name(cls, value: object) -> object:
+        value = reject_lone_surrogates(value)
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("scopes", mode="before")
+    @classmethod
+    def _validate_scopes_no_surrogates(cls, value: object) -> object:
+        if isinstance(value, list):
+            for item in value:
+                if isinstance(item, str):
+                    reject_lone_surrogates(item)
+        return value
+
+
+class ApiKeyPublic(BaseModel):
+    id: str
+    name: str
+    key_prefix: str
+    scopes: list[str]
+    created_at: str | None
+    expires_at: str | None
+    last_used_at: str | None
+    revoked_at: str | None
+    active: bool
+
+
+class ApiKeyCreatedResponse(ApiKeyPublic):
+    key: str
+
+
+class ApiKeyListResponse(BaseModel):
+    keys: list[ApiKeyPublic]
+
+
+class ApiKeyRevokeResponse(BaseModel):
+    id: str
+    revoked: bool
+    already_revoked: bool
+    revoked_at: str | None
 
 
 class ChangeEmailResponse(BaseModel):
@@ -581,6 +646,7 @@ def build_auth_router(
     templates = templates or Templates()
     hooks = hooks or Hooks()
     current_user = make_current_user(config, get_session)
+    session_only_user = make_current_user(config, get_session, allow_api_key=False)
     router = APIRouter(prefix=prefix, tags=tags or ["auth"])
 
     # slowapi requires the decorator at definition time, so we resolve to a
@@ -1257,9 +1323,14 @@ def build_auth_router(
     )
     def delete_me(
         request: Request,
-        user: User = Depends(current_user),
+        user: User = Depends(session_only_user),
         session: Session = Depends(get_session),
     ) -> Response:
+        from parbaked.uploads import collect_user_upload_rows, delete_row_uploads
+
+        pb_inst = getattr(request.app.state, "parbaked", None)
+        project_root = getattr(pb_inst, "project_root", None)
+        user_upload_rows = collect_user_upload_rows(user.id, session=session)
         try:
             delete_user(
                 user,
@@ -1273,6 +1344,13 @@ def build_auth_router(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Account deletion failed.",
             ) from exc
+        for table_name, rid in user_upload_rows:
+            delete_row_uploads(
+                table_name,
+                rid,
+                config=config.uploads,
+                project_root=project_root,
+            )
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     # ----- change me/email (GDPR Article 16 rectification, #275) ----
@@ -1336,7 +1414,7 @@ def build_auth_router(
         response: Response,  # noqa: ARG001 — slowapi compatibility (rate limit hooks)
         body: ChangeEmailRequest,
         background_tasks: BackgroundTasks,
-        user: User = Depends(current_user),
+        user: User = Depends(session_only_user),
         session: Session = Depends(get_session),
     ) -> ChangeEmailResponse:
         # HTTPException is imported at module top (#425). The 409 / 400
@@ -1460,6 +1538,113 @@ def build_auth_router(
             "Email updated",
             f"Your account email is now {user.email}. Sign in again to "
             "continue — your previous session has been revoked.",
+        )
+
+    # ----- per-user API keys (#1028) ---------------------------------
+    @router.post(
+        "/me/api-keys",
+        response_model=ApiKeyCreatedResponse,
+        status_code=status.HTTP_201_CREATED,
+        responses={
+            status.HTTP_401_UNAUTHORIZED: _UNAUTHORIZED_RESPONSE,
+            status.HTTP_403_FORBIDDEN: {
+                "description": "Session authentication required (API keys cannot mint new keys).",
+                "model": ErrorResponse,
+            },
+            status.HTTP_409_CONFLICT: {
+                "description": "Active API key limit reached for this user.",
+                "model": ErrorResponse,
+            },
+            status.HTTP_429_TOO_MANY_REQUESTS: _RATE_LIMIT_RESPONSE,
+        },
+    )
+    @_limit(config.ratelimit_login)
+    def create_my_api_key(
+        request: Request,
+        response: Response,
+        body: CreateApiKeyRequest,
+        user: User = Depends(session_only_user),
+        session: Session = Depends(get_session),
+    ) -> ApiKeyCreatedResponse:
+        try:
+            api_key, raw_key = create_api_key(
+                session,
+                user,
+                name=body.name,
+                scopes=body.scopes,
+                expires_in_days=body.expires_in_days,
+                config=config,
+                ip=client_ip(request, config),
+                via="http",
+            )
+        except ApiKeyLimitExceededError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        response.headers["Cache-Control"] = "no-store"
+        return ApiKeyCreatedResponse(**api_key_view_dict(api_key, raw_key=raw_key))
+
+    @router.get(
+        "/me/api-keys",
+        response_model=ApiKeyListResponse,
+        responses={
+            status.HTTP_401_UNAUTHORIZED: _UNAUTHORIZED_RESPONSE,
+            status.HTTP_403_FORBIDDEN: {
+                "description": "Session authentication required.",
+                "model": ErrorResponse,
+            },
+        },
+    )
+    def list_my_api_keys(
+        response: Response,
+        include_revoked: bool = False,
+        user: User = Depends(session_only_user),
+        session: Session = Depends(get_session),
+    ) -> ApiKeyListResponse:
+        rows = list_api_keys(session, user.id, include_revoked=include_revoked)
+        response.headers["Cache-Control"] = "no-store"
+        return ApiKeyListResponse(keys=[ApiKeyPublic(**api_key_view_dict(row)) for row in rows])
+
+    @router.delete(
+        "/me/api-keys/{key_id}",
+        response_model=ApiKeyRevokeResponse,
+        responses={
+            status.HTTP_401_UNAUTHORIZED: _UNAUTHORIZED_RESPONSE,
+            status.HTTP_403_FORBIDDEN: {
+                "description": "Session authentication required.",
+                "model": ErrorResponse,
+            },
+            status.HTTP_404_NOT_FOUND: {
+                "description": "API key not found.",
+                "model": ErrorResponse,
+            },
+        },
+    )
+    def revoke_my_api_key(
+        request: Request,
+        response: Response,
+        key_id: UUID,
+        user: User = Depends(session_only_user),
+        session: Session = Depends(get_session),
+    ) -> ApiKeyRevokeResponse:
+        try:
+            api_key, changed = revoke_api_key(
+                session,
+                key_id=key_id,
+                user_id=user.id,
+                config=config,
+                ip=client_ip(request, config),
+                via="http",
+            )
+        except ApiKeyNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        response.headers["Cache-Control"] = "no-store"
+        view = api_key_view_dict(api_key)
+        return ApiKeyRevokeResponse(
+            id=view["id"],
+            revoked=True,
+            already_revoked=not changed,
+            revoked_at=view["revoked_at"],
         )
 
     return router

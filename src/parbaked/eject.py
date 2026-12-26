@@ -14,26 +14,36 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import os
 import re
 import shutil
+import sqlite3
+import tempfile
+from contextlib import closing
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from uuid import UUID
 
 from pydantic import ValidationError as _PydValidationError
-from sqlalchemy import Column, MetaData, Table, inspect, text
+from sqlalchemy import CheckConstraint, Table, Text, Uuid, cast, inspect, text, type_coerce
 from sqlalchemy import Enum as SAEnum
+from sqlalchemy import column as sa_column
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.dialects.postgresql import CreateEnumType
+from sqlalchemy.dialects.sqlite.base import SQLiteDDLCompiler
 from sqlalchemy.exc import InvalidRequestError as _InvalidRequestError
 from sqlalchemy.schema import CreateIndex, CreateTable
+from sqlalchemy.types import NullType
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from parbaked import __version__
+from parbaked._eject_restore_sqlite import SQLITE_PAYLOAD, SQLITE_PAYLOAD_ID, _identifier
 from parbaked._eject_standalone import standalone_project, write_standalone
 from parbaked.auth.models import (
     AdminRevocation,
     AdminSigninNonce,
+    ApiKey,
     InviteLink,
     SchemaVersion,
     User,
@@ -42,7 +52,7 @@ from parbaked.cli.deploy_gen import generate as generate_deploy_files
 from parbaked.config import ParbakedConfig
 from parbaked.exceptions import EjectError
 from parbaked.migrations._009_jobs_idem_unique import _ACTIVE_STATUSES
-from parbaked.queue import JobRecord
+from parbaked.queue import JobRecord, RecurringJobRecord, _load_job_records
 
 logger = logging.getLogger("parbaked.eject")
 
@@ -69,7 +79,9 @@ _PARBAKED_OWNED_TABLES = frozenset(
         "_parbaked_admin_signin_nonce",  # post-#205
         "_parbaked_admin_revocations",  # post-#424
         "_parbaked_invites",
+        "_parbaked_api_keys",
         "_parbaked_jobs",  # post-#308 part 1 / #445 — durable job queue
+        "_parbaked_jobs_recurring",
     }
 )
 
@@ -105,9 +117,11 @@ _EXPORTED_TABLES = [
     User,
     SchemaVersion,
     JobRecord,
+    RecurringJobRecord,
     AdminRevocation,
     AdminSigninNonce,
     InviteLink,
+    ApiKey,
 ]
 
 # Invariant guard: every name in ``_PARBAKED_OWNED_TABLES`` must have a
@@ -197,6 +211,81 @@ def _consumer_tables_in_live_db(engine) -> tuple[list, list[str]]:
             continue
         consumer.append(table)
     return consumer, skipped
+
+
+def _live_sqlite_table_ddl(engine, tables: list[Table]) -> dict[str, str]:
+    if not tables or engine.dialect.name != "sqlite":
+        return {}
+    names = {table.name for table in tables}
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL")
+        )
+        return {name: sql for name, sql in rows if name in names}
+
+
+def _write_sqlite_payload(engine, path: Path, table_columns: dict[str, set[str] | None]) -> None:
+    fd, filename = tempfile.mkstemp(dir=path.parent, prefix=".restore-sqlite-")
+    os.close(fd)
+    temporary = Path(filename)
+    try:
+        with closing(sqlite3.connect(temporary)) as payload, engine.connect() as source:
+            payload.execute(f"PRAGMA application_id = {SQLITE_PAYLOAD_ID}")
+            source.exec_driver_sql("BEGIN")
+            if inspect(source).has_table("sqlite_sequence"):
+                # SQLite creates sqlite_sequence only upon creating an AUTOINCREMENT table.
+                payload.execute("CREATE TABLE sequence_init (id INTEGER PRIMARY KEY AUTOINCREMENT)")
+                payload.execute("DROP TABLE sequence_init")
+                with source.exec_driver_sql("SELECT name, seq FROM main.sqlite_sequence") as rows:
+                    payload.executemany(
+                        "INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)",
+                        ((name, seq) for name, seq in rows if name in table_columns),
+                    )
+            for table, exported in table_columns.items():
+                # Generated columns are recomputed by the live DDL during restore.
+                columns = [
+                    _identifier(name)
+                    for (name,) in source.exec_driver_sql(
+                        "SELECT name FROM pragma_table_xinfo(?, 'main') "
+                        "WHERE hidden = 0 ORDER BY cid",
+                        (table,),
+                    )
+                    if exported is None or name in exported
+                ]
+                absent = (
+                    not columns and exported is not None and not inspect(source).has_table(table)
+                )
+                if absent:
+                    columns = list(map(_identifier, sorted(exported or ())))
+                name = _identifier(table)
+                column_list = ", ".join(columns)
+                # No declared types: keep SQLite storage classes without applying affinity.
+                payload.execute(f"CREATE TABLE {name} ({column_list})")
+                if absent:
+                    continue
+                placeholders = ", ".join("?" for _ in columns)
+                with source.exec_driver_sql(f"SELECT {column_list} FROM main.{name}") as rows:
+                    payload.executemany(
+                        f"INSERT INTO {name} VALUES ({placeholders})", (tuple(row) for row in rows)
+                    )
+            payload.commit()
+        _check_existing_sqlite_payload(path)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _check_existing_sqlite_payload(path: Path) -> bool:
+    if not path.is_symlink() and not path.exists():
+        return False
+    if not path.is_symlink() and path.is_file():
+        try:
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                if db.execute("PRAGMA application_id").fetchone() == (SQLITE_PAYLOAD_ID,):
+                    return True
+        except sqlite3.Error:
+            pass
+    raise EjectError(f"refusing to overwrite unrelated file {str(path)!r}")
 
 
 def _live_sqlite_indexes(
@@ -315,40 +404,22 @@ def _metadata_indexes_for(table: Table) -> list:
     return sorted(table.indexes, key=lambda ix: ix.name or "")
 
 
-def _sqlite_friendly_table(table: Table) -> Table:
-    """Return a copy of ``table`` with any ``Enum`` column rewritten as a
-    ``VARCHAR + CHECK`` column so the SQLite-dialect DDL is watertight.
+class _EjectSQLiteDDLCompiler(SQLiteDDLCompiler):
+    def create_table_constraints(self, table: Table, **kwargs) -> str:
+        # Compile the original constraints so their ddl_if rules still apply.
+        constraints = super().create_table_constraints(table, **kwargs)
+        rendered = [constraints] if constraints else []
+        for col in table.columns:
+            if not col.system and isinstance(col.type, SAEnum) and not col.type.create_constraint:
+                values = sa_column(col.name, type_=col.type).in_(col.type.enums)
+                rendered.append(
+                    self.visit_check_constraint(CheckConstraint(values, name=col.type.name))
+                )
+        return ", \n\t".join(rendered)
 
-    Pre-fix (#577), parbaked-owned tables were rendered with the Postgres
-    dialect into the one-and-only ``schema.sql``. SQLite-targeted reloads
-    failed on line 5: ``CREATE TYPE userstatus AS ENUM (...)`` is not
-    SQLite syntax. The fix splits schema output into per-dialect files;
-    on the SQLite side we keep the enum's value-set enforced by mirroring
-    SQLAlchemy's ``native_enum=False, create_constraint=True`` behaviour
-    — a column-level ``CHECK (status IN (...))`` clause.
-    """
-    new_md = MetaData()
-    new_cols: list[Column] = []
-    for col in table.columns:
-        if isinstance(col.type, SAEnum):
-            enum_type = col.type
-            new_type = SAEnum(
-                *enum_type.enums,
-                name=enum_type.name,
-                native_enum=False,
-                create_constraint=True,
-            )
-            new_col = Column(
-                col.name,
-                new_type,
-                primary_key=col.primary_key,
-                nullable=col.nullable,
-                unique=col.unique,
-            )
-        else:
-            new_col = col._copy()
-        new_cols.append(new_col)
-    return Table(table.name, new_md, *new_cols)
+
+class _EjectSQLiteDialect(sqlite.dialect):
+    ddl_compiler = _EjectSQLiteDDLCompiler
 
 
 def _render_postgres_schema_sql(
@@ -427,6 +498,8 @@ def _render_postgres_schema_sql(
 def _render_sqlite_schema_sql(
     consumer_tables: list | None = None,
     live_indexes: dict[str, list[tuple[str, str]]] | None = None,
+    *,
+    live_table_ddl: dict[str, str] | None = None,
 ) -> str:
     """Return SQLite-dialect DDL for parbaked-owned + consumer tables.
 
@@ -459,7 +532,10 @@ def _render_sqlite_schema_sql(
         consumer_tables = []
     if live_indexes is None:
         live_indexes = {}
+    if live_table_ddl is None:
+        live_table_ddl = {}
 
+    dialect = _EjectSQLiteDialect()
     chunks = []
     chunks.append("-- parbaked schema (SQLite dialect).")
     chunks.append(f"-- Generated by parbaked eject (parbaked v{__version__}).")
@@ -477,9 +553,7 @@ def _render_sqlite_schema_sql(
             chunks.append(ddl.rstrip(";") + ";")
 
     for model in _EXPORTED_TABLES:
-        ddl = str(
-            CreateTable(_sqlite_friendly_table(model.__table__)).compile(dialect=sqlite.dialect())
-        ).strip()
+        ddl = str(CreateTable(model.__table__).compile(dialect=dialect)).strip()
         chunks.append(_tidy_ddl(ddl) + ";")
         _emit_indexes_for(model.__tablename__)
         chunks.append("")
@@ -492,10 +566,11 @@ def _render_sqlite_schema_sql(
         )
         chunks.append("")
         for table in consumer_tables:
-            ddl = str(
-                CreateTable(_sqlite_friendly_table(table)).compile(dialect=sqlite.dialect())
-            ).strip()
-            chunks.append(_tidy_ddl(ddl) + ";")
+            # The live definition excludes model constraints that have not been migrated.
+            ddl = live_table_ddl.get(table.name)
+            if ddl is None:
+                ddl = str(CreateTable(table).compile(dialect=dialect)).strip()
+            chunks.append(ddl.rstrip(";") + ";")
             _emit_indexes_for(table.name)
             chunks.append("")
 
@@ -570,9 +645,21 @@ def _dump_table_csv(engine, model, csv_path: Path) -> int:
     """
     column_names = [c.name for c in inspect(model.__table__).columns]
     csv_path.parent.mkdir(parents=True, exist_ok=True)
+    if model is ApiKey and not inspect(engine).has_table(model.__tablename__):
+        with csv_path.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh, quoting=csv.QUOTE_NONNUMERIC)
+            writer.writerow(column_names)
+        return 0
     with Session(engine) as session:
         try:
-            rows = session.exec(select(model)).all()
+            if model is JobRecord:
+                rows = _load_job_records(session, select(JobRecord))
+            elif model is RecurringJobRecord and not inspect(session.connection()).has_table(
+                model.__tablename__
+            ):
+                rows = []
+            else:
+                rows = session.exec(select(model)).all()
         except (ValueError, _PydValidationError, _InvalidRequestError) as exc:
             # #921 — off-band row corruption (raw-sqlite tampering) of
             # the source table. Mirrors the friendly-envelope wording
@@ -598,8 +685,84 @@ def _dump_table_csv(engine, model, csv_path: Path) -> int:
     return len(rows)
 
 
-def _dump_consumer_table_csv(engine, table, csv_path: Path) -> int:
-    """Write every row of consumer ``table`` to ``csv_path``. Returns row count.
+def _uuid_column_formats(conn, table, rows):
+    uuid_samples: dict[str, UUID] = {}
+    other_values: set[str] = set()
+    for row in rows:
+        for name, value in row.items():
+            if isinstance(value, UUID):
+                uuid_samples.setdefault(name, value)
+            elif value is not None:
+                other_values.add(name)
+    candidates = [
+        column
+        for column in table.columns
+        if isinstance(column.type, Uuid)
+        or (column.name in uuid_samples and column.name not in other_values)
+    ]
+    dialect = sqlite.dialect()
+    compact = []
+    use_source = []
+    for column in candidates:
+        if conn.dialect.name == "sqlite":
+            use_source.append(column)
+            continue
+        sample = uuid_samples.get(column.name, UUID(int=0))
+        processor = column.type.dialect_impl(dialect).bind_processor(dialect)
+        try:
+            value = processor and processor(
+                str(sample) if isinstance(column.type, Uuid) and not column.type.as_uuid else sample
+            )
+        except (AttributeError, TypeError, ValueError, NotImplementedError):
+            value = None
+        if isinstance(value, str) and value.lower() == sample.hex:
+            compact.append(column.name)
+        elif not isinstance(value, str) or value.lower() != str(sample):
+            source_type = column.type.dialect_impl(conn.dialect)
+            if isinstance(getattr(source_type, "impl", source_type), Uuid):
+                compact.append(column.name)
+            else:
+                use_source.append(column)
+    return compact, use_source
+
+
+def _source_uuid_formats(conn, table, columns):
+    column_count = len(table.columns)
+    # Read typed CSV values and their storage spellings from the same rows.
+    raw_columns = (
+        [type_coerce(col, NullType) for col in columns]
+        if conn.dialect.name == "sqlite"
+        else [cast(col, Text) for col in columns]
+    )
+    statement = select(*table.columns, *raw_columns)
+    result = conn.execute(statement).all()
+    compact = []
+    overrides = {}
+    for index, column in enumerate(columns, start=column_count):
+        spellings = [
+            (row_number, row[index])
+            for row_number, row in enumerate(result)
+            if row[index] is not None
+        ]
+        if spellings and all(
+            isinstance(raw, str) and re.fullmatch(r"[0-9a-f]{32}", raw) for _, raw in spellings
+        ):
+            compact.append(column.name)
+        else:
+            for row_number, raw in spellings:
+                if not isinstance(raw, str):
+                    continue
+                try:
+                    canonical = str(UUID(raw))
+                except ValueError:
+                    continue
+                if raw != canonical:
+                    overrides.setdefault(row_number, {})[column.name] = raw
+    return [row[:column_count] for row in result], compact, overrides
+
+
+def _dump_consumer_table_csv(engine, table, csv_path: Path):
+    """Write consumer rows to CSV. Return the row count and UUID storage metadata.
 
     Mirrors :func:`_dump_table_csv` but operates on a raw SQLAlchemy
     ``Table`` (no ORM model class to ``select()`` against). Same
@@ -610,17 +773,24 @@ def _dump_consumer_table_csv(engine, table, csv_path: Path) -> int:
     for user-controlled text columns, so the mitigation must apply
     globally.
     """
-    column_names = [c.name for c in table.columns]
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     with engine.connect() as conn:
-        result = conn.execute(table.select())
-        rows = result.mappings().all()
+        result = conn.execute(table.select()).all()
+        uuid_columns, use_source = _uuid_column_formats(
+            conn, table, (row._mapping for row in result)
+        )
+        overrides = {}
+        if use_source:
+            rows, source_columns, overrides = _source_uuid_formats(conn, table, use_source)
+            uuid_columns.extend(source_columns)
+        else:
+            rows = result
     with csv_path.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.writer(fh, quoting=csv.QUOTE_NONNUMERIC)
-        writer.writerow(column_names)
+        writer.writerow([column.name for column in table.columns])
         for row in rows:
-            writer.writerow([_serialize_cell(row[name]) for name in column_names])
-    return len(rows)
+            writer.writerow([_serialize_cell(value) for value in row])
+    return len(rows), uuid_columns, overrides
 
 
 # Canonical NULL marker for the eject CSV format (#811).
@@ -1014,6 +1184,13 @@ _ENV_FIELD_METADATA: dict[str, _EnvFieldMeta] = {
             "override requires JSON because the field is Optional[BaseModel]"
         ),
     ),
+    "uploads": _EnvFieldMeta(
+        "json",
+        note=(
+            "uploads is a [uploads] block in parbaked.toml — configures local-disk "
+            "file upload root, size cap, allowed MIME types, and signed URL TTL"
+        ),
+    ),
     # ---- Durable queue --------------------------------------------------
     "queue_max_pending": _EnvFieldMeta("scalar"),
     # ---- Rate limiting --------------------------------------------------
@@ -1028,6 +1205,9 @@ _ENV_FIELD_METADATA: dict[str, _EnvFieldMeta] = {
     "ratelimit_global": _EnvFieldMeta("scalar"),
     # ---- Body size limit ------------------------------------------------
     "max_body_kb": _EnvFieldMeta("scalar"),
+    # ---- Per-user API keys (#1028) --------------------------------------
+    "api_keys_max_per_user": _EnvFieldMeta("scalar"),
+    "api_key_max_expiry_days": _EnvFieldMeta("scalar"),
 }
 
 
@@ -1182,6 +1362,45 @@ def _render_env_example(config: ParbakedConfig) -> str:
     return "\n".join(lines)
 
 
+def _copy_uploads_dir(
+    project_root: Path,
+    output_dir: Path,
+    config: ParbakedConfig,
+) -> tuple[bool, int]:
+    """Copy the configured local uploads directory into ``output_dir / 'uploads'`` (#705).
+
+    Returns ``(exported, file_count)``. Skips symlinks that escape the uploads root.
+    """
+    raw_root = Path(config.uploads.root)
+    src_root = raw_root.resolve() if raw_root.is_absolute() else (project_root / raw_root).resolve()
+    if not src_root.is_dir():
+        return False, 0
+
+    dest_root = output_dir / "uploads"
+    resolved_dest = dest_root.resolve()
+    if src_root == resolved_dest or src_root.is_relative_to(resolved_dest):
+        return False, 0
+    if dest_root.exists():
+        shutil.rmtree(dest_root)
+    file_count = 0
+    for item in sorted(src_root.rglob("*")):
+        try:
+            resolved = item.resolve()
+            if not resolved.is_relative_to(src_root):
+                continue
+        except OSError:
+            continue
+        if item.is_file():
+            rel = item.relative_to(src_root)
+            target = dest_root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, target)
+            file_count += 1
+    if file_count == 0 and not dest_root.exists():
+        dest_root.mkdir(parents=True, exist_ok=True)
+    return True, file_count
+
+
 def _render_manifest(
     config: ParbakedConfig,
     row_counts: dict[str, int],
@@ -1190,6 +1409,8 @@ def _render_manifest(
     consumer_code_files: list[str] | None = None,
     *,
     standalone: bool = False,
+    uploads_exported: bool = False,
+    uploads_file_count: int = 0,
 ) -> str:
     consumer_table_names = consumer_table_names or []
     consumer_code_files = consumer_code_files or []
@@ -1208,10 +1429,9 @@ def _render_manifest(
 ### Consumer tables — defined by your ``models.py``
 
 You defined these tables; parbaked just exported them. No
-column-by-column stability contract — the shape is whatever your
-models.py declared at eject time. Per-dialect DDL is in
-``schema.postgres.sql`` and ``schema.sqlite.sql``; reload locally
-with ``sqlite3 <db> < schema.sqlite.sql``.
+column-by-column stability contract. Per-dialect DDL is in
+``schema.postgres.sql`` and ``schema.sqlite.sql``. For a SQLite source,
+``schema.sqlite.sql`` uses the live consumer table definitions.
 
 {consumer_rows}"""
     else:
@@ -1243,6 +1463,7 @@ added secrets to ``pyproject.toml`` or to a route module.
         consumer_code_block = ""
 
     if standalone:
+        dockerfile_description = "installs dependencies and runs ``uvicorn main:app``."
         runtime_block = """\
 ## Standalone runtime
 
@@ -1274,12 +1495,14 @@ it. The runner serves ``web/`` directly; build a custom frontend into
 that directory before packaging it.
 """
     else:
+        dockerfile_description = (
+            "runs ``uvicorn parbaked.runtime:create_app --factory`` using the parbaked runtime."
+        )
         runtime_block = """\
-**Not yet generated in this export — runtime independence (#972, v1.5.0):**
+## Parbaked runtime
 
-This archive does not include a standalone ``main.py``. Its Dockerfile
-still runs ``uvicorn parbaked.runtime:create_app --factory``. Use
-``parbaked eject --standalone`` to generate an independent runtime.
+This archive uses the parbaked runtime. To export a standalone FastAPI
+entrypoint and Dockerfile instead, run ``parbaked eject --standalone``.
 """
 
     portability_code = (
@@ -1292,6 +1515,17 @@ still runs ``uvicorn parbaked.runtime:create_app --factory``. Use
         if standalone
         else "are generated from ``parbaked.toml``, as in ``parbaked deploy``."
     )
+
+    if uploads_exported:
+        uploads_block = (
+            f"\n- ``uploads/`` — {uploads_file_count} uploaded file(s) copied from "
+            f"``{config.uploads.root}``, laid out as ``uploads/<table>/<row-id>/<filename>``. "
+            "Model file columns store the relative path ``<table>/<row-id>/<filename>``; "
+            "to re-attach after ejecting, mount ``uploads/`` alongside your SQLite database "
+            "and point ``[uploads] root`` (or your app's file-serving directory) at it."
+        )
+    else:
+        uploads_block = ""
 
     return f"""\
 {MANIFEST_SENTINEL}
@@ -1312,27 +1546,30 @@ from parbaked **v{__version__}**.
 - ``schema.sql`` — a copy of ``schema.{live_dialect}.sql`` (the dialect
   of the parbaked engine you ejected from). Kept for back-compat; prefer
   the dialect-suffixed files for new tooling.
+- ``restore_sqlite.py`` — run ``python restore_sqlite.py restored.db``
+  to load the SQLite schema and data into a new database. Requires only
+  Python's standard library.
+- ``data/restore.sqlite3`` — SQLite-source exports include this native row
+  payload for lossless restore. Keep it with the export and protect it
+  like the source database. It is not a runnable application database.
 - ``data/`` — one CSV per table, parbaked-owned and consumer-defined,
   UTF-8, quoted strings. **NULL marker:** SQL NULL cells are written
   as ``\\N`` (the PostgreSQL ``COPY`` default) so the empty-string
   value and the NULL value can be told apart on re-import. Load with
   ``\\copy <table> FROM '<table>.csv' WITH (FORMAT csv, HEADER, NULL
-  '\\N')`` for native Postgres semantics; for SQLite, import normally
-  then ``UPDATE <table> SET <col> = NULL WHERE <col> = '\\N'`` for each
-  nullable column (#811).
+  '\\N')`` for native Postgres semantics. When the native payload is absent,
+  ``restore_sqlite.py`` falls back to CSV and binds NULL markers before insert.
 
 ### Parbaked-owned tables
 
 {parbaked_rows}{consumer_block}
 
-- ``Dockerfile`` — the same image parbaked deploy was building. The
-  CMD invokes ``uvicorn parbaked.runtime:create_app --factory``.
-  Drop parbaked from your stack and edit it freely.
+- ``Dockerfile`` — {dockerfile_description}
 - ``fly.toml`` — fly.io deploy config with cost-cap defaults and the
   ``parbaked_data`` volume mount.
 - ``.env.example`` — every ``PARBAKED_*`` knob the deployed app expected.
   Secrets are listed by name only; copy your live values from your
-  secret store.{consumer_code_block}
+  secret store.{consumer_code_block}{uploads_block}
 
 ## Format details
 
@@ -1356,13 +1593,7 @@ from parbaked **v{__version__}**.
   audit-events SQL table** to export — the events are in whatever log
   shipper you were running.
 
-## Scope and roadmap (what eject frees today vs v1.5.0)
-
-The escape-hatch promise has two halves. v1.4.x delivers one; v1.5.0
-will deliver the other. Stating both honestly so the operator
-reading this archive isn't surprised mid-migration:
-
-**Portable today (v1.4.x — what's in this archive):**
+## Data, code, and deploy files
 
 - **Data.** Parbaked-owned tables AND your ``models.py`` tables ship
   as CSVs (per-dialect DDL in ``schema.postgres.sql`` /
@@ -1620,7 +1851,12 @@ def eject(
 
     # Capture the prior export's table list BEFORE we overwrite the
     # manifest — needed for the bounded stale-CSV sweep below.
-    prior_tables = _prior_table_names(output_dir) if _looks_like_prior_eject(output_dir) else []
+    prior_export = _looks_like_prior_eject(output_dir)
+    prior_tables = _prior_table_names(output_dir) if prior_export else []
+    payload_path = output_dir / SQLITE_PAYLOAD
+    if payload_path.parent.resolve() != payload_path.parent:
+        raise EjectError("eject data/ must not be a symbolic link")
+    _check_existing_sqlite_payload(payload_path)
 
     # #744: wrap the mkdir in ``except OSError`` so a read-only ``/``,
     # a permission-denied ``/usr/...``, or a vanishing parent surfaces
@@ -1724,15 +1960,19 @@ def eject(
     postgres_ddl = _render_postgres_schema_sql(
         consumer_tables, include_jobs_idem_unique=include_jobs_idem_unique
     )
-    sqlite_ddl = _render_sqlite_schema_sql(consumer_tables, live_indexes=live_indexes)
-    (output_dir / "schema.postgres.sql").write_text(postgres_ddl)
-    (output_dir / "schema.sqlite.sql").write_text(sqlite_ddl)
+    sqlite_ddl = _render_sqlite_schema_sql(
+        consumer_tables,
+        live_indexes=live_indexes,
+        live_table_ddl=_live_sqlite_table_ddl(engine, consumer_tables),
+    )
+    (output_dir / "schema.postgres.sql").write_bytes(postgres_ddl.encode("utf-8"))
+    (output_dir / "schema.sqlite.sql").write_bytes(sqlite_ddl.encode("utf-8"))
     # ``schema.sql`` mirrors the live engine's dialect. Postgres/SQLite
     # map straight through; anything else (MySQL etc — not currently a
     # supported parbaked engine) falls back to the SQLite copy because
     # it's the closer of the two to a generic SQL dump.
     fallback_ddl = sqlite_ddl if live_dialect != "postgresql" else postgres_ddl
-    (output_dir / "schema.sql").write_text(fallback_ddl)
+    (output_dir / "schema.sql").write_bytes(fallback_ddl.encode("utf-8"))
 
     # Data CSVs — parbaked-owned first, then consumer.
     row_counts: dict[str, int] = {}
@@ -1741,10 +1981,45 @@ def eject(
         row_counts[model.__tablename__] = _dump_table_csv(engine, model, csv_path)
 
     consumer_table_names: list[str] = []
+    uuid_columns = {}
+    uuid_overrides = {}
     for table in consumer_tables:
         csv_path = output_dir / "data" / f"{table.name}.csv"
-        row_counts[table.name] = _dump_consumer_table_csv(engine, table, csv_path)
+        row_counts[table.name], names, overrides = _dump_consumer_table_csv(engine, table, csv_path)
+        if names:
+            uuid_columns[table.name] = sorted(names)
+        if overrides:
+            uuid_overrides[table.name] = overrides
         consumer_table_names.append(table.name)
+
+    restore_script = (
+        Path(__file__).with_name("_eject_restore_sqlite.py").read_text(encoding="utf-8")
+    )
+    (output_dir / "restore_sqlite.py").write_bytes(
+        restore_script.replace(
+            "_EXPORTED_UUID_COLUMNS: dict[str, list[str]] = {}",
+            f"_EXPORTED_UUID_COLUMNS: dict[str, list[str]] = {uuid_columns!r}",
+            1,
+        )
+        .replace(
+            "_EXPORTED_UUID_OVERRIDES: dict[str, dict[int, dict[str, str]]] = {}",
+            f"_EXPORTED_UUID_OVERRIDES: dict[str, dict[int, dict[str, str]]] = {uuid_overrides!r}",
+            1,
+        )
+        .encode("utf-8")
+    )
+
+    if live_dialect == "sqlite":
+        _write_sqlite_payload(
+            engine,
+            payload_path,
+            {
+                name: None if name in consumer_table_names else columns
+                for name, columns in exported_table_columns.items()
+            },
+        )
+    elif _check_existing_sqlite_payload(payload_path):
+        payload_path.unlink()
 
     # Bounded stale-CSV sweep: only filenames the prior MANIFEST listed,
     # only inside ``data/``. Never a glob, never a parent traversal.
@@ -1797,9 +2072,20 @@ def eject(
         output_dir,
         warnings_out=warnings_out,
     )
+    uploads_exported, uploads_file_count = _copy_uploads_dir(
+        project_root,
+        output_dir,
+        config,
+    )
     if standalone_metadata is not None:
         project_toml, dependencies = standalone_metadata
-        write_standalone(output_dir, project_toml, dependencies, consumer_code_files)
+        write_standalone(
+            output_dir,
+            project_toml,
+            dependencies,
+            consumer_code_files,
+            project_root=project_root,
+        )
 
     # Manifest pointing at the public Data Format Guarantees doc.
     # ``live_dialect`` lets the manifest tell the operator which of the
@@ -1813,6 +2099,8 @@ def eject(
             live_dialect=manifest_dialect,
             consumer_code_files=consumer_code_files,
             standalone=standalone,
+            uploads_exported=uploads_exported,
+            uploads_file_count=uploads_file_count,
         )
     )
 

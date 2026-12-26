@@ -7,6 +7,87 @@ release tag must add a section here — the
 [stability contract](docs/data-format-guarantees.md#versioning-policy)
 promises a CHANGELOG migration recipe for every breaking change.
 
+## [1.5.0] — 2026-12-26
+
+### Security
+
+- Production HTTP responses now include `Strict-Transport-Security: max-age=31536000; includeSubDomains` by default (#816).
+- Temporarily lock password sign-in after repeated failures and notify the
+  verified email address when email is enabled. Configure the threshold
+  and duration in `[auth]` (defaults: 5 attempts and 15 minutes), or clear a
+  lockout with `parbaked users unlock <email>` (#825).
+- Revoke existing user sessions on password change with the `pwd_iat` session
+  claim. Operators can revoke sessions without changing the password with
+  `parbaked users revoke-sessions <email>` (#826).
+
+### Added
+
+- Create single-use, pre-approved signup links with `parbaked users invite [email] [--expires-hours N] [--json]` or `POST /admin/api/users/invite` with an admin Bearer token. Share the link privately; email delivery is not required. Omit the email to let the recipient choose their signup address. The default lifetime is seven days (`PARBAKED_INVITE_TOKEN_EXPIRY_HOURS`). Existing accounts cannot redeem an invite, and ordinary signups still require approval.
+- Revoke unused signup links with `parbaked users revoke-invite <jti> [--json]` or `DELETE /admin/api/users/invite/{jti}` with an admin Bearer token. The invite ID (`jti`) is returned when you create the link. Revocation invalidates the link without affecting existing users.
+- Set `PARBAKED_MAGIC_LINK_LOGIN_ENABLED=true` to offer existing active users passwordless sign-in alongside password login. Request a link with `POST /auth/magic-link/request` and an `email`. Users follow the emailed link and confirm sign-in; opening the page alone does not consume the link. API clients redeem it with `POST /auth/magic-link/verify` and a `token`. Links expire after 15 minutes by default (`PARBAKED_MAGIC_LINK_EXPIRY_MINUTES`); only the latest link is usable, and only once. Email uses the configured transport (console in local dev without Resend).
+- Add `parbaked doctor` CLI command (with `--json`) and matching `doctor` MCP tool to check SQLite integrity, model-vs-DB schema drift, disk headroom, secrets, pending migrations, email config, and Fly readiness (#1026).
+- Send custom messages through the app's configured email backend with
+  `from parbaked import send_email`, including an optional HTML body.
+- Add `server.json` lockstep consistency check across release lines in `tests/test_release_consistency.py` verifying `packages[0].identifier`, `registryType`, and `runtimeArguments` against the prior stable tag (#461).
+- Add `.github/workflows/cut-release.yml` (`workflow_dispatch`) to validate version lockstep, run tests, and create/push annotated `vX.Y.Z` release tags from `main` (#375).
+- Publish the JSON admin API in OpenAPI and document its response envelopes in AGENTS.md (#462).
+- Add `POST /admin/api/logout` to revoke the presented admin Bearer token (#463).
+- Re-export `JobPolicy` from `parbaked` as a public symbol (#476).
+- Document audit-log PII and add `PARBAKED_LOG_REDACT_PII` to hash email
+  addresses and omit IPs from audit events (#536).
+- Limit the durable queue to 1,000 pending jobs by default. Configure
+  `PARBAKED_QUEUE_MAX_PENDING` (0 disables the cap); at capacity, new
+  enqueues raise `QueueFullError` without blocking idempotent lookups (#809).
+- Add `.github/workflows/release.yml` to automatically publish stable `vX.Y.Z` tags to PyPI via OIDC trusted publishing, with `workflow_dispatch` support for publishing a specific stable tag.
+- Add `parbaked eject --standalone` and its MCP equivalent to export a
+  FastAPI entrypoint, dependencies, and Dockerfile that run without
+  installing parbaked (#972).
+
+### Changed
+
+- `GET /admin/api/users` returns users in ID order in pages of 100 by default, capped at 1000, with a `next_cursor` for subsequent pages (#464).
+- Add a canonical "What does it cost to run?" section to `README.md`, align `AGENTS.md`'s deploy section with current Fly.io pricing and Free Plan allowances, and surface a one-line Fly.io cost estimate at the start of `parbaked init` (#493).
+- Refactored the catch-all SPA frontend mount (`SPAStaticFiles`) into a dedicated ASGI middleware (`SPAFallbackMiddleware`) that handles scope-type discrimination (HTTP, WebSocket, lifespan), owns its backend-reserved prefix/exact configuration, and wraps a plain Starlette `StaticFiles` (#797).
+- Formalised kernel middleware stack ownership in `parbaked.runtime._MIDDLEWARE_STACK` with `SecurityHeadersMiddleware`, mandatory vs optional enforcement, and ordering documentation in `docs/middleware-ownership.md` (#837).
+- Contributors now add per-PR changelog fragments, which can be assembled into the release changelog without conflicts between parallel PRs (#960).
+
+### Fixed
+
+- Preserve consumer table schemas and data when MCP `eject` runs after the project's models have already been imported.
+- Use the configured base URL or running dev port in MCP `users_approve` welcome emails.
+- Require a bare email address on HTTP `/auth/signup`, matching the email shape contract in #1011.
+- `parbaked admin reset-password` now creates the secrets file, including a custom `--secrets-file`, with mode `0600`, and tightens an existing one (#1060).
+- `parbaked dev` can restart immediately on a port still in `TIME_WAIT` instead of reporting it as already in use (#1060).
+- Retrying a running job no longer tells operators to cancel it after it finishes; the error now says what to expect (#1060).
+- `DELETE /auth/me` returns HTTP 500 and leaves the account row unchanged
+  if its `on_delete` hook fails (for example, on a foreign-key constraint),
+  instead of reporting success while consumer rows remain (#275).
+- `parbaked.require_admin` now accepts Admin Bearer JWTs (`Authorization: Bearer <jwt>`)
+  in addition to the `parbaked_admin_session` cookie, preserving expiry, per-app
+  issuer, revocation, and non-admin rejection (HTTP 403 for valid user Bearer JWTs)
+  checks while leaving HTML admin cookie and CSRF protections unchanged (#462, #463).
+- Stop the Fly deployment wizard when importing secrets fails, rather than
+  proceeding to deploy without them (#798).
+- Remove process-global `os.chdir()` mutation from `create_app(config_path=...)` by threading `project_root` explicitly through config loading, model/hook autoloading, route discovery, relative SQLite/secrets resolution, and frontend mounting (#801).
+- Isolate auto-discovered route modules in `sys.modules` under a per-app `parbaked_routes_<app_id>.*` namespace so multiple apps with the same `routes/` layout no longer overwrite each other's modules (#802).
+- Run timeout-bearing queue jobs in child processes and stop the process
+  before marking a timed-out attempt failed. Ordinary job exceptions
+  still retry. In-memory SQLite jobs use threads to share the worker's
+  database, as do unimportable jobs on platforms without fork (#804).
+- Keep the app's configured email transport and queue settings available
+  to spawned timed jobs (#804).
+- Roll back SQLite schema changes when a migration fails so a subsequent
+  startup can retry the migration (#810).
+- Wrap all SQLite concurrent-race errors across `apply_migrations` (including `database is locked` contention and duplicate schema-version PK races in `_set_version`, `_users_table_exists`, post-create steps, and forward migrations) as `MigrationStateCorrupt` instead of leaking raw SQLAlchemy exceptions.
+- Preserve the job queue's partial unique idempotency index in the PostgreSQL
+  schema export (#970).
+
+### Tests
+
+- Added regression and ordering tests for `SPAFallbackMiddleware` and `_MIDDLEWARE_STACK` in `tests/test_middleware_ownership.py` (#797, #837).
+- Verify that webhook signature prefixes match the configured HMAC algorithm without breaking bare hex or Stripe signatures (#799).
+- Add Hypothesis (`hypothesis>=6.100`) to `[project.optional-dependencies].dev` and property-based tests in `tests/test_validators_properties.py` covering `validate_host`, `validate_path_arg`, `_validate_app_name`, `decode_jwt`, `tool_add_model` annotation parsing, and `_is_valid_email_shape` (#827).
+
 ## [1.4.1] — 2026-12-25
 
 Stable release of the v1.4.1 hotfix cycle. The alpha entries below

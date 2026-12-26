@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib as _contextlib
 import json as _json
 import sys as _sys
+from uuid import UUID as _UUID
 
 import typer
 from rich.markup import escape as _rich_escape
@@ -37,6 +38,15 @@ from parbaked.cli._email_guard import (
 from parbaked.cli._project import NoDoubleSuggestionGroup, require_in_project
 from parbaked.email.templates import Templates
 from parbaked.hooks import load_consumer_hooks as _load_consumer_hooks
+from parbaked.operations.api_keys import (
+    ApiKeyLimitExceededError,
+    ApiKeyNotFoundError,
+    api_key_view_dict,
+    create_api_key,
+    list_api_keys,
+    revoke_all_user_api_keys,
+    revoke_api_key,
+)
 from parbaked.operations.users import (
     ApproveOutcome,
     InviteLinkNotFoundError,
@@ -561,6 +571,7 @@ def revoke_sessions(
         session = next(sessions)
         user = _find_user(session, email, as_json=as_json)
         revoke_user_sessions(user)
+        revoke_all_user_api_keys(session, user.id, now=user.revoked_at, commit=False)
         session.commit()
     if as_json:
         print(_json.dumps({"ok": True, "email": email.lower()}))
@@ -807,3 +818,205 @@ class _RecordingEmail:
     def send(self, message) -> None:
         self.inner.send(message)  # may raise → safe_send catches; sent stays False
         self.sent = True
+
+
+api_keys_app = typer.Typer(
+    help="Create, list, and revoke per-user API keys.",
+    no_args_is_help=True,
+    context_settings={"help_option_names": ["-h", "--help"]},
+    cls=NoDoubleSuggestionGroup,
+)
+users_app.add_typer(api_keys_app, name="api-keys")
+
+
+@api_keys_app.command("create")
+def api_keys_create(
+    email: str = typer.Argument(..., help="Email of the active user."),
+    name: str = typer.Option(..., "--name", "-n", help="Human-readable label for the key."),
+    scope: list[str] | None = typer.Option(
+        None, "--scope", "-s", help="Grant a scope (repeatable)."
+    ),
+    expires_days: int | None = typer.Option(
+        None, "--expires-days", help="Optional key lifetime in days."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit the created key as JSON."),
+) -> None:
+    """Create a scoped API key for an active user and print it once."""
+    require_in_project("users api-keys create", as_json=as_json)
+    email = _reject_invalid_email_shape(email, as_json=as_json)
+    config = load_config(as_json=as_json)
+    try:
+        with _contextlib.closing(open_session(as_json=as_json)) as sessions:
+            session = next(sessions)
+            user = _find_user(session, email, as_json=as_json)
+            user_email = user.email
+            api_key, raw_key = create_api_key(
+                session,
+                user,
+                name=name,
+                scopes=scope or [],
+                expires_in_days=expires_days,
+                config=config,
+                via="cli",
+            )
+            view = api_key_view_dict(api_key, raw_key=raw_key)
+    except OperationalError as exc:
+        _translate_no_such_table(exc, as_json=as_json)
+    except (ApiKeyLimitExceededError, ValueError) as exc:
+        if as_json:
+            print(_json.dumps({"ok": False, "error": str(exc)}), file=_sys.stderr)
+        else:
+            error(str(exc))
+        raise typer.Exit(1) from exc
+
+    if as_json:
+        print(_json.dumps({"ok": True, "email": user_email, "api_key": view}))
+        return
+    console.print(raw_key, soft_wrap=True, markup=False)
+    info(f"Key ID: {view['id']}")
+    info(f"Scopes: {', '.join(view['scopes']) if view['scopes'] else '(none)'}")
+    if view["expires_at"]:
+        info(f"Expires at: {view['expires_at']}")
+    info("Save this key now; it cannot be shown again.")
+
+
+@api_keys_app.command("list")
+def api_keys_list(
+    email: str = typer.Argument(..., help="Email of the user."),
+    include_revoked: bool = typer.Option(False, "--include-revoked", help="Include revoked keys."),
+    as_json: bool = typer.Option(False, "--json", help="Emit the key list as JSON."),
+) -> None:
+    """List API keys belonging to a user."""
+    require_in_project("users api-keys list", as_json=as_json)
+    email = _reject_invalid_email_shape(email, as_json=as_json)
+    try:
+        with _contextlib.closing(open_session(as_json=as_json)) as sessions:
+            session = next(sessions)
+            user = _find_user(session, email, as_json=as_json)
+            user_email = user.email
+            rows = list_api_keys(session, user.id, include_revoked=include_revoked)
+            keys = [api_key_view_dict(row) for row in rows]
+    except OperationalError as exc:
+        _translate_no_such_table(exc, as_json=as_json)
+
+    if as_json:
+        print(_json.dumps({"ok": True, "email": user_email, "keys": keys, "count": len(keys)}))
+        return
+    if not keys:
+        info(f"No API keys for {user_email}.")
+        return
+    table = Table(title=f"API keys for {_rich_escape(user_email)}")
+    table.add_column("ID")
+    table.add_column("Name")
+    table.add_column("Prefix")
+    table.add_column("Scopes")
+    table.add_column("Active")
+    table.add_column("Expires")
+    for item in keys:
+        table.add_row(
+            item["id"],
+            _rich_escape(item["name"]),
+            item["key_prefix"],
+            ", ".join(item["scopes"]) or "-",
+            "yes" if item["active"] else "no",
+            item["expires_at"] or "never",
+        )
+    console.print(table)
+
+
+@api_keys_app.command("revoke")
+def api_keys_revoke(
+    email: str = typer.Argument(..., help="Email of the user."),
+    key_id: str | None = typer.Argument(None, help="UUID of the API key to revoke."),
+    revoke_all: bool = typer.Option(
+        False, "--all", help="Revoke all active API keys for this user."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit the revocation result as JSON."),
+) -> None:
+    """Revoke one API key by ID, or all active keys for a user with --all."""
+    require_in_project("users api-keys revoke", as_json=as_json)
+    email = _reject_invalid_email_shape(email, as_json=as_json)
+    if revoke_all and key_id is not None:
+        msg = "Pass either a key ID or --all, not both."
+        if as_json:
+            print(_json.dumps({"ok": False, "error": msg}), file=_sys.stderr)
+        else:
+            error(msg)
+        raise typer.Exit(1)
+    if not revoke_all and key_id is None:
+        msg = "Specify a key ID to revoke, or pass --all."
+        if as_json:
+            print(_json.dumps({"ok": False, "error": msg}), file=_sys.stderr)
+        else:
+            error(msg)
+        raise typer.Exit(1)
+
+    parsed_id: _UUID | None = None
+    if key_id is not None:
+        try:
+            parsed_id = _UUID(key_id.strip())
+        except ValueError as exc:
+            msg = f"Invalid API key ID: {key_id!r}"
+            if as_json:
+                print(_json.dumps({"ok": False, "error": msg}), file=_sys.stderr)
+            else:
+                error(msg)
+            raise typer.Exit(1) from exc
+
+    config = load_config(as_json=as_json)
+    try:
+        with _contextlib.closing(open_session(as_json=as_json)) as sessions:
+            session = next(sessions)
+            user = _find_user(session, email, as_json=as_json)
+            user_email = user.email
+            if revoke_all:
+                revoked_count = revoke_all_user_api_keys(session, user.id)
+                if as_json:
+                    print(
+                        _json.dumps(
+                            {
+                                "ok": True,
+                                "email": user_email,
+                                "revoked_count": revoked_count,
+                            }
+                        )
+                    )
+                else:
+                    info(f"Revoked {revoked_count} API key(s) for {user_email}.")
+                return
+            assert parsed_id is not None
+            api_key, changed = revoke_api_key(
+                session,
+                key_id=parsed_id,
+                user_id=user.id,
+                config=config,
+                via="cli",
+            )
+            view = api_key_view_dict(api_key)
+    except OperationalError as exc:
+        _translate_no_such_table(exc, as_json=as_json)
+    except ApiKeyNotFoundError as exc:
+        if as_json:
+            print(_json.dumps({"ok": False, "error": str(exc)}), file=_sys.stderr)
+        else:
+            error(str(exc))
+        raise typer.Exit(1) from exc
+
+    if as_json:
+        print(
+            _json.dumps(
+                {
+                    "ok": True,
+                    "email": user_email,
+                    "id": view["id"],
+                    "revoked": True,
+                    "already_revoked": not changed,
+                    "revoked_at": view["revoked_at"],
+                }
+            )
+        )
+        return
+    if not changed:
+        info(f"API key {view['id']} is already revoked.")
+    else:
+        info(f"Revoked API key {view['id']} ({view['key_prefix']}) for {user_email}.")
