@@ -799,16 +799,38 @@ def create_app() -> FastAPI:
         table: str,
         row_id: str,
         filename: str,
-        user: User = Depends(current_user),
+        request: Request,
+        session: _Session,
+        credential: _Credential,
+        expires: str | None = None,
+        sig: str | None = None,
     ) -> Response:
         import mimetypes
 
         from fastapi.responses import FileResponse
 
+        rel = f"{table}/{row_id}/{filename}"
+        user: User | None = None
+        if expires is not None or sig is not None:
+            if (
+                not expires
+                or not sig
+                or not verify_upload_signature(
+                    rel,
+                    expires=expires,
+                    sig=sig,
+                    secret=request.app.state.jwt_secret,
+                )
+            ):
+                raise HTTPException(403, "Invalid or expired upload signature")
+        else:
+            user = current_user(request, credential, session)
+
         sa_table = SQLModel.metadata.tables.get(table)
         if sa_table is None:
-            raise HTTPException(403, "Forbidden")
-        if "user_id" in sa_table.c:
+            if user is not None:
+                raise HTTPException(403, "Forbidden")
+        else:
             pk_cols = list(sa_table.primary_key.columns)
             if len(pk_cols) != 1:
                 raise HTTPException(403, "Forbidden")
@@ -828,14 +850,16 @@ def create_app() -> FastAPI:
                     lookup_id = UUID(row_id)
                 except ValueError:
                     raise HTTPException(404, "Upload not found") from None
-            with Session(app.state.engine) as session:
-                owner = session.execute(
-                    select(sa_table.c.user_id).where(pk_col == lookup_id)
-                ).scalar_one_or_none()
-            if owner is None:
+            row = session.execute(select(sa_table).where(pk_col == lookup_id)).first()
+            if row is None:
                 raise HTTPException(404, "Upload not found")
-            if str(owner) != str(user.id):
-                raise HTTPException(403, "Forbidden")
+            if user is not None and "user_id" in sa_table.c:
+                owner = row._mapping["user_id"]
+                if owner is None or str(owner) != str(user.id):
+                    raise HTTPException(403, "Forbidden")
+            values = {str(v) for v in row._mapping.values() if v is not None}
+            if rel not in values:
+                raise HTTPException(404, "Upload not found")
 
         root = resolve_uploads_root()
         target = (root / table / row_id / filename).resolve()

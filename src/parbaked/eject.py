@@ -1853,7 +1853,13 @@ def eject(
     )
     if standalone_metadata is not None:
         project_toml, dependencies = standalone_metadata
-        write_standalone(output_dir, project_toml, dependencies, consumer_code_files)
+        write_standalone(
+            output_dir,
+            project_toml,
+            dependencies,
+            consumer_code_files,
+            project_root=project_root,
+        )
 
     # Manifest pointing at the public Data Format Guarantees doc.
     # ``live_dialect`` lets the manifest tell the operator which of the

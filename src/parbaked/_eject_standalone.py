@@ -158,20 +158,36 @@ def _port_helpers(source_file: Path) -> None:
 
 
 def write_standalone(
-    output_dir: Path, project_toml: str, dependencies: list[str], copied: list[str]
+    output_dir: Path,
+    project_toml: str,
+    dependencies: list[str],
+    copied: list[str],
+    *,
+    project_root: Path | None = None,
 ) -> None:
     """Write the standalone artifacts and port supported consumer imports."""
     try:
-        _write_standalone_files(output_dir, project_toml, dependencies, copied)
+        _write_standalone_files(
+            output_dir, project_toml, dependencies, copied, project_root=project_root
+        )
     except OSError as exc:
         raise EjectError(f"Cannot write standalone export: {exc}") from exc
 
 
 def _write_standalone_files(
-    output_dir: Path, project_toml: str, dependencies: list[str], copied: list[str]
+    output_dir: Path,
+    project_toml: str,
+    dependencies: list[str],
+    copied: list[str],
+    *,
+    project_root: Path | None = None,
 ) -> None:
     main_source = Path(__file__).with_name("_eject_runtime.py").read_text(encoding="utf-8")
-    pb_toml = output_dir / "parbaked.toml"
+    pb_toml = (
+        (project_root / "parbaked.toml")
+        if project_root is not None
+        else (output_dir / "parbaked.toml")
+    )
     if pb_toml.is_file() and not pb_toml.is_symlink():
         try:
             pb_data = tomllib.loads(pb_toml.read_text(encoding="utf-8"))
