@@ -39,7 +39,7 @@ from parbaked import __version__
 # *** WHEN YOU PUBLISH A NEW PyPI RELEASE, BUMP THIS CONSTANT. ***
 # It is intentionally NOT ``__version__`` — keep them decoupled until the
 # tag-only flow ends.
-_SCAFFOLD_PARBAKED_PIN = "1.4.1a5"
+_SCAFFOLD_PARBAKED_PIN = "1.5.0"
 
 
 def _starter_templates_dir() -> Path:
@@ -121,11 +121,7 @@ def _parbaked_install_spec() -> str:
                 # can't drift. Fall back to the requested branch / tag if
                 # the installer didn't record a commit (older pip), and
                 # finally to ``main`` if even that's missing.
-                ref = (
-                    vcs.get("commit_id")
-                    or vcs.get("requested_revision")
-                    or "main"
-                )
+                ref = vcs.get("commit_id") or vcs.get("requested_revision") or "main"
                 return f"parbaked[mcp] @ git+{url}@{ref}"
 
     return f"parbaked[mcp]=={_SCAFFOLD_PARBAKED_PIN}"
