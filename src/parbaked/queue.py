@@ -1097,10 +1097,6 @@ class _JobInterruptedError(Exception):
     """Leave an interrupted job for startup recovery."""
 
 
-class _JobNotStartedError(_JobInterruptedError):
-    """Shutdown prevented the job from launching."""
-
-
 def _run_job_process(
     fn: Callable[..., Any],
     kwargs: dict[str, Any],
@@ -2039,9 +2035,8 @@ class JobWorker:
 
         ``timeout`` bounds the join so a worker stuck inside a
         consumer's function body can't hang FastAPI's shutdown
-        forever. An interrupted child that's already launched leaves
-        its row for startup recovery. An inline or fallback thread
-        cannot be killed.
+        forever. An interrupted child leaves its row for startup
+        recovery. An inline or fallback thread cannot be killed.
 
         Safe to call repeatedly: if the thread already exited the
         second call is a no-op.
@@ -2418,14 +2413,6 @@ class JobWorker:
             )
         return result.rowcount == 1
 
-    def _release_claim(self, job_id: int) -> None:
-        with self.engine.begin() as conn:
-            conn.execute(
-                update(JobRecord)
-                .where(JobRecord.id == job_id, JobRecord.status == "running")
-                .values(status="pending", started_at=None)
-            )
-
     def _execute(self, job_id: int) -> None:
         """Run the registered function for ``job_id`` and record the outcome.
 
@@ -2517,12 +2504,7 @@ class JobWorker:
             if policy.timeout is not None:
                 self._run_with_timeout(fn, kwargs, policy.timeout, function_ref, recurring_key)
             else:
-                if self._stop_event.is_set():
-                    raise _JobNotStartedError
                 fn(**kwargs)
-        except _JobNotStartedError:
-            self._release_claim(job_id)
-            return
         except _JobInterruptedError:
             return
         except Exception as exc:  # noqa: BLE001 — consumer code, must not crash worker
@@ -2590,7 +2572,7 @@ class JobWorker:
             try:
                 with self._process_lock:
                     if self._stop_event.is_set():
-                        raise _JobNotStartedError
+                        raise _JobInterruptedError
                     proc.start()
                     self._active_process = proc
                 sender.close()
@@ -2647,10 +2629,7 @@ class JobWorker:
         thread = threading.Thread(
             target=run, name=f"parbaked-job-runner-{function_ref}", daemon=True
         )
-        with self._process_lock:
-            if self._stop_event.is_set():
-                raise _JobNotStartedError
-            thread.start()
+        thread.start()
         thread.join(timeout)
         if thread.is_alive():
             if recurring_key is not None:
