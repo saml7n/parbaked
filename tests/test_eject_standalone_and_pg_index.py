@@ -23,6 +23,7 @@ from sqlalchemy import (
     Integer,
     String,
     Table,
+    UniqueConstraint,
 )
 from sqlmodel import Session, SQLModel, create_engine
 from typer.testing import CliRunner
@@ -393,6 +394,106 @@ def test_re_eject_does_not_replace_an_unrelated_sqlite_payload(project: Path) ->
     with pytest.raises(EjectError, match="refusing to overwrite unrelated file"):
         eject(out, force=True)
     assert payload.read_bytes() == original
+
+
+@pytest.mark.parametrize("standalone", [False, True], ids=["default", "standalone"])
+def test_sqlite_csv_restore_preserves_partly_null_composite_keys(
+    project: Path, standalone: bool
+) -> None:
+    Table(
+        "collection",
+        SQLModel.metadata,
+        Column("owner", String, ForeignKey("users.id"), nullable=False),
+        Column("label", String, nullable=False),
+        UniqueConstraint("owner", "label"),
+    )
+    Table(
+        "entry",
+        SQLModel.metadata,
+        Column("id", Integer, primary_key=True),
+        Column("owner", String),
+        Column("label", String),
+        ForeignKeyConstraint(["owner", "label"], ["collection.owner", "collection.label"]),
+    )
+    eject(project / "bootstrap")
+    uid = uuid4()
+    engine = create_engine(f"sqlite:///{project / 'source.db'}")
+    with Session(engine) as session:
+        session.add(
+            User(id=uid, email="composite@example.com", name="Composite", password_hash="test")
+        )
+        session.commit()
+    engine.dispose()
+    rows = [(1, "not a UUID", None), (2, str(uid), None), (3, uid.hex, "linked")]
+    with closing(sqlite3.connect(project / "source.db")) as source, source:
+        source.execute("PRAGMA foreign_keys = ON")
+        source.execute("INSERT INTO collection VALUES (?, 'linked')", (uid.hex,))
+        source.executemany("INSERT INTO entry VALUES (?, ?, ?)", rows)
+
+    out = eject(project / "export", standalone=standalone)
+    (out / "data/restore.sqlite3").unlink()
+    with (out / "data/collection.csv").open("w", newline="", encoding="utf-8") as stream:
+        csv.writer(stream).writerows([("owner", "label"), (str(uid), "linked")])
+    with (out / "data/entry.csv").open("w", newline="", encoding="utf-8") as stream:
+        csv.writer(stream).writerows(
+            [
+                ("id", "owner", "label"),
+                (1, "not a UUID", r"\N"),
+                (2, str(uid), r"\N"),
+                (3, str(uid), "linked"),
+            ]
+        )
+    database = project / "restored.db"
+    command = [sys.executable, "-I", "restore_sqlite.py", str(database)]
+    proc = subprocess.run(command, cwd=out, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    with closing(sqlite3.connect(database)) as restored:
+        assert restored.execute("SELECT * FROM entry ORDER BY id").fetchall() == rows
+
+    (out / "data/entry.csv").write_text("id,owner,label\n4,not a UUID,linked\n", encoding="utf-8")
+    database.unlink()
+    proc = subprocess.run(command, cwd=out, capture_output=True, text=True)
+    assert proc.returncode == 1
+    assert "foreign key violation in table 'entry'" in proc.stderr
+    assert not database.exists()
+
+
+@pytest.mark.parametrize("standalone", [False, True], ids=["default", "standalone"])
+def test_sqlite_native_restore_preserves_autoincrement(project: Path, standalone: bool) -> None:
+    for table in ("ticket", "empty_ticket"):
+        Table(
+            table,
+            SQLModel.metadata,
+            Column("id", Integer, primary_key=True),
+            sqlite_autoincrement=True,
+        )
+    eject(project / "bootstrap")
+    with closing(sqlite3.connect(project / "source.db")) as source, source:
+        source.execute("CREATE TABLE ignored (id INTEGER PRIMARY KEY AUTOINCREMENT)")
+        source.execute("INSERT INTO ignored VALUES (900)")
+        source.execute("INSERT INTO ticket VALUES (1), (100)")
+        source.execute("DELETE FROM ticket WHERE id = 100")
+        source.execute("INSERT INTO empty_ticket VALUES (200)")
+        source.execute("DELETE FROM empty_ticket")
+
+    out = eject(project / "export", standalone=standalone)
+    with closing(sqlite3.connect(out / "data/restore.sqlite3")) as payload:
+        assert payload.execute(
+            "SELECT name, seq FROM sqlite_sequence ORDER BY name"
+        ).fetchall() == [("empty_ticket", 200), ("ticket", 100)]
+    database = project / "restored.db"
+    proc = subprocess.run(
+        [sys.executable, "-I", "restore_sqlite.py", str(database)],
+        cwd=out,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    with closing(sqlite3.connect(database)) as restored:
+        assert restored.execute("SELECT id FROM ticket").fetchall() == [(1,)]
+        assert restored.execute("SELECT id FROM empty_ticket").fetchall() == []
+        assert restored.execute("INSERT INTO ticket DEFAULT VALUES").lastrowid == 101
+        assert restored.execute("INSERT INTO empty_ticket DEFAULT VALUES").lastrowid == 201
 
 
 def test_postgres_export_omits_unique_job_index_after_sqlite_migration_conflict(project: Path):

@@ -225,6 +225,15 @@ def _write_sqlite_payload(engine, path: Path, table_columns: dict[str, set[str] 
         with closing(sqlite3.connect(temporary)) as payload, engine.connect() as source:
             payload.execute(f"PRAGMA application_id = {SQLITE_PAYLOAD_ID}")
             source.exec_driver_sql("BEGIN")
+            if inspect(source).has_table("sqlite_sequence"):
+                # SQLite creates sqlite_sequence only upon creating an AUTOINCREMENT table.
+                payload.execute("CREATE TABLE sequence_init (id INTEGER PRIMARY KEY AUTOINCREMENT)")
+                payload.execute("DROP TABLE sequence_init")
+                with source.exec_driver_sql("SELECT name, seq FROM main.sqlite_sequence") as rows:
+                    payload.executemany(
+                        "INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)",
+                        ((name, seq) for name, seq in rows if name in table_columns),
+                    )
             for table, exported in table_columns.items():
                 # Generated columns are recomputed by the live DDL during restore.
                 columns = [
