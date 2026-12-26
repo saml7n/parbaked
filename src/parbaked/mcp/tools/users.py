@@ -603,7 +603,13 @@ def tool_users_issue_reset(email: str, *, include_url: bool = False) -> dict[str
     if user is None:
         return {"ok": False, "error": f"no user with email {email!r}"}
 
-    reset_token = create_password_reset_token(user.id, user.password_hash, config, email=user.email)
+    reset_token = create_password_reset_token(
+        user.id,
+        user.password_hash,
+        config,
+        email=user.email,
+        email_changed_at=user.email_changed_at,
+    )
     # Resolve via the shared helper so the URL auto-targets a sibling
     # ``parbaked dev --port N`` via ``.parbaked/dev_port`` (#333) — same
     # behaviour as the CLI's ``users issue-reset``.

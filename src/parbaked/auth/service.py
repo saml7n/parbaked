@@ -32,7 +32,6 @@ import bcrypt
 import jwt
 from sqlalchemy import DateTime, String, case, cast, literal, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import Session, select
 
 from parbaked._time import as_utc
@@ -1108,9 +1107,11 @@ def complete_password_reset(
         )
         return ResetOutcome.invalid_token, None
 
+    user_id, expected_hash = user.id, user.password_hash
+    expected_email, expected_change = user.email, user.email_changed_at
     try:
         verify_password_reset_token(
-            token, user.password_hash, config, email=user.email, revoked_at=user.revoked_at
+            token, expected_hash, config, email=expected_email, email_changed_at=expected_change
         )
     except InvalidPasswordResetToken as exc:
         log_event(
@@ -1157,12 +1158,36 @@ def complete_password_reset(
         )
         return ResetOutcome.pwned_password, user
 
-    user.password_hash = hash_password(password)
-    user.magic_link_nonce = ""
-    user.failed_login_attempts = 0
-    user.locked_until = None
-    flag_modified(user, "failed_login_attempts")
-    flag_modified(user, "locked_until")
+    rotated = session.exec(
+        update(User)
+        .where(
+            User.id == user_id,
+            User.password_hash == expected_hash,
+            User.email == expected_email,
+            User.email_changed_at.is_not_distinct_from(expected_change),
+        )
+        .values(
+            password_hash=hash_password(password),
+            magic_link_nonce="",
+            failed_login_attempts=0,
+            locked_until=None,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if rotated.rowcount != 1:
+        session.rollback()
+        log_event(
+            "password_reset.fail",
+            redact_pii=config.log_redact_pii,
+            user_id=str(user_id),
+            email=expected_email,
+            ip=ip,
+            success=False,
+            extra={"reason": "invalid_token"},
+        )
+        return ResetOutcome.invalid_token, None
+
+    session.refresh(user)
     # Forgot-password is the canonical "I think my account is compromised"
     # signal. Revoke every existing session at the same time we rotate
     # the password (#37) so the attacker holding a stolen JWT is kicked.
@@ -1513,7 +1538,7 @@ def complete_email_change(
 
     - The user's ``email`` is replaced with the new address.
     - ``revoked_at`` is set to ``now()`` to invalidate outstanding sessions.
-    - Reset links bound to the old address no longer work.
+    - ``email_changed_at`` advances so prior password-reset links cannot be reused.
     - A courtesy notice is sent to BOTH the OLD and the NEW email so
       either inbox-owner notices an unauthorised change and can ping
       their admin (#906 — widened from old-only).
@@ -1638,7 +1663,12 @@ def complete_email_change(
     # Kick every outstanding JWT — the user just proved control of a new
     # inbox; anything that authenticated under the old address should
     # have to re-login.
-    user.revoked_at = datetime.now(UTC)
+    now = datetime.now(UTC)
+    user.revoked_at = now
+    previous_change = user.email_changed_at
+    user.email_changed_at = (
+        max(now, as_utc(previous_change) + timedelta(microseconds=1)) if previous_change else now
+    )
     from parbaked.operations.api_keys import revoke_all_user_api_keys
 
     session.add(user)

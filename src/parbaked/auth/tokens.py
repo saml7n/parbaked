@@ -489,12 +489,13 @@ def create_password_reset_token(
     config: ParbakedConfig,
     *,
     email: str | None = None,
+    email_changed_at: datetime | None = None,
 ) -> str:
     """Mint a one-shot reset link for the user.
 
     Binding the token to ``_hash_fingerprint(password_hash)`` means the link
     can only be used while the password hasn't changed. An email
-    fingerprint binds the link to the address it was issued for.
+    fingerprint and change marker bind the link to the address and its generation.
     """
     secret = config.effective_approval_secret()
     if not secret:
@@ -502,9 +503,13 @@ def create_password_reset_token(
             "Cannot sign password-reset token: set PARBAKED_APPROVAL_TOKEN_SECRET "
             "(or PARBAKED_JWT_SECRET as a fallback)."
         )
-    claims = {"sub": str(user_id), "fp": _hash_fingerprint(password_hash, secret)}
+    claims: dict[str, str | None] = {
+        "sub": str(user_id),
+        "fp": _hash_fingerprint(password_hash, secret),
+    }
     if email is not None:
         claims["efp"] = _reset_email_fingerprint(email, secret)
+        claims["eca"] = as_utc(email_changed_at).isoformat() if email_changed_at else None
     return mint(
         claims,
         secret=secret,
@@ -520,7 +525,7 @@ def verify_password_reset_token(
     config: ParbakedConfig,
     *,
     email: str | None = None,
-    revoked_at: datetime | None = None,
+    email_changed_at: datetime | None = None,
 ) -> UUID:
     """Validate a reset link against the user's current account state.
 
@@ -541,10 +546,14 @@ def verify_password_reset_token(
             or not hmac.compare_digest(fingerprint, _reset_email_fingerprint(email, secret))
         ):
             raise InvalidPasswordResetToken("Password reset email changed.")
-    elif revoked_at is not None:
+    if "eca" in payload:
+        current = as_utc(email_changed_at).isoformat() if email_changed_at else None
+        if payload["eca"] != current:
+            raise InvalidPasswordResetToken("Password reset link revoked.")
+    elif email_changed_at is not None:
         # Legacy links have only a whole-second issuance time, so reject ties.
         issued_at = payload.get("iat")
-        if type(issued_at) is not int or issued_at <= as_utc(revoked_at).timestamp():
+        if type(issued_at) is not int or issued_at <= as_utc(email_changed_at).timestamp():
             raise InvalidPasswordResetToken("Password reset link revoked.")
     try:
         return UUID(payload["sub"])

@@ -364,7 +364,13 @@ def request_password_reset(
         )
         return True
 
-    reset_token = create_password_reset_token(user.id, user.password_hash, config, email=user.email)
+    reset_token = create_password_reset_token(
+        user.id,
+        user.password_hash,
+        config,
+        email=user.email,
+        email_changed_at=user.email_changed_at,
+    )
     reset_url = f"{config.app_url.rstrip('/')}{reset_url_prefix}/reset/{reset_token}"
     safe_send(email_transport, templates.password_reset(user, reset_url, config))
     log_event(

@@ -347,6 +347,29 @@ def test_smtp_accepts_comma_in_quoted_sender_local_part(smtp: MagicMock) -> None
     assert sent.args[0]["From"].addresses[0].addr_spec == sender
 
 
+def test_email_test_explicit_sender_overrides_invalid_dotenv_sender(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "testapp"\n')
+    (tmp_path / ".env").write_text(
+        'PARBAKED_RESEND_KEY=re_from_dotenv\nPARBAKED_MAIL_FROM="Spoof <sender@example.com>"\n'
+    )
+    post_json = MagicMock(return_value=b'{"id":"abc"}')
+    monkeypatch.setattr("parbaked.cli.email.post_json", post_json)
+    args = ["email", "test", "you@example.com"]
+    runner = CliRunner()
+    rejected = runner.invoke(cli_app, args)
+    assert rejected.exit_code == 1, rejected.output
+    assert "PARBAKED_MAIL_FROM" in rejected.output
+    post_json.assert_not_called()
+
+    accepted = runner.invoke(cli_app, [*args, "--from", "valid@example.com"])
+    assert accepted.exit_code == 0, accepted.output
+    post_json.assert_called_once()
+    assert post_json.call_args.args[1]["from"] == "valid@example.com"
+
+
 @pytest.mark.parametrize("domain", ["straße.example.com", "xn--strae-oqa.example.com"])
 def test_signup_sends_to_idna2008_domain(tmp_path: Path, smtp: MagicMock, domain: str) -> None:
     app = FastAPI()

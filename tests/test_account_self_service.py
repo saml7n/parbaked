@@ -30,6 +30,7 @@ from sqlmodel import Session, text
 
 from parbaked import ParbakedConfig, runtime, session_scope
 from parbaked.app import Parbaked
+from parbaked.auth import service as auth_service
 from parbaked.auth.models import User
 from parbaked.auth.passwords import verify_password
 from parbaked.auth.service import revoke_user_sessions
@@ -506,9 +507,68 @@ def test_verified_email_change_revokes_outstanding_password_reset(setup) -> None
     assert new_reset_url != old_reset_url
     assert client.get(new_reset_url).status_code == 200
 
+    login = client.post("/auth/login", json={"email": new_email, "password": password})
+    assert login.status_code == 200
+    change = client.post(
+        "/auth/me/email",
+        json={"new_email": old_email},
+        headers={"Authorization": f"Bearer {login.json()['access_token']}"},
+    )
+    assert change.status_code == 202
+    assert client.get(_verify_email_change_url(buf)).status_code == 200
+    assert client.get(old_reset_url).status_code == 400
+    assert client.get(legacy_reset_url).status_code == 400
+    assert (
+        client.post(
+            old_reset_url,
+            data={"password": "replacementpassword", "confirm": "replacementpassword"},
+        ).status_code
+        == 400
+    )
+
 
 @pytest.mark.usefixtures("hermetic_parbaked_env")
-def test_session_revocation_does_not_invalidate_password_reset(setup) -> None:
+def test_password_reset_rechecks_email_change_before_write(setup, monkeypatch) -> None:
+    client, buf, pb, _ = setup
+    old_email, new_email = "alice@example.com", "alice.new@example.com"
+    password = "originalpassword"
+    user_id, jwt = _sign_up_and_get_token(client, buf, pb, old_email, password)
+    assert client.post("/auth/forgot-password", json={"email": old_email}).status_code == 202
+    reset_url = _password_reset_url(buf)
+    assert client.get(reset_url).status_code == 200
+    assert (
+        client.post(
+            "/auth/me/email",
+            json={"new_email": new_email},
+            headers={"Authorization": f"Bearer {jwt}"},
+        ).status_code
+        == 202
+    )
+    verify_url = _verify_email_change_url(buf)
+    hash_password = auth_service.hash_password
+
+    def verify_email_change_then_hash(replacement: str) -> str:
+        assert client.get(verify_url).status_code == 200
+        return hash_password(replacement)
+
+    monkeypatch.setattr(auth_service, "hash_password", verify_email_change_then_hash)
+    assert (
+        client.post(
+            reset_url,
+            data={"password": "replacementpassword", "confirm": "replacementpassword"},
+        ).status_code
+        == 400
+    )
+    with Session(pb.engine) as session:
+        user = session.get(User, uuid.UUID(user_id))
+        assert user is not None
+        assert user.email == new_email
+        assert verify_password(password, user.password_hash)
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+@pytest.mark.parametrize("legacy", [False, True], ids=["email-bound", "legacy"])
+def test_session_revocation_does_not_invalidate_password_reset(setup, legacy: bool) -> None:
     client, buf, pb, _ = setup
     email = "alice@example.com"
     user_id, jwt = _sign_up_and_get_token(client, buf, pb, email, "originalpassword")
@@ -518,6 +578,10 @@ def test_session_revocation_does_not_invalidate_password_reset(setup) -> None:
     with Session(pb.engine) as session:
         user = session.get(User, uuid.UUID(user_id))
         assert user is not None
+        if legacy:
+            reset_url = (
+                f"/auth/reset/{create_password_reset_token(user.id, user.password_hash, pb.config)}"
+            )
         revoke_user_sessions(user)
         session.commit()
 
