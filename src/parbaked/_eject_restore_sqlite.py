@@ -54,6 +54,7 @@ class _CsvUuidColumns:
     ) -> None:
         self.connection = connection
         self.staging = staging
+        staging.execute("PRAGMA foreign_keys = OFF")
         staging.execute("PRAGMA ignore_check_constraints = ON")
         self.archive = archive
         self.table_names = {_sqlite_name(table): table for table in tables}
@@ -65,6 +66,7 @@ class _CsvUuidColumns:
             self.declared.setdefault(table, set()).update(names)
         self.loaded: dict[str, list[str]] = {}
         self.queries: dict[tuple[str, tuple[str, ...]], str] = {}
+        self.index_number = 0
         primary_keys = {
             _sqlite_name(table): [
                 _sqlite_name(column)
@@ -128,6 +130,13 @@ class _CsvUuidColumns:
         if target not in self.queries:
             table = _identifier(fk.parent)
             columns = ", ".join(map(_identifier, header))
+            key_columns = ", ".join(map(_identifier, fk.parent_columns))
+            while True:
+                self.index_number += 1
+                index = f"_parbaked_csv_fk_{self.index_number}"
+                if index not in self.table_names:
+                    break
+            self.staging.execute(f"CREATE INDEX {_identifier(index)} ON {table} ({key_columns})")
             # A bound parameter has no affinity, so only the parent column's
             # affinity and collation apply, just as in a SQLite FK comparison.
             where = " AND ".join(f"{_identifier(col)} = ?" for col in fk.parent_columns)

@@ -26,7 +26,7 @@ from pathlib import Path
 from uuid import UUID
 
 from pydantic import ValidationError as _PydValidationError
-from sqlalchemy import CheckConstraint, Table, Uuid, inspect, text
+from sqlalchemy import CheckConstraint, Table, Uuid, func, inspect, text
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy import column as sa_column
 from sqlalchemy.dialects import postgresql, sqlite
@@ -667,8 +667,58 @@ def _dump_table_csv(engine, model, csv_path: Path) -> int:
     return len(rows)
 
 
-def _dump_consumer_table_csv(engine, table, csv_path: Path, uuid_columns: set[str]) -> int:
-    """Write every row of consumer ``table`` to ``csv_path``. Returns row count.
+def _compact_uuid_columns(conn, table, rows) -> list[str]:
+    uuid_samples: dict[str, UUID] = {}
+    other_values: set[str] = set()
+    for row in rows:
+        for name, value in row.items():
+            if isinstance(value, UUID):
+                uuid_samples.setdefault(name, value)
+            elif value is not None:
+                other_values.add(name)
+    candidates = [
+        column
+        for column in table.columns
+        if isinstance(column.type, Uuid)
+        or (column.name in uuid_samples and column.name not in other_values)
+    ]
+    if not candidates:
+        return []
+    if conn.dialect.name == "sqlite":
+        compact = [
+            func.min(
+                column.is_(None)
+                | (
+                    (func.typeof(column) == "text")
+                    & (func.length(column) == 32)
+                    & ~func.lower(column).op("GLOB")("*[^0-9a-f]*")
+                )
+            )
+            for column in candidates
+        ]
+        formats = conn.execute(select(*compact)).one()
+        return [column.name for column, valid in zip(candidates, formats, strict=True) if valid]
+
+    dialect = sqlite.dialect()
+    names = []
+    for column in candidates:
+        processor = column.type.dialect_impl(dialect).bind_processor(dialect)
+        if processor is None:
+            continue
+        sample = uuid_samples.get(column.name, UUID(int=0))
+        try:
+            value = processor(
+                str(sample) if isinstance(column.type, Uuid) and not column.type.as_uuid else sample
+            )
+        except (AttributeError, TypeError, ValueError, NotImplementedError):
+            continue
+        if isinstance(value, str) and value.lower() == sample.hex:
+            names.append(column.name)
+    return names
+
+
+def _dump_consumer_table_csv(engine, table, csv_path: Path) -> tuple[int, list[str]]:
+    """Write consumer rows to CSV. Return row count and compact UUID column names.
 
     Mirrors :func:`_dump_table_csv` but operates on a raw SQLAlchemy
     ``Table`` (no ORM model class to ``select()`` against). Same
@@ -684,20 +734,13 @@ def _dump_consumer_table_csv(engine, table, csv_path: Path, uuid_columns: set[st
     with engine.connect() as conn:
         result = conn.execute(table.select())
         rows = result.mappings().all()
-    uuid_values: set[str] = set()
-    other_values: set[str] = set()
+        uuid_columns = _compact_uuid_columns(conn, table, rows)
     with csv_path.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.writer(fh, quoting=csv.QUOTE_NONNUMERIC)
         writer.writerow(column_names)
         for row in rows:
-            for name in column_names:
-                if isinstance(row[name], UUID):
-                    uuid_values.add(name)
-                elif row[name] is not None:
-                    other_values.add(name)
             writer.writerow([_serialize_cell(row[name]) for name in column_names])
-    uuid_columns.update(uuid_values - other_values)
-    return len(rows)
+    return len(rows), uuid_columns
 
 
 # Canonical NULL marker for the eject CSV format (#811).
@@ -1824,8 +1867,7 @@ def eject(
     uuid_columns = {}
     for table in consumer_tables:
         csv_path = output_dir / "data" / f"{table.name}.csv"
-        names = {column.name for column in table.columns if isinstance(column.type, Uuid)}
-        row_counts[table.name] = _dump_consumer_table_csv(engine, table, csv_path, names)
+        row_counts[table.name], names = _dump_consumer_table_csv(engine, table, csv_path)
         if names:
             uuid_columns[table.name] = sorted(names)
         consumer_table_names.append(table.name)

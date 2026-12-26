@@ -21,6 +21,7 @@ from sqlalchemy import (
     Enum,
     ForeignKey,
     ForeignKeyConstraint,
+    Index,
     Integer,
     String,
     Table,
@@ -584,13 +585,13 @@ def test_sqlite_csv_restore_matches_uuid_chains_like_sqlite(
     project: Path, standalone: bool, matching: str
 ) -> None:
     collation = matching == "collation"
-    Table(
+    collection = Table(
         "collection",
         SQLModel.metadata,
         Column("owner", Text(collation="NOCASE" if collation else None), ForeignKey("users.id")),
         Column("label", Integer, nullable=False),
-        UniqueConstraint("owner", "label"),
     )
+    Index("ix_collection_key", collection.c.owner, collection.c.label, unique=True)
     Table(
         "replies",
         SQLModel.metadata,
@@ -620,13 +621,41 @@ def test_sqlite_csv_restore_matches_uuid_chains_like_sqlite(
         with (out / f"data/{table}.csv").open("w", newline="", encoding="utf-8") as stream:
             csv.writer(stream).writerows([("owner", "label"), values])
     database = project / "restored.db"
+    run_with_foreign_keys_enabled = """
+import runpy
+import sqlite3
+
+connect = sqlite3.connect
+
+class StagingConnection(sqlite3.Connection):
+    def execute(self, sql, parameters=()):
+        if sql.startswith("SELECT") and 'FROM "collection"' in sql:
+            plan = super().execute("EXPLAIN QUERY PLAN " + sql, parameters).fetchall()
+            assert any(
+                "SEARCH" in step[3] and "_parbaked_csv_fk_" in step[3] for step in plan
+            ), plan
+            print("Indexed staging lookup")
+        return super().execute(sql, parameters)
+
+def connect_with_fk_check(database, **kwargs):
+    if database == ":memory:":
+        kwargs["factory"] = StagingConnection
+    connection = connect(database, **kwargs)
+    connection.execute("PRAGMA foreign_keys = ON")
+    assert connection.execute("PRAGMA foreign_keys").fetchone() == (1,)
+    return connection
+
+sqlite3.connect = connect_with_fk_check
+runpy.run_path("restore_sqlite.py", run_name="__main__")
+"""
     proc = subprocess.run(
-        [sys.executable, "-I", "restore_sqlite.py", str(database)],
+        [sys.executable, "-I", "-c", run_with_foreign_keys_enabled, str(database)],
         cwd=out,
         capture_output=True,
         text=True,
     )
     assert proc.returncode == 0, proc.stderr
+    assert "Indexed staging lookup" in proc.stdout
     with closing(sqlite3.connect(database)) as restored:
         assert restored.execute("SELECT owner FROM collection").fetchall() == [(uid.hex,)]
         assert restored.execute("SELECT * FROM replies").fetchall() == [(uid.hex, child_key[1])]
@@ -634,7 +663,10 @@ def test_sqlite_csv_restore_matches_uuid_chains_like_sqlite(
 
 
 @pytest.mark.parametrize("standalone", [False, True], ids=["default", "standalone"])
-def test_sqlite_csv_restore_recognizes_uuid_type_override(project: Path, standalone: bool) -> None:
+@pytest.mark.parametrize("storage", ["compact", "hyphenated"])
+def test_sqlite_csv_restore_recognizes_uuid_type_override(
+    project: Path, standalone: bool, storage: str
+) -> None:
     class TextUuid(TypeDecorator):
         impl = Text
         cache_ok = True
@@ -642,11 +674,13 @@ def test_sqlite_csv_restore_recognizes_uuid_type_override(project: Path, standal
         def process_result_value(self, value, dialect):
             return None if value is None else UUID(value)
 
+    width = 32 if storage == "compact" else 36
     Table(
         "notes",
         SQLModel.metadata,
         Column("Maße", TextUuid, primary_key=True),
         Column("Masse", Text),
+        CheckConstraint(f'length("Maße") = {width}', name="uuid_storage_length"),
     )
     Table(
         "replies",
@@ -655,10 +689,11 @@ def test_sqlite_csv_restore_recognizes_uuid_type_override(project: Path, standal
     )
     eject(project / "bootstrap")
     uid = uuid4()
+    stored = uid.hex if storage == "compact" else str(uid)
     with closing(sqlite3.connect(project / "source.db")) as source, source:
         source.execute("PRAGMA foreign_keys = ON")
-        source.execute("INSERT INTO notes VALUES (?, ?)", (uid.hex, str(uid)))
-        source.execute("INSERT INTO replies VALUES (?)", (uid.hex,))
+        source.execute("INSERT INTO notes VALUES (?, ?)", (stored, str(uid)))
+        source.execute("INSERT INTO replies VALUES (?)", (stored,))
 
     out = eject(project / "export", standalone=standalone)
     (out / "data/restore.sqlite3").unlink()
@@ -673,8 +708,8 @@ def test_sqlite_csv_restore_recognizes_uuid_type_override(project: Path, standal
     )
     assert proc.returncode == 0, proc.stderr
     with closing(sqlite3.connect(database)) as restored:
-        assert restored.execute("SELECT * FROM notes").fetchall() == [(uid.hex, str(uid))]
-        assert restored.execute("SELECT * FROM replies").fetchall() == [(uid.hex,)]
+        assert restored.execute("SELECT * FROM notes").fetchall() == [(stored, str(uid))]
+        assert restored.execute("SELECT * FROM replies").fetchall() == [(stored,)]
         assert restored.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
