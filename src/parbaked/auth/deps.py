@@ -192,11 +192,14 @@ def make_current_user(
         x_api_key: str | None = Depends(_api_key_header),
         session: Session = Depends(get_session),
     ) -> User:
+        resolved_x_api_key = (
+            x_api_key if isinstance(x_api_key, str) else request.headers.get("x-api-key")
+        )
         return resolve_authenticated_user(
             creds=creds,
             session=session,
             config=config,
-            x_api_key=x_api_key,
+            x_api_key=resolved_x_api_key,
             has_auth_header="authorization" in request.headers,
             required_scopes=normalized_scopes,
             allow_api_key=True,

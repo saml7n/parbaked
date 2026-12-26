@@ -247,12 +247,15 @@ def require_scopes(*scopes: str) -> Callable[..., User]:
         from parbaked.runtime import _pb_from_request
 
         pb = _pb_from_request(request)
+        resolved_x_api_key = (
+            x_api_key if isinstance(x_api_key, str) else request.headers.get("x-api-key")
+        )
         with Session(pb.engine) as session:
             return resolve_authenticated_user(
                 creds=creds,
                 session=session,
                 config=pb.config,
-                x_api_key=x_api_key,
+                x_api_key=resolved_x_api_key,
                 has_auth_header="authorization" in request.headers,
                 required_scopes=normalized,
                 allow_api_key=True,

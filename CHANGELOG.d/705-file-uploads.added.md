@@ -1,0 +1,1 @@
+- Add local-disk, eject-friendly file uploads (`parbaked.uploads`), `[uploads]` config in `parbaked.toml`, `GET /uploads/{table}/{row_id}/{filename}` with auth gating and optional signed URLs, MCP `file` field + multipart POST generation, and `uploads/` export in `parbaked eject` (#705).
