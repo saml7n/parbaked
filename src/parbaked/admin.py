@@ -24,13 +24,16 @@ path, there is no shadow password.
 from __future__ import annotations
 
 import logging
+import math
+import os
 import random as _random
 import secrets as _secrets
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from html import escape
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 from uuid import UUID
 
 from fastapi import APIRouter, Cookie, Depends, Form, HTTPException, Query, Request, status
@@ -438,10 +441,29 @@ _JOBS_DASHBOARD_HTML = (
   nav.admin-nav {{ margin-bottom: 1rem; font-size: 0.875rem; }}
   nav.admin-nav a {{ margin-right: 1rem; color: #2563eb; text-decoration: none; }}
   nav.admin-nav a.active {{ color: #111; font-weight: 600; text-decoration: underline; }}
-  .filters {{ display: flex; gap: 0.5rem; flex-wrap: wrap; margin-bottom: 1rem; }}
+  .filters {{ display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center;
+              margin-bottom: 1rem; }}
   .chip {{ font-size: 0.8rem; padding: 0.2rem 0.65rem; border-radius: 999px;
           background: #f3f4f6; color: #374151; text-decoration: none; border: 1px solid #e5e7eb; }}
   .chip.active {{ background: #111; color: #fff; border-color: #111; }}
+  .health-strip {{ display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem;
+                   padding: 0.55rem 0.85rem; margin-bottom: 1rem; border-radius: 6px;
+                   background: #f9fafb; border: 1px solid #e5e7eb;
+                   font-size: 0.84rem; color: #374151; }}
+  .health-strip a {{ color: #111; text-decoration: none; font-weight: 500; }}
+  .health-strip a:hover {{ color: #2563eb; text-decoration: underline; }}
+  .health-strip .sep {{ color: #9ca3af; }}
+  .heartbeat {{ display: inline-flex; align-items: center; gap: 0.35rem; font-weight: 500;
+                padding: 0.15rem 0.55rem; border-radius: 999px; font-size: 0.8rem; }}
+  .heartbeat-ok {{ background: #dcfce7; color: #166534; }}
+  .heartbeat-warn {{ background: #fef3c7; color: #92400e; }}
+  .heartbeat-stale {{ background: #fee2e2; color: #991b1b; }}
+  .heartbeat-none {{ background: #e5e7eb; color: #374151; }}
+  .heartbeat-meta {{ color: #6b7280; font-size: 0.75rem; font-weight: 400; }}
+  .fn-filter {{ display: inline-flex; align-items: center; gap: 0.35rem; margin-left: auto; }}
+  .fn-filter select {{ font-size: 0.8rem; padding: 0.2rem 0.45rem; border: 1px solid #d1d5db;
+                       border-radius: 4px; background: #fff; color: #111; }}
+  .fn-filter button {{ font-size: 0.8rem; padding: 0.2rem 0.6rem; }}
   table {{ width: 100%; border-collapse: collapse; font-size: 0.875rem; }}
   th, td {{ text-align: left; padding: 0.45rem 0.6rem; border-bottom: 1px solid #eee;
             vertical-align: top; }}
@@ -483,8 +505,10 @@ _JOBS_DASHBOARD_HTML = (
     <a href="{jobs_href}">All Jobs</a>
     <a href="{jobs_href}?type=recurring">Recurring</a>
   </nav>
+  {health_strip_html}
   <div class="filters">
     {filter_chips}
+    {function_filter_html}
   </div>
   {table_html}
   <div class="pager">
@@ -595,6 +619,185 @@ _JOBS_DASHBOARD_FILTERS: tuple[str, ...] = (
 _JOBS_DASHBOARD_PAGE_SIZE = 50
 
 
+def _format_relative_age(seconds: float) -> str:
+    """Format a non-negative duration in seconds as a compact human age (e.g. ``2s``, ``4m``)."""
+    whole = max(0, int(seconds))
+    if whole < 60:
+        return f"{whole}s"
+    if whole < 3600:
+        return f"{whole // 60}m"
+    if whole < 86400:
+        return f"{whole // 3600}h"
+    return f"{whole // 86400}d"
+
+
+def _jobs_url(
+    base_href: str,
+    *,
+    status_filter: str = "all",
+    function_filter: str = "",
+    since_filter: str = "",
+    page: int | None = None,
+) -> str:
+    params: dict[str, str] = {}
+    if page is not None:
+        params["page"] = str(page)
+    if status_filter and status_filter != "all":
+        params["status"] = status_filter
+    if function_filter:
+        params["function"] = function_filter
+    if since_filter:
+        params["since"] = since_filter
+    return f"{base_href}?{urlencode(params)}" if params else base_href
+
+
+def _render_heartbeat_badge(session: Session, now: datetime, *, running_count: int = 0) -> str:
+    from parbaked.queue import get_worker_heartbeat, has_live_executing_worker
+
+    hb = get_worker_heartbeat(session)
+    if hb is None:
+        return '<span class="heartbeat heartbeat-none">● Worker: no heartbeat yet</span>'
+
+    age_seconds = max(0.0, (now - hb["worker_last_polled_at"]).total_seconds())
+    age_label = _format_relative_age(age_seconds)
+    bind = session.get_bind()
+    engine_url = str(bind.url) if bind is not None and hasattr(bind, "url") else ""
+    if age_seconds < 30:
+        cls = "heartbeat heartbeat-ok"
+        label = f"● Worker: last polled {age_label} ago"
+    elif (
+        running_count > 0
+        and hb["worker_pid"] == os.getpid()
+        and has_live_executing_worker(engine_url)
+    ):
+        cls = "heartbeat heartbeat-ok"
+        label = f"● Worker: running job (last polled {age_label} ago)"
+    elif age_seconds < 300:
+        cls = "heartbeat heartbeat-warn"
+        label = f"● Worker: last polled {age_label} ago"
+    else:
+        cls = "heartbeat heartbeat-stale"
+        label = f"● Worker: stale (last polled {age_label} ago)"
+
+    meta_parts: list[str] = []
+    if hb["poll_interval_seconds"] is not None and math.isfinite(hb["poll_interval_seconds"]):
+        interval = hb["poll_interval_seconds"]
+        interval_str = f"{int(interval)}s" if interval == int(interval) else f"{interval:g}s"
+        meta_parts.append(f"poll: {interval_str}")
+    if hb["worker_pid"] is not None:
+        meta_parts.append(f"pid: {hb['worker_pid']}")
+    tooltip = " · ".join(meta_parts)
+    title_attr = f' title="{escape(tooltip, quote=True)}"' if tooltip else ""
+    meta_html = f' <span class="heartbeat-meta">({escape(tooltip)})</span>' if tooltip else ""
+    return f'<span class="{cls}"{title_attr}>{escape(label)}{meta_html}</span>'
+
+
+def _render_health_strip(
+    session: Session,
+    *,
+    base_href: str,
+    now: datetime,
+) -> str:
+    since_24h = (now - timedelta(hours=24)).isoformat()
+    row = session.execute(
+        text(
+            "SELECT "
+            "COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count, "
+            "COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0) AS running_count, "
+            "COALESCE(SUM(CASE WHEN status = 'done' "
+            "AND julianday(COALESCE(completed_at, enqueued_at)) >= julianday(:since_24h) "
+            "THEN 1 ELSE 0 END), 0) AS done_today, "
+            "COALESCE(SUM(CASE WHEN status = 'failed' "
+            "AND julianday(COALESCE(completed_at, enqueued_at)) >= julianday(:since_24h) "
+            "THEN 1 ELSE 0 END), 0) AS failed_today, "
+            "MIN(CASE WHEN status = 'pending' "
+            "THEN datetime(enqueued_at) ELSE NULL END) AS oldest_pending_at "
+            "FROM _parbaked_jobs"
+        ),
+        {"since_24h": since_24h},
+    ).one()
+
+    pending_count = int(row[0] or 0)
+    running_count = int(row[1] or 0)
+    done_today = int(row[2] or 0)
+    failed_today = int(row[3] or 0)
+    oldest_pending_raw = row[4]
+
+    pending_href = _jobs_url(base_href, status_filter="pending")
+    running_href = _jobs_url(base_href, status_filter="running")
+    done_href = _jobs_url(base_href, status_filter="done", since_filter="24h")
+    failed_href = _jobs_url(base_href, status_filter="failed", since_filter="24h")
+
+    parts = [
+        f'<a href="{escape(pending_href, quote=True)}">{pending_count} pending</a>',
+        f'<a href="{escape(running_href, quote=True)}">{running_count} running</a>',
+        f'<a href="{escape(done_href, quote=True)}">{done_today} done today</a>',
+        f'<a href="{escape(failed_href, quote=True)}">{failed_today} failed today</a>',
+    ]
+
+    if pending_count > 0 and oldest_pending_raw:
+        oldest_dt: datetime | None = None
+        if isinstance(oldest_pending_raw, datetime):
+            oldest_dt = as_utc(oldest_pending_raw)
+        elif isinstance(oldest_pending_raw, str):
+            try:
+                oldest_dt = as_utc(datetime.fromisoformat(oldest_pending_raw))
+            except ValueError:
+                oldest_dt = None
+        if oldest_dt is not None:
+            age_label = _format_relative_age((now - oldest_dt).total_seconds())
+            parts.append(f"<span>oldest pending: {escape(age_label)} ago</span>")
+
+    sep = ' <span class="sep">·</span> '
+    heartbeat_html = _render_heartbeat_badge(session, now, running_count=running_count)
+    return f'<div class="health-strip">{heartbeat_html}{sep}{sep.join(parts)}</div>'
+
+
+def _render_function_filter(
+    session: Session,
+    *,
+    base_href: str,
+    status_filter: str,
+    function_filter: str,
+    since_filter: str,
+) -> str:
+    fn_rows = session.execute(
+        text(
+            "SELECT DISTINCT function_ref FROM _parbaked_jobs "
+            "WHERE function_ref IS NOT NULL AND function_ref != '' "
+            "ORDER BY function_ref ASC"
+        )
+    ).all()
+    fn_names = [str(r[0]) for r in fn_rows]
+    if function_filter and function_filter not in fn_names:
+        fn_names.append(function_filter)
+        fn_names.sort()
+
+    hidden_inputs = []
+    if status_filter != "all":
+        hidden_inputs.append(
+            f'<input type="hidden" name="status" value="{escape(status_filter, quote=True)}">'
+        )
+    if since_filter:
+        hidden_inputs.append(
+            f'<input type="hidden" name="since" value="{escape(since_filter, quote=True)}">'
+        )
+
+    options = ['<option value="">All functions</option>']
+    for fn_name in fn_names:
+        selected = " selected" if fn_name == function_filter else ""
+        escaped_fn = escape(fn_name, quote=True)
+        options.append(f'<option value="{escaped_fn}"{selected}>{escape(fn_name)}</option>')
+
+    return (
+        f'<form method="get" action="{escape(base_href, quote=True)}" class="fn-filter">'
+        f"{''.join(hidden_inputs)}"
+        f'<select name="function" aria-label="Filter by function">{"".join(options)}</select>'
+        f'<button type="submit">Filter</button>'
+        f"</form>"
+    )
+
+
 def _render_jobs_dashboard(
     session: Session,
     *,
@@ -604,6 +807,8 @@ def _render_jobs_dashboard(
     prefix: str,
     csrf: str,
     nonce: str,
+    function_filter: str = "",
+    since_filter: str = "",
 ) -> HTMLResponse:
     """Render the ``/auth/admin/jobs`` page.
 
@@ -640,26 +845,40 @@ def _render_jobs_dashboard(
         # Silently coerce — see docstring. An invalid filter shows the
         # "all" view rather than a 4xx.
         status_filter = "all"
+    function_filter = (function_filter or "").strip()
+    since_filter = "24h" if since_filter == "24h" else ""
     page = max(1, int(page))
+    now = datetime.now(UTC)
+    base_href = f"{prefix}/jobs"
 
     # COUNT(*) over the (possibly-filtered) set drives the pager. Two
     # queries — count + page slice — is cheap on SQLite at the scale
     # parbaked targets.
-    base_query = select(JobRecord)
-    if status_filter != "all":
-        base_query = base_query.where(JobRecord.status == status_filter)
-
     from sqlalchemy import func
 
+    base_query = select(JobRecord)
     all_jobs_count = select(func.count()).select_from(JobRecord)
     count_query = all_jobs_count
     if status_filter != "all":
+        base_query = base_query.where(JobRecord.status == status_filter)
         count_query = count_query.where(JobRecord.status == status_filter)
+    if function_filter:
+        base_query = base_query.where(JobRecord.function_ref == function_filter)
+        count_query = count_query.where(JobRecord.function_ref == function_filter)
+    if since_filter == "24h":
+        cutoff_iso = (now - timedelta(hours=24)).isoformat()
+        since_expr = func.julianday(
+            func.coalesce(JobRecord.completed_at, JobRecord.enqueued_at)
+        ) >= func.julianday(cutoff_iso)
+        base_query = base_query.where(since_expr)
+        count_query = count_query.where(since_expr)
     total = session.exec(count_query).one()
     if isinstance(total, tuple):  # SQLAlchemy 2.x quirks vs SQLModel
         total = total[0]
     total = int(total)
 
+    total_pages = max(1, (total + _JOBS_DASHBOARD_PAGE_SIZE - 1) // _JOBS_DASHBOARD_PAGE_SIZE)
+    page = min(page, total_pages)
     offset = (page - 1) * _JOBS_DASHBOARD_PAGE_SIZE
     # #896 — off-band ``_parbaked_jobs`` row corruption (raw-sqlite
     # tampering) makes the row-materialisation here raise
@@ -686,7 +905,9 @@ def _render_jobs_dashboard(
             users_href=escape(prefix, quote=True),
             jobs_href=escape(f"{prefix}/jobs", quote=True),
             backups_href=escape(f"{prefix}/backups", quote=True),
+            health_strip_html="",
             filter_chips="",
+            function_filter_html="",
             table_html=(
                 '<p class="empty">_parbaked_jobs row failed to '
                 "deserialise — likely off-band row corruption "
@@ -699,13 +920,37 @@ def _render_jobs_dashboard(
         )
         return HTMLResponse(body, status_code=500)
 
+    # ---- health strip & function filter -----------------------------
+    health_strip_html = _render_health_strip(session, base_href=base_href, now=now)
+    function_filter_html = _render_function_filter(
+        session,
+        base_href=base_href,
+        status_filter=status_filter,
+        function_filter=function_filter,
+        since_filter=since_filter,
+    )
+
     # ---- chips ------------------------------------------------------
     chip_links = []
-    base_href = f"{prefix}/jobs"
     for name in _JOBS_DASHBOARD_FILTERS:
         cls = "chip active" if name == status_filter else "chip"
-        href = base_href if name == "all" else f"{base_href}?status={name}"
+        href = _jobs_url(
+            base_href,
+            status_filter=name,
+            function_filter=function_filter,
+            since_filter=since_filter,
+        )
         chip_links.append(f'<a class="{cls}" href="{escape(href, quote=True)}">{escape(name)}</a>')
+    if since_filter == "24h":
+        clear_since_href = _jobs_url(
+            base_href,
+            status_filter=status_filter,
+            function_filter=function_filter,
+        )
+        chip_links.append(
+            f'<a class="chip active" href="{escape(clear_since_href, quote=True)}">'
+            "last 24h &times;</a>"
+        )
     filter_chips_html = "\n    ".join(chip_links)
 
     # ---- table ------------------------------------------------------
@@ -715,6 +960,8 @@ def _render_jobs_dashboard(
         if (
             not _REGISTRY
             and total == 0
+            and not function_filter
+            and not since_filter
             and (status_filter == "all" or session.exec(all_jobs_count).one() == 0)
         ):
             table_html = _JOBS_ONBOARDING_HTML
@@ -737,17 +984,28 @@ def _render_jobs_dashboard(
     last_page = max(1, (total + _JOBS_DASHBOARD_PAGE_SIZE - 1) // _JOBS_DASHBOARD_PAGE_SIZE)
     prev_disabled = page <= 1
     next_disabled = page >= last_page
-    qs_suffix = "" if status_filter == "all" else f"&status={status_filter}"
 
     if prev_disabled:
         prev_html = '<span class="stale">‹ prev</span>'
     else:
-        prev_href = f"{base_href}?page={page - 1}{qs_suffix}"
+        prev_href = _jobs_url(
+            base_href,
+            status_filter=status_filter,
+            function_filter=function_filter,
+            since_filter=since_filter,
+            page=page - 1,
+        )
         prev_html = f'<a href="{escape(prev_href, quote=True)}">‹ prev</a>'
     if next_disabled:
         next_html = '<span class="stale">next ›</span>'
     else:
-        next_href = f"{base_href}?page={page + 1}{qs_suffix}"
+        next_href = _jobs_url(
+            base_href,
+            status_filter=status_filter,
+            function_filter=function_filter,
+            since_filter=since_filter,
+            page=page + 1,
+        )
         next_html = f'<a href="{escape(next_href, quote=True)}">next ›</a>'
     page_label = escape(f"page {page} of {last_page}")
     pager_html = f"{prev_html}<span>{page_label}</span>{next_html}"
@@ -755,6 +1013,10 @@ def _render_jobs_dashboard(
     summary = f"{total} job(s)"
     if status_filter != "all":
         summary += f" · filter: {status_filter}"
+    if function_filter:
+        summary += f" · function: {function_filter}"
+    if since_filter:
+        summary += f" · since: {since_filter}"
 
     body = _JOBS_DASHBOARD_HTML.format(
         app_name=escape(config.app_name),
@@ -762,7 +1024,9 @@ def _render_jobs_dashboard(
         users_href=escape(prefix, quote=True),
         jobs_href=escape(f"{prefix}/jobs", quote=True),
         backups_href=escape(f"{prefix}/backups", quote=True),
+        health_strip_html=health_strip_html,
         filter_chips=filter_chips_html,
+        function_filter_html=function_filter_html,
         table_html=table_html,
         pager_html=pager_html,
         actions_script=actions_script,
@@ -805,7 +1069,9 @@ def _render_recurring_dashboard(session: Session, config, prefix: str, csrf: str
             users_href=escape(prefix, quote=True),
             jobs_href=base_href,
             backups_href=escape(f"{prefix}/backups", quote=True),
+            health_strip_html="",
             filter_chips="",
+            function_filter_html="",
             table_html=table,
             pager_html="",
             actions_script="",
@@ -1466,6 +1732,8 @@ def build_admin_router(
         # makes the alias explicit (FastAPI defaults to the parameter
         # name otherwise).
         status_filter: str = Query("all", alias="status"),
+        function_filter: str = Query("", alias="function"),
+        since_filter: str = Query("", alias="since"),
         page: int = Query(1, ge=1),
         job_type: str = Query("all", alias="type"),
     ) -> HTMLResponse:
@@ -1482,6 +1750,8 @@ def build_admin_router(
                 prefix=prefix,
                 csrf=response_csrf,
                 nonce=getattr(request.state, "csp_nonce", ""),
+                function_filter=function_filter,
+                since_filter=since_filter,
             )
         if not csrf:
             _set_csrf_cookie(response, response_csrf)

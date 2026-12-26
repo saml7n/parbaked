@@ -52,7 +52,7 @@ from parbaked.cli.deploy_gen import generate as generate_deploy_files
 from parbaked.config import ParbakedConfig
 from parbaked.exceptions import EjectError
 from parbaked.migrations._009_jobs_idem_unique import _ACTIVE_STATUSES
-from parbaked.queue import JobRecord, RecurringJobRecord, _load_job_records
+from parbaked.queue import JobRecord, RecurringJobRecord, WorkerHeartbeat, _load_job_records
 
 logger = logging.getLogger("parbaked.eject")
 
@@ -82,6 +82,7 @@ _PARBAKED_OWNED_TABLES = frozenset(
         "_parbaked_api_keys",
         "_parbaked_jobs",  # post-#308 part 1 / #445 — durable job queue
         "_parbaked_jobs_recurring",
+        "_parbaked_worker_heartbeat",  # post-#701 — worker liveness heartbeat
     }
 )
 
@@ -118,6 +119,7 @@ _EXPORTED_TABLES = [
     SchemaVersion,
     JobRecord,
     RecurringJobRecord,
+    WorkerHeartbeat,
     AdminRevocation,
     AdminSigninNonce,
     InviteLink,
@@ -654,9 +656,9 @@ def _dump_table_csv(engine, model, csv_path: Path) -> int:
         try:
             if model is JobRecord:
                 rows = _load_job_records(session, select(JobRecord))
-            elif model is RecurringJobRecord and not inspect(session.connection()).has_table(
-                model.__tablename__
-            ):
+            elif model in {RecurringJobRecord, WorkerHeartbeat} and not inspect(
+                session.connection()
+            ).has_table(model.__tablename__):
                 rows = []
             else:
                 rows = session.exec(select(model)).all()
