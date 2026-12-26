@@ -685,20 +685,19 @@ def _render_health_strip(
     session: Session,
     *,
     base_href: str,
-    function_filter: str,
     now: datetime,
 ) -> str:
-    since_24h = (now - timedelta(hours=24)).isoformat()
+    since_24h = (now - timedelta(hours=24)).replace(tzinfo=None).isoformat(sep=" ")
     row = session.execute(
         text(
             "SELECT "
             "COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count, "
             "COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0) AS running_count, "
             "COALESCE(SUM(CASE WHEN status = 'done' "
-            "AND COALESCE(completed_at, enqueued_at) >= :since_24h "
+            "AND REPLACE(COALESCE(completed_at, enqueued_at), 'T', ' ') >= :since_24h "
             "THEN 1 ELSE 0 END), 0) AS done_today, "
             "COALESCE(SUM(CASE WHEN status = 'failed' "
-            "AND COALESCE(completed_at, enqueued_at) >= :since_24h "
+            "AND REPLACE(COALESCE(completed_at, enqueued_at), 'T', ' ') >= :since_24h "
             "THEN 1 ELSE 0 END), 0) AS failed_today, "
             "MIN(CASE WHEN status = 'pending' THEN enqueued_at ELSE NULL END) AS oldest_pending_at "
             "FROM _parbaked_jobs"
@@ -712,14 +711,10 @@ def _render_health_strip(
     failed_today = int(row[3] or 0)
     oldest_pending_raw = row[4]
 
-    pending_href = _jobs_url(base_href, status_filter="pending", function_filter=function_filter)
-    running_href = _jobs_url(base_href, status_filter="running", function_filter=function_filter)
-    done_href = _jobs_url(
-        base_href, status_filter="done", function_filter=function_filter, since_filter="24h"
-    )
-    failed_href = _jobs_url(
-        base_href, status_filter="failed", function_filter=function_filter, since_filter="24h"
-    )
+    pending_href = _jobs_url(base_href, status_filter="pending")
+    running_href = _jobs_url(base_href, status_filter="running")
+    done_href = _jobs_url(base_href, status_filter="done", since_filter="24h")
+    failed_href = _jobs_url(base_href, status_filter="failed", since_filter="24h")
 
     parts = [
         f'<a href="{escape(pending_href, quote=True)}">{pending_count} pending</a>',
@@ -910,9 +905,7 @@ def _render_jobs_dashboard(
         return HTMLResponse(body, status_code=500)
 
     # ---- health strip & function filter -----------------------------
-    health_strip_html = _render_health_strip(
-        session, base_href=base_href, function_filter=function_filter, now=now
-    )
+    health_strip_html = _render_health_strip(session, base_href=base_href, now=now)
     function_filter_html = _render_function_filter(
         session,
         base_href=base_href,
