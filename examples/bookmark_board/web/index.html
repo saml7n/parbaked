@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bookmark Board</title>
+<style>
+  :root { color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif; }
+  body { max-width: 42rem; margin: 2rem auto; padding: 0 1rem; }
+  form { display: grid; gap: .75rem; max-width: 28rem; }
+  [hidden] { display: none; }
+  label { display: grid; gap: .2rem; }
+  button, input { font: inherit; padding: .35rem; }
+  button { cursor: pointer; }
+  li { margin: .75rem 0; overflow-wrap: anywhere; }
+  [aria-pressed="true"] { font-weight: bold; outline: 2px solid; }
+  #message { min-height: 1.5em; }
+</style>
+<main>
+  <h1>Bookmark Board</h1>
+  <p>Save useful links and see what other approved members are sharing.</p>
+  <p><a href="/auth/admin">Admin dashboard</a></p>
+  <form id="auth" method="post">
+    <label>Name (new members only) <input name="name" autocomplete="name"></label>
+    <label>Email <input name="email" type="email" autocomplete="email" required></label>
+    <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+    <div><button value="login">Sign in</button> <button value="signup">Request access</button></div>
+  </form>
+  <p id="message" role="status"></p>
+  <section id="member" hidden>
+    <button id="logout">Sign out</button>
+    <h2>Shared bookmarks</h2>
+    <form id="add" method="post">
+      <label>Title <input name="title" required maxlength="120"></label>
+      <label>Link <input name="url" type="url" required></label>
+      <label>Note <input name="note" maxlength="500"></label>
+      <button>Save bookmark</button>
+    </form>
+    <ul id="items"></ul>
+  </section>
+</main>
+<script type="module" src="/app.js"></script>

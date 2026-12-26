@@ -1,0 +1,5 @@
+[project]
+name = "parbaked-example-bookmark-board"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["parbaked==1.5.0"]

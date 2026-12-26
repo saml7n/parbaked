@@ -1,0 +1,28 @@
+app = "parbaked-bookmark-board"
+primary_region = "lhr"
+
+[env]
+  PARBAKED_ENV = "production"
+  PARBAKED_DATABASE_URL = "sqlite:////data/parbaked.db"
+
+[[mounts]]
+  source = "parbaked_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8000
+  force_https = true
+  auto_start_machines = true
+  auto_stop_machines = "stop"
+  min_machines_running = 0
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    timeout = "5s"
+    path = "/health"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
