@@ -554,8 +554,7 @@ def test_migration_015_and_eject_and_log_redaction(
     with engine.begin() as conn:
         conn.exec_driver_sql("DROP TABLE _parbaked_api_keys")
         conn.exec_driver_sql(
-            f"INSERT OR REPLACE INTO _parbaked_schema_version (id, version) "
-            f"VALUES (1, {LATEST_VERSION() - 1})"
+            "INSERT OR REPLACE INTO _parbaked_schema_version (id, version) VALUES (1, 14)"
         )
     assert not inspect(engine).has_table("_parbaked_api_keys")
     result = apply_migrations(engine)

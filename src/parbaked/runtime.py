@@ -1207,6 +1207,7 @@ _PARBAKED_OWNED_TABLES = frozenset(
         "_parbaked_api_keys",
         "_parbaked_jobs",  # #308 part 1 / #445 — durable job queue
         "_parbaked_jobs_recurring",
+        "_parbaked_worker_heartbeat",  # #701 — worker liveness heartbeat
     }
 )
 

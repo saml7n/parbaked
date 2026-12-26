@@ -84,7 +84,7 @@ def test_jobs_dashboard_heartbeat_states(
 
     resp = client.get("/auth/admin/jobs")
     assert resp.status_code == 200
-    assert expected_class in resp.text
+    assert f'class="heartbeat {expected_class}"' in resp.text
     assert expected_fragment in resp.text
     if age_seconds is not None:
         assert "poll: 2s" in resp.text
