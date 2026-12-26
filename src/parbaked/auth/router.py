@@ -1555,6 +1555,7 @@ def build_auth_router(
                 "description": "Active API key limit reached for this user.",
                 "model": ErrorResponse,
             },
+            status.HTTP_429_TOO_MANY_REQUESTS: _RATE_LIMIT_RESPONSE,
         },
     )
     @_limit(config.ratelimit_login)

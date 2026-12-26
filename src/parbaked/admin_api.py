@@ -743,6 +743,11 @@ def build_admin_api_router(
         "/users/{email}/api-keys",
         status_code=status.HTTP_201_CREATED,
         dependencies=[Depends(require_admin)],
+        responses={
+            status.HTTP_429_TOO_MANY_REQUESTS: {
+                "description": "Rate limit exceeded. See the X-RateLimit-* headers.",
+            },
+        },
     )
     @_limit(config.ratelimit_admin_reset)
     def create_user_api_key_route(
