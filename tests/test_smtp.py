@@ -338,8 +338,8 @@ def test_smtp_preserves_international_local_parts(smtp: MagicMock, address: str)
     assert sent.kwargs["from_addr"] == address
 
 
-def test_smtp_accepts_comma_in_quoted_sender_local_part(smtp: MagicMock) -> None:
-    sender = '"ops,alerts"@example.com'
+@pytest.mark.parametrize("sender", ['"ops,alerts"@example.com', '"ops<alerts>"@example.com'])
+def test_smtp_accepts_punctuation_in_quoted_sender_local_part(smtp: MagicMock, sender: str) -> None:
     config = ParbakedConfig(smtp_host=HOST, mail_from=sender)
     SmtpEmail(config).send(MESSAGE)
     sent = smtp.smtp.return_value.send_message.call_args
@@ -692,6 +692,37 @@ def test_resend_setup_reports_configured_sender(
     else:
         assert f"Using configured sender: {SENDER}" in result.output
         assert "sandbox sender" not in result.output
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_resend_setup_rejects_invalid_retained_sender_before_writing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, as_json: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "Example"\n')
+    env_file = tmp_path / ".env"
+    existing = 'PARBAKED_MAIL_FROM="Spoof <sender@example.com>"\n'
+    env_file.write_text(existing)
+    runner = CliRunner()
+    args = ["email", "setup", "--key", "re_test"]
+    if as_json:
+        args.append("--json")
+
+    rejected = runner.invoke(cli_app, args)
+    assert rejected.exit_code == 1, rejected.output
+    if as_json:
+        payload = json.loads(rejected.stdout)
+        assert payload["ok"] is False
+        message = payload["error"]
+    else:
+        message = rejected.output
+    assert "PARBAKED_MAIL_FROM" in message
+    assert "bare email address" in message
+    assert env_file.read_text() == existing
+
+    accepted = runner.invoke(cli_app, [*args, "--from", SENDER])
+    assert accepted.exit_code == 0, accepted.output
+    assert ParbakedConfig().effective_mail_from() == SENDER
 
 
 def test_smtp_status_on_cli_and_mcp(

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json as _json
 import sys as _sys
-from contextlib import suppress
 from pathlib import Path
 
 import typer
@@ -16,7 +15,6 @@ from parbaked.config import ParbakedConfig
 from parbaked.email._http import HTTPEmailError, post_json
 from parbaked.email.base import EmailMessage
 from parbaked.email.smtp import SMTP_SENDER_REQUIRED
-from parbaked.exceptions import ParbakedConfigError
 from parbaked.operations.email_status import SANDBOX_SENDER
 
 email_app = typer.Typer(
@@ -163,6 +161,15 @@ def setup(
         error(msg)
         raise typer.Exit(1)
 
+    sender = mail_from
+    if not sender:
+        from parbaked.cli._db import _emit_load_error, _format_validation_error
+
+        try:
+            sender = ParbakedConfig(_env_file=env_file).effective_mail_from()
+        except ValidationError as exc:
+            _emit_load_error(_format_validation_error(exc), as_json=as_json)
+
     _write_env(env_file, key, mail_from)
     if as_json:
         # Envelope payload: path + optional sender, never the key.
@@ -181,14 +188,11 @@ def setup(
     success(f"wrote PARBAKED_RESEND_KEY to {env_file.resolve()}")
     if mail_from:
         success(f"wrote PARBAKED_MAIL_FROM={mail_from}")
+    elif sender == SANDBOX_SENDER:
+        info(f"  (using Resend's sandbox sender: {SANDBOX_SENDER})")
+        info("  Set PARBAKED_MAIL_FROM for your own domain later.")
     else:
-        with suppress(ValidationError, ParbakedConfigError):
-            sender = ParbakedConfig(_env_file=env_file).effective_mail_from()
-            if sender == SANDBOX_SENDER:
-                info(f"  (using Resend's sandbox sender: {SANDBOX_SENDER})")
-                info("  Set PARBAKED_MAIL_FROM for your own domain later.")
-            else:
-                console.print(f"  Using configured sender: {sender}", markup=False)
+        console.print(f"  Using configured sender: {sender}", markup=False)
     info("")
     info("To send a test email and confirm it works:")
     info("  parbaked email test you@example.com")

@@ -724,7 +724,7 @@ class ParbakedConfig(BaseSettings):
 
     @staticmethod
     def _validate_mail_sender(value: str) -> str:
-        message = "mail sender must be a bare email address (no display name or angle brackets)"
+        message = "mail sender must be a bare email address (no display name or enclosing brackets)"
         if "\r" in value or "\n" in value:
             raise ParbakedConfigError(message)
         sender = value.strip()
@@ -735,7 +735,7 @@ class ParbakedConfig(BaseSettings):
         if (
             not at
             or not _MAIL_LOCAL.fullmatch(local)
-            or any(c in "<>" or unicodedata.category(c).startswith("C") for c in sender)
+            or any(unicodedata.category(c).startswith("C") for c in sender)
             or (not local.startswith('"') and any(c.isspace() for c in local))
         ):
             raise ParbakedConfigError(message)
