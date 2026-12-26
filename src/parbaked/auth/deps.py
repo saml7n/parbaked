@@ -49,6 +49,7 @@ def resolve_authenticated_user(
     has_auth_header: bool = False,
     required_scopes: tuple[str, ...] = (),
     allow_api_key: bool = True,
+    touch_last_used: bool = True,
 ) -> User:
     """Resolve an active :class:`User` from a Bearer JWT or per-user API key.
 
@@ -108,7 +109,8 @@ def resolve_authenticated_user(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail=f"Insufficient API key scope (missing: {', '.join(missing)})",
                 )
-        touch_api_key_last_used(session, api_key, user=user)
+        if touch_last_used:
+            touch_api_key_last_used(session, api_key, user=user)
         return user
 
     assert jwt_token is not None
@@ -146,6 +148,20 @@ def resolve_authenticated_user(
             status_code=status.HTTP_403_FORBIDDEN, detail=f"Account is {user.status.value}"
         )
     return user
+
+
+def resolve_realtime_user(request: Request, creds: HTTPAuthorizationCredentials | None) -> User:
+    pb = request.app.state.parbaked
+    with Session(pb.engine) as session:
+        user = resolve_authenticated_user(
+            creds=creds,
+            session=session,
+            config=pb.config,
+            x_api_key=request.headers.get("x-api-key"),
+            has_auth_header="authorization" in request.headers,
+            touch_last_used=False,
+        )
+        return user
 
 
 def make_current_user(

@@ -19,6 +19,11 @@ from uuid import UUID, uuid4
 
 import bcrypt
 import jwt
+from _standalone_realtime import RealtimeBroker as RealtimeBroker
+from _standalone_realtime import RealtimeEvent as RealtimeEvent
+from _standalone_realtime import close_realtime, close_realtime_owner
+from _standalone_realtime import publish_event as publish_event
+from _standalone_realtime import sse_response as sse_response
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
 from fastapi import BackgroundTasks as BackgroundTasks
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -395,6 +400,7 @@ def _resolve_user(
     session: _Session,
     *,
     required_scopes: tuple[str, ...] = (),
+    touch_last_used: bool = True,
 ) -> User:
     has_auth_header = "authorization" in request.headers
     api_key_token: str | None = None
@@ -438,7 +444,7 @@ def _resolve_user(
                 raise HTTPException(
                     403, f"Insufficient API key scope (missing: {', '.join(missing)})"
                 )
-        if (
+        if touch_last_used and (
             api_key.last_used_at is None
             or (now - _as_utc(api_key.last_used_at)).total_seconds() >= 60
         ):
@@ -467,6 +473,13 @@ def _resolve_user(
     if user.status != UserStatus.active:
         raise HTTPException(403, "Account not active")
     return user
+
+
+def _resolve_realtime_user(request: Request, credential: _Credential) -> User:
+    with Session(request.app.state.engine) as session:
+        return _resolve_user(
+            request, credential, request.headers.get("x-api-key"), session, touch_last_used=False
+        )
 
 
 def current_user(
@@ -669,6 +682,8 @@ def _mount_accounts(app: FastAPI, hooks: ModuleType | None) -> None:
                 .execution_options(synchronize_session=False)
             )
             session.commit()
+            if status == UserStatus.rejected:
+                close_realtime_owner(app, str(user.id))
             user = _find_user(session, email)
             if user is None:
                 raise HTTPException(404, "User not found")
@@ -872,10 +887,12 @@ def create_app() -> FastAPI:
             app.state.dummy_hash = bcrypt.hashpw(secrets.token_bytes(32), bcrypt.gensalt())
             yield
         finally:
+            close_realtime(app)
             engine.dispose()
 
     app = FastAPI(title=app_name, lifespan=lifespan)
     app.state.engine = engine
+    app.state._parbaked_realtime_user = _resolve_realtime_user
     app.state.issuer = app_name
     app.state.jwt_secret = jwt_secret or secrets.token_urlsafe(32)
     app.state.admin_password = admin_password

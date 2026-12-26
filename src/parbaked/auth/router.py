@@ -82,6 +82,7 @@ from parbaked.operations.users import (
     reject_user,
     request_password_reset,
 )
+from parbaked.realtime import close_realtime_owner
 from parbaked.security_headers import CSP_NONCE_PLACEHOLDER
 
 logger = logging.getLogger("parbaked.auth")
@@ -1150,6 +1151,7 @@ def build_auth_router(
             hooks=hooks,
             via="magic_link",
             ip=client_ip(request, config),
+            on_revoked=lambda: close_realtime_owner(request.app, str(user_id)),
         )
         return _ok_page("Rejected", f"{user.email} has been rejected and notified.")
 
@@ -1293,6 +1295,7 @@ def build_auth_router(
                 ),
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             )
+        close_realtime_owner(request.app, str(user.id))
         return _ok_page(
             "Password updated",
             f"{user.email} can now sign in with the new password.",
@@ -1331,6 +1334,7 @@ def build_auth_router(
         pb_inst = getattr(request.app.state, "parbaked", None)
         project_root = getattr(pb_inst, "project_root", None)
         user_upload_rows = collect_user_upload_rows(user.id, session=session)
+        owner_id = str(user.id)
         try:
             delete_user(
                 user,
@@ -1344,6 +1348,7 @@ def build_auth_router(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Account deletion failed.",
             ) from exc
+        close_realtime_owner(request.app, owner_id)
         for table_name, rid in user_upload_rows:
             delete_row_uploads(
                 table_name,
@@ -1534,6 +1539,7 @@ def build_auth_router(
                 "Request a different new email.",
                 status_code=409,
             )
+        close_realtime_owner(request.app, str(user.id))
         return _ok_page(
             "Email updated",
             f"Your account email is now {user.email}. Sign in again to "

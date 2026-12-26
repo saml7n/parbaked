@@ -34,7 +34,7 @@ from sqlmodel import Session, SQLModel, create_engine
 from parbaked._log_filters import install_access_log_redaction
 from parbaked.admin import build_admin_router
 from parbaked.admin_api import build_admin_api_router
-from parbaked.auth.deps import make_current_user
+from parbaked.auth.deps import make_current_user, resolve_realtime_user
 from parbaked.auth.router import build_auth_router
 from parbaked.auth.validators import install_validation_error_handler
 from parbaked.config import ParbakedConfig
@@ -552,6 +552,7 @@ class Parbaked:
         # via ``parent.mount("/sub", subapp)``, ``request.app`` is
         # ``subapp`` and the lookup returns the correct ``Parbaked``.
         app.state.parbaked = self
+        app.state._parbaked_realtime_user = resolve_realtime_user
         app.state.maintenance = MaintenanceStore(self.engine.url)
 
         if self.config.auto_migrate:

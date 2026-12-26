@@ -351,25 +351,62 @@ If you need the check outside a route (background job, CLI tool), `parbaked.veri
 
 ## Realtime: use Server-Sent Events, not WebSockets
 
-parbaked's auth dependency (`current_user`) reads `Authorization: Bearer <jwt>` from the request headers. That works for any HTTP route — including **Server-Sent Events** (SSE), which is plain HTTP that the server keeps open and streams down. SSE is the supported pattern for "show signups appearing live" style UIs: it inherits `current_user` auth seamlessly and needs no protocol-level workarounds.
+Use Server-Sent Events (SSE) for opt-in, one-way updates. The MCP tool
+`tool_add_route("/api/notes", stream=True, requires_auth=True)` adds
+`GET /api/notes/_stream` to the generated route file and returns its URL
+as `stream_at`. Without `stream=True`, no stream is generated.
 
 ```python
-# routes/live.py
-import asyncio
-from fastapi import APIRouter, Depends
-from sse_starlette.sse import EventSourceResponse
-from parbaked import current_user
+# routes/api/notes.py
+from fastapi import APIRouter, Depends, Request
+from parbaked import current_user, publish_event, sse_response
 
 router = APIRouter()
 
-@router.get("/live")
-async def live(user = Depends(current_user)):
-    async def stream():
-        while True:
-            yield {"event": "ping", "data": user.email}
-            await asyncio.sleep(5)
-    return EventSourceResponse(stream())
+
+@router.get("/_stream")
+async def stream_notes(request: Request, user=Depends(current_user)):
+    return sse_response(request, "/api/notes", owner_id=str(user.id))
+
+
+# Inside an authorized write handler, after the transaction commits:
+# publish_event(request, "/api/notes", "updated", note, owner_id=str(user.id))
 ```
+
+Use the same channel on both sides and the same row-access rule as the
+REST handler. Set `owner_id` on **both** subscription and publication
+for private rows; omitting it on publication broadcasts to every
+subscriber of that channel. Use an event name such as `created`,
+`updated`, or `deleted`, and pass a JSON-serializable row payload (SQLModel
+and Pydantic models also work). Generated placeholder handlers show
+where to publish; generated multipart POST handlers emit `created`
+after committing. Arbitrary database changes are not watched.
+
+Native `EventSource` works for a public stream (generate it without auth)
+or with your own cookie-based authentication. It cannot set a Bearer
+header, so with parbaked's default `current_user` use an SSE client built
+on `fetch` with an `Authorization` header for protected streams. Do not put
+tokens in stream URLs.
+
+```js
+const events = new EventSource("/api/public_notes/_stream");
+for (const type of ["created", "updated", "deleted"]) {
+  events.addEventListener(type, event => {
+    console.log(type, JSON.parse(event.data));
+  });
+}
+// Call events.close() when leaving the page or unmounting the component.
+```
+
+`EventSource` reconnects automatically and supplies `Last-Event-ID` when
+it has received an event. The server replays newer retained events visible
+to that subscriber; without a cursor it streams only new events. Clients
+using `fetch` must resend the opaque cursor unchanged. A cursor from an
+earlier process replays all events still retained by the new broker. Replay and
+live queues are bounded and in memory: a slow client can miss events,
+and a restart clears all history. Re-fetch current state with REST when
+you need to recover from a gap. The broker is per app and process, not
+shared across instances. Standalone eject carries the same SSE helpers.
 
 WebSockets are not supported. The browser's `WebSocket` API can't set arbitrary headers on the upgrade request, so the `Authorization: Bearer <jwt>` pattern `current_user` uses doesn't apply to WS handshakes — and Starlette/FastAPI WebSocket dependencies don't run the same auth code path as HTTP dependencies. Defining a `@router.websocket(...)` route will auto-discover (FastAPI's `APIRouter` accepts it), but `Depends(current_user)` won't work and there's no parbaked-blessed alternative.
 
@@ -886,6 +923,8 @@ This is the **only** thing you should import:
 | `create_app` | `parbaked` | Build the kernel-runtime FastAPI app. Used by `parbaked dev` and by `wsgi.py` files for swapping ASGI servers. |
 | `current_user` | `parbaked` | FastAPI dependency for the authenticated active user. |
 | `get_session` | `parbaked` | FastAPI dependency yielding a SQLModel `Session` against parbaked's DB. Use in consumer routes that read/write tables. |
+| `publish_event`, `sse_response` | `parbaked` | Publish row events and opt an HTTP route into SSE delivery. |
+| `RealtimeBroker`, `RealtimeEvent` | `parbaked` | In-process broker and event record for realtime subscriptions. |
 | `send_email` | `parbaked` | Send custom email through the app's configured transport. |
 | `ParbakedConfig` | `parbaked` | pydantic-settings config object. Reads `parbaked.toml` + `PARBAKED_*` env vars. |
 | `User` | `parbaked` | The SQLModel User class. Use as a type hint on protected routes. |

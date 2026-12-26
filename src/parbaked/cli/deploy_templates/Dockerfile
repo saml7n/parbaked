@@ -86,4 +86,4 @@ EXPOSE 8000
 # ``trust_proxy_headers=False`` applies. The runtime emits a stderr
 # WARN at boot whenever the knob is on.
 ENTRYPOINT ["/usr/local/bin/parbaked-entrypoint"]
-CMD [".venv/bin/uvicorn", "parbaked.runtime:create_app", "--factory", "--no-proxy-headers", "--host", "0.0.0.0", "--port", "8000"]
+CMD [".venv/bin/uvicorn", "parbaked.runtime:create_app", "--factory", "--no-proxy-headers", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "5"]

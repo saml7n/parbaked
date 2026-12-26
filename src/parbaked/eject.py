@@ -1466,12 +1466,14 @@ added secrets to ``pyproject.toml`` or to a route module.
         consumer_code_block = ""
 
     if standalone:
-        dockerfile_description = "installs dependencies and runs ``uvicorn main:app``."
-        runtime_block = """\
+        launch_command = "uvicorn main:app --timeout-graceful-shutdown 5"
+        dockerfile_description = f"installs dependencies and runs ``{launch_command}``."
+        runtime_block = f"""\
 ## Standalone runtime
 
 - ``main.py`` — independent FastAPI entrypoint. Install dependencies
-  with ``pip install -r requirements.txt``, then run ``uvicorn main:app``.
+  with ``pip install -r requirements.txt``, then run ``{launch_command}``.
+- ``_standalone_realtime.py`` — in-process SSE helpers used by the entrypoint.
 - ``requirements.txt`` — runtime and consumer dependencies.
 - ``pyproject.toml`` — de-parbaked project metadata and dependencies.
 - ``Dockerfile`` — installs from ``requirements.txt`` and runs on port 8080.
@@ -1484,7 +1486,7 @@ unique secret for this app. For existing data, restore the schema
 and CSVs before starting the app; startup does not import exported rows.
 For a non-SQLite database, add the driver for your SQLAlchemy URL.
 
-POST JSON ``{"password": "..."}`` to ``/auth/admin/login`` to get an
+POST JSON ``{{"password": "..."}}`` to ``/auth/admin/login`` to get an
 admin Bearer token for ``/admin/api/users`` and approve/reject operations.
 Users sign in again after migration; kernel JWTs and admin cookies are
 not accepted. Signup goes straight to manual approval without email.
