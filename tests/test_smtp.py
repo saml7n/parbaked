@@ -338,6 +338,38 @@ def test_smtp_preserves_international_local_parts(smtp: MagicMock, address: str)
     assert sent.kwargs["from_addr"] == address
 
 
+def test_smtp_accepts_comma_in_quoted_sender_local_part(smtp: MagicMock) -> None:
+    sender = '"ops,alerts"@example.com'
+    config = ParbakedConfig(smtp_host=HOST, mail_from=sender)
+    SmtpEmail(config).send(MESSAGE)
+    sent = smtp.smtp.return_value.send_message.call_args
+    assert sent.kwargs["from_addr"] == sender
+    assert sent.args[0]["From"].addresses[0].addr_spec == sender
+
+
+def test_email_test_explicit_sender_overrides_invalid_dotenv_sender(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "testapp"\n')
+    (tmp_path / ".env").write_text(
+        'PARBAKED_RESEND_KEY=re_from_dotenv\nPARBAKED_MAIL_FROM="Spoof <sender@example.com>"\n'
+    )
+    post_json = MagicMock(return_value=b'{"id":"abc"}')
+    monkeypatch.setattr("parbaked.cli.email.post_json", post_json)
+    args = ["email", "test", "you@example.com"]
+    runner = CliRunner()
+    rejected = runner.invoke(cli_app, args)
+    assert rejected.exit_code == 1, rejected.output
+    assert "PARBAKED_MAIL_FROM" in rejected.output
+    post_json.assert_not_called()
+
+    accepted = runner.invoke(cli_app, [*args, "--from", "valid@example.com"])
+    assert accepted.exit_code == 0, accepted.output
+    post_json.assert_called_once()
+    assert post_json.call_args.args[1]["from"] == "valid@example.com"
+
+
 @pytest.mark.parametrize("domain", ["straße.example.com", "xn--strae-oqa.example.com"])
 def test_signup_sends_to_idna2008_domain(tmp_path: Path, smtp: MagicMock, domain: str) -> None:
     app = FastAPI()
@@ -563,6 +595,81 @@ def test_smtp_requires_sender_for_delivery_and_preflight(
         assert "configured for real delivery" not in result.output
     assert json.loads(structured.stdout)["from"] is None
     assert smtp.mock_calls == []
+
+
+@pytest.mark.parametrize("source", ["PARBAKED_MAIL_FROM", "PARBAKED_FROM_EMAIL", "toml"])
+def test_invalid_sender_is_rejected_by_config_status_and_doctor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PARBAKED_SMTP_HOST", HOST)
+    non_bare_sender = "Display Name <sender@example.com>"
+    project = tmp_path / "parbaked.toml"
+    project.write_text('app_name = "Example"\n', encoding="utf-8")
+    if source == "toml":
+        project.write_text(f'app_name = "Example"\nmail_from = "{non_bare_sender}"\n')
+    else:
+        monkeypatch.setenv(source, non_bare_sender)
+    field = "from_email" if source == "PARBAKED_FROM_EMAIL" else "mail_from"
+
+    with pytest.raises(ValidationError, match="bare email address") as error:
+        ParbakedConfig()
+    assert error.value.errors()[0]["loc"] == (field,)
+
+    for command in (["email", "status"], ["doctor"]):
+        human = CliRunner().invoke(cli_app, command)
+        structured = CliRunner().invoke(cli_app, [*command, "--json"])
+        assert human.exit_code == structured.exit_code == 1
+        assert "bare email address" in human.output
+        payload = json.loads(structured.stdout)
+        assert payload["ok"] is False
+        assert f"PARBAKED_{field.upper()}" in payload["error"]
+        assert "bare email address" in payload["error"]
+
+
+@pytest.mark.parametrize("field", ["mail_from", "from_email"])
+@pytest.mark.parametrize(
+    "sender",
+    [
+        "Display Name <sender@example.com>",
+        "<sender@example.com>",
+        "not-an-email",
+        "sender..name@app.local",
+        "sender @app.local",
+        "sender@-app.local",
+        "sender@[127.0.0.999]",
+        "sender@app.local,other@app.local",
+        "sender@app.local\n",
+    ],
+)
+def test_sender_is_validated_at_header_and_smtp_boundaries(
+    smtp: MagicMock, field: str, sender: str
+) -> None:
+    config = ParbakedConfig(smtp_host=HOST, from_email=SENDER)
+    assert config.effective_mail_from_header() == f"{config.app_name} <{SENDER}>"
+    config = config.model_copy(update={field: sender})
+    with pytest.raises(ParbakedConfigError, match="bare email address"):
+        config.effective_mail_from_header()
+    with pytest.raises(ParbakedConfigError, match="bare email address"):
+        SmtpEmail(config).send(MESSAGE)
+    assert smtp.mock_calls == []
+
+
+@pytest.mark.parametrize(
+    "sender", ["noreply@app.local", "noreply@[127.0.0.1]", "noreply@[IPv6:::1]"]
+)
+def test_private_bare_sender_overrides_invalid_fallback(
+    monkeypatch: pytest.MonkeyPatch, smtp: MagicMock, sender: str
+) -> None:
+    monkeypatch.setenv("PARBAKED_MAIL_FROM", sender)
+    monkeypatch.setenv("PARBAKED_FROM_EMAIL", "Display Name <sender@example.com>")
+    config = ParbakedConfig(smtp_host=HOST)
+    assert config.effective_mail_from_header() == f"{config.app_name} <{sender}>"
+    assert get_email_status(config).sender == sender
+    SmtpEmail(config).send(MESSAGE)
+    sent = smtp.smtp.return_value.send_message.call_args
+    assert sent.kwargs["from_addr"] == sender
+    assert sent.args[0]["From"].addresses[0].addr_spec == sender
 
 
 @pytest.mark.parametrize("source", ["environment", ".env", "custom.env", None])

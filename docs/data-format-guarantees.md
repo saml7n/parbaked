@@ -91,6 +91,7 @@ The `users` table is part of parbaked's public API.
 | `failed_login_attempts` | INTEGER | ⚠ internal | Number of failed password login attempts since the last successful password login or operator unlock. Defaults to 0. |
 | `locked_until` | TEXT (ISO 8601, UTC) | ⚠ internal | Password login is refused until this UTC time. NULL = no deadline set. |
 | `email_change_nonce` | TEXT (urlsafe base64) | ⚠ internal | Per-user nonce that gates email-change verify-link replay (#542). Rotated on every `POST /auth/me/email`; embedded in the minted token's `nonce` claim and checked at `GET /auth/me/email/verify/{token}`. Empty string on rows that have never requested an email change. **Do not** rely on the exact value — treat it as opaque kernel state, same as `_parbaked_admin_signin_nonce.nonce`. Added by migration 0010. |
+| `email_changed_at` | TEXT (ISO 8601, UTC) | ⚠ internal | Password-reset generation, advanced when a new email address is verified, not when sessions are revoked. Migration 0017 leaves existing rows NULL until the next verified change. |
 | `approval_decision_nonce` | TEXT (urlsafe base64) | ⚠ internal | Per-user nonce that gates admin approve/reject magic-link replay (#629). Minted into BOTH the approve and reject token at the same time when the admin-notification email goes out — both share the value by design so the first click rotates the row to empty string and burns its peer. Empty string on rows whose admin notification has not yet been sent, and on rows where a prior decision has already landed. **Do not** rely on the exact value — treat it as opaque kernel state, same as `email_change_nonce` and `_parbaked_admin_signin_nonce.nonce`. Added by migration 0011. |
 | `magic_link_nonce` | TEXT (urlsafe base64) | ⚠ internal | Per-user nonce for opt-in sign-in links (#1025). Rotated on issue and redemption; cleared when an account is rejected, deleted, changes email, or resets its password. Treat it as opaque kernel state. Added by migration 0012. |
 
@@ -107,6 +108,7 @@ For per-user app data, **do not extend this model**. Define a related SQLModel t
 ```python
 from sqlmodel import SQLModel, Field
 from uuid import UUID
+
 
 class Note(SQLModel, table=True):
     id: int | None = Field(default=None, primary_key=True)

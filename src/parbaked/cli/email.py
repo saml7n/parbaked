@@ -245,13 +245,7 @@ def test(
     from parbaked.cli._email_guard import reject_invalid_email_shape
 
     recipient = reject_invalid_email_shape(recipient, as_json=as_json)
-    # #1004: an explicit ``--from`` is caller argv — validate it the
-    # same way (bare address only; see the ``setup`` twin above for
-    # the full reasoning). A CONFIG-sourced ``mail_from`` (the .env
-    # backfill below) is deliberately NOT re-validated here: it's
-    # operator-owned config — ``email setup`` is now the guarded write
-    # path, and a hand-edited bad value surfaces as Resend's rejection
-    # envelope at send time, not a crash.
+    # #1004: validate an explicit ``--from`` before loading config.
     if mail_from:
         mail_from = reject_invalid_email_shape(mail_from, as_json=as_json)
     # #782: pre-flight ``_load_config_or_envelope`` so a bad ``PARBAKED_*``
@@ -268,14 +262,12 @@ def test(
     # other CLI verb (``dev``, ``admin signin``, ``users *``) inherits
     # ``.env`` via ``load_config()``; ``email test`` was the asymmetric
     # site that only honoured explicit ``--key`` / ``PARBAKED_*`` already
-    # in ``os.environ``. ``--key`` / ``--from`` still win over .env when
-    # explicitly passed (env > .env precedence preserved by checking
-    # truthiness before backfilling).
-    config = _load_config_or_envelope(as_json=as_json)
+    # in ``os.environ``. Apply ``--from`` before config validates the sender
+    # so an unused configured address cannot block a valid override.
+    config = _load_config_or_envelope(as_json=as_json, mail_from=mail_from or None)
     if not key:
         key = config.resend_key or None
-    if not mail_from:
-        mail_from = config.effective_mail_from()
+    mail_from = config.effective_mail_from()
     if not key:
         msg = (
             "no API key. Set PARBAKED_RESEND_KEY or pass --key. "

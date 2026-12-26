@@ -37,6 +37,7 @@ from parbaked.migrations._013_lockout_and_pwd_iat import up as _013
 from parbaked.migrations._014_jobs_recurring import up as _014
 from parbaked.migrations._015_api_keys import up as _015
 from parbaked.migrations._016_worker_heartbeat import up as _016
+from parbaked.migrations._017_email_changed_at import up as _017
 from parbaked.migrations._runner import (
     LATEST_VERSION,
     MigrationResult,
@@ -148,6 +149,7 @@ MIGRATIONS = [
     _014,
     _015,
     _016,
+    _017,
 ]
 
 __all__ = [

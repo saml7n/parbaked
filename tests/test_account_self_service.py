@@ -30,8 +30,11 @@ from sqlmodel import Session, text
 
 from parbaked import ParbakedConfig, runtime, session_scope
 from parbaked.app import Parbaked
+from parbaked.auth import service as auth_service
 from parbaked.auth.models import User
 from parbaked.auth.passwords import verify_password
+from parbaked.auth.service import revoke_user_sessions
+from parbaked.auth.tokens import create_password_reset_token
 from parbaked.email import ConsoleEmail
 
 # ---------------------------------------------------------------------------
@@ -141,6 +144,12 @@ def _verify_email_change_url(buf: StringIO) -> str:
     matches = re.findall(r"http://[^/]+/(auth/me/email/verify/[A-Za-z0-9._-]+)", buf.getvalue())
     assert matches, "No email-change verify link found in email log"
     return "/" + matches[-1]
+
+
+def _password_reset_url(buf: StringIO) -> str:
+    matches = re.findall(r"http://[^/]+(/auth/reset/[A-Za-z0-9._-]+)", buf.getvalue())
+    assert matches
+    return matches[-1]
 
 
 # ---------------------------------------------------------------------------
@@ -440,6 +449,151 @@ def test_change_email_full_happy_path(setup) -> None:
         },
     )
     assert r.status_code == 200
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+def test_verified_email_change_revokes_outstanding_password_reset(setup) -> None:
+    client, buf, pb, _ = setup
+    old_email = "alice@example.com"
+    new_email = "alice.new@example.com"
+    password = "originalpassword"
+    user_id, _ = _sign_up_and_get_token(client, buf, pb, old_email, password)
+    with Session(pb.engine) as session:
+        user = session.get(User, uuid.UUID(user_id))
+        assert user is not None
+        legacy_token = create_password_reset_token(user.id, user.password_hash, pb.config)
+    legacy_reset_url = f"/auth/reset/{legacy_token}"
+    assert client.get(legacy_reset_url).status_code == 200
+
+    def request_reset(email: str) -> str:
+        response = client.post("/auth/forgot-password", json={"email": email})
+        assert response.status_code == 202
+        return _password_reset_url(buf)
+
+    old_reset_url = request_reset(old_email)
+    assert client.get(old_reset_url).status_code == 200
+    login = client.post("/auth/login", json={"email": old_email, "password": password})
+    assert login.status_code == 200
+    change = client.post(
+        "/auth/me/email",
+        json={"new_email": new_email},
+        headers={"Authorization": f"Bearer {login.json()['access_token']}"},
+    )
+    assert change.status_code == 202
+    assert client.get(_verify_email_change_url(buf)).status_code == 200
+
+    form = client.get(old_reset_url)
+    assert form.status_code == 400
+    assert new_email not in form.text
+    reset = client.post(
+        old_reset_url,
+        data={"password": "replacementpassword", "confirm": "replacementpassword"},
+    )
+    assert reset.status_code == 400
+    assert client.get(legacy_reset_url).status_code == 400
+    assert (
+        client.post(
+            legacy_reset_url,
+            data={"password": "replacementpassword", "confirm": "replacementpassword"},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post("/auth/login", json={"email": new_email, "password": password}).status_code
+        == 200
+    )
+
+    new_reset_url = request_reset(new_email)
+    assert new_reset_url != old_reset_url
+    assert client.get(new_reset_url).status_code == 200
+
+    login = client.post("/auth/login", json={"email": new_email, "password": password})
+    assert login.status_code == 200
+    change = client.post(
+        "/auth/me/email",
+        json={"new_email": old_email},
+        headers={"Authorization": f"Bearer {login.json()['access_token']}"},
+    )
+    assert change.status_code == 202
+    assert client.get(_verify_email_change_url(buf)).status_code == 200
+    assert client.get(old_reset_url).status_code == 400
+    assert client.get(legacy_reset_url).status_code == 400
+    assert (
+        client.post(
+            old_reset_url,
+            data={"password": "replacementpassword", "confirm": "replacementpassword"},
+        ).status_code
+        == 400
+    )
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+def test_password_reset_rechecks_email_change_before_write(setup, monkeypatch) -> None:
+    client, buf, pb, _ = setup
+    old_email, new_email = "alice@example.com", "alice.new@example.com"
+    password = "originalpassword"
+    user_id, jwt = _sign_up_and_get_token(client, buf, pb, old_email, password)
+    assert client.post("/auth/forgot-password", json={"email": old_email}).status_code == 202
+    reset_url = _password_reset_url(buf)
+    assert client.get(reset_url).status_code == 200
+    assert (
+        client.post(
+            "/auth/me/email",
+            json={"new_email": new_email},
+            headers={"Authorization": f"Bearer {jwt}"},
+        ).status_code
+        == 202
+    )
+    verify_url = _verify_email_change_url(buf)
+    hash_password = auth_service.hash_password
+
+    def verify_email_change_then_hash(replacement: str) -> str:
+        assert client.get(verify_url).status_code == 200
+        return hash_password(replacement)
+
+    monkeypatch.setattr(auth_service, "hash_password", verify_email_change_then_hash)
+    assert (
+        client.post(
+            reset_url,
+            data={"password": "replacementpassword", "confirm": "replacementpassword"},
+        ).status_code
+        == 400
+    )
+    with Session(pb.engine) as session:
+        user = session.get(User, uuid.UUID(user_id))
+        assert user is not None
+        assert user.email == new_email
+        assert verify_password(password, user.password_hash)
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+@pytest.mark.parametrize("legacy", [False, True], ids=["email-bound", "legacy"])
+def test_session_revocation_does_not_invalidate_password_reset(setup, legacy: bool) -> None:
+    client, buf, pb, _ = setup
+    email = "alice@example.com"
+    user_id, jwt = _sign_up_and_get_token(client, buf, pb, email, "originalpassword")
+    assert client.post("/auth/forgot-password", json={"email": email}).status_code == 202
+    reset_url = _password_reset_url(buf)
+
+    with Session(pb.engine) as session:
+        user = session.get(User, uuid.UUID(user_id))
+        assert user is not None
+        if legacy:
+            reset_url = (
+                f"/auth/reset/{create_password_reset_token(user.id, user.password_hash, pb.config)}"
+            )
+        revoke_user_sessions(user)
+        session.commit()
+
+    assert client.get("/auth/me", headers={"Authorization": f"Bearer {jwt}"}).status_code == 401
+    assert client.get(reset_url).status_code == 200
+    assert (
+        client.post(
+            reset_url,
+            data={"password": "replacementpassword", "confirm": "replacementpassword"},
+        ).status_code
+        == 200
+    )
 
 
 def test_change_email_revokes_existing_sessions(setup) -> None:

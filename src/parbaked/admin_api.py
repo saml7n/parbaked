@@ -709,7 +709,13 @@ def build_admin_api_router(
         alongside the default fields.
         """
         user = _find_user_by_email(session, email)
-        token = create_password_reset_token(user.id, user.password_hash, config)
+        token = create_password_reset_token(
+            user.id,
+            user.password_hash,
+            config,
+            email=user.email,
+            email_changed_at=user.email_changed_at,
+        )
         payload: dict = {
             "ok": True,
             "email": user.email,
