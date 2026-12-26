@@ -85,6 +85,12 @@ def test_idempotent_seed_creates_and_preserves_fixtures(project: Path) -> None:
             assert db.execute(
                 "SELECT status, email_verified_at FROM users WHERE email = 'pending@example.test'"
             ).fetchone() == ("pending", None)
+            assert db.execute(
+                "SELECT status, approved_at FROM users ORDER BY status"
+            ).fetchall() == [
+                ("active", verified_at),
+                ("pending", None),
+            ]
             with db:
                 db.execute("UPDATE users SET name = 'Changed' WHERE id = ?", (user_id,))
                 db.execute("UPDATE seednote SET title = 'Edited'")

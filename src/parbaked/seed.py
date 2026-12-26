@@ -44,12 +44,15 @@ def ensure_user(
     user = session.exec(select(User).where(User.email == email)).one_or_none()
     if user is not None:
         return user, False
+    resolved_status = UserStatus(status)
+    now = datetime.now(UTC)
     user = User(
         email=email,
         name=name,
         password_hash=hash_password(password),
-        status=UserStatus(status),
-        email_verified_at=datetime.now(UTC) if verified else None,
+        status=resolved_status,
+        email_verified_at=now if verified else None,
+        approved_at=now if resolved_status == UserStatus.active else None,
     )
     session.add(user)
     session.flush()
