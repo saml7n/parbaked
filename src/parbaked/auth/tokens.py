@@ -40,7 +40,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import secrets as _secrets
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -48,7 +48,6 @@ import jwt
 from sqlalchemy import text
 from sqlmodel import Session
 
-from parbaked._time import as_utc
 from parbaked.auth._tokens_core import mint, verify
 from parbaked.config import ParbakedConfig
 
@@ -475,18 +474,26 @@ def _hash_fingerprint(password_hash: str, secret: str) -> str:
     ).hexdigest()[:32]
 
 
+def _reset_email_fingerprint(email: str, secret: str) -> str:
+    return hmac.new(
+        secret.encode("utf-8"),
+        b"password-reset-email:" + email.strip().lower().encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
 def create_password_reset_token(
     user_id: UUID,
     password_hash: str,
     config: ParbakedConfig,
     *,
-    revoked_at: datetime | None = None,
+    email: str | None = None,
 ) -> str:
     """Mint a one-shot reset link for the user.
 
     Binding the token to ``_hash_fingerprint(password_hash)`` means the link
-    can only be used while the password hasn't changed. The revocation
-    snapshot also invalidates links when the user verifies a new email.
+    can only be used while the password hasn't changed. An email
+    fingerprint binds the link to the address it was issued for.
     """
     secret = config.effective_approval_secret()
     if not secret:
@@ -494,12 +501,11 @@ def create_password_reset_token(
             "Cannot sign password-reset token: set PARBAKED_APPROVAL_TOKEN_SECRET "
             "(or PARBAKED_JWT_SECRET as a fallback)."
         )
+    claims = {"sub": str(user_id), "fp": _hash_fingerprint(password_hash, secret)}
+    if email is not None:
+        claims["efp"] = _reset_email_fingerprint(email, secret)
     return mint(
-        {
-            "sub": str(user_id),
-            "fp": _hash_fingerprint(password_hash, secret),
-            "rev": as_utc(revoked_at).isoformat() if revoked_at is not None else None,
-        },
+        claims,
         secret=secret,
         audience=_PASSWORD_RESET_AUDIENCE,
         expiry=timedelta(hours=config.password_reset_expiry_hours),
@@ -512,12 +518,12 @@ def verify_password_reset_token(
     password_hash: str,
     config: ParbakedConfig,
     *,
-    revoked_at: datetime | None = None,
+    email: str | None = None,
 ) -> UUID:
     """Validate a reset link against the user's current account state.
 
     Raises :class:`InvalidPasswordResetToken` if the signature is bad, the
-    token is expired, or the user's password or revocation state has changed.
+    token is expired, or the user's password or bound email has changed.
     """
     secret = config.effective_approval_secret()
     try:
@@ -526,16 +532,12 @@ def verify_password_reset_token(
         raise InvalidPasswordResetToken(str(exc)) from exc
     if not hmac.compare_digest(payload.get("fp", ""), _hash_fingerprint(password_hash, secret)):
         raise InvalidPasswordResetToken("Token already used or password changed.")
-    if "rev" in payload:
-        expected = as_utc(revoked_at).isoformat() if revoked_at is not None else None
-        if payload["rev"] != expected:
-            raise InvalidPasswordResetToken("Password reset link revoked.")
-    elif revoked_at is not None:
-        # Legacy links recorded issuance in whole seconds. Reject the
-        # revocation second too because their exact ordering is unknown.
-        issued_at = payload.get("iat")
-        if type(issued_at) is not int or issued_at <= as_utc(revoked_at).timestamp():
-            raise InvalidPasswordResetToken("Password reset link revoked.")
+    if email is not None and "efp" in payload:
+        fingerprint = payload["efp"]
+        if not isinstance(fingerprint, str) or not hmac.compare_digest(
+            fingerprint, _reset_email_fingerprint(email, secret)
+        ):
+            raise InvalidPasswordResetToken("Password reset email changed.")
     try:
         return UUID(payload["sub"])
     except (KeyError, ValueError) as exc:

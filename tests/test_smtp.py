@@ -597,7 +597,18 @@ def test_invalid_sender_is_rejected_by_config_status_and_doctor(
 
 @pytest.mark.parametrize("field", ["mail_from", "from_email"])
 @pytest.mark.parametrize(
-    "sender", ["Display Name <sender@example.com>", "<sender@example.com>", "not-an-email"]
+    "sender",
+    [
+        "Display Name <sender@example.com>",
+        "<sender@example.com>",
+        "not-an-email",
+        "sender..name@app.local",
+        "sender @app.local",
+        "sender@-app.local",
+        "sender@[127.0.0.999]",
+        "sender@app.local,other@app.local",
+        "sender@app.local\n",
+    ],
 )
 def test_sender_is_validated_at_header_and_smtp_boundaries(
     smtp: MagicMock, field: str, sender: str
@@ -610,6 +621,23 @@ def test_sender_is_validated_at_header_and_smtp_boundaries(
     with pytest.raises(ParbakedConfigError, match="bare email address"):
         SmtpEmail(config).send(MESSAGE)
     assert smtp.mock_calls == []
+
+
+@pytest.mark.parametrize(
+    "sender", ["noreply@app.local", "noreply@[127.0.0.1]", "noreply@[IPv6:::1]"]
+)
+def test_private_bare_sender_overrides_invalid_fallback(
+    monkeypatch: pytest.MonkeyPatch, smtp: MagicMock, sender: str
+) -> None:
+    monkeypatch.setenv("PARBAKED_MAIL_FROM", sender)
+    monkeypatch.setenv("PARBAKED_FROM_EMAIL", "Display Name <sender@example.com>")
+    config = ParbakedConfig(smtp_host=HOST)
+    assert config.effective_mail_from_header() == f"{config.app_name} <{sender}>"
+    assert get_email_status(config).sender == sender
+    SmtpEmail(config).send(MESSAGE)
+    sent = smtp.smtp.return_value.send_message.call_args
+    assert sent.kwargs["from_addr"] == sender
+    assert sent.args[0]["From"].addresses[0].addr_spec == sender
 
 
 @pytest.mark.parametrize("source", ["environment", ".env", "custom.env", None])

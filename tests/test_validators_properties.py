@@ -208,3 +208,18 @@ def test_mail_sender_rejects_address_wrapped_in_angle_brackets(local: str, name:
     assert ParbakedConfig._validate_mail_sender(bare) == bare
     with pytest.raises(ParbakedConfigError, match="bare email address"):
         ParbakedConfig._validate_mail_sender(f"{name} <{bare}>")
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+@settings(deadline=_DEADLINE_MS, derandomize=False)
+@given(
+    local=st.from_regex(r"[A-Za-z0-9]{1,24}", fullmatch=True),
+    domain=st.one_of(
+        st.from_regex(r"[A-Za-z0-9]{1,24}", fullmatch=True).map(lambda host: f"{host}.local"),
+        st.ip_addresses(v=4).map(lambda address: f"[{address}]"),
+    ),
+)
+def test_private_mail_sender_can_override_invalid_fallback(local: str, domain: str) -> None:
+    bare = f"{local}@{domain}"
+    config = ParbakedConfig(mail_from=bare, from_email="Wrong <sender@example.com>")
+    assert config.effective_mail_from() == bare

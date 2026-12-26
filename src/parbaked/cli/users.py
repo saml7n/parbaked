@@ -632,7 +632,7 @@ def issue_reset(
     # contract (success on stdout, error on stderr, exit 1).
     try:
         reset_token = create_password_reset_token(
-            user.id, user.password_hash, config, revoked_at=user.revoked_at
+            user.id, user.password_hash, config, email=user.email
         )
     except (RuntimeError, ValueError) as exc:
         if as_json:

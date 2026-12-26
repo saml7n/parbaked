@@ -1109,7 +1109,7 @@ def complete_password_reset(
         return ResetOutcome.invalid_token, None
 
     try:
-        verify_password_reset_token(token, user.password_hash, config, revoked_at=user.revoked_at)
+        verify_password_reset_token(token, user.password_hash, config, email=user.email)
     except InvalidPasswordResetToken as exc:
         log_event(
             "password_reset.fail",
@@ -1510,8 +1510,8 @@ def complete_email_change(
     On the happy path:
 
     - The user's ``email`` is replaced with the new address.
-    - ``revoked_at`` is set to ``now()`` to invalidate outstanding sessions
-      and password-reset links issued before the address changed.
+    - ``revoked_at`` is set to ``now()`` to invalidate outstanding sessions.
+    - Reset links bound to the old address no longer work.
     - A courtesy notice is sent to BOTH the OLD and the NEW email so
       either inbox-owner notices an unauthorised change and can ping
       their admin (#906 — widened from old-only).

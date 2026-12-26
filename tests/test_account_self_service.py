@@ -32,6 +32,7 @@ from parbaked import ParbakedConfig, runtime, session_scope
 from parbaked.app import Parbaked
 from parbaked.auth.models import User
 from parbaked.auth.passwords import verify_password
+from parbaked.auth.service import revoke_user_sessions
 from parbaked.email import ConsoleEmail
 
 # ---------------------------------------------------------------------------
@@ -141,6 +142,12 @@ def _verify_email_change_url(buf: StringIO) -> str:
     matches = re.findall(r"http://[^/]+/(auth/me/email/verify/[A-Za-z0-9._-]+)", buf.getvalue())
     assert matches, "No email-change verify link found in email log"
     return "/" + matches[-1]
+
+
+def _password_reset_url(buf: StringIO) -> str:
+    matches = re.findall(r"http://[^/]+(/auth/reset/[A-Za-z0-9._-]+)", buf.getvalue())
+    assert matches
+    return matches[-1]
 
 
 # ---------------------------------------------------------------------------
@@ -453,9 +460,7 @@ def test_verified_email_change_revokes_outstanding_password_reset(setup) -> None
     def request_reset(email: str) -> str:
         response = client.post("/auth/forgot-password", json={"email": email})
         assert response.status_code == 202
-        links = re.findall(r"http://[^/]+(/auth/reset/[A-Za-z0-9._-]+)", buf.getvalue())
-        assert links
-        return links[-1]
+        return _password_reset_url(buf)
 
     old_reset_url = request_reset(old_email)
     assert client.get(old_reset_url).status_code == 200
@@ -485,6 +490,31 @@ def test_verified_email_change_revokes_outstanding_password_reset(setup) -> None
     new_reset_url = request_reset(new_email)
     assert new_reset_url != old_reset_url
     assert client.get(new_reset_url).status_code == 200
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+def test_session_revocation_does_not_invalidate_password_reset(setup) -> None:
+    client, buf, pb, _ = setup
+    email = "alice@example.com"
+    user_id, jwt = _sign_up_and_get_token(client, buf, pb, email, "originalpassword")
+    assert client.post("/auth/forgot-password", json={"email": email}).status_code == 202
+    reset_url = _password_reset_url(buf)
+
+    with Session(pb.engine) as session:
+        user = session.get(User, uuid.UUID(user_id))
+        assert user is not None
+        revoke_user_sessions(user)
+        session.commit()
+
+    assert client.get("/auth/me", headers={"Authorization": f"Bearer {jwt}"}).status_code == 401
+    assert client.get(reset_url).status_code == 200
+    assert (
+        client.post(
+            reset_url,
+            data={"password": "replacementpassword", "confirm": "replacementpassword"},
+        ).status_code
+        == 200
+    )
 
 
 def test_change_email_revokes_existing_sessions(setup) -> None:
