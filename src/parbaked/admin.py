@@ -699,7 +699,8 @@ def _render_health_strip(
             "COALESCE(SUM(CASE WHEN status = 'failed' "
             "AND REPLACE(COALESCE(completed_at, enqueued_at), 'T', ' ') >= :since_24h "
             "THEN 1 ELSE 0 END), 0) AS failed_today, "
-            "MIN(CASE WHEN status = 'pending' THEN enqueued_at ELSE NULL END) AS oldest_pending_at "
+            "MIN(CASE WHEN status = 'pending' "
+            "THEN REPLACE(enqueued_at, 'T', ' ') ELSE NULL END) AS oldest_pending_at "
             "FROM _parbaked_jobs"
         ),
         {"since_24h": since_24h},
@@ -854,8 +855,11 @@ def _render_jobs_dashboard(
         base_query = base_query.where(JobRecord.function_ref == function_filter)
         count_query = count_query.where(JobRecord.function_ref == function_filter)
     if since_filter == "24h":
-        cutoff = now - timedelta(hours=24)
-        since_expr = func.coalesce(JobRecord.completed_at, JobRecord.enqueued_at) >= cutoff
+        cutoff_str = (now - timedelta(hours=24)).replace(tzinfo=None).isoformat(sep=" ")
+        since_expr = (
+            func.replace(func.coalesce(JobRecord.completed_at, JobRecord.enqueued_at), "T", " ")
+            >= cutoff_str
+        )
         base_query = base_query.where(since_expr)
         count_query = count_query.where(since_expr)
     total = session.exec(count_query).one()
