@@ -169,7 +169,7 @@ Mechanics:
 - On exception: `attempts++`, exception `repr` saved as `last_error` (truncated to 500 chars), row back to `pending` so the backoff filter (`started_at + 2**attempts seconds`) holds it out of contention until the cooldown elapses. After 3 failures the row flips to `failed` and the worker stops touching it.
 - After a process restart, pending rows are picked up automatically — the whole point of writing to disk instead of `BackgroundTasks`.
 
-Inspect the queue with `parbaked jobs list` (human table) or `parbaked jobs list --json` (MCP-shaped envelope, pipe through `jq`). The MCP tool `jobs_list` returns the same envelope so an agent can read the queue state structurally. The admin dashboard has a **Jobs page** at `/auth/admin/jobs` — same CSRF-gated session that protects the user dashboard, with status-filter chips and offset pagination.
+Inspect the queue with `parbaked jobs list` (human table) or `parbaked jobs list --json` (MCP-shaped envelope, pipe through `jq`). The MCP tool `jobs_list` returns the same envelope so an agent can read the queue state structurally. The **Jobs page** at `/auth/admin/jobs` uses the admin session cookie and offers status filters, pagination, and CSRF-protected per-job actions.
 
 ### Scheduling — `run_after=`
 
@@ -188,6 +188,24 @@ enqueue(
 ```
 
 Pass `run_after` as an **aware UTC** datetime. The column is stored as ISO 8601 text and read back as naive by SQLAlchemy's SQLite adapter; the worker re-attaches `UTC` on read so the comparison works in either direction. This is documented; you don't need to handle it.
+
+### Recurring jobs — cron or every
+
+Register a no-argument function with `@register(cron="0 0 * * *")` for
+midnight UTC, or `@register(every="30m")` for an interval after each run
+finishes. Intervals use positive integers followed by `s`, `m`, `h`, or
+`d`. Calendar schedules use UTC: `every="1d", at="09:00"`,
+`every="weekly", at="Mon 09:00"`, or `every="monthly", at="1 09:00"`.
+Weekly and monthly default to midnight Monday and midnight on the first,
+respectively. A monthly day that does not exist in a given month is skipped.
+
+Recurring runs use the same retry policy as other jobs, do not overlap in
+the durable worker, and catch up at most one overdue run after a restart.
+Do not call `enqueue` on a recurring function. Use the Recurring tab at
+`/auth/admin/jobs?type=recurring`, or `parbaked jobs recurring`,
+`parbaked jobs pause <key>`, and `parbaked jobs resume <key>`.
+The key is the displayed function reference. Pausing cancels a pending run
+but does not interrupt a running attempt; resuming skips missed runs.
 
 ### Operator workflow — retry / cancel / purge
 
@@ -900,6 +918,9 @@ The canonical list of MCP tools the `parbaked mcp` server registers. Names here 
 | `jobs_retry` | Reset a terminal-status job back to `pending` with a fresh attempt budget |
 | `jobs_cancel` | Mark a `pending` job as `cancelled` so the worker skips it |
 | `jobs_purge` | Delete terminal-status rows whose `completed_at` is older than the cutoff |
+| `jobs_recurring` | List recurring schedules, pause state, and next/last run times |
+| `jobs_pause` | Pause a recurring schedule by key and cancel its pending run |
+| `jobs_resume` | Resume a recurring schedule by key at its next future run |
 
 CLI commands without a current MCP surface (intentionally — not every CLI verb belongs in the agent toolbox): `parbaked init` (scaffolding ceremony), `parbaked admin migrate` (run automatically on app boot), `parbaked email setup` / `email test` (interactive Resend wizard), `parbaked tunnel` (cloudflared subprocess), `parbaked version` (read `parbaked.__version__` directly).
 

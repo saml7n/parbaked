@@ -240,9 +240,7 @@ def _candidate_prior_stable_tags(tags: list[str], current_version: str) -> list[
     """Return prior stable/post-release tags ordered newest-first.
 
     Excludes ``v<current_version>`` and any tag >= the current version tuple.
-    Returns an empty list for the first release of a new minor line (``X.Y.0``
-    with no prior ``vX.Y.*`` tag) so a new minor line can bootstrap cleanly
-    (#461).
+    For a new minor line, the newest candidate is from a previous line.
     """
     m = _VERSION_PREFIX_RE.match(current_version)
     if not m:
@@ -266,13 +264,6 @@ def _candidate_prior_stable_tags(tags: list[str], current_version: str) -> list[
         parsed.append((key, tag))
 
     parsed.sort(key=lambda item: item[0], reverse=True)
-
-    # First release of a new minor line (X.Y.0) with no prior vX.Y.* tag:
-    # allow bootstrap without failing against the previous minor line.
-    if not cur_is_prerelease and cur_patch == 0 and cur_post == 0:
-        has_same_minor = any(key[0] == cur_major and key[1] == cur_minor for key, _ in parsed)
-        if not has_same_minor:
-            return []
 
     return [tag for _, tag in parsed]
 
@@ -328,7 +319,7 @@ def test_server_json_lockstep_with_prior_stable_tag() -> None:
     if not candidates:
         pytest.skip(
             f"No prior stable baseline tag for {__version__!r} "
-            "(first release of minor line or shallow clone without tags)."
+            "(initial release or shallow clone without prior tags)."
         )
 
     prior_tag: str | None = None
@@ -371,11 +362,35 @@ def test_candidate_prior_stable_tags_handles_post_releases_and_bootstrap() -> No
         "v1.3.2.post1",
         "v1.3.2",
     ]
-    assert _candidate_prior_stable_tags(tags, "1.4.0") == []
+    assert _candidate_prior_stable_tags(tags, "1.4.0") == [
+        "v1.3.2.post2",
+        "v1.3.2.post1",
+        "v1.3.2",
+    ]
     assert _candidate_prior_stable_tags(["v1.3.2", "v1.3.2.post2"], "1.3.3") == [
         "v1.3.2.post2",
         "v1.3.2",
     ]
+    assert _candidate_prior_stable_tags(tags, "1.4.0.post2")[0] == "v1.4.0"
+    assert _candidate_prior_stable_tags([], "1.4.0") == []
+    assert _candidate_prior_stable_tags(["v1.4.0a1", "v1.4.0", "v1.4.1"], "1.4.0") == []
+
+
+@pytest.mark.parametrize(
+    ("current", "latest_prior"),
+    [
+        ("1.4.0", "v1.3.2"),
+        ("1.5.0", "v1.4.1"),
+        ("1.6.0", "v1.5.0"),
+        ("1.6.0rc2", "v1.5.0"),
+        ("1.7.0", "v1.6.0"),
+    ],
+)
+def test_candidate_prior_stable_tags_falls_back_across_minor_lines(
+    current: str, latest_prior: str
+) -> None:
+    tags = ["v1.6.0", "v1.3.2", "v1.5.0", "v1.4.1", "v1.6.0rc1", "v1.7.0a1"]
+    assert _candidate_prior_stable_tags(tags, current)[0] == latest_prior
 
 
 def test_check_server_json_lockstep_reports_drift() -> None:

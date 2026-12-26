@@ -43,6 +43,7 @@ from parbaked._eject_standalone import standalone_project, write_standalone
 from parbaked.auth.models import (
     AdminRevocation,
     AdminSigninNonce,
+    ApiKey,
     InviteLink,
     SchemaVersion,
     User,
@@ -51,7 +52,7 @@ from parbaked.cli.deploy_gen import generate as generate_deploy_files
 from parbaked.config import ParbakedConfig
 from parbaked.exceptions import EjectError
 from parbaked.migrations._009_jobs_idem_unique import _ACTIVE_STATUSES
-from parbaked.queue import JobRecord
+from parbaked.queue import JobRecord, RecurringJobRecord, _load_job_records
 
 logger = logging.getLogger("parbaked.eject")
 
@@ -78,7 +79,9 @@ _PARBAKED_OWNED_TABLES = frozenset(
         "_parbaked_admin_signin_nonce",  # post-#205
         "_parbaked_admin_revocations",  # post-#424
         "_parbaked_invites",
+        "_parbaked_api_keys",
         "_parbaked_jobs",  # post-#308 part 1 / #445 — durable job queue
+        "_parbaked_jobs_recurring",
     }
 )
 
@@ -114,9 +117,11 @@ _EXPORTED_TABLES = [
     User,
     SchemaVersion,
     JobRecord,
+    RecurringJobRecord,
     AdminRevocation,
     AdminSigninNonce,
     InviteLink,
+    ApiKey,
 ]
 
 # Invariant guard: every name in ``_PARBAKED_OWNED_TABLES`` must have a
@@ -640,9 +645,21 @@ def _dump_table_csv(engine, model, csv_path: Path) -> int:
     """
     column_names = [c.name for c in inspect(model.__table__).columns]
     csv_path.parent.mkdir(parents=True, exist_ok=True)
+    if model is ApiKey and not inspect(engine).has_table(model.__tablename__):
+        with csv_path.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh, quoting=csv.QUOTE_NONNUMERIC)
+            writer.writerow(column_names)
+        return 0
     with Session(engine) as session:
         try:
-            rows = session.exec(select(model)).all()
+            if model is JobRecord:
+                rows = _load_job_records(session, select(JobRecord))
+            elif model is RecurringJobRecord and not inspect(session.connection()).has_table(
+                model.__tablename__
+            ):
+                rows = []
+            else:
+                rows = session.exec(select(model)).all()
         except (ValueError, _PydValidationError, _InvalidRequestError) as exc:
             # #921 — off-band row corruption (raw-sqlite tampering) of
             # the source table. Mirrors the friendly-envelope wording
@@ -1162,6 +1179,13 @@ _ENV_FIELD_METADATA: dict[str, _EnvFieldMeta] = {
             "override requires JSON because the field is Optional[BaseModel]"
         ),
     ),
+    "uploads": _EnvFieldMeta(
+        "json",
+        note=(
+            "uploads is a [uploads] block in parbaked.toml — configures local-disk "
+            "file upload root, size cap, allowed MIME types, and signed URL TTL"
+        ),
+    ),
     # ---- Durable queue --------------------------------------------------
     "queue_max_pending": _EnvFieldMeta("scalar"),
     # ---- Rate limiting --------------------------------------------------
@@ -1176,6 +1200,9 @@ _ENV_FIELD_METADATA: dict[str, _EnvFieldMeta] = {
     "ratelimit_global": _EnvFieldMeta("scalar"),
     # ---- Body size limit ------------------------------------------------
     "max_body_kb": _EnvFieldMeta("scalar"),
+    # ---- Per-user API keys (#1028) --------------------------------------
+    "api_keys_max_per_user": _EnvFieldMeta("scalar"),
+    "api_key_max_expiry_days": _EnvFieldMeta("scalar"),
 }
 
 
@@ -1330,6 +1357,45 @@ def _render_env_example(config: ParbakedConfig) -> str:
     return "\n".join(lines)
 
 
+def _copy_uploads_dir(
+    project_root: Path,
+    output_dir: Path,
+    config: ParbakedConfig,
+) -> tuple[bool, int]:
+    """Copy the configured local uploads directory into ``output_dir / 'uploads'`` (#705).
+
+    Returns ``(exported, file_count)``. Skips symlinks that escape the uploads root.
+    """
+    raw_root = Path(config.uploads.root)
+    src_root = raw_root.resolve() if raw_root.is_absolute() else (project_root / raw_root).resolve()
+    if not src_root.is_dir():
+        return False, 0
+
+    dest_root = output_dir / "uploads"
+    resolved_dest = dest_root.resolve()
+    if src_root == resolved_dest or src_root.is_relative_to(resolved_dest):
+        return False, 0
+    if dest_root.exists():
+        shutil.rmtree(dest_root)
+    file_count = 0
+    for item in sorted(src_root.rglob("*")):
+        try:
+            resolved = item.resolve()
+            if not resolved.is_relative_to(src_root):
+                continue
+        except OSError:
+            continue
+        if item.is_file():
+            rel = item.relative_to(src_root)
+            target = dest_root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, target)
+            file_count += 1
+    if file_count == 0 and not dest_root.exists():
+        dest_root.mkdir(parents=True, exist_ok=True)
+    return True, file_count
+
+
 def _render_manifest(
     config: ParbakedConfig,
     row_counts: dict[str, int],
@@ -1338,6 +1404,8 @@ def _render_manifest(
     consumer_code_files: list[str] | None = None,
     *,
     standalone: bool = False,
+    uploads_exported: bool = False,
+    uploads_file_count: int = 0,
 ) -> str:
     consumer_table_names = consumer_table_names or []
     consumer_code_files = consumer_code_files or []
@@ -1443,6 +1511,17 @@ entrypoint and Dockerfile instead, run ``parbaked eject --standalone``.
         else "are generated from ``parbaked.toml``, as in ``parbaked deploy``."
     )
 
+    if uploads_exported:
+        uploads_block = (
+            f"\n- ``uploads/`` — {uploads_file_count} uploaded file(s) copied from "
+            f"``{config.uploads.root}``, laid out as ``uploads/<table>/<row-id>/<filename>``. "
+            "Model file columns store the relative path ``<table>/<row-id>/<filename>``; "
+            "to re-attach after ejecting, mount ``uploads/`` alongside your SQLite database "
+            "and point ``[uploads] root`` (or your app's file-serving directory) at it."
+        )
+    else:
+        uploads_block = ""
+
     return f"""\
 {MANIFEST_SENTINEL}
 
@@ -1485,7 +1564,7 @@ from parbaked **v{__version__}**.
   ``parbaked_data`` volume mount.
 - ``.env.example`` — every ``PARBAKED_*`` knob the deployed app expected.
   Secrets are listed by name only; copy your live values from your
-  secret store.{consumer_code_block}
+  secret store.{consumer_code_block}{uploads_block}
 
 ## Format details
 
@@ -1988,9 +2067,20 @@ def eject(
         output_dir,
         warnings_out=warnings_out,
     )
+    uploads_exported, uploads_file_count = _copy_uploads_dir(
+        project_root,
+        output_dir,
+        config,
+    )
     if standalone_metadata is not None:
         project_toml, dependencies = standalone_metadata
-        write_standalone(output_dir, project_toml, dependencies, consumer_code_files)
+        write_standalone(
+            output_dir,
+            project_toml,
+            dependencies,
+            consumer_code_files,
+            project_root=project_root,
+        )
 
     # Manifest pointing at the public Data Format Guarantees doc.
     # ``live_dialect`` lets the manifest tell the operator which of the
@@ -2004,6 +2094,8 @@ def eject(
             live_dialect=manifest_dialect,
             consumer_code_files=consumer_code_files,
             standalone=standalone,
+            uploads_exported=uploads_exported,
+            uploads_file_count=uploads_file_count,
         )
     )
 

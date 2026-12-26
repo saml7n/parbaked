@@ -33,13 +33,14 @@ import contextlib
 import importlib.util
 import inspect
 import logging
+import os
 import re
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Depends, FastAPI, Request
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from sqlmodel import Session
 
 from parbaked._kernel_routes import ClaimKind, ClaimResult, claim_check
@@ -64,6 +65,11 @@ logger = logging.getLogger("parbaked.runtime")
 
 _active: Parbaked | None = None
 _bearer = HTTPBearer(auto_error=False)
+_api_key_header = APIKeyHeader(
+    name="X-API-Key",
+    scheme_name="ParbakedApiKey",
+    auto_error=False,
+)
 
 
 #: Deprecation message emitted from :func:`_get_active` (#793 Lift 6).
@@ -210,6 +216,7 @@ def _cli_active_scope(
 def current_user(
     request: Request,
     creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
+    x_api_key: str | None = Depends(_api_key_header),
 ) -> User:
     """FastAPI dependency for the authenticated active user.
 
@@ -228,8 +235,13 @@ def current_user(
     the bcrypt / DB calls don't stall the event loop (#206).
     """
     pb = _pb_from_request(request)
+    resolved_x_api_key = (
+        x_api_key if isinstance(x_api_key, str) else request.headers.get("x-api-key")
+    )
     with Session(pb.engine) as session:
-        return pb.current_user(creds=creds, session=session)
+        return pb.current_user(
+            request=request, creds=creds, x_api_key=resolved_x_api_key, session=session
+        )
 
 
 def get_session(request: Request = None):  # type: ignore[assignment]
@@ -437,6 +449,12 @@ def _collides_with_parbaked(path: str, parbaked_paths: set[str]) -> str | None:
     return None
 
 
+def _route_namespace(routes_dir: Path) -> str:
+    import hashlib
+
+    return "app_" + hashlib.sha256(os.fsencode(routes_dir.resolve())).hexdigest()[:12]
+
+
 def _discover_routes(
     app: FastAPI,
     routes_dir: Path,
@@ -477,14 +495,7 @@ def _discover_routes(
     }
     parbaked_paths.discard(None)  # type: ignore[arg-type]
 
-    import hashlib
-    import os as _os
-
-    if app_id is not None:
-        namespace = app_id
-    else:
-        digest = hashlib.sha256(_os.fsencode(routes_dir.resolve())).hexdigest()[:12]
-        namespace = f"app_{digest}"
+    namespace = app_id if app_id is not None else _route_namespace(routes_dir)
     count = 0
     for file_path in sorted(routes_dir.rglob("*.py")):
         if file_path.name.startswith("_"):
@@ -942,13 +953,28 @@ def _create_app_inner(
     resolved_routes_dir = (
         raw_routes_dir if raw_routes_dir.is_absolute() else (project_root / raw_routes_dir)
     )
+    route_namespace = _route_namespace(resolved_routes_dir)
     routes_path_added = ensure_project_root_importable(project_root)
     try:
-        route_count, route_breakdown = _discover_routes(app, resolved_routes_dir)
+        route_count, route_breakdown = _discover_routes(
+            app, resolved_routes_dir, app_id=route_namespace
+        )
     finally:
         if routes_path_added:
             with contextlib.suppress(ValueError):
                 sys.path.remove(str(project_root.resolve()))
+
+    # Keep the wildcard kernel upload download route AFTER consumer routes
+    # so literal consumer routes under /uploads/... are never shadowed (#705).
+    upload_routes = [
+        r
+        for r in app.router.routes
+        if getattr(r, "path", None) == "/uploads/{table}/{row_id}/{filename}"
+    ]
+    if upload_routes:
+        for r in upload_routes:
+            app.router.routes.remove(r)
+        app.router.routes.extend(upload_routes)
 
     # Framework-level trailing-slash alias pass (#618 for POST, #666
     # for GET). Runs AFTER every router is mounted (parbaked-owned +
@@ -973,8 +999,10 @@ def _create_app_inner(
     # a chance to populate the registry.
     from parbaked import queue as _queue
 
+    worker = _queue.JobWorker(
+        pb.engine, route_namespace=route_namespace, max_pending=pb.config.queue_max_pending
+    )
     if _queue._REGISTRY:
-        worker = _queue.JobWorker(pb.engine)
         worker.start()
         app.state.parbaked_worker = worker
 
@@ -983,6 +1011,8 @@ def _create_app_inner(
             # ``stop()`` is idempotent — safe even if uvicorn fires
             # shutdown twice during a noisy reload cycle.
             worker.stop()
+    else:
+        worker.sync_recurring_jobs()
 
     if show_banner:
         # Stash the discovery snapshot on the instance so the banner
@@ -1010,7 +1040,9 @@ _PARBAKED_OWNED_TABLES = frozenset(
         "_parbaked_admin_signin_nonce",
         "_parbaked_admin_revocations",
         "_parbaked_invites",
+        "_parbaked_api_keys",
         "_parbaked_jobs",  # #308 part 1 / #445 — durable job queue
+        "_parbaked_jobs_recurring",
     }
 )
 
@@ -1587,7 +1619,10 @@ def _spa_fallback_kwargs(config: ParbakedConfig, spa_root: Path | None) -> dict[
 
 
 def _body_size_limit_kwargs(config: ParbakedConfig, spa_root: Path | None) -> dict[str, Any]:
-    return {"max_bytes": config.max_body_kb * 1024}
+    return {
+        "max_bytes": config.max_body_kb * 1024,
+        "upload_max_bytes": config.uploads.max_size_bytes + 64 * 1024,
+    }
 
 
 def _build_middleware_stack() -> tuple[tuple[type, Any, bool], ...]:
@@ -1600,13 +1635,15 @@ def _build_middleware_stack() -> tuple[tuple[type, Any, bool], ...]:
     Request execution order (outermost → innermost):
       1. ``SecurityHeadersMiddleware`` (mandatory)
       2. ``_RateLimitPolicyHeaderMiddleware`` (mandatory)
-      3. ``_PreHandlerRateLimitMiddleware`` (mandatory)
-      4. ``ContentTypeGuardMiddleware`` (mandatory)
-      5. ``BodySizeLimitMiddleware`` (mandatory)
-      6. ``SPAFallbackMiddleware`` (optional — only when ``spa_root`` exists)
+      3. ``MaintenanceModeMiddleware`` (mandatory)
+      4. ``_PreHandlerRateLimitMiddleware`` (mandatory)
+      5. ``ContentTypeGuardMiddleware`` (mandatory)
+      6. ``BodySizeLimitMiddleware`` (mandatory)
+      7. ``SPAFallbackMiddleware`` (optional — only when ``spa_root`` exists)
     """
     from parbaked.body_limit import BodySizeLimitMiddleware
     from parbaked.content_type_guard import ContentTypeGuardMiddleware
+    from parbaked.maintenance import MaintenanceModeMiddleware
     from parbaked.ratelimit import (
         _PreHandlerRateLimitMiddleware,
         _RateLimitPolicyHeaderMiddleware,
@@ -1621,6 +1658,7 @@ def _build_middleware_stack() -> tuple[tuple[type, Any, bool], ...]:
         (BodySizeLimitMiddleware, _body_size_limit_kwargs, True),
         (ContentTypeGuardMiddleware, {}, True),
         (_PreHandlerRateLimitMiddleware, {}, True),
+        (MaintenanceModeMiddleware, {}, True),
         (_RateLimitPolicyHeaderMiddleware, {}, True),
         (SecurityHeadersMiddleware, _security_headers_kwargs, True),
     )

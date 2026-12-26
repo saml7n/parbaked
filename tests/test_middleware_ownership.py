@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 from parbaked.body_limit import BodySizeLimitMiddleware
 from parbaked.config import FrontendConfig, ParbakedConfig
 from parbaked.content_type_guard import ContentTypeGuardMiddleware
+from parbaked.maintenance import MaintenanceModeMiddleware
 from parbaked.ratelimit import (
     _PreHandlerRateLimitMiddleware,
     _RateLimitPolicyHeaderMiddleware,
@@ -64,6 +65,7 @@ def test_middleware_stack_order_at_startup_with_frontend(
     assert registered == [
         SecurityHeadersMiddleware,
         _RateLimitPolicyHeaderMiddleware,
+        MaintenanceModeMiddleware,
         _PreHandlerRateLimitMiddleware,
         ContentTypeGuardMiddleware,
         BodySizeLimitMiddleware,
@@ -85,6 +87,7 @@ def test_middleware_stack_order_at_startup_without_frontend(
     assert registered == [
         SecurityHeadersMiddleware,
         _RateLimitPolicyHeaderMiddleware,
+        MaintenanceModeMiddleware,
         _PreHandlerRateLimitMiddleware,
         ContentTypeGuardMiddleware,
         BodySizeLimitMiddleware,
@@ -143,6 +146,7 @@ def test_request_hits_middlewares_in_documented_order(
     expected_order = [
         "SecurityHeadersMiddleware",
         "_RateLimitPolicyHeaderMiddleware",
+        "MaintenanceModeMiddleware",
         "_PreHandlerRateLimitMiddleware",
         "ContentTypeGuardMiddleware",
         "BodySizeLimitMiddleware",

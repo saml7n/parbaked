@@ -45,6 +45,7 @@ from parbaked.email.templates import Templates
 from parbaked.exceptions import ParbakedConfigError
 from parbaked.hooks import Hooks, UserCallback
 from parbaked.logging import configure_logging
+from parbaked.maintenance import MaintenanceStore
 from parbaked.migrations import apply_migrations
 from parbaked.queue import (
     JobRecord,  # noqa: F401 — register JobRecord on SQLModel metadata so create_all picks up _parbaked_jobs (#308 part 1 / #445)
@@ -307,6 +308,7 @@ class Parbaked:
     ) -> None:
         self._spa_root = _spa_root
         resolved_root = Path(project_root).resolve() if project_root is not None else None
+        self.project_root: Path | None = resolved_root
         if resolved_root is not None:
             digest = hashlib.sha256(os.fsencode(resolved_root)).hexdigest()[:12]
             self.app_id: str = f"app_{digest}"
@@ -537,6 +539,7 @@ class Parbaked:
         # via ``parent.mount("/sub", subapp)``, ``request.app`` is
         # ``subapp`` and the lookup returns the correct ``Parbaked``.
         app.state.parbaked = self
+        app.state.maintenance = MaintenanceStore(self.engine.url)
 
         if self.config.auto_migrate:
             # Brings parbaked's own DB up to the latest schema before any
@@ -617,6 +620,10 @@ class Parbaked:
                 limiter=limiter,
             )
         )
+
+        from parbaked.uploads import build_uploads_router
+
+        app.include_router(build_uploads_router(self))
 
         # Health endpoint for fly.io / Cloudflare / k8s / any uptime probe.
         # Confirms the request loop is alive AND the DB is reachable (one
