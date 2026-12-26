@@ -6,7 +6,6 @@ import json
 from enum import StrEnum
 
 import typer
-from pydantic import ValidationError
 from sqlalchemy.exc import ArgumentError
 
 from parbaked.cli._db import _emit_load_error, _load_config_or_envelope
@@ -36,8 +35,8 @@ def _run(verb: str, as_json: bool, options: MaintenanceOptions | None = None) ->
     if not store.file_backed:
         _emit_load_error("Maintenance CLI requires file-backed SQLite.", as_json=as_json)
     try:
-        state = store.read() if options is None else store.update(options)
-    except (OSError, RuntimeError, ValidationError):
+        state = store.read(strict=True) if options is None else store.update(options)
+    except (OSError, RuntimeError, ValueError, TypeError):
         _emit_load_error("Could not read or write the maintenance state file.", as_json=as_json)
         return
     if as_json:

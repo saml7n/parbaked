@@ -56,7 +56,15 @@ def _database_path(database_url: str | URL) -> Path | None:
     database = url.database
     if url.get_backend_name() != "sqlite" or not database or database == ":memory:":
         return None
-    if database.startswith("file:") and url.query.get("uri") in {"true", "1", "yes", "on"}:
+    uri_enabled = str(url.query.get("uri", "")).strip().lower() in {
+        "true",
+        "yes",
+        "on",
+        "y",
+        "t",
+        "1",
+    }
+    if database.startswith("file:") and uri_enabled:
         if database.startswith("file://"):
             uri = urlparse(database)
             if uri.netloc not in {"", "localhost"}:
@@ -85,7 +93,7 @@ class MaintenanceStore:
             return None
         return Path(f"{self._database_path.resolve()}.maintenance.json")
 
-    def read(self) -> MaintenanceState:
+    def read(self, *, strict: bool = False) -> MaintenanceState:
         try:
             path = self.path
             if path is None:
@@ -94,6 +102,8 @@ class MaintenanceStore:
         except FileNotFoundError:
             return MaintenanceState()
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
+            if strict:
+                raise
             logger.warning(
                 "Could not read maintenance state (%s); treating it as off.", type(exc).__name__
             )
@@ -146,14 +156,16 @@ def _prefers_html(headers: Headers) -> bool:
             media_type = media_type.strip()
             if 0 <= quality <= 1:
                 qualities[media_type] = max(quality, qualities.get(media_type, 0))
-    json_quality = qualities.get(
-        "application/json", qualities.get("application/*", qualities.get("*/*", 0))
-    )
-    html_quality = qualities.get("text/html", 0)
-    return html_quality > 0 and (
-        html_quality > json_quality
-        or (html_quality == json_quality and "application/json" not in qualities)
-    )
+
+    def score(exact: str, wildcard: str) -> tuple[float, int]:
+        if exact in qualities:
+            return qualities[exact], 2
+        if wildcard in qualities:
+            return qualities[wildcard], 1
+        return qualities.get("*/*", 0), 0
+
+    html_score = score("text/html", "text/*")
+    return html_score[0] > 0 and html_score > score("application/json", "application/*")
 
 
 class MaintenanceModeMiddleware:

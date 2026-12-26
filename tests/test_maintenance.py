@@ -88,11 +88,12 @@ def test_sidecar_is_readable_by_server_running_as_a_different_user(tmp_path):
     assert stat.S_IMODE(store.path.stat().st_mode) == 0o644
 
 
-def test_localhost_sqlite_uri_shares_state_with_plain_path(tmp_path):
+@pytest.mark.parametrize("uri_flag", ["true", "TRUE"])
+def test_localhost_sqlite_uri_shares_state_with_plain_path(tmp_path, uri_flag):
     db = tmp_path / "app with spaces.db"
     store = MaintenanceStore(f"sqlite:///{db}")
     localhost = db.as_uri().replace("file://", "file://localhost", 1)
-    uri_store = MaintenanceStore(f"sqlite:///{localhost}?uri=true")
+    uri_store = MaintenanceStore(f"sqlite:///{localhost}?uri={uri_flag}")
     assert uri_store.path == store.path
     enabled = uri_store.update(MaintenanceOptions(enabled=True))
     assert store.read() == enabled
@@ -106,8 +107,13 @@ def test_windows_drive_sqlite_uri_shares_state_with_plain_path(monkeypatch):
 
 
 @pytest.mark.parametrize("failure", ["corrupt_json", "read_error"])
-def test_unreadable_sidecar_does_not_break_requests(setup, monkeypatch, caplog, failure):
+def test_unreadable_sidecar_fails_cli_but_not_requests(
+    setup, tmp_path, monkeypatch, caplog, failure
+):
     client, pb, store = setup
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").touch()
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", "sqlite:///test.db")
     store.update(MaintenanceOptions(enabled=True))
     if failure == "corrupt_json":
         store.path.write_text('{"message":"private input",')
@@ -122,6 +128,12 @@ def test_unreadable_sidecar_does_not_break_requests(setup, monkeypatch, caplog, 
 
         monkeypatch.setattr(Path, "read_bytes", fail_for_sidecar)
 
+    result = RUNNER.invoke(cli_app, ["maintenance", "status", "--json"])
+    assert result.exit_code == 1
+    assert json.loads(result.stdout) == {
+        "ok": False,
+        "error": "Could not read or write the maintenance state file.",
+    }
     assert client.get("/custom").status_code == 200
     assert client.get(API, headers=_bearer(pb)).json()["mode"] == "off"
     assert admin_login(client).status_code == 303
@@ -215,6 +227,11 @@ def test_signup_pause_blocks_invite_redemption_but_not_invite_pages(setup):
         ("text/html;q=0.5, application/json", False),
         ("text/html;q=invalid, application/json", False),
         ("application/json", False),
+        ("text/*, application/json;q=0.1", True),
+        ("text/html;q=0, text/*, application/json;q=0.1", False),
+        ("text/*, application/json", False),
+        ("text/*, */*", True),
+        ("*/*", False),
     ],
 )
 def test_negotiation_retry_after_and_html_escaping(setup, accept, html):
@@ -257,6 +274,26 @@ def test_admin_api_requires_bearer_and_updates_live_state(setup, caplog):
     response = client.post(API, headers=headers, json={"enabled": False})
     assert response.json()["mode"] == "off"
     assert client.post("/auth/signup", json={}).status_code == 422
+
+
+def test_admin_write_failures_return_safe_json_and_html(setup, monkeypatch):
+    client, pb, store = setup
+
+    def deny_write(*args, **kwargs):
+        raise PermissionError("private filesystem path")
+
+    monkeypatch.setattr("parbaked.maintenance.NamedTemporaryFile", deny_write)
+    response = client.post(API, headers=_bearer(pb), json={"enabled": True})
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Could not update maintenance mode."}
+
+    assert admin_login(client).status_code == 303
+    response = admin_post(client, FORM, {"mode": "full"})
+    assert response.status_code == 500
+    assert response.headers["content-type"].startswith("text/html")
+    assert "Could not update maintenance mode." in response.text
+    assert "private filesystem path" not in response.text
+    assert store.read().mode == "off"
 
 
 @pytest.mark.parametrize("payload", [{}, {"mode": "unknown"}, {"retry_after": -1}])

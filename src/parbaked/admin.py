@@ -1104,18 +1104,27 @@ def build_admin_router(
         request: Request,
         mode: MaintenanceMode = Form(...),
         csrf_token: str = Form(..., alias="_csrf"),
-    ) -> RedirectResponse:
+    ) -> Response:
         _check_csrf(request, csrf_token)
         store = request.app.state.maintenance
         current = store.read()
-        state = store.update(
-            MaintenanceOptions(
-                enabled=mode != MaintenanceMode.off,
-                mode=mode,
-                message=current.message if mode != MaintenanceMode.off else None,
-                retry_after=current.retry_after if mode != MaintenanceMode.off else None,
+        try:
+            state = store.update(
+                MaintenanceOptions(
+                    enabled=mode != MaintenanceMode.off,
+                    mode=mode,
+                    message=current.message if mode != MaintenanceMode.off else None,
+                    retry_after=current.retry_after if mode != MaintenanceMode.off else None,
+                )
             )
-        )
+        except OSError:
+            return HTMLResponse(
+                "<!doctype html><html lang='en'><title>Maintenance update failed</title>"
+                "<h1>Could not update maintenance mode.</h1>"
+                f'<p><a href="{escape(prefix, quote=True)}">Return to admin dashboard</a></p>'
+                "</html>",
+                status_code=500,
+            )
         log_event(
             "admin.maintenance.update",
             redact_pii=config.log_redact_pii,

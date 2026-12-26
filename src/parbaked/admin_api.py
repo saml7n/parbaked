@@ -398,7 +398,12 @@ def build_admin_api_router(
     @router.post("/maintenance", dependencies=[Depends(require_admin)])
     def set_maintenance(request: Request, options: MaintenanceOptions) -> MaintenanceState:
         """Update the maintenance mode without restarting the server."""
-        state = request.app.state.maintenance.update(options)
+        try:
+            state = request.app.state.maintenance.update(options)
+        except OSError as exc:
+            raise HTTPException(
+                status_code=500, detail="Could not update maintenance mode."
+            ) from exc
         log_event(
             "admin.maintenance.update",
             redact_pii=config.log_redact_pii,
