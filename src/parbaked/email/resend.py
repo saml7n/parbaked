@@ -1,4 +1,4 @@
-"""Resend email transport — parbaked's one prod transport.
+"""Resend email transport — parbaked's recommended production transport.
 
 Resend is the recommended path because:
 - 3,000 emails/month free, no credit card

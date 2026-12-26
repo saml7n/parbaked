@@ -86,6 +86,7 @@ def status(
         raise typer.Exit(1)
 
     from parbaked.cli._db import load_config
+    from parbaked.operations.email_status import get_email_status
 
     config = load_config(as_json=as_json)
 
@@ -103,15 +104,14 @@ def status(
     info("")
 
     # Email mode — mirrors mcp.tool_email_setup_status.
-    if not config.email_enabled:
+    email_status = get_email_status(config)
+    if not email_status.enabled:
         _row("email", "disabled (dashboard-only)")
-    elif config.resend_key:
-        _row("email", "resend")
-        _row("  from", str(config.effective_mail_from()))
-        _row("  admin", str(config.admin_email))
     else:
-        _row("email", "console (stdout)")
-        _row("  admin", str(config.admin_email))
+        _row("email", "console (stdout)" if email_status.mode == "console" else email_status.mode)
+        if email_status.mode in {"resend", "smtp"}:
+            _row("  from", email_status.sender or "(not configured)")
+        _row("  admin", str(email_status.admin_email))
     info("")
 
     # Deploy state — mirrors mcp.tool_deploy_status.

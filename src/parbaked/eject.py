@@ -1149,6 +1149,11 @@ _ENV_FIELD_METADATA: dict[str, _EnvFieldMeta] = {
     # ---- Email transport -----------------------------------------------
     "resend_key": _EnvFieldMeta("scalar", is_secret=True),
     "mail_from": _EnvFieldMeta("scalar"),
+    "smtp_host": _EnvFieldMeta("scalar"),
+    "smtp_port": _EnvFieldMeta("scalar"),
+    "smtp_user": _EnvFieldMeta("scalar", is_secret=True),
+    "smtp_pass": _EnvFieldMeta("scalar", is_secret=True),
+    "from_email": _EnvFieldMeta("scalar"),
     "email_subject_magic_link": _EnvFieldMeta("scalar"),
     # ---- Migrations -----------------------------------------------------
     "auto_migrate": _EnvFieldMeta("scalar"),
