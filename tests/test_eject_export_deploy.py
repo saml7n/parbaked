@@ -23,6 +23,7 @@ from parbaked.auth.models import ApiKey, User, UserStatus
 from parbaked.cli.deploy_gen import _read_template
 from parbaked.eject import _PARBAKED_OWNED_TABLES, eject
 from parbaked.email import ConsoleEmail
+from parbaked.exceptions import EjectError
 
 
 class Colour(enum.StrEnum):
@@ -240,3 +241,21 @@ def test_re_eject_removes_a_stale_lock(tmp_path, standalone):
     eject(out, config=config, force=True, standalone=standalone)
 
     assert not (out / "uv.lock").exists()
+
+
+@pytest.mark.parametrize(
+    ("name", "lock", "standalone"),
+    [
+        (".dockerignore", True, False),
+        ("uv.lock", True, False),
+        ("uv.lock", False, False),
+        ("uv.lock", True, True),
+    ],
+)
+def test_directory_in_place_of_a_deploy_file_raises_eject_error(tmp_path, name, lock, standalone):
+    _project(tmp_path, lock=lock)
+    config = _boot(tmp_path)
+    (tmp_path / "out" / name).mkdir(parents=True)
+
+    with pytest.raises(EjectError, match=name):
+        eject(tmp_path / "out", config=config, force=True, standalone=standalone)

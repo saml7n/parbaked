@@ -1183,32 +1183,38 @@ def _prepare_runtime_image(
     for name in ("uv.lock", ".dockerignore"):
         if (output_dir / name).is_symlink():
             raise EjectError(f"Refusing to overwrite symlink {output_dir / name}")
-    lock = project_root / "uv.lock"
-    has_lock = not standalone and lock.is_file() and not lock.is_symlink()
-    if has_lock:
-        shutil.copy2(lock, output_dir / "uv.lock")
-        copied.append("uv.lock")
-        copied.sort()
-    else:
-        (output_dir / "uv.lock").unlink(missing_ok=True)
-    if standalone:
-        return
-    if not has_lock and (project_root / "pyproject.toml").is_file():
-        dockerfile = output_dir / "Dockerfile"
-        dockerfile.write_text(
-            dockerfile.read_text().replace(
-                "RUN uv sync --frozen ",
-                "# No uv.lock was exported: dependencies resolve at build time.\nRUN uv sync ",
+    try:
+        lock = project_root / "uv.lock"
+        has_lock = not standalone and lock.is_file() and not lock.is_symlink()
+        if has_lock:
+            # ``copy2`` would silently copy *into* a directory.
+            if (output_dir / "uv.lock").is_dir():
+                raise EjectError(f"Refusing to overwrite directory {output_dir / 'uv.lock'}")
+            shutil.copy2(lock, output_dir / "uv.lock")
+            copied.append("uv.lock")
+            copied.sort()
+        else:
+            (output_dir / "uv.lock").unlink(missing_ok=True)
+        if standalone:
+            return
+        if not has_lock and (project_root / "pyproject.toml").is_file():
+            dockerfile = output_dir / "Dockerfile"
+            dockerfile.write_text(
+                dockerfile.read_text().replace(
+                    "RUN uv sync --frozen ",
+                    "# No uv.lock was exported: dependencies resolve at build time.\nRUN uv sync ",
+                )
             )
-        )
-        msg = (
-            "No uv.lock in the project: the exported Dockerfile resolves dependencies "
-            "at build time. Run `uv lock` and re-eject to pin them."
-        )
-        logger.warning(msg)
-        if warnings_out is not None:
-            warnings_out.append(msg)
-    (output_dir / ".dockerignore").write_text(_read_template("dockerignore.tpl") + "\ndata/\n")
+            msg = (
+                "No uv.lock in the project: the exported Dockerfile resolves dependencies "
+                "at build time. Run `uv lock` and re-eject to pin them."
+            )
+            logger.warning(msg)
+            if warnings_out is not None:
+                warnings_out.append(msg)
+        (output_dir / ".dockerignore").write_text(_read_template("dockerignore.tpl") + "\ndata/\n")
+    except OSError as exc:
+        raise EjectError(f"Could not write the export's deploy files: {exc}") from exc
 
 
 class _EnvFieldMeta:
