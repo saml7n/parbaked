@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import logging
+import re
+from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
 
@@ -10,9 +13,13 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlmodel import Session, select
 
+from parbaked import queue
+from parbaked.admin import _render_job_row
 from parbaked.app import Parbaked
 from parbaked.auth.models import User
 from parbaked.email import ConsoleEmail
+from parbaked.logging import audit_logger
+from parbaked.queue import JobRecord
 from tests._admin_helpers import admin_login, admin_post
 
 
@@ -177,9 +184,9 @@ def test_dashboard_sign_out_form_inside_header_container(setup) -> None:
     sub_open = body.find('class="sub"')
     assert sub_open >= 0, "missing .sub header container"
     # Container is a <div>, not a <p>, so <form> is allowed inside.
-    assert body[body.rfind("<", 0, sub_open):sub_open + len('class="sub"')].startswith(
-        "<div"
-    ), "expected the .sub header to be a <div>, not a <p> (forms aren't valid inside <p>)"
+    assert body[body.rfind("<", 0, sub_open) : sub_open + len('class="sub"')].startswith("<div"), (
+        "expected the .sub header to be a <div>, not a <p> (forms aren't valid inside <p>)"
+    )
     container_close = body.find("</div>", sub_open)
     form_open = body.find("<form", sub_open)
     assert 0 < form_open < container_close, (
@@ -420,9 +427,7 @@ def test_rejected_table_shows_rejected_at(setup) -> None:
 
     # Grab the actual revoked_at timestamp set by reject_user.
     with Session(pb.engine) as s:
-        u = s.exec(
-            select(User).where(User.email == "rejected@example.com")
-        ).first()
+        u = s.exec(select(User).where(User.email == "rejected@example.com")).first()
         assert u.approved_at is None  # confirm precondition
         assert u.revoked_at is not None
         expected_when = u.revoked_at.strftime("%Y-%m-%d %H:%M")
@@ -442,24 +447,24 @@ def test_rejected_table_shows_rejected_at(setup) -> None:
     assert "rejected@example.com" in rejected_section
 
 
-# -------------------- jobs dashboard (#446) --------------------
-#
-# The new ``/auth/admin/jobs`` page renders the durable queue with
-# status filter chips + offset paging. Display-only at a4; action
-# buttons (retry / cancel / purge from the browser) land in a5 (#447).
+# -------------------- jobs dashboard --------------------
 
 
-def test_jobs_dashboard_renders_on_empty_queue(setup) -> None:
-    """A brand-new project with no jobs must render cleanly — empty
-    state shows the "No jobs match this filter" line, filter chips
-    are present, and pager reads "page 1 of 1"."""
+@pytest.mark.parametrize("status_filter", ["all", "failed"])
+def test_jobs_dashboard_renders_on_empty_queue(setup, monkeypatch, status_filter) -> None:
+    monkeypatch.setattr(queue, "_REGISTRY", {})
     client, _ = setup
     _sign_in(client)
-    r = client.get("/auth/admin/jobs")
+    r = client.get("/auth/admin/jobs", params={"status": status_filter})
     assert r.status_code == 200
     body = r.text
     assert "parbaked admin · jobs" in body
-    assert "No jobs match this filter." in body
+    assert "No jobs yet." in body
+    assert "No jobs match this filter." not in body
+    assert "from parbaked import queue as q" in body
+    assert "@q.register\ndef send_welcome_email(user_id: str) -&gt; None:" in body
+    assert 'q.enqueue(send_welcome_email, user_id="...")' in body
+    assert 'docs/queue.md">docs/queue.md</a>' in body
     # Every status chip must be present so a future name addition trips
     # this test if we forget to update the renderer.
     for chip in ("all", "pending", "running", "done", "failed", "cancelled"):
@@ -487,31 +492,39 @@ def test_jobs_dashboard_lists_existing_rows(setup) -> None:
 
     client, pb = setup
     with Session(pb.engine) as session:
-        session.add(JobRecord(
-            function_ref="m.pending_fn",
-            args_json='{"k": "v"}',
-            status="pending",
-        ))
-        session.add(JobRecord(
-            function_ref="m.done_fn",
-            args_json="{}",
-            status="done",
-            completed_at=datetime(2026, 5, 1, tzinfo=UTC),
-        ))
-        session.add(JobRecord(
-            function_ref="m.failed_fn",
-            args_json="{}",
-            status="failed",
-            attempts=3,
-            last_error="RuntimeError('upstream 5xx')",
-            completed_at=datetime(2026, 5, 1, tzinfo=UTC),
-        ))
-        session.add(JobRecord(
-            function_ref="m.cancelled_fn",
-            args_json="{}",
-            status="cancelled",
-            completed_at=datetime(2026, 5, 1, tzinfo=UTC),
-        ))
+        session.add(
+            JobRecord(
+                function_ref="m.pending_fn",
+                args_json='{"k": "v"}',
+                status="pending",
+            )
+        )
+        session.add(
+            JobRecord(
+                function_ref="m.done_fn",
+                args_json="{}",
+                status="done",
+                completed_at=datetime(2026, 5, 1, tzinfo=UTC),
+            )
+        )
+        session.add(
+            JobRecord(
+                function_ref="m.failed_fn",
+                args_json="{}",
+                status="failed",
+                attempts=3,
+                last_error="RuntimeError('upstream 5xx')",
+                completed_at=datetime(2026, 5, 1, tzinfo=UTC),
+            )
+        )
+        session.add(
+            JobRecord(
+                function_ref="m.cancelled_fn",
+                args_json="{}",
+                status="cancelled",
+                completed_at=datetime(2026, 5, 1, tzinfo=UTC),
+            )
+        )
         session.commit()
 
     _sign_in(client)
@@ -541,18 +554,22 @@ def test_jobs_dashboard_status_filter_narrows_table(setup) -> None:
 
     client, pb = setup
     with Session(pb.engine) as session:
-        session.add(JobRecord(
-            function_ref="m.fn",
-            args_json="{}",
-            status="pending",
-        ))
-        session.add(JobRecord(
-            function_ref="m.fn",
-            args_json="{}",
-            status="failed",
-            attempts=3,
-            last_error="boom",
-        ))
+        session.add(
+            JobRecord(
+                function_ref="m.fn",
+                args_json="{}",
+                status="pending",
+            )
+        )
+        session.add(
+            JobRecord(
+                function_ref="m.fn",
+                args_json="{}",
+                status="failed",
+                attempts=3,
+                last_error="boom",
+            )
+        )
         session.commit()
 
     _sign_in(client)
@@ -570,16 +587,185 @@ def test_jobs_dashboard_status_filter_narrows_table(setup) -> None:
 
 
 @pytest.mark.parametrize("status_filter", ["zzzbogus", '<em title="sample">not-a-status</em>'])
-def test_jobs_dashboard_invalid_status_silently_coerces_to_all(setup, status_filter) -> None:
+def test_jobs_dashboard_invalid_status_silently_coerces_to_all(
+    setup, monkeypatch, status_filter
+) -> None:
     """A bookmark referencing a removed status doesn't 4xx — the
     renderer coerces to 'all'. Operators bookmarking the page
     shouldn't get a hard error on a future status rename."""
     client, _ = setup
+    monkeypatch.setattr(queue, "_REGISTRY", {"jobs.example": lambda: None})
     _sign_in(client)
     r = client.get("/auth/admin/jobs", params={"status": status_filter})
     assert r.status_code == 200
     assert "No jobs match this filter." in r.text
     assert status_filter not in r.text
+
+
+def _seed_job(pb, status, **extra) -> int:
+    with Session(pb.engine) as session:
+        row = JobRecord(function_ref="jobs.example", args_json="{}", status=status, **extra)
+        session.add(row)
+        session.commit()
+        return row.id
+
+
+def test_jobs_dashboard_empty_filter_is_not_onboarding_when_jobs_exist(setup, monkeypatch) -> None:
+    monkeypatch.setattr(queue, "_REGISTRY", {})
+    client, pb = setup
+    _seed_job(pb, "pending")
+    _sign_in(client)
+    response = client.get("/auth/admin/jobs?status=failed")
+    assert response.status_code == 200
+    assert "No jobs match this filter." in response.text
+    assert "No jobs yet." not in response.text
+
+
+@pytest.mark.parametrize(
+    ("job_status", "scheduled", "recurring_key", "actions"),
+    [
+        ("pending", False, None, ["cancel", "purge"]),
+        ("pending", True, None, ["cancel", "purge"]),
+        ("running", False, None, ["cancel"]),
+        ("failed", False, None, ["retry", "purge"]),
+        ("done", False, None, ["purge"]),
+        ("cancelled", False, None, ["purge"]),
+        ("pending", True, "jobs.daily", []),
+        ("failed", False, "jobs.daily", ["purge"]),
+    ],
+)
+def test_jobs_dashboard_row_actions(setup, job_status, scheduled, recurring_key, actions) -> None:
+    client, pb = setup
+    run_after = datetime(2030, 1, 2, 3, 4, 5, tzinfo=UTC) if scheduled else None
+    job_id = _seed_job(pb, job_status, run_after=run_after, recurring_key=recurring_key)
+    _sign_in(client)
+    client.cookies.delete("parbaked_admin_csrf", path="/auth/admin")
+    response = client.get("/auth/admin/jobs")
+    assert response.status_code == 200
+    body = response.text
+    assert re.findall(r'data-job-action="([^"]+)"', body) == actions
+    for action in actions:
+        assert f'data-url="/auth/admin/api/jobs/{job_id}/{action}"' in body
+    csrf = client.cookies["parbaked_admin_csrf"]
+    assert f'data-csrf="{csrf}"' in body
+    nonce = re.search(r'<script nonce="([^"]+)"', body)[1]
+    assert f"'nonce-{nonce}'" in response.headers["Content-Security-Policy"]
+    assert client.get("/auth/admin/jobs?type=recurring").status_code == 200
+    assert client.cookies["parbaked_admin_csrf"] == csrf
+    if scheduled:
+        assert "run_after: 2030-01-02T03:04:05+00:00" in body
+
+
+def test_render_job_row_displays_naive_run_after_as_utc() -> None:
+    row = JobRecord(function_ref="jobs.example", id=1, run_after=datetime(2030, 1, 2, 3, 4, 5))
+    assert "run_after: 2030-01-02T03:04:05+00:00" in _render_job_row(row, "/auth/admin")
+
+
+@pytest.mark.parametrize(
+    ("action", "initial", "expected", "transport"),
+    [
+        ("retry", "failed", "pending", "header"),
+        ("cancel", "pending", "cancelled", "json"),
+        ("purge", "pending", None, "form"),
+        ("purge", "failed", None, "header"),
+        ("purge", "done", None, "header"),
+        ("purge", "cancelled", None, "header"),
+    ],
+)
+def test_admin_job_action_updates_one_row_and_audits(
+    setup, caplog, action, initial, expected, transport
+) -> None:
+    client, pb = setup
+    job_id = _seed_job(pb, initial, attempts=3, last_error="synthetic error")
+    sibling_id = _seed_job(pb, initial)
+    _sign_in(client)
+    csrf = client.cookies["parbaked_admin_csrf"]
+    options = {
+        "header": {"headers": {"X-CSRF-Token": csrf}},
+        "json": {"json": {"_csrf": csrf}},
+        "form": {"data": {"_csrf": csrf}},
+    }
+    with caplog.at_level(logging.INFO, logger=audit_logger().name):
+        response = client.post(f"/auth/admin/api/jobs/{job_id}/{action}", **options[transport])
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
+    assert response.json()["id"] == job_id
+    with Session(pb.engine) as session:
+        row = session.get(JobRecord, job_id)
+        assert session.get(JobRecord, sibling_id).status == initial
+        if expected is None:
+            assert row is None
+            assert response.json()["deleted"] == 1
+        else:
+            assert response.json()["status"] == row.status == expected
+            if action == "retry":
+                assert row.attempts == 0 and row.last_error is None
+            else:
+                assert row.completed_at is not None
+    (event,) = [record for record in caplog.records if record.msg == f"admin.jobs.{action}"]
+    assert (event.user_id, event.action, event.job_id, event.success) == (
+        "admin",
+        action,
+        job_id,
+        True,
+    )
+    assert event.created > 0
+
+
+@pytest.mark.parametrize("action", ["retry", "cancel", "purge"])
+def test_admin_job_action_requires_session_and_csrf(setup, action) -> None:
+    client, pb = setup
+    job_id = _seed_job(pb, "failed" if action == "retry" else "pending")
+    url = f"/auth/admin/api/jobs/{job_id}/{action}"
+    assert client.post(url, follow_redirects=False).status_code == 401
+    _sign_in(client)
+    assert client.post(url).status_code == 403
+    assert client.post(url, headers={"X-CSRF-Token": "wrong"}).status_code == 403
+    assert client.post(url, json={"_csrf": "☃"}).status_code == 403
+    assert client.post(url, data={"_csrf": "wrong"}).status_code == 403
+    csrf = client.cookies["parbaked_admin_csrf"]
+    client.cookies.delete("parbaked_admin_csrf", path="/auth/admin")
+    assert client.post(url, headers={"X-CSRF-Token": csrf}).status_code == 403
+    with Session(pb.engine) as session:
+        assert session.get(JobRecord, job_id).status == (
+            "failed" if action == "retry" else "pending"
+        )
+
+
+@pytest.mark.parametrize("action", ["retry", "cancel", "purge"])
+def test_admin_job_action_rejects_running_and_missing_rows(setup, action) -> None:
+    client, pb = setup
+    job_id = _seed_job(pb, "running")
+    _sign_in(client)
+    headers = {"X-CSRF-Token": client.cookies["parbaked_admin_csrf"]}
+    response = client.post(f"/auth/admin/api/jobs/{job_id}/{action}", headers=headers)
+    assert response.status_code == 409
+    assert "running" in response.json()["detail"]
+    assert client.post(f"/auth/admin/api/jobs/9999/{action}", headers=headers).status_code == 404
+    with Session(pb.engine) as session:
+        assert session.get(JobRecord, job_id).status == "running"
+
+
+@pytest.mark.parametrize(
+    ("action", "initial", "recurring_key"),
+    [
+        ("cancel", "done", None),
+        ("cancel", "pending", "jobs.daily"),
+        ("retry", "failed", "jobs.daily"),
+        ("purge", "pending", "jobs.daily"),
+    ],
+)
+def test_admin_job_action_respects_terminal_and_recurring_guards(
+    setup, action, initial, recurring_key
+) -> None:
+    client, pb = setup
+    job_id = _seed_job(pb, initial, recurring_key=recurring_key)
+    _sign_in(client)
+    headers = {"X-CSRF-Token": client.cookies["parbaked_admin_csrf"]}
+    response = client.post(f"/auth/admin/api/jobs/{job_id}/{action}", headers=headers)
+    assert response.status_code == 409
+    with Session(pb.engine) as session:
+        assert session.get(JobRecord, job_id).status == initial
 
 
 @pytest.mark.parametrize("status_filter", ["all", "done"])
@@ -593,11 +779,13 @@ def test_jobs_dashboard_paginates(setup, status_filter) -> None:
     client, pb = setup
     with Session(pb.engine) as session:
         for i in range(120):
-            session.add(JobRecord(
-                function_ref=f"m.fn_{i}",
-                args_json="{}",
-                status="done",
-            ))
+            session.add(
+                JobRecord(
+                    function_ref=f"m.fn_{i}",
+                    args_json="{}",
+                    status="done",
+                )
+            )
         session.commit()
 
     _sign_in(client)
@@ -621,11 +809,13 @@ def test_jobs_dashboard_first_page_disables_prev(setup) -> None:
 
     client, pb = setup
     with Session(pb.engine) as session:
-        session.add(JobRecord(
-            function_ref="m.fn",
-            args_json="{}",
-            status="done",
-        ))
+        session.add(
+            JobRecord(
+                function_ref="m.fn",
+                args_json="{}",
+                status="done",
+            )
+        )
         session.commit()
 
     _sign_in(client)
