@@ -15,6 +15,7 @@ from uuid import uuid4
 import bcrypt
 import pytest
 from sqlalchemy import (
+    CHAR,
     CheckConstraint,
     Column,
     Enum,
@@ -23,6 +24,7 @@ from sqlalchemy import (
     Integer,
     String,
     Table,
+    Text,
     UniqueConstraint,
     Uuid,
 )
@@ -521,6 +523,58 @@ def test_sqlite_csv_restore_normalizes_partly_null_parent_key(
     finally:
         engine.dispose()
         mapper.dispose()
+
+
+@pytest.mark.parametrize("standalone", [False, True], ids=["default", "standalone"])
+def test_sqlite_csv_restore_keeps_distinct_uuid_shaped_text_keys(
+    project: Path, standalone: bool
+) -> None:
+    Table(
+        "collection",
+        SQLModel.metadata,
+        Column("owner", Uuid, ForeignKey("users.id"), primary_key=True),
+        Column("label", String, primary_key=True),
+    )
+    Table(
+        "notes",
+        SQLModel.metadata,
+        Column("owner", Text, primary_key=True),
+        Column("label", String),
+        Column("text_code", CHAR(32)),
+        ForeignKeyConstraint(["owner", "label"], ["collection.owner", "collection.label"]),
+    )
+    Table(
+        "replies",
+        SQLModel.metadata,
+        Column("id", Integer, primary_key=True),
+        Column("owner", Text, ForeignKey("notes.owner"), nullable=False),
+    )
+    eject(project / "bootstrap")
+    uid = uuid4()
+    keys = [str(uid), uid.hex]
+    with closing(sqlite3.connect(project / "source.db")) as source, source:
+        source.execute("PRAGMA foreign_keys = ON")
+        source.executemany("INSERT INTO notes VALUES (?, NULL, ?)", [(key, key) for key in keys])
+        source.executemany("INSERT INTO replies VALUES (?, ?)", enumerate(keys, start=1))
+
+    out = eject(project / "export", standalone=standalone)
+    (out / "data/restore.sqlite3").unlink()
+    database = project / "restored.db"
+    proc = subprocess.run(
+        [sys.executable, "-I", "restore_sqlite.py", str(database)],
+        cwd=out,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    with closing(sqlite3.connect(database)) as restored:
+        assert restored.execute(
+            "SELECT owner, label, text_code FROM notes ORDER BY owner"
+        ).fetchall() == [(key, None, key) for key in sorted(keys)]
+        assert restored.execute("SELECT owner FROM replies ORDER BY id").fetchall() == [
+            (key,) for key in keys
+        ]
+        assert restored.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
 @pytest.mark.parametrize("standalone", [False, True], ids=["default", "standalone"])

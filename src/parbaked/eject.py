@@ -25,7 +25,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from pydantic import ValidationError as _PydValidationError
-from sqlalchemy import CheckConstraint, Table, inspect, text
+from sqlalchemy import CheckConstraint, Table, Uuid, inspect, text
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy import column as sa_column
 from sqlalchemy.dialects import postgresql, sqlite
@@ -1804,8 +1804,20 @@ def eject(
     # it's the closer of the two to a generic SQL dump.
     fallback_ddl = sqlite_ddl if live_dialect != "postgresql" else postgres_ddl
     (output_dir / "schema.sql").write_bytes(fallback_ddl.encode("utf-8"))
-    shutil.copyfile(
-        Path(__file__).with_name("_eject_restore_sqlite.py"), output_dir / "restore_sqlite.py"
+    uuid_columns = {
+        table.name: names
+        for table in [*(model.__table__ for model in _EXPORTED_TABLES), *consumer_tables]
+        if (names := [column.name for column in table.columns if isinstance(column.type, Uuid)])
+    }
+    restore_script = (
+        Path(__file__).with_name("_eject_restore_sqlite.py").read_text(encoding="utf-8")
+    )
+    (output_dir / "restore_sqlite.py").write_bytes(
+        restore_script.replace(
+            "_EXPORTED_UUID_COLUMNS: dict[str, list[str]] = {}",
+            f"_EXPORTED_UUID_COLUMNS: dict[str, list[str]] = {uuid_columns!r}",
+            1,
+        ).encode("utf-8")
     )
 
     # Data CSVs — parbaked-owned first, then consumer.
