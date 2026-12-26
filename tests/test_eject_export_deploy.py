@@ -194,3 +194,19 @@ def test_csv_restore_keeps_literal_marker_blobs_and_key_ids(tmp_path):
     assert rows[1][3:] == (-1, b"")
     assert key == (key_id.hex, user_id.hex, "\\N")
     assert revoked == (None,)
+
+
+def test_postgres_schema_unions_labels_of_a_shared_enum_name(tmp_path):
+    class Shirt(SQLModel, table=True):
+        id: int | None = Field(default=None, primary_key=True)
+        size: str = Field(sa_column=Column(SAEnum("small", "large", name="garment")))
+
+    class Hat(SQLModel, table=True):
+        id: int | None = Field(default=None, primary_key=True)
+        size: str = Field(sa_column=Column(SAEnum("large", "huge", name="garment")))
+
+    config = _boot(tmp_path)
+    schema = (eject(tmp_path / "out", config=config) / "schema.postgres.sql").read_text()
+
+    assert schema.count("CREATE TYPE garment") == 1
+    assert "CREATE TYPE garment AS ENUM ('large', 'huge', 'small')" in schema

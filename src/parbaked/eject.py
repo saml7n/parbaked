@@ -166,8 +166,7 @@ def _collect_enum_types(consumer_tables: list | None = None) -> list[SAEnum]:
     fails to load with ``ERROR: type "..." does not exist``.
     """
     dialect = postgresql.dialect()
-    seen: set[tuple[str | None, str]] = set()
-    enums: list[SAEnum] = []
+    found: dict[tuple[str | None, str], list[SAEnum]] = {}
     tables = [model.__table__ for model in _EXPORTED_TABLES] + list(consumer_tables or [])
     for table in tables:
         for column in table.columns:
@@ -178,10 +177,11 @@ def _collect_enum_types(consumer_tables: list | None = None) -> list[SAEnum]:
                 col_type = col_type.item_type.dialect_impl(dialect)
             if not isinstance(col_type, SAEnum) or not col_type.native_enum:
                 continue
-            key = (col_type.schema, col_type.name)
-            if key not in seen:
-                seen.add(key)
-                enums.append(col_type)
+            found.setdefault((col_type.schema, col_type.name), []).append(col_type)
+    enums: list[SAEnum] = []
+    for (schema, name), col_types in found.items():
+        labels = dict.fromkeys(label for col_type in col_types for label in col_type.enums)
+        enums.append(postgresql.ENUM(*labels, name=name, schema=schema))
     return enums
 
 
