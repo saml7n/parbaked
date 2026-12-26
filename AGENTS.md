@@ -904,6 +904,8 @@ The `Parbaked` class at `parbaked.app.Parbaked` still exists but is no longer pa
 
 ## MCP tool surface
 
+Start the stdio MCP server with either `parbaked mcp` (in-CLI subcommand for local use) or `parbaked-mcp` (standalone console script alias for MCP registries and auto-discovery; both invoke `parbaked.mcp.server:run` with no arguments).
+
 The canonical list of MCP tools the `parbaked mcp` server registers. Names here are the registered tool names (no `tool_` prefix — that prefix is internal to the Python function names in `src/parbaked/mcp/server.py`). This table is the **authoritative spec**: an agent reading this list can rely on every name being callable on a running `parbaked mcp` server. Drift between this table and the registered surface fails [`tests/test_mcp_tool_spec.py`](tests/test_mcp_tool_spec.py).
 
 | Tool | Purpose |
