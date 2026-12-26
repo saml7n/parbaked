@@ -45,9 +45,10 @@ def _identifier(value: str) -> str:
     return f'"{value}"'
 
 
-def _references_table(ddl: str, table_name: str) -> bool:
+def _referenced_tables(ddl: str, kind: str) -> Iterator[tuple[str | None, str]]:
     tokens = [t.lower() for t in _SQL_TOKENS.findall(ddl) if not t.startswith(("--", "/*"))]
-    start = next((i for i, t in enumerate(tokens) if t in {"when", "begin"}), len(tokens))
+    body_markers = {"as"} if kind == "view" else {"when", "begin"}
+    start = next((i for i, t in enumerate(tokens) if t in body_markers), len(tokens))
     from_levels: set[int] = set()
     depth = 0
     for pos in range(start, len(tokens)):
@@ -63,37 +64,75 @@ def _references_table(ddl: str, table_name: str) -> bool:
             "order",
             "having",
             "limit",
-            "window",
             "returning",
             "union",
             "except",
             "intersect",
             ";",
-        }:
+        } or (token == "window" and tokens[pos + 2 : pos + 3] == ["as"]):
             from_levels.discard(depth)
         elif token == "from":
             from_levels.add(depth)
-        if token not in {"into", "update", "from", "join"} and not (
-            token == "," and depth in from_levels
-        ):
+        from_source = token in {"from", "join"} or (token == "," and depth in from_levels)
+        if not from_source and token not in {"into", "update"}:
             continue
 
         name_pos = pos + 1
         if token == "update" and tokens[name_pos : name_pos + 1] == ["or"]:
             name_pos += 2
         while name_pos < len(tokens) and tokens[name_pos] == "(":
-            if token in {"from", "join"}:
+            if from_source and tokens[name_pos + 1 : name_pos + 2] not in (
+                ["select"],
+                ["with"],
+                ["values"],
+            ):
                 from_levels.add(depth + name_pos - pos)
             name_pos += 1
+        schema = None
         if name_pos + 2 < len(tokens) and tokens[name_pos + 1] == ".":
+            schema = _unquote_sql_name(tokens[name_pos])
             name_pos += 2
         if name_pos < len(tokens):
-            name = tokens[name_pos]
-            if name[0] in "\"'`[":
-                name = name[1:-1]
-            if name == table_name.lower():
-                return True
-    return False
+            yield schema, _unquote_sql_name(tokens[name_pos])
+
+
+def _unquote_sql_name(token: str) -> str:
+    if token.startswith("["):
+        return token[1:-1]
+    if token[0] in "\"'`":
+        return token[1:-1].replace(token[0] * 2, token[0])
+    return token
+
+
+def _dependent_trigger(conn: Connection, table_name: str, owned_triggers: set[str]) -> str | None:
+    objects = conn.exec_driver_sql(
+        "SELECT 'main' AS db, type, name, sql FROM main.sqlite_schema "
+        "WHERE type IN ('table', 'view', 'trigger') "
+        "UNION ALL SELECT 'temp', type, name, sql FROM temp.sqlite_schema "
+        "WHERE type IN ('table', 'view', 'trigger') ORDER BY db, name"
+    ).all()
+    temp_relations = {
+        obj.name.lower() for obj in objects if obj.db == "temp" and obj.type != "trigger"
+    }
+
+    def references(obj) -> set[tuple[str, str]]:
+        return {
+            (schema or ("temp" if obj.db == "temp" and name in temp_relations else "main"), name)
+            for schema, name in _referenced_tables(obj.sql, obj.type)
+        }
+
+    dependent = {("main", table_name.lower())}
+    views = {(obj.db, obj.name.lower()): references(obj) for obj in objects if obj.type == "view"}
+    while related := {key for key, refs in views.items() if refs & dependent} - dependent:
+        dependent.update(related)
+    for obj in objects:
+        if (
+            obj.type == "trigger"
+            and not (obj.db == "main" and obj.name in owned_triggers)
+            and references(obj) & dependent
+        ):
+            return obj.name
+    return None
 
 
 def _unique_column(col: Column) -> bool:
@@ -372,17 +411,12 @@ class FTSIndex(Generic[T]):
                 if trigger.sql.lower().startswith(prefix.lower()):
                     owned_triggers.add(trigger.name)
             if existing is not None:
-                triggers = conn.exec_driver_sql(
-                    "SELECT name, sql FROM main.sqlite_schema WHERE type = 'trigger' ORDER BY name"
-                )
-                for trigger in triggers:
-                    if trigger.name not in owned_triggers and _references_table(
-                        trigger.sql, existing.name
-                    ):
-                        raise FTSError(
-                            f"Cannot drop FTS5 index {existing.name!r}: "
-                            f"custom trigger {trigger.name!r} still references it"
-                        )
+                trigger = _dependent_trigger(conn, existing.name, owned_triggers)
+                if trigger is not None:
+                    raise FTSError(
+                        f"Cannot drop FTS5 index {existing.name!r}: "
+                        f"custom trigger {trigger!r} still references it"
+                    )
             for name in sorted(owned_triggers):
                 conn.exec_driver_sql(f"DROP TRIGGER main.{_identifier(name)}")
             if existing is not None:

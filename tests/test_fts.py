@@ -383,6 +383,83 @@ def test_drop_refuses_to_strand_trigger_on_another_table_that_reads_index(notes_
     index.drop(notes_db)
 
 
+@pytest.mark.parametrize(
+    ("setup", "trigger_type", "trigger_name", "source"),
+    [
+        pytest.param(
+            ("CREATE VIEW report_view AS SELECT * FROM fts_test_note_fts",),
+            "",
+            "prepare_report",
+            "report_view",
+            id="main-view",
+        ),
+        pytest.param(
+            (
+                "CREATE VIEW report_view AS SELECT * FROM fts_test_note_fts",
+                "CREATE TEMP VIEW report_summary AS SELECT * FROM main.report_view",
+            ),
+            "TEMP ",
+            "prepare_report",
+            "report_summary",
+            id="cross-schema-view-chain",
+        ),
+        pytest.param(
+            (),
+            "",
+            "prepare_report",
+            "report_request AS outer_request, (report_request AS inner_request, fts_test_note_fts)",
+            id="parenthesized-comma-join",
+        ),
+        pytest.param(
+            (),
+            "",
+            "prepare_report",
+            "report_request window, fts_test_note_fts",
+            id="window-alias-before-comma",
+        ),
+        pytest.param(
+            (),
+            "TEMP ",
+            "fts_test_note_fts_insert",
+            "main.fts_test_note_fts",
+            id="temp-trigger-with-owned-name",
+        ),
+    ],
+)
+def test_drop_refuses_indirect_and_temp_trigger_dependencies(
+    notes_db, index, setup, trigger_type, trigger_name, source
+):
+    index.ensure(notes_db)
+    with notes_db.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE report_request (id INTEGER)")
+        for stmt in setup:
+            conn.exec_driver_sql(stmt)
+        conn.exec_driver_sql(
+            f"CREATE {trigger_type}TRIGGER {trigger_name} AFTER INSERT ON report_request BEGIN "
+            f"SELECT count(*) FROM {source}; END"
+        )
+    with pytest.raises(FTSError, match=f"custom trigger '{trigger_name}'"):
+        index.drop(notes_db)
+    with notes_db.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO report_request (id) VALUES (1)")
+        schema = "temp" if trigger_type else "main"
+        conn.exec_driver_sql(f"DROP TRIGGER {schema}.{trigger_name}")
+    index.drop(notes_db)
+
+
+def test_drop_allows_temp_trigger_that_references_only_a_shadowing_view(notes_db, index):
+    index.ensure(notes_db)
+    with notes_db.begin() as conn:
+        conn.exec_driver_sql("CREATE TEMP VIEW fts_test_note_fts AS SELECT 1")
+        conn.exec_driver_sql(
+            "CREATE TEMP TRIGGER prepare_note AFTER INSERT ON main.fts_test_note BEGIN "
+            "SELECT count(*) FROM fts_test_note_fts; END"
+        )
+    index.drop(notes_db)
+    with notes_db.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO fts_test_note (title) VALUES ('still works')")
+
+
 def test_drop_without_index_only_cleans_up_triggers_on_source_table(notes_db, index):
     index.ensure(notes_db)
     with notes_db.begin() as conn:
