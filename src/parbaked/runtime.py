@@ -1142,7 +1142,10 @@ def _create_app_inner(
         pb.engine.url.database if pb.engine.url.get_backend_name() == "sqlite" else None
     )
     _start_backup_services(
-        app, pb.config, sqlite_database, Path(merged_kwargs["project_root"]).resolve()
+        app,
+        pb.config,
+        sqlite_database,
+        Path(merged_kwargs.get("project_root") or project_root).resolve(),
     )
 
     if show_banner:

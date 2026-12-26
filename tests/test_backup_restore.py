@@ -1397,6 +1397,18 @@ def test_backup_dir_uses_explicit_project_root(tmp_path: Path) -> None:
         assert app.state.parbaked_db_path == (other / "app.db").resolve()
 
 
+def test_create_app_accepts_none_project_root(tmp_path: Path) -> None:
+    from parbaked.runtime import create_app
+
+    (tmp_path / "routes").mkdir()
+    (tmp_path / "parbaked.toml").write_text(
+        f'database_url = "sqlite:///{(tmp_path / "app.db").as_posix()}"\n'
+    )
+    app = create_app(config_path=tmp_path / "parbaked.toml", project_root=None)
+    with TestClient(app):
+        assert app.state.parbaked_db_path == (tmp_path / "app.db").resolve()
+
+
 def test_cli_backup_refuses_locked_default_destination(project: Path) -> None:
     bk = project / ".parbaked" / "backups"
     bk.mkdir(parents=True)
