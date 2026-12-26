@@ -50,15 +50,33 @@ from parbaked._kernel_routes import (
 )
 
 
+def _upload_file_slots(ann: object) -> int:
+    """Return how many upload-file slots an annotation represents (0 if not an UploadFile)."""
+    import types
+    from collections.abc import Sequence
+    from typing import Union, get_args, get_origin
+
+    if isinstance(ann, type) and issubclass(ann, UploadFile):
+        return 1
+    origin = get_origin(ann)
+    args = get_args(ann)
+    if origin in (Union, types.UnionType):
+        return max((_upload_file_slots(a) for a in args), default=0)
+    if (
+        isinstance(origin, type)
+        and issubclass(origin, (list, tuple, set, Sequence))
+        and any(_upload_file_slots(a) > 0 for a in args)
+    ):
+        return 10
+    return 0
+
+
 def _count_dependant_upload_files(dependant: object) -> int:
     count = 0
     for param in getattr(dependant, "body_params", None) or ():
         field_info = getattr(param, "field_info", None)
         ann = getattr(field_info, "annotation", None)
-        if (isinstance(ann, type) and issubclass(ann, UploadFile)) or any(
-            isinstance(a, type) and issubclass(a, UploadFile) for a in getattr(ann, "__args__", ())
-        ):
-            count += 1
+        count += _upload_file_slots(ann)
     for sub in getattr(dependant, "dependencies", None) or ():
         count += _count_dependant_upload_files(sub)
     return count

@@ -175,6 +175,25 @@ def resolve_uploads_root(config: object = None, *, project_root: Path | None = N
     return (base / p).resolve()
 
 
+_DEFAULT_MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+_DEFAULT_ALLOWED_MIME_TYPES: tuple[str, ...] = ()
+
+
+def _validate_upload_mime(content_type: str | None, allowed: tuple[str, ...] | list[str]) -> None:
+    if not allowed:
+        return
+    ct = (content_type or "").split(";", 1)[0].strip().lower()
+    for pattern in allowed:
+        p = pattern.strip().lower()
+        if not p:
+            continue
+        if p == "*/*" or p == ct:
+            return
+        if p.endswith("/*") and ct.startswith(p[:-1]):
+            return
+    raise UploadError(f"Unsupported media type: {ct or 'unknown'}.", status_code=415)
+
+
 def save_upload(
     file: object,
     *,
@@ -191,10 +210,27 @@ def save_upload(
     )
     if not safe_name or ".." in safe_name:
         raise UploadError("Invalid filename.", status_code=400)
-    dest = (root / str(table) / str(row_id) / safe_name).resolve()
+    allowed = getattr(config, "allowed_mime_types", None)
+    if allowed is None:
+        allowed = _DEFAULT_ALLOWED_MIME_TYPES
+    _validate_upload_mime(getattr(file, "content_type", None), allowed)
+    row_dir = (root / str(table) / str(row_id)).resolve()
+    if not row_dir.is_relative_to(root):
+        raise UploadError("Resolved upload path escapes uploads root.", status_code=400)
+    row_dir.mkdir(parents=True, exist_ok=True)
+    candidate = safe_name
+    stem = Path(safe_name).stem
+    suffix = Path(safe_name).suffix
+    idx = 1
+    while (row_dir / candidate).exists():
+        candidate = f"{stem}_{idx}{suffix}"
+        idx += 1
+    dest = (row_dir / candidate).resolve()
     if not dest.is_relative_to(root):
         raise UploadError("Resolved upload path escapes uploads root.", status_code=400)
-    max_bytes = getattr(config, "max_size_bytes", 10 * 1024 * 1024)
+    max_bytes = getattr(config, "max_size_bytes", None)
+    if max_bytes is None:
+        max_bytes = _DEFAULT_MAX_UPLOAD_BYTES
     chunks: list[bytes] = []
     total = 0
     while True:
@@ -205,9 +241,60 @@ def save_upload(
         if total > max_bytes:
             raise UploadError("File exceeds maximum allowed size.", status_code=413)
         chunks.append(chunk)
-    dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(b"".join(chunks))
-    return f"{table}/{row_id}/{safe_name}"
+    return f"{table}/{row_id}/{candidate}"
+
+
+def sign_upload_url(
+    relative_path: str,
+    *,
+    secret: str,
+    expires_in: int | None = None,
+    config: object = None,
+    now: int | None = None,
+) -> str:
+    import hashlib
+    import hmac
+    import time as _time
+    from urllib.parse import quote
+
+    ttl = (
+        int(expires_in)
+        if expires_in is not None
+        else int(getattr(config, "signed_url_ttl_seconds", 3600))
+    )
+    current = int(_time.time()) if now is None else int(now)
+    expires = current + ttl
+    sig = hmac.new(
+        secret.encode(), f"{relative_path}:{expires}".encode(), hashlib.sha256
+    ).hexdigest()
+    quoted = "/".join(quote(p, safe="") for p in relative_path.split("/"))
+    return f"/uploads/{quoted}?expires={expires}&sig={sig}"
+
+
+def verify_upload_signature(
+    relative_path: str,
+    *,
+    expires: str | int,
+    sig: str,
+    secret: str,
+    now: int | None = None,
+) -> bool:
+    import hashlib
+    import hmac
+    import time as _time
+
+    try:
+        exp_int = int(expires)
+    except (TypeError, ValueError):
+        return False
+    current = int(_time.time()) if now is None else int(now)
+    if exp_int < current:
+        return False
+    expected = hmac.new(
+        secret.encode(), f"{relative_path}:{exp_int}".encode(), hashlib.sha256
+    ).hexdigest()
+    return hmac.compare_digest(expected, str(sig))
 
 
 def delete_upload(

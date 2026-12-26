@@ -24,7 +24,7 @@ from fastapi import APIRouter, Cookie, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import event, select
-from sqlalchemy.orm import Mapper
+from sqlalchemy.orm import Mapper, object_session
 from sqlmodel import Session, SQLModel
 from starlette.datastructures import UploadFile
 
@@ -337,6 +337,7 @@ def delete_user_uploads(
 
 
 _ROW_DELETE_HOOK_INSTALLED = False
+_ENGINE_UPLOADS_CONFIG: dict[int, tuple[UploadsConfig, Path | None]] = {}
 
 
 def _install_row_delete_cleanup() -> None:
@@ -355,7 +356,30 @@ def _install_row_delete_cleanup() -> None:
         pk_val = getattr(target, pk_cols[0].name, None)
         if pk_val is None:
             return
-        delete_row_uploads(table_name, str(pk_val))
+        session = object_session(target)
+        if session is not None:
+            pending: list[tuple[str, str]] = session.info.setdefault(
+                "_pb_pending_upload_deletes", []
+            )
+            pending.append((table_name, str(pk_val)))
+
+    @event.listens_for(Session, "after_commit")
+    def _flush_pending_upload_deletes(session: Session) -> None:
+        pending = session.info.pop("_pb_pending_upload_deletes", None)
+        if not pending:
+            return
+        cfg: UploadsConfig | None = None
+        project_root: Path | None = None
+        with contextlib.suppress(Exception):
+            bind = session.get_bind()
+            engine = getattr(bind, "engine", bind)
+            cfg, project_root = _ENGINE_UPLOADS_CONFIG.get(id(engine), (None, None))
+        for table_name, rid in pending:
+            delete_row_uploads(table_name, rid, config=cfg, project_root=project_root)
+
+    @event.listens_for(Session, "after_rollback")
+    def _discard_pending_upload_deletes(session: Session) -> None:
+        session.info.pop("_pb_pending_upload_deletes", None)
 
     _ROW_DELETE_HOOK_INSTALLED = True
 
@@ -414,30 +438,10 @@ def verify_upload_signature(
     return hmac.compare_digest(expected, str(sig))
 
 
-def _check_row_access(
-    pb: Parbaked,
-    *,
-    table: str,
-    row_id: str,
-    user_id: str | None,
-    is_admin: bool,
-) -> None:
-    """Enforce per-user row-access rules when the table has a ``user_id`` column."""
-    if is_admin:
-        return
-    sa_table = SQLModel.metadata.tables.get(table)
-    if sa_table is None:
-        raise HTTPException(status_code=403, detail="Forbidden")
-    if "user_id" not in sa_table.c:
-        return
-    pk_cols = list(sa_table.primary_key.columns)
-    if len(pk_cols) != 1:
-        raise HTTPException(status_code=403, detail="Forbidden")
-    pk_col = pk_cols[0]
-
+def _coerce_pk_value(pk_col: object, row_id: str) -> object:
     lookup_id: object = row_id
     try:
-        py_type = pk_col.type.python_type
+        py_type = pk_col.type.python_type  # type: ignore[attr-defined]
     except NotImplementedError:
         py_type = str
     if py_type is int:
@@ -450,20 +454,77 @@ def _check_row_access(
             lookup_id = UUID(row_id)
         except ValueError:
             raise HTTPException(status_code=404, detail="Upload not found") from None
+    return lookup_id
+
+
+def _verify_live_row_reference(
+    pb: Parbaked,
+    *,
+    table: str,
+    row_id: str,
+    rel: str,
+) -> None:
+    """Ensure the DB row still exists and references ``rel`` (prevents orphan/ID-reuse leaks)."""
+    sa_table = SQLModel.metadata.tables.get(table)
+    if sa_table is None:
+        return
+    pk_cols = list(sa_table.primary_key.columns)
+    if len(pk_cols) != 1:
+        return
+    pk_col = pk_cols[0]
+    lookup_id = _coerce_pk_value(pk_col, row_id)
+    with Session(pb.engine) as session:
+        row = session.execute(select(sa_table).where(pk_col == lookup_id)).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Upload not found")
+    values = {str(v) for v in row._mapping.values() if v is not None}
+    if rel not in values:
+        raise HTTPException(status_code=404, detail="Upload not found")
+
+
+def _check_row_access(
+    pb: Parbaked,
+    *,
+    table: str,
+    row_id: str,
+    rel: str,
+    user_id: str | None,
+    is_admin: bool,
+) -> None:
+    """Enforce per-user row-access rules and live-row reference check."""
+    sa_table = SQLModel.metadata.tables.get(table)
+    if sa_table is None:
+        if is_admin:
+            return
+        raise HTTPException(status_code=403, detail="Forbidden")
+    pk_cols = list(sa_table.primary_key.columns)
+    if len(pk_cols) != 1:
+        if is_admin:
+            return
+        raise HTTPException(status_code=403, detail="Forbidden")
+    pk_col = pk_cols[0]
+    lookup_id = _coerce_pk_value(pk_col, row_id)
 
     with Session(pb.engine) as session:
-        stmt = select(sa_table.c.user_id).where(pk_col == lookup_id)
-        owner_id = session.execute(stmt).scalar_one_or_none()
+        row = session.execute(select(sa_table).where(pk_col == lookup_id)).first()
 
-    if owner_id is None:
+    if row is None:
         raise HTTPException(status_code=404, detail="Upload not found")
-    if user_id is None or str(owner_id) != str(user_id):
-        raise HTTPException(status_code=403, detail="Forbidden")
+    if "user_id" in sa_table.c and not is_admin:
+        owner_id = row._mapping["user_id"]
+        if owner_id is None:
+            raise HTTPException(status_code=404, detail="Upload not found")
+        if user_id is None or str(owner_id) != str(user_id):
+            raise HTTPException(status_code=403, detail="Forbidden")
+    values = {str(v) for v in row._mapping.values() if v is not None}
+    if rel not in values:
+        raise HTTPException(status_code=404, detail="Upload not found")
 
 
 def build_uploads_router(pb: Parbaked) -> APIRouter:
     """Build the ``GET /uploads/{table}/{row_id}/{filename}`` router."""
     _install_row_delete_cleanup()
+    _ENGINE_UPLOADS_CONFIG[id(pb.engine)] = (pb.config.uploads, getattr(pb, "project_root", None))
     router = APIRouter(tags=["uploads"])
 
     @router.get("/uploads/{table}/{row_id}/{filename}")
@@ -500,6 +561,7 @@ def build_uploads_router(pb: Parbaked) -> APIRouter:
                 secret=pb.config.jwt_secret,
             ):
                 raise HTTPException(status_code=403, detail="Invalid or expired upload signature")
+            _verify_live_row_reference(pb, table=safe_table, row_id=safe_row_id, rel=rel)
         else:
             # 2. Authenticated access: admin OR active user matching row-access rule.
             from parbaked.auth.require import require_admin
@@ -527,6 +589,7 @@ def build_uploads_router(pb: Parbaked) -> APIRouter:
                 pb,
                 table=safe_table,
                 row_id=safe_row_id,
+                rel=rel,
                 user_id=user_id,
                 is_admin=is_admin,
             )

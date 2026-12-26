@@ -635,26 +635,23 @@ def tool_add_route(
         effective_requires_auth = use_auth
         param_name_set = set(param_names)
         other_type_map = {fname: ftype for fname, ftype, _ in other_fields}
-        file_name_set = {fname for fname, _ in file_fields}
         sig_parts: list[str] = ["_pb_request: Request"]
-        needs_path_import = False
         for pname in param_names:
-            if pname in file_name_set:
-                needs_path_import = True
-                sig_parts.append(f'{pname}_path: str = Path(..., alias="{pname}")')
-            else:
-                ptype = other_type_map.get(pname, "str")
-                sig_parts.append(f"{pname}: {ptype}")
+            ptype = other_type_map.get(pname, "str")
+            sig_parts.append(f"{pname}: {ptype}")
         for fname, ftype, is_opt in other_fields:
             if fname in param_name_set:
                 continue
             default_expr = "Form(default=None)" if is_opt else "Form(...)"
             sig_parts.append(f"{fname}: {ftype} = {default_expr}")
+        file_param_names: dict[str, str] = {}
         for fname, is_optional in file_fields:
+            param_var = f"{fname}_file" if fname in param_name_set else fname
+            file_param_names[fname] = param_var
             if is_optional:
-                sig_parts.append(f"{fname}: UploadFile | None = File(default=None)")
+                sig_parts.append(f"{param_var}: UploadFile | None = File(default=None)")
             else:
-                sig_parts.append(f"{fname}: UploadFile = File(...)")
+                sig_parts.append(f"{param_var}: UploadFile = File(...)")
         sig_parts.append("_pb_session = Depends(get_session)")
         if use_auth:
             sig_parts.append("_pb_user = Depends(current_user)")
@@ -679,18 +676,16 @@ def tool_add_route(
         fi_list = ["APIRouter", "Depends", "File"]
         if has_form_fields:
             fi_list.append("Form")
-        fi_list.append("HTTPException")
-        if needs_path_import:
-            fi_list.append("Path")
-        fi_list.extend(["Request", "UploadFile"])
+        fi_list.extend(["HTTPException", "Request", "UploadFile"])
         fastapi_imports = ", ".join(fi_list)
         save_lines: list[str] = []
         for fname, is_optional in file_fields:
+            pvar = file_param_names[fname]
             if is_optional:
-                save_lines.append(f"        if {fname} is not None:")
+                save_lines.append(f"        if {pvar} is not None:")
                 save_lines.append(
                     f"            _pb_path = save_upload("
-                    f'{fname}, table="{table_name}", row_id=_pb_row.id, '
+                    f'{pvar}, table="{table_name}", row_id=_pb_row.id, '
                     "config=_pb_uploads_cfg, base_dir=_pb_uploads_root)"
                 )
                 save_lines.append("            _pb_saved_paths.append(_pb_path)")
@@ -698,7 +693,7 @@ def tool_add_route(
             else:
                 save_lines.append(
                     f"        _pb_path = save_upload("
-                    f'{fname}, table="{table_name}", row_id=_pb_row.id, '
+                    f'{pvar}, table="{table_name}", row_id=_pb_row.id, '
                     "config=_pb_uploads_cfg, base_dir=_pb_uploads_root)"
                 )
                 save_lines.append("        _pb_saved_paths.append(_pb_path)")

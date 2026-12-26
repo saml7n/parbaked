@@ -22,7 +22,14 @@ _DEPENDENCIES = (
     "email-validator>=2.1",
 )
 _HELPERS = {"BackgroundTasks", "current_user", "get_session", "ratelimit", "require_admin"}
-_UPLOAD_HELPERS = {"UploadError", "delete_upload", "resolve_uploads_root", "save_upload"}
+_UPLOAD_HELPERS = {
+    "UploadError",
+    "delete_upload",
+    "resolve_uploads_root",
+    "save_upload",
+    "sign_upload_url",
+    "verify_upload_signature",
+}
 _DOCKERFILE = """\
 FROM python:3.12-slim
 WORKDIR /app
@@ -163,12 +170,33 @@ def write_standalone(
 def _write_standalone_files(
     output_dir: Path, project_toml: str, dependencies: list[str], copied: list[str]
 ) -> None:
+    main_source = Path(__file__).with_name("_eject_runtime.py").read_text(encoding="utf-8")
+    pb_toml = output_dir / "parbaked.toml"
+    if pb_toml.is_file() and not pb_toml.is_symlink():
+        try:
+            pb_data = tomllib.loads(pb_toml.read_text(encoding="utf-8"))
+            uploads_cfg = pb_data.get("uploads", {})
+            if isinstance(uploads_cfg, dict):
+                max_b = uploads_cfg.get("max_size_bytes")
+                if isinstance(max_b, int) and max_b > 0:
+                    main_source = main_source.replace(
+                        "_DEFAULT_MAX_UPLOAD_BYTES = 10 * 1024 * 1024",
+                        f"_DEFAULT_MAX_UPLOAD_BYTES = {max_b}",
+                    )
+                mimes = uploads_cfg.get("allowed_mime_types")
+                if isinstance(mimes, list) and all(isinstance(m, str) for m in mimes):
+                    main_source = main_source.replace(
+                        "_DEFAULT_ALLOWED_MIME_TYPES: tuple[str, ...] = ()",
+                        f"_DEFAULT_ALLOWED_MIME_TYPES: tuple[str, ...] = {tuple(mimes)!r}",
+                    )
+        except Exception:
+            pass
     paths = {
-        "main.py": Path(__file__).with_name("_eject_runtime.py").read_text(encoding="utf-8"),
+        "main.py": main_source,
         "requirements.txt": "\n".join(dependencies) + "\n",
         "pyproject.toml": project_toml,
         "Dockerfile": _DOCKERFILE,
-        ".dockerignore": "data/\n.env\n.env.*\n*.db*\n*.sqlite*\n.venv/\n.git/\n",
+        ".dockerignore": "data/\nuploads/\n.env\n.env.*\n*.db*\n*.sqlite*\n.venv/\n.git/\n",
     }
     for name, content in paths.items():
         path = output_dir / name

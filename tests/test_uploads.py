@@ -402,6 +402,10 @@ def test_ownership_fails_closed_on_unregistered_table_and_handles_uuid_pk(
         session.add(memo)
         session.commit()
         session.refresh(memo)
+        memo.file_path = f"uuid_memo_705/{memo.memo_id}/note.txt"
+        session.add(memo)
+        session.commit()
+        session.refresh(memo)
     memo_file = tmp_path / "uploads" / "uuid_memo_705" / str(memo.memo_id) / "note.txt"
     memo_file.parent.mkdir(parents=True, exist_ok=True)
     memo_file.write_bytes(b"alice-memo")
@@ -463,6 +467,12 @@ def test_delete_me_erases_user_uploads_and_invalidates_signed_url(
         config=pb.config.uploads,
         base_dir=tmp_path / "uploads",
     )
+    with Session(pb.engine) as session:
+        db_row = session.get(_PhotoUploadTestModel, row.id)
+        assert db_row is not None
+        db_row.image = rel
+        session.add(db_row)
+        session.commit()
     signed = sign_upload_url(rel, secret=pb.config.jwt_secret, expires_in=300)
     client = TestClient(app)
     assert client.get(signed).status_code == 200
@@ -519,3 +529,150 @@ def test_standalone_eject_ports_upload_imports(
     assert "from main import" in ported_route
     main_py = (export_dir / "main.py").read_text()
     assert "/uploads/{table}/{row_id}/{filename}" in main_py
+    assert "uploads/" in (export_dir / ".dockerignore").read_text()
+
+
+def test_rolled_back_delete_preserves_upload_and_custom_root_cleans_on_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text(
+        'app_name = "custom_root_demo"\n[uploads]\nroot = "./media"\n'
+    )
+    cfg = ParbakedConfig.from_project_root(tmp_path, database_url=f"sqlite:///{tmp_path / 't.db'}")
+    app = create_app(config=cfg, secrets_file=tmp_path / ".secrets", banner=False)
+    pb = app.state.parbaked
+    if _PhotoUploadTestModel.__tablename__ not in SQLModel.metadata.tables:
+        SQLModel.metadata._add_table(
+            _PhotoUploadTestModel.__tablename__,
+            None,
+            _PhotoUploadTestModel.__table__,
+        )
+    SQLModel.metadata.create_all(pb.engine)
+    alice = _seed_active_user(pb.engine, "alice_rb@example.com")
+    alice_tok = create_jwt(alice.id, pb.config)
+
+    row = _PhotoUploadTestModel(user_id=alice.id, caption="rb", image="")
+    with Session(pb.engine) as session:
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+    rel = save_upload(
+        _make_upload("keep.png", b"png-bytes", "image/png"),
+        table="photo_upload_test",
+        row_id=row.id,
+        config=pb.config.uploads,
+        base_dir=tmp_path / "media",
+    )
+    with Session(pb.engine) as session:
+        db_row = session.get(_PhotoUploadTestModel, row.id)
+        assert db_row is not None
+        db_row.image = rel
+        session.add(db_row)
+        session.commit()
+
+    # Rolled-back delete must keep the file on disk
+    with Session(pb.engine) as session:
+        db_row = session.get(_PhotoUploadTestModel, row.id)
+        assert db_row is not None
+        session.delete(db_row)
+        session.flush()
+        session.rollback()
+    assert (tmp_path / "media" / rel).exists()
+    client = TestClient(app)
+    assert (
+        client.get(f"/uploads/{rel}", headers={"Authorization": f"Bearer {alice_tok}"}).status_code
+        == 200
+    )
+
+    # Committed delete must remove the file from custom root ./media
+    with Session(pb.engine) as session:
+        db_row = session.get(_PhotoUploadTestModel, row.id)
+        assert db_row is not None
+        session.delete(db_row)
+        session.commit()
+    assert not (tmp_path / "media" / rel).exists()
+
+
+def test_bulk_delete_and_id_reuse_cannot_serve_orphan_upload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy import text
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text(
+        'app_name = "bulk_demo"\n[uploads]\nroot = "./uploads"\n'
+    )
+    cfg = ParbakedConfig.from_project_root(tmp_path, database_url=f"sqlite:///{tmp_path / 't.db'}")
+    app = create_app(config=cfg, secrets_file=tmp_path / ".secrets", banner=False)
+    pb = app.state.parbaked
+    if _PhotoUploadTestModel.__tablename__ not in SQLModel.metadata.tables:
+        SQLModel.metadata._add_table(
+            _PhotoUploadTestModel.__tablename__,
+            None,
+            _PhotoUploadTestModel.__table__,
+        )
+    SQLModel.metadata.create_all(pb.engine)
+    alice = _seed_active_user(pb.engine, "alice_bulk@example.com")
+    bob = _seed_active_user(pb.engine, "bob_bulk@example.com")
+    bob_tok = create_jwt(bob.id, pb.config)
+
+    row = _PhotoUploadTestModel(user_id=alice.id, caption="a", image="")
+    with Session(pb.engine) as session:
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+    rel = save_upload(
+        _make_upload("secret.png", b"alice-secret", "image/png"),
+        table="photo_upload_test",
+        row_id=row.id,
+        config=pb.config.uploads,
+        base_dir=tmp_path / "uploads",
+    )
+    with Session(pb.engine) as session:
+        db_row = session.get(_PhotoUploadTestModel, row.id)
+        assert db_row is not None
+        db_row.image = rel
+        session.add(db_row)
+        session.commit()
+    old_signed = sign_upload_url(rel, secret=pb.config.jwt_secret, expires_in=300)
+
+    # Raw SQL delete leaves orphan file on disk; Bob reuses the same row ID
+    with Session(pb.engine) as session:
+        session.execute(text("DELETE FROM photo_upload_test WHERE id = :rid"), {"rid": row.id})
+        session.add(_PhotoUploadTestModel(id=row.id, user_id=bob.id, caption="b", image=""))
+        session.commit()
+
+    client = TestClient(app)
+    assert (
+        client.get(f"/uploads/{rel}", headers={"Authorization": f"Bearer {bob_tok}"}).status_code
+        == 404
+    )
+    assert client.get(old_signed).status_code == 404
+
+
+def test_file_path_param_collision_and_list_upload_file_slots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from parbaked.body_limit import _upload_file_slots
+
+    assert _upload_file_slots(UploadFile) == 1
+    assert _upload_file_slots(UploadFile | None) == 1
+    assert _upload_file_slots(list[UploadFile]) >= 2
+    assert _upload_file_slots(list[UploadFile] | None) >= 2
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "pf_demo"\n')
+    (tmp_path / "models.py").write_text(
+        "from sqlmodel import Field, SQLModel\n\n"
+        "class Pf(SQLModel, table=True):\n"
+        "    id: int | None = Field(default=None, primary_key=True)\n"
+        "    f: str  # parbaked:file\n"
+    )
+    (tmp_path / "routes").mkdir()
+    res = tool_add_route("/api/pf/{f}", http_method="post", model="Pf")
+    assert res["ok"] is True
+    src = Path(res["file"]).read_text()
+    assert "f: str" in src
+    assert "f_file: UploadFile = File(...)" in src
+    compile(src, res["file"], "exec")
