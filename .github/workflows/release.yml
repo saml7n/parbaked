@@ -107,6 +107,36 @@ jobs:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.sha }}
           persist-credentials: false
 
+      - name: Verify stable tag matches server.json version
+        env:
+          TARGET_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          tag = os.environ["TARGET_TAG"]
+          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+              sys.exit(f"Tag {tag!r} is not a stable vX.Y.Z semver tag")
+
+          expected = tag.removeprefix("v")
+          with open("server.json", encoding="utf-8") as f:
+              manifest = json.load(f)
+
+          version = manifest.get("version")
+          if version != expected:
+              sys.exit(f"Tag {tag!r} does not match server.json version {version!r}")
+
+          for index, package in enumerate(manifest["packages"]):
+              version = package.get("version")
+              if version != expected:
+                  sys.exit(f"Tag {tag!r} does not match server.json packages[{index}] version {version!r}")
+
+          print(f"Verified stable tag {tag} matches server.json and its package versions")
+          PY
+
       - name: Install cosign
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
 

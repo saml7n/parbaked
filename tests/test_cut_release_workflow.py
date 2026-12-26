@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -91,8 +92,9 @@ def test_release_workflow_publishes_to_mcp_registry_after_pypi() -> None:
     assert pypi["with"]["skip-existing"] == "${{ github.event_name == 'workflow_dispatch' }}"
 
     assert re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", registry["env"]["MCP_PUBLISHER_VERSION"])
-    checkout, install_cosign, verify, authenticate, publish = registry["steps"]
+    checkout, manifest_gate, install_cosign, verify, authenticate, publish = registry["steps"]
     assert checkout["with"]["ref"] == release["steps"][0]["with"]["ref"]
+    assert manifest_gate["name"] == "Verify stable tag matches server.json version"
     assert re.fullmatch(r"sigstore/cosign-installer@[0-9a-f]{40}", install_cosign["uses"])
     assert "cosign verify-blob" in verify["run"]
     assert '"$archive.sigstore.json"' in verify["run"]
@@ -126,6 +128,48 @@ def test_release_workflow_checks_target_tag_before_publishing(
     )
     script = gate["run"].split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
     (tmp_path / "pyproject.toml").write_text('[project]\nversion = "1.5.0"\n')
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        env={**os.environ, "TARGET_TAG": tag},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if error:
+        assert result.returncode == 1
+        assert error in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert "Verified stable tag v1.5.0" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("tag", "manifest_version", "package_versions", "error"),
+    [
+        ("v1.5.0", "1.5.0", ["1.5.0", "1.5.0"], ""),
+        ("v1.4.1", "1.4.1a6", ["1.4.1a6"], "server.json version '1.4.1a6'"),
+        ("v1.4.1", "1.4.1", ["1.4.1", "1.4.1a6"], "server.json packages[1] version '1.4.1a6'"),
+        ("", "1.5.0", ["1.5.0"], "not a stable"),
+    ],
+)
+def test_registry_workflow_checks_manifest_versions_before_publishing(
+    tmp_path: Path, tag: str, manifest_version: str, package_versions: list[str], error: str
+) -> None:
+    """Run the Registry gate against matching and mismatched tag manifests."""
+    steps = _load_workflow(RELEASE_WORKFLOW)["jobs"]["publish-mcp-registry"]["steps"]
+    gate = next(
+        step for step in steps if step["name"] == "Verify stable tag matches server.json version"
+    )
+    assert gate["env"]["TARGET_TAG"] == (
+        "${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+    )
+    (tmp_path / "server.json").write_text(
+        json.dumps(
+            {"version": manifest_version, "packages": [{"version": v} for v in package_versions]}
+        )
+    )
+    script = gate["run"].split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
     result = subprocess.run(
         [sys.executable, "-c", script],
         cwd=tmp_path,
