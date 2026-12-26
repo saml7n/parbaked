@@ -315,8 +315,8 @@ def build_server():
 
 
 def _ensure_utf8_stdio() -> None:
-    """Reconfigure stdout/stderr to UTF-8 for standalone ``parbaked-mcp`` under ASCII locales."""
-    for stream in (sys.stdout, sys.stderr):
+    """Reconfigure stdio streams to UTF-8 for standalone ``parbaked-mcp`` under ASCII locales."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
         encoding = (getattr(stream, "encoding", None) or "").lower()
         if encoding.replace("-", "") in {"utf8", ""}:
             continue

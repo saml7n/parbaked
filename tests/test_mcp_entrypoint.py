@@ -41,7 +41,11 @@ def _venv_script(name: str) -> Path:
 
 
 def _run_mcp_stdio_handshake(
-    cmd: list[str], cwd: Path, *, env_overrides: dict[str, str] | None = None
+    cmd: list[str],
+    cwd: Path,
+    *,
+    env_overrides: dict[str, str] | None = None,
+    client_name: str = "pytest",
 ) -> tuple[dict, dict]:
     """Run an MCP server over stdio, perform initialize + tools/list, and return both responses."""
     env = dict(os.environ)
@@ -108,10 +112,10 @@ def _run_mcp_stdio_handshake(
             "params": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "pytest", "version": "0.0.0"},
+                "clientInfo": {"name": client_name, "version": "0.0.0"},
             },
         }
-        proc.stdin.write(json.dumps(init_req) + "\n")
+        proc.stdin.write(json.dumps(init_req, ensure_ascii=False) + "\n")
         proc.stdin.flush()
         init_resp = _read_response(1)
 
@@ -192,7 +196,7 @@ def test_parbaked_mcp_stdio_handshake_under_ascii_io_encoding(tmp_path: Path) ->
         overrides["LC_ALL"] = "C"
 
     init_resp, tools_resp = _run_mcp_stdio_handshake(
-        [str(script)], cwd=tmp_path, env_overrides=overrides
+        [str(script)], cwd=tmp_path, env_overrides=overrides, client_name="pytest-café"
     )
 
     assert "error" not in init_resp, init_resp
