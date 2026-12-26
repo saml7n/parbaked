@@ -41,7 +41,7 @@ from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailTransport
 from parbaked.email.console import ConsoleEmail
 from parbaked.email.resend import ResendEmail
-from parbaked.email.smtp import SmtpEmail
+from parbaked.email.smtp import SMTP_SENDER_REQUIRED, SmtpEmail
 from parbaked.email.templates import Templates
 from parbaked.exceptions import ParbakedConfigError
 from parbaked.hooks import Hooks, UserCallback
@@ -472,10 +472,12 @@ class Parbaked:
                 self.config.effective_mail_from(),
             )
         elif isinstance(self.email, SmtpEmail):
-            logging.getLogger("parbaked.email").info(
-                "SMTP transport active, sending from %s",
-                self.config.effective_mail_from(),
-            )
+            smtp_sender = self.email.config.effective_smtp_from()
+            email_logger = logging.getLogger("parbaked.email")
+            if smtp_sender is None:
+                email_logger.warning(SMTP_SENDER_REQUIRED)
+            else:
+                email_logger.info("SMTP transport active, sending from %s", smtp_sender)
 
         # ---- production-mode transport check ---------------------------
         # ``email_enabled`` flips True the moment ``admin_email`` is set,
@@ -885,7 +887,10 @@ class Parbaked:
             sandbox_tag = " (sandbox sender)" if mail_from == "onboarding@resend.dev" else ""
             email_status = f"Resend → {mail_from}{sandbox_tag}"
         elif isinstance(self.email, SmtpEmail):
-            email_status = f"SMTP → {self.config.effective_mail_from()}"
+            smtp_sender = self.email.config.effective_smtp_from()
+            email_status = (
+                f"SMTP → {smtp_sender}" if smtp_sender else "SMTP (sender not configured)"
+            )
         else:
             email_status = type(self.email).__name__
 

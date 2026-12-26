@@ -31,6 +31,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from parbaked.config import ParbakedConfig
+from parbaked.email.smtp import SMTP_SENDER_REQUIRED
 
 # Resend's sandbox sender — sending from this address works without
 # domain verification, but Resend will only deliver to the account
@@ -62,8 +63,8 @@ class EmailStatus:
             ``transport`` key for agents that want a stable
             descriptive label rather than the legacy enum.
         sender: The from-address parbaked would use right now via
-            :meth:`ParbakedConfig.effective_mail_from`. ``None`` only
-            when email is fully disabled.
+            the selected transport's config. ``None`` if email is disabled
+            or SMTP has no sender configured.
         sandbox_sender: True iff ``sender`` is Resend's sandbox
             address (``onboarding@resend.dev``). Surfaces use this
             to add a "sandbox: only delivers to account owner" hint.
@@ -134,7 +135,7 @@ def get_email_status(config: ParbakedConfig) -> EmailStatus:
             enabled=True,
             mode="smtp",
             transport="SMTP",
-            sender=sender,
+            sender=config.effective_smtp_from(),
             sandbox_sender=False,
             key_configured=False,
             admin_email=config.admin_email,
@@ -178,7 +179,7 @@ def email_status_dict(config: ParbakedConfig) -> dict[str, object]:
             ),
         }
     if status.mode in {"resend", "smtp"}:
-        return {
+        payload = {
             "ok": True,
             "mode": status.mode,
             "enabled": status.enabled,
@@ -188,6 +189,9 @@ def email_status_dict(config: ParbakedConfig) -> dict[str, object]:
             "key_configured": status.key_configured,
             "admin_email": status.admin_email,
         }
+        if status.mode == "smtp" and status.sender is None:
+            payload["detail"] = SMTP_SENDER_REQUIRED
+        return payload
     # console
     return {
         "ok": True,

@@ -35,6 +35,7 @@ from sqlalchemy.engine import make_url
 from sqlmodel import Session, SQLModel, create_engine
 
 from parbaked.config import ParbakedConfig
+from parbaked.email.smtp import SMTP_SENDER_REQUIRED
 from parbaked.migrations import LATEST_VERSION, MigrationStateCorrupt, current_version
 from parbaked.operations.email_status import get_email_status
 
@@ -470,6 +471,8 @@ def _check_email(config: ParbakedConfig) -> DoctorCheck:
             ),
             detail=detail,
         )
+    if status.mode == "smtp" and status.sender is None:
+        return DoctorCheck(name="email", status="warn", message=SMTP_SENDER_REQUIRED, detail=detail)
     if config.env == "production" and status.mode not in {"resend", "smtp"}:
         return DoctorCheck(
             name="email",

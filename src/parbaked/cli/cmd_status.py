@@ -110,7 +110,7 @@ def status(
     else:
         _row("email", "console (stdout)" if email_status.mode == "console" else email_status.mode)
         if email_status.mode in {"resend", "smtp"}:
-            _row("  from", str(email_status.sender))
+            _row("  from", email_status.sender or "(not configured)")
         _row("  admin", str(email_status.admin_email))
     info("")
 

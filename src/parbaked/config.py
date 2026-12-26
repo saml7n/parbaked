@@ -666,7 +666,8 @@ class ParbakedConfig(BaseSettings):
         default="",
         description=(
             "From address for outbound emails. Takes precedence over "
-            "PARBAKED_FROM_EMAIL; defaults to onboarding@resend.dev when both are unset."
+            "PARBAKED_FROM_EMAIL; defaults to onboarding@resend.dev for Resend. "
+            "SMTP requires an explicit sender."
         ),
     )
     smtp_host: str = Field(
@@ -678,6 +679,13 @@ class ParbakedConfig(BaseSettings):
     from_email: str = Field(
         default="", description="From address for outbound emails when PARBAKED_MAIL_FROM is unset."
     )
+
+    @field_validator("smtp_port", mode="before")
+    @classmethod
+    def _default_blank_smtp_port(cls, value: Any) -> Any:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return cls.model_fields["smtp_port"].default
+        return value
 
     # ---- Migrations -----------------------------------------------------
     auto_migrate: bool = Field(
@@ -1203,6 +1211,11 @@ class ParbakedConfig(BaseSettings):
     def effective_mail_from(self) -> str:
         """From address — falls back to Resend's sandbox if unset."""
         return self.mail_from or self.from_email or "onboarding@resend.dev"
+
+    def effective_smtp_from(self) -> str | None:
+        """Configured SMTP sender; there is no SMTP sandbox fallback."""
+        sender = self.mail_from.strip() or self.from_email.strip()
+        return sender if sender and sender.lower() != "onboarding@resend.dev" else None
 
     def effective_mail_from_header(self) -> str:
         """Full ``From:`` header value — ``"App Name <addr@example.com>"`` (#224).
