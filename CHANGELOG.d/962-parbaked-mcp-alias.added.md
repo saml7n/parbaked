@@ -1,0 +1,1 @@
+- Add the `parbaked-mcp` console script alias (`parbaked.mcp.server:run`) alongside `parbaked` so MCP registries that auto-discover entrypoints start the stdio MCP server directly without emitting CLI help text (#962).

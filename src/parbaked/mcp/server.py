@@ -314,7 +314,7 @@ def build_server():
 
 
 def run() -> None:
-    """Entry point for ``parbaked mcp`` CLI command. Blocks on stdio."""
+    """Entry point for ``parbaked-mcp`` and ``parbaked mcp``. Blocks on stdio."""
     server = build_server()
     server.run()
 

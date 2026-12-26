@@ -1,0 +1,194 @@
+"""Regression tests for the ``parbaked-mcp`` console script alias (#962)."""
+
+from __future__ import annotations
+
+import importlib.metadata as importlib_metadata
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+import tomllib
+from pathlib import Path
+
+import pytest
+
+import parbaked
+from parbaked.mcp import server as mcp_server
+
+pytestmark = pytest.mark.usefixtures("hermetic_parbaked_env")
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PYPROJECT = REPO_ROOT / "pyproject.toml"
+README_MD = REPO_ROOT / "README.md"
+AGENTS_MD = REPO_ROOT / "AGENTS.md"
+
+
+def _venv_script(name: str) -> Path:
+    """Locate a console script installed alongside the active Python executable."""
+    # Do not call ``.resolve()`` on ``sys.executable``: in a venv the Python binary
+    # is often a symlink to the base interpreter, whereas console scripts live next
+    # to the symlink itself (e.g. ``.venv/bin/parbaked-mcp``).
+    scripts_dir = Path(sys.executable).parent
+    candidates = [scripts_dir / name]
+    if sys.platform == "win32":
+        candidates.insert(0, scripts_dir / f"{name}.exe")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    pytest.fail(f"Expected console script {name!r} in {scripts_dir}")
+
+
+def _run_mcp_stdio_handshake(cmd: list[str], cwd: Path) -> tuple[dict, dict]:
+    """Run an MCP server over stdio, perform initialize + tools/list, and return both responses."""
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=cwd,
+        env=dict(os.environ),
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.stdin is not None
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+
+    stdout_lines: queue.Queue[str | None] = queue.Queue()
+
+    def _drain_stdout() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            stdout_lines.put(line)
+        stdout_lines.put(None)
+
+    reader = threading.Thread(target=_drain_stdout, daemon=True)
+    reader.start()
+
+    def _read_response(expected_id: int) -> dict:
+        while True:
+            try:
+                line = stdout_lines.get(timeout=20)
+            except queue.Empty:
+                pytest.fail(f"Timed out waiting for JSON-RPC id={expected_id} from {cmd!r}")
+            if line is None:
+                pytest.fail(f"EOF on stdout before JSON-RPC id={expected_id} from {cmd!r}")
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                msg = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                pytest.fail(
+                    f"Non-JSON output leaked onto stdout from {cmd!r}: {stripped!r} ({exc})"
+                )
+            assert msg.get("jsonrpc") == "2.0", f"Unexpected non-JSON-RPC message: {msg!r}"
+            if msg.get("id") == expected_id:
+                return msg
+
+    try:
+        init_req = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "pytest", "version": "0.0.0"},
+            },
+        }
+        proc.stdin.write(json.dumps(init_req) + "\n")
+        proc.stdin.flush()
+        init_resp = _read_response(1)
+
+        initialized_notif = {
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+        }
+        tools_req = {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {},
+        }
+        proc.stdin.write(json.dumps(initialized_notif) + "\n")
+        proc.stdin.write(json.dumps(tools_req) + "\n")
+        proc.stdin.flush()
+        tools_resp = _read_response(2)
+
+        proc.stdin.close()
+        stderr_out = proc.stderr.read()
+        returncode = proc.wait(timeout=15)
+        assert returncode == 0, f"Command {cmd!r} exited {returncode}.\nstderr:\n{stderr_out}"
+        return init_resp, tools_resp
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        reader.join(timeout=2)
+
+
+def test_pyproject_declares_parbaked_mcp_console_script() -> None:
+    """``pyproject.toml`` must expose ``parbaked-mcp`` while keeping ``parbaked`` intact."""
+    scripts = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]["scripts"]
+    assert scripts["parbaked"] == "parbaked.cli.main:cli_entry"
+    assert scripts["parbaked-mcp"] == "parbaked.mcp.server:run"
+
+
+def test_installed_console_scripts_metadata_registers_parbaked_mcp() -> None:
+    """Installed distribution metadata must expose ``parbaked-mcp`` resolving to ``run``."""
+    eps = {
+        ep.name: ep
+        for ep in importlib_metadata.entry_points(group="console_scripts")
+        if ep.name in {"parbaked", "parbaked-mcp"}
+    }
+    assert "parbaked" in eps
+    assert eps["parbaked"].value == "parbaked.cli.main:cli_entry"
+    assert "parbaked-mcp" in eps
+    assert eps["parbaked-mcp"].value == "parbaked.mcp.server:run"
+    assert eps["parbaked-mcp"].load() is mcp_server.run
+
+
+def test_parbaked_mcp_stdio_handshake_in_empty_directory(tmp_path: Path) -> None:
+    """``parbaked-mcp`` with no args must start the MCP stdio server cleanly in an empty dir."""
+    pytest.importorskip("mcp")
+    script = _venv_script("parbaked-mcp")
+
+    init_resp, tools_resp = _run_mcp_stdio_handshake([str(script)], cwd=tmp_path)
+
+    assert "error" not in init_resp, init_resp
+    server_info = init_resp["result"]["serverInfo"]
+    assert server_info["name"] == "parbaked"
+    assert server_info["version"] == parbaked.__version__
+
+    assert "error" not in tools_resp, tools_resp
+    tool_names = {tool["name"] for tool in tools_resp["result"]["tools"]}
+    assert tool_names == set(mcp_server.TOOLS.keys())
+
+
+def test_parbaked_mcp_matches_parbaked_mcp_subcommand(tmp_path: Path) -> None:
+    """``parbaked-mcp`` and ``parbaked mcp`` must advertise identical serverInfo and tools."""
+    pytest.importorskip("mcp")
+    alias_script = _venv_script("parbaked-mcp")
+    cli_script = _venv_script("parbaked")
+
+    alias_init, alias_tools = _run_mcp_stdio_handshake([str(alias_script)], cwd=tmp_path)
+    cli_init, cli_tools = _run_mcp_stdio_handshake([str(cli_script), "mcp"], cwd=tmp_path)
+
+    assert alias_init["result"]["serverInfo"] == cli_init["result"]["serverInfo"]
+    alias_names = {tool["name"] for tool in alias_tools["result"]["tools"]}
+    cli_names = {tool["name"] for tool in cli_tools["result"]["tools"]}
+    assert alias_names == cli_names == set(mcp_server.TOOLS.keys())
+
+
+def test_docs_document_both_mcp_invocation_styles() -> None:
+    """README.md and AGENTS.md must document both ``parbaked-mcp`` and ``parbaked mcp``."""
+    readme = README_MD.read_text(encoding="utf-8")
+    agents = AGENTS_MD.read_text(encoding="utf-8")
+
+    assert "parbaked mcp" in readme
+    assert "parbaked-mcp" in readme
+    assert "parbaked mcp" in agents
+    assert "parbaked-mcp" in agents
