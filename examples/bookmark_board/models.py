@@ -6,7 +6,7 @@ from sqlmodel import Field, SQLModel
 
 class Bookmark(SQLModel, table=True):
     id: int | None = Field(default=None, primary_key=True)
-    user_id: UUID = Field(foreign_key="users.id", ondelete="CASCADE")
+    user_id: UUID = Field(foreign_key="users.id")
     title: str
     url: str
     note: str = ""

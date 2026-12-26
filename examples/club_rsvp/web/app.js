@@ -11,7 +11,11 @@ async function api(path, {method = 'GET', body, member = true} = {}) {
   if (response.status === 204) return;
   const data = await response.json();
   if (!response.ok) {
-    throw new Error(typeof data.detail === 'string' ? data.detail : 'Request failed (' + response.status + ').');
+    const {detail} = data;
+    const message = Array.isArray(detail)
+      ? detail.map(error => error?.msg ?? JSON.stringify(error)).join('; ')
+      : typeof detail === 'string' ? detail : JSON.stringify(detail);
+    throw new Error(message || 'Request failed (' + response.status + ').');
   }
   return data;
 }

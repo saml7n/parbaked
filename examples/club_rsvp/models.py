@@ -14,6 +14,6 @@ class Event(SQLModel, table=True):
 
 
 class Rsvp(SQLModel, table=True):
-    event_id: int = Field(foreign_key="event.id", ondelete="CASCADE", primary_key=True)
-    user_id: UUID = Field(foreign_key="users.id", ondelete="CASCADE", primary_key=True)
+    event_id: int = Field(foreign_key="event.id", primary_key=True)
+    user_id: UUID = Field(foreign_key="users.id", primary_key=True)
     status: str

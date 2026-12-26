@@ -1,15 +1,29 @@
-from typing import Annotated
+from collections.abc import Iterator
+from datetime import UTC
+from typing import Annotated, Protocol
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from models import Bookmark
 from pydantic import BaseModel, Field, HttpUrl
 from sqlmodel import Session, select
 
-from parbaked import current_user, get_session
-from parbaked.auth.models import User
+from parbaked import current_user
 
 router = APIRouter()
-Member = Annotated[User, Depends(current_user)]
+
+
+class MemberIdentity(Protocol):
+    id: UUID
+
+
+def get_session(request: Request) -> Iterator[Session]:
+    state = request.app.state
+    with Session(getattr(state, "parbaked", state).engine) as session:
+        yield session
+
+
+Member = Annotated[MemberIdentity, Depends(current_user)]
 DB = Annotated[Session, Depends(get_session)]
 
 
@@ -19,17 +33,21 @@ class BookmarkInput(BaseModel):
     note: str = Field(default="", max_length=500)
 
 
-def bookmark_view(bookmark: Bookmark, user: User) -> dict:
+def bookmark_view(bookmark: Bookmark, user_id: UUID) -> dict:
+    created = bookmark.created_at
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=UTC)
     return {
-        **bookmark.model_dump(exclude={"user_id"}),
-        "can_delete": bookmark.user_id == user.id,
+        **bookmark.model_dump(exclude={"user_id", "created_at"}),
+        "created_at": created.astimezone(UTC).isoformat(),
+        "can_delete": bookmark.user_id == user_id,
     }
 
 
 @router.get("/")
 def list_bookmarks(user: Member, db: DB) -> list[dict]:
     bookmarks = db.exec(select(Bookmark).order_by(Bookmark.id.desc())).all()
-    return [bookmark_view(bookmark, user) for bookmark in bookmarks]
+    return [bookmark_view(bookmark, user.id) for bookmark in bookmarks]
 
 
 @router.post("/", status_code=201)
@@ -38,7 +56,7 @@ def create_bookmark(body: BookmarkInput, user: Member, db: DB) -> dict:
     db.add(bookmark)
     db.commit()
     db.refresh(bookmark)
-    return bookmark_view(bookmark, user)
+    return bookmark_view(bookmark, user.id)
 
 
 @router.delete("/{bookmark_id}", status_code=204)

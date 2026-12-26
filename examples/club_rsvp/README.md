@@ -16,6 +16,9 @@ admin password printed in the server's startup output, and approve the request.
 Then sign in on the app page. To create an event, leave the admin session signed in and open **Organize an event** on the app page.
 This demo uses manual approval without a mail provider; approve only people you
 know. Member sign-in lasts until the page is reloaded or closed.
+Erasing an account via `DELETE /auth/me` removes its RSVPs from event totals.
+The event form uses the admin cookie from the same origin. API clients can
+create events with an admin Bearer token instead.
 
 ## Deploy to Fly.io
 

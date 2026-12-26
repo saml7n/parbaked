@@ -16,6 +16,7 @@ admin password printed in the server's startup output, and approve the request.
 Then sign in on the app page.
 This demo uses manual approval without a mail provider; approve only people you
 know. Member sign-in lasts until the page is reloaded or closed.
+Erasing an account via `DELETE /auth/me` also deletes its bookmarks.
 
 ## Deploy to Fly.io
 

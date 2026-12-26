@@ -23,16 +23,18 @@ import gc
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tomllib
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlmodel import SQLModel
 
-from parbaked import __version__
+from parbaked import __version__, eject, runtime
 from parbaked.runtime import _load_route_module, create_app
 from tests._admin_helpers import admin_login, admin_post
 
@@ -142,19 +144,24 @@ def test_example_routes_import_cleanly(example: Path, isolated_example_models: N
 
 @pytest.fixture
 def isolated_example_models() -> Iterator[None]:
+    def is_example_module(name: str) -> bool:
+        return name in {"models", "parbaked_consumer_hooks"} or name.startswith(
+            ("models.", "parbaked_routes_")
+        )
+
     existing_modules = {
-        name: module
-        for name, module in sys.modules.copy().items()
-        if name == "models" or name.startswith("models.")
+        name: module for name, module in sys.modules.copy().items() if is_example_module(name)
     }
     tables = set(SQLModel.metadata.tables)
     for name in existing_modules:
         del sys.modules[name]
     try:
-        yield
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(runtime, "_active", runtime._active)
+            yield
     finally:
         for name in tuple(sys.modules):
-            if name == "models" or name.startswith("models."):
+            if is_example_module(name):
                 del sys.modules[name]
         sys.modules.update(existing_modules)
         for name in set(SQLModel.metadata.tables) - tables:
@@ -214,6 +221,7 @@ def hobby_app(
     )
     monkeypatch.setenv("PARBAKED_DATABASE_URL", f"sqlite:///{tmp_path / 'hobby.db'}")
     monkeypatch.setenv("PARBAKED_ADMIN_PASSWORD", ADMIN_PASSWORD)
+    monkeypatch.syspath_prepend(str(example))
     with TestClient(create_app(config_path=example / "parbaked.toml")) as client:
         assert client.get("/health").status_code == 200
         page = client.get("/")
@@ -260,6 +268,7 @@ def test_bookmark_board(hobby_app: TestClient) -> None:
     bookmark = created.json()
     assert bookmark["can_delete"]
     assert bookmark["created_at"]
+    assert datetime.fromisoformat(bookmark["created_at"]).utcoffset() == UTC.utcoffset(None)
     assert {key: bookmark[key] for key in link} == link
     assert hobby_app.get("/bookmarks/", headers=guest).json() == [{**bookmark, "can_delete": False}]
 
@@ -268,6 +277,18 @@ def test_bookmark_board(hobby_app: TestClient) -> None:
     assert hobby_app.delete(path, headers=owner).status_code == 204
     assert hobby_app.delete(path, headers=owner).status_code == 404
     assert hobby_app.get("/bookmarks/", headers=guest).json() == []
+
+    assert hobby_app.post("/bookmarks/", json=link, headers=owner).status_code == 201
+    assert (
+        hobby_app.post(
+            "/bookmarks/", json={**link, "title": "Keep this"}, headers=guest
+        ).status_code
+        == 201
+    )
+    assert hobby_app.delete("/auth/me", headers=owner).status_code == 204
+    assert [item["title"] for item in hobby_app.get("/bookmarks/", headers=guest).json()] == [
+        "Keep this"
+    ]
 
 
 @pytest.mark.parametrize("hobby_app", ["club_rsvp"], indirect=True)
@@ -281,7 +302,19 @@ def test_club_rsvp(hobby_app: TestClient) -> None:
     second = member_headers(hobby_app, "second")
     assert hobby_app.get("/events/", headers=first).json() == []
     assert hobby_app.post("/events/", json=event, headers=first).status_code == 403
-    created = hobby_app.post("/events/", json=event)
+    assert hobby_app.post("/events/", json=event).status_code == 403
+    for site in ("cross-site", "same-site"):
+        assert (
+            hobby_app.post("/events/", json=event, headers={"Sec-Fetch-Site": site}).status_code
+            == 403
+        )
+    assert (
+        hobby_app.post(
+            "/events/", json=event, headers={"Authorization": "Basic unused"}
+        ).status_code
+        == 403
+    )
+    created = hobby_app.post("/events/", json=event, headers={"Sec-Fetch-Site": "same-origin"})
     assert created.status_code == 201, created.text
     event = created.json()
     path = f"/events/{event['id']}/rsvp"
@@ -305,3 +338,74 @@ def test_club_rsvp(hobby_app: TestClient) -> None:
     assert hobby_app.get("/events/", headers=second).json() == [
         {**event, "counts": counts, "my_status": "no"}
     ]
+    assert hobby_app.delete("/auth/me", headers=first).status_code == 204
+    assert hobby_app.get("/events/", headers=second).json() == [
+        {**event, "counts": {"going": 0, "maybe": 0, "no": 1}, "my_status": "no"}
+    ]
+
+
+@pytest.mark.parametrize("hobby_app", ["bookmark_board", "club_rsvp"], indirect=True)
+def test_standalone_hobby_export(
+    hobby_app: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = hobby_app.app.state.parbaked.config
+    project = next(tmp_path.glob("*/parbaked.toml")).parent
+    monkeypatch.chdir(project)
+    export = eject(project / "export", config=config, standalone=True)
+    script = """
+import sys
+from importlib.abc import MetaPathFinder
+
+class NoParbaked(MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".")[0] == "parbaked":
+            raise ModuleNotFoundError(fullname)
+
+sys.meta_path.insert(0, NoParbaked())
+from fastapi.testclient import TestClient
+from main import create_app
+
+with TestClient(create_app()) as client:
+    endpoint = sys.argv[1]
+    assert client.get("/health").status_code == 200
+    assert '<script type="module" src="/app.js"></script>' in client.get("/").text
+    assert client.get("/app.js").headers["content-type"].startswith("text/javascript")
+    assert client.get(endpoint).status_code == 401
+
+    credentials = {"email": "member@example.com", "password": "synthetic-member-password"}
+    admin = client.post("/auth/admin/login", json={"password": "synthetic-admin-password"})
+    assert admin.status_code == 200, admin.text
+    admin_headers = {"Authorization": "Bearer " + admin.json()["access_token"]}
+    signup = client.post("/auth/signup", json={"name": "Member", **credentials})
+    assert signup.status_code == 201, signup.text
+    approval = client.post("/admin/api/users/member@example.com/approve", headers=admin_headers)
+    assert approval.status_code == 200, approval.text
+    login = client.post("/auth/login", json=credentials)
+    assert login.status_code == 200, login.text
+    member = {"Authorization": "Bearer " + login.json()["access_token"]}
+    assert client.get(endpoint, headers=member).json() == []
+
+    if endpoint == "/bookmarks/":
+        bookmark = {"title": "Example", "url": "https://example.com/"}
+        created = client.post(endpoint, json=bookmark, headers=member)
+        assert created.status_code == 201, created.text
+    else:
+        event = {"title": "Club meetup", "day": "2030-06-08"}
+        created = client.post(endpoint, json=event, headers=admin_headers)
+        assert created.status_code == 201, created.text
+        rsvp = client.post(
+            f"/events/{created.json()['id']}/rsvp", json={"status": "going"}, headers=member
+        )
+        assert rsvp.status_code == 200, rsvp.text
+    assert len(client.get(endpoint, headers=member).json()) == 1
+"""
+    endpoint = "/bookmarks/" if project.name == "bookmark_board" else "/events/"
+    result = subprocess.run(
+        [sys.executable, "-c", script, endpoint],
+        cwd=export,
+        env={**os.environ, "DATABASE_URL": "sqlite:///./standalone.db", "PYTHONPATH": ""},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
