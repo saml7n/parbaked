@@ -55,7 +55,8 @@ RUN chown 1000:1000 /app
 
 EXPOSE 8080
 ENTRYPOINT ["sh", "-c", "chown -R 1000:1000 /data && exec gosu 1000:1000 \\"$@\\"", "--"]
-CMD ["uvicorn", "main:app", "--no-proxy-headers", "--host", "0.0.0.0", "--port", "8080"]
+CMD ["uvicorn", "main:app", "--no-proxy-headers", "--host", "0.0.0.0", "--port", "8080", \\
+     "--timeout-graceful-shutdown", "5"]
 """
 
 

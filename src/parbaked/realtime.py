@@ -35,7 +35,7 @@ class RealtimeEvent:
 
 def _json_data(data: Any) -> str:
     dump = getattr(data, "model_dump", None)
-    return json.dumps(dump(mode="json") if callable(dump) else data, default=str)
+    return json.dumps(dump(mode="json", by_alias=True) if callable(dump) else data, default=str)
 
 
 def format_sse_event(ev: RealtimeEvent) -> str:

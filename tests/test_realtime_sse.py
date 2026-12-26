@@ -17,7 +17,7 @@ import pytest
 import uvicorn
 from fastapi import Depends, Request
 from mcp.server.fastmcp.exceptions import ToolError
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlmodel import Session, SQLModel, select
 from starlette.types import ASGIApp, Message
 
@@ -69,6 +69,17 @@ def test_replay_is_bounded_per_channel_and_filters_owners():
     assert format_sse_event(second) == (
         'id: 2\nevent: updated\ndata: {"id": 1, "updated_at": "2026-01-01T00:00:00Z"}\n\n'
     )
+
+
+def test_sse_uses_model_serialization_aliases():
+    class AliasedRow(BaseModel):
+        row_id: int = Field(serialization_alias="id")
+
+    row = AliasedRow(row_id=1)
+    expected = 'id: 1\nevent: created\ndata: {"id": 1}\n\n'
+    assert format_sse_event(RealtimeEvent(1, "rows", "created", row)) == expected
+    event = RealtimeBroker().publish("rows", "created", row)
+    assert format_sse_event(event) == expected
 
 
 @pytest.mark.parametrize("event", ["", "bad\nevent", "bad\revent", "\0"])
@@ -479,6 +490,7 @@ async def test_registered_mcp_tool_requires_a_boolean_stream_flag(project):
             True,
         ),
         ('router = APIRouter()\n@router.post("/notes/_stream")', False),
+        ('router = APIRouter()\n@router.get("/notes/_stream/")', False),
     ],
 )
 def test_generated_stream_does_not_collide_with_existing_get(project, route_source, blocked):

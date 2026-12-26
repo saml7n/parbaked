@@ -217,7 +217,7 @@ def _stream_collision(routes_dir: Path, stream_at: str) -> Path | None:
                 if (
                     isinstance(path, ast.Constant)
                     and isinstance(path.value, str)
-                    and (prefix + router_prefix + path.value).rstrip("/") == stream_at
+                    and prefix + router_prefix + path.value == stream_at
                 ):
                     return source.relative_to(routes_dir)
     return None
