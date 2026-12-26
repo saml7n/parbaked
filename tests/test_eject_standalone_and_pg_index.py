@@ -13,6 +13,16 @@ from uuid import uuid4
 
 import bcrypt
 import pytest
+from sqlalchemy import (
+    CheckConstraint,
+    Column,
+    Enum,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Integer,
+    String,
+    Table,
+)
 from sqlmodel import Session, SQLModel, create_engine
 from typer.testing import CliRunner
 
@@ -54,6 +64,90 @@ def test_postgres_export_has_partial_unique_job_index(project: Path) -> None:
     assert not (out / "main.py").exists()
     assert not (out / "requirements.txt").exists()
     assert "parbaked.runtime:create_app" in (out / "Dockerfile").read_text()
+
+
+@pytest.mark.parametrize("standalone", [False, True], ids=["default", "standalone"])
+def test_sqlite_eject_round_trip_preserves_consumer_constraints(
+    project: Path, standalone: bool
+) -> None:
+    Table(
+        "product",
+        SQLModel.metadata,
+        Column("catalog_id", Integer, primary_key=True),
+        Column("product_id", Integer, primary_key=True),
+    )
+    Table("category", SQLModel.metadata, Column("id", Integer, primary_key=True))
+    Table(
+        "stock",
+        SQLModel.metadata,
+        Column("id", Integer, primary_key=True),
+        Column("catalog_id", Integer, nullable=False),
+        Column("product_id", Integer, nullable=False),
+        Column(
+            "category_id",
+            Integer,
+            ForeignKey("category.id", ondelete="SET NULL", onupdate="RESTRICT"),
+        ),
+        Column("quantity", Integer, nullable=False),
+        Column("label", String, CheckConstraint("label <> 'not\tallowed'"), nullable=False),
+        Column("state", Enum("ready", "held", native_enum=False), nullable=False),
+        Column("owner_id", String, ForeignKey("users.id", ondelete="CASCADE")),
+        CheckConstraint("quantity > 0", name="positive_quantity"),
+        ForeignKeyConstraint(
+            ["catalog_id", "product_id"],
+            ["product.catalog_id", "product.product_id"],
+            ondelete="CASCADE",
+            onupdate="CASCADE",
+            name="stock_product",
+        ),
+    )
+    eject(project / "bootstrap")
+    with sqlite3.connect(project / "source.db") as source:
+        source.execute("PRAGMA foreign_keys = ON")
+        source.execute("INSERT INTO product VALUES (1, 2)")
+        source.execute("INSERT INTO category VALUES (3)")
+        source.execute("INSERT INTO stock VALUES (4, 1, 2, 3, 5, 'not    allowed', 'ready', NULL)")
+
+    out = eject(project / "export", standalone=standalone)
+    ddl = (out / "schema.sqlite.sql").read_text()
+    assert (out / "schema.sql").read_text() == ddl
+    assert (out / "main.py").exists() is standalone
+    with sqlite3.connect(project / "restored.db") as restored:
+        restored.execute("PRAGMA foreign_keys = ON")
+        restored.executescript(ddl)
+        for table in ("product", "category", "stock"):
+            with (out / f"data/{table}.csv").open(newline="") as rows:
+                reader = csv.reader(rows)
+                placeholders = ", ".join("?" for _ in next(reader))
+                restored.executemany(
+                    f"INSERT INTO {table} VALUES ({placeholders})",
+                    ([None if cell == r"\N" else cell for cell in row] for row in reader),
+                )
+
+        assert restored.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert restored.execute("SELECT * FROM stock").fetchall() == [
+            (4, 1, 2, 3, 5, "not    allowed", "ready", None)
+        ]
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY constraint failed"):
+            restored.execute("UPDATE stock SET product_id = 10")
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY constraint failed"):
+            restored.execute("UPDATE stock SET owner_id = 'missing'")
+        with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY constraint failed"):
+            restored.execute("UPDATE category SET id = 10")
+        for statement, value in (
+            ("UPDATE stock SET quantity = ?", 0),
+            ("UPDATE stock SET label = ?", "not\tallowed"),
+            ("UPDATE stock SET state = ?", "unknown"),
+        ):
+            with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+                restored.execute(statement, (value,))
+
+        restored.execute("UPDATE product SET catalog_id = 10, product_id = 11")
+        assert restored.execute("SELECT catalog_id, product_id FROM stock").fetchall() == [(10, 11)]
+        restored.execute("DELETE FROM category")
+        assert restored.execute("SELECT category_id FROM stock").fetchall() == [(None,)]
+        restored.execute("DELETE FROM product")
+        assert restored.execute("SELECT id FROM stock").fetchall() == []
 
 
 def test_postgres_export_omits_unique_job_index_after_sqlite_migration_conflict(project: Path):

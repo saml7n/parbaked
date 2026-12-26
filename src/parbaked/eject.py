@@ -21,7 +21,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from pydantic import ValidationError as _PydValidationError
-from sqlalchemy import Column, MetaData, Table, inspect, text
+from sqlalchemy import CheckConstraint, MetaData, Table, inspect, text
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.dialects.postgresql import CreateEnumType
@@ -316,39 +316,28 @@ def _metadata_indexes_for(table: Table) -> list:
 
 
 def _sqlite_friendly_table(table: Table) -> Table:
-    """Return a copy of ``table`` with any ``Enum`` column rewritten as a
-    ``VARCHAR + CHECK`` column so the SQLite-dialect DDL is watertight.
+    """Retain model constraints and enforce enum value sets in SQLite (#577)."""
+    enum_columns = [
+        col
+        for col in table.columns
+        if isinstance(col.type, SAEnum) and not col.type.create_constraint
+    ]
+    if not enum_columns:
+        return table
 
-    Pre-fix (#577), parbaked-owned tables were rendered with the Postgres
-    dialect into the one-and-only ``schema.sql``. SQLite-targeted reloads
-    failed on line 5: ``CREATE TYPE userstatus AS ENUM (...)`` is not
-    SQLite syntax. The fix splits schema output into per-dialect files;
-    on the SQLite side we keep the enum's value-set enforced by mirroring
-    SQLAlchemy's ``native_enum=False, create_constraint=True`` behaviour
-    — a column-level ``CHECK (status IN (...))`` clause.
-    """
-    new_md = MetaData()
-    new_cols: list[Column] = []
-    for col in table.columns:
-        if isinstance(col.type, SAEnum):
-            enum_type = col.type
-            new_type = SAEnum(
-                *enum_type.enums,
-                name=enum_type.name,
-                native_enum=False,
-                create_constraint=True,
-            )
-            new_col = Column(
-                col.name,
-                new_type,
-                primary_key=col.primary_key,
-                nullable=col.nullable,
-                unique=col.unique,
-            )
-        else:
-            new_col = col._copy()
-        new_cols.append(new_col)
-    return Table(table.name, new_md, *new_cols)
+    metadata = MetaData()
+    sqlite_table = table.to_metadata(metadata)
+    # SQLite's DDL compiler resolves foreign keys in the copied metadata.
+    for fk in table.foreign_key_constraints:
+        target = fk.referred_table
+        if target.key not in metadata.tables:
+            target.to_metadata(metadata)
+    for col in enum_columns:
+        sqlite_col = sqlite_table.c[col.key]
+        sqlite_table.append_constraint(
+            CheckConstraint(sqlite_col.in_(col.type.enums), name=col.type.name)
+        )
+    return sqlite_table
 
 
 def _render_postgres_schema_sql(
@@ -495,7 +484,8 @@ def _render_sqlite_schema_sql(
             ddl = str(
                 CreateTable(_sqlite_friendly_table(table)).compile(dialect=sqlite.dialect())
             ).strip()
-            chunks.append(_tidy_ddl(ddl) + ";")
+            # Leave whitespace inside consumer CHECK expressions untouched.
+            chunks.append(ddl + ";")
             _emit_indexes_for(table.name)
             chunks.append("")
 
