@@ -475,6 +475,11 @@ class Parbaked:
             smtp_sender = self.email.config.effective_smtp_from()
             email_logger = logging.getLogger("parbaked.email")
             if smtp_sender is None:
+                if self.config.env == "production":
+                    raise RuntimeError(
+                        "parbaked refuses to start in production without an SMTP sender. "
+                        "Set PARBAKED_FROM_EMAIL or PARBAKED_MAIL_FROM."
+                    )
                 email_logger.warning(SMTP_SENDER_REQUIRED)
             else:
                 email_logger.info("SMTP transport active, sending from %s", smtp_sender)

@@ -447,11 +447,13 @@ def test_transport_selection(
     assert smtp.mock_calls == []
 
 
+@pytest.mark.parametrize("sender_field", ["from_email", "mail_from"])
 def test_production_boot_and_banner(
     tmp_path: Path,
     smtp: MagicMock,
     caplog: pytest.LogCaptureFixture,
     capsys: pytest.CaptureFixture[str],
+    sender_field: str,
 ) -> None:
     config = ParbakedConfig(
         env="production",
@@ -460,8 +462,8 @@ def test_production_boot_and_banner(
         jwt_secret="x" * 32,
         approval_token_secret="x" * 48,
         smtp_host=HOST,
-        from_email=SENDER,
         smtp_pass=PASSWORD,
+        **{sender_field: SENDER},
     )
     with caplog.at_level(logging.INFO, logger="parbaked.email"):
         runtime = Parbaked(
@@ -475,6 +477,34 @@ def test_production_boot_and_banner(
     banner = capsys.readouterr().out
     assert f"SMTP → {SENDER}" in banner
     assert PASSWORD not in banner + caplog.text
+    assert smtp.mock_calls == []
+
+
+@pytest.mark.parametrize("env", ["production", "development"])
+def test_boot_without_smtp_sender(
+    tmp_path: Path, smtp: MagicMock, caplog: pytest.LogCaptureFixture, env: str
+) -> None:
+    config = ParbakedConfig(
+        env=env,
+        app_url="https://app.example.com",
+        admin_email="admin@example.com",
+        jwt_secret="x" * 32,
+        approval_token_secret="x" * 48,
+        smtp_host=HOST,
+    )
+    options = {
+        "config": config,
+        "secrets_file": tmp_path / ".parbaked.json",
+        "database_url": f"sqlite:///{tmp_path / 'smtp.db'}",
+        "banner": False,
+    }
+    hint = "Set PARBAKED_FROM_EMAIL or PARBAKED_MAIL_FROM"
+    if env == "production":
+        with pytest.raises(RuntimeError, match=f"production.*{hint}"):
+            Parbaked(FastAPI(), **options)
+    else:
+        assert isinstance(Parbaked(FastAPI(), **options).email, SmtpEmail)
+        assert hint in caplog.text
     assert smtp.mock_calls == []
 
 
