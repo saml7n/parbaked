@@ -8,6 +8,8 @@ import os
 import sqlite3
 import subprocess
 import sys
+import sysconfig
+import venv
 from contextlib import closing
 from pathlib import Path
 
@@ -308,7 +310,6 @@ def test_seed_respects_restore_lock(
         monkeypatch.setenv("PARBAKED_DATABASE_URL", "sqlite:///file:fixture%20data.db?uri=true")
     lock = backup.RestoreLock(db_path)
     assert lock.acquire()
-    monkeypatch.setattr(backup, "OFFLINE_WRITE_WAIT", 0)
     try:
         assert "`parbaked restore` is running" in _cli_json(fail=True)["error"]
         assert not db_path.exists()
@@ -398,6 +399,132 @@ def test_mcp_keeps_model_enum_identity_across_seeds(
         sys.modules.pop("seed_test_enums", None)
         if (table := SQLModel.metadata.tables.get("seedenumnote")) is not None:
             SQLModel.metadata.remove(table)
+
+
+def test_mcp_seed_imports_package_after_doctor(project: Path) -> None:
+    package = project / "fixture_package"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    (package / "enums.py").write_text(
+        "from enum import Enum\nclass FixtureState(Enum):\n    READY = 'ready'\n",
+        encoding="utf-8",
+    )
+    (project / "models.py").write_text(
+        "from sqlmodel import Field, SQLModel\n"
+        "from fixture_package.enums import FixtureState\n"
+        "class DoctorNote(SQLModel, table=True):\n"
+        "    id: int = Field(primary_key=True)\n"
+        "    state: FixtureState\n",
+        encoding="utf-8",
+    )
+    (project / "seed.py").write_text(
+        "import fixture_package.enums\ndef seed():\n"
+        "    return fixture_package.enums.FixtureState.READY.value\n",
+        encoding="utf-8",
+    )
+    (project / "parbaked.db").touch()
+    result = _run_python(
+        project,
+        "-c",
+        "import json, sys\nfrom parbaked.mcp import server\n"
+        "server.tool_doctor()\n"
+        "assert 'fixture_package.enums' in sys.modules\n"
+        "print(json.dumps(server.tool_seed()))\n",
+    )
+    assert result.returncode == 0, result
+    assert json.loads(result.stdout)["result"] == "ready"
+
+
+def test_mcp_reloads_namespace_helper(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    namespace = project / "seed_namespace_fixtures"
+    namespace.mkdir()
+    helper = namespace / "helper.py"
+    helper.write_text("VALUE = 'first'\n", encoding="utf-8")
+    (project / "seed.py").write_text(
+        "from seed_namespace_fixtures import helper\ndef seed():\n    return helper.VALUE\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(project))
+    with monkeypatch.context() as modules:
+        for name in ("seed_namespace_fixtures", "seed_namespace_fixtures.helper"):
+            modules.delitem(sys.modules, name, raising=False)
+        try:
+            importlib.import_module("seed_namespace_fixtures.helper")
+            original = helper.stat()
+            assert mcp.tool_seed()["result"] == "first"
+            helper.write_text("VALUE = 'other'\n", encoding="utf-8")
+            os.utime(helper, ns=(original.st_atime_ns, original.st_mtime_ns))
+            assert mcp.tool_seed()["result"] == "other"
+        finally:
+            sys.modules.pop("seed_namespace_fixtures.helper", None)
+            sys.modules.pop("seed_namespace_fixtures", None)
+
+
+def test_mcp_retries_seed_with_inline_table(project: Path) -> None:
+    (project / "seed.py").write_text(
+        "from parbaked.seed import get_or_create\n"
+        "from sqlmodel import Field, SQLModel\n"
+        "class InlineFixture(SQLModel, table=True):\n"
+        "    id: int = Field(primary_key=True)\n"
+        "def seed(session):\n"
+        "    return get_or_create(session, InlineFixture, id=1)[1]\n",
+        encoding="utf-8",
+    )
+    assert mcp.tool_seed()["result"] is True
+    assert mcp.tool_seed()["result"] is False
+    assert "inlinefixture" not in SQLModel.metadata.tables
+
+
+def test_mcp_seed_does_not_carry_tables_between_projects(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (project / "models.py").write_text(
+        "from sqlmodel import Field, SQLModel\n"
+        "class ProjectATable(SQLModel, table=True):\n"
+        "    id: int = Field(primary_key=True)\n",
+        encoding="utf-8",
+    )
+    (project / "seed.py").write_text("def seed():\n    pass\n", encoding="utf-8")
+    assert mcp.tool_seed()["ok"]
+    second = project / "second"
+    second.mkdir()
+    (second / "parbaked.toml").write_text('app_name = "second"\n', encoding="utf-8")
+    (second / "seed.py").write_text("def seed():\n    pass\n", encoding="utf-8")
+    monkeypatch.chdir(second)
+    assert mcp.tool_seed()["ok"]
+    for root, expected in ((project, True), (second, False)):
+        with closing(sqlite3.connect(root / "parbaked.db")) as db:
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master")}
+            assert ("projectatable" in tables) is expected
+
+
+def test_seed_uses_project_venv_interpreter(project: Path) -> None:
+    venv_root = project / ".venv"
+    builder = venv.EnvBuilder()
+    builder.create(venv_root)
+    interpreter = Path(builder.ensure_directories(venv_root).env_exe)
+    site_packages = Path(
+        subprocess.check_output(
+            [str(interpreter), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+            text=True,
+        ).strip()
+    )
+    (site_packages / "test_dependencies.pth").write_text(
+        f"{sysconfig.get_path('purelib')}\n", encoding="utf-8"
+    )
+    (project / "seed.py").write_text(
+        "import sys\ndef seed():\n"
+        "    return {'executable': sys.executable, 'prefix': sys.prefix}\n",
+        encoding="utf-8",
+    )
+    result = mcp.tool_seed()["result"]
+    assert Path(result["executable"]).parent == interpreter.parent
+    assert Path(result["prefix"]) == venv_root
+
+
+def test_seed_reports_worker_exit_without_result(project: Path) -> None:
+    (project / "seed.py").write_text("import os\ndef seed():\n    os._exit(7)\n", encoding="utf-8")
+    assert _cli_json(fail=True)["error"] == "Seed worker exited without a result (exit 7)."
 
 
 @pytest.mark.parametrize("windows_layout", [False, True])

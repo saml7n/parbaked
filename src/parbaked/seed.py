@@ -6,12 +6,12 @@ import importlib.util
 import inspect
 import json
 import os
+import subprocess
 import sys
-from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager, redirect_stdout
 from datetime import UTC, datetime
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import ModuleType
 from typing import Any, TypeVar
 from urllib.parse import unquote
@@ -21,13 +21,13 @@ from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.engine import make_url
 from sqlmodel import Session, SQLModel, select
 
-from parbaked._seed_imports import project_seed_imports
 from parbaked.auth.models import SchemaVersion, User, UserStatus
 from parbaked.auth.passwords import hash_password
 from parbaked.config import ParbakedConfig
 
 T = TypeVar("T", bound=SQLModel)
 _SEED_MODULE = "parbaked_consumer_seed"
+_WORKER_IMPORT = "from parbaked._seed_worker import main"
 
 
 class SeedError(RuntimeError):
@@ -92,29 +92,28 @@ def _import_seed(target: Path) -> ModuleType:
     return module
 
 
-@contextmanager
-def suppress_seed_stdout() -> Iterator[None]:
-    """Keep Python and inherited child-process stdout out of machine output."""
-    stdout = sys.stdout
-    with Path(os.devnull).open("w", encoding="utf-8") as sink, redirect_stdout(sink):
-        try:
-            stdout.flush()
-            stdout.fileno()
-            saved_fd = os.dup(1)
-        except (AttributeError, OSError, ValueError):
-            yield
-            return
-        try:
-            os.dup2(sink.fileno(), 1)
-            yield
-        finally:
+def _seed_python(root: Path) -> tuple[list[str], str, bool]:
+    venv = root / ".venv"
+    interpreter = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    package_parent = str(Path(__file__).resolve().parents[1])
+    bootstrap = "import sys; sys.path.insert(0, sys.argv[1]); "
+    if interpreter.is_file() and os.access(interpreter, os.X_OK):
+        for prefix in ("", bootstrap):
+            command = [str(interpreter), "-I", "-c"]
             try:
-                stdout.flush()
-            finally:
-                try:
-                    os.dup2(saved_fd, 1)
-                finally:
-                    os.close(saved_fd)
+                probe = subprocess.run(
+                    [*command, prefix + _WORKER_IMPORT, package_parent],
+                    cwd=root,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            except OSError:
+                break
+            if probe.returncode == 0:
+                return command, prefix, False
+    return [sys.executable, "-I", "-c"], bootstrap, True
 
 
 def run_seed(
@@ -123,22 +122,68 @@ def run_seed(
     config: ParbakedConfig,
     seed_file: Path | None = None,
     force: bool = False,
+    suppress_output: bool = False,
 ) -> dict[str, Any]:
-    """Load and run a project's seed hook, owning its session transaction."""
+    """Run a project's seed hook in a fresh interpreter."""
     if config.env == "production" and not force:
         raise SeedError(
             "Refusing to run seed in production (PARBAKED_ENV=production). "
             "Pass --force to override."
         )
 
+    root = project_root.resolve()
+    target = (root / (seed_file if seed_file is not None else "seed.py")).resolve()
+    if not target.is_file():
+        raise SeedError(f"No seed file at {target}. Define `def seed(session): ...` in seed.py.")
+
+    try:
+        command, prefix, use_launcher = _seed_python(root)
+        with TemporaryDirectory(prefix="parbaked-seed-") as directory:
+            result_path = Path(directory) / "result.json"
+            process = subprocess.run(
+                [
+                    *command,
+                    prefix + _WORKER_IMPORT + "; raise SystemExit(main())",
+                    str(Path(__file__).resolve().parents[1]),
+                ],
+                cwd=root,
+                input=json.dumps(
+                    {
+                        "target": str(target),
+                        "database": config.database_url,
+                        "auto_migrate": config.auto_migrate,
+                        "use_launcher": use_launcher,
+                        "result_path": str(result_path),
+                    }
+                ),
+                encoding="utf-8",
+                stdout=subprocess.DEVNULL if suppress_output else None,
+                stderr=subprocess.DEVNULL if suppress_output else None,
+                check=False,
+            )
+            if not result_path.is_file():
+                raise SeedError(f"Seed worker exited without a result (exit {process.returncode}).")
+            response = json.loads(result_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SeedError(f"Seed worker failed: {exc}") from exc
+
+    if not response["ok"]:
+        raise SeedError(response["error"])
+    if process.returncode != 0:
+        raise SeedError(f"Seed worker failed (exit {process.returncode}).")
+    return response["payload"]
+
+
+def _run_seed_in_process(
+    project_root: Path, *, database: str, auto_migrate: bool, target: Path
+) -> dict[str, Any]:
     from parbaked.app import _install_sqlite_fk_pragma, _resolve_relative_sqlite_url
     from parbaked.cli._db import create_project_engine, hold_restore_lock
     from parbaked.migrations import LATEST_VERSION, apply_migrations, current_version
+    from parbaked.runtime import _autoload_consumer_models
 
-    imports = ExitStack()
     try:
-        project_root = project_root.resolve()
-        database_url = _resolve_relative_sqlite_url(config.database_url, project_root)
+        database_url = _resolve_relative_sqlite_url(database, project_root)
         url = make_url(database_url)
         if url.get_backend_name() == "sqlite" and (
             url.database in (None, "", ":memory:")
@@ -153,12 +198,7 @@ def run_seed(
                 "parbaked seed requires a persistent SQLite database file. "
                 "In-memory fixtures are discarded when the command exits."
             )
-        target = (project_root / (seed_file if seed_file is not None else "seed.py")).resolve()
-        if not target.is_file():
-            raise SeedError(
-                f"No seed file at {target}. Define `def seed(session): ...` in seed.py."
-            )
-        imports.enter_context(project_seed_imports(project_root))
+        _autoload_consumer_models(project_root)
         seed = getattr(_import_seed(target), "seed", None)
         if (
             not callable(seed)
@@ -186,7 +226,7 @@ def run_seed(
         try:
             _install_sqlite_fk_pragma(engine)
             with hold_restore_lock(engine):
-                if config.auto_migrate:
+                if auto_migrate:
                     apply_migrations(engine)
                 else:
                     version = 0
@@ -223,8 +263,5 @@ def run_seed(
         raise
     except (Exception, SystemExit) as exc:
         raise SeedError(f"Seed failed: {exc}") from exc
-    finally:
-        sys.modules.pop(_SEED_MODULE, None)
-        imports.close()
 
-    return {"seed_file": str(target), "database": config.database_url, "result": result}
+    return {"seed_file": str(target), "database": database, "result": result}
