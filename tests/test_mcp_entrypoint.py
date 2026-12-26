@@ -136,9 +136,31 @@ def _run_mcp_stdio_handshake(
 
         proc.stdin.close()
         returncode = proc.wait(timeout=15)
+        reader.join(timeout=2)
         stderr_reader.join(timeout=2)
         stderr_out = "".join(stderr_chunks)
         assert returncode == 0, f"Command {cmd!r} exited {returncode}.\nstderr:\n{stderr_out}"
+
+        while True:
+            try:
+                trailing = stdout_lines.get_nowait()
+            except queue.Empty:
+                break
+            if trailing is None:
+                break
+            stripped = trailing.strip()
+            if not stripped:
+                continue
+            try:
+                msg = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                pytest.fail(
+                    f"Non-JSON output leaked onto stdout on shutdown from {cmd!r}: "
+                    f"{stripped!r} ({exc})"
+                )
+            assert msg.get("jsonrpc") == "2.0", (
+                f"Unexpected non-JSON-RPC message on shutdown: {msg!r}"
+            )
         return init_resp, tools_resp
     finally:
         if proc.poll() is None:
