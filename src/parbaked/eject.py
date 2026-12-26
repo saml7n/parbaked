@@ -236,11 +236,18 @@ def _write_sqlite_payload(engine, path: Path, table_columns: dict[str, set[str] 
                     )
                     if exported is None or name in exported
                 ]
+                absent = (
+                    not columns and exported is not None and not inspect(source).has_table(table)
+                )
+                if absent:
+                    columns = list(map(_identifier, sorted(exported or ())))
                 name = _identifier(table)
                 column_list = ", ".join(columns)
-                placeholders = ", ".join("?" for _ in columns)
                 # No declared types: keep SQLite storage classes without applying affinity.
                 payload.execute(f"CREATE TABLE {name} ({column_list})")
+                if absent:
+                    continue
+                placeholders = ", ".join("?" for _ in columns)
                 with source.exec_driver_sql(f"SELECT {column_list} FROM main.{name}") as rows:
                     payload.executemany(
                         f"INSERT INTO {name} VALUES ({placeholders})", (tuple(row) for row in rows)
