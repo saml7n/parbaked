@@ -1,0 +1,384 @@
+"""Local-disk, eject-friendly file uploads (#705).
+
+Files are stored under ``<uploads.root>/<table>/<row-id>/<filename>`` and
+referenced from SQLModel tables via their relative path
+``<table>/<row-id>/<filename>`` in a plain ``String`` column.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import mimetypes
+import re
+import time
+from pathlib import Path
+from typing import TYPE_CHECKING
+from urllib.parse import quote
+
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Query, Request
+from fastapi.responses import FileResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy import select
+from sqlmodel import Session, SQLModel
+from starlette.datastructures import UploadFile
+
+from parbaked.config import UploadsConfig
+from parbaked.exceptions import ParbakedError
+
+if TYPE_CHECKING:
+    from parbaked.app import Parbaked
+
+_bearer = HTTPBearer(auto_error=False)
+
+_CHUNK_SIZE = 64 * 1024
+_MAX_FILENAME_LEN = 200
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]")
+_SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+class UploadError(ParbakedError):
+    """Raised when an upload fails validation (path, size, or MIME type)."""
+
+    def __init__(self, message: str, *, status_code: int = 400) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def resolve_uploads_root(
+    config: UploadsConfig | None = None,
+    *,
+    project_root: Path | None = None,
+) -> Path:
+    """Resolve the local uploads root directory."""
+    cfg = config or UploadsConfig()
+    raw = Path(cfg.root)
+    if raw.is_absolute():
+        return raw.resolve()
+    base = project_root.resolve() if project_root is not None else Path.cwd().resolve()
+    return (base / raw).resolve()
+
+
+def validate_segment(segment: str | int, label: str = "segment") -> str:
+    """Validate a single path segment (table name or row id)."""
+    value = str(segment)
+    if not value or value in {".", ".."} or "\x00" in value:
+        raise UploadError(f"Invalid {label}: {value!r}", status_code=400)
+    if "/" in value or "\\" in value or not _SAFE_SEGMENT_RE.match(value):
+        raise UploadError(f"Invalid {label}: {value!r}", status_code=400)
+    return value
+
+
+def sanitize_filename(filename: str) -> str:
+    """Sanitize a client-supplied filename against path traversal."""
+    if not isinstance(filename, str) or not filename or "\x00" in filename:
+        raise UploadError("Invalid filename.", status_code=400)
+    if ".." in filename or filename.startswith(("/", "\\")):
+        raise UploadError(
+            "Filename must not contain path traversal or absolute paths.", status_code=400
+        )
+    if "/" in filename or "\\" in filename:
+        raise UploadError("Filename must not contain path separators.", status_code=400)
+
+    cleaned = _SAFE_FILENAME_RE.sub("_", filename).strip(".")
+    if not cleaned or cleaned in {".", ".."}:
+        raise UploadError("Invalid filename.", status_code=400)
+    if len(cleaned) > _MAX_FILENAME_LEN:
+        stem, dot, ext = cleaned.rpartition(".")
+        if dot and stem and len(ext) <= 20:
+            cleaned = f"{stem[: _MAX_FILENAME_LEN - len(ext) - 1]}.{ext}"
+        else:
+            cleaned = cleaned[:_MAX_FILENAME_LEN]
+    return cleaned
+
+
+def resolve_upload_path(
+    root: Path,
+    table: str,
+    row_id: str | int,
+    filename: str,
+) -> Path:
+    """Resolve ``<root>/<table>/<row_id>/<filename>`` and enforce containment."""
+    safe_table = validate_segment(table, "table")
+    safe_row_id = validate_segment(row_id, "row_id")
+    safe_name = sanitize_filename(filename)
+
+    resolved_root = root.resolve()
+    candidate = (resolved_root / safe_table / safe_row_id / safe_name).resolve()
+    if not candidate.is_relative_to(resolved_root):
+        raise UploadError("Resolved upload path escapes uploads root.", status_code=400)
+    return candidate
+
+
+def _normalize_mime(value: str | None) -> str:
+    if not value:
+        return ""
+    return value.split(";", 1)[0].strip().lower()
+
+
+def validate_mime_type(
+    content_type: str | None,
+    filename: str,
+    allowed_mime_types: list[str],
+) -> str:
+    """Validate MIME type against ``allowed_mime_types`` (empty = any)."""
+    detected = _normalize_mime(content_type)
+    if not detected or detected == "application/octet-stream":
+        guessed, _ = mimetypes.guess_type(filename)
+        if guessed:
+            detected = guessed.lower()
+    if not detected:
+        detected = "application/octet-stream"
+
+    if not allowed_mime_types:
+        return detected
+
+    for pattern in allowed_mime_types:
+        norm = _normalize_mime(pattern)
+        if not norm:
+            continue
+        if norm == "*/*" or norm == detected:
+            return detected
+        if norm.endswith("/*") and detected.startswith(norm[:-1]):
+            return detected
+
+    raise UploadError(
+        f"MIME type {detected!r} is not allowed.",
+        status_code=415,
+    )
+
+
+def save_upload(
+    file: UploadFile,
+    *,
+    table: str,
+    row_id: str | int,
+    config: UploadsConfig | None = None,
+    base_dir: Path | None = None,
+) -> str:
+    """Validate and persist an uploaded file to local disk.
+
+    Returns the relative path ``<table>/<row_id>/<filename>`` suitable for
+    storing in a SQLAlchemy ``String`` column.
+    """
+    cfg = config or UploadsConfig()
+    root = base_dir.resolve() if base_dir is not None else resolve_uploads_root(cfg)
+
+    raw_name = file.filename or ""
+    safe_table = validate_segment(table, "table")
+    safe_row_id = validate_segment(row_id, "row_id")
+    safe_name = sanitize_filename(raw_name)
+    validate_mime_type(file.content_type, safe_name, cfg.allowed_mime_types)
+
+    dest = resolve_upload_path(root, safe_table, safe_row_id, safe_name)
+
+    chunks: list[bytes] = []
+    total = 0
+    file.file.seek(0)
+    while True:
+        chunk = file.file.read(_CHUNK_SIZE)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > cfg.max_size_bytes:
+            raise UploadError(
+                f"File exceeds maximum allowed size of {cfg.max_size_bytes} bytes.",
+                status_code=413,
+            )
+        chunks.append(chunk)
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    # Re-verify containment after directory creation (symlink defence).
+    if not dest.resolve().is_relative_to(root.resolve()):
+        raise UploadError("Resolved upload path escapes uploads root.", status_code=400)
+    dest.write_bytes(b"".join(chunks))
+    return f"{safe_table}/{safe_row_id}/{safe_name}"
+
+
+def delete_upload(
+    relative_path: str,
+    *,
+    config: UploadsConfig | None = None,
+    base_dir: Path | None = None,
+) -> bool:
+    """Delete a previously saved upload by its relative path.
+
+    Returns ``True`` if the file existed and was deleted, ``False`` if missing.
+    """
+    cfg = config or UploadsConfig()
+    root = base_dir.resolve() if base_dir is not None else resolve_uploads_root(cfg)
+
+    parts = relative_path.split("/")
+    if len(parts) != 3:
+        raise UploadError("Invalid upload relative path.", status_code=400)
+    target = resolve_upload_path(root, parts[0], parts[1], parts[2])
+    if not target.is_file():
+        return False
+
+    target.unlink()
+    # Prune empty row_id and table directories without ever removing root.
+    parent = target.parent
+    while parent != root and parent.is_relative_to(root):
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
+    return True
+
+
+def _compute_signature(relative_path: str, expires: int, secret: str) -> str:
+    payload = f"{relative_path}:{expires}".encode()
+    return hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
+
+
+def sign_upload_url(
+    relative_path: str,
+    *,
+    secret: str,
+    expires_in: int = 3600,
+    now: int | None = None,
+) -> str:
+    """Build a time-bounded signed ``/uploads/...`` URL for public access."""
+    parts = relative_path.split("/")
+    if len(parts) != 3:
+        raise UploadError("Invalid upload relative path.", status_code=400)
+    safe_table = validate_segment(parts[0], "table")
+    safe_row_id = validate_segment(parts[1], "row_id")
+    safe_name = sanitize_filename(parts[2])
+    norm = f"{safe_table}/{safe_row_id}/{safe_name}"
+
+    current = int(time.time()) if now is None else int(now)
+    expires = current + int(expires_in)
+    sig = _compute_signature(norm, expires, secret)
+    quoted = "/".join(quote(p, safe="") for p in (safe_table, safe_row_id, safe_name))
+    return f"/uploads/{quoted}?expires={expires}&sig={sig}"
+
+
+def verify_upload_signature(
+    relative_path: str,
+    *,
+    expires: str | int,
+    sig: str,
+    secret: str,
+    now: int | None = None,
+) -> bool:
+    """Verify a signed upload URL's expiry and HMAC-SHA256 signature."""
+    try:
+        exp_int = int(expires)
+    except (TypeError, ValueError):
+        return False
+    current = int(time.time()) if now is None else int(now)
+    if exp_int < current:
+        return False
+    expected = _compute_signature(relative_path, exp_int, secret)
+    return hmac.compare_digest(expected, str(sig))
+
+
+def _check_row_access(
+    pb: Parbaked,
+    *,
+    table: str,
+    row_id: str,
+    user_id: str | None,
+    is_admin: bool,
+) -> None:
+    """Enforce per-user row-access rules when the table has a ``user_id`` column."""
+    if is_admin:
+        return
+    sa_table = SQLModel.metadata.tables.get(table)
+    if sa_table is None:
+        return
+    if "user_id" not in sa_table.c or "id" not in sa_table.c:
+        return
+
+    # Match both integer and string primary keys cleanly.
+    lookup_id: int | str = int(row_id) if row_id.isdigit() else row_id
+    with Session(pb.engine) as session:
+        stmt = select(sa_table.c.user_id).where(sa_table.c.id == lookup_id)
+        owner_id = session.execute(stmt).scalar_one_or_none()
+
+    if owner_id is None:
+        raise HTTPException(status_code=404, detail="Upload not found")
+    if user_id is None or str(owner_id) != str(user_id):
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+
+def build_uploads_router(pb: Parbaked) -> APIRouter:
+    """Build the ``GET /uploads/{table}/{row_id}/{filename}`` router."""
+    router = APIRouter(tags=["uploads"])
+
+    @router.get("/uploads/{table}/{row_id}/{filename}")
+    def serve_upload(
+        table: str,
+        row_id: str,
+        filename: str,
+        request: Request,
+        expires: str | None = Query(default=None),
+        sig: str | None = Query(default=None),
+        session_cookie: str | None = Cookie(default=None, alias="parbaked_admin_session"),
+        creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
+    ) -> FileResponse:
+        project_root = getattr(pb, "_project_root", None)
+        root = resolve_uploads_root(pb.config.uploads, project_root=project_root)
+        try:
+            safe_table = validate_segment(table, "table")
+            safe_row_id = validate_segment(row_id, "row_id")
+            safe_name = sanitize_filename(filename)
+            path = resolve_upload_path(root, safe_table, safe_row_id, safe_name)
+        except UploadError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+        rel = f"{safe_table}/{safe_row_id}/{safe_name}"
+
+        # 1. Optional signed URL path for time-bounded public access.
+        if expires is not None or sig is not None:
+            if not expires or not sig:
+                raise HTTPException(status_code=403, detail="Invalid upload signature")
+            if not verify_upload_signature(
+                rel,
+                expires=expires,
+                sig=sig,
+                secret=pb.config.jwt_secret,
+            ):
+                raise HTTPException(status_code=403, detail="Invalid or expired upload signature")
+        else:
+            # 2. Authenticated access: admin OR active user matching row-access rule.
+            from parbaked.auth.require import require_admin
+            from parbaked.runtime import current_user
+
+            is_admin = False
+            user_id: str | None = None
+
+            try:
+                require_admin(request, session_cookie=session_cookie, creds=creds)
+                is_admin = True
+            except HTTPException:
+                is_admin = False
+
+            if not is_admin:
+                try:
+                    user = current_user(request, creds=creds)
+                except HTTPException:
+                    raise HTTPException(status_code=401, detail="Authentication required") from None
+                user_id = str(user.id)
+
+            _check_row_access(
+                pb,
+                table=safe_table,
+                row_id=safe_row_id,
+                user_id=user_id,
+                is_admin=is_admin,
+            )
+
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Upload not found")
+
+        media_type, _ = mimetypes.guess_type(path.name)
+        return FileResponse(
+            path,
+            media_type=media_type or "application/octet-stream",
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
+
+    return router

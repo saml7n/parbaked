@@ -620,6 +620,10 @@ class Parbaked:
             )
         )
 
+        from parbaked.uploads import build_uploads_router
+
+        app.include_router(build_uploads_router(self))
+
         # Health endpoint for fly.io / Cloudflare / k8s / any uptime probe.
         # Confirms the request loop is alive AND the DB is reachable (one
         # ``SELECT 1`` — constant-time on SQLite, sub-millisecond on Postgres,

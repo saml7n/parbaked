@@ -1587,7 +1587,10 @@ def _spa_fallback_kwargs(config: ParbakedConfig, spa_root: Path | None) -> dict[
 
 
 def _body_size_limit_kwargs(config: ParbakedConfig, spa_root: Path | None) -> dict[str, Any]:
-    return {"max_bytes": config.max_body_kb * 1024}
+    return {
+        "max_bytes": config.max_body_kb * 1024,
+        "upload_max_bytes": config.uploads.max_size_bytes + 64 * 1024,
+    }
 
 
 def _build_middleware_stack() -> tuple[tuple[type, Any, bool], ...]:

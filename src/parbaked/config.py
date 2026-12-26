@@ -391,6 +391,48 @@ class _EmailConfig(BaseModel):
     subjects: EmailSubjects = Field(default_factory=EmailSubjects)
 
 
+class UploadsConfig(BaseModel):
+    """``[uploads]`` block in parbaked.toml (#705).
+
+    Local-disk, single-instance file uploads. Files are stored under
+    ``<root>/<table>/<row-id>/<filename>``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    root: str = Field(
+        default="./uploads",
+        description="Local directory for uploaded files (relative to project root or absolute).",
+    )
+    max_size_bytes: int = Field(
+        default=10 * 1024 * 1024,
+        gt=0,
+        description="Maximum allowed file size in bytes (default 10MB).",
+    )
+    allowed_mime_types: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Allowed MIME types (e.g. ['image/png', 'image/*', 'application/pdf']). "
+            "Empty list allows any MIME type."
+        ),
+    )
+    signed_url_ttl_seconds: int = Field(
+        default=3600,
+        gt=0,
+        description="Default lifetime in seconds for signed download URLs.",
+    )
+
+    @field_validator("root")
+    @classmethod
+    def _validate_root(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("uploads.root must not be empty")
+        if "\x00" in stripped:
+            raise ValueError("uploads.root must not contain NUL bytes")
+        return stripped
+
+
 _RATELIMIT_RE = re.compile(r"^\d+/(second|seconds|minute|minutes|hour|hours|day|days)$")
 """Strict slowapi ``<count>/<period>`` shape (#622).
 
@@ -764,6 +806,15 @@ class ParbakedConfig(BaseSettings):
             "(if ``build_command`` is set) and the runtime mounts the "
             "frontend at ``/``. Absent = backend-only mode (no behaviour "
             "change). See :class:`FrontendConfig` for the field shape."
+        ),
+    )
+
+    # ---- File uploads (local-disk, #705) --------------------------------
+    uploads: UploadsConfig = Field(
+        default_factory=UploadsConfig,
+        description=(
+            "``[uploads]`` block in parbaked.toml (#705). Configures local-disk "
+            "file upload root, max file size, allowed MIME types, and signed URL TTL."
         ),
     )
 

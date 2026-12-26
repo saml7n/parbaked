@@ -153,9 +153,16 @@ class BodySizeLimitMiddleware(BaseHTTPMiddleware):
     and ``test_signup_oversize_body_returns_413`` for the pin.
     """
 
-    def __init__(self, app: ASGIApp, max_bytes: int = MAX_BODY_BYTES) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        max_bytes: int = MAX_BODY_BYTES,
+        *,
+        upload_max_bytes: int | None = None,
+    ) -> None:
         super().__init__(app)
         self.max_bytes = max_bytes
+        self.upload_max_bytes = upload_max_bytes
 
     def _path_is_parbaked_owned(self, path: str) -> bool:
         """True if ``path`` falls under a parbaked-owned URL prefix.
@@ -199,9 +206,7 @@ class BodySizeLimitMiddleware(BaseHTTPMiddleware):
             # values keep their on-wire case; lowercase for the
             # comparison so ``Chunked`` / ``CHUNKED`` are caught too.
             tokens = {tok.strip().lower() for tok in transfer_encoding.split(",")}
-            if "chunked" in tokens and self._path_is_parbaked_owned(
-                request.url.path
-            ):
+            if "chunked" in tokens and self._path_is_parbaked_owned(request.url.path):
                 return JSONResponse(
                     {
                         "detail": (
@@ -226,14 +231,18 @@ class BodySizeLimitMiddleware(BaseHTTPMiddleware):
                         {"detail": "Invalid Content-Length header."},
                         status_code=400,
                     )
-                if declared > self.max_bytes:
+                effective_max = self.max_bytes
+                if (
+                    self.upload_max_bytes is not None
+                    and not self._path_is_parbaked_owned(request.url.path)
+                    and request.headers.get("content-type", "")
+                    .lower()
+                    .startswith("multipart/form-data")
+                ):
+                    effective_max = max(self.max_bytes, self.upload_max_bytes)
+                if declared > effective_max:
                     return JSONResponse(
-                        {
-                            "detail": (
-                                f"Request body too large "
-                                f"(max {self.max_bytes} bytes)."
-                            )
-                        },
+                        {"detail": (f"Request body too large (max {effective_max} bytes).")},
                         status_code=413,
                     )
         return await call_next(request)

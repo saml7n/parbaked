@@ -47,6 +47,7 @@ before the file lands.
 
 from __future__ import annotations
 
+import ast
 import keyword
 import os
 import re
@@ -109,12 +110,12 @@ def _reserved_path_collision(
     if claim is ClaimResult.KERNEL_OWNED:
         # Exact-match kernel paths echo the offender; subtree matches
         # name the rule.
-        if candidate in {"/auth", "/admin/api"} or candidate.startswith(
-            ("/auth/", "/admin/api/")
-        ):
-            label = "/auth/*" if (
-                candidate == "/auth" or candidate.startswith("/auth/")
-            ) else "/admin/api/*"
+        if candidate in {"/auth", "/admin/api"} or candidate.startswith(("/auth/", "/admin/api/")):
+            label = (
+                "/auth/*"
+                if (candidate == "/auth" or candidate.startswith("/auth/"))
+                else "/admin/api/*"
+            )
         else:
             label = candidate
         return (label, claim)
@@ -156,11 +157,72 @@ def _file_dir_collision_offender(path: str, routes_dir: Path) -> str | None:
     return None
 
 
+def _detect_file_model(
+    models_py: Path,
+    *,
+    model: str | None,
+    parts: list[str],
+) -> tuple[str, list[str], list[tuple[str, str]], bool] | None:
+    """Inspect ``models.py`` for a model with ``# parbaked:file`` fields (#705).
+
+    Returns ``(class_name, file_fields, other_fields, has_user_id)`` when a
+    matching model has at least one ``file`` field, else ``None``.
+    """
+    if not models_py.is_file():
+        return None
+    source = models_py.read_text()
+    lines = source.splitlines()
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+
+    candidates: list[str] = []
+    if model:
+        candidates.append(model.lower())
+    elif parts:
+        leaf = parts[-1].lower()
+        candidates.append(leaf)
+        if leaf.endswith("s") and len(leaf) > 1:
+            candidates.append(leaf[:-1])
+
+    if not candidates:
+        return None
+
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        if node.name.lower() not in candidates:
+            continue
+        file_fields: list[str] = []
+        other_fields: list[tuple[str, str]] = []
+        has_user_id = False
+        for stmt in node.body:
+            if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Name):
+                continue
+            fname = stmt.target.id
+            if fname == "id":
+                continue
+            if fname == "user_id":
+                has_user_id = True
+                continue
+            src_line = lines[stmt.lineno - 1] if 1 <= stmt.lineno <= len(lines) else ""
+            if "# parbaked:file" in src_line:
+                file_fields.append(fname)
+            else:
+                ann = ast.unparse(stmt.annotation)
+                other_fields.append((fname, ann))
+        if file_fields:
+            return (node.name, file_fields, other_fields, has_user_id)
+    return None
+
+
 @with_config_error_envelope
 def tool_add_route(
     path: str,
     requires_auth: bool = False,
     http_method: str = "get",
+    model: str | None = None,
 ) -> dict[str, Any]:
     """Create a routes/*.py file from ``path``. The handler body is a
     placeholder the agent fills in by editing the file.
@@ -197,9 +259,7 @@ def tool_add_route(
     if not isinstance(http_method, str):
         return {
             "ok": False,
-            "error": (
-                f"http_method must be a str, got {type(http_method).__name__}"
-            ),
+            "error": (f"http_method must be a str, got {type(http_method).__name__}"),
         }
     # #695: type-guard ``requires_auth`` BEFORE the filesystem write below.
     # Pre-fix, ``tool_add_route("/x", requires_auth=None)`` (and 42 / "true"
@@ -211,10 +271,7 @@ def tool_add_route(
     if not isinstance(requires_auth, bool):
         return {
             "ok": False,
-            "error": (
-                f"requires_auth must be a bool, got "
-                f"{type(requires_auth).__name__}"
-            ),
+            "error": (f"requires_auth must be a bool, got {type(requires_auth).__name__}"),
         }
     # #755 Lift 1: shared path-arg guards (NUL / control chars,
     # surrogate codepoints, Unicode Cf/Cc) BEFORE the structural
@@ -226,7 +283,10 @@ def tool_add_route(
     # total-length caps (#641 / #648) are also threaded through here
     # so every guard lives in one place.
     reason = validate_path_arg(
-        path, "path", max_segment_len=100, max_total_len=240,
+        path,
+        "path",
+        max_segment_len=100,
+        max_total_len=240,
     )
     if reason is not None:
         return {"ok": False, "error": reason}
@@ -242,8 +302,7 @@ def tool_add_route(
         return {
             "ok": False,
             "error": (
-                f"path {path!r} contains consecutive slashes; "
-                "use a single '/' between segments"
+                f"path {path!r} contains consecutive slashes; use a single '/' between segments"
             ),
         }
     method = http_method.lower()
@@ -361,9 +420,7 @@ def tool_add_route(
     param_names: list[str] = []  # just the {name} bare names, in order
     seen_param = False
     for segment in parts:
-        is_param = (
-            len(segment) >= 2 and segment.startswith("{") and segment.endswith("}")
-        )
+        is_param = len(segment) >= 2 and segment.startswith("{") and segment.endswith("}")
         if is_param:
             inner = segment[1:-1]
             if not inner:
@@ -484,10 +541,7 @@ def tool_add_route(
     # the rejection — the filename ``index.py`` is what causes the
     # mount-prefix drift, regardless of what params hang off it (#15).
     if static_parts[-1] == "index":
-        mounted_at = (
-            "/" if len(static_parts) == 1
-            else "/" + "/".join(static_parts[:-1])
-        )
+        mounted_at = "/" if len(static_parts) == 1 else "/" + "/".join(static_parts[:-1])
         return {
             "ok": False,
             "error": (
@@ -555,7 +609,63 @@ def tool_add_route(
     # the generated file to widen to ``int`` / ``UUID`` / a Pydantic
     # model if they want stricter coercion.
     param_sig = ", ".join(f"{name}: str" for name in param_names)
-    if requires_auth:
+    file_model_info = (
+        _detect_file_model(Path("models.py"), model=model, parts=static_parts)
+        if method == "post"
+        else None
+    )
+    if file_model_info is not None:
+        model_name, file_fields, other_fields, has_user_id = file_model_info
+        table_name = model_name.lower()
+        use_auth = requires_auth or has_user_id
+        sig_parts: list[str] = []
+        if param_sig:
+            sig_parts.append(param_sig)
+        for fname, ftype in other_fields:
+            sig_parts.append(f"{fname}: {ftype} = Form(...)")
+        for fname in file_fields:
+            sig_parts.append(f"{fname}: UploadFile = File(...)")
+        sig_parts.append("session = Depends(get_session)")
+        if use_auth:
+            sig_parts.append("user = Depends(current_user)")
+        sig = ", ".join(sig_parts)
+
+        pb_imports = "current_user, get_session" if use_auth else "get_session"
+        init_args = [f"{fname}={fname}" for fname, _ in other_fields]
+        if has_user_id:
+            init_args.append("user_id=user.id")
+        for fname in file_fields:
+            init_args.append(f'{fname}=""')
+        init_str = ", ".join(init_args)
+        fastapi_imports = (
+            "APIRouter, Depends, File, Form, UploadFile"
+            if other_fields
+            else "APIRouter, Depends, File, UploadFile"
+        )
+        body = (
+            '"""Generated by parbaked MCP server."""\n\n'
+            f"from fastapi import {fastapi_imports}\n"
+            f"from models import {model_name}\n"
+            f"from parbaked import {pb_imports}\n"
+            "from parbaked.uploads import save_upload\n\n"
+            "router = APIRouter()\n\n\n"
+            f'@router.post("{decorator_path}")\n'
+            f"def handler({sig}):\n"
+            f"    row = {model_name}({init_str})\n"
+            "    session.add(row)\n"
+            "    session.commit()\n"
+            "    session.refresh(row)\n"
+            + "\n".join(
+                f'    row.{fname} = save_upload({fname}, table="{table_name}", row_id=row.id)'
+                for fname in file_fields
+            )
+            + "\n"
+            "    session.add(row)\n"
+            "    session.commit()\n"
+            "    session.refresh(row)\n"
+            "    return row\n"
+        )
+    elif requires_auth:
         # Path-params come first; the auth dependency stays last so
         # the generated signature reads left-to-right URL-order then
         # injected deps (the FastAPI idiom).
@@ -617,6 +727,9 @@ def tool_add_route(
         "method": method.upper(),
         "requires_auth": requires_auth,
     }
+    if file_model_info is not None:
+        result["multipart"] = True
+        result["file_fields"] = list(file_model_info[1])
     if param_names:
         # Surface the parsed param names so callers can confirm the
         # ``str``-typed signature lines up with what they expect, and
