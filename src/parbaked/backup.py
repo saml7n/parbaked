@@ -25,16 +25,27 @@ from typing import IO, Any
 from sqlalchemy.engine import make_url
 
 from parbaked.config import ParbakedConfig
+from parbaked.exceptions import ParbakedConfigError
 
 logger = logging.getLogger("parbaked.backup")
 
 SCHEDULED_NAME_RE = re.compile(r"^parbaked-(\d{4}-\d{2}-\d{2})\.db$")
 LOCK_SUFFIX = ".server.lock"
+RESTORE_LOCK_SUFFIX = ".restore.lock"
+#: Seconds an offline CLI/MCP write waits for a running restore to finish.
+OFFLINE_WRITE_WAIT = 5.0
 MANUAL_MANIFEST = ".manual-backups"
 
 
 class BackupError(Exception):
     """Operator-facing backup/restore failure with a friendly message."""
+
+
+class RestoreInProgressError(ParbakedConfigError):
+    """An offline CLI/MCP write refused because a restore holds the database.
+
+    A ``ParbakedConfigError`` so the CLI and MCP surfaces render it as their
+    standard ``{"ok": false, "error": ...}`` envelope."""
 
 
 @dataclass(frozen=True)
@@ -114,7 +125,8 @@ def create_backup(db_path: Path, out_path: Path, *, quiescent: bool = False) -> 
         raise BackupError("Backup output path must differ from the live database and its files.")
     if _locked(out_path):
         raise BackupError(f"Backup output path {out_path} is a running parbaked server's database.")
-    if out_path.name.endswith(LOCK_SUFFIX) or out_path.resolve().name.endswith(LOCK_SUFFIX):
+    lock_suffixes = (LOCK_SUFFIX, RESTORE_LOCK_SUFFIX)
+    if out_path.name.endswith(lock_suffixes) or out_path.resolve().name.endswith(lock_suffixes):
         raise BackupError(f"Backup output path {out_path} is a parbaked server lock file.")
     if out_path.name.endswith(("-wal", "-shm", "-journal")):
         raise BackupError(
@@ -455,8 +467,11 @@ class ServerLock:
     crashed server never leaves a stale lock behind.
     """
 
+    suffix = LOCK_SUFFIX
+
     def __init__(self, db_path: Path) -> None:
-        self.path = lock_path(db_path)
+        real = db_path.resolve()
+        self.path = real.with_name(real.name + self.suffix)
         self._fh: IO[str] | None = None
         #: True when no lock file exists and none can be created (e.g. a
         #: read-only dir), so no server can be holding one either.
@@ -496,6 +511,82 @@ class ServerLock:
         _unlock(self._fh)
         self._fh.close()
         self._fh = None
+
+
+class RestoreLock(ServerLock):
+    """Lock on ``<db>.restore.lock``: held by a restore for its whole run,
+    and by offline CLI/MCP writes for each transaction, so a write can
+    never land between the pre-restore copy and the swap."""
+
+    suffix = RESTORE_LOCK_SUFFIX
+
+
+# Restore locks this process's offline writes hold, keyed by lock path,
+# shared (with a count) by every engine and connection writing that DB.
+_WRITE_LOCKS: dict[Path, list[Any]] = {}
+_WRITE_LOCKS_GUARD = threading.Lock()
+_READ_ONLY_STATEMENTS = frozenset({"SELECT", "PRAGMA", "EXPLAIN"})
+
+
+def _hold_write_lock(db_path: Path) -> Path | None:
+    lock = RestoreLock(db_path)
+    with _WRITE_LOCKS_GUARD:
+        entry = _WRITE_LOCKS.get(lock.path)
+        if entry is not None:
+            entry[1] += 1
+            return lock.path
+        deadline = time.monotonic() + OFFLINE_WRITE_WAIT
+        while not lock.acquire():
+            if lock.unavailable:
+                return None
+            if time.monotonic() >= deadline:
+                raise RestoreInProgressError(
+                    f"A `parbaked restore` is running against {db_path}; retry once it finishes."
+                )
+            time.sleep(0.05)
+        _WRITE_LOCKS[lock.path] = [lock, 1]
+        return lock.path
+
+
+def _drop_write_lock(key: Path) -> None:
+    with _WRITE_LOCKS_GUARD:
+        entry = _WRITE_LOCKS.get(key)
+        if entry is None:
+            return
+        entry[1] -= 1
+        if entry[1] <= 0:
+            del _WRITE_LOCKS[key]
+            entry[0].release()
+
+
+def guard_offline_writes(engine: Any, db_path: Path) -> None:
+    """Make each write transaction on ``engine`` hold the restore lock until
+    it commits or rolls back.
+
+    The lock is taken at the transaction's first write statement; one that
+    can't get it within ``OFFLINE_WRITE_WAIT`` seconds raises
+    :class:`RestoreInProgressError` before writing. Reads never wait.
+    """
+    from sqlalchemy import event
+
+    def _before_execute(conn: Any, _cursor: Any, statement: str, *_a: Any) -> None:
+        if "parbaked_restore_lock" in conn.info:
+            return
+        words = statement.lstrip().split(None, 1)
+        if not words or words[0].upper() in _READ_ONLY_STATEMENTS:
+            return
+        conn.info["parbaked_restore_lock"] = _hold_write_lock(db_path)
+
+    def _end(conn: Any) -> None:
+        if "parbaked_restore_lock" not in conn.info:
+            return
+        key = conn.info.pop("parbaked_restore_lock")
+        if key is not None:
+            _drop_write_lock(key)
+
+    event.listen(engine, "before_cursor_execute", _before_execute)
+    event.listen(engine, "commit", _end)
+    event.listen(engine, "rollback", _end)
 
 
 def _same_file(fh: IO[str], path: Path) -> bool:
@@ -667,6 +758,17 @@ def _restore_from(
             "A parbaked server is running against this database. Stop it "
             "(`parbaked dev` / the deployed app) before restoring."
         )
+    # Offline CLI/MCP writes take this lock per transaction; wait out any
+    # in flight, then keep new ones out until the restore is done.
+    writes = RestoreLock(db_path)
+    deadline = time.monotonic() + OFFLINE_WRITE_WAIT
+    while not writes.acquire():
+        if writes.unavailable:
+            break
+        if time.monotonic() >= deadline:
+            lock.release()
+            raise BackupError("Another restore or offline write holds the database; retry.")
+        time.sleep(0.05)
     # Work on the real file, not a symlink to it.
     target = db_path.resolve()
     # Validate and restore from a private snapshot, so a backup file replaced
@@ -687,6 +789,7 @@ def _restore_from(
     finally:
         with contextlib.suppress(FileNotFoundError):
             snapshot.unlink()
+        writes.release()
         lock.release()
 
 

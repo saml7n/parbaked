@@ -1634,3 +1634,117 @@ def test_failed_backup_keeps_destination_sidecars(
     with pytest.raises(OSError, match="publish failed"):
         create_backup(live, out)
     assert (tmp_path / "snap.db-wal").read_bytes() == b"committed"
+
+
+def _offline_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    import parbaked.backup as backup_mod
+
+    db = tmp_path / "parbaked.db"
+    url = f"sqlite:///{db}"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", url)
+    monkeypatch.setenv("PARBAKED_JWT_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "x" * 32)
+    monkeypatch.setenv("PARBAKED_APP_URL", "http://testserver")
+    monkeypatch.setattr(backup_mod, "OFFLINE_WRITE_WAIT", 0.2)
+    (tmp_path / "parbaked.toml").write_text('app_name = "lock-app"\n', encoding="utf-8")
+    app = FastAPI()
+    Parbaked(
+        app,
+        secrets_file=tmp_path / ".parbaked.json",
+        database_url=url,
+        admin_password="testadminpassword",
+        banner=False,
+    )
+    r = TestClient(app).post(
+        "/auth/signup",
+        json={"email": "pending@example.com", "name": "P", "password": "longenoughpassword"},
+    )
+    assert r.status_code in (200, 201), r.text
+    return db
+
+
+def _status(db: Path) -> str:
+    with sqlite3.connect(db) as conn:
+        return conn.execute(
+            "SELECT status FROM users WHERE email = ?", ("pending@example.com",)
+        ).fetchone()[0]
+
+
+def _run_cli(monkeypatch: pytest.MonkeyPatch, *args: str) -> int:
+    from parbaked.cli.main import cli_entry
+
+    monkeypatch.setattr(sys, "argv", ["parbaked", *args])
+    with pytest.raises(SystemExit) as exc:
+        cli_entry()
+    return exc.value.code or 0
+
+
+@pytest.mark.parametrize("verb", ["approve", "reject"])
+def test_cli_user_write_refused_while_restore_holds_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], verb: str
+) -> None:
+    from parbaked.backup import RestoreLock
+
+    db = _offline_project(tmp_path, monkeypatch)
+    lock = RestoreLock(db)
+    assert lock.acquire()
+    try:
+        code = _run_cli(monkeypatch, "users", verb, "pending@example.com", "--no-email", "--json")
+    finally:
+        lock.release()
+    out = capsys.readouterr()
+    assert code == 1
+    assert "restore" in (out.out + out.err)
+    assert _status(db) == "pending"
+    assert _run_cli(monkeypatch, "users", verb, "pending@example.com", "--no-email") == 0
+    assert _status(db) != "pending"
+
+
+@pytest.mark.parametrize("tool", ["tool_users_approve", "tool_users_reject"])
+def test_mcp_user_write_refused_while_restore_holds_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str
+) -> None:
+    from parbaked.backup import RestoreLock
+    from parbaked.mcp import server as mcp
+
+    db = _offline_project(tmp_path, monkeypatch)
+    lock = RestoreLock(db)
+    assert lock.acquire()
+    try:
+        result = getattr(mcp, tool)("pending@example.com")
+    finally:
+        lock.release()
+    assert result["ok"] is False
+    assert "restore" in result["error"]
+    assert _status(db) == "pending"
+    assert getattr(mcp, tool)("pending@example.com")["ok"] is True
+
+
+def test_offline_write_mid_restore_is_refused_not_lost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import parbaked.backup as backup_mod
+    from parbaked.backup import RestoreInProgressError
+    from parbaked.mcp import server as mcp
+
+    db = _offline_project(tmp_path, monkeypatch)
+    backup = tmp_path / "snap.db"
+    create_backup(db, backup)
+    original = backup_mod._restore_snapshot
+    seen: dict[str, object] = {}
+
+    def paused(*args: object, **kwargs: object) -> object:
+        seen["mcp"] = mcp.tool_users_approve("pending@example.com")
+        from parbaked.cli._db import open_engine
+
+        with pytest.raises(RestoreInProgressError), open_engine().begin() as conn:
+            conn.exec_driver_sql("UPDATE users SET name = 'lost'")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(backup_mod, "_restore_snapshot", paused)
+    restore_backup(backup, db, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path / "pre")
+    assert seen["mcp"]["ok"] is False  # type: ignore[index]
+    assert _status(db) == "pending"
+    assert not (tmp_path / "parbaked.db.restore.lock").exists()
+    assert mcp.tool_users_approve("pending@example.com")["ok"] is True

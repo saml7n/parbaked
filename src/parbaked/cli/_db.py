@@ -242,7 +242,7 @@ def open_engine(*, as_json: bool | None = None) -> Engine:
     url = load_config(as_json=as_json).database_url
     try:
         connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
-        return create_engine(url, connect_args=connect_args)
+        engine = create_engine(url, connect_args=connect_args)
     except NoSuchModuleError as exc:
         # Belt-and-braces: pydantic-settings may not eagerly parse the URL
         # on every version path — catch the same error one layer down if
@@ -252,6 +252,13 @@ def open_engine(*, as_json: bool | None = None) -> Engine:
             raise ParbakedConfigError(message) from exc
         _emit_load_error(message, as_json=as_json)
         raise ParbakedConfigError(message) from exc
+    database = engine.url.database if engine.url.get_backend_name() == "sqlite" else None
+    if database and database != ":memory:" and not database.startswith("file:"):
+        from parbaked.backup import guard_offline_writes
+
+        # A write mid-restore would be overwritten by the swap (#704).
+        guard_offline_writes(engine, Path(database))
+    return engine
 
 
 def open_session(*, as_json: bool | None = None) -> Iterator[Session]:
