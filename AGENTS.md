@@ -720,9 +720,11 @@ parbaked-export/
 ├── schema.postgres.sql     # PostgreSQL-dialect DDL
 ├── schema.sqlite.sql       # SQLite-dialect DDL
 ├── schema.sql              # copy of the live dialect (back-compat)
+├── restore_sqlite.py       # load the SQLite schema and native rows into a new DB
 ├── data/
 │   ├── users.csv
 │   ├── _parbaked_schema_version.csv
+│   ├── restore.sqlite3    # native restore rows, for SQLite sources
 │   └── <your-tables>.csv   # consumer tables from models.py
 ├── Dockerfile              # parbaked-generated, edit freely
 ├── fly.toml                # parbaked-generated, edit freely
@@ -741,7 +743,7 @@ Every byte is in a public format — bcrypt 2b hashes, RFC 7519 JWTs, documented
 
 Plain `parbaked eject` exports your data, code, and deploy files:
 
-- **Data.** Parbaked-owned tables AND your `models.py` tables ship as CSVs (per-dialect DDL in `schema.postgres.sql` / `schema.sqlite.sql`). Round-trip works with off-the-shelf `psql \copy` / `sqlite3 .import`.
+- **Data.** Parbaked-owned tables AND your `models.py` tables ship as CSVs with per-dialect DDL. Restore with `psql \copy` or `python restore_sqlite.py restored.db` from the export directory.
 - **Consumer code.** Per #812 the eject walks `hooks.py` / `models.py` / `routes/` / `web/` / `pyproject.toml` (plus the package-form `models/` directory) from your project root into the export, so the archive carries the same FastAPI route handlers + SQLModel definitions your live app was running.
 - **Deploy files.** `Dockerfile` + `fly.toml` are parbaked-generated from `parbaked.toml` (the canonical "don't check these into your repo" pair — `parbaked deploy` regenerates them on demand). The eject copy is the same file the running deploy was built from; edit it freely post-eject.
 
