@@ -702,10 +702,11 @@ parbaked-export/
 ├── schema.postgres.sql     # PostgreSQL-dialect DDL
 ├── schema.sqlite.sql       # SQLite-dialect DDL
 ├── schema.sql              # copy of the live dialect (back-compat)
-├── restore_sqlite.py       # load the SQLite schema and CSVs into a new DB
+├── restore_sqlite.py       # load the SQLite schema and native rows into a new DB
 ├── data/
 │   ├── users.csv
 │   ├── _parbaked_schema_version.csv
+│   ├── restore.sqlite3    # native restore rows, for SQLite sources
 │   └── <your-tables>.csv   # consumer tables from models.py
 ├── Dockerfile              # parbaked-generated, edit freely
 ├── fly.toml                # parbaked-generated, edit freely

@@ -8,6 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import tomllib
+from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
@@ -197,8 +198,9 @@ def test_sqlite_eject_preserves_conditional_checks_on_enum_tables(
 
 
 @pytest.mark.parametrize("standalone", [False, True], ids=["default", "standalone"])
+@pytest.mark.parametrize("fallback", [False, True], ids=["native", "csv"])
 def test_sqlite_restore_decodes_null_before_checking_constraints(
-    project: Path, standalone: bool
+    project: Path, standalone: bool, fallback: bool
 ) -> None:
     Table(
         "short note",
@@ -211,6 +213,8 @@ def test_sqlite_restore_decodes_null_before_checking_constraints(
         source.execute("INSERT INTO \"short note\" VALUES (1, NULL), (2, '')")
 
     out = eject(project / "export", standalone=standalone)
+    if fallback:
+        (out / "data/restore.sqlite3").unlink()
     database = project / "restored.db"
     assert "python restore_sqlite.py restored.db" in (out / "MANIFEST.md").read_text()
     command = [sys.executable, "-I", str(out / "restore_sqlite.py"), str(database)]
@@ -264,6 +268,84 @@ def test_sqlite_eject_restores_rows_with_unmigrated_model_checks(
         assert restored.execute("SELECT * FROM inventory").fetchall() == [(1, 0)]
         with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
             restored.execute("UPDATE inventory SET quantity = 101")
+
+
+@pytest.mark.parametrize("standalone", [False, True], ids=["default", "standalone"])
+def test_sqlite_restore_preserves_native_rows_in_a_private_db(
+    project: Path, standalone: bool
+) -> None:
+    Table(
+        "ledger",
+        SQLModel.metadata,
+        Column("id", Integer, primary_key=True),
+        Column("val", String),
+    )
+    Table("empty", SQLModel.metadata, Column("id", Integer, primary_key=True))
+    eject(project / "bootstrap")
+    source_path = project / "source.db"
+    source_engine = create_engine(f"sqlite:///{source_path}")
+    uid = uuid4()
+    with Session(source_engine) as session:
+        session.add(User(id=uid, email="restore@example.com", name="Restore", password_hash="test"))
+        session.commit()
+    source_engine.dispose()
+    rows = [
+        (1, "+123", "required", 7, b"\x00\xff"),
+        (2, "'+123", "required", 8, 1.25),
+        (3, r"\N", "required", 9, None),
+    ]
+    with closing(sqlite3.connect(source_path)) as source, source:
+        source.execute("DROP TABLE ledger")
+        source.execute(
+            "CREATE TABLE ledger (id INTEGER PRIMARY KEY, "
+            "val TEXT CHECK (id != 1 OR substr(val, 1, 1) = '+'), "
+            "required TEXT NOT NULL, live_default INTEGER DEFAULT 99, extra, "
+            "generated TEXT GENERATED ALWAYS AS (upper(required)) STORED)"
+        )
+        source.executemany(
+            "INSERT INTO ledger (id, val, required, live_default, extra) VALUES (?, ?, ?, ?, ?)",
+            rows,
+        )
+
+    out = eject(project / "export", standalone=standalone)
+    payload = out / "data/restore.sqlite3"
+    with (out / "data/ledger.csv").open(newline="") as stream:
+        assert list(csv.reader(stream)) == [
+            ["id", "val"],
+            ["1", "'+123"],
+            ["2", "'+123"],
+            ["3", r"\N"],
+        ]
+    database = project / "restored #1.db"
+    command = [sys.executable, "-I", "restore_sqlite.py", str(database)]
+    proc = subprocess.run(command, cwd=out, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    if os.name == "posix":
+        assert database.stat().st_mode & 0o777 == 0o600
+        assert payload.stat().st_mode & 0o777 == 0o600
+    refused = subprocess.run(command, cwd=out, capture_output=True, text=True)
+    assert refused.returncode == 1
+    assert "File exists" in refused.stderr
+    restored_engine = create_engine(f"sqlite:///{database}")
+    with Session(restored_engine) as session:
+        account = session.get(User, uid)
+        assert account is not None
+        assert account.email == "restore@example.com"
+    restored_engine.dispose()
+    with closing(sqlite3.connect(database)) as restored:
+        assert restored.execute("SELECT * FROM ledger ORDER BY id").fetchall() == [
+            (*row, "REQUIRED") for row in rows
+        ]
+        assert restored.execute("SELECT * FROM empty").fetchall() == []
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+            restored.execute("UPDATE ledger SET val = 'wrong' WHERE id = 1")
+
+    payload.write_bytes(b"not a SQLite database")
+    invalid = project / "invalid.db"
+    failed = subprocess.run([*command[:-1], str(invalid)], cwd=out, capture_output=True, text=True)
+    assert failed.returncode == 1
+    assert "file is not a database" in failed.stderr
+    assert not invalid.exists()
 
 
 def test_postgres_export_omits_unique_job_index_after_sqlite_migration_conflict(project: Path):

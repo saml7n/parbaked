@@ -14,8 +14,12 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import os
 import re
 import shutil
+import sqlite3
+import tempfile
+from contextlib import closing
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -32,6 +36,7 @@ from sqlalchemy.schema import CreateIndex, CreateTable
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from parbaked import __version__
+from parbaked._eject_restore_sqlite import SQLITE_PAYLOAD, _identifier
 from parbaked._eject_standalone import standalone_project, write_standalone
 from parbaked.auth.models import (
     AdminRevocation,
@@ -210,6 +215,39 @@ def _live_sqlite_table_ddl(engine, tables: list[Table]) -> dict[str, str]:
             text("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL")
         )
         return {name: sql for name, sql in rows if name in names}
+
+
+def _write_sqlite_payload(engine, path: Path, table_columns: dict[str, set[str] | None]) -> None:
+    fd, filename = tempfile.mkstemp(dir=path.parent, prefix=".restore-sqlite-")
+    os.close(fd)
+    temporary = Path(filename)
+    try:
+        with closing(sqlite3.connect(temporary)) as payload, engine.connect() as source:
+            source.exec_driver_sql("BEGIN")
+            for table, exported in table_columns.items():
+                # Generated columns are recomputed by the live DDL during restore.
+                columns = [
+                    _identifier(name)
+                    for (name,) in source.exec_driver_sql(
+                        "SELECT name FROM pragma_table_xinfo(?, 'main') "
+                        "WHERE hidden = 0 ORDER BY cid",
+                        (table,),
+                    )
+                    if exported is None or name in exported
+                ]
+                name = _identifier(table)
+                column_list = ", ".join(columns)
+                placeholders = ", ".join("?" for _ in columns)
+                # No declared types: keep SQLite storage classes without applying affinity.
+                payload.execute(f"CREATE TABLE {name} ({column_list})")
+                with source.exec_driver_sql(f"SELECT {column_list} FROM main.{name}") as rows:
+                    payload.executemany(
+                        f"INSERT INTO {name} VALUES ({placeholders})", (tuple(row) for row in rows)
+                    )
+            payload.commit()
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _live_sqlite_indexes(
@@ -1309,15 +1347,18 @@ from parbaked **v{__version__}**.
   of the parbaked engine you ejected from). Kept for back-compat; prefer
   the dialect-suffixed files for new tooling.
 - ``restore_sqlite.py`` — run ``python restore_sqlite.py restored.db``
-  to load the SQLite schema and CSVs into a new database. Requires only
-  Python's standard library. It converts NULL markers before inserting rows.
+  to load the SQLite schema and data into a new database. Requires only
+  Python's standard library.
+- ``data/restore.sqlite3`` — SQLite-source exports include this native row
+  payload for lossless restore. Keep it with the export and protect it
+  like the source database. It is not a runnable application database.
 - ``data/`` — one CSV per table, parbaked-owned and consumer-defined,
   UTF-8, quoted strings. **NULL marker:** SQL NULL cells are written
   as ``\\N`` (the PostgreSQL ``COPY`` default) so the empty-string
   value and the NULL value can be told apart on re-import. Load with
   ``\\copy <table> FROM '<table>.csv' WITH (FORMAT csv, HEADER, NULL
-  '\\N')`` for native Postgres semantics. For SQLite, use
-  ``restore_sqlite.py`` rather than ``.import``, which inserts the marker as text.
+  '\\N')`` for native Postgres semantics. When the native payload is absent,
+  ``restore_sqlite.py`` falls back to CSV and binds NULL markers before insert.
 
 ### Parbaked-owned tables
 
@@ -1610,7 +1651,11 @@ def eject(
 
     # Capture the prior export's table list BEFORE we overwrite the
     # manifest — needed for the bounded stale-CSV sweep below.
-    prior_tables = _prior_table_names(output_dir) if _looks_like_prior_eject(output_dir) else []
+    prior_export = _looks_like_prior_eject(output_dir)
+    prior_tables = _prior_table_names(output_dir) if prior_export else []
+    payload_path = output_dir / SQLITE_PAYLOAD
+    if payload_path.parent.resolve() != payload_path.parent:
+        raise EjectError("eject data/ must not be a symbolic link")
 
     # #744: wrap the mkdir in ``except OSError`` so a read-only ``/``,
     # a permission-denied ``/usr/...``, or a vanishing parent surfaces
@@ -1742,6 +1787,18 @@ def eject(
         csv_path = output_dir / "data" / f"{table.name}.csv"
         row_counts[table.name] = _dump_consumer_table_csv(engine, table, csv_path)
         consumer_table_names.append(table.name)
+
+    if live_dialect == "sqlite":
+        _write_sqlite_payload(
+            engine,
+            payload_path,
+            {
+                name: None if name in consumer_table_names else columns
+                for name, columns in exported_table_columns.items()
+            },
+        )
+    elif prior_export:
+        payload_path.unlink(missing_ok=True)
 
     # Bounded stale-CSV sweep: only filenames the prior MANIFEST listed,
     # only inside ``data/``. Never a glob, never a parent traversal.
