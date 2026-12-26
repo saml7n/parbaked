@@ -1600,13 +1600,15 @@ def _build_middleware_stack() -> tuple[tuple[type, Any, bool], ...]:
     Request execution order (outermost → innermost):
       1. ``SecurityHeadersMiddleware`` (mandatory)
       2. ``_RateLimitPolicyHeaderMiddleware`` (mandatory)
-      3. ``_PreHandlerRateLimitMiddleware`` (mandatory)
-      4. ``ContentTypeGuardMiddleware`` (mandatory)
-      5. ``BodySizeLimitMiddleware`` (mandatory)
-      6. ``SPAFallbackMiddleware`` (optional — only when ``spa_root`` exists)
+      3. ``MaintenanceModeMiddleware`` (mandatory)
+      4. ``_PreHandlerRateLimitMiddleware`` (mandatory)
+      5. ``ContentTypeGuardMiddleware`` (mandatory)
+      6. ``BodySizeLimitMiddleware`` (mandatory)
+      7. ``SPAFallbackMiddleware`` (optional — only when ``spa_root`` exists)
     """
     from parbaked.body_limit import BodySizeLimitMiddleware
     from parbaked.content_type_guard import ContentTypeGuardMiddleware
+    from parbaked.maintenance import MaintenanceModeMiddleware
     from parbaked.ratelimit import (
         _PreHandlerRateLimitMiddleware,
         _RateLimitPolicyHeaderMiddleware,
@@ -1621,6 +1623,7 @@ def _build_middleware_stack() -> tuple[tuple[type, Any, bool], ...]:
         (BodySizeLimitMiddleware, _body_size_limit_kwargs, True),
         (ContentTypeGuardMiddleware, {}, True),
         (_PreHandlerRateLimitMiddleware, {}, True),
+        (MaintenanceModeMiddleware, {}, True),
         (_RateLimitPolicyHeaderMiddleware, {}, True),
         (SecurityHeadersMiddleware, _security_headers_kwargs, True),
     )
