@@ -1990,6 +1990,11 @@ class JobWorker:
                 if not isinstance(row.attempts, int):
                     self._warn_corrupt_row(ValueError("orphaned job attempts must be an integer"))
                     continue
+                try:
+                    policy = JobPolicy.from_json(row.policy_json)
+                except UnicodeDecodeError as exc:
+                    self._warn_corrupt_row(exc)
+                    continue
                 record = (
                     session.get(RecurringJobRecord, row.recurring_key)
                     if row.recurring_key is not None
@@ -1997,7 +2002,6 @@ class JobWorker:
                 )
                 row.attempts += 1
                 row.last_error = "Worker stopped before recording the attempt outcome"
-                policy = JobPolicy.from_json(row.policy_json)
                 if row.attempts >= policy.max_attempts:
                     row.status = "failed"
                     row.completed_at = self.clock.now()

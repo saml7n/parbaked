@@ -2314,6 +2314,53 @@ def test_worker_recovers_valid_orphan_past_nonnumeric_attempts(engine, caplog) -
     assert "skipping corrupt _parbaked_jobs row(s)" in caplog.text
 
 
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+def test_create_app_skips_orphan_with_undecodable_policy(tmp_path, caplog) -> None:
+    from io import StringIO
+
+    from parbaked import runtime
+    from parbaked.email import ConsoleEmail
+    from parbaked.migrations import apply_migrations
+
+    @pq.register(max_attempts=1)
+    def noop() -> None:
+        return None
+
+    db_url = f"sqlite:///{tmp_path / 'pb.db'}"
+    engine = create_engine(db_url)
+    runtime._reset_for_tests()
+    worker = None
+    try:
+        apply_migrations(engine)
+        with engine.begin() as conn:
+            conn.exec_driver_sql(
+                "INSERT INTO _parbaked_jobs "
+                "(function_ref, args_json, enqueued_at, attempts, status, policy_json) "
+                "VALUES (?, '{}', '2026-05-01 00:00:00', 0, 'running', X'FF')",
+                (f"{noop.__module__}.{noop.__qualname__}",),
+            )
+
+        app = runtime.create_app(
+            config_path=tmp_path,
+            secrets_file=tmp_path / ".parbaked.json",
+            database_url=db_url,
+            admin_password="testadmin",
+            email=ConsoleEmail(buffer=StringIO()),
+            banner=False,
+        )
+        worker = app.state.parbaked_worker
+        assert worker._thread.is_alive()
+        with Session(engine) as session:
+            row = session.exec(select(JobRecord)).one()
+            assert (row.status, row.attempts, row.policy_json) == ("running", 0, b"\xff")
+        assert "skipping corrupt _parbaked_jobs row(s)" in caplog.text
+    finally:
+        if worker is not None:
+            worker.stop()
+        runtime._reset_for_tests()
+        engine.dispose()
+
+
 def test_is_eligible_handles_naive_started_at_without_typeerror() -> None:
     """#1010: a naive-but-VALID ``started_at`` (off-band edit / raw-SQL
     write) must not crash the eligibility check. The sibling
