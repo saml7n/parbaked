@@ -41,7 +41,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 
 import pytest
 from pydantic import ValidationError
@@ -565,6 +565,10 @@ def _sleep_until_worker_stops(started: str) -> None:
     time.sleep(30)
 
 
+def _touch_job_marker(path: str) -> None:
+    Path(path).touch()
+
+
 def _hold_job_lock(lock_path: str, started: str) -> None:
     import fcntl
 
@@ -706,6 +710,60 @@ def test_forked_job_keeps_active_email_transport(
     with Session(file_engine) as session:
         assert session.get(JobRecord, job.id).status == "done"
         assert session.exec(text("SELECT value FROM job_effects")).scalar_one() == 42
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+@pytest.mark.parametrize("runner", ["process", "thread", "inline"])
+def test_worker_stop_before_launch_preserves_retry_budget(
+    runner, request, monkeypatch, tmp_path
+) -> None:
+    fixture = "patched_active" if runner == "thread" else "patched_active_file"
+    engine = request.getfixturevalue(fixture).engine
+    fn = pq.register(timeout=None if runner == "inline" else 10, max_attempts=1)(_touch_job_marker)
+    marker = tmp_path / "ran"
+    job = pq.enqueue(fn, path=str(marker))
+    worker = JobWorker(engine, clock=FakeClock())
+    reached_dispatch = Event()
+
+    if runner == "inline":
+        original_claim = worker._claim
+
+        def claim(job_id):
+            claimed = original_claim(job_id)
+            reached_dispatch.set()
+            worker._stop_event.wait(10)
+            return claimed
+
+        monkeypatch.setattr(worker, "_claim", claim)
+    else:
+        original_run = worker._run_with_timeout
+
+        def run_with_timeout(*args):
+            reached_dispatch.set()
+            worker._stop_event.wait(10)
+            original_run(*args)
+
+        monkeypatch.setattr(worker, "_run_with_timeout", run_with_timeout)
+
+    worker.start()
+    try:
+        assert reached_dispatch.wait(10)
+    finally:
+        worker.stop(timeout=10)
+
+    assert worker._thread is None
+    assert not marker.exists()
+    with Session(engine) as session:
+        row = session.get(JobRecord, job.id)
+        assert (row.status, row.attempts, row.started_at) == ("pending", 0, None)
+
+    restarted = JobWorker(engine, clock=FakeClock())
+    restarted._recover_orphan_running()
+    assert restarted._tick()
+    assert marker.exists()
+    with Session(engine) as session:
+        row = session.get(JobRecord, job.id)
+        assert (row.status, row.attempts) == ("done", 0)
 
 
 @pytest.mark.usefixtures("hermetic_parbaked_env")
