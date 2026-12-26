@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import sqlite3
+import tempfile
 import threading
 import time
 from collections.abc import Iterator
@@ -587,7 +588,63 @@ def restore_backup(
     """
     if backup_path.resolve() == db_path.resolve():
         raise BackupError("Backup path is the live database; choose a backup file.")
-    backup_schema_version(backup_path)  # clear errors for the operator's file
+    with _staged_source(backup_path) as source:
+        return _restore_from(
+            source,
+            backup_path,
+            db_path,
+            latest_version=latest_version,
+            pre_restore_dir=pre_restore_dir,
+        )
+
+
+@contextlib.contextmanager
+def _staged_source(backup_path: Path) -> Iterator[Path]:
+    """Yield a sidecar-free file to read ``backup_path`` from.
+
+    A backup with a WAL or journal beside it is copied with them into a
+    private temp dir and recovered there, so SQLite never writes beside
+    the operator's file.
+    """
+    real = backup_path.resolve()
+    sidecars = [s for s in ("-wal", "-journal") if real.with_name(real.name + s).is_file()]
+    if not sidecars:
+        yield backup_path
+        return
+    stage_dir = Path(tempfile.mkdtemp(prefix="parbaked-restore-"))
+    try:
+        staged = stage_dir / "backup.db"
+        try:
+            shutil.copyfile(real, staged)
+            for suffix in sidecars:
+                shutil.copyfile(
+                    real.with_name(real.name + suffix), stage_dir / f"backup.db{suffix}"
+                )
+            # Opening read-write runs recovery (journal rollback / WAL
+            # checkpoint); DELETE mode then removes the sidecars.
+            with contextlib.closing(sqlite3.connect(staged)) as conn:
+                conn.execute("PRAGMA journal_mode=DELETE")
+        except (OSError, sqlite3.Error) as exc:
+            raise BackupError(f"Could not read backup {backup_path}: {exc}") from exc
+        yield staged
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def _restore_from(
+    source: Path,
+    backup_path: Path,
+    db_path: Path,
+    *,
+    latest_version: int,
+    pre_restore_dir: Path,
+) -> dict[str, Any]:
+    try:
+        backup_schema_version(source)  # clear errors for the operator's file
+    except BackupError as exc:
+        if source == backup_path:
+            raise
+        raise BackupError(str(exc).replace(str(source), str(backup_path))) from exc
     # Hold the server lock (keyed on the configured path, like the server)
     # for the whole restore, so no server or second restore can start mid-way.
     lock = ServerLock(db_path)
@@ -605,7 +662,7 @@ def restore_backup(
     target.parent.mkdir(parents=True, exist_ok=True)
     snapshot = target.parent / f".{target.name}.incoming-{os.getpid()}"
     try:
-        create_backup(backup_path, snapshot, quiescent=True)
+        create_backup(source, snapshot, quiescent=True)
         result = _restore_snapshot(
             snapshot,
             backup_path,

@@ -1321,8 +1321,10 @@ def test_restore_reads_wal_beside_symlink_target(tmp_path: Path) -> None:
         link.symlink_to(copy_dir / "w.db")
     except OSError:
         pytest.skip("symlinks unavailable")
+    before = {p.name: p.read_bytes() for p in copy_dir.iterdir()}
     restore_backup(link, db, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path / "pre")
     assert _marker(db) == "in-wal"
+    assert {p.name: p.read_bytes() for p in copy_dir.iterdir()} == before  # no -shm residue
 
 
 def test_boot_lock_check_uses_project_relative_database(
@@ -1426,3 +1428,49 @@ def test_failed_create_app_releases_boot_lock(tmp_path: Path) -> None:
     with pytest.raises(Exception):  # noqa: B017
         create_app(config_path=tmp_path / "parbaked.toml")
     assert not server_running(db)
+
+
+def _hot_journal_backup(directory: Path) -> Path:
+    """A backup whose file holds uncommitted pages plus the hot journal to undo them."""
+    src = _make_db(directory / "src.db", "committed")
+    writer = sqlite3.connect(src, isolation_level=None)
+    try:
+        writer.execute("PRAGMA cache_size=1")
+        writer.execute("CREATE TABLE IF NOT EXISTS filler (v BLOB)")
+        writer.execute("BEGIN")
+        writer.execute("UPDATE marker SET v = 'uncommitted'")
+        for _ in range(200):  # spill dirty pages into the db file mid-transaction
+            writer.execute("INSERT INTO filler VALUES (randomblob(4000))")
+        journal = src.with_name(src.name + "-journal")
+        assert journal.exists()
+        out = directory / "hot.db"
+        out.write_bytes(src.read_bytes())
+        out.with_name(out.name + "-journal").write_bytes(journal.read_bytes())
+    finally:
+        writer.close()  # rolls back the source; the copy keeps its hot journal
+    return out
+
+
+@pytest.mark.parametrize("via_symlink", [False, True])
+def test_restore_rolls_back_hot_journal_without_touching_source(
+    tmp_path: Path, via_symlink: bool
+) -> None:
+    db = _make_db(tmp_path / "app.db", "live")
+    bk = tmp_path / "bk"
+    bk.mkdir()
+    hot = _hot_journal_backup(bk)
+    (bk / "src.db").unlink()
+    source = hot
+    if via_symlink:
+        source = tmp_path / "link.db"
+        try:
+            source.symlink_to(hot)
+        except OSError:
+            pytest.skip("symlinks unavailable")
+    before = {p.name: p.read_bytes() for p in bk.iterdir()}
+    restore_backup(source, db, latest_version=LATEST_VERSION, pre_restore_dir=tmp_path / "pre")
+    assert _marker(db) == "committed"
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    assert {p.name: p.read_bytes() for p in bk.iterdir()} == before
+    assert not [p for p in tmp_path.iterdir() if ".incoming-" in p.name]
