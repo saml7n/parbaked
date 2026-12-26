@@ -10,15 +10,17 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlmodel import SQLModel
 from typer.testing import CliRunner
 
 from parbaked import backup
 from parbaked.auth.passwords import verify_password
-from parbaked.cli.main import app
+from parbaked.cli.main import app, cli_entry
 from parbaked.config import ParbakedConfig
 from parbaked.mcp import server as mcp
 from parbaked.migrations import LATEST_VERSION
+from parbaked.runtime import create_app
 from parbaked.seed import run_seed
 
 pytestmark = pytest.mark.usefixtures("hermetic_parbaked_env")
@@ -252,11 +254,110 @@ def test_production_requires_force(project: Path, monkeypatch: pytest.MonkeyPatc
     assert mcp.tool_seed(force=True)["result"] == 42
 
 
-def test_invalid_config_error_matches_mcp(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("PARBAKED_ENV", "prod")
+@pytest.mark.parametrize("stale_database", [False, True])
+def test_manual_migration_mode_requires_current_schema(
+    project: Path, monkeypatch: pytest.MonkeyPatch, stale_database: bool
+) -> None:
+    seed_file = project / "seed.py"
+    seed_file.write_text(
+        "from parbaked.seed import ensure_user\n"
+        "def seed(session):\n"
+        "    _, created = ensure_user(session, 'demo@example.com')\n"
+        "    return created\n",
+        encoding="utf-8",
+    )
+    db_path = project / "parbaked.db"
+    stale_version = LATEST_VERSION() - 1
+    if stale_database:
+        assert runner.invoke(app, ["admin", "migrate", "--json"]).exit_code == 0
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("UPDATE _parbaked_schema_version SET version = ?", (stale_version,))
+
+    monkeypatch.setenv("PARBAKED_AUTO_MIGRATE", "false")
     payload = _cli_json(fail=True)
     assert payload == mcp.tool_seed()
+    assert payload["error"] == (
+        "Pending database migrations exist and PARBAKED_AUTO_MIGRATE=false. "
+        "Run `parbaked admin migrate` before seeding."
+    )
+    with closing(sqlite3.connect(db_path)) as db:
+        if stale_database:
+            assert db.execute("SELECT version FROM _parbaked_schema_version").fetchone() == (
+                stale_version,
+            )
+            assert db.execute("SELECT COUNT(*) FROM users").fetchone() == (0,)
+        else:
+            assert (
+                db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall() == []
+            )
+
+    migrate = runner.invoke(app, ["admin", "migrate", "--json"])
+    assert migrate.exit_code == 0, migrate.output
+    assert _cli_json()["result"] is True
+    assert mcp.tool_seed()["result"] is False
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "sqlite://",
+        "sqlite:///:memory:",
+        "sqlite:///file::memory:?cache=shared&uri=true",
+        "sqlite:///file:fixtures?mode=memory&cache=shared&uri=true",
+    ],
+)
+def test_seed_rejects_in_memory_sqlite(
+    project: Path, monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", url)
+    (project / "seed.py").write_text("raise AssertionError('must not load')\n", encoding="utf-8")
+    payload = _cli_json(fail=True)
+    assert payload == mcp.tool_seed()
+    assert "persistent SQLite database file" in payload["error"]
+    assert "discarded when the command exits" in payload["error"]
+
+
+def test_invalid_config_error_matches_mcp(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PARBAKED_ENV", "prod")
+    result = runner.invoke(app, ["seed", "--json"])
+    assert result.exit_code == 1, result.output
+    assert result.stderr == ""
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is False
+    assert payload == mcp.tool_seed()
     assert "PARBAKED_ENV" in payload["error"]
+
+
+def test_bad_toml_error_uses_console_entry_stderr(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (project / "parbaked.toml").write_text("app_name = [\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["parbaked", "seed", "--json"])
+    with pytest.raises(SystemExit) as exc:
+        cli_entry()
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    payload = json.loads(captured.err)
+    assert payload["ok"] is False
+    assert "parbaked.toml" in payload["error"]
+    assert payload == mcp.tool_seed()
+
+
+def test_documented_fixture_user_can_log_in(project: Path) -> None:
+    (project / "seed.py").write_text(
+        "from parbaked.seed import ensure_user\n"
+        "def seed(session):\n"
+        "    ensure_user(session, 'demo@example.com', name='Demo')\n",
+        encoding="utf-8",
+    )
+    _cli_json()
+    with TestClient(create_app()) as client:
+        response = client.post(
+            "/auth/login", json={"email": "demo@example.com", "password": "password123"}
+        )
+    assert response.status_code == 200
+    assert response.json()["user"]["email"] == "demo@example.com"
 
 
 @pytest.mark.parametrize("flags", [[], ["--standalone"]])

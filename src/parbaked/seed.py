@@ -12,10 +12,13 @@ from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from types import ModuleType
 from typing import Any, TypeVar
+from urllib.parse import unquote
 
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.engine import make_url
 from sqlmodel import Session, SQLModel, select
 
-from parbaked.auth.models import User, UserStatus
+from parbaked.auth.models import SchemaVersion, User, UserStatus
 from parbaked.auth.passwords import hash_password
 from parbaked.config import ParbakedConfig
 
@@ -97,12 +100,27 @@ def run_seed(
     from parbaked._path_utils import ensure_project_root_importable
     from parbaked.app import _install_sqlite_fk_pragma, _resolve_relative_sqlite_url
     from parbaked.cli._db import create_project_engine, hold_restore_lock
-    from parbaked.migrations import apply_migrations
+    from parbaked.migrations import LATEST_VERSION, apply_migrations, current_version
     from parbaked.runtime import _autoload_consumer_models
 
     added = False
     try:
         project_root = project_root.resolve()
+        database_url = _resolve_relative_sqlite_url(config.database_url, project_root)
+        url = make_url(database_url)
+        if url.get_backend_name() == "sqlite" and (
+            url.database in (None, "", ":memory:")
+            or "memory" in url.normalized_query.get("mode", ())
+            or (
+                url.database is not None
+                and url.database.startswith("file:")
+                and unquote(url.database[5:]) in ("", ":memory:")
+            )
+        ):
+            raise SeedError(
+                "parbaked seed requires a persistent SQLite database file. "
+                "In-memory fixtures are discarded when the command exits."
+            )
         target = (project_root / (seed_file if seed_file is not None else "seed.py")).resolve()
         if not target.is_file():
             raise SeedError(
@@ -133,12 +151,23 @@ def run_seed(
         except TypeError as exc:
             raise SeedError(f"{target} must define seed(session) or seed(): {exc}") from exc
 
-        url = _resolve_relative_sqlite_url(config.database_url, project_root)
-        engine = create_project_engine(url)
+        engine = create_project_engine(database_url)
         try:
             _install_sqlite_fk_pragma(engine)
             with hold_restore_lock(engine):
-                apply_migrations(engine)
+                if config.auto_migrate:
+                    apply_migrations(engine)
+                else:
+                    version = 0
+                    if sa_inspect(engine).has_table(SchemaVersion.__tablename__):
+                        with Session(engine) as session:
+                            version = current_version(session)
+                    if version < LATEST_VERSION():
+                        raise SeedError(
+                            "Pending database migrations exist and PARBAKED_AUTO_MIGRATE=false. "
+                            "Run `parbaked admin migrate` before seeding."
+                        )
+                    SQLModel.metadata.create_all(engine)
                 with Session(engine) as session:
                     try:
                         result = seed(session) if takes_session else seed()

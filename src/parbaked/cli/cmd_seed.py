@@ -12,7 +12,6 @@ import typer
 from parbaked.cli._console import error, success
 from parbaked.cli._db import load_config
 from parbaked.cli._project import require_in_project
-from parbaked.exceptions import ParbakedConfigError
 
 
 def seed(
@@ -24,11 +23,11 @@ def seed(
     from parbaked.seed import SeedError, run_seed
 
     require_in_project("seed", as_json=as_json)
+    config = load_config(as_json=as_json)
     try:
-        config = load_config()
         with redirect_stdout(sys.stderr) if as_json else nullcontext():
             payload = run_seed(Path.cwd(), config=config, seed_file=file, force=force)
-    except (ParbakedConfigError, SeedError) as exc:
+    except SeedError as exc:
         if as_json:
             print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
         else:
