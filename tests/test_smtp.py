@@ -656,7 +656,8 @@ def test_sender_is_validated_at_header_and_smtp_boundaries(
 
 
 @pytest.mark.parametrize(
-    "sender", ["noreply@app.local", "noreply@[127.0.0.1]", "noreply@[IPv6:::1]"]
+    "sender",
+    ["noreply@app.local", "noreply@[127.0.0.1]", "noreply@[IPv6:::1]", "ops@mx--relay.example"],
 )
 def test_private_bare_sender_overrides_invalid_fallback(
     monkeypatch: pytest.MonkeyPatch, smtp: MagicMock, sender: str
@@ -672,15 +673,18 @@ def test_private_bare_sender_overrides_invalid_fallback(
     assert sent.args[0]["From"].addresses[0].addr_spec == sender
 
 
-@pytest.mark.parametrize("source", ["environment", ".env", "custom.env", None])
+@pytest.mark.parametrize("source", ["environment", ".env", "custom.env", "toml", None])
 def test_resend_setup_reports_configured_sender(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str | None
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "parbaked.toml").write_text('app_name = "Example"\n')
+    project = tmp_path / "parbaked.toml"
+    project.write_text('app_name = "Example"\n')
     args = ["email", "setup", "--key", "re_test"]
     if source == "environment":
         monkeypatch.setenv("PARBAKED_FROM_EMAIL", SENDER)
+    elif source == "toml":
+        project.write_text(f'mail_from = "{SENDER}"\n')
     elif source:
         (tmp_path / source).write_text(f"PARBAKED_FROM_EMAIL={SENDER}\n")
         args += ["--env-file", source]
@@ -711,7 +715,8 @@ def test_resend_setup_rejects_invalid_retained_sender_before_writing(
     rejected = runner.invoke(cli_app, args)
     assert rejected.exit_code == 1, rejected.output
     if as_json:
-        payload = json.loads(rejected.stdout)
+        assert rejected.stdout == ""
+        payload = json.loads(rejected.stderr)
         assert payload["ok"] is False
         message = payload["error"]
     else:
@@ -723,6 +728,17 @@ def test_resend_setup_rejects_invalid_retained_sender_before_writing(
     accepted = runner.invoke(cli_app, [*args, "--from", SENDER])
     assert accepted.exit_code == 0, accepted.output
     assert ParbakedConfig().effective_mail_from() == SENDER
+
+
+def test_resend_setup_does_not_require_production_runtime_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text(f'env = "production"\nmail_from = "{SENDER}"\n')
+    result = CliRunner().invoke(cli_app, ["email", "setup", "--key", "re_test"])
+    assert result.exit_code == 0, result.output
+    assert f"Using configured sender: {SENDER}" in result.output
+    assert (tmp_path / ".env").read_text() == "PARBAKED_RESEND_KEY=re_test\n"
 
 
 def test_smtp_status_on_cli_and_mcp(

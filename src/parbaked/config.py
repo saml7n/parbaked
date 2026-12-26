@@ -37,6 +37,8 @@ from pydantic import (
 )
 from pydantic_settings import (
     BaseSettings,
+    DotEnvSettingsSource,
+    EnvSettingsSource,
     PydanticBaseSettingsSource,
     SettingsConfigDict,
     TomlConfigSettingsSource,
@@ -487,6 +489,7 @@ config load instead.
 
 _MAIL_ATOM = r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~\x80-\U0010ffff-]+"
 _MAIL_LOCAL = re.compile(rf'{_MAIL_ATOM}(?:\.{_MAIL_ATOM})*|"(?:[^"\\]|\\.)+"')
+_MAIL_DOMAIN_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 
 
 class ParbakedConfig(BaseSettings):
@@ -746,6 +749,11 @@ class ParbakedConfig(BaseSettings):
                     IPv6Address(literal[5:])
                 else:
                     IPv4Address(literal)
+            elif domain.isascii():
+                if len(domain) > 253 or not all(
+                    _MAIL_DOMAIN_LABEL.fullmatch(label) for label in domain.split(".")
+                ):
+                    raise ValueError("invalid domain")
             elif idna.encode(domain, uts46=True).endswith(b"."):
                 raise ValueError("trailing dot")
         except (idna.IDNAError, ValueError) as exc:
@@ -1305,6 +1313,31 @@ class ParbakedConfig(BaseSettings):
         if self.mail_from.strip():
             return "mail_from", self.mail_from
         return "from_email", self.from_email
+
+    @classmethod
+    def read_configured_mail_sender(cls, env_file: Path) -> str:
+        """Read only the sender settings, without validating runtime configuration."""
+        sources = (EnvSettingsSource(cls), DotEnvSettingsSource(cls, env_file=env_file))
+        toml = _StrictTomlConfigSettingsSource(cls).toml_data
+        for field_name in ("mail_from", "from_email"):
+            field = cls.model_fields[field_name]
+            for source in sources:
+                value, _, _ = source.get_field_value(field, field_name)
+                if value is not None:
+                    break
+            else:
+                value = toml.get(field_name)
+            if value is None:
+                continue
+            try:
+                if not isinstance(value, str):
+                    raise ParbakedConfigError("mail sender must be a bare email address")
+                if field_name == "mail_from" and not value.strip():
+                    continue
+                return cls._validate_mail_sender(value)
+            except ParbakedConfigError as exc:
+                raise ParbakedConfigError(f"PARBAKED_{field_name.upper()}: {exc}") from exc
+        return ""
 
     def _configured_mail_from(self) -> str:
         _, sender = self._mail_sender_setting()

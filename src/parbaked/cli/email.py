@@ -7,7 +7,6 @@ import sys as _sys
 from pathlib import Path
 
 import typer
-from pydantic import ValidationError
 
 from parbaked.cli._console import console, error, info, success
 from parbaked.cli._project import NoDoubleSuggestionGroup, require_in_project
@@ -15,6 +14,7 @@ from parbaked.config import ParbakedConfig
 from parbaked.email._http import HTTPEmailError, post_json
 from parbaked.email.base import EmailMessage
 from parbaked.email.smtp import SMTP_SENDER_REQUIRED
+from parbaked.exceptions import ParbakedConfigError
 from parbaked.operations.email_status import SANDBOX_SENDER
 
 email_app = typer.Typer(
@@ -163,12 +163,14 @@ def setup(
 
     sender = mail_from
     if not sender:
-        from parbaked.cli._db import _emit_load_error, _format_validation_error
-
         try:
-            sender = ParbakedConfig(_env_file=env_file).effective_mail_from()
-        except ValidationError as exc:
-            _emit_load_error(_format_validation_error(exc), as_json=as_json)
+            sender = ParbakedConfig.read_configured_mail_sender(env_file) or SANDBOX_SENDER
+        except ParbakedConfigError as exc:
+            if as_json:
+                print(_json.dumps({"ok": False, "error": str(exc)}), file=_sys.stderr)
+            else:
+                error(str(exc))
+            raise typer.Exit(1) from exc
 
     _write_env(env_file, key, mail_from)
     if as_json:
