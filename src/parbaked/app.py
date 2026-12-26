@@ -45,6 +45,7 @@ from parbaked.email.templates import Templates
 from parbaked.exceptions import ParbakedConfigError
 from parbaked.hooks import Hooks, UserCallback
 from parbaked.logging import configure_logging
+from parbaked.maintenance import MaintenanceStore
 from parbaked.migrations import apply_migrations
 from parbaked.queue import (
     JobRecord,  # noqa: F401 — register JobRecord on SQLModel metadata so create_all picks up _parbaked_jobs (#308 part 1 / #445)
@@ -537,6 +538,7 @@ class Parbaked:
         # via ``parent.mount("/sub", subapp)``, ``request.app`` is
         # ``subapp`` and the lookup returns the correct ``Parbaked``.
         app.state.parbaked = self
+        app.state.maintenance = MaintenanceStore(self.engine.url)
 
         if self.config.auto_migrate:
             # Brings parbaked's own DB up to the latest schema before any

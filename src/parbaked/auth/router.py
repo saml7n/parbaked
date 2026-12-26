@@ -26,6 +26,7 @@ from starlette.types import Receive, Scope, Send
 
 from parbaked._clientip import client_ip
 from parbaked._form_css import _FORM_CSS
+from parbaked.auth._email_shape import DISPLAY_NAME_EMAIL_ERROR, is_display_name_form
 from parbaked.auth.deps import make_current_user
 from parbaked.auth.models import User, UserStatus
 from parbaked.auth.passwords import PWNED_PASSWORD_ERROR_MESSAGE
@@ -101,6 +102,13 @@ class SignupRequest(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     password: str = Field(min_length=8, max_length=128)
     invite_token: str | None = Field(default=None, min_length=1, max_length=2048)
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def _require_bare_email(cls, value: object) -> object:
+        if isinstance(value, str) and is_display_name_form(value):
+            raise ValueError(DISPLAY_NAME_EMAIL_ERROR)
+        return value
 
     # Reject lone Unicode surrogates on every user-controlled string field
     # before downstream str-to-bytes encoders see them (#414). A name or

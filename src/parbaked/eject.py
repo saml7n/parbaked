@@ -42,7 +42,7 @@ from parbaked.cli.deploy_gen import generate as generate_deploy_files
 from parbaked.config import ParbakedConfig
 from parbaked.exceptions import EjectError
 from parbaked.migrations._009_jobs_idem_unique import _ACTIVE_STATUSES
-from parbaked.queue import JobRecord
+from parbaked.queue import JobRecord, RecurringJobRecord, _load_job_records
 
 logger = logging.getLogger("parbaked.eject")
 
@@ -70,6 +70,7 @@ _PARBAKED_OWNED_TABLES = frozenset(
         "_parbaked_admin_revocations",  # post-#424
         "_parbaked_invites",
         "_parbaked_jobs",  # post-#308 part 1 / #445 — durable job queue
+        "_parbaked_jobs_recurring",
     }
 )
 
@@ -105,6 +106,7 @@ _EXPORTED_TABLES = [
     User,
     SchemaVersion,
     JobRecord,
+    RecurringJobRecord,
     AdminRevocation,
     AdminSigninNonce,
     InviteLink,
@@ -572,7 +574,14 @@ def _dump_table_csv(engine, model, csv_path: Path) -> int:
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     with Session(engine) as session:
         try:
-            rows = session.exec(select(model)).all()
+            if model is JobRecord:
+                rows = _load_job_records(session, select(JobRecord))
+            elif model is RecurringJobRecord and not inspect(session.connection()).has_table(
+                model.__tablename__
+            ):
+                rows = []
+            else:
+                rows = session.exec(select(model)).all()
         except (ValueError, _PydValidationError, _InvalidRequestError) as exc:
             # #921 — off-band row corruption (raw-sqlite tampering) of
             # the source table. Mirrors the friendly-envelope wording
@@ -1239,6 +1248,7 @@ added secrets to ``pyproject.toml`` or to a route module.
         consumer_code_block = ""
 
     if standalone:
+        dockerfile_description = "installs dependencies and runs ``uvicorn main:app``."
         runtime_block = """\
 ## Standalone runtime
 
@@ -1270,12 +1280,14 @@ it. The runner serves ``web/`` directly; build a custom frontend into
 that directory before packaging it.
 """
     else:
+        dockerfile_description = (
+            "runs ``uvicorn parbaked.runtime:create_app --factory`` using the parbaked runtime."
+        )
         runtime_block = """\
-**Not yet generated in this export — runtime independence (#972, v1.5.0):**
+## Parbaked runtime
 
-This archive does not include a standalone ``main.py``. Its Dockerfile
-still runs ``uvicorn parbaked.runtime:create_app --factory``. Use
-``parbaked eject --standalone`` to generate an independent runtime.
+This archive uses the parbaked runtime. To export a standalone FastAPI
+entrypoint and Dockerfile instead, run ``parbaked eject --standalone``.
 """
 
     portability_code = (
@@ -1321,9 +1333,7 @@ from parbaked **v{__version__}**.
 
 {parbaked_rows}{consumer_block}
 
-- ``Dockerfile`` — the same image parbaked deploy was building. The
-  CMD invokes ``uvicorn parbaked.runtime:create_app --factory``.
-  Drop parbaked from your stack and edit it freely.
+- ``Dockerfile`` — {dockerfile_description}
 - ``fly.toml`` — fly.io deploy config with cost-cap defaults and the
   ``parbaked_data`` volume mount.
 - ``.env.example`` — every ``PARBAKED_*`` knob the deployed app expected.
@@ -1352,13 +1362,7 @@ from parbaked **v{__version__}**.
   audit-events SQL table** to export — the events are in whatever log
   shipper you were running.
 
-## Scope and roadmap (what eject frees today vs v1.5.0)
-
-The escape-hatch promise has two halves. v1.4.x delivers one; v1.5.0
-will deliver the other. Stating both honestly so the operator
-reading this archive isn't surprised mid-migration:
-
-**Portable today (v1.4.x — what's in this archive):**
+## Data, code, and deploy files
 
 - **Data.** Parbaked-owned tables AND your ``models.py`` tables ship
   as CSVs (per-dialect DDL in ``schema.postgres.sql`` /

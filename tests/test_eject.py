@@ -94,6 +94,7 @@ def test_eject_writes_every_expected_file(tmp_path: Path) -> None:
         # constant was missing the entry, so jobs.csv silently fell off
         # the export.
         "data/_parbaked_jobs.csv",
+        "data/_parbaked_jobs_recurring.csv",
         # #535: ``_parbaked_admin_revocations`` and
         # ``_parbaked_admin_signin_nonce`` joined ``_EXPORTED_TABLES``
         # for the same reason — both were in the owned-tables set but
@@ -789,37 +790,16 @@ def test_manifest_explains_no_audit_table(tmp_path: Path) -> None:
     assert (out / "data" / "audit_events.csv").exists() is False
 
 
-def test_manifest_documents_v15_runtime_lift_scope_split(tmp_path: Path) -> None:
-    """MANIFEST.md must spell out the v1.4.x-vs-v1.5.0 scope split for
-    the escape-hatch promise: data + consumer code + deploy files are
-    portable today, the standalone-runtime lift (generated main.py +
-    de-parbaked pyproject.toml) is tracked in #972 for v1.5.0 (#812
-    PM ruling 2026-06-02).
-
-    Pre-clarification the manifest implied "no lobster trap" without
-    distinguishing data portability (real today) from runtime
-    portability (not yet — the export still boots via
-    ``uvicorn parbaked.runtime:create_app``). Without this pin a future
-    docs refactor could regress to the over-broad framing and
-    re-introduce the surprise an operator hits mid-migration.
-    """
+def test_default_manifest_matches_dockerfile_runtime(tmp_path: Path) -> None:
+    """The default export still needs parbaked; standalone eject is opt-in."""
     config = _seed_db(tmp_path)
     out = eject(tmp_path / "export", config=config)
     manifest = (out / "MANIFEST.md").read_text()
-    # The scope-and-roadmap section header must exist.
-    assert "Scope and roadmap" in manifest
-    # The v1.5 standalone-runtime lift is tracked in #972 — pin both
-    # the issue number and the version target so future drift fails.
-    assert "#972" in manifest
-    assert "v1.5" in manifest
-    # The pre-eject Dockerfile CMD that still imports parbaked must be
-    # named explicitly so the operator knows the runtime IS still
-    # parbaked-coupled today.
-    assert "parbaked.runtime:create_app" in manifest
-    # The "portable today" vs "not yet" framing must be explicit, not
-    # hand-wavy.
-    assert "Portable today" in manifest
-    assert "Not yet generated" in manifest or "Not yet" in manifest
+    dockerfile = (out / "Dockerfile").read_text()
+    assert '"parbaked.runtime:create_app", "--factory"' in dockerfile
+    assert "``uvicorn parbaked.runtime:create_app --factory``" in manifest
+    assert "uvicorn main:app" not in manifest
+    assert "``parbaked eject --standalone``" in manifest
 
 
 # -------------------- consumer tables (#287) --------------------

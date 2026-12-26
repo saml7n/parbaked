@@ -1,0 +1,1 @@
+- Publish stable releases to the Official MCP Registry via GitHub OIDC after PyPI publishing succeeds.

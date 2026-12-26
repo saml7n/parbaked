@@ -59,6 +59,7 @@ def _capture_run(captured: dict):
     ``test_cli_ops.py`` (kept local so this file is self-contained
     and the issue's "create if missing" instruction holds).
     """
+
     def fake_run(cmd, *args, env=None, check=False, stdin=None, **kwargs):
         captured["cmd"] = cmd
         captured["env"] = env
@@ -67,7 +68,9 @@ def _capture_run(captured: dict):
             returncode = 0
             stdout = ""
             stderr = ""
+
         return _R()
+
     return fake_run
 
 
@@ -90,6 +93,9 @@ class _FakeSocketFree:
     def connect_ex(self, _addr) -> int:
         # Non-zero = port free (matches the _port_in_use semantics).
         return 1
+
+    def setsockopt(self, *_args) -> None:
+        pass
 
     def bind(self, _addr) -> None:
         # #876 bind-tightening: ``_port_bindable`` does a real ``bind()``
@@ -120,6 +126,7 @@ def _isolate_os_environ():
     ``os.environ`` at parbaked import time).
     """
     import os as _os
+
     snapshot = dict(_os.environ)
     try:
         yield
@@ -271,8 +278,10 @@ def test_dev_accepts_ascii_hostname(runner, tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev", "--host", "my-server.local"])
     assert result.exit_code == 0, result.output
     cmd = captured["cmd"]
@@ -302,9 +311,7 @@ def test_dev_accepts_ascii_hostname(runner, tmp_path, monkeypatch) -> None:
         "999.999.999.999",  # same shape, more extreme.
     ],
 )
-def test_dev_rejects_syntactically_invalid_ip(
-    runner, tmp_path, monkeypatch, bad_ip: str
-) -> None:
+def test_dev_rejects_syntactically_invalid_ip(runner, tmp_path, monkeypatch, bad_ip: str) -> None:
     """#773: ``parbaked dev --host 1.2.3.4.5`` (and siblings) rejected
     at the CLI layer instead of leaking uvicorn's opaque ``[Errno 8]``
     gaierror. The structural validator parses IPs via
@@ -378,8 +385,10 @@ def test_dev_accepts_ipv6_localhost(runner, tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev", "--host", "::1"])
     assert result.exit_code == 0, result.output
     cmd = captured["cmd"]
@@ -387,17 +396,17 @@ def test_dev_accepts_ipv6_localhost(runner, tmp_path, monkeypatch) -> None:
     assert cmd[cmd.index("--host") + 1] == "::1"
 
 
-def test_dev_accepts_ipv6_documentation_prefix(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_dev_accepts_ipv6_documentation_prefix(runner, tmp_path, monkeypatch) -> None:
     """#755 Lift 4: ``--host 2001:db8::1`` accepted. Full IPv6 address
     with documentation prefix — same path through the structural
     validator as ``::1`` but with more bytes to encode."""
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev", "--host", "2001:db8::1"])
     assert result.exit_code == 0, result.output
     cmd = captured["cmd"]
@@ -413,8 +422,10 @@ def test_dev_accepts_ip_with_dots(runner, tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev", "--host", "192.168.1.1"])
     assert result.exit_code == 0, result.output
     cmd = captured["cmd"]
@@ -436,8 +447,10 @@ def test_dev_accepts_default_host(runner, tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0, result.output
     cmd = captured["cmd"]
@@ -452,8 +465,10 @@ def test_dev_accepts_localhost(runner, tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev", "--host", "localhost"])
     assert result.exit_code == 0, result.output
     cmd = captured["cmd"]
@@ -470,8 +485,10 @@ def test_dev_accepts_0_0_0_0(runner, tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev", "--host", "0.0.0.0"])
     assert result.exit_code == 0, result.output
     cmd = captured["cmd"]
@@ -499,9 +516,7 @@ def test_dev_accepts_0_0_0_0(runner, tmp_path, monkeypatch) -> None:
 #   that bypass the parbaked CLI (tested in ``test_create_app_stable``).
 
 
-def test_dev_preflights_bad_env_var_before_spawning_uvicorn(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_dev_preflights_bad_env_var_before_spawning_uvicorn(runner, tmp_path, monkeypatch) -> None:
     """``PARBAKED_ENV=prod`` (typo for ``production``) surfaces as the
     friendly ``✗ PARBAKED_ENV=...`` envelope + exit 1. Critically:
     ``subprocess.run`` is NEVER called — pre-fix the parent happily
@@ -511,8 +526,10 @@ def test_dev_preflights_bad_env_var_before_spawning_uvicorn(
     _kernel_project(tmp_path)
     monkeypatch.setenv("PARBAKED_ENV", "prod")
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 1, result.output
     # Friendly envelope shape: ✗ glyph + PARBAKED_ENV named.
@@ -536,22 +553,21 @@ def test_dev_preflights_bad_database_url(runner, tmp_path, monkeypatch) -> None:
     _kernel_project(tmp_path)
     monkeypatch.setenv("PARBAKED_DATABASE_URL", "not://valid")
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 1, result.output
     assert "PARBAKED_DATABASE_URL" in result.output
     assert "Traceback" not in result.output
     assert "NoSuchModuleError" not in result.output
     assert "cmd" not in captured, (
-        f"uvicorn was spawned despite bad PARBAKED_DATABASE_URL: "
-        f"cmd={captured.get('cmd')!r}"
+        f"uvicorn was spawned despite bad PARBAKED_DATABASE_URL: cmd={captured.get('cmd')!r}"
     )
 
 
-def test_dev_preflights_schema_version_corruption(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_dev_preflights_schema_version_corruption(runner, tmp_path, monkeypatch) -> None:
     """#850 — pre-flight ``MigrationStateCorrupt`` BEFORE spawning
     uvicorn. Pre-fix, ``parbaked dev`` against a DB with corrupt
     ``_parbaked_schema_version`` (multi-row, future-version, etc.)
@@ -592,9 +608,7 @@ def test_dev_preflights_schema_version_corruption(
 
     # Inject multi-row corruption — the #807 invariant violation.
     conn = sqlite3.connect(db)
-    conn.execute(
-        "INSERT INTO _parbaked_schema_version (id, version) VALUES (2, 5)"
-    )
+    conn.execute("INSERT INTO _parbaked_schema_version (id, version) VALUES (2, 5)")
     conn.commit()
     conn.close()
 
@@ -604,8 +618,10 @@ def test_dev_preflights_schema_version_corruption(
     monkeypatch.setenv("PARBAKED_ADMIN_EMAIL", "admin@example.com")
 
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 1, result.output
     # Friendly envelope: schema_version corruption mentioned, recovery
@@ -616,14 +632,11 @@ def test_dev_preflights_schema_version_corruption(
     assert "MigrationStateCorrupt" not in result.output
     # uvicorn must NOT spawn — the whole point of the pre-flight.
     assert "cmd" not in captured, (
-        f"uvicorn was spawned despite schema_version corruption: "
-        f"cmd={captured.get('cmd')!r}"
+        f"uvicorn was spawned despite schema_version corruption: cmd={captured.get('cmd')!r}"
     )
 
 
-def test_dev_preflights_broken_hooks_import(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_dev_preflights_broken_hooks_import(runner, tmp_path, monkeypatch) -> None:
     """#4 (a31 LOWs) — pre-flight ``hooks.py`` autoload at the
     ``parbaked dev`` CLI boundary. Sibling-family of #850's
     ``MigrationStateCorrupt`` pre-flight (the test above) and #538's
@@ -639,6 +652,7 @@ def test_dev_preflights_broken_hooks_import(
     _kernel_project(tmp_path)
     # Clear PARBAKED_* env so the test sees a clean baseline.
     import os as _os
+
     for key in list(_os.environ):
         if key.startswith("PARBAKED_"):
             monkeypatch.delenv(key, raising=False)
@@ -652,8 +666,10 @@ def test_dev_preflights_broken_hooks_import(
     )
 
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 1, result.output
     # Friendly envelope: hooks.py mentioned, NO raw traceback. The
@@ -663,14 +679,11 @@ def test_dev_preflights_broken_hooks_import(
     assert "Traceback" not in result.output
     # uvicorn MUST NOT spawn — the whole point of the pre-flight.
     assert "cmd" not in captured, (
-        f"uvicorn was spawned despite broken hooks.py: "
-        f"cmd={captured.get('cmd')!r}"
+        f"uvicorn was spawned despite broken hooks.py: cmd={captured.get('cmd')!r}"
     )
 
 
-def test_dev_corruption_exit_code_matches_under_verbose(
-    runner, tmp_path, monkeypatch
-) -> None:
+def test_dev_corruption_exit_code_matches_under_verbose(runner, tmp_path, monkeypatch) -> None:
     """WATCH-2A-1 (a31 LOWs) — ``parbaked dev`` under corrupt DB must
     exit RC=1 in EVERY verbosity mode. Pre-fix, the TESTER reported
     that ``parbaked --verbose dev`` returned RC=0 while ``parbaked
@@ -709,9 +722,7 @@ def test_dev_corruption_exit_code_matches_under_verbose(
     )
 
     conn = sqlite3.connect(db)
-    conn.execute(
-        "INSERT INTO _parbaked_schema_version (id, version) VALUES (2, 5)"
-    )
+    conn.execute("INSERT INTO _parbaked_schema_version (id, version) VALUES (2, 5)")
     conn.commit()
     conn.close()
 
@@ -725,11 +736,13 @@ def test_dev_corruption_exit_code_matches_under_verbose(
     # was reported to drift, so RC is the load-bearing assertion.
     for argv in (["dev"], ["--verbose", "dev"], ["--quiet", "dev"]):
         captured: dict = {}
-        with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-             patch(
-                 "parbaked.cli.ops.subprocess.run",
-                 side_effect=_capture_run(captured),
-             ):
+        with (
+            patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+            patch(
+                "parbaked.cli.ops.subprocess.run",
+                side_effect=_capture_run(captured),
+            ),
+        ):
             result = runner.invoke(app, argv)
         assert result.exit_code == 1, (
             f"argv={argv!r}: expected RC=1 under corrupt DB, "
@@ -738,8 +751,7 @@ def test_dev_corruption_exit_code_matches_under_verbose(
         # uvicorn must NOT spawn in any verbosity mode — the pre-flight
         # fires before subprocess.run regardless of --quiet/--verbose.
         assert "cmd" not in captured, (
-            f"argv={argv!r}: uvicorn spawned despite corruption: "
-            f"cmd={captured.get('cmd')!r}"
+            f"argv={argv!r}: uvicorn spawned despite corruption: cmd={captured.get('cmd')!r}"
         )
 
 
@@ -753,12 +765,15 @@ def test_dev_spawns_uvicorn_with_valid_env(runner, tmp_path, monkeypatch) -> Non
     # Clear any PARBAKED_* the test runner inherited so the baseline
     # matches a fresh project.
     import os as _os
+
     for key in list(_os.environ):
         if key.startswith("PARBAKED_"):
             monkeypatch.delenv(key, raising=False)
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev"])
     assert result.exit_code == 0, result.output
     # uvicorn IS spawned with the expected argv. The argv may be
@@ -797,8 +812,10 @@ def test_dev_banner_warns_on_0_0_0_0_host(runner, tmp_path, monkeypatch) -> None
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev", "--host", "0.0.0.0"])
     assert result.exit_code == 0, result.output
     # Warning sigil + LAN keyword + sensitivity hint must all appear
@@ -817,8 +834,10 @@ def test_dev_banner_warns_on_ipv6_any_host(runner, tmp_path, monkeypatch) -> Non
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev", "--host", "::"])
     assert result.exit_code == 0, result.output
     assert "⚠" in result.output, result.output
@@ -837,8 +856,10 @@ def test_dev_banner_no_warning_on_127_0_0_1(runner, tmp_path, monkeypatch) -> No
     monkeypatch.chdir(tmp_path)
     _kernel_project(tmp_path)
     captured: dict = {}
-    with patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"), \
-         patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)):
+    with (
+        patch("parbaked.cli.ops.shutil.which", return_value="/x/uvicorn"),
+        patch("parbaked.cli.ops.subprocess.run", side_effect=_capture_run(captured)),
+    ):
         result = runner.invoke(app, ["dev", "--host", "127.0.0.1"])
     assert result.exit_code == 0, result.output
     # No LAN-exposure warning on loopback. Check the unambiguous

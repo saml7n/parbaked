@@ -288,11 +288,13 @@ def tool_users_approve(email: str) -> dict[str, Any]:
 
     from parbaked.auth.models import User
     from parbaked.cli._db import load_config, open_session
+    from parbaked.cli.ops import resolved_localhost_base_url
     from parbaked.email.templates import Templates
     from parbaked.hooks import load_consumer_hooks
     from parbaked.operations.users import ApproveOutcome, approve_user
 
     config = load_config()
+    config.app_url = resolved_localhost_base_url(config)
     transport, preview_buffer = _mcp_safe_email_transport(config)
     session = next(open_session())
     # Emails are stored lower-cased at signup (#164); lower-case the

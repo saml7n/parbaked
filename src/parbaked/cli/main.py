@@ -45,6 +45,7 @@ from parbaked.cli.admin import admin_app
 from parbaked.cli.completions import completions as _completions
 from parbaked.cli.email import email_app
 from parbaked.cli.jobs import jobs_app
+from parbaked.cli.maintenance import maintenance_app
 from parbaked.cli.users import users_app
 from parbaked.exceptions import ParbakedConfigError
 
@@ -281,6 +282,7 @@ app.add_typer(
     name="jobs",
     help="Inspect the durable job queue.",
 )
+app.add_typer(maintenance_app, name="maintenance", help="Control maintenance mode.")
 
 app.command()(mcp)
 app.command()(version)

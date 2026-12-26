@@ -32,8 +32,10 @@ from sqlmodel import select
 from parbaked.cli._console import console, error, info
 from parbaked.cli._db import open_engine, open_session
 from parbaked.cli._project import NoDoubleSuggestionGroup, require_in_project
+from parbaked.operations.recurring_jobs import recurring_jobs_operation
 from parbaked.queue import (
     JobRecord,
+    _load_job_records,
     _record_to_dict,
 )
 from parbaked.queue import (
@@ -178,7 +180,7 @@ def list_jobs(
         query = select(JobRecord)
         if status is not None:
             query = query.where(JobRecord.status == status)
-        rows = session.exec(query.order_by(JobRecord.enqueued_at)).all()
+        rows = _load_job_records(session, query.order_by(JobRecord.enqueued_at))
     except OperationalError as exc:
         if "no such table" in str(exc).lower():
             if as_json:
@@ -321,6 +323,50 @@ def _emit_envelope(envelope: dict, *, as_json: bool, success_template: str | Non
         raise typer.Exit(1)
     if success_template:
         info(success_template.format(**envelope))
+
+
+@jobs_app.command("recurring")
+def recurring_jobs(as_json: bool = typer.Option(False, "--json")) -> None:
+    """List recurring job schedules."""
+    require_in_project("jobs recurring", as_json=as_json)
+    result = recurring_jobs_operation(lambda: open_engine(as_json=as_json))
+    _emit_envelope(result, as_json=as_json)
+    if as_json:
+        return
+    if not result["jobs"]:
+        info("No recurring jobs registered.")
+        return
+    table = Table("Function / key", "Schedule", "Status", "Next run (UTC)", "Last run (UTC)")
+    for row in result["jobs"]:
+        table.add_row(
+            _rich_escape(row["recurring_key"]),
+            _rich_escape(row["schedule"]),
+            "paused" if row["paused"] else "active",
+            row["next_run_at"] or "—",
+            row["last_run_at"] or "—",
+        )
+    console.print(table)
+
+
+def _change_recurring_job(key: str, *, paused: bool, as_json: bool) -> None:
+    action = "pause" if paused else "resume"
+    require_in_project(f"jobs {action}", as_json=as_json)
+    result = recurring_jobs_operation(lambda: open_engine(as_json=as_json), paused=paused, key=key)
+    _emit_envelope(
+        result, as_json=as_json, success_template=f"{action}d recurring job {{recurring_key}}"
+    )
+
+
+@jobs_app.command("pause")
+def pause_recurring(key: str, as_json: bool = typer.Option(False, "--json")) -> None:
+    """Pause a recurring schedule and cancel its pending run."""
+    _change_recurring_job(key, paused=True, as_json=as_json)
+
+
+@jobs_app.command("resume")
+def resume_recurring(key: str, as_json: bool = typer.Option(False, "--json")) -> None:
+    """Resume a recurring schedule at its next future run."""
+    _change_recurring_job(key, paused=False, as_json=as_json)
 
 
 @jobs_app.command("retry")

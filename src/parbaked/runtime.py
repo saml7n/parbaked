@@ -34,6 +34,7 @@ import contextvars
 import importlib.util
 import inspect
 import logging
+import os
 import re
 import sys
 import threading
@@ -439,6 +440,12 @@ def _collides_with_parbaked(path: str, parbaked_paths: set[str]) -> str | None:
     return None
 
 
+def _route_namespace(routes_dir: Path) -> str:
+    import hashlib
+
+    return "app_" + hashlib.sha256(os.fsencode(routes_dir.resolve())).hexdigest()[:12]
+
+
 def _discover_routes(
     app: FastAPI,
     routes_dir: Path,
@@ -479,14 +486,7 @@ def _discover_routes(
     }
     parbaked_paths.discard(None)  # type: ignore[arg-type]
 
-    import hashlib
-    import os as _os
-
-    if app_id is not None:
-        namespace = app_id
-    else:
-        digest = hashlib.sha256(_os.fsencode(routes_dir.resolve())).hexdigest()[:12]
-        namespace = f"app_{digest}"
+    namespace = app_id if app_id is not None else _route_namespace(routes_dir)
     count = 0
     for file_path in sorted(routes_dir.rglob("*.py")):
         if file_path.name.startswith("_"):
@@ -1089,9 +1089,12 @@ def _create_app_inner(
     resolved_routes_dir = (
         raw_routes_dir if raw_routes_dir.is_absolute() else (project_root / raw_routes_dir)
     )
+    route_namespace = _route_namespace(resolved_routes_dir)
     routes_path_added = ensure_project_root_importable(project_root)
     try:
-        route_count, route_breakdown = _discover_routes(app, resolved_routes_dir)
+        route_count, route_breakdown = _discover_routes(
+            app, resolved_routes_dir, app_id=route_namespace
+        )
     finally:
         if routes_path_added:
             with contextlib.suppress(ValueError):
@@ -1120,8 +1123,10 @@ def _create_app_inner(
     # a chance to populate the registry.
     from parbaked import queue as _queue
 
+    worker = _queue.JobWorker(
+        pb.engine, route_namespace=route_namespace, max_pending=pb.config.queue_max_pending
+    )
     if _queue._REGISTRY:
-        worker = _queue.JobWorker(pb.engine)
         worker.start()
         app.state.parbaked_worker = worker
 
@@ -1130,6 +1135,8 @@ def _create_app_inner(
             # ``stop()`` is idempotent — safe even if uvicorn fires
             # shutdown twice during a noisy reload cycle.
             worker.stop()
+    else:
+        worker.sync_recurring_jobs()
 
     sqlite_database = (
         pb.engine.url.database if pb.engine.url.get_backend_name() == "sqlite" else None
@@ -1163,6 +1170,7 @@ _PARBAKED_OWNED_TABLES = frozenset(
         "_parbaked_admin_revocations",
         "_parbaked_invites",
         "_parbaked_jobs",  # #308 part 1 / #445 — durable job queue
+        "_parbaked_jobs_recurring",
     }
 )
 
@@ -1253,7 +1261,19 @@ _BACKEND_EXACT = frozenset(
 )
 
 
-def _autoload_consumer_models(project_root: Path | None = None) -> list[str]:
+def _is_consumer_models_module(name: str) -> bool:
+    return name == "models" or name.startswith("models.")
+
+
+def _unload_consumer_models_modules() -> None:
+    for name in tuple(sys.modules):
+        if _is_consumer_models_module(name):
+            sys.modules.pop(name, None)
+
+
+def _autoload_consumer_models(
+    project_root: Path | None = None, *, force_reload: bool = False
+) -> list[str]:
     """Import ``models`` from ``project_root`` (or cwd) if it exists, so
     consumer SQLModel tables register with metadata before Parbaked's
     create_all runs.
@@ -1265,37 +1285,71 @@ def _autoload_consumer_models(project_root: Path | None = None) -> list[str]:
     instead, matching ``_discover_routes``' contract for broken route
     files (#181).
 
-    Returns the sorted list of consumer-side tables the import added to
-    ``SQLModel.metadata`` (#306). The banner uses this to confirm that
-    ``models.py`` was picked up and which tables it declared.
+    Returns the sorted list of consumer-side tables for the boot banner
+    (#306). Reuse an unchanged import from the same project. If the
+    models have changed, clear the old consumer declarations before
+    re-importing. Doctor can also explicitly refresh the metadata.
     """
     import importlib
-    from pathlib import Path as _P
 
+    from sqlalchemy import Table
     from sqlmodel import SQLModel
 
-    root = (project_root if project_root is not None else _P.cwd()).resolve()
+    root = (project_root if project_root is not None else Path.cwd()).resolve()
     models_file = root / "models.py"
     models_pkg = root / "models"
     if not models_file.exists() and not models_pkg.is_dir():
         return []
     offender = models_file if models_file.exists() else models_pkg
-    # Make project_root importable in case the consumer's project isn't an
-    # installed package. Shared with the hooks autoload via
-    # ``ensure_project_root_importable`` (#428) — both helpers need the
-    # same sys.path scaffolding, and growing it in two places is what
-    # made #356 possible. The models branch *removes* the entry once
-    # tables are registered (single-shot import; sibling lookups
-    # already resolved); the hooks branch leaves it behind for the
-    # lifetime of the process (hook bodies fire later).
-    added = ensure_project_root_importable(root)
-    # Pop any cached models module from a different root (test/dev
-    # scenarios that boot multiple parbaked apps in one process).
-    # Production sees this branch on second-and-onwards reloads.
-    sys.modules.pop("models", None)
-    before = set(SQLModel.metadata.tables)
+
+    added = False
     try:
-        importlib.import_module("models")
+        sources = {}
+        for path in [models_file, *models_pkg.rglob("*.py")]:
+            if path.is_file():
+                stat = path.stat()
+                sources[path] = (stat.st_mtime_ns, stat.st_size)
+        cached = sys.modules.get("models")
+        cached_file = getattr(cached, "__file__", None)
+        same_project = cached_file is not None and Path(cached_file).resolve() in {
+            models_file.resolve(),
+            (models_pkg / "__init__.py").resolve(),
+        }
+        previous = getattr(cached, "__parbaked_model_sources__", None) if same_project else None
+        if not force_reload and same_project and (previous is None or previous == sources):
+            cached.__parbaked_model_sources__ = sources
+            return sorted(
+                name for name in SQLModel.metadata.tables if name not in _PARBAKED_OWNED_TABLES
+            )
+
+        if force_reload or same_project:
+            for mapper in SQLModel._sa_registry.mappers:
+                table = mapper.local_table
+                if (
+                    _is_consumer_models_module(mapper.class_.__module__)
+                    and isinstance(table, Table)
+                    and table.key not in _PARBAKED_OWNED_TABLES
+                    and SQLModel.metadata.tables.get(table.key) is table
+                ):
+                    SQLModel.metadata.remove(table)
+        if previous is not None:
+            for path, signature in sources.items():
+                if previous.get(path) != signature:
+                    # Timestamp-based bytecode uses whole seconds.
+                    with contextlib.suppress(OSError):
+                        Path(importlib.util.cache_from_source(str(path))).unlink()
+        importlib.invalidate_caches()
+        _unload_consumer_models_modules()
+        added = ensure_project_root_importable(root)
+        before = set(SQLModel.metadata.tables)
+        try:
+            module = importlib.import_module("models")
+        except Exception:
+            for name in set(SQLModel.metadata.tables) - before:
+                SQLModel.metadata.remove(SQLModel.metadata.tables[name])
+            _unload_consumer_models_modules()
+            raise
+        module.__parbaked_model_sources__ = sources
     except Exception as exc:
         raise RuntimeError(
             f"Failed to import models file {offender}: {exc!r}. "
@@ -1308,24 +1362,12 @@ def _autoload_consumer_models(project_root: Path | None = None) -> list[str]:
         if added:
             with contextlib.suppress(ValueError):
                 sys.path.remove(str(root))
-    # Compute consumer-side additions: tables registered during the
-    # import that aren't parbaked-owned. Subtracting the ``before`` set
-    # too means a test that imports ``models.py`` twice in one process
-    # still reports the tables on the second boot — the second import
-    # is a no-op for sys.modules but the metadata snapshot already
-    # contains them. (Tests that need a fresh snapshot pop the cached
-    # module from sys.modules; see test_models_autoload.)
     after = set(SQLModel.metadata.tables)
     new_consumer = sorted(
         name for name in after if name not in _PARBAKED_OWNED_TABLES and name not in before
     )
     if new_consumer:
         return new_consumer
-    # Second-boot case: ``models`` is already in sys.modules from a
-    # prior call in the same process, ``before`` already contained the
-    # tables, so the subtraction-against-before came up empty. Fall
-    # back to "everything in metadata that isn't parbaked-owned" so the
-    # banner still reflects what the consumer has declared.
     return sorted(name for name in after if name not in _PARBAKED_OWNED_TABLES)
 
 
@@ -1718,13 +1760,15 @@ def _build_middleware_stack() -> tuple[tuple[type, Any, bool], ...]:
     Request execution order (outermost → innermost):
       1. ``SecurityHeadersMiddleware`` (mandatory)
       2. ``_RateLimitPolicyHeaderMiddleware`` (mandatory)
-      3. ``_PreHandlerRateLimitMiddleware`` (mandatory)
-      4. ``ContentTypeGuardMiddleware`` (mandatory)
-      5. ``BodySizeLimitMiddleware`` (mandatory)
-      6. ``SPAFallbackMiddleware`` (optional — only when ``spa_root`` exists)
+      3. ``MaintenanceModeMiddleware`` (mandatory)
+      4. ``_PreHandlerRateLimitMiddleware`` (mandatory)
+      5. ``ContentTypeGuardMiddleware`` (mandatory)
+      6. ``BodySizeLimitMiddleware`` (mandatory)
+      7. ``SPAFallbackMiddleware`` (optional — only when ``spa_root`` exists)
     """
     from parbaked.body_limit import BodySizeLimitMiddleware
     from parbaked.content_type_guard import ContentTypeGuardMiddleware
+    from parbaked.maintenance import MaintenanceModeMiddleware
     from parbaked.ratelimit import (
         _PreHandlerRateLimitMiddleware,
         _RateLimitPolicyHeaderMiddleware,
@@ -1739,6 +1783,7 @@ def _build_middleware_stack() -> tuple[tuple[type, Any, bool], ...]:
         (BodySizeLimitMiddleware, _body_size_limit_kwargs, True),
         (ContentTypeGuardMiddleware, {}, True),
         (_PreHandlerRateLimitMiddleware, {}, True),
+        (MaintenanceModeMiddleware, {}, True),
         (_RateLimitPolicyHeaderMiddleware, {}, True),
         (SecurityHeadersMiddleware, _security_headers_kwargs, True),
     )

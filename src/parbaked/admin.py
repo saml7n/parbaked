@@ -54,6 +54,7 @@ from parbaked.email.base import EmailTransport
 from parbaked.email.templates import Templates
 from parbaked.hooks import Hooks
 from parbaked.logging import log_event
+from parbaked.maintenance import MaintenanceMode, MaintenanceOptions
 from parbaked.operations.admin import admin_signin_request
 from parbaked.operations.users import ApproveOutcome, approve_user, is_erased_user, reject_user
 
@@ -243,6 +244,15 @@ _DASHBOARD_HTML = """\
     <a href="{jobs_href}">Jobs</a>
     <a href="{backups_href}">Backups</a>
   </nav>
+
+  <form method="post" action="{maintenance_action}">
+    <input type="hidden" name="_csrf" value="{csrf}">
+    <label for="maintenance-mode">Maintenance mode: <strong>{maintenance_mode}</strong></label>
+    <select id="maintenance-mode" name="mode">
+      {maintenance_options}
+    </select>
+    <button type="submit">Update</button>
+  </form>
 
   <h2>Pending</h2>
   {pending_table}
@@ -458,6 +468,10 @@ _JOBS_DASHBOARD_HTML = """\
     <a class="active" href="{jobs_href}">Jobs</a>
     <a href="{backups_href}">Backups</a>
   </nav>
+  <nav class="admin-nav" aria-label="Job views">
+    <a href="{jobs_href}">All Jobs</a>
+    <a href="{jobs_href}?type=recurring">Recurring</a>
+  </nav>
   <div class="filters">
     {filter_chips}
   </div>
@@ -524,7 +538,7 @@ def _render_jobs_dashboard(
     from pydantic import ValidationError as _PydValidationError
     from sqlalchemy.exc import InvalidRequestError as _InvalidRequestError
 
-    from parbaked.queue import JobRecord
+    from parbaked.queue import JobRecord, _load_job_records
 
     if status_filter not in _JOBS_DASHBOARD_FILTERS:
         # Silently coerce — see docstring. An invalid filter shows the
@@ -561,12 +575,11 @@ def _render_jobs_dashboard(
     # structural-discipline default (Sam 2026-05-24) widens it
     # alongside the headline fix.
     try:
-        rows = list(
-            session.exec(
-                base_query.order_by(JobRecord.enqueued_at.desc())
-                .limit(_JOBS_DASHBOARD_PAGE_SIZE)
-                .offset(offset)
-            ).all()
+        rows = _load_job_records(
+            session,
+            base_query.order_by(JobRecord.enqueued_at.desc())
+            .limit(_JOBS_DASHBOARD_PAGE_SIZE)
+            .offset(offset),
         )
     except (ValueError, _PydValidationError, _InvalidRequestError) as exc:
         logger.error("Admin jobs dashboard could not load job rows (%s)", type(exc).__name__)
@@ -646,6 +659,47 @@ def _render_jobs_dashboard(
         pager_html=pager_html,
     )
     return HTMLResponse(body)
+
+
+def _render_recurring_dashboard(session: Session, config, prefix: str, csrf: str) -> HTMLResponse:
+    from parbaked.queue import list_recurring_jobs
+
+    base_href = escape(f"{prefix}/jobs", quote=True)
+    csrf = escape(csrf, quote=True)
+    rows = []
+    for job in list_recurring_jobs(session):
+        action = "resume" if job["paused"] else "pause"
+        state = "Paused" if job["paused"] else "Active"
+        key = escape(job["recurring_key"], quote=True)
+        schedule = escape(job["schedule"])
+        timestamps = "".join(
+            f"<td>{escape(job[field] or '—')}</td>" for field in ("next_run_at", "last_run_at")
+        )
+        rows.append(
+            f'<tr><td class="fn">{key}</td><td>{schedule}</td><td>{state}</td>{timestamps}'
+            f'<td><form method="post" action="{base_href}/recurring/{action}">'
+            f'<input type="hidden" name="_csrf" value="{csrf}">'
+            f'<input type="hidden" name="key" value="{key}">'
+            f'<button type="submit">{action.title()}</button></form></td></tr>'
+        )
+    table = '<p class="empty">No recurring jobs registered.</p>'
+    if rows:
+        table = (
+            "<table><thead><tr><th>Function / key</th><th>Schedule</th><th>Status</th>"
+            "<th>Next run (UTC)</th><th>Last run (UTC)</th><th>Action</th></tr></thead>"
+            f"<tbody>{''.join(rows)}</tbody></table>"
+        )
+    return HTMLResponse(
+        _JOBS_DASHBOARD_HTML.format(
+            app_name=escape(config.app_name),
+            summary="Recurring jobs",
+            users_href=escape(prefix, quote=True),
+            jobs_href=base_href,
+            filter_chips="",
+            table_html=table,
+            pager_html="",
+        )
+    )
 
 
 def _render_job_row(row) -> str:
@@ -1093,8 +1147,9 @@ def build_admin_router(
         return response
 
     @router.get("", response_class=HTMLResponse, dependencies=[Depends(_require_admin)])
-    def dashboard(session: Session = Depends(get_session)) -> HTMLResponse:
+    def dashboard(request: Request, session: Session = Depends(get_session)) -> HTMLResponse:
         csrf = _mint_csrf()
+        maintenance = request.app.state.maintenance.read()
         all_users = list(session.exec(select(User).order_by(User.created_at.desc())).all())
         # Unverified signups are deliberately hidden — they haven't proven they
         # own the email yet, so they're filed under "noise" until then.
@@ -1162,6 +1217,17 @@ def build_admin_router(
                 rejected_table=rejected_table,
                 logout_action=escape(f"{prefix}/logout", quote=True),
                 csrf=escape(csrf, quote=True),
+                maintenance_action=escape(f"{prefix}/maintenance", quote=True),
+                maintenance_mode=maintenance.mode,
+                maintenance_options="".join(
+                    f'<option value="{mode}"{" selected" if mode == maintenance.mode else ""}>'
+                    f"{label}</option>"
+                    for mode, label in (
+                        (MaintenanceMode.off, "Off"),
+                        (MaintenanceMode.full, "Full maintenance"),
+                        (MaintenanceMode.signups, "Pause signups"),
+                    )
+                ),
                 # Nav links for the cross-page admin chrome added in
                 # #446 — Users (this page) is rendered active; Jobs
                 # routes to the new dashboard at ``/auth/admin/jobs``.
@@ -1172,6 +1238,40 @@ def build_admin_router(
         )
         _set_csrf_cookie(response, csrf)
         return response
+
+    @router.post("/maintenance", dependencies=[Depends(_require_admin)])
+    def set_maintenance(
+        request: Request,
+        mode: MaintenanceMode = Form(...),
+        csrf_token: str = Form(..., alias="_csrf"),
+    ) -> Response:
+        _check_csrf(request, csrf_token)
+        store = request.app.state.maintenance
+        current = store.read()
+        try:
+            state = store.update(
+                MaintenanceOptions(
+                    enabled=mode != MaintenanceMode.off,
+                    mode=mode,
+                    message=current.message if mode != MaintenanceMode.off else None,
+                    retry_after=current.retry_after if mode != MaintenanceMode.off else None,
+                )
+            )
+        except OSError:
+            return HTMLResponse(
+                "<!doctype html><html lang='en'><title>Maintenance update failed</title>"
+                "<h1>Could not update maintenance mode.</h1>"
+                f'<p><a href="{escape(prefix, quote=True)}">Return to admin dashboard</a></p>'
+                "</html>",
+                status_code=500,
+            )
+        log_event(
+            "admin.maintenance.update",
+            redact_pii=config.log_redact_pii,
+            ip=client_ip(request, config),
+            extra={"mode": state.mode, "via": "dashboard"},
+        )
+        return RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
 
     @router.post("/{user_id}/approve", dependencies=[Depends(_require_admin)])
     def approve(
@@ -1248,7 +1348,15 @@ def build_admin_router(
         # name otherwise).
         status_filter: str = Query("all", alias="status"),
         page: int = Query(1, ge=1),
+        job_type: str = Query("all", alias="type"),
     ) -> HTMLResponse:
+        if job_type == "recurring":
+            csrf = request.cookies.get(_CSRF_COOKIE)
+            response_csrf = csrf or _mint_csrf()
+            response = _render_recurring_dashboard(session, config, prefix, response_csrf)
+            if not csrf:
+                _set_csrf_cookie(response, response_csrf)
+            return response
         response = _render_jobs_dashboard(
             session,
             status_filter=status_filter,
@@ -1293,5 +1401,29 @@ def build_admin_router(
             filename=match.name,
             headers={"Cache-Control": "no-store"},
         )
+
+    @router.post("/jobs/recurring/{action}", dependencies=[Depends(_require_admin)])
+    def change_recurring_job(
+        request: Request,
+        action: str,
+        key: str = Form(...),
+        csrf_token: str = Form(..., alias="_csrf"),
+        session: Session = Depends(get_session),
+    ) -> Response:
+        from parbaked.queue import QueueFullError, pause_recurring_job, resume_recurring_job
+
+        _check_csrf(request, csrf_token)
+        if action == "pause":
+            result = pause_recurring_job(session, key)
+        elif action == "resume":
+            try:
+                result = resume_recurring_job(session, key, max_pending=config.queue_max_pending)
+            except QueueFullError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+        else:
+            raise HTTPException(status_code=404, detail="Unknown recurring job action")
+        if not result["ok"]:
+            raise HTTPException(status_code=404, detail=result["error"])
+        return RedirectResponse(f"{prefix}/jobs?type=recurring", status_code=303)
 
     return router

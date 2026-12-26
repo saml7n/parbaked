@@ -39,7 +39,7 @@ from parbaked import __version__
 # *** WHEN YOU PUBLISH A NEW PyPI RELEASE, BUMP THIS CONSTANT. ***
 # It is intentionally NOT ``__version__`` — keep them decoupled until the
 # tag-only flow ends.
-_SCAFFOLD_PARBAKED_PIN = "1.4.1a5"
+_SCAFFOLD_PARBAKED_PIN = "1.5.0"
 
 
 def _starter_templates_dir() -> Path:

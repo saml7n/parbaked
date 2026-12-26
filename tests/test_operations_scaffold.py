@@ -80,9 +80,9 @@ def test_scaffold_project_pins_resolvable_pypi_version(
     deps = tomllib.loads(pyproject)["project"]["dependencies"]
     # The dependency pin is the resolvable PyPI version…
     assert f"parbaked[mcp]=={_SCAFFOLD_PARBAKED_PIN}" in deps
-    # …and the constant is hard-pinned to the last PyPI release (a5), so a
-    # bare regression to ``__version__`` (a6/a7/…) is caught here.
-    assert _SCAFFOLD_PARBAKED_PIN == "1.4.1a5"
+    # …and the constant is hard-pinned to the last PyPI release (1.5.0), so a
+    # stale or unpublished pin is caught here.
+    assert _SCAFFOLD_PARBAKED_PIN == "1.5.0"
     # Decoupling guard: while the tag-only flow holds, the live dev
     # version must NOT be what gets pinned into the consumer project.
     if __version__ != _SCAFFOLD_PARBAKED_PIN:
@@ -121,9 +121,7 @@ def test_scaffold_project_skips_byte_compiled_artifacts(
     (pycache / "hooks.cpython-314.pyc").write_bytes(b"\xcc\r\r\n\x00\x00\x00\x00")
     (fake_templates / "stray.pyc").write_bytes(b"\xcc\r\r\n\x00\x00\x00\x00")
 
-    monkeypatch.setattr(
-        scaffold_mod, "_starter_templates_dir", lambda: fake_templates
-    )
+    monkeypatch.setattr(scaffold_mod, "_starter_templates_dir", lambda: fake_templates)
 
     target = tmp_path / "demo"
     target.mkdir()
@@ -160,9 +158,7 @@ def test_scaffold_manifest_skips_byte_compiled_artifacts(
     pycache.mkdir()
     (pycache / "hooks.cpython-314.pyc").write_bytes(b"\xcc\r\r\n")
 
-    monkeypatch.setattr(
-        scaffold_mod, "_starter_templates_dir", lambda: fake_templates
-    )
+    monkeypatch.setattr(scaffold_mod, "_starter_templates_dir", lambda: fake_templates)
 
     manifest = scaffold_mod.scaffold_template_manifest()
     rendered = {str(p) for p in manifest}
@@ -224,9 +220,7 @@ def _patch_dist(monkeypatch: pytest.MonkeyPatch):
             assert name == "parbaked", f"unexpected distribution lookup: {name!r}"
             return _FakeDist(direct_url)
 
-        monkeypatch.setattr(
-            scaffold_mod.importlib.metadata, "distribution", _fake_dist
-        )
+        monkeypatch.setattr(scaffold_mod.importlib.metadata, "distribution", _fake_dist)
 
     return _install
 
@@ -239,10 +233,7 @@ def test_install_spec_falls_back_to_pypi_when_no_direct_url(_patch_dist) -> None
     from parbaked.operations.scaffold import _SCAFFOLD_PARBAKED_PIN
 
     _patch_dist(None)
-    assert (
-        scaffold_mod._parbaked_install_spec()
-        == f"parbaked[mcp]=={_SCAFFOLD_PARBAKED_PIN}"
-    )
+    assert scaffold_mod._parbaked_install_spec() == f"parbaked[mcp]=={_SCAFFOLD_PARBAKED_PIN}"
 
 
 def test_install_spec_falls_back_to_pypi_for_editable_install(_patch_dist) -> None:
@@ -252,14 +243,15 @@ def test_install_spec_falls_back_to_pypi_for_editable_install(_patch_dist) -> No
     machine, let alone in the deployed Docker image."""
     from parbaked.operations.scaffold import _SCAFFOLD_PARBAKED_PIN
 
-    _patch_dist(json.dumps({
-        "url": "file:///Users/dev/Projects/parbaked",
-        "dir_info": {"editable": True},
-    }))
-    assert (
-        scaffold_mod._parbaked_install_spec()
-        == f"parbaked[mcp]=={_SCAFFOLD_PARBAKED_PIN}"
+    _patch_dist(
+        json.dumps(
+            {
+                "url": "file:///Users/dev/Projects/parbaked",
+                "dir_info": {"editable": True},
+            }
+        )
     )
+    assert scaffold_mod._parbaked_install_spec() == f"parbaked[mcp]=={_SCAFFOLD_PARBAKED_PIN}"
 
 
 def test_install_spec_uses_git_url_when_installed_from_vcs(_patch_dist) -> None:
@@ -270,18 +262,21 @@ def test_install_spec_uses_git_url_when_installed_from_vcs(_patch_dist) -> None:
 
     Closes #355.
     """
-    _patch_dist(json.dumps({
-        "url": "https://github.com/saml7n/parbaked.git",
-        "vcs_info": {
-            "vcs": "git",
-            "requested_revision": "main",
-            "commit_id": "deadbeef" * 5,
-        },
-    }))
+    _patch_dist(
+        json.dumps(
+            {
+                "url": "https://github.com/saml7n/parbaked.git",
+                "vcs_info": {
+                    "vcs": "git",
+                    "requested_revision": "main",
+                    "commit_id": "deadbeef" * 5,
+                },
+            }
+        )
+    )
     spec = scaffold_mod._parbaked_install_spec()
     assert spec == (
-        "parbaked[mcp] @ git+https://github.com/saml7n/parbaked.git@"
-        + ("deadbeef" * 5)
+        "parbaked[mcp] @ git+https://github.com/saml7n/parbaked.git@" + ("deadbeef" * 5)
     )
 
 
@@ -292,10 +287,14 @@ def test_install_spec_falls_back_to_requested_revision_without_commit(
     without a resolved ``commit_id``. The spec must still pin — to the
     requested ref — rather than silently dropping the git URL and
     pinning to PyPI."""
-    _patch_dist(json.dumps({
-        "url": "https://github.com/saml7n/parbaked.git",
-        "vcs_info": {"vcs": "git", "requested_revision": "v1.3.0a6"},
-    }))
+    _patch_dist(
+        json.dumps(
+            {
+                "url": "https://github.com/saml7n/parbaked.git",
+                "vcs_info": {"vcs": "git", "requested_revision": "v1.3.0a6"},
+            }
+        )
+    )
     assert (
         scaffold_mod._parbaked_install_spec()
         == "parbaked[mcp] @ git+https://github.com/saml7n/parbaked.git@v1.3.0a6"
@@ -307,10 +306,14 @@ def test_install_spec_falls_back_to_main_without_any_ref(_patch_dist) -> None:
     ``requested_revision`` is recorded. We pin to ``main`` rather than
     write a bare ``git+<url>`` that could resolve to whatever the
     default branch later renames to."""
-    _patch_dist(json.dumps({
-        "url": "https://github.com/saml7n/parbaked.git",
-        "vcs_info": {"vcs": "git"},
-    }))
+    _patch_dist(
+        json.dumps(
+            {
+                "url": "https://github.com/saml7n/parbaked.git",
+                "vcs_info": {"vcs": "git"},
+            }
+        )
+    )
     assert (
         scaffold_mod._parbaked_install_spec()
         == "parbaked[mcp] @ git+https://github.com/saml7n/parbaked.git@main"
@@ -324,37 +327,33 @@ def test_install_spec_ignores_malformed_direct_url(_patch_dist) -> None:
     from parbaked.operations.scaffold import _SCAFFOLD_PARBAKED_PIN
 
     _patch_dist("not-json {{")
-    assert (
-        scaffold_mod._parbaked_install_spec()
-        == f"parbaked[mcp]=={_SCAFFOLD_PARBAKED_PIN}"
-    )
+    assert scaffold_mod._parbaked_install_spec() == f"parbaked[mcp]=={_SCAFFOLD_PARBAKED_PIN}"
 
 
-def test_scaffold_project_renders_git_dep_into_pyproject(
-    tmp_path: Path, _patch_dist
-) -> None:
+def test_scaffold_project_renders_git_dep_into_pyproject(tmp_path: Path, _patch_dist) -> None:
     """End-to-end through the walk: a git-installed parbaked must
     result in the scaffolded ``pyproject.toml`` carrying the git URL,
     not the PyPI pin.
     """
-    _patch_dist(json.dumps({
-        "url": "https://github.com/saml7n/parbaked.git",
-        "vcs_info": {
-            "vcs": "git",
-            "requested_revision": "main",
-            "commit_id": "a" * 40,
-        },
-    }))
+    _patch_dist(
+        json.dumps(
+            {
+                "url": "https://github.com/saml7n/parbaked.git",
+                "vcs_info": {
+                    "vcs": "git",
+                    "requested_revision": "main",
+                    "commit_id": "a" * 40,
+                },
+            }
+        )
+    )
 
     target = tmp_path / "demo"
     target.mkdir()
     scaffold_project(target, "demo")
 
     body = (target / "pyproject.toml").read_text()
-    assert (
-        "parbaked[mcp] @ git+https://github.com/saml7n/parbaked.git@"
-        + ("a" * 40)
-    ) in body
+    assert ("parbaked[mcp] @ git+https://github.com/saml7n/parbaked.git@" + ("a" * 40)) in body
     # The PyPI pin must NOT appear — otherwise both lines would land and
     # uv would pick the second, defeating the fix.
     assert "parbaked[mcp]==" not in body

@@ -151,7 +151,7 @@ def _user_set_app_url() -> bool:
     dev`` must not clobber it with its localhost-port default — the user
     might be pointing at a cloudflared tunnel, a custom hostname, etc.
     """
-    if "PARBAKED_APP_URL" in os.environ:
+    if any(key.casefold() == "parbaked_app_url" for key in os.environ):
         return True
     env_file = Path(".env")
     if env_file.exists():
@@ -167,7 +167,7 @@ def _user_set_app_url() -> bool:
                 if line.startswith("export "):
                     line = line[len("export ") :].lstrip()
                 key = line.split("=", 1)[0].strip()
-                if key == "PARBAKED_APP_URL":
+                if key.casefold() == "parbaked_app_url":
                     return True
         except OSError:
             pass
@@ -232,7 +232,7 @@ def _read_dev_port() -> int | None:
         return None
     try:
         raw = _DEV_PORT_FILE.read_text().strip()
-    except OSError:
+    except (OSError, UnicodeError):
         return None
     lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
     if not lines:
@@ -241,9 +241,12 @@ def _read_dev_port() -> int | None:
     # ``<pid>\n<port>`` is the legacy a7 format — take the second
     # line, discard the first; we don't need the pid anymore.
     port_str = lines[1] if len(lines) >= 2 else lines[0]
-    if not port_str.isdigit():
+    if not port_str.isascii() or not port_str.isdigit():
         return None
-    port = int(port_str)
+    try:
+        port = int(port_str)
+    except ValueError:
+        return None
     if not (1 <= port <= 65535):
         return None
     # Port-liveness probe: if something is listening on
@@ -472,12 +475,11 @@ def _port_bindable(host: str, port: int) -> bool:
     probe_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            # Intentionally NOT setting SO_REUSEADDR — we want the bind to
-            # fail loudly if anyone else holds the port, which is exactly
-            # the race-detection signal we need. SO_REUSEADDR would let
-            # the bind silently succeed under TIME_WAIT and on some
-            # platforms when another process holds the port, defeating
-            # the whole point of this probe.
+            # Match uvicorn so a port in TIME_WAIT isn't reported as in
+            # use. POSIX only: on Windows SO_REUSEADDR lets the bind
+            # succeed while another process is listening.
+            if os.name == "posix":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind((probe_host, port))
             return True
     except OSError:
