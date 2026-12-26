@@ -94,6 +94,7 @@ def test_eject_writes_every_expected_file(tmp_path: Path) -> None:
         # constant was missing the entry, so jobs.csv silently fell off
         # the export.
         "data/_parbaked_jobs.csv",
+        "data/_parbaked_jobs_recurring.csv",
         # #535: ``_parbaked_admin_revocations`` and
         # ``_parbaked_admin_signin_nonce`` joined ``_EXPORTED_TABLES``
         # for the same reason — both were in the owned-tables set but

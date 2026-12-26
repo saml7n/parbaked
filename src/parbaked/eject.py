@@ -42,7 +42,7 @@ from parbaked.cli.deploy_gen import generate as generate_deploy_files
 from parbaked.config import ParbakedConfig
 from parbaked.exceptions import EjectError
 from parbaked.migrations._009_jobs_idem_unique import _ACTIVE_STATUSES
-from parbaked.queue import JobRecord
+from parbaked.queue import JobRecord, RecurringJobRecord, _load_job_records
 
 logger = logging.getLogger("parbaked.eject")
 
@@ -70,6 +70,7 @@ _PARBAKED_OWNED_TABLES = frozenset(
         "_parbaked_admin_revocations",  # post-#424
         "_parbaked_invites",
         "_parbaked_jobs",  # post-#308 part 1 / #445 — durable job queue
+        "_parbaked_jobs_recurring",
     }
 )
 
@@ -105,6 +106,7 @@ _EXPORTED_TABLES = [
     User,
     SchemaVersion,
     JobRecord,
+    RecurringJobRecord,
     AdminRevocation,
     AdminSigninNonce,
     InviteLink,
@@ -572,7 +574,14 @@ def _dump_table_csv(engine, model, csv_path: Path) -> int:
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     with Session(engine) as session:
         try:
-            rows = session.exec(select(model)).all()
+            if model is JobRecord:
+                rows = _load_job_records(session, select(JobRecord))
+            elif model is RecurringJobRecord and not inspect(session.connection()).has_table(
+                model.__tablename__
+            ):
+                rows = []
+            else:
+                rows = session.exec(select(model)).all()
         except (ValueError, _PydValidationError, _InvalidRequestError) as exc:
             # #921 — off-band row corruption (raw-sqlite tampering) of
             # the source table. Mirrors the friendly-envelope wording
