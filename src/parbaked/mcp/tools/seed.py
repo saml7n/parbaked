@@ -22,7 +22,14 @@ def tool_seed(file: str | None = None, force: bool = False) -> dict[str, Any]:
         target = (root / (file if file is not None else "seed.py")).resolve()
         if not target.is_relative_to(root):
             return {"ok": False, "error": "The MCP seed file must be inside the project root."}
-        payload = run_seed(root, config=config, seed_file=target, force=force, suppress_output=True)
+        payload = run_seed(
+            root,
+            config=config,
+            seed_file=target,
+            force=force,
+            suppress_output=True,
+            inherit_stdin=False,
+        )
     except (ValueError, OSError, RuntimeError) as exc:
         return {"ok": False, "error": str(exc)}
     return {"ok": True, **payload}

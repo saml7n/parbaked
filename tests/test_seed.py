@@ -527,6 +527,48 @@ def test_seed_reports_worker_exit_without_result(project: Path) -> None:
     assert _cli_json(fail=True)["error"] == "Seed worker exited without a result (exit 7)."
 
 
+def test_seed_worker_preserves_pythonpath(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    external = project / "external"
+    external.mkdir()
+    (external / "seed_external_dep.py").write_text("VALUE = 'configured'\n", encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", str(external))
+    (project / "models.py").write_text("from seed_external_dep import VALUE\n", encoding="utf-8")
+    (project / "seed.py").write_text(
+        "from seed_external_dep import VALUE\ndef seed():\n    return VALUE\n", encoding="utf-8"
+    )
+    assert _cli_json()["result"] == "configured"
+
+
+def test_cli_seed_worker_inherits_piped_stdin(project: Path) -> None:
+    (project / "seed.py").write_text("def seed():\n    return input()\n", encoding="utf-8")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from parbaked.cli.main import cli_entry; cli_entry()",
+            "seed",
+            "--json",
+        ],
+        cwd=project,
+        input="fixture from stdin\n",
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result
+    assert json.loads(result.stdout)["result"] == "fixture from stdin"
+
+
+def test_seed_symlink_loop_has_json_error(project: Path) -> None:
+    path = project / "seed.py"
+    try:
+        path.symlink_to(path.name)
+    except (NotImplementedError, OSError):
+        pytest.skip("Creating symlinks is not supported in this environment.")
+    assert _cli_json(fail=True)["error"].startswith("Invalid seed path:")
+
+
 @pytest.mark.parametrize("windows_layout", [False, True])
 def test_seed_can_import_project_venv_dependency(project: Path, windows_layout: bool) -> None:
     version = f"python{sys.version_info.major}.{sys.version_info.minor}"
@@ -683,6 +725,22 @@ def test_documented_fixture_user_can_log_in(project: Path) -> None:
         )
     assert response.status_code == 200
     assert response.json()["user"]["email"] == "demo@example.com"
+
+
+def test_seeded_decomposed_email_can_log_in(project: Path) -> None:
+    (project / "seed.py").write_text(
+        "from parbaked.seed import ensure_user\n"
+        "def seed(session):\n"
+        "    return ensure_user(session, 'cafe\\u0301@example.com')[0].email\n",
+        encoding="utf-8",
+    )
+    assert _cli_json()["result"] == "café@example.com"
+    with TestClient(create_app()) as client:
+        response = client.post(
+            "/auth/login", json={"email": "cafe\u0301@example.com", "password": "password123"}
+        )
+    assert response.status_code == 200
+    assert response.json()["user"]["email"] == "café@example.com"
 
 
 @pytest.mark.parametrize("flags", [[], ["--standalone"]])

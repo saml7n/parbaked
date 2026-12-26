@@ -38,8 +38,8 @@ class _ProjectSourceFinder(MetaPathFinder):
         return None
 
 
-def main() -> int:
-    request = json.load(sys.stdin)
+def run_request(request_path: str) -> int:
+    request = json.loads(Path(request_path).read_text(encoding="utf-8"))
     root = Path.cwd().resolve()
     sys.path.insert(0, str(root))
     if request["use_launcher"]:

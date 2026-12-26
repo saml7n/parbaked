@@ -14,6 +14,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType
 from typing import Any, TypeVar
+from unicodedata import normalize
 from urllib.parse import unquote
 
 from sqlalchemy import func
@@ -27,7 +28,7 @@ from parbaked.config import ParbakedConfig
 
 T = TypeVar("T", bound=SQLModel)
 _SEED_MODULE = "parbaked_consumer_seed"
-_WORKER_IMPORT = "from parbaked._seed_worker import main"
+_WORKER_IMPORT = "from parbaked._seed_worker import run_request"
 
 
 class SeedError(RuntimeError):
@@ -44,7 +45,7 @@ def ensure_user(
     verified: bool = True,
 ) -> tuple[User, bool]:
     """Find or create a fixture user by email without changing existing users."""
-    email = email.strip().lower()
+    email = normalize("NFC", email.strip()).lower()
     user = session.exec(select(User).where(func.lower(User.email) == email)).one_or_none()
     if user is not None:
         return user, False
@@ -99,7 +100,7 @@ def _seed_python(root: Path) -> tuple[list[str], str, bool]:
     bootstrap = "import sys; sys.path.insert(0, sys.argv[1]); "
     if interpreter.is_file() and os.access(interpreter, os.X_OK):
         for prefix in ("", bootstrap):
-            command = [str(interpreter), "-I", "-c"]
+            command = [str(interpreter), "-P", "-c"]
             try:
                 probe = subprocess.run(
                     [*command, prefix + _WORKER_IMPORT, package_parent],
@@ -113,7 +114,7 @@ def _seed_python(root: Path) -> tuple[list[str], str, bool]:
                 break
             if probe.returncode == 0:
                 return command, prefix, False
-    return [sys.executable, "-I", "-c"], bootstrap, True
+    return [sys.executable, "-P", "-c"], bootstrap, True
 
 
 def run_seed(
@@ -123,6 +124,7 @@ def run_seed(
     seed_file: Path | None = None,
     force: bool = False,
     suppress_output: bool = False,
+    inherit_stdin: bool = True,
 ) -> dict[str, Any]:
     """Run a project's seed hook in a fresh interpreter."""
     if config.env == "production" and not force:
@@ -131,23 +133,26 @@ def run_seed(
             "Pass --force to override."
         )
 
-    root = project_root.resolve()
-    target = (root / (seed_file if seed_file is not None else "seed.py")).resolve()
-    if not target.is_file():
-        raise SeedError(f"No seed file at {target}. Define `def seed(session): ...` in seed.py.")
+    path = project_root / (seed_file if seed_file is not None else "seed.py")
+    try:
+        root = project_root.resolve()
+        target = path.resolve(strict=True)
+        if not target.is_file():
+            raise FileNotFoundError
+    except (FileNotFoundError, NotADirectoryError):
+        raise SeedError(
+            f"No seed file at {path.absolute()}. Define `def seed(session): ...` in seed.py."
+        ) from None
+    except (OSError, RuntimeError) as exc:
+        raise SeedError(f"Invalid seed path: {exc}") from exc
 
     try:
         command, prefix, use_launcher = _seed_python(root)
         with TemporaryDirectory(prefix="parbaked-seed-") as directory:
+            request_path = Path(directory) / "request.json"
             result_path = Path(directory) / "result.json"
-            process = subprocess.run(
-                [
-                    *command,
-                    prefix + _WORKER_IMPORT + "; raise SystemExit(main())",
-                    str(Path(__file__).resolve().parents[1]),
-                ],
-                cwd=root,
-                input=json.dumps(
+            request_path.write_text(
+                json.dumps(
                     {
                         "target": str(target),
                         "database": config.database_url,
@@ -157,6 +162,18 @@ def run_seed(
                     }
                 ),
                 encoding="utf-8",
+            )
+            process = subprocess.run(
+                [
+                    *command,
+                    prefix
+                    + _WORKER_IMPORT
+                    + "; import sys; raise SystemExit(run_request(sys.argv[2]))",
+                    str(Path(__file__).resolve().parents[1]),
+                    str(request_path),
+                ],
+                cwd=root,
+                stdin=None if inherit_stdin else subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL if suppress_output else None,
                 stderr=subprocess.DEVNULL if suppress_output else None,
                 check=False,
