@@ -21,8 +21,8 @@ from parbaked.exceptions import ParbakedError
 
 T = TypeVar("T", bound=SQLModel)
 _SQL_TOKENS = re.compile(
-    r"""(?P<comment>--[^\n]*|/\*.*?\*/)|'(?:[^']|'')*'|"""
-    r"""(?P<identifier>"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[\w$\x80-\U0010ffff]+)|\S""",
+    r"""(?P<comment>--[^\n]*|/\*.*?\*/)|(?P<identifier>'(?:[^']|'')*'|"(?:[^"]|"")*"|"""
+    r"""`(?:[^`]|``)*`|\[[^\]]*\]|[\w$\x80-\U0010ffff]+)|\S""",
     re.DOTALL,
 )
 
@@ -71,7 +71,7 @@ def _sql_identifiers(ddl: str, kind: str) -> Iterator[tuple[str | None, str]]:
 def _unquote_sql_name(token: str) -> str:
     if token.startswith("["):
         return token[1:-1]
-    if token[0] in '"`':
+    if token[0] in "\"'`":
         return token[1:-1].replace(token[0] * 2, token[0])
     return token
 

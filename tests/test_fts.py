@@ -394,6 +394,20 @@ def test_drop_refuses_to_strand_trigger_on_another_table_that_reads_index(notes_
             id="main-view",
         ),
         pytest.param(
+            (),
+            "",
+            "prepare_report",
+            "'FTS_TEST_NOTE_FTS'",
+            id="single-quoted-index",
+        ),
+        pytest.param(
+            ("""CREATE VIEW "report's view" AS SELECT * FROM 'fts_test_note_fts'""",),
+            "",
+            "prepare_report",
+            "'REPORT''S VIEW'",
+            id="single-quoted-view-with-escaped-quote",
+        ),
+        pytest.param(
             (
                 "CREATE VIEW report_view AS SELECT * FROM fts_test_note_fts",
                 "CREATE TEMP VIEW report_summary AS SELECT * FROM main.report_view",
