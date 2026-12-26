@@ -522,11 +522,20 @@ _JOB_ACTIONS_SCRIPT = """\
         method: "POST",
         headers: {{"X-CSRF-Token": table.dataset.csrf}},
       }});
+      const body = await response.json();
       if (response.ok) {{
-        location.reload();
+        const filter = table.dataset.statusFilter;
+        const leavesPage = action === "purge" || (filter !== "all" && body.status !== filter);
+        const url = new URL(location.href);
+        const page = Number(url.searchParams.get("page"));
+        if (leavesPage && table.tBodies[0].rows.length === 1 && page > 1) {{
+          url.searchParams.set("page", String(page - 1));
+          location.assign(url.href);
+        }} else {{
+          location.reload();
+        }}
         return;
       }}
-      const body = await response.json();
       if (typeof body.detail === "string") message = body.detail;
     }} catch {{
       // The request may have reached the server even if no response arrived.
@@ -709,7 +718,8 @@ def _render_jobs_dashboard(
         body_rows = "\n".join(_render_job_row(row, prefix) for row in rows)
         table_html = (
             '<p id="job-action-error" role="alert"></p>'
-            f'<table data-job-actions data-csrf="{escape(csrf, quote=True)}">\n'
+            f'<table data-job-actions data-csrf="{escape(csrf, quote=True)}" '
+            f'data-status-filter="{status_filter}">\n'
             "<thead><tr>"
             "<th>id</th><th>function</th><th>status</th>"
             "<th>attempts</th><th>enqueued</th><th>last activity</th><th>actions</th>"
@@ -1408,7 +1418,7 @@ def build_admin_router(
         _csrf: None = Depends(_check_job_csrf),
         session: Session = Depends(get_session),
     ) -> dict:
-        from parbaked.queue import cancel_job, purge_job, retry_job
+        from parbaked.queue import _CORRUPT_ROW_EXC, cancel_job, purge_job, retry_job
 
         operation = {"retry": retry_job, "cancel": cancel_job, "purge": purge_job}.get(action)
         if operation is None:
@@ -1416,7 +1426,14 @@ def build_admin_router(
         if not -(2**63) <= job_id < 2**63:
             raise HTTPException(status_code=404, detail=f"no job with id {job_id}")
 
-        result = operation(job_id, session.get_bind())
+        try:
+            result = operation(job_id, session.get_bind())
+        except _CORRUPT_ROW_EXC as exc:
+            logger.error("Admin job action could not load job row (%s)", type(exc).__name__)
+            raise HTTPException(
+                status_code=500,
+                detail="Job row failed to deserialise (possible database corruption)",
+            ) from None
         log_event(
             f"admin.jobs.{action}",
             user_id=subject,

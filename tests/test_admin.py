@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import re
+import shutil
+import subprocess
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
@@ -661,6 +663,78 @@ def test_render_job_row_displays_naive_run_after_as_utc() -> None:
     assert "run_after: 2030-01-02T03:04:05+00:00" in _render_job_row(row, "/auth/admin")
 
 
+def test_job_action_navigation_returns_to_previous_page_only_when_empty(setup) -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to execute the dashboard's JavaScript")
+
+    client, pb = setup
+    _seed_job(pb, "failed")
+    _sign_in(client)
+    page = client.get("/auth/admin/jobs?status=failed")
+    script = re.search(r'<script nonce="[^"]*">(.*?)</script>', page.text, re.DOTALL)
+    assert script is not None
+    harness = """
+const assert = require('node:assert/strict');
+const origin = 'https://example.test/auth/admin/jobs';
+let click, reload, destination, result;
+const badge = {textContent: 'failed'};
+const row = {querySelector: () => badge};
+const button = {
+  dataset: {url: '/auth/admin/api/jobs/42/retry'},
+  closest: () => row,
+};
+const table = {
+  dataset: {csrf: 'token'},
+  tBodies: [{rows: []}],
+  addEventListener: (_, handler) => { click = handler; },
+  querySelectorAll: () => [button],
+};
+const document = {querySelector: () => table, getElementById: () => ({})};
+const location = {
+  reload: () => { reload = true; },
+  assign: url => { destination = url; },
+};
+const fetch = async () => ({ok: true, json: async () => result});
+"""
+    cases = """
+(async () => {
+  const cases = [
+    ['purge', 'all', 3, 1, undefined, 2],
+    ['retry', 'failed', 3, 1, 'pending', 2],
+    ['cancel', 'pending', 2, 1, 'cancelled', 1],
+    ['retry', 'all', 3, 1, 'pending', null],
+    ['retry', 'pending', 3, 1, 'pending', null],
+    ['purge', 'failed', 3, 2, undefined, null],
+    ['purge', 'failed', 1, 1, undefined, null],
+  ];
+  for (const [action, filter, page, rows, status, previous] of cases) {
+    button.dataset.jobAction = action;
+    table.dataset.statusFilter = filter;
+    table.tBodies[0].rows = Array(rows).fill(row);
+    location.href = origin + `?status=${filter}&page=${page}&keep=value`;
+    reload = false;
+    destination = undefined;
+    result = {ok: true, status};
+    start();
+    await click({target: {closest: () => button}});
+    assert.equal(reload, previous === null);
+    assert.equal(destination, previous === null ? undefined :
+      origin + `?status=${filter}&page=${previous}&keep=value`);
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+    result = subprocess.run(
+        [node, "-"],
+        input=harness + "\nfunction start() {\n" + script[1] + "\n}\n" + cases,
+        encoding="utf-8",
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize(
     ("action", "initial", "expected", "transport"),
     [
@@ -881,4 +955,24 @@ def test_admin_jobs_dashboard_corrupt_row_renders_friendly_error(setup, caplog) 
     # Recovery hint names the right tooling.
     assert "sqlite3" in r.text
     assert "Admin jobs dashboard could not load job rows (ValueError)" in caplog.text
+    assert "NOT-A-TIMESTAMP" not in caplog.text
+
+
+@pytest.mark.parametrize(("action", "status"), [("retry", "failed"), ("cancel", "pending")])
+def test_admin_job_action_corrupt_row_returns_friendly_error(setup, caplog, action, status) -> None:
+    client, pb = setup
+    job_id = _seed_job(pb, status)
+    with pb.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "UPDATE _parbaked_jobs SET enqueued_at = 'NOT-A-TIMESTAMP' WHERE id = ?", (job_id,)
+        )
+
+    _sign_in(client)
+    headers = {"X-CSRF-Token": client.cookies["parbaked_admin_csrf"]}
+    response = client.post(f"/auth/admin/api/jobs/{job_id}/{action}", headers=headers)
+    assert response.status_code == 500
+    assert response.json() == {
+        "detail": "Job row failed to deserialise (possible database corruption)"
+    }
+    assert "Admin job action could not load job row (ValueError)" in caplog.text
     assert "NOT-A-TIMESTAMP" not in caplog.text
