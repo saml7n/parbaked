@@ -1,7 +1,7 @@
 name: release
 
-# Publishes stable vX.Y.Z releases to PyPI via OIDC trusted publishing
-# (bound to workflow filename release.yml and GitHub Actions environment pypi).
+# Publishes stable vX.Y.Z releases to PyPI and the Official MCP Registry via OIDC.
+# PyPI trusted publishing is bound to workflow release.yml and environment pypi.
 #
 # Triggers:
 # 1. Push of a stable vX.Y.Z tag (pre-release tags such as a, b, rc, dev are skipped).
@@ -20,7 +20,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
   release:
@@ -34,6 +33,9 @@ jobs:
         !contains(github.ref_name, '-')
       )
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     environment:
       name: pypi
       url: https://pypi.org/p/parbaked
@@ -78,3 +80,86 @@ jobs:
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: ${{ github.event_name == 'workflow_dispatch' }}
+
+  publish-mcp-registry:
+    needs: release
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        !contains(github.ref_name, 'a') &&
+        !contains(github.ref_name, 'b') &&
+        !contains(github.ref_name, 'rc') &&
+        !contains(github.ref_name, 'dev') &&
+        !contains(github.ref_name, '-')
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.1
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          persist-credentials: false
+
+      - name: Verify stable tag matches server.json version
+        env:
+          TARGET_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          tag = os.environ["TARGET_TAG"]
+          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+              sys.exit(f"Tag {tag!r} is not a stable vX.Y.Z semver tag")
+
+          expected = tag.removeprefix("v")
+          with open("server.json", encoding="utf-8") as f:
+              manifest = json.load(f)
+
+          version = manifest.get("version")
+          if version != expected:
+              sys.exit(f"Tag {tag!r} does not match server.json version {version!r}")
+
+          for index, package in enumerate(manifest["packages"]):
+              version = package.get("version")
+              if version != expected:
+                  sys.exit(f"Tag {tag!r} does not match server.json packages[{index}] version {version!r}")
+
+          print(f"Verified stable tag {tag} matches server.json and its package versions")
+          PY
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          arch="$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')"
+          archive="mcp-publisher_${os}_${arch}.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+
+      - name: Authenticate to MCP Registry
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish server to MCP Registry
+        run: ./mcp-publisher publish

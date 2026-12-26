@@ -38,7 +38,7 @@ def test_installed_metadata_has_compatibility_bounds() -> None:
 @pytest.mark.parametrize(
     ("direct_url", "expected_parbaked"),
     [
-        (None, "parbaked[mcp]==1.4.1a5"),
+        (None, "parbaked[mcp]==1.5.0"),
         (
             json.dumps(
                 {
