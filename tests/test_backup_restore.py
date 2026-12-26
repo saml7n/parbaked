@@ -1607,3 +1607,30 @@ def test_create_backup_removes_stale_destination_sidecars(tmp_path: Path, sideca
     create_backup(live, out)
     assert not (out.parent / f"snap.db{sidecar}").exists()
     assert [b.name for b in list_backups(out.parent)] == ["snap.db"]
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+def test_create_backup_refuses_sidecar_named_output(tmp_path: Path, suffix: str) -> None:
+    live = _make_db(tmp_path / "app.db")
+    with pytest.raises(BackupError, match="-wal/-shm/-journal"):
+        create_backup(live, tmp_path / f"snap.db{suffix}")
+    assert not (tmp_path / f"snap.db{suffix}").exists()
+
+
+def test_failed_backup_keeps_destination_sidecars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import parbaked.backup as backup_mod
+
+    live = _make_db(tmp_path / "app.db")
+    out = tmp_path / "snap.db"
+    _make_db(out, "old")
+    (tmp_path / "snap.db-wal").write_bytes(b"committed")
+
+    def boom(*_a: object, **_k: object) -> None:
+        raise OSError("publish failed")
+
+    monkeypatch.setattr(backup_mod.os, "replace", boom)
+    with pytest.raises(OSError, match="publish failed"):
+        create_backup(live, out)
+    assert (tmp_path / "snap.db-wal").read_bytes() == b"committed"

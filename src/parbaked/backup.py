@@ -116,6 +116,10 @@ def create_backup(db_path: Path, out_path: Path, *, quiescent: bool = False) -> 
         raise BackupError(f"Backup output path {out_path} is a running parbaked server's database.")
     if out_path.name.endswith(LOCK_SUFFIX) or out_path.resolve().name.endswith(LOCK_SUFFIX):
         raise BackupError(f"Backup output path {out_path} is a parbaked server lock file.")
+    if out_path.name.endswith(("-wal", "-shm", "-journal")):
+        raise BackupError(
+            f"Backup output path {out_path} looks like a SQLite -wal/-shm/-journal file."
+        )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_name(f".{out_path.name}.tmp-{os.getpid()}")
     with contextlib.suppress(FileNotFoundError):
@@ -132,10 +136,11 @@ def create_backup(db_path: Path, out_path: Path, *, quiescent: bool = False) -> 
                 dst.close()
         finally:
             src.close()
+        os.replace(tmp, out_path)
+        # The old file's sidecars would be replayed against the new copy.
         for suffix in ("-wal", "-shm", "-journal"):
             with contextlib.suppress(FileNotFoundError):
                 out_path.with_name(out_path.name + suffix).unlink()
-        os.replace(tmp, out_path)
     except sqlite3.Error as exc:
         raise BackupError(f"SQLite backup failed: {exc}") from exc
     finally:
