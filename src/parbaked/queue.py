@@ -1985,7 +1985,11 @@ class JobWorker:
                 return
             if not stuck:
                 return
+            recovered = 0
             for row in stuck:
+                if not isinstance(row.attempts, int):
+                    self._warn_corrupt_row(ValueError("orphaned job attempts must be an integer"))
+                    continue
                 record = (
                     session.get(RecurringJobRecord, row.recurring_key)
                     if row.recurring_key is not None
@@ -2006,11 +2010,13 @@ class JobWorker:
                 else:
                     row.status = "pending"
                 session.add(row)
+                recovered += 1
             session.commit()
-            logger.warning(
-                "Recovered %d orphaned 'running' job(s) from a previous worker death.",
-                len(stuck),
-            )
+            if recovered:
+                logger.warning(
+                    "Recovered %d orphaned 'running' job(s) from a previous worker death.",
+                    recovered,
+                )
 
     def stop(self, timeout: float = 5.0) -> None:
         """Signal the worker to exit, interrupt its child process, and join.

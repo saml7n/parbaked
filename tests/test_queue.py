@@ -2294,6 +2294,26 @@ def test_worker_recover_orphan_running_friendly_warn_on_corrupt_row(
     assert len(warnings) == 1, f"expected one corruption WARNING at boot; got {warnings!r}"
 
 
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+def test_worker_recovers_valid_orphan_past_nonnumeric_attempts(engine, caplog) -> None:
+    _seed_corrupt_worker_row(
+        engine,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.bad', '{}', '2026-05-01 00:00:00', 'NOT-A-NUMBER', 'running'), "
+        "('m.good', '{}', '2026-05-01 00:00:00', 0, 'running')",
+    )
+
+    JobWorker(engine, clock=FakeClock())._recover_orphan_running()
+
+    with Session(engine) as session:
+        rows = {
+            row.function_ref: (row.status, row.attempts) for row in session.exec(select(JobRecord))
+        }
+    assert rows == {"m.bad": ("running", "NOT-A-NUMBER"), "m.good": ("pending", 1)}
+    assert "skipping corrupt _parbaked_jobs row(s)" in caplog.text
+
+
 def test_is_eligible_handles_naive_started_at_without_typeerror() -> None:
     """#1010: a naive-but-VALID ``started_at`` (off-band edit / raw-SQL
     write) must not crash the eligibility check. The sibling
