@@ -72,9 +72,13 @@ def test_worker_tick_records_and_updates_heartbeat(
     assert hb2["worker_last_polled_at"] > hb1["worker_last_polled_at"]
 
 
-def test_long_running_job_does_not_mark_worker_stale(
+def test_long_running_job_live_vs_orphaned_worker_heartbeat(
     tmp_path, monkeypatch, hermetic_parbaked_env
 ) -> None:
+    import threading
+
+    from parbaked.queue import _ACTIVE_EXECUTING_WORKERS, _ACTIVE_EXECUTING_WORKERS_LOCK
+
     client, engine = _make_admin_client(tmp_path, monkeypatch, hermetic_parbaked_env)
     now = datetime.now(UTC)
     with Session(engine) as session:
@@ -97,11 +101,74 @@ def test_long_running_job_does_not_mark_worker_stale(
         )
         session.commit()
 
-    resp = client.get("/auth/admin/jobs")
+    # Without an actually alive executing worker thread (e.g. after SystemExit/crash),
+    # an orphaned running row must NOT mask a stale heartbeat.
+    orphan_resp = client.get("/auth/admin/jobs")
+    assert orphan_resp.status_code == 200
+    assert 'class="heartbeat heartbeat-stale"' in orphan_resp.text
+    assert "Worker: stale (last polled 8m ago)" in orphan_resp.text
+
+    # When an in-process worker thread IS actively executing, the badge stays green.
+    exec_key = (str(engine.url), threading.current_thread())
+    with _ACTIVE_EXECUTING_WORKERS_LOCK:
+        _ACTIVE_EXECUTING_WORKERS.add(exec_key)
+    try:
+        live_resp = client.get("/auth/admin/jobs")
+    finally:
+        with _ACTIVE_EXECUTING_WORKERS_LOCK:
+            _ACTIVE_EXECUTING_WORKERS.discard(exec_key)
+    assert live_resp.status_code == 200
+    assert 'class="heartbeat heartbeat-ok"' in live_resp.text
+    assert "Worker: running job (last polled 8m ago)" in live_resp.text
+    assert 'class="heartbeat heartbeat-stale"' not in live_resp.text
+
+
+def test_offset_timestamps_and_infinite_poll_interval(
+    tmp_path, monkeypatch, hermetic_parbaked_env
+) -> None:
+    from sqlalchemy import text as sa_text
+
+    client, engine = _make_admin_client(tmp_path, monkeypatch, hermetic_parbaked_env)
+    now = datetime.now(UTC)
+    # 23h ago expressed in +04:00 (inside 24h window) vs 25h ago expressed in -04:00 (outside)
+    inside_offset = (now - timedelta(hours=23) + timedelta(hours=4)).strftime(
+        "%Y-%m-%dT%H:%M:%S+04:00"
+    )
+    outside_offset = (now - timedelta(hours=25) - timedelta(hours=4)).strftime(
+        "%Y-%m-%dT%H:%M:%S-04:00"
+    )
+    with engine.begin() as conn:
+        conn.execute(
+            sa_text(
+                "INSERT INTO _parbaked_worker_heartbeat "
+                "(id, worker_last_polled_at, poll_interval_seconds, worker_pid) "
+                "VALUES (1, :now, 1e999, :pid)"
+            ),
+            {"now": now.isoformat(), "pid": os.getpid()},
+        )
+        conn.execute(
+            sa_text(
+                "INSERT INTO _parbaked_jobs "
+                "(function_ref, args_json, status, enqueued_at, completed_at, attempts) "
+                "VALUES ('app.in_window', '{}', 'done', :ts, :ts, 1)"
+            ),
+            {"ts": inside_offset},
+        )
+        conn.execute(
+            sa_text(
+                "INSERT INTO _parbaked_jobs "
+                "(function_ref, args_json, status, enqueued_at, completed_at, attempts) "
+                "VALUES ('app.out_window', '{}', 'done', :ts, :ts, 1)"
+            ),
+            {"ts": outside_offset},
+        )
+
+    resp = client.get("/auth/admin/jobs?status=done&since=24h")
     assert resp.status_code == 200
-    assert 'class="heartbeat heartbeat-ok"' in resp.text
-    assert "Worker: running job (last polled 8m ago)" in resp.text
-    assert 'class="heartbeat heartbeat-stale"' not in resp.text
+    assert "1 done today" in resp.text
+    tbody = resp.text.split("<tbody>")[1].split("</tbody>")[0]
+    assert "app.in_window" in tbody
+    assert "app.out_window" not in tbody
 
 
 @pytest.mark.parametrize(

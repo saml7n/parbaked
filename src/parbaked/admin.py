@@ -24,6 +24,7 @@ path, there is no shadow password.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import random as _random
 import secrets as _secrets
@@ -651,7 +652,7 @@ def _jobs_url(
 
 
 def _render_heartbeat_badge(session: Session, now: datetime, *, running_count: int = 0) -> str:
-    from parbaked.queue import get_worker_heartbeat
+    from parbaked.queue import get_worker_heartbeat, has_live_executing_worker
 
     hb = get_worker_heartbeat(session)
     if hb is None:
@@ -659,10 +660,16 @@ def _render_heartbeat_badge(session: Session, now: datetime, *, running_count: i
 
     age_seconds = max(0.0, (now - hb["worker_last_polled_at"]).total_seconds())
     age_label = _format_relative_age(age_seconds)
+    bind = session.get_bind()
+    engine_url = str(bind.url) if bind is not None and hasattr(bind, "url") else ""
     if age_seconds < 30:
         cls = "heartbeat heartbeat-ok"
         label = f"● Worker: last polled {age_label} ago"
-    elif running_count > 0 and hb["worker_pid"] == os.getpid():
+    elif (
+        running_count > 0
+        and hb["worker_pid"] == os.getpid()
+        and has_live_executing_worker(engine_url)
+    ):
         cls = "heartbeat heartbeat-ok"
         label = f"● Worker: running job (last polled {age_label} ago)"
     elif age_seconds < 300:
@@ -673,7 +680,7 @@ def _render_heartbeat_badge(session: Session, now: datetime, *, running_count: i
         label = f"● Worker: stale (last polled {age_label} ago)"
 
     meta_parts: list[str] = []
-    if hb["poll_interval_seconds"] is not None:
+    if hb["poll_interval_seconds"] is not None and math.isfinite(hb["poll_interval_seconds"]):
         interval = hb["poll_interval_seconds"]
         interval_str = f"{int(interval)}s" if interval == int(interval) else f"{interval:g}s"
         meta_parts.append(f"poll: {interval_str}")
@@ -691,20 +698,20 @@ def _render_health_strip(
     base_href: str,
     now: datetime,
 ) -> str:
-    since_24h = (now - timedelta(hours=24)).replace(tzinfo=None).isoformat(sep=" ")
+    since_24h = (now - timedelta(hours=24)).isoformat()
     row = session.execute(
         text(
             "SELECT "
             "COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count, "
             "COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0) AS running_count, "
             "COALESCE(SUM(CASE WHEN status = 'done' "
-            "AND REPLACE(COALESCE(completed_at, enqueued_at), 'T', ' ') >= :since_24h "
+            "AND julianday(COALESCE(completed_at, enqueued_at)) >= julianday(:since_24h) "
             "THEN 1 ELSE 0 END), 0) AS done_today, "
             "COALESCE(SUM(CASE WHEN status = 'failed' "
-            "AND REPLACE(COALESCE(completed_at, enqueued_at), 'T', ' ') >= :since_24h "
+            "AND julianday(COALESCE(completed_at, enqueued_at)) >= julianday(:since_24h) "
             "THEN 1 ELSE 0 END), 0) AS failed_today, "
             "MIN(CASE WHEN status = 'pending' "
-            "THEN REPLACE(enqueued_at, 'T', ' ') ELSE NULL END) AS oldest_pending_at "
+            "THEN datetime(enqueued_at) ELSE NULL END) AS oldest_pending_at "
             "FROM _parbaked_jobs"
         ),
         {"since_24h": since_24h},
@@ -859,11 +866,10 @@ def _render_jobs_dashboard(
         base_query = base_query.where(JobRecord.function_ref == function_filter)
         count_query = count_query.where(JobRecord.function_ref == function_filter)
     if since_filter == "24h":
-        cutoff_str = (now - timedelta(hours=24)).replace(tzinfo=None).isoformat(sep=" ")
-        since_expr = (
-            func.replace(func.coalesce(JobRecord.completed_at, JobRecord.enqueued_at), "T", " ")
-            >= cutoff_str
-        )
+        cutoff_iso = (now - timedelta(hours=24)).isoformat()
+        since_expr = func.julianday(
+            func.coalesce(JobRecord.completed_at, JobRecord.enqueued_at)
+        ) >= func.julianday(cutoff_iso)
         base_query = base_query.where(since_expr)
         count_query = count_query.where(since_expr)
     total = session.exec(count_query).one()

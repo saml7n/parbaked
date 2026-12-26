@@ -144,6 +144,7 @@ import contextlib
 import inspect
 import json
 import logging
+import math
 import multiprocessing
 import os
 import pickle
@@ -715,6 +716,8 @@ def get_worker_heartbeat(session: Session) -> dict[str, Any] | None:
         return None
     try:
         parsed_interval = float(poll_interval) if poll_interval is not None else None
+        if parsed_interval is not None and not math.isfinite(parsed_interval):
+            parsed_interval = None
     except (TypeError, ValueError):
         parsed_interval = None
     try:
@@ -726,6 +729,18 @@ def get_worker_heartbeat(session: Session) -> dict[str, Any] | None:
         "poll_interval_seconds": parsed_interval,
         "worker_pid": parsed_pid,
     }
+
+
+_ACTIVE_EXECUTING_WORKERS_LOCK = threading.Lock()
+_ACTIVE_EXECUTING_WORKERS: set[tuple[str, threading.Thread]] = set()
+
+
+def has_live_executing_worker(engine_url: str) -> bool:
+    """Return True if an in-process worker thread is actively executing a job for ``engine_url``."""
+    with _ACTIVE_EXECUTING_WORKERS_LOCK:
+        return any(
+            url == engine_url and thread.is_alive() for url, thread in _ACTIVE_EXECUTING_WORKERS
+        )
 
 
 # ---------------------------------------------------------------- registry
@@ -2472,6 +2487,9 @@ class JobWorker:
         # Timeouts (#474) raise :class:`_JobTimeoutError`, which
         # :meth:`_record_failure` recognises as non-retryable. Other
         # exceptions consume the normal retry budget.
+        exec_key = (str(self.engine.url), threading.current_thread())
+        with _ACTIVE_EXECUTING_WORKERS_LOCK:
+            _ACTIVE_EXECUTING_WORKERS.add(exec_key)
         try:
             if policy.timeout is not None:
                 self._run_with_timeout(fn, kwargs, policy.timeout, function_ref, recurring_key)
@@ -2483,6 +2501,8 @@ class JobWorker:
             self._record_failure(job_id, exc, policy)
             return
         finally:
+            with _ACTIVE_EXECUTING_WORKERS_LOCK:
+                _ACTIVE_EXECUTING_WORKERS.discard(exec_key)
             self._record_heartbeat()
         self._record_success(job_id)
 
