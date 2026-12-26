@@ -7,6 +7,7 @@ import enum
 import json
 import runpy
 import sqlite3
+import tomllib
 import uuid
 from importlib import resources
 
@@ -21,7 +22,7 @@ from parbaked import ParbakedConfig
 from parbaked.app import Parbaked
 from parbaked.auth.models import ApiKey, User, UserStatus
 from parbaked.cli.deploy_gen import _read_template
-from parbaked.eject import _PARBAKED_OWNED_TABLES, eject
+from parbaked.eject import _PARBAKED_OWNED_TABLES, _serialize_cell, eject
 from parbaked.email import ConsoleEmail
 from parbaked.exceptions import EjectError
 
@@ -259,3 +260,118 @@ def test_directory_in_place_of_a_deploy_file_raises_eject_error(tmp_path, name, 
 
     with pytest.raises(EjectError, match=name):
         eject(tmp_path / "out", config=config, force=True, standalone=standalone)
+
+
+def test_json_floats_keep_full_precision_through_csv_restore(tmp_path):
+    class Reading(SQLModel, table=True):
+        id: int | None = Field(default=None, primary_key=True)
+        value: float | dict | None = Field(default=None, sa_column=Column(JSON))
+
+    config = _boot(tmp_path)
+    # SQLite 3.40 misreads the last float's text form by one bit.
+    misread = -7.62359468160887e-302
+    values = [0.30000000000000004, 1.7976931348623157e308, -2.5e-300, {"n": 0.1 + 0.2}, misread]
+    with Session(create_engine(config.database_url)) as session:
+        session.add_all(Reading(id=i, value=value) for i, value in enumerate(values))
+        session.commit()
+    query = "SELECT value FROM reading ORDER BY id"
+    source_db = sqlite3.connect(tmp_path / "parbaked.db")
+    try:
+        stored = [value for (value,) in source_db.execute(query)]
+    finally:
+        source_db.close()
+    out = eject(tmp_path / "out", config=config)
+
+    with (out / "data" / "reading.csv").open(newline="") as source:
+        exported = [json.loads(row["value"]) for row in csv.DictReader(source)]
+    assert exported == [json.loads(v) if isinstance(v, str) else v for v in stored]
+    connection = _restore(out, tmp_path)
+    try:
+        assert [value for (value,) in connection.execute(query)] == stored
+    finally:
+        connection.close()
+
+
+def test_negative_enum_labels_survive_csv_restore(tmp_path):
+    class Level(enum.IntEnum):
+        LOW = -1
+        HIGH = 1
+
+    class Gauge(SQLModel, table=True):
+        id: int | None = Field(default=None, primary_key=True)
+        level: Level = Field(
+            sa_column=Column(
+                SAEnum(
+                    Level,
+                    values_callable=lambda cls: [str(member.value) for member in cls],
+                    create_constraint=True,
+                )
+            )
+        )
+
+    config = _boot(tmp_path)
+    with Session(create_engine(config.database_url)) as session:
+        session.add(Gauge(id=1, level=Level.LOW))
+        session.commit()
+    connection = _restore(eject(tmp_path / "out", config=config), tmp_path)
+    try:
+        assert connection.execute("SELECT level FROM gauge").fetchall() == [("-1",)]
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("value", ["-1", "-3.14", "-.5e-3"])
+def test_negative_numbers_are_not_formula_escaped(value):
+    assert _serialize_cell(value) == value
+
+
+@pytest.mark.parametrize("value", ["-cmd", "-1+1", "+123", "-1\n=2", "=1", "@x", "-"])
+def test_formulas_stay_escaped(value):
+    assert _serialize_cell(value) == "'" + value
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "database_url = 'sqlite:////srv/app/parbaked.db'",
+        'database_url="sqlite:///C:/app/parbaked.db"',
+        '"database_url" = "sqlite+pysqlite:////srv/app.db" # prod',
+        'database_url = "sqlite:///file:/srv/app.db?uri=true"',
+        'database_url = "sqlite:///../parbaked.db"',
+        'database_url = "postgresql://user:secret@db/app"',
+        'database_url = """\\\nsqlite:////srv/app.db"""',
+    ],
+)
+def test_export_drops_a_database_url_that_leaves_the_export(tmp_path, line):
+    config = _boot(tmp_path)
+    _project(tmp_path)
+    (tmp_path / "parbaked.toml").write_text(f'app_name = "Recipe Box"\n{line}\n')
+    warnings: list[str] = []
+    out = eject(tmp_path / "out", config=config, warnings_out=warnings)
+
+    exported = (out / "parbaked.toml").read_text()
+    assert tomllib.loads(exported) == {"app_name": "Recipe Box"}
+    assert "srv" not in exported and "secret" not in exported
+    assert any("database_url" in warning for warning in warnings)
+
+
+def test_export_keeps_a_relative_database_url(tmp_path):
+    config = _boot(tmp_path)
+    _project(tmp_path)
+    toml = 'database_url = "sqlite:///./data.db"\n'
+    (tmp_path / "parbaked.toml").write_text(toml)
+    out = eject(tmp_path / "out", config=config)
+
+    assert (out / "parbaked.toml").read_text() == toml
+
+
+def test_re_eject_keeps_a_lock_created_in_the_export(tmp_path):
+    _project(tmp_path, lock=False)
+    config = _boot(tmp_path)
+    out = eject(tmp_path / "out", config=config)
+    (out / "uv.lock").write_text("local\n")
+
+    for _ in range(2):
+        eject(out, config=config, force=True)
+        assert (out / "uv.lock").read_text() == "local\n"
+        assert "RUN uv sync --frozen" in (out / "Dockerfile").read_text()

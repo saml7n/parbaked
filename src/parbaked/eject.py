@@ -18,10 +18,12 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import tomllib
 from contextlib import closing
 from datetime import UTC, datetime
 from decimal import Decimal
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from urllib.parse import unquote
 from uuid import UUID
 
 from pydantic import ValidationError as _PydValidationError
@@ -33,7 +35,9 @@ from sqlalchemy import (
     Text,
     TypeDecorator,
     Uuid,
+    case,
     cast,
+    func,
     inspect,
     text,
     type_coerce,
@@ -43,6 +47,8 @@ from sqlalchemy import column as sa_column
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.dialects.postgresql import CreateEnumType
 from sqlalchemy.dialects.sqlite.base import SQLiteDDLCompiler
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 from sqlalchemy.exc import InvalidRequestError as _InvalidRequestError
 from sqlalchemy.schema import CreateIndex, CreateTable
 from sqlalchemy.types import NullType, _Binary
@@ -50,7 +56,7 @@ from sqlmodel import Session, SQLModel, create_engine, select
 
 from parbaked import __version__
 from parbaked._eject_restore_sqlite import SQLITE_PAYLOAD, SQLITE_PAYLOAD_ID, _identifier
-from parbaked._eject_standalone import standalone_project, write_standalone
+from parbaked._eject_standalone import _toml_document, standalone_project, write_standalone
 from parbaked.auth.models import (
     AdminRevocation,
     AdminSigninNonce,
@@ -619,6 +625,7 @@ def _render_schema_sql(consumer_tables: list | None = None) -> str:
 # OWASP's recommended mitigation; the apostrophe is consumed by the
 # spreadsheet app and renders as text-only.
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_NEGATIVE_NUMBER = re.compile(r"-([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?")
 
 
 def _safe_csv_cell(value: str) -> str:
@@ -635,9 +642,10 @@ def _safe_csv_cell(value: str) -> str:
     user-controlled ``name`` field — for defence in depth. Other
     fields (``email`` validated against RFC, role/status enums,
     timestamps) shouldn't have formula prefixes in practice, but
-    a per-cell call costs nothing.
+    a per-cell call costs nothing. Negative numeric literals such as
+    ``-1`` are not formulas and stay verbatim, so they restore unchanged.
     """
-    if value and value[0] in _CSV_FORMULA_PREFIXES:
+    if value and value[0] in _CSV_FORMULA_PREFIXES and not _NEGATIVE_NUMBER.fullmatch(value):
         return "'" + value
     return value
 
@@ -777,7 +785,15 @@ def _export_columns(table, dialect) -> list:
     selected = []
     for column in table.columns:
         col_type = _storage_type(column, dialect)
-        if isinstance(col_type, (JSON, SAEnum)):
+        if isinstance(col_type, JSON) and dialect.name == "sqlite":
+            # ``JSON`` has numeric affinity, and casting a REAL to TEXT rounds it.
+            selected.append(
+                case(
+                    (func.typeof(column) == "real", type_coerce(column, NullType)),
+                    else_=cast(column, Text),
+                ).label(column.name)
+            )
+        elif isinstance(col_type, (JSON, SAEnum)):
             selected.append(cast(column, Text).label(column.name))
         elif isinstance(col_type, _Binary):
             selected.append(type_coerce(column, NullType).label(column.name))
@@ -859,7 +875,11 @@ def _dump_consumer_table_csv(engine, table, csv_path: Path):
     json_positions = {i for i, col_type in enumerate(storage_types) if isinstance(col_type, JSON)}
     cells = (
         [
-            _JsonText(value) if i in json_positions and isinstance(value, str) else value
+            _JsonText(json.dumps(value))
+            if i in json_positions and isinstance(value, float)
+            else _JsonText(value)
+            if i in json_positions and isinstance(value, str)
+            else value
             for i, value in enumerate(row)
         ]
         for row in rows
@@ -1055,6 +1075,65 @@ def _is_excluded_consumer_path(name: str) -> bool:
     return any(fnmatch.fnmatch(name, pat) for pat in _CONSUMER_CODE_EXCLUDE_GLOBS)
 
 
+def _is_export_local_database(url: object) -> bool:
+    """Whether ``url`` is a SQLite database that stays inside the export."""
+    if not isinstance(url, str):
+        return False
+    try:
+        parsed = make_url(url)
+    except (ArgumentError, ValueError):
+        return False
+    if parsed.get_backend_name() != "sqlite":
+        return False
+    database = parsed.database or ""
+    if database.startswith("file:"):
+        database = unquote(database.removeprefix("file:"))
+    # ``PureWindowsPath`` sees POSIX roots, drive letters and both separators.
+    path = PureWindowsPath(database)
+    return not (path.drive or path.root) and ".." not in path.parts
+
+
+def _detach_source_database(toml_path: Path, *, warnings_out: list[str] | None = None) -> bool:
+    """Drop a ``database_url`` that would point the export at the source database.
+
+    Returns False if the file could not be checked and was removed.
+    """
+
+    def _warn(msg: str) -> None:
+        logger.warning(msg)
+        if warnings_out is not None:
+            warnings_out.append(msg)
+
+    try:
+        source = toml_path.read_text(encoding="utf-8")
+        data = tomllib.loads(source)
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        toml_path.unlink()
+        _warn("parbaked.toml was not exported: it could not be parsed.")
+        return False
+    if "database_url" not in data or _is_export_local_database(data.pop("database_url")):
+        return True
+    rewritten = re.sub(
+        r"""(?m)^[ \t]*(["']?)database_url\1[ \t]*=.*$""",
+        "# database_url was removed by parbaked eject.",
+        source,
+        count=1,
+    )
+    try:
+        removed_cleanly = tomllib.loads(rewritten) == data
+    except tomllib.TOMLDecodeError:
+        removed_cleanly = False
+    toml_path.write_text(
+        rewritten if removed_cleanly else _toml_document(data) + "\n", encoding="utf-8"
+    )
+    _warn(
+        "Removed database_url from the exported parbaked.toml: it pointed outside "
+        "the export. The ejected app uses its own default database unless you set "
+        "PARBAKED_DATABASE_URL (DATABASE_URL with --standalone)."
+    )
+    return True
+
+
 def _copy_consumer_code(
     project_root: Path,
     output_dir: Path,
@@ -1134,6 +1213,10 @@ def _copy_consumer_code(
             continue
         dest = output_dir / filename
         shutil.copy2(src, dest)
+        if filename == "parbaked.toml" and not _detach_source_database(
+            dest, warnings_out=warnings_out
+        ):
+            continue
         copied.append(filename)
 
     for dirname in _CONSUMER_CODE_DIRS:
@@ -1185,16 +1268,21 @@ def _prepare_runtime_image(
             raise EjectError(f"Refusing to overwrite symlink {output_dir / name}")
     try:
         lock = project_root / "uv.lock"
-        has_lock = not standalone and lock.is_file() and not lock.is_symlink()
-        if has_lock:
-            # ``copy2`` would silently copy *into* a directory.
-            if (output_dir / "uv.lock").is_dir():
-                raise EjectError(f"Refusing to overwrite directory {output_dir / 'uv.lock'}")
-            shutil.copy2(lock, output_dir / "uv.lock")
+        exported_lock = output_dir / "uv.lock"
+        # ``copy2`` would silently copy *into* a directory.
+        if exported_lock.is_dir():
+            raise EjectError(f"Refusing to overwrite directory {exported_lock}")
+        manifest = output_dir / "MANIFEST.md"
+        if not standalone and lock.is_file() and not lock.is_symlink():
+            shutil.copy2(lock, exported_lock)
             copied.append("uv.lock")
             copied.sort()
-        else:
-            (output_dir / "uv.lock").unlink(missing_ok=True)
+        # Only a lock an earlier eject copied is stale; keep one made in the export.
+        elif manifest.is_file() and "- ``uv.lock``" in manifest.read_text(errors="ignore").split(
+            "\n"
+        ):
+            exported_lock.unlink(missing_ok=True)
+        has_lock = exported_lock.is_file()
         if standalone:
             return
         if not has_lock and (project_root / "pyproject.toml").is_file():
@@ -1595,6 +1683,7 @@ following are **never** copied (security): ``.env`` / ``.env.*`` /
 ``.parbaked/`` / ``.venv/`` / ``.git/`` / ``__pycache__/`` /
 ``*.db`` / ``*.sqlite*``. Audit before redistributing if you
 added secrets to ``parbaked.toml``, ``pyproject.toml`` or a route module.
+A ``database_url`` pointing outside the export is removed from ``parbaked.toml``.
 
 {consumer_code_rows}"""
     else:

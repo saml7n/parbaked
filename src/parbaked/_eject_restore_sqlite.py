@@ -6,7 +6,7 @@ import os
 import re
 import sqlite3
 from collections.abc import Iterable, Iterator
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 from typing import NamedTuple
 from uuid import UUID
@@ -278,6 +278,17 @@ def _decode_blobs(table: str, header: list[str], values: list) -> list:
     ]
 
 
+def _decode_json_floats(json_columns: set[str], header: list[str], values: list) -> list:
+    """Parse floats here: some SQLite versions round them when reading text."""
+    decoded = []
+    for name, value in zip(header, values, strict=True):
+        if name in json_columns and value is not None and any(c in value for c in ".eE"):
+            with suppress(ValueError):
+                value = float(value)
+        decoded.append(value)
+    return decoded
+
+
 def _restore_table(
     connection: sqlite3.Connection,
     archive: Path,
@@ -305,13 +316,24 @@ def _restore_table(
             folded_table = _sqlite_name(table)
             columns = ", ".join(map(_identifier, header))
             placeholders = ", ".join("?" for _ in header)
+            json_columns = {
+                _sqlite_name(column)
+                for (column,) in connection.execute(
+                    "SELECT name FROM pragma_table_info(?, 'main') WHERE upper(type) = 'JSON'",
+                    (table,),
+                )
+            }
             connection.executemany(
                 f"INSERT INTO main.{name} ({columns}) VALUES ({placeholders})",
                 (
-                    _decode_blobs(
-                        folded_table,
+                    _decode_json_floats(
+                        json_columns,
                         folded_header,
-                        csv_uuid_columns.decode(folded_table, folded_header, index, row),
+                        _decode_blobs(
+                            folded_table,
+                            folded_header,
+                            csv_uuid_columns.decode(folded_table, folded_header, index, row),
+                        ),
                     )
                     for index, row in enumerate(rows)
                 ),
