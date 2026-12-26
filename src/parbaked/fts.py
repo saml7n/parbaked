@@ -182,9 +182,11 @@ class FTSIndex(Generic[T]):
                     raise FTSError("FTS5 is not available in this SQLite connection")
                 # sqlite3 legacy transaction mode does not begin on DDL or SAVEPOINT.
                 driver = conn.connection.driver_connection
-                autocommit_session = (
-                    isinstance(bind, Session) and getattr(driver, "autocommit", False) is True
+                autocommit = getattr(driver, "autocommit", False) is True or (
+                    not hasattr(driver, "autocommit")
+                    and getattr(driver, "isolation_level", "") is None
                 )
+                autocommit_session = isinstance(bind, Session) and autocommit
                 needs_begin = not driver.in_transaction and not autocommit_session
                 if needs_begin:
                     conn.exec_driver_sql("BEGIN")
@@ -299,10 +301,17 @@ class FTSIndex(Generic[T]):
                 trigger = self._schema_entry(conn, "TRIGGER", f"{self.table_name}_{event.lower()}")
                 if trigger is None:
                     continue
+                if (
+                    existing is None
+                    and trigger.tbl_name.lower() != self.model.__table__.name.lower()
+                ):
+                    continue
                 name = _identifier(trigger.name)
                 source = trigger.tbl_name.replace('"', '""')
+                columns = '"rowid"' if event == "INSERT" else f'{target}, "rowid"'
                 prefix = (
                     f'CREATE TRIGGER {name} AFTER {event} ON "{source}" BEGIN INSERT INTO {target} '
+                    f"({columns},"
                 )
                 if trigger.sql.lower().startswith(prefix.lower()):
                     conn.exec_driver_sql(f"DROP TRIGGER main.{name}")

@@ -336,6 +336,39 @@ def test_drop_preserves_unrelated_trigger_with_reserved_trigger_name(notes_db, i
         assert conn.exec_driver_sql("SELECT count(*) FROM update_log").scalar_one() == 1
 
 
+def test_drop_preserves_trigger_that_writes_to_index_without_rowid(notes_db, index):
+    index.ensure(notes_db)
+    with notes_db.begin() as conn:
+        conn.exec_driver_sql("DROP TRIGGER fts_test_note_fts_insert")
+        conn.exec_driver_sql(
+            'CREATE TRIGGER "fts_test_note_fts_insert" AFTER INSERT ON "fts_test_note" '
+            'BEGIN INSERT INTO "fts_test_note_fts" ("title") VALUES (new."title"); END'
+        )
+    index.drop(notes_db)
+    with notes_db.connect() as conn:
+        assert conn.exec_driver_sql(
+            "SELECT name FROM sqlite_schema WHERE name GLOB 'fts_test_note_fts*'"
+        ).scalars().all() == ["fts_test_note_fts_insert"]
+
+
+def test_drop_without_index_only_cleans_up_triggers_on_source_table(notes_db, index):
+    index.ensure(notes_db)
+    with notes_db.begin() as conn:
+        conn.exec_driver_sql("DROP TABLE fts_test_note_fts")
+        conn.exec_driver_sql("DROP TRIGGER fts_test_note_fts_insert")
+        conn.exec_driver_sql("CREATE TABLE unrelated_notes (id INTEGER, title TEXT)")
+        conn.exec_driver_sql(
+            'CREATE TRIGGER "fts_test_note_fts_insert" AFTER INSERT ON "unrelated_notes" '
+            'BEGIN INSERT INTO "fts_test_note_fts" ("rowid", "title") '
+            'VALUES (new."id", new."title"); END'
+        )
+    index.drop(notes_db)
+    with notes_db.connect() as conn:
+        assert conn.exec_driver_sql(
+            "SELECT name, tbl_name FROM sqlite_schema WHERE name GLOB 'fts_test_note_fts*'"
+        ).all() == [("fts_test_note_fts_insert", "unrelated_notes")]
+
+
 @pytest.mark.skipif(not hasattr(sqlite3.Connection, "autocommit"), reason="requires Python 3.12")
 def test_engine_lifecycle_ends_explicit_transactions_in_autocommit(tmp_path, note_model, index):
     path = tmp_path / "notes.db"
@@ -382,6 +415,24 @@ def test_session_autocommit_leaves_index_visible_and_releases_lock(
             getattr(session, finish)()
             with reader:
                 reader.execute("INSERT INTO fts_test_note (title) VALUES ('visible')")
+            assert reader.execute(
+                "SELECT rowid FROM fts_test_note_fts WHERE fts_test_note_fts MATCH 'visible'"
+            ).fetchall() == [(1,)]
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.skipif(hasattr(sqlite3.Connection, "autocommit"), reason="requires legacy sqlite3")
+def test_session_legacy_autocommit_publishes_fts_changes(tmp_path, note_model, index):
+    path = tmp_path / "notes.db"
+    engine = create_engine(f"sqlite:///{path}", isolation_level="AUTOCOMMIT")
+    try:
+        note_model.__table__.create(engine)
+        with Session(engine) as session, closing(sqlite3.connect(path, timeout=0.1)) as reader:
+            index.ensure(session)
+            with reader:
+                reader.execute("INSERT INTO fts_test_note (title) VALUES ('visible')")
+            session.rollback()
             assert reader.execute(
                 "SELECT rowid FROM fts_test_note_fts WHERE fts_test_note_fts MATCH 'visible'"
             ).fetchall() == [(1,)]
