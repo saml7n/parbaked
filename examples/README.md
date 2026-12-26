@@ -1,5 +1,17 @@
 # parbaked examples
 
+## Deployable hobby apps
+
+| App | Try it |
+|---|---|
+| [Bookmark Board](bookmark_board/README.md) | Approved members share links and manage their own bookmarks. |
+| [Club RSVP](club_rsvp/README.md) | Admins create events, and approved members RSVP and see the totals. |
+
+Each app has a browser UI, the built-in approval dashboard at `/auth/admin`,
+and its own Fly.io configuration and deploy instructions.
+
+## Framework references
+
 **The canonical starting point is `parbaked new <name>`** — that scaffolds the
 recommended layout (`parbaked.toml`, `routes/`, `models.py`, `pyproject.toml`)
 and runs under `parbaked dev` with zero further wiring.

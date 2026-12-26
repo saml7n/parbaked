@@ -488,51 +488,27 @@ def test_doc_lists_users_table_columns_we_actually_ship() -> None:
 # ----------------------- eject scope clarification (#812 + #972) -----------
 
 
-def test_readme_documents_v15_eject_runtime_lift_scope_split() -> None:
-    """README.md must spell out the v1.4.x-vs-v1.5.0 scope split for the
-    escape-hatch promise so readers don't infer runtime independence
-    that isn't there yet (#812 PM ruling 2026-06-02).
-
-    Today's archive is portable for data + consumer code + deploy
-    files; the standalone-runtime lift (generated ``main.py`` +
-    de-parbaked ``pyproject.toml``) is tracked in #972 for v1.5.0.
-    Without this pin the README could regress to the pre-clarification
-    "no lobster trap" framing that overstated runtime portability.
-    """
+def test_readme_distinguishes_default_and_standalone_eject() -> None:
+    """README.md explains how to run the standalone export and when it is needed."""
     body = (REPO_ROOT / "README.md").read_text()
-    # The v1.5 / #972 runtime-lift roadmap reference must be present.
-    assert "#972" in body, "README.md must reference #972 for the v1.5 runtime lift"
-    assert "v1.5" in body
-    # The honest framing of what's NOT yet portable must name the
-    # parbaked-runtime CMD that the export still boots from.
-    assert "uvicorn parbaked.runtime:create_app" in body, (
-        "README.md must surface the current `uvicorn parbaked.runtime:create_app` "
-        "CMD so readers know runtime portability is a v1.5.0 milestone (#812 + #972)"
-    )
+    off_boarding = body.split("## Off-boarding contract", 1)[1].split("\n## ", 1)[0]
+    assert "`parbaked eject --standalone`" in off_boarding
+    assert "`standalone=True`" in off_boarding
+    assert "`pip install -r requirements.txt`" in off_boarding
+    assert "`uvicorn main:app`" in off_boarding
+    assert "still runs the parbaked runtime" in off_boarding
 
 
-def test_agents_md_documents_v15_eject_runtime_lift_scope_split() -> None:
-    """AGENTS.md off-boarding section must carry the v1.4.x-vs-v1.5.0
-    scope split (#812 PM ruling 2026-06-02).
-
-    Pin both the heading and the load-bearing #972 + version markers
-    so a future docs refactor can't quietly collapse this back into
-    the pre-clarification framing.
-    """
+def test_agents_md_distinguishes_default_and_standalone_eject() -> None:
+    """AGENTS.md documents what both exports contain and how each one boots."""
     body = (REPO_ROOT / "AGENTS.md").read_text()
-    assert 'What "no lobster trap" means in v1.4.x' in body, (
-        "AGENTS.md off-boarding section must carry the scope-split heading (#812)"
-    )
-    assert "#972" in body, "AGENTS.md must reference #972 for the v1.5 runtime lift"
-    assert "v1.5.0" in body
-    # The current Dockerfile CMD that still imports parbaked must be
-    # named so the runtime-coupling-today claim is verifiable.
-    assert "uvicorn parbaked.runtime:create_app" in body
-    # The portable-today list must enumerate the three half-promises
-    # (data / consumer code / deploy files) so a future trim can't drop
-    # one silently.
-    assert "Portable today" in body
-    # The consumer-code copy is the load-bearing fact (post-prior #812
-    # fix); pin the symbol names so the AGENTS.md sub-list can't drift.
+    off_boarding = body.split("## Off-boarding: `parbaked eject`", 1)[1].split("\n## ", 1)[0]
+    assert "`uvicorn parbaked.runtime:create_app --factory`" in off_boarding
+    assert "`parbaked eject --standalone`" in off_boarding
+    assert "`standalone=True`" in off_boarding
+    assert "`uvicorn main:app`" in off_boarding
+    for label in ("Data", "Consumer code", "Deploy files"):
+        assert f"**{label}.**" in off_boarding
+    # Preserve the default export's consumer-code copy contract (#812).
     for symbol in ("hooks.py", "models.py", "routes/", "web/", "pyproject.toml"):
-        assert symbol in body
+        assert symbol in off_boarding

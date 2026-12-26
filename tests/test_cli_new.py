@@ -30,11 +30,11 @@ def test_new_creates_kernel_layout(tmp_path: Path) -> None:
         ".env.example",
         "README.md",
         "models.py",
-        "hooks.py",              # #288 — auto-discovered lifecycle hooks
+        "hooks.py",  # #288 — auto-discovered lifecycle hooks
         "parbaked.toml",
         "pyproject.toml",
-        "routes/_example.py",   # leading _ → discovery skips it; rename to mount
-        "web/index.html",        # v1.3 placeholder
+        "routes/_example.py",  # leading _ → discovery skips it; rename to mount
+        "web/index.html",  # v1.3 placeholder
     ):
         assert (proj / name).exists(), f"missing {name}"
 
@@ -53,9 +53,7 @@ def test_new_does_not_ship_deprecated_files(tmp_path: Path) -> None:
         ".dockerignore",
         "templates",
     ):
-        assert not (proj / unwanted).exists(), (
-            f"v1.0 starter shouldn't ship {unwanted}"
-        )
+        assert not (proj / unwanted).exists(), f"v1.0 starter shouldn't ship {unwanted}"
     # .tpl source files must not survive in the output.
     for tpl in ("gitignore.tpl", "pyproject.toml.tpl", "parbaked.toml.tpl"):
         assert not (proj / tpl).exists(), f"{tpl} should have been renamed"
@@ -111,9 +109,7 @@ def test_new_parbaked_toml_is_slim(tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
     body = (tmp_path / "myapp" / "parbaked.toml").read_text()
     # Under 20 lines — small enough to fit in a single screenful.
-    assert body.count("\n") < 20, (
-        f"parbaked.toml should be terse; got {body.count(chr(10))} lines"
-    )
+    assert body.count("\n") < 20, f"parbaked.toml should be terse; got {body.count(chr(10))} lines"
     # Required key is present + substituted.
     assert 'app_name = "myapp"' in body
     # [frontend] block carries through.
@@ -167,8 +163,7 @@ def test_new_models_py_is_empty_with_guidance(tmp_path: Path) -> None:
 
     tree = ast.parse(body)
     code_nodes = [
-        n for n in tree.body
-        if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant))
+        n for n in tree.body if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant))
     ]
     assert code_nodes == [], "models.py should be docstring-only at parse time"
     # Top-level docstring is the short pointer, not a multi-paragraph essay.
@@ -196,12 +191,8 @@ def test_new_models_py_is_empty_with_guidance(tmp_path: Path) -> None:
     # The pointer must sit *above* the user_id line, not below it —
     # readers scan top-down and the FK is the trigger for the question.
     body_lines = body.splitlines()
-    pattern_idx = next(
-        i for i, line in enumerate(body_lines) if "Related-to-users pattern" in line
-    )
-    user_id_idx = next(
-        i for i, line in enumerate(body_lines) if "user_id: UUID" in line
-    )
+    pattern_idx = next(i for i, line in enumerate(body_lines) if "Related-to-users pattern" in line)
+    user_id_idx = next(i for i, line in enumerate(body_lines) if "user_id: UUID" in line)
     assert pattern_idx < user_id_idx, (
         "Pattern comment must sit above the user_id FK line, not below it"
     )
@@ -214,7 +205,7 @@ def test_new_pyproject_pins_parbaked_to_cli_version(tmp_path: Path) -> None:
     on ``cannot import name 'get_session'``).
 
     #980: the pin is the last *PyPI-published* version (``_SCAFFOLD_PARBAKED_PIN``,
-    a5), NOT the live ``__version__`` (a6/a7/… under the tag-only flow, which
+    1.5.0), NOT the live ``__version__`` (which may be tag-only and which
     ``uv``/``parbaked dev`` can't resolve from PyPI). This is the CLI-surface
     sibling of ``test_operations_scaffold``'s decoupling check.
     """
@@ -270,9 +261,7 @@ def test_new_substitutes_app_name(tmp_path: Path) -> None:
     assert 'app_name = "coolapp"' in parbaked_toml
     # No leftover markers anywhere
     for name in ("parbaked.toml", "README.md", "pyproject.toml", ".env.example"):
-        assert "{{APP_NAME}}" not in (proj / name).read_text(), (
-            f"unresolved placeholder in {name}"
-        )
+        assert "{{APP_NAME}}" not in (proj / name).read_text(), f"unresolved placeholder in {name}"
 
 
 def test_new_gitignore_excludes_build_dir_and_secrets(tmp_path: Path) -> None:
@@ -369,9 +358,7 @@ def test_new_force_preserves_user_added_files(tmp_path: Path) -> None:
     target.mkdir()
     # Scaffold-owned files (will be overwritten back to template defaults).
     (target / "parbaked.toml").write_text('app_name = "halfbaked-old"\n')
-    (target / "models.py").write_text(
-        "# my custom edits\nclass MyCustomModel: pass\n"
-    )
+    (target / "models.py").write_text("# my custom edits\nclass MyCustomModel: pass\n")
     # User-added files (NOT in the manifest — must survive).
     (target / "my-notes.md").write_text("- design idea: thing\n- design idea: other thing\n")
     (target / "notes").mkdir()
@@ -397,9 +384,7 @@ def test_new_force_preserves_user_added_files(tmp_path: Path) -> None:
         "- design idea: thing\n- design idea: other thing\n"
     )
     assert (target / "notes" / "scratch.txt").exists()
-    assert (target / "notes" / "scratch.txt").read_text() == (
-        "scratch work, must survive\n"
-    )
+    assert (target / "notes" / "scratch.txt").read_text() == ("scratch work, must survive\n")
 
     # INFO line lists the scaffold-owned files about to be overwritten
     # (the operator's ctrl-c chance). Output names a handful of the
@@ -429,9 +414,7 @@ def test_new_force_never_calls_rmtree(tmp_path: Path) -> None:
     def _rmtree_sentinel(*args, **kwargs):  # noqa: ARG001
         import pytest as _pytest
 
-        _pytest.fail(
-            f"shutil.rmtree called in --force code path: args={args!r}"
-        )
+        _pytest.fail(f"shutil.rmtree called in --force code path: args={args!r}")
 
     with patch.object(cli_main.shutil, "rmtree", side_effect=_rmtree_sentinel):
         result = runner.invoke(
@@ -458,9 +441,7 @@ def test_new_force_on_empty_dir_skips_rmtree(tmp_path: Path) -> None:
             ["new", "myapp", "--parent", str(tmp_path), "--no-install", "--force"],
         )
     assert result.exit_code == 0, result.output
-    assert mock_rmtree.call_count == 0, (
-        "shutil.rmtree must not run when target is empty"
-    )
+    assert mock_rmtree.call_count == 0, "shutil.rmtree must not run when target is empty"
     assert (target / "parbaked.toml").exists()
 
 
@@ -477,9 +458,7 @@ def test_new_force_on_nonexistent_dir_skips_rmtree(tmp_path: Path) -> None:
             ["new", "myapp", "--parent", str(tmp_path), "--no-install", "--force"],
         )
     assert result.exit_code == 0, result.output
-    assert mock_rmtree.call_count == 0, (
-        "shutil.rmtree must not run when target doesn't exist"
-    )
+    assert mock_rmtree.call_count == 0, "shutil.rmtree must not run when target doesn't exist"
     assert (target / "parbaked.toml").exists()
 
 
@@ -592,9 +571,7 @@ def test_leading_hyphen_after_double_dash_separator_is_allowed(
 
     from parbaked.cli import main as cli_main
 
-    monkeypatch.setattr(
-        _sys, "argv", ["parbaked", "new", "--", "-leading-hyphen"]
-    )
+    monkeypatch.setattr(_sys, "argv", ["parbaked", "new", "--", "-leading-hyphen"])
     cli_main._argv_hint_leading_hyphen_name()  # no exception expected
 
 
@@ -682,9 +659,7 @@ def test_new_rejects_control_chars_in_name(tmp_path: Path) -> None:
             ["new", bad, "--parent", str(tmp_path), "--no-install"],
         )
         assert result.exit_code != 0, f"{bad!r}: {result.output}"
-        assert "control" in result.output or "NUL" in result.output, (
-            f"{bad!r}: {result.output}"
-        )
+        assert "control" in result.output or "NUL" in result.output, f"{bad!r}: {result.output}"
 
 
 def test_new_rejects_control_chars_in_parent(tmp_path: Path) -> None:
@@ -774,9 +749,7 @@ def test_argv_check_new_path_args_rejects_nul_in_name(monkeypatch) -> None:
 
     from parbaked.cli import main as cli_main
 
-    monkeypatch.setattr(
-        _sys, "argv", ["parbaked", "new", "bad\x00inj", "--parent", "/tmp"]
-    )
+    monkeypatch.setattr(_sys, "argv", ["parbaked", "new", "bad\x00inj", "--parent", "/tmp"])
     try:
         cli_main._argv_check_new_path_args()
     except SystemExit as exc:
@@ -793,9 +766,7 @@ def test_argv_check_new_path_args_rejects_nul_in_parent(monkeypatch) -> None:
 
     from parbaked.cli import main as cli_main
 
-    monkeypatch.setattr(
-        _sys, "argv", ["parbaked", "new", "ok", "--parent", "/tmp\x00bad"]
-    )
+    monkeypatch.setattr(_sys, "argv", ["parbaked", "new", "ok", "--parent", "/tmp\x00bad"])
     try:
         cli_main._argv_check_new_path_args()
     except SystemExit as exc:

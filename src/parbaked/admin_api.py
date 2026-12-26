@@ -76,6 +76,7 @@ from parbaked.email.base import EmailTransport
 from parbaked.email.templates import Templates
 from parbaked.hooks import Hooks
 from parbaked.logging import log_event
+from parbaked.maintenance import MaintenanceOptions, MaintenanceState
 from parbaked.operations.api_keys import (
     ApiKeyLimitExceededError,
     ApiKeyNotFoundError,
@@ -421,6 +422,28 @@ def build_admin_api_router(
         if suppress:
             return _NullTransport()  # type: ignore[return-value]
         return email_transport
+
+    @router.get("/maintenance", dependencies=[Depends(require_admin)])
+    def get_maintenance(request: Request) -> MaintenanceState:
+        """Return the current maintenance mode."""
+        return request.app.state.maintenance.read()
+
+    @router.post("/maintenance", dependencies=[Depends(require_admin)])
+    def set_maintenance(request: Request, options: MaintenanceOptions) -> MaintenanceState:
+        """Update the maintenance mode without restarting the server."""
+        try:
+            state = request.app.state.maintenance.update(options)
+        except OSError as exc:
+            raise HTTPException(
+                status_code=500, detail="Could not update maintenance mode."
+            ) from exc
+        log_event(
+            "admin.maintenance.update",
+            redact_pii=config.log_redact_pii,
+            ip=client_ip(request, config),
+            extra={"mode": state.mode, "via": "api"},
+        )
+        return state
 
     @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT, response_class=Response)
     @_limit(config.ratelimit_admin_login)

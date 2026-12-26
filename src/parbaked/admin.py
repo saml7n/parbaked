@@ -52,6 +52,7 @@ from parbaked.email.base import EmailTransport
 from parbaked.email.templates import Templates
 from parbaked.hooks import Hooks
 from parbaked.logging import log_event
+from parbaked.maintenance import MaintenanceMode, MaintenanceOptions
 from parbaked.operations.admin import admin_signin_request
 from parbaked.operations.users import ApproveOutcome, approve_user, is_erased_user, reject_user
 
@@ -240,6 +241,15 @@ _DASHBOARD_HTML = """\
     <a class="active" href="{users_href}">Users</a>
     <a href="{jobs_href}">Jobs</a>
   </nav>
+
+  <form method="post" action="{maintenance_action}">
+    <input type="hidden" name="_csrf" value="{csrf}">
+    <label for="maintenance-mode">Maintenance mode: <strong>{maintenance_mode}</strong></label>
+    <select id="maintenance-mode" name="mode">
+      {maintenance_options}
+    </select>
+    <button type="submit">Update</button>
+  </form>
 
   <h2>Pending</h2>
   {pending_table}
@@ -998,8 +1008,9 @@ def build_admin_router(
         return response
 
     @router.get("", response_class=HTMLResponse, dependencies=[Depends(_require_admin)])
-    def dashboard(session: Session = Depends(get_session)) -> HTMLResponse:
+    def dashboard(request: Request, session: Session = Depends(get_session)) -> HTMLResponse:
         csrf = _mint_csrf()
+        maintenance = request.app.state.maintenance.read()
         all_users = list(session.exec(select(User).order_by(User.created_at.desc())).all())
         # Unverified signups are deliberately hidden — they haven't proven they
         # own the email yet, so they're filed under "noise" until then.
@@ -1067,6 +1078,17 @@ def build_admin_router(
                 rejected_table=rejected_table,
                 logout_action=escape(f"{prefix}/logout", quote=True),
                 csrf=escape(csrf, quote=True),
+                maintenance_action=escape(f"{prefix}/maintenance", quote=True),
+                maintenance_mode=maintenance.mode,
+                maintenance_options="".join(
+                    f'<option value="{mode}"{" selected" if mode == maintenance.mode else ""}>'
+                    f"{label}</option>"
+                    for mode, label in (
+                        (MaintenanceMode.off, "Off"),
+                        (MaintenanceMode.full, "Full maintenance"),
+                        (MaintenanceMode.signups, "Pause signups"),
+                    )
+                ),
                 # Nav links for the cross-page admin chrome added in
                 # #446 — Users (this page) is rendered active; Jobs
                 # routes to the new dashboard at ``/auth/admin/jobs``.
@@ -1076,6 +1098,40 @@ def build_admin_router(
         )
         _set_csrf_cookie(response, csrf)
         return response
+
+    @router.post("/maintenance", dependencies=[Depends(_require_admin)])
+    def set_maintenance(
+        request: Request,
+        mode: MaintenanceMode = Form(...),
+        csrf_token: str = Form(..., alias="_csrf"),
+    ) -> Response:
+        _check_csrf(request, csrf_token)
+        store = request.app.state.maintenance
+        current = store.read()
+        try:
+            state = store.update(
+                MaintenanceOptions(
+                    enabled=mode != MaintenanceMode.off,
+                    mode=mode,
+                    message=current.message if mode != MaintenanceMode.off else None,
+                    retry_after=current.retry_after if mode != MaintenanceMode.off else None,
+                )
+            )
+        except OSError:
+            return HTMLResponse(
+                "<!doctype html><html lang='en'><title>Maintenance update failed</title>"
+                "<h1>Could not update maintenance mode.</h1>"
+                f'<p><a href="{escape(prefix, quote=True)}">Return to admin dashboard</a></p>'
+                "</html>",
+                status_code=500,
+            )
+        log_event(
+            "admin.maintenance.update",
+            redact_pii=config.log_redact_pii,
+            ip=client_ip(request, config),
+            extra={"mode": state.mode, "via": "dashboard"},
+        )
+        return RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
 
     @router.post("/{user_id}/approve", dependencies=[Depends(_require_admin)])
     def approve(

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Club RSVP</title>
+<style>
+  :root { color-scheme: light dark; font: 1rem/1.5 system-ui, sans-serif; }
+  body { max-width: 42rem; margin: 2rem auto; padding: 0 1rem; }
+  form { display: grid; gap: .75rem; max-width: 28rem; }
+  [hidden] { display: none; }
+  label { display: grid; gap: .2rem; }
+  button, input { font: inherit; padding: .35rem; }
+  button { cursor: pointer; }
+  li { margin: .75rem 0; overflow-wrap: anywhere; }
+  [aria-pressed="true"] { font-weight: bold; outline: 2px solid; }
+  #message { min-height: 1.5em; }
+</style>
+<main>
+  <h1>Club RSVP</h1>
+  <p>See upcoming club events and let the group know if you can make it.</p>
+  <p><a href="/auth/admin">Admin dashboard</a></p>
+  <form id="auth" method="post">
+    <label>Name (new members only) <input name="name" autocomplete="name"></label>
+    <label>Email <input name="email" type="email" autocomplete="email" required></label>
+    <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+    <div><button value="login">Sign in</button> <button value="signup">Request access</button></div>
+  </form>
+  <p id="message" role="status"></p>
+  <section id="member" hidden>
+    <button id="logout">Sign out</button>
+    <h2>Club events</h2>
+    <ul id="items"></ul>
+  </section>
+  <details>
+    <summary>Organize an event (admins only)</summary>
+    <p>First sign in at the <a href="/auth/admin" target="_blank" rel="noopener">admin dashboard</a>.</p>
+    <form id="add" method="post">
+      <label>Event name <input name="title" required maxlength="120"></label>
+      <label>Date <input name="day" type="date" required></label>
+      <button>Create event</button>
+    </form>
+  </details>
+</main>
+<script type="module" src="/app.js"></script>

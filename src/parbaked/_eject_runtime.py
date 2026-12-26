@@ -25,7 +25,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.routing import APIRoute
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, EmailStr, field_validator
+from pydantic import BaseModel, EmailStr, TypeAdapter, ValidationError, field_validator
 from pydantic import Field as InputField
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -54,6 +54,7 @@ _BACKEND_PATHS = (
     "/openapi.json",
 )
 _ERASED_HASH = "!deleted!"
+_EMAIL_VALIDATOR = TypeAdapter(EmailStr)
 _logger = logging.getLogger(__name__)
 _bearer = HTTPBearer(auto_error=False)
 _api_key_header = APIKeyHeader(
@@ -122,6 +123,20 @@ class _Login(BaseModel):
 class _Signup(_Login):
     name: str = InputField(min_length=1, max_length=255)
     password: str = InputField(min_length=8, max_length=72)
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def _require_bare_email(cls, value: object) -> object:
+        if isinstance(value, str) and ("<" in value or ">" in value):
+            try:
+                _EMAIL_VALIDATOR.validate_python(value)
+            except ValidationError:
+                return value
+            raise ValueError(
+                "email must be a bare address - display-name forms "
+                "(Name <addr>) are composed by parbaked, not passed in"
+            )
+        return value
 
     @field_validator("name")
     @classmethod

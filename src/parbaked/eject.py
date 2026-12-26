@@ -1249,6 +1249,7 @@ added secrets to ``pyproject.toml`` or to a route module.
         consumer_code_block = ""
 
     if standalone:
+        dockerfile_description = "installs dependencies and runs ``uvicorn main:app``."
         runtime_block = """\
 ## Standalone runtime
 
@@ -1280,12 +1281,14 @@ it. The runner serves ``web/`` directly; build a custom frontend into
 that directory before packaging it.
 """
     else:
+        dockerfile_description = (
+            "runs ``uvicorn parbaked.runtime:create_app --factory`` using the parbaked runtime."
+        )
         runtime_block = """\
-**Not yet generated in this export — runtime independence (#972, v1.5.0):**
+## Parbaked runtime
 
-This archive does not include a standalone ``main.py``. Its Dockerfile
-still runs ``uvicorn parbaked.runtime:create_app --factory``. Use
-``parbaked eject --standalone`` to generate an independent runtime.
+This archive uses the parbaked runtime. To export a standalone FastAPI
+entrypoint and Dockerfile instead, run ``parbaked eject --standalone``.
 """
 
     portability_code = (
@@ -1331,9 +1334,7 @@ from parbaked **v{__version__}**.
 
 {parbaked_rows}{consumer_block}
 
-- ``Dockerfile`` — the same image parbaked deploy was building. The
-  CMD invokes ``uvicorn parbaked.runtime:create_app --factory``.
-  Drop parbaked from your stack and edit it freely.
+- ``Dockerfile`` — {dockerfile_description}
 - ``fly.toml`` — fly.io deploy config with cost-cap defaults and the
   ``parbaked_data`` volume mount.
 - ``.env.example`` — every ``PARBAKED_*`` knob the deployed app expected.
@@ -1362,13 +1363,7 @@ from parbaked **v{__version__}**.
   audit-events SQL table** to export — the events are in whatever log
   shipper you were running.
 
-## Scope and roadmap (what eject frees today vs v1.5.0)
-
-The escape-hatch promise has two halves. v1.4.x delivers one; v1.5.0
-will deliver the other. Stating both honestly so the operator
-reading this archive isn't surprised mid-migration:
-
-**Portable today (v1.4.x — what's in this archive):**
+## Data, code, and deploy files
 
 - **Data.** Parbaked-owned tables AND your ``models.py`` tables ship
   as CSVs (per-dialect DDL in ``schema.postgres.sql`` /

@@ -1056,6 +1056,23 @@ def test_retry_job_rejects_running_row(engine) -> None:
     assert "running" in out["error"]
 
 
+def test_retry_running_hint_does_not_suggest_cancelling(
+    engine, hermetic_parbaked_env: None
+) -> None:
+    with Session(engine) as session:
+        row = JobRecord(function_ref="m.fn", args_json="{}", status="running")
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        job_id = row.id
+
+    error = pq.retry_job(job_id, engine)["error"]
+    assert "cannot be retried or cancelled" in error
+    assert "cancel it" not in error
+    assert "done or failed" in error
+    assert "pending" in error
+
+
 def test_retry_job_idempotent_on_pending(engine) -> None:
     """A ``pending`` row is already where retry would leave it —
     return ``changed=False`` rather than touching it."""
