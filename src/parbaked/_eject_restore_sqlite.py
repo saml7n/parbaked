@@ -6,12 +6,21 @@ import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from uuid import UUID
 
 SQLITE_PAYLOAD = Path("data/restore.sqlite3")
+SQLITE_PAYLOAD_ID = 0x5042454A
+_UUID_COLUMNS = {"users": {"id"}, "_parbaked_invites": {"used_by_user_id"}}
 
 
 def _identifier(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
+
+
+def _decode_csv_cell(cell: str, *, uuid_column: bool) -> str | None:
+    if cell == r"\N":
+        return None
+    return UUID(cell).hex if uuid_column else cell
 
 
 def _restore_table(connection: sqlite3.Connection, archive: Path, table: str, native: bool) -> None:
@@ -36,7 +45,13 @@ def _restore_table(connection: sqlite3.Connection, archive: Path, table: str, na
             placeholders = ", ".join("?" for _ in header)
             connection.executemany(
                 f"INSERT INTO main.{name} ({columns}) VALUES ({placeholders})",
-                ([None if cell == r"\N" else cell for cell in row] for row in rows),
+                (
+                    [
+                        _decode_csv_cell(cell, uuid_column=column in _UUID_COLUMNS.get(table, ()))
+                        for column, cell in zip(header, row, strict=True)
+                    ]
+                    for row in rows
+                ),
             )
 
 
@@ -53,6 +68,10 @@ def restore(archive: Path, database: Path) -> None:
                 connection.execute(
                     "ATTACH DATABASE ? AS payload", (payload.resolve().as_uri() + "?mode=ro",)
                 )
+                if connection.execute("PRAGMA payload.application_id").fetchone() != (
+                    SQLITE_PAYLOAD_ID,
+                ):
+                    raise sqlite3.DatabaseError("not a parbaked SQLite row payload")
             connection.executescript("PRAGMA foreign_keys = OFF; BEGIN;\n" + schema)
             tables = connection.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table' "
@@ -75,5 +94,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         restore(Path(__file__).resolve().parent, args.database)
-    except (OSError, sqlite3.Error, csv.Error, StopIteration) as exc:
+    except (OSError, sqlite3.Error, csv.Error, StopIteration, ValueError) as exc:
         parser.exit(1, f"SQLite restore failed: {exc}\n")

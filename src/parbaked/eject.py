@@ -36,7 +36,7 @@ from sqlalchemy.schema import CreateIndex, CreateTable
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from parbaked import __version__
-from parbaked._eject_restore_sqlite import SQLITE_PAYLOAD, _identifier
+from parbaked._eject_restore_sqlite import SQLITE_PAYLOAD, SQLITE_PAYLOAD_ID, _identifier
 from parbaked._eject_standalone import standalone_project, write_standalone
 from parbaked.auth.models import (
     AdminRevocation,
@@ -223,6 +223,7 @@ def _write_sqlite_payload(engine, path: Path, table_columns: dict[str, set[str] 
     temporary = Path(filename)
     try:
         with closing(sqlite3.connect(temporary)) as payload, engine.connect() as source:
+            payload.execute(f"PRAGMA application_id = {SQLITE_PAYLOAD_ID}")
             source.exec_driver_sql("BEGIN")
             for table, exported in table_columns.items():
                 # Generated columns are recomputed by the live DDL during restore.
@@ -245,9 +246,23 @@ def _write_sqlite_payload(engine, path: Path, table_columns: dict[str, set[str] 
                         f"INSERT INTO {name} VALUES ({placeholders})", (tuple(row) for row in rows)
                     )
             payload.commit()
+        _check_existing_sqlite_payload(path)
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _check_existing_sqlite_payload(path: Path) -> bool:
+    if not path.is_symlink() and not path.exists():
+        return False
+    if not path.is_symlink() and path.is_file():
+        try:
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                if db.execute("PRAGMA application_id").fetchone() == (SQLITE_PAYLOAD_ID,):
+                    return True
+        except sqlite3.Error:
+            pass
+    raise EjectError(f"refusing to overwrite unrelated file {str(path)!r}")
 
 
 def _live_sqlite_indexes(
@@ -1656,6 +1671,7 @@ def eject(
     payload_path = output_dir / SQLITE_PAYLOAD
     if payload_path.parent.resolve() != payload_path.parent:
         raise EjectError("eject data/ must not be a symbolic link")
+    _check_existing_sqlite_payload(payload_path)
 
     # #744: wrap the mkdir in ``except OSError`` so a read-only ``/``,
     # a permission-denied ``/usr/...``, or a vanishing parent surfaces
@@ -1797,8 +1813,8 @@ def eject(
                 for name, columns in exported_table_columns.items()
             },
         )
-    elif prior_export:
-        payload_path.unlink(missing_ok=True)
+    elif _check_existing_sqlite_payload(payload_path):
+        payload_path.unlink()
 
     # Bounded stale-CSV sweep: only filenames the prior MANIFEST listed,
     # only inside ``data/``. Never a glob, never a parent traversal.

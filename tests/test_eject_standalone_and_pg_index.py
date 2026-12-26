@@ -212,6 +212,15 @@ def test_sqlite_restore_decodes_null_before_checking_constraints(
     with sqlite3.connect(project / "source.db") as source:
         source.execute("INSERT INTO \"short note\" VALUES (1, NULL), (2, '')")
 
+    uid = uuid4()
+    engine = create_engine(f"sqlite:///{project / 'source.db'}")
+    with Session(engine) as session:
+        session.add(
+            User(id=uid, email="fallback@example.com", name="Fallback", password_hash="test")
+        )
+        session.commit()
+    engine.dispose()
+
     out = eject(project / "export", standalone=standalone)
     if fallback:
         (out / "data/restore.sqlite3").unlink()
@@ -223,6 +232,10 @@ def test_sqlite_restore_decodes_null_before_checking_constraints(
     refused = subprocess.run(command, cwd=project, capture_output=True, text=True)
     assert refused.returncode == 1
     assert "SQLite restore failed:" in refused.stderr
+    engine = create_engine(f"sqlite:///{database}")
+    with Session(engine) as session:
+        assert session.get(User, uid) is not None
+    engine.dispose()
     with sqlite3.connect(database) as restored:
         assert restored.execute('SELECT * FROM "short note" ORDER BY id').fetchall() == [
             (1, None),
@@ -346,6 +359,19 @@ def test_sqlite_restore_preserves_native_rows_in_a_private_db(
     assert failed.returncode == 1
     assert "file is not a database" in failed.stderr
     assert not invalid.exists()
+
+
+def test_re_eject_does_not_replace_an_unrelated_sqlite_payload(project: Path) -> None:
+    out = eject(project / "export")
+    payload = out / "data/restore.sqlite3"
+    payload.unlink()
+    with closing(sqlite3.connect(payload)) as unrelated, unrelated:
+        unrelated.execute("CREATE TABLE unrelated (value TEXT)")
+        unrelated.execute("INSERT INTO unrelated VALUES ('keep me')")
+    original = payload.read_bytes()
+    with pytest.raises(EjectError, match="refusing to overwrite unrelated file"):
+        eject(out, force=True)
+    assert payload.read_bytes() == original
 
 
 def test_postgres_export_omits_unique_job_index_after_sqlite_migration_conflict(project: Path):
