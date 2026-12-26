@@ -23,6 +23,7 @@ from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailTransport
 from parbaked.email.console import ConsoleEmail
 from parbaked.email.resend import ResendEmail
+from parbaked.email.smtp import SmtpEmail
 from parbaked.exceptions import ParbakedConfigError
 
 # All ``PARBAKED_*`` env var names get rendered with this prefix so the
@@ -288,7 +289,9 @@ def open_session(*, as_json: bool | None = None) -> Iterator[Session]:
 
 
 def make_email_transport(config: ParbakedConfig) -> EmailTransport:
-    """Pick the same transport the app uses — Resend if configured, else console."""
+    """Pick the same configured transport as the app."""
     if config.resend_key:
         return ResendEmail(config)
+    if config.smtp_host:
+        return SmtpEmail(config)
     return ConsoleEmail(config=config)

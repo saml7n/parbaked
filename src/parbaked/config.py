@@ -669,16 +669,16 @@ class ParbakedConfig(BaseSettings):
     def email_enabled(self) -> bool:
         """Dashboard-only mode detector (#74).
 
-        parbaked operates in no-email mode when neither ``resend_key``
-        nor ``admin_email`` is configured. In that mode the signup
+        parbaked operates in no-email mode when none of ``resend_key``,
+        ``smtp_host``, or ``admin_email`` is configured. In that mode the signup
         flow skips email verification entirely (admin's manual triage
         is the bot filter), forgot-password returns 202 with a
         "contact your admin" body, and the boot banner reads
         ``Email: disabled (dashboard-only)``.
 
-        Setting either flips parbaked back into the full email path.
+        Setting any of these flips parbaked back into the full email path.
         """
-        return bool(self.resend_key) or bool(self.admin_email)
+        return bool(self.resend_key or self.smtp_host or self.admin_email)
 
     # ---- Admin ----------------------------------------------------------
     admin_email: EmailStr | None = Field(
@@ -687,10 +687,6 @@ class ParbakedConfig(BaseSettings):
     )
 
     # ---- Email transport -----------------------------------------------
-    # parbaked has one prod email path: Resend. If `resend_key` is set,
-    # ResendEmail is used. Otherwise ConsoleEmail (prints to stdout) is used.
-    # For anything else, pass your own EmailTransport into Parbaked(email=...).
-
     resend_key: str = Field(
         default="",
         description=(
@@ -702,11 +698,27 @@ class ParbakedConfig(BaseSettings):
     mail_from: str = Field(
         default="",
         description=(
-            "From address for outbound emails. Defaults to onboarding@resend.dev "
-            "(Resend's sandbox sender — works with no DNS setup). For your own "
-            "domain, verify it at resend.com/domains and set this to hello@yourdomain.com."
+            "From address for outbound emails. Takes precedence over "
+            "PARBAKED_FROM_EMAIL; defaults to onboarding@resend.dev for Resend. "
+            "SMTP requires an explicit sender."
         ),
     )
+    smtp_host: str = Field(
+        default="", description="SMTP server hostname. Used when no Resend key is configured."
+    )
+    smtp_port: int = Field(default=587, ge=1, le=65535, description="SMTP server port.")
+    smtp_user: str = Field(default="", repr=False, description="Optional SMTP username.")
+    smtp_pass: str = Field(default="", repr=False, description="Optional SMTP password.")
+    from_email: str = Field(
+        default="", description="From address for outbound emails when PARBAKED_MAIL_FROM is unset."
+    )
+
+    @field_validator("smtp_port", mode="before")
+    @classmethod
+    def _default_blank_smtp_port(cls, value: Any) -> Any:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return cls.model_fields["smtp_port"].default
+        return value
 
     # ---- Migrations -----------------------------------------------------
     auto_migrate: bool = Field(
@@ -1240,7 +1252,12 @@ class ParbakedConfig(BaseSettings):
 
     def effective_mail_from(self) -> str:
         """From address — falls back to Resend's sandbox if unset."""
-        return self.mail_from or "onboarding@resend.dev"
+        return self.mail_from or self.from_email or "onboarding@resend.dev"
+
+    def effective_smtp_from(self) -> str | None:
+        """Configured SMTP sender; there is no SMTP sandbox fallback."""
+        sender = self.mail_from.strip() or self.from_email.strip()
+        return sender if sender and sender.lower() != "onboarding@resend.dev" else None
 
     def effective_mail_from_header(self) -> str:
         """Full ``From:`` header value — ``"App Name <addr@example.com>"`` (#224).

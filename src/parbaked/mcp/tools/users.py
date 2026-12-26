@@ -83,7 +83,7 @@ def _mcp_safe_email_transport(config):
 
     We swap it for a ``StringIO``-backed ``ConsoleEmail`` that captures
     the rendered output in-memory instead of touching stdout. Real
-    transports (``ResendEmail``) are passed through unchanged — they
+    transports are passed through unchanged — they
     don't write to stdout.
 
     Returns ``(transport, buffer)`` — ``buffer`` is the ``StringIO`` we
@@ -248,8 +248,7 @@ def tool_users_approve(email: str) -> dict[str, Any]:
     """Wraps ``parbaked users approve``. Returns whether the row
     transitioned (False = was already active).
 
-    Note: when the project is in console-email mode (no ``resend_key``
-    configured), the rendered approval email is captured in-memory and
+    Note: when the project uses ConsoleEmail, the rendered approval email is captured in-memory and
     returned in ``email_preview`` instead of being written to stdout —
     stdout is the MCP JSON-RPC transport and any non-frame bytes there
     corrupt the channel (#330).

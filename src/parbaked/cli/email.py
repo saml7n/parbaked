@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import json as _json
 import sys as _sys
+from contextlib import suppress
 from pathlib import Path
 
 import typer
+from pydantic import ValidationError
 
 from parbaked.cli._console import console, error, info, success
 from parbaked.cli._project import NoDoubleSuggestionGroup, require_in_project
+from parbaked.config import ParbakedConfig
 from parbaked.email._http import HTTPEmailError, post_json
 from parbaked.email.base import EmailMessage
+from parbaked.email.smtp import SMTP_SENDER_REQUIRED
+from parbaked.exceptions import ParbakedConfigError
+from parbaked.operations.email_status import SANDBOX_SENDER
 
 email_app = typer.Typer(
     help="Set up real email delivery.",
@@ -69,7 +75,7 @@ def setup(
     mail_from: str = typer.Option(
         None,
         "--from",
-        help="From address. Defaults to onboarding@resend.dev (sandbox).",
+        help="From address. Uses the configured sender or Resend's sandbox if unset.",
     ),
     env_file: Path = typer.Option(
         Path(".env"),
@@ -176,8 +182,13 @@ def setup(
     if mail_from:
         success(f"wrote PARBAKED_MAIL_FROM={mail_from}")
     else:
-        info("  (using Resend's sandbox sender: onboarding@resend.dev)")
-        info("  Set PARBAKED_MAIL_FROM for your own domain later.")
+        with suppress(ValidationError, ParbakedConfigError):
+            sender = ParbakedConfig(_env_file=env_file).effective_mail_from()
+            if sender == SANDBOX_SENDER:
+                info(f"  (using Resend's sandbox sender: {SANDBOX_SENDER})")
+                info("  Set PARBAKED_MAIL_FROM for your own domain later.")
+            else:
+                console.print(f"  Using configured sender: {sender}", markup=False)
     info("")
     info("To send a test email and confirm it works:")
     info("  parbaked email test you@example.com")
@@ -198,8 +209,8 @@ def test(
         None,
         "--from",
         help=(
-            "From address. Defaults to PARBAKED_MAIL_FROM from env / "
-            ".env, else Resend's sandbox sender (onboarding@resend.dev)."
+            "From address. Defaults to PARBAKED_MAIL_FROM or PARBAKED_FROM_EMAIL "
+            "from env / .env, else Resend's sandbox sender (onboarding@resend.dev)."
         ),
     ),
     as_json: bool = typer.Option(
@@ -264,7 +275,7 @@ def test(
     if not key:
         key = config.resend_key or None
     if not mail_from:
-        mail_from = config.mail_from or "onboarding@resend.dev"
+        mail_from = config.effective_mail_from()
     if not key:
         msg = (
             "no API key. Set PARBAKED_RESEND_KEY or pass --key. "
@@ -414,17 +425,24 @@ def status(
         _row("From:", sender_display)
     if status.admin_email:
         _row("Admin email:", str(status.admin_email))
-    _row("Resend key:", "configured" if status.key_configured else "not set")
+    if status.mode != "smtp":
+        _row("Resend key:", "configured" if status.key_configured else "not set")
 
     # Next-step hint per mode — the single most useful field for a
     # vibe-coding operator wondering "why isn't my email working?"
     info("")
     if not status.enabled:
-        info("Dashboard-only mode. Run `parbaked email setup` to enable real email.")
+        info(
+            "Dashboard-only mode. Run `parbaked email setup` or set "
+            "PARBAKED_SMTP_HOST to enable real email."
+        )
     elif status.mode == "console":
         info(
-            "Emails print to stdout (no Resend key). Run `parbaked email setup` for real delivery."
+            "Emails print to stdout (no Resend key). "
+            "Run `parbaked email setup` or set PARBAKED_SMTP_HOST for real delivery."
         )
+    elif status.mode == "smtp" and status.sender is None:
+        info(SMTP_SENDER_REQUIRED)
     elif status.sandbox_sender:
         info(
             "Resend sandbox sender — only delivers to your Resend account owner. "

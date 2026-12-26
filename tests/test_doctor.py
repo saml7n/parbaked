@@ -266,6 +266,49 @@ class TestDoctorMigrations:
 
 
 class TestDoctorEmail:
+    @pytest.mark.parametrize(
+        ("env", "sender_env", "status"),
+        [
+            ("production", None, "fail"),
+            ("production", "PARBAKED_FROM_EMAIL", "pass"),
+            ("production", "PARBAKED_MAIL_FROM", "pass"),
+            ("development", None, "warn"),
+        ],
+    )
+    def test_smtp_sender_preflight(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        hermetic_parbaked_env: None,
+        env: str,
+        sender_env: str | None,
+        status: str,
+    ) -> None:
+        _init_healthy_project(tmp_path, monkeypatch)
+        monkeypatch.setenv("PARBAKED_ENV", env)
+        monkeypatch.setenv("PARBAKED_APP_URL", "https://example.com")
+        monkeypatch.setenv("PARBAKED_APPROVAL_TOKEN_SECRET", "a" * 48)
+        monkeypatch.setenv("PARBAKED_SMTP_HOST", "smtp.example.com")
+        if sender_env:
+            monkeypatch.setenv(sender_env, "sender@example.com")
+
+        healthy = status != "fail"
+        human = runner.invoke(app, ["doctor"])
+        structured = runner.invoke(app, ["doctor", "--json"])
+        for result in (human, structured):
+            assert result.exit_code == (0 if healthy else 1), result.output
+            if sender_env is None:
+                hint = "PARBAKED_FROM_EMAIL or PARBAKED_MAIL_FROM"
+                assert hint in " ".join(result.output.split())
+
+        payload = json.loads(structured.stdout)
+        assert payload["ok"] is healthy
+        assert payload["healthy"] is healthy
+        assert payload["summary"]["fail"] == int(not healthy)
+        email_check = _checks_by_name(payload)["email"]
+        assert email_check["status"] == status
+        assert email_check["detail"]["mode"] == "smtp"
+
     def test_resend_sandbox_sender_warns(
         self,
         tmp_path: Path,

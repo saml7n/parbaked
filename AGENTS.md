@@ -593,8 +593,11 @@ Use `parbaked.toml` for non-secret config (app_name, app_url, rate-limit tuning,
 | Var | Default | What it does |
 |---|---|---|
 | `PARBAKED_APP_NAME` | `"My App"` | Used in email subjects. |
-| `PARBAKED_RESEND_KEY` | — | Set this and parbaked sends via Resend. Unset → ConsoleEmail (stdout). |
-| `PARBAKED_MAIL_FROM` | `onboarding@resend.dev` | From address. Resend sandbox by default. |
+| `PARBAKED_RESEND_KEY` | — | Sends via Resend and takes precedence over SMTP. |
+| `PARBAKED_SMTP_HOST` | — | Uses this SMTP server when no Resend key is set. If neither is set, email uses ConsoleEmail (stdout). |
+| `PARBAKED_SMTP_PORT` | `587` | SMTP port. Port 465 uses implicit TLS; other ports require STARTTLS except for unauthenticated loopback relays (`localhost`, `127.0.0.1`, `::1`). |
+| `PARBAKED_SMTP_USER`, `PARBAKED_SMTP_PASS` | — | Optional SMTP credentials. SMTP authentication requires TLS. |
+| `PARBAKED_MAIL_FROM`, `PARBAKED_FROM_EMAIL` | `onboarding@resend.dev` for Resend; none for SMTP | From address, with `PARBAKED_MAIL_FROM` taking precedence if both are set. SMTP requires an address authorized by your provider. |
 | `PARBAKED_RATELIMIT_SIGNUP` | `5/minute` | Per-IP signup limit (slowapi syntax). |
 | `PARBAKED_RATELIMIT_LOGIN` | `10/minute` | Per-IP login limit. |
 | `PARBAKED_RATELIMIT_PASSWORD_RESET` | `5/minute` | Per-IP limit on `/auth/forgot-password`. |
@@ -622,7 +625,7 @@ data already collected. See [audit events](docs/data-format-guarantees.md#audit-
 
 ## Email
 
-parbaked is **opinionated about email**. One prod provider: Resend.
+parbaked recommends Resend and also supports standard SMTP.
 
 ### Dev
 
@@ -639,6 +642,13 @@ Interactive walkthrough — opens Resend's signup, takes the API key, writes `PA
 1. Verify your domain in the Resend dashboard.
 2. Set `PARBAKED_MAIL_FROM=hello@yourdomain.com`.
 3. Done.
+
+To use SMTP instead, leave `PARBAKED_RESEND_KEY` unset. Set
+`PARBAKED_SMTP_HOST` and `PARBAKED_FROM_EMAIL` to your server and an authorized
+sender address. If your server requires authentication, set
+`PARBAKED_SMTP_USER` and `PARBAKED_SMTP_PASS`. Use `parbaked email status` to
+inspect the configured transport. The `email setup` and `email test` commands
+are Resend-specific.
 
 ### Transactional email catalogue (#575)
 
@@ -887,6 +897,7 @@ This is the **only** thing you should import:
 | `verify_hmac` | `parbaked` | Helper exposing the constant-time HMAC verification used by `webhook` — for callers that want the check without the decorator wrapping. |
 | `ConsoleEmail` | `parbaked.email` | Dev — prints to stdout. The default. |
 | `ResendEmail` | `parbaked.email` | Prod — Resend HTTP API. Auto-selected when `PARBAKED_RESEND_KEY` is set. |
+| `SmtpEmail` | `parbaked.email` | Prod — SMTP. Auto-selected when `PARBAKED_SMTP_HOST` is set and there is no Resend key. |
 | `EmailTransport` | `parbaked.email` | Protocol — implement for a different provider. |
 
 The `Parbaked` class at `parbaked.app.Parbaked` still exists but is no longer part of the public surface; new code should use `create_app()` instead.

@@ -41,6 +41,7 @@ from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailTransport
 from parbaked.email.console import ConsoleEmail
 from parbaked.email.resend import ResendEmail
+from parbaked.email.smtp import SMTP_SENDER_REQUIRED, SmtpEmail
 from parbaked.email.templates import Templates
 from parbaked.exceptions import ParbakedConfigError
 from parbaked.hooks import Hooks, UserCallback
@@ -451,13 +452,12 @@ class Parbaked:
             self.get_session = get_session
 
         # ---- email ------------------------------------------------------
-        # Opinionated: ResendEmail if an API key is configured, else
-        # ConsoleEmail. Anyone wanting a different provider passes their own
-        # EmailTransport in.
         if email is not None:
             self.email = email
         elif self.config.resend_key:
             self.email = ResendEmail(self.config)
+        elif self.config.smtp_host:
+            self.email = SmtpEmail(self.config)
         else:
             self.email = ConsoleEmail(config=self.config)
 
@@ -471,6 +471,18 @@ class Parbaked:
                 "Resend transport active, sending from %s",
                 self.config.effective_mail_from(),
             )
+        elif isinstance(self.email, SmtpEmail):
+            smtp_sender = self.email.config.effective_smtp_from()
+            email_logger = logging.getLogger("parbaked.email")
+            if smtp_sender is None:
+                if self.config.env == "production":
+                    raise RuntimeError(
+                        "parbaked refuses to start in production without an SMTP sender. "
+                        "Set PARBAKED_FROM_EMAIL or PARBAKED_MAIL_FROM."
+                    )
+                email_logger.warning(SMTP_SENDER_REQUIRED)
+            else:
+                email_logger.info("SMTP transport active, sending from %s", smtp_sender)
 
         # ---- production-mode transport check ---------------------------
         # ``email_enabled`` flips True the moment ``admin_email`` is set,
@@ -491,7 +503,8 @@ class Parbaked:
                 "transport configured. Verify / approval / password-reset "
                 "emails would be printed to stdout (e.g. fly logs) instead "
                 "of delivered.\n\n"
-                "Set PARBAKED_RESEND_KEY to a Resend API key (or pass a "
+                "Set PARBAKED_RESEND_KEY to a Resend API key, configure "
+                "PARBAKED_SMTP_HOST (or pass a "
                 "custom EmailTransport via email=...) before booting.\n\n"
                 "Get a free key at https://resend.com/api-keys, or run "
                 "`parbaked email setup`."
@@ -876,8 +889,13 @@ class Parbaked:
             # Resend's shared onboarding address (#225). Easy to miss when
             # the banner just says "Resend → onboarding@resend.dev".
             mail_from = self.config.effective_mail_from()
-            sandbox_tag = " (sandbox sender)" if not self.config.mail_from else ""
+            sandbox_tag = " (sandbox sender)" if mail_from == "onboarding@resend.dev" else ""
             email_status = f"Resend → {mail_from}{sandbox_tag}"
+        elif isinstance(self.email, SmtpEmail):
+            smtp_sender = self.email.config.effective_smtp_from()
+            email_status = (
+                f"SMTP → {smtp_sender}" if smtp_sender else "SMTP (sender not configured)"
+            )
         else:
             email_status = type(self.email).__name__
 

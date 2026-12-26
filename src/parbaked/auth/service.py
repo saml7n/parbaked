@@ -22,6 +22,7 @@ import enum
 import functools
 import hmac
 import logging
+import smtplib
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -192,7 +193,11 @@ def safe_send(email: EmailTransport, message: EmailMessage) -> bool:
         # ``--json`` happy-path stderr that agent tooling watches for
         # genuine errors. Keep the message + repr(exc) so the operator
         # can still tell at a glance which transport failure occurred.
-        logger.warning("Email send failed: %s", exc)
+        # SMTP errors can echo server responses, including message content.
+        logger.warning(
+            "Email send failed: %s",
+            type(exc).__name__ if isinstance(exc, smtplib.SMTPException) else exc,
+        )
         return False
     return True
 
@@ -1370,7 +1375,7 @@ def request_email_change(
     misleading 409 when a user submits their own current address.
 
     In dashboard-only / no-email mode (``config.email_enabled`` is False,
-    i.e. neither ``resend_key`` nor ``admin_email`` is configured) the
+    i.e. no ``resend_key``, ``smtp_host``, or ``admin_email`` is configured) the
     function refuses up front with :attr:`EmailChangeOutcome.email_disabled`
     rather than minting a verify token nobody will receive (#305). The
     parallel forgot-password flow has a "ask your admin for a reset link"

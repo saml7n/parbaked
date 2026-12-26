@@ -64,25 +64,16 @@ def tool_status() -> dict[str, Any]:
 
     from parbaked import __version__
     from parbaked.cli._db import load_config
+    from parbaked.operations.email_status import get_email_status
 
     config = load_config()
 
-    # Email block — same logic as tool_email_setup_status, returned as
-    # a nested dict so the agent doesn't have to second-guess which
-    # top-level keys are present in which mode.
-    if not config.email_enabled:
-        email_block: dict[str, Any] = {"mode": "disabled"}
-    elif config.resend_key:
-        email_block = {
-            "mode": "resend",
-            "from": config.effective_mail_from(),
-            "admin_email": config.admin_email,
-        }
-    else:
-        email_block = {
-            "mode": "console",
-            "admin_email": config.admin_email,
-        }
+    status = get_email_status(config)
+    email_block: dict[str, Any] = {"mode": status.mode}
+    if status.enabled:
+        email_block["admin_email"] = status.admin_email
+    if status.mode in {"resend", "smtp"}:
+        email_block["from"] = status.sender
 
     # Deploy block — same logic as tool_deploy_status. Always present
     # so the consumer can branch on ``deploy.deployed`` without
