@@ -4,13 +4,17 @@ import asyncio
 import json
 from collections import deque
 from collections.abc import AsyncIterator
+from contextlib import suppress
 from dataclasses import dataclass, field
 from threading import Lock
 from typing import Any
 
 from fastapi import Request
 from fastapi.responses import StreamingResponse
+from starlette.applications import Starlette
 from starlette.types import Send
+
+_CLOSE = object()
 
 
 @dataclass(frozen=True)
@@ -38,9 +42,10 @@ def format_sse_event(ev: RealtimeEvent) -> str:
 @dataclass(eq=False)
 class _Subscriber:
     loop: asyncio.AbstractEventLoop
-    queue: asyncio.Queue[RealtimeEvent]
+    queue: asyncio.Queue[RealtimeEvent | object]
     owner_id: str | None
     pending: deque[RealtimeEvent]
+    closed: bool = False
 
 
 @dataclass
@@ -101,6 +106,35 @@ class RealtimeBroker:
                 subscriber.queue.put_nowait(ev)
             subscriber.pending.clear()
 
+    def close_owner(self, owner_id: str) -> int:
+        """Close all subscriptions for this owner across channels."""
+        return self._close_subscribers(owner_id)
+
+    def close_all(self) -> int:
+        """Close every current subscription."""
+        return self._close_subscribers(None)
+
+    def _close_subscribers(self, owner_id: str | None) -> int:
+        closed = 0
+        with self._lock:
+            for state in self._channels.values():
+                for subscriber in state.subscribers.copy():
+                    if owner_id is not None and subscriber.owner_id != owner_id:
+                        continue
+                    subscriber.closed = True
+                    subscriber.pending.clear()
+                    state.subscribers.remove(subscriber)
+                    closed += 1
+                    with suppress(RuntimeError):
+                        subscriber.loop.call_soon_threadsafe(self._signal_close, subscriber)
+        return closed
+
+    @staticmethod
+    def _signal_close(subscriber: _Subscriber) -> None:
+        while not subscriber.queue.empty():
+            subscriber.queue.get_nowait()
+        subscriber.queue.put_nowait(_CLOSE)
+
     def _replay(
         self, state: _Channel, last_event_id: int, owner_id: str | None
     ) -> list[RealtimeEvent]:
@@ -143,6 +177,18 @@ def get_realtime_broker(request: Request) -> RealtimeBroker:
         if not hasattr(state, "_parbaked_realtime"):
             state._parbaked_realtime = RealtimeBroker()
         return state._parbaked_realtime
+
+
+def close_realtime_owner(app: Starlette, owner_id: str) -> None:
+    broker = getattr(app.state, "_parbaked_realtime", None)
+    if broker is not None:
+        broker.close_owner(owner_id)
+
+
+def close_realtime(app: Starlette) -> None:
+    broker = getattr(app.state, "_parbaked_realtime", None)
+    if broker is not None:
+        broker.close_all()
 
 
 def publish_event(
@@ -193,13 +239,18 @@ def sse_response(
         subscriber, replay = broker._subscribe(channel, after, owner_id)
         try:
             for ev in replay:
+                if subscriber.closed:
+                    return
                 yield format_sse_event(ev)
-            while True:
+            while not subscriber.closed:
                 try:
                     ev = await asyncio.wait_for(subscriber.queue.get(), heartbeat_seconds)
                 except TimeoutError:
-                    yield ": keepalive\n\n"
+                    if not subscriber.closed:
+                        yield ": keepalive\n\n"
                 else:
+                    if ev is _CLOSE or subscriber.closed:
+                        break
                     yield format_sse_event(ev)
         finally:
             broker._unsubscribe(channel, subscriber)

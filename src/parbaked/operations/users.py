@@ -33,6 +33,7 @@ Contract:
 from __future__ import annotations
 
 import enum
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -254,6 +255,7 @@ def reject_user(
     hooks: Hooks,
     via: str,
     ip: str | None = None,
+    on_revoked: Callable[[], None] | None = None,
 ) -> RejectOutcome:
     """Reject a user. Idempotent — re-rejecting is a no-op.
 
@@ -292,6 +294,8 @@ def reject_user(
 
     revoke_all_user_api_keys(session, user.id, now=user.revoked_at, commit=False)
     session.commit()
+    if on_revoked is not None:
+        on_revoked()
     session.refresh(user)
 
     safe_send(email, templates.user_rejected(user, config))

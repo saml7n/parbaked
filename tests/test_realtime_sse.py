@@ -28,6 +28,7 @@ from parbaked import (
     sse_response,
 )
 from parbaked.auth.jwt import create_jwt, decode_jwt
+from parbaked.auth.tokens import create_password_reset_token
 from parbaked.eject import eject
 from parbaked.mcp.tools.add_model import tool_add_model
 from parbaked.mcp.tools.add_route import tool_add_route
@@ -139,6 +140,17 @@ async def chunk(messages: asyncio.Queue[Message]) -> str:
     return message["body"].decode()
 
 
+async def finished(messages: asyncio.Queue[Message]) -> None:
+    async with asyncio.timeout(2):
+        while True:
+            message = await messages.get()
+            assert message["type"] == "http.response.body"
+            if not message.get("more_body"):
+                assert message.get("body", b"") == b""
+                return
+            assert message["body"] == b": keepalive\n\n"
+
+
 async def frame(messages: asyncio.Queue[Message]) -> tuple[int, str, dict]:
     async with asyncio.timeout(2):
         while (body := await chunk(messages)) == ": keepalive\n\n":
@@ -238,6 +250,79 @@ async def test_kernel_stream_live_events_reconnect_and_owner_isolation(project):
             assert await chunk(reconnect) == ": keepalive\n\n"
 
 
+@pytest.mark.asyncio
+async def test_password_reset_closes_only_the_revoked_owners_open_stream(project):
+    app = boot(project)
+    alice, bob = bearer(app, "alice"), bearer(app, "bob")
+    config = app.state.parbaked.config
+    with Session(app.state.parbaked.engine) as session:
+        user = session.exec(select(User).where(User.email == "alice@example.com")).one()
+        token = create_password_reset_token(user.id, user.password_hash, config)
+        owner = str(user.id)
+
+    @app.get("/api/private/_stream")
+    async def stream(request: Request, user: User = Depends(current_user)):
+        return sse_response(request, "private", owner_id=str(user.id), heartbeat_seconds=0.02)
+
+    path = "/api/private/_stream"
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client,
+        open_stream(app, path, alice) as alice_stream,
+        open_stream(app, path, bob) as bob_stream,
+    ):
+        await start(alice_stream)
+        await start(bob_stream)
+        assert await chunk(alice_stream) == ": keepalive\n\n"
+        assert await chunk(bob_stream) == ": keepalive\n\n"
+        broker = app.state._parbaked_realtime
+        password = "new-sse-password-for-test"
+        reset_path = f"/auth/reset/{token}"
+        response = await client.post(reset_path, data={"password": password, "confirm": "mismatch"})
+        assert response.status_code == 400
+        broker.publish("private", "created", {"id": 1}, owner_id=owner)
+        assert await frame(alice_stream) == (1, "created", {"id": 1})
+
+        response = await client.post(reset_path, data={"password": password, "confirm": password})
+        assert response.status_code == 200
+        assert "Password updated" in response.text
+        await finished(alice_stream)
+        assert broker.close_owner(owner) == 0
+        assert (await client.get(path, headers=alice)).status_code == 401
+        broker.publish("private", "created", {"id": 2})
+        assert await frame(bob_stream) == (2, "created", {"id": 2})
+
+
+@pytest.mark.asyncio
+async def test_close_all_and_kernel_shutdown_finish_streams(project):
+    app = boot(project)
+    broker = get_realtime_broker(Request({"type": "http", "app": app}))
+
+    @app.get("/api/{channel}/_stream")
+    async def stream(request: Request, channel: str):
+        return sse_response(request, channel, heartbeat_seconds=0.02)
+
+    async with (
+        open_stream(app, "/api/one/_stream") as first,
+        open_stream(app, "/api/two/_stream") as second,
+    ):
+        await start(first)
+        await start(second)
+        assert await chunk(first) == ": keepalive\n\n"
+        assert await chunk(second) == ": keepalive\n\n"
+        assert broker.close_all() == 2
+        await finished(first)
+        await finished(second)
+        assert broker.close_all() == 0
+
+    async with open_stream(app, "/api/one/_stream") as messages:
+        async with app.router.lifespan_context(app):
+            await start(messages)
+            assert await chunk(messages) == ": keepalive\n\n"
+        await finished(messages)
+
+
 @pytest.mark.parametrize("value", ["true", 1, None])
 def test_generator_rejects_non_boolean_without_writes(project, value):
     assert tool_add_route("/api/notes", stream=value) == {
@@ -276,6 +361,11 @@ async def test_generated_routes_are_opt_in_and_static_stream_precedes_path_param
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://testserver"
     ) as client:
+        schema = (await client.get("/openapi.json")).json()
+        for route in (public, private):
+            assert schema["paths"][route["stream_at"]]["get"]["responses"]["200"]["content"] == {
+                "text/event-stream": {"schema": {"type": "string"}},
+            }
         assert (await client.get(private["stream_at"])).status_code == 401
         assert (await client.get("/api/plain/_stream")).status_code == 404
         assert (await client.get("/api/public_notes/1")).json() == {"ok": True}
@@ -353,8 +443,14 @@ def test_eject_carries_runnable_realtime_without_parbaked(project):
             publish_event(request, "/api/notes", "created", {"id": 1})
             response = sse_response(request, "/api/notes")
             expected = 'id: 1\\nevent: created\\ndata: {"id": 1}\\n\\n'
-            assert await anext(response.body_iterator) == expected
-            await response.body_iterator.aclose()
+            async with app.router.lifespan_context(app):
+                assert await anext(response.body_iterator) == expected
+            try:
+                await asyncio.wait_for(anext(response.body_iterator), timeout=2)
+            except StopAsyncIteration:
+                pass
+            else:
+                raise AssertionError("standalone lifespan left the SSE stream open")
 
         asyncio.run(verify())
         """)

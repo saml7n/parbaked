@@ -21,6 +21,7 @@ import bcrypt
 import jwt
 from _standalone_realtime import RealtimeBroker as RealtimeBroker
 from _standalone_realtime import RealtimeEvent as RealtimeEvent
+from _standalone_realtime import close_realtime, close_realtime_owner
 from _standalone_realtime import publish_event as publish_event
 from _standalone_realtime import sse_response as sse_response
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
@@ -673,6 +674,8 @@ def _mount_accounts(app: FastAPI, hooks: ModuleType | None) -> None:
                 .execution_options(synchronize_session=False)
             )
             session.commit()
+            if status == UserStatus.rejected:
+                close_realtime_owner(app, str(user.id))
             user = _find_user(session, email)
             if user is None:
                 raise HTTPException(404, "User not found")
@@ -876,6 +879,7 @@ def create_app() -> FastAPI:
             app.state.dummy_hash = bcrypt.hashpw(secrets.token_bytes(32), bcrypt.gensalt())
             yield
         finally:
+            close_realtime(app)
             engine.dispose()
 
     app = FastAPI(title=app_name, lifespan=lifespan)
