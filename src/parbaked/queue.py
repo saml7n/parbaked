@@ -1960,28 +1960,12 @@ class JobWorker:
                 break
 
     def _recover_orphan_running(self) -> None:
-        """Reset stuck ``status='running'`` rows to ``pending`` at boot.
-
-        The module docstring promises *"I crashed mid-task should
-        resume on the next boot"* — but the poll loop filters on
-        ``status='pending'``, so a row left at ``running`` by a
-        crashed prior worker (SIGKILL, OOM, fly machine cycle, a
-        ``parbaked dev --reload`` SIGTERM that beats the FastAPI
-        shutdown event) is invisible to every future pickup AND
-        never increments ``attempts``. Without this recovery, the
-        durability claim isn't kept — caught in #465 tester review.
+        """Account for attempts left running by a previous worker.
 
         Safe because parbaked is single-instance: at startup, any
-        ``running`` row by definition belongs to a dead worker.
-        ``attempts`` was already incremented (or not, if the prior
-        process died before reaching ``_record_failure``); resetting
-        ``status`` alone is the right semantic — the row gets one
-        more eligibility check and either retries or hits
-        ``max_attempts`` and goes to ``failed``.
-
-        Logs the count so an operator who restarts after a crash can
-        see the recovery happening rather than wondering why jobs
-        "magically" came back to life.
+        ``running`` row belongs to a previous worker that stopped
+        without recording the attempt's outcome. Recovery consumes
+        that attempt and applies the row's snapshotted retry budget.
         """
         with Session(self.engine) as session:
             session.connection().exec_driver_sql("UPDATE _parbaked_jobs SET id = id WHERE 0")
@@ -2001,24 +1985,45 @@ class JobWorker:
                 return
             if not stuck:
                 return
+            recovered = 0
             for row in stuck:
+                if not isinstance(row.attempts, int):
+                    self._warn_corrupt_row(ValueError("orphaned job attempts must be an integer"))
+                    continue
+                try:
+                    policy = JobPolicy.from_json(row.policy_json)
+                except UnicodeDecodeError as exc:
+                    self._warn_corrupt_row(exc)
+                    continue
                 record = (
                     session.get(RecurringJobRecord, row.recurring_key)
                     if row.recurring_key is not None
                     else None
                 )
-                if record is not None and record.paused:
+                row.attempts += 1
+                row.last_error = "Worker stopped before recording the attempt outcome"
+                if row.attempts >= policy.max_attempts:
+                    row.status = "failed"
+                    row.completed_at = self.clock.now()
+                    if record is not None:
+                        record.last_run_at = record.updated_at = row.completed_at
+                        record.next_run_at = None
+                        if record.function_ref and not record.paused:
+                            with contextlib.suppress(ValueError, OverflowError):
+                                record.next_run_at = next_run(record.schedule, row.completed_at)
+                elif record is not None and record.paused:
                     row.status = "cancelled"
                     row.completed_at = self.clock.now()
                 else:
                     row.status = "pending"
                 session.add(row)
+                recovered += 1
             session.commit()
-            logger.warning(
-                "Recovered %d orphaned 'running' job(s) from a previous "
-                "worker death; unpaused rows reset to 'pending'.",
-                len(stuck),
-            )
+            if recovered:
+                logger.warning(
+                    "Recovered %d orphaned 'running' job(s) from a previous worker death.",
+                    recovered,
+                )
 
     def stop(self, timeout: float = 5.0) -> None:
         """Signal the worker to exit, interrupt its child process, and join.

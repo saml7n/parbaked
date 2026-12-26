@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import subprocess
 import sys
 import textwrap
 import threading
@@ -423,7 +424,7 @@ def test_orphan_running_row_recovered_on_worker_start(engine) -> None:
     # Fresh worker boots — should see the orphan and reset it, then
     # the next eligibility check picks it up. Use a FakeClock that's
     # comfortably past the prior ``started_at`` so the row's backoff
-    # window (``started_at + 2**attempts`` seconds; attempts=0 → 1s
+    # window (``started_at + 2**attempts`` seconds; attempts=1 → 2s
     # backoff) is satisfied. Without this the recovered row would
     # bounce on backoff for the test's deadline.
     new_clock = FakeClock(start=datetime(2026, 5, 1, 0, 0, 10, tzinfo=UTC))
@@ -443,6 +444,66 @@ def test_orphan_running_row_recovered_on_worker_start(engine) -> None:
         row = session.get(JobRecord, job_id)
         assert row is not None
         assert row.status == "done"
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+@pytest.mark.parametrize("max_attempts", [1, 2])
+def test_worker_crash_consumes_snapshotted_attempt_budget(tmp_path, max_attempts) -> None:
+    db_url = f"sqlite:///{tmp_path / 'jobs.db'}"
+    script = textwrap.dedent(
+        """
+        import os
+        import sys
+        from datetime import UTC, datetime, timedelta
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from sqlmodel import SQLModel, create_engine
+
+        from parbaked import queue
+
+        db_url, budget, boot = sys.argv[1:]
+        boot = int(boot)
+        engine = create_engine(db_url)
+
+        @queue.register(max_attempts=int(budget) if boot == 0 else 3)
+        def crash():
+            os._exit(137)
+
+        if boot == 0:
+            SQLModel.metadata.create_all(engine)
+            with patch("parbaked.runtime._get_active", return_value=SimpleNamespace(engine=engine)):
+                queue.enqueue(crash)
+
+        now = datetime(2026, 5, 1, tzinfo=UTC) + timedelta(seconds=10 * boot)
+        worker = queue.JobWorker(engine, clock=SimpleNamespace(now=lambda: now))
+        with patch.object(worker, "_run", worker._tick):
+            worker.start()
+            worker._thread.join()
+        """
+    )
+    engine = create_engine(db_url)
+    try:
+        for boot in range(max_attempts + 2):
+            result = subprocess.run(
+                [sys.executable, "-c", script, db_url, str(max_attempts), str(boot)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            assert result.returncode == (137 if boot < max_attempts else 0), result.stderr
+            with Session(engine) as session:
+                row = session.exec(select(JobRecord)).one()
+                if boot < max_attempts:
+                    assert (row.status, row.attempts) == ("running", boot)
+                    assert row.completed_at is None
+                else:
+                    assert (row.status, row.attempts) == ("failed", max_attempts)
+                    assert row.completed_at is not None
+                    assert "Worker stopped" in row.last_error
+    finally:
+        engine.dispose()
 
 
 def test_orphan_recovery_is_no_op_when_no_running_rows(engine) -> None:
@@ -2231,6 +2292,73 @@ def test_worker_recover_orphan_running_friendly_warn_on_corrupt_row(
         if rec.levelno == _logging.WARNING and "corrupt" in rec.getMessage().lower()
     ]
     assert len(warnings) == 1, f"expected one corruption WARNING at boot; got {warnings!r}"
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+def test_worker_recovers_valid_orphan_past_nonnumeric_attempts(engine, caplog) -> None:
+    _seed_corrupt_worker_row(
+        engine,
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.bad', '{}', '2026-05-01 00:00:00', 'NOT-A-NUMBER', 'running'), "
+        "('m.good', '{}', '2026-05-01 00:00:00', 0, 'running')",
+    )
+
+    JobWorker(engine, clock=FakeClock())._recover_orphan_running()
+
+    with Session(engine) as session:
+        rows = {
+            row.function_ref: (row.status, row.attempts) for row in session.exec(select(JobRecord))
+        }
+    assert rows == {"m.bad": ("running", "NOT-A-NUMBER"), "m.good": ("pending", 1)}
+    assert "skipping corrupt _parbaked_jobs row(s)" in caplog.text
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+def test_create_app_skips_orphan_with_undecodable_policy(tmp_path, caplog) -> None:
+    from io import StringIO
+
+    from parbaked import runtime
+    from parbaked.email import ConsoleEmail
+    from parbaked.migrations import apply_migrations
+
+    @pq.register(max_attempts=1)
+    def noop() -> None:
+        return None
+
+    db_url = f"sqlite:///{tmp_path / 'pb.db'}"
+    engine = create_engine(db_url)
+    runtime._reset_for_tests()
+    worker = None
+    try:
+        apply_migrations(engine)
+        with engine.begin() as conn:
+            conn.exec_driver_sql(
+                "INSERT INTO _parbaked_jobs "
+                "(function_ref, args_json, enqueued_at, attempts, status, policy_json) "
+                "VALUES (?, '{}', '2026-05-01 00:00:00', 0, 'running', X'FF')",
+                (f"{noop.__module__}.{noop.__qualname__}",),
+            )
+
+        app = runtime.create_app(
+            config_path=tmp_path,
+            secrets_file=tmp_path / ".parbaked.json",
+            database_url=db_url,
+            admin_password="testadmin",
+            email=ConsoleEmail(buffer=StringIO()),
+            banner=False,
+        )
+        worker = app.state.parbaked_worker
+        assert worker._thread.is_alive()
+        with Session(engine) as session:
+            row = session.exec(select(JobRecord)).one()
+            assert (row.status, row.attempts, row.policy_json) == ("running", 0, b"\xff")
+        assert "skipping corrupt _parbaked_jobs row(s)" in caplog.text
+    finally:
+        if worker is not None:
+            worker.stop()
+        runtime._reset_for_tests()
+        engine.dispose()
 
 
 def test_is_eligible_handles_naive_started_at_without_typeerror() -> None:
