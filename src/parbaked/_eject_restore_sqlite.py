@@ -14,6 +14,8 @@ SQLITE_PAYLOAD_ID = 0x5042454A
 _UUID_COLUMNS = {"users": {"id"}, "_parbaked_invites": {"used_by_user_id"}}
 _NULL_MARKER = r"\N"
 _EXPORTED_UUID_COLUMNS: dict[str, list[str]] = {}
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+_KeyValue = str | int | float | bytes | None
 
 
 class _ForeignKey(NamedTuple):
@@ -25,6 +27,10 @@ class _ForeignKey(NamedTuple):
 
 def _identifier(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
+
+
+def _sqlite_name(name: str) -> str:
+    return name.translate(_ASCII_LOWER)
 
 
 def _decode_csv_cell(cell: str, *, uuid_column: bool) -> str | None:
@@ -39,21 +45,29 @@ def _decode_csv_cell(cell: str, *, uuid_column: bool) -> str | None:
 
 
 class _CsvUuidColumns:
-    def __init__(self, connection: sqlite3.Connection, archive: Path, tables: list[str]) -> None:
+    def __init__(
+        self,
+        connection: sqlite3.Connection,
+        staging: sqlite3.Connection,
+        archive: Path,
+        tables: list[str],
+    ) -> None:
+        self.connection = connection
+        self.staging = staging
+        staging.execute("PRAGMA ignore_check_constraints = ON")
         self.archive = archive
-        self.table_names = {table.casefold(): table for table in tables}
+        self.table_names = {_sqlite_name(table): table for table in tables}
         self.declared = {
-            table.casefold(): set(map(str.casefold, names))
+            _sqlite_name(table): set(map(_sqlite_name, names))
             for table, names in _EXPORTED_UUID_COLUMNS.items()
         }
         for table, names in _UUID_COLUMNS.items():
             self.declared.setdefault(table, set()).update(names)
-        self.indexes: dict[
-            tuple[str, tuple[str, ...]], dict[tuple[str, ...], list[dict[str, str]]]
-        ] = {}
+        self.loaded: dict[str, list[str]] = {}
+        self.queries: dict[tuple[str, tuple[str, ...]], str] = {}
         primary_keys = {
-            table.casefold(): [
-                column.casefold()
+            _sqlite_name(table): [
+                _sqlite_name(column)
                 for (column,) in connection.execute(
                     "SELECT name FROM pragma_table_info(?, 'main') WHERE pk > 0 ORDER BY pk",
                     (table,),
@@ -85,38 +99,58 @@ class _CsvUuidColumns:
                             changed = True
         return references
 
-    def _matching_rows(self, fk: _ForeignKey, key: tuple[str, ...]) -> list[dict[str, str]]:
-        target = (fk.parent, fk.parent_columns)
-        if target not in self.indexes:
-            index: dict[tuple[str, ...], list[dict[str, str]]] = {}
-            filename = self.table_names[fk.parent]
+    def _load_parent(self, parent: str) -> list[str]:
+        if parent not in self.loaded:
+            filename = self.table_names[parent]
+            (ddl,) = self.connection.execute(
+                "SELECT sql FROM main.sqlite_master WHERE name = ? AND type = 'table'", (filename,)
+            ).fetchone()
+            self.staging.execute(ddl)
             with (self.archive / "data" / f"{filename}.csv").open(
                 encoding="utf-8", newline=""
             ) as source:
                 rows = csv.reader(source)
-                header = [name.casefold() for name in next(rows)]
-                for values in rows:
-                    row = dict(zip(header, values, strict=True))
-                    parent_key = tuple(row.get(col, _NULL_MARKER) for col in fk.parent_columns)
-                    if _NULL_MARKER not in parent_key:
-                        index.setdefault(parent_key, []).append(row)
-            self.indexes[target] = index
-        return self.indexes[target].get(key, [])
+                header = next(rows)
+                columns = ", ".join(map(_identifier, header))
+                placeholders = ", ".join("?" for _ in header)
+                self.staging.executemany(
+                    f"INSERT INTO {_identifier(filename)} ({columns}) VALUES ({placeholders})",
+                    (tuple(None if cell == _NULL_MARKER else cell for cell in row) for row in rows),
+                )
+            self.loaded[parent] = list(map(_sqlite_name, header))
+        return self.loaded[parent]
 
-    def _is_uuid(self, table: str, column: str, row: dict[str, str]) -> bool:
+    def _matching_rows(
+        self, fk: _ForeignKey, key: tuple[_KeyValue, ...]
+    ) -> list[dict[str, _KeyValue]]:
+        target = (fk.parent, fk.parent_columns)
+        header = self._load_parent(fk.parent)
+        if target not in self.queries:
+            table = _identifier(fk.parent)
+            columns = ", ".join(map(_identifier, header))
+            # A bound parameter has no affinity, so only the parent column's
+            # affinity and collation apply, just as in a SQLite FK comparison.
+            where = " AND ".join(f"{_identifier(col)} = ?" for col in fk.parent_columns)
+            self.queries[target] = f"SELECT {columns} FROM {table} WHERE {where}"
+        return [
+            dict(zip(header, row, strict=True))
+            for row in self.staging.execute(self.queries[target], key)
+        ]
+
+    def _is_uuid(self, table: str, column: str, row: dict[str, _KeyValue]) -> bool:
         pending = [(table, column, row)]
         seen = set()
         while pending:
             table, column, row = pending.pop()
             if column in self.declared.get(table, ()):
                 return True
-            cell = (table, column, id(row))
+            cell = (table, column, tuple(row.items()))
             if cell in seen:
                 continue
             seen.add(cell)
             for fk, parent_col in self.references.get((table, column), ()):
-                key = tuple(row.get(col, _NULL_MARKER) for col in fk.columns)
-                if _NULL_MARKER in key:
+                key = tuple(row.get(col) for col in fk.columns)
+                if None in key:
                     continue
                 if parent_col in self.declared.get(fk.parent, ()):
                     return True
@@ -128,7 +162,10 @@ class _CsvUuidColumns:
         return False
 
     def decode(self, table: str, header: list[str], values: list[str]) -> list[str | None]:
-        row = dict(zip(header, values, strict=True))
+        row: dict[str, _KeyValue] = {
+            name: None if value == _NULL_MARKER else value
+            for name, value in zip(header, values, strict=True)
+        }
         return [
             _decode_csv_cell(value, uuid_column=self._is_uuid(table, name, row))
             for name, value in zip(header, values, strict=True)
@@ -145,18 +182,20 @@ def _foreign_keys(
             'SELECT id, seq, "table", "from", "to" FROM pragma_foreign_key_list(?, \'main\')',
             (table,),
         ):
-            parent = parent.casefold()
+            parent = _sqlite_name(parent)
             if parent_col is None:
                 key = primary_keys.get(parent, [])
                 parent_col = key[seq] if seq < len(key) else None
-            groups.setdefault((fk_id, parent), []).append((seq, child_col.casefold(), parent_col))
+            groups.setdefault((fk_id, parent), []).append(
+                (seq, _sqlite_name(child_col), parent_col)
+            )
         for (_, parent), group in groups.items():
             ordered = sorted(group)
-            parent_columns = tuple(col.casefold() for _, _, col in ordered if col is not None)
+            parent_columns = tuple(_sqlite_name(col) for _, _, col in ordered if col is not None)
             if len(parent_columns) == len(ordered):
                 references.append(
                     _ForeignKey(
-                        table.casefold(),
+                        _sqlite_name(table),
                         tuple(col for _, col, _ in ordered),
                         parent,
                         parent_columns,
@@ -188,12 +227,12 @@ def _restore_table(
         with (archive / "data" / f"{table}.csv").open(encoding="utf-8", newline="") as source:
             rows = csv.reader(source)
             header = next(rows)
-            folded_header = [column.casefold() for column in header]
+            folded_header = list(map(_sqlite_name, header))
             columns = ", ".join(map(_identifier, header))
             placeholders = ", ".join("?" for _ in header)
             connection.executemany(
                 f"INSERT INTO main.{name} ({columns}) VALUES ({placeholders})",
-                (csv_uuid_columns.decode(table.casefold(), folded_header, row) for row in rows),
+                (csv_uuid_columns.decode(_sqlite_name(table), folded_header, row) for row in rows),
             )
 
 
@@ -241,11 +280,15 @@ def restore(archive: Path, database: Path) -> None:
                     "AND name NOT GLOB 'sqlite_*' ORDER BY name"
                 )
             ]
-            uuid_columns = None if native else _CsvUuidColumns(connection, archive, tables)
-            for table in tables:
-                _restore_table(connection, archive, table, uuid_columns)
             if native:
+                for table in tables:
+                    _restore_table(connection, archive, table, None)
                 _restore_sequences(connection)
+            else:
+                with closing(sqlite3.connect(":memory:")) as staging:
+                    uuid_columns = _CsvUuidColumns(connection, staging, archive, tables)
+                    for table in tables:
+                        _restore_table(connection, archive, table, uuid_columns)
             violation = connection.execute("PRAGMA foreign_key_check").fetchone()
             if violation is not None:
                 raise sqlite3.IntegrityError(f"foreign key violation in table {violation[0]!r}")

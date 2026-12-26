@@ -10,7 +10,7 @@ import sys
 import tomllib
 from contextlib import closing
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import bcrypt
 import pytest
@@ -29,6 +29,7 @@ from sqlalchemy import (
     Uuid,
 )
 from sqlalchemy.orm import registry
+from sqlalchemy.types import TypeDecorator
 from sqlmodel import Session, SQLModel, create_engine
 from typer.testing import CliRunner
 
@@ -574,6 +575,106 @@ def test_sqlite_csv_restore_keeps_distinct_uuid_shaped_text_keys(
         assert restored.execute("SELECT owner FROM replies ORDER BY id").fetchall() == [
             (key,) for key in keys
         ]
+        assert restored.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+@pytest.mark.parametrize("standalone", [False, True], ids=["default", "standalone"])
+@pytest.mark.parametrize("matching", ["collation", "affinity"])
+def test_sqlite_csv_restore_matches_uuid_chains_like_sqlite(
+    project: Path, standalone: bool, matching: str
+) -> None:
+    collation = matching == "collation"
+    Table(
+        "collection",
+        SQLModel.metadata,
+        Column("owner", Text(collation="NOCASE" if collation else None), ForeignKey("users.id")),
+        Column("label", Integer, nullable=False),
+        UniqueConstraint("owner", "label"),
+    )
+    Table(
+        "replies",
+        SQLModel.metadata,
+        Column("owner", Text),
+        Column("label", Text),
+        ForeignKeyConstraint(["owner", "label"], ["collection.owner", "collection.label"]),
+    )
+    eject(project / "bootstrap")
+    uid = UUID("abcdef12-1234-4321-8000-abcdef123456")
+    engine = create_engine(f"sqlite:///{project / 'source.db'}")
+    with Session(engine) as session:
+        session.add(User(id=uid, email="chain@example.com", name="Chain", password_hash="test"))
+        session.commit()
+    engine.dispose()
+    child_key = (uid.hex.upper(), "1") if collation else (uid.hex, "01")
+    with closing(sqlite3.connect(project / "source.db")) as source, source:
+        source.execute("PRAGMA foreign_keys = ON")
+        source.execute("INSERT INTO collection VALUES (?, 1)", (uid.hex,))
+        source.execute("INSERT INTO replies VALUES (?, ?)", child_key)
+
+    out = eject(project / "export", standalone=standalone)
+    (out / "data/restore.sqlite3").unlink()
+    for table, values in (
+        ("collection", (str(uid), "1")),
+        ("replies", (str(uid).upper() if collation else str(uid), child_key[1])),
+    ):
+        with (out / f"data/{table}.csv").open("w", newline="", encoding="utf-8") as stream:
+            csv.writer(stream).writerows([("owner", "label"), values])
+    database = project / "restored.db"
+    proc = subprocess.run(
+        [sys.executable, "-I", "restore_sqlite.py", str(database)],
+        cwd=out,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    with closing(sqlite3.connect(database)) as restored:
+        assert restored.execute("SELECT owner FROM collection").fetchall() == [(uid.hex,)]
+        assert restored.execute("SELECT * FROM replies").fetchall() == [(uid.hex, child_key[1])]
+        assert restored.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+@pytest.mark.parametrize("standalone", [False, True], ids=["default", "standalone"])
+def test_sqlite_csv_restore_recognizes_uuid_type_override(project: Path, standalone: bool) -> None:
+    class TextUuid(TypeDecorator):
+        impl = Text
+        cache_ok = True
+
+        def process_result_value(self, value, dialect):
+            return None if value is None else UUID(value)
+
+    Table(
+        "notes",
+        SQLModel.metadata,
+        Column("Maße", TextUuid, primary_key=True),
+        Column("Masse", Text),
+    )
+    Table(
+        "replies",
+        SQLModel.metadata,
+        Column("owner", Text, ForeignKey("notes.Maße")),
+    )
+    eject(project / "bootstrap")
+    uid = uuid4()
+    with closing(sqlite3.connect(project / "source.db")) as source, source:
+        source.execute("PRAGMA foreign_keys = ON")
+        source.execute("INSERT INTO notes VALUES (?, ?)", (uid.hex, str(uid)))
+        source.execute("INSERT INTO replies VALUES (?)", (uid.hex,))
+
+    out = eject(project / "export", standalone=standalone)
+    (out / "data/restore.sqlite3").unlink()
+    with (out / "data/notes.csv").open(newline="", encoding="utf-8") as stream:
+        assert next(csv.DictReader(stream)) == {"Maße": str(uid), "Masse": str(uid)}
+    database = project / "restored.db"
+    proc = subprocess.run(
+        [sys.executable, "-I", "restore_sqlite.py", str(database)],
+        cwd=out,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    with closing(sqlite3.connect(database)) as restored:
+        assert restored.execute("SELECT * FROM notes").fetchall() == [(uid.hex, str(uid))]
+        assert restored.execute("SELECT * FROM replies").fetchall() == [(uid.hex,)]
         assert restored.execute("PRAGMA foreign_key_check").fetchall() == []
 
 

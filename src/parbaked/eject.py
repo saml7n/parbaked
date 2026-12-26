@@ -23,6 +23,7 @@ from contextlib import closing
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from uuid import UUID
 
 from pydantic import ValidationError as _PydValidationError
 from sqlalchemy import CheckConstraint, Table, Uuid, inspect, text
@@ -666,7 +667,7 @@ def _dump_table_csv(engine, model, csv_path: Path) -> int:
     return len(rows)
 
 
-def _dump_consumer_table_csv(engine, table, csv_path: Path) -> int:
+def _dump_consumer_table_csv(engine, table, csv_path: Path, uuid_columns: set[str]) -> int:
     """Write every row of consumer ``table`` to ``csv_path``. Returns row count.
 
     Mirrors :func:`_dump_table_csv` but operates on a raw SQLAlchemy
@@ -683,11 +684,19 @@ def _dump_consumer_table_csv(engine, table, csv_path: Path) -> int:
     with engine.connect() as conn:
         result = conn.execute(table.select())
         rows = result.mappings().all()
+    uuid_values: set[str] = set()
+    other_values: set[str] = set()
     with csv_path.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.writer(fh, quoting=csv.QUOTE_NONNUMERIC)
         writer.writerow(column_names)
         for row in rows:
+            for name in column_names:
+                if isinstance(row[name], UUID):
+                    uuid_values.add(name)
+                elif row[name] is not None:
+                    other_values.add(name)
             writer.writerow([_serialize_cell(row[name]) for name in column_names])
+    uuid_columns.update(uuid_values - other_values)
     return len(rows)
 
 
@@ -1804,11 +1813,23 @@ def eject(
     # it's the closer of the two to a generic SQL dump.
     fallback_ddl = sqlite_ddl if live_dialect != "postgresql" else postgres_ddl
     (output_dir / "schema.sql").write_bytes(fallback_ddl.encode("utf-8"))
-    uuid_columns = {
-        table.name: names
-        for table in [*(model.__table__ for model in _EXPORTED_TABLES), *consumer_tables]
-        if (names := [column.name for column in table.columns if isinstance(column.type, Uuid)])
-    }
+
+    # Data CSVs — parbaked-owned first, then consumer.
+    row_counts: dict[str, int] = {}
+    for model in _EXPORTED_TABLES:
+        csv_path = output_dir / "data" / f"{model.__tablename__}.csv"
+        row_counts[model.__tablename__] = _dump_table_csv(engine, model, csv_path)
+
+    consumer_table_names: list[str] = []
+    uuid_columns = {}
+    for table in consumer_tables:
+        csv_path = output_dir / "data" / f"{table.name}.csv"
+        names = {column.name for column in table.columns if isinstance(column.type, Uuid)}
+        row_counts[table.name] = _dump_consumer_table_csv(engine, table, csv_path, names)
+        if names:
+            uuid_columns[table.name] = sorted(names)
+        consumer_table_names.append(table.name)
+
     restore_script = (
         Path(__file__).with_name("_eject_restore_sqlite.py").read_text(encoding="utf-8")
     )
@@ -1819,18 +1840,6 @@ def eject(
             1,
         ).encode("utf-8")
     )
-
-    # Data CSVs — parbaked-owned first, then consumer.
-    row_counts: dict[str, int] = {}
-    for model in _EXPORTED_TABLES:
-        csv_path = output_dir / "data" / f"{model.__tablename__}.csv"
-        row_counts[model.__tablename__] = _dump_table_csv(engine, model, csv_path)
-
-    consumer_table_names: list[str] = []
-    for table in consumer_tables:
-        csv_path = output_dir / "data" / f"{table.name}.csv"
-        row_counts[table.name] = _dump_consumer_table_csv(engine, table, csv_path)
-        consumer_table_names.append(table.name)
 
     if live_dialect == "sqlite":
         _write_sqlite_payload(
