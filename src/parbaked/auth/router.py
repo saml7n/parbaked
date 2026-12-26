@@ -1268,6 +1268,15 @@ def build_auth_router(
         user: User = Depends(current_user),
         session: Session = Depends(get_session),
     ) -> Response:
+        from parbaked.uploads import delete_user_uploads
+
+        pb_inst = getattr(request.app.state, "parbaked", None)
+        delete_user_uploads(
+            user.id,
+            session=session,
+            config=config.uploads,
+            project_root=getattr(pb_inst, "project_root", None),
+        )
         try:
             delete_user(
                 user,

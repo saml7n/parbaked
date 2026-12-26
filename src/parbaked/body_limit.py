@@ -35,9 +35,11 @@ means ``Transfer-Encoding: chunked`` without a declared
 
 from __future__ import annotations
 
+from starlette.datastructures import UploadFile
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
+from starlette.routing import Match
 from starlette.types import ASGIApp
 
 from parbaked._kernel_routes import (
@@ -46,6 +48,34 @@ from parbaked._kernel_routes import (
     claim_check,
     get_kernel_owned_prefixes,
 )
+
+
+def _count_upload_file_params(request: Request) -> int:
+    """Count ``UploadFile`` parameters on the route matching ``request``."""
+    app = getattr(request, "app", None)
+    routes = getattr(app, "routes", None)
+    if not routes:
+        return 0
+    for route in routes:
+        match, _ = route.matches(request.scope)
+        if match != Match.FULL:
+            continue
+        dependant = getattr(route, "dependant", None)
+        body_params = getattr(dependant, "body_params", None) if dependant is not None else None
+        if not body_params:
+            return 0
+        count = 0
+        for param in body_params:
+            field_info = getattr(param, "field_info", None)
+            ann = getattr(field_info, "annotation", None)
+            if (isinstance(ann, type) and issubclass(ann, UploadFile)) or any(
+                isinstance(a, type) and issubclass(a, UploadFile)
+                for a in getattr(ann, "__args__", ())
+            ):
+                count += 1
+        return count
+    return 0
+
 
 # 8KB is comfortably larger than every parbaked payload (longest is the
 # magic-link claim body, under 1KB) yet small enough that a flood can't
@@ -239,7 +269,9 @@ class BodySizeLimitMiddleware(BaseHTTPMiddleware):
                     .lower()
                     .startswith("multipart/form-data")
                 ):
-                    effective_max = max(self.max_bytes, self.upload_max_bytes)
+                    file_count = _count_upload_file_params(request)
+                    if file_count > 0:
+                        effective_max = max(self.max_bytes, self.upload_max_bytes * file_count)
                 if declared > effective_max:
                     return JSONResponse(
                         {"detail": (f"Request body too large (max {effective_max} bytes).")},

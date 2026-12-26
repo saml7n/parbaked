@@ -21,7 +21,8 @@ _DEPENDENCIES = (
     "python-multipart>=0.0.37",
     "email-validator>=2.1",
 )
-_HELPERS = {"BackgroundTasks", "current_user", "ratelimit", "require_admin"}
+_HELPERS = {"BackgroundTasks", "current_user", "get_session", "ratelimit", "require_admin"}
+_UPLOAD_HELPERS = {"UploadError", "delete_upload", "resolve_uploads_root", "save_upload"}
 _DOCKERFILE = """\
 FROM python:3.12-slim
 WORKDIR /app
@@ -133,13 +134,16 @@ def _port_helpers(source_file: Path) -> None:
         key=lambda node: (node.lineno, node.col_offset),
         reverse=True,
     ):
-        if node.level or node.module != "parbaked":
+        if node.level or node.module not in {"parbaked", "parbaked.uploads"}:
             continue
-        if any(alias.name not in _HELPERS for alias in node.names):
+        allowed = _HELPERS if node.module == "parbaked" else _UPLOAD_HELPERS
+        if any(alias.name not in allowed for alias in node.names):
             continue
         start = offsets[node.lineno - 1] + node.col_offset
         end = offsets[node.end_lineno - 1] + node.end_col_offset
-        replacement = re.sub(rb"^(from[\s\\]+)parbaked\b", rb"\g<1>main", contents[start:end])
+        replacement = re.sub(
+            rb"^(from[\s\\]+)parbaked(?:\.uploads)?\b", rb"\g<1>main", contents[start:end]
+        )
         contents = contents[:start] + replacement + contents[end:]
         changed = True
     if changed:

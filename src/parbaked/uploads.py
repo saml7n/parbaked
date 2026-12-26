@@ -7,19 +7,24 @@ referenced from SQLModel tables via their relative path
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import mimetypes
+import os
 import re
+import shutil
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import quote
+from uuid import UUID
 
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select
+from sqlalchemy import event, select
+from sqlalchemy.orm import Mapper
 from sqlmodel import Session, SQLModel
 from starlette.datastructures import UploadFile
 
@@ -52,7 +57,8 @@ def resolve_uploads_root(
 ) -> Path:
     """Resolve the local uploads root directory."""
     cfg = config or UploadsConfig()
-    raw = Path(cfg.root)
+    env_root = os.getenv("PARBAKED_UPLOADS_ROOT")
+    raw = Path(env_root) if (env_root and cfg.root == "./uploads") else Path(cfg.root)
     if raw.is_absolute():
         return raw.resolve()
     base = project_root.resolve() if project_root is not None else Path.cwd().resolve()
@@ -239,6 +245,109 @@ def delete_upload(
     return True
 
 
+def delete_row_uploads(
+    table: str,
+    row_id: str | int,
+    *,
+    config: UploadsConfig | None = None,
+    base_dir: Path | None = None,
+    project_root: Path | None = None,
+) -> int:
+    """Delete all uploaded files belonging to ``table`` / ``row_id``.
+
+    Returns the number of files removed.
+    """
+    cfg = config or UploadsConfig()
+    root = (
+        base_dir.resolve()
+        if base_dir is not None
+        else resolve_uploads_root(cfg, project_root=project_root)
+    )
+    try:
+        safe_table = validate_segment(table, "table")
+        safe_row_id = validate_segment(row_id, "row_id")
+    except UploadError:
+        return 0
+    row_dir = (root / safe_table / safe_row_id).resolve()
+    if not row_dir.is_relative_to(root) or not row_dir.is_dir():
+        return 0
+    removed = sum(1 for p in row_dir.rglob("*") if p.is_file())
+    shutil.rmtree(row_dir, ignore_errors=True)
+    table_dir = row_dir.parent
+    if table_dir != root and table_dir.is_relative_to(root):
+        with contextlib.suppress(OSError):
+            table_dir.rmdir()
+    return removed
+
+
+def delete_user_uploads(
+    user_id: str | UUID,
+    *,
+    session: Session,
+    config: UploadsConfig | None = None,
+    project_root: Path | None = None,
+) -> int:
+    """Delete all uploaded files owned by ``user_id`` across consumer tables (#705)."""
+    removed = 0
+    user_id_str = str(user_id)
+    for table_name, sa_table in list(SQLModel.metadata.tables.items()):
+        if "user_id" not in sa_table.c:
+            continue
+        pk_cols = list(sa_table.primary_key.columns)
+        if len(pk_cols) != 1:
+            continue
+        pk_col = pk_cols[0]
+        user_col = sa_table.c.user_id
+        try:
+            col_py = user_col.type.python_type
+        except NotImplementedError:
+            col_py = str
+        lookup_uid: object = user_id
+        if col_py is str:
+            lookup_uid = user_id_str
+        elif col_py is UUID and not isinstance(user_id, UUID):
+            try:
+                lookup_uid = UUID(user_id_str)
+            except ValueError:
+                continue
+        try:
+            rows = session.execute(select(pk_col).where(user_col == lookup_uid)).scalars().all()
+        except Exception:
+            continue
+        for rid in rows:
+            removed += delete_row_uploads(
+                table_name,
+                str(rid),
+                config=config,
+                project_root=project_root,
+            )
+    return removed
+
+
+_ROW_DELETE_HOOK_INSTALLED = False
+
+
+def _install_row_delete_cleanup() -> None:
+    global _ROW_DELETE_HOOK_INSTALLED
+    if _ROW_DELETE_HOOK_INSTALLED:
+        return
+
+    @event.listens_for(Mapper, "after_delete")
+    def _cleanup_uploads_on_row_delete(mapper: Mapper, _connection: object, target: object) -> None:
+        table_name = getattr(mapper.local_table, "name", None)
+        if not table_name:
+            return
+        pk_cols = list(mapper.primary_key)
+        if len(pk_cols) != 1:
+            return
+        pk_val = getattr(target, pk_cols[0].name, None)
+        if pk_val is None:
+            return
+        delete_row_uploads(table_name, str(pk_val))
+
+    _ROW_DELETE_HOOK_INSTALLED = True
+
+
 def _compute_signature(relative_path: str, expires: int, secret: str) -> str:
     payload = f"{relative_path}:{expires}".encode()
     return hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
@@ -306,20 +415,32 @@ def _check_row_access(
         return
     sa_table = SQLModel.metadata.tables.get(table)
     if sa_table is None:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    if "user_id" not in sa_table.c:
         return
-    if "user_id" not in sa_table.c or "id" not in sa_table.c:
-        return
+    pk_cols = list(sa_table.primary_key.columns)
+    if len(pk_cols) != 1:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    pk_col = pk_cols[0]
 
-    # Match both integer and string primary keys cleanly based on column type.
-    lookup_id: int | str = row_id
+    lookup_id: object = row_id
     try:
-        if sa_table.c.id.type.python_type is int and row_id.isdigit():
-            lookup_id = int(row_id)
+        py_type = pk_col.type.python_type
     except NotImplementedError:
-        if row_id.isdigit():
+        py_type = str
+    if py_type is int:
+        try:
             lookup_id = int(row_id)
+        except ValueError:
+            raise HTTPException(status_code=404, detail="Upload not found") from None
+    elif py_type is UUID:
+        try:
+            lookup_id = UUID(row_id)
+        except ValueError:
+            raise HTTPException(status_code=404, detail="Upload not found") from None
+
     with Session(pb.engine) as session:
-        stmt = select(sa_table.c.user_id).where(sa_table.c.id == lookup_id)
+        stmt = select(sa_table.c.user_id).where(pk_col == lookup_id)
         owner_id = session.execute(stmt).scalar_one_or_none()
 
     if owner_id is None:
@@ -330,6 +451,7 @@ def _check_row_access(
 
 def build_uploads_router(pb: Parbaked) -> APIRouter:
     """Build the ``GET /uploads/{table}/{row_id}/{filename}`` router."""
+    _install_row_delete_cleanup()
     router = APIRouter(tags=["uploads"])
 
     @router.get("/uploads/{table}/{row_id}/{filename}")

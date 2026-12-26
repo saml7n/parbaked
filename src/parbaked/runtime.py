@@ -950,6 +950,18 @@ def _create_app_inner(
             with contextlib.suppress(ValueError):
                 sys.path.remove(str(project_root.resolve()))
 
+    # Keep the wildcard kernel upload download route AFTER consumer routes
+    # so literal consumer routes under /uploads/... are never shadowed (#705).
+    upload_routes = [
+        r
+        for r in app.router.routes
+        if getattr(r, "path", None) == "/uploads/{table}/{row_id}/{filename}"
+    ]
+    if upload_routes:
+        for r in upload_routes:
+            app.router.routes.remove(r)
+        app.router.routes.extend(upload_routes)
+
     # Framework-level trailing-slash alias pass (#618 for POST, #666
     # for GET). Runs AFTER every router is mounted (parbaked-owned +
     # consumer ``routes/*.py``) so it picks up the entire GET/POST

@@ -365,3 +365,157 @@ def test_eject_copies_uploads_and_documents_manifest(
     assert "uploads/" in manifest
     assert "uploads/<table>/<row-id>/<filename>" in manifest
     assert "re-attach" in manifest
+
+
+def test_ownership_fails_closed_on_unregistered_table_and_handles_uuid_pk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uuid import uuid4
+
+    class _UuidMemoModel(SQLModel, table=True):
+        __tablename__ = "uuid_memo_705"
+        memo_id: UUID = Field(default_factory=uuid4, primary_key=True)
+        user_id: str
+        file_path: str
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text(
+        'app_name = "uuid_demo"\n[uploads]\nroot = "./uploads"\n'
+    )
+    cfg = ParbakedConfig.from_project_root(tmp_path, database_url=f"sqlite:///{tmp_path / 't.db'}")
+    app = create_app(config=cfg, secrets_file=tmp_path / ".secrets", banner=False)
+    pb = app.state.parbaked
+    SQLModel.metadata.create_all(pb.engine)
+
+    alice = _seed_active_user(pb.engine, "alice_uuid@example.com")
+    bob = _seed_active_user(pb.engine, "bob_uuid@example.com")
+    alice_tok = create_jwt(alice.id, pb.config)
+    bob_tok = create_jwt(bob.id, pb.config)
+
+    # Unregistered table must fail closed (403)
+    unreg_path = tmp_path / "uploads" / "ghost_table" / "1" / "secret.txt"
+    unreg_path.parent.mkdir(parents=True, exist_ok=True)
+    unreg_path.write_bytes(b"ghost")
+
+    memo = _UuidMemoModel(user_id=str(alice.id), file_path="")
+    with Session(pb.engine) as session:
+        session.add(memo)
+        session.commit()
+        session.refresh(memo)
+    memo_file = tmp_path / "uploads" / "uuid_memo_705" / str(memo.memo_id) / "note.txt"
+    memo_file.parent.mkdir(parents=True, exist_ok=True)
+    memo_file.write_bytes(b"alice-memo")
+
+    client = TestClient(app)
+    assert (
+        client.get(
+            "/uploads/ghost_table/1/secret.txt",
+            headers={"Authorization": f"Bearer {bob_tok}"},
+        ).status_code
+        == 403
+    )
+    # Non-id UUID PK: owner gets 200, other user gets 403
+    assert (
+        client.get(
+            f"/uploads/uuid_memo_705/{memo.memo_id}/note.txt",
+            headers={"Authorization": f"Bearer {alice_tok}"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.get(
+            f"/uploads/uuid_memo_705/{memo.memo_id}/note.txt",
+            headers={"Authorization": f"Bearer {bob_tok}"},
+        ).status_code
+        == 403
+    )
+
+
+def test_delete_me_erases_user_uploads_and_invalidates_signed_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text(
+        'app_name = "gdpr_demo"\n[uploads]\nroot = "./uploads"\n'
+    )
+    cfg = ParbakedConfig.from_project_root(tmp_path, database_url=f"sqlite:///{tmp_path / 't.db'}")
+    app = create_app(config=cfg, secrets_file=tmp_path / ".secrets", banner=False)
+    pb = app.state.parbaked
+    if _PhotoUploadTestModel.__tablename__ not in SQLModel.metadata.tables:
+        SQLModel.metadata._add_table(
+            _PhotoUploadTestModel.__tablename__,
+            None,
+            _PhotoUploadTestModel.__table__,
+        )
+    SQLModel.metadata.create_all(pb.engine)
+
+    alice = _seed_active_user(pb.engine, "alice_gdpr@example.com")
+    alice_tok = create_jwt(alice.id, pb.config)
+    row = _PhotoUploadTestModel(user_id=alice.id, caption="bye", image="")
+    with Session(pb.engine) as session:
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+    rel = save_upload(
+        _make_upload("bye.png", b"data", "image/png"),
+        table="photo_upload_test",
+        row_id=row.id,
+        config=pb.config.uploads,
+        base_dir=tmp_path / "uploads",
+    )
+    signed = sign_upload_url(rel, secret=pb.config.jwt_secret, expires_in=300)
+    client = TestClient(app)
+    assert client.get(signed).status_code == 200
+    assert (
+        client.delete("/auth/me", headers={"Authorization": f"Bearer {alice_tok}"}).status_code
+        == 204
+    )
+    assert not (tmp_path / "uploads" / rel).exists()
+    assert client.get(signed).status_code == 404
+
+
+def test_fly_env_override_and_ignore_templates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from parbaked.uploads import resolve_uploads_root
+
+    monkeypatch.setenv("PARBAKED_UPLOADS_ROOT", str(tmp_path / "fly_data_uploads"))
+    assert resolve_uploads_root(UploadsConfig()) == (tmp_path / "fly_data_uploads").resolve()
+
+    repo_root = Path(__file__).resolve().parents[1]
+    assert (
+        "uploads/" in (repo_root / "src/parbaked/cli/templates/starter/gitignore.tpl").read_text()
+    )
+    assert (
+        "uploads/" in (repo_root / "src/parbaked/cli/deploy_templates/dockerignore.tpl").read_text()
+    )
+    assert (
+        'PARBAKED_UPLOADS_ROOT = "/data/uploads"'
+        in (repo_root / "src/parbaked/cli/deploy_templates/fly.toml.tpl").read_text()
+    )
+
+
+def test_standalone_eject_ports_upload_imports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from parbaked.eject import eject
+    from parbaked.mcp.tools.add_model import tool_add_model
+    from parbaked.mcp.tools.add_route import tool_add_route
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "sa_up"\n[uploads]\nroot = "./uploads"\n')
+    (tmp_path / "models.py").write_text("from sqlmodel import Field, SQLModel\n")
+    (tmp_path / "routes").mkdir()
+    assert tool_add_model("Photo", {"image": "file"}, per_user=True)["ok"] is True
+    assert tool_add_route("/api/photos", http_method="post", model="Photo")["ok"] is True
+
+    cfg = ParbakedConfig.from_project_root(tmp_path, database_url=f"sqlite:///{tmp_path / 't.db'}")
+    app = create_app(config=cfg, secrets_file=tmp_path / ".secrets", banner=False)
+    export_dir = tmp_path / "standalone_out"
+    eject(export_dir, config=app.state.parbaked.config, standalone=True)
+
+    ported_route = (export_dir / "routes" / "api" / "photos.py").read_text()
+    assert "from parbaked" not in ported_route
+    assert "from main import" in ported_route
+    main_py = (export_dir / "main.py").read_text()
+    assert "/uploads/{table}/{row_id}/{filename}" in main_py

@@ -157,6 +157,66 @@ def _get_session(request: Request) -> Iterator[Session]:
         yield session
 
 
+get_session = _get_session
+
+
+class UploadError(Exception):
+    def __init__(self, message: str, *, status_code: int = 400) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def resolve_uploads_root(config: object = None, *, project_root: Path | None = None) -> Path:
+    raw = os.getenv("PARBAKED_UPLOADS_ROOT") or getattr(config, "root", "./uploads")
+    p = Path(raw)
+    if p.is_absolute():
+        return p.resolve()
+    base = project_root.resolve() if project_root is not None else _ROOT.resolve()
+    return (base / p).resolve()
+
+
+def save_upload(
+    file: object,
+    *,
+    table: str,
+    row_id: str | int,
+    config: object = None,
+    base_dir: Path | None = None,
+) -> str:
+    import re
+
+    root = base_dir.resolve() if base_dir is not None else resolve_uploads_root(config)
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", getattr(file, "filename", "") or "upload").strip(
+        "."
+    )
+    if not safe_name or ".." in safe_name:
+        raise UploadError("Invalid filename.", status_code=400)
+    dest = (root / str(table) / str(row_id) / safe_name).resolve()
+    if not dest.is_relative_to(root):
+        raise UploadError("Resolved upload path escapes uploads root.", status_code=400)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    data = file.file.read()  # type: ignore[attr-defined]
+    max_bytes = getattr(config, "max_size_bytes", 10 * 1024 * 1024)
+    if len(data) > max_bytes:
+        raise UploadError("File exceeds maximum allowed size.", status_code=413)
+    dest.write_bytes(data)
+    return f"{table}/{row_id}/{safe_name}"
+
+
+def delete_upload(
+    relative_path: str,
+    *,
+    config: object = None,
+    base_dir: Path | None = None,
+) -> bool:
+    root = base_dir.resolve() if base_dir is not None else resolve_uploads_root(config)
+    target = (root / relative_path).resolve()
+    if not target.is_relative_to(root) or not target.is_file():
+        return False
+    target.unlink()
+    return True
+
+
 _Session = Annotated[Session, Depends(_get_session)]
 _Credential = Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)]
 
@@ -638,6 +698,28 @@ def create_app() -> FastAPI:
     hooks = import_module("hooks") if (_ROOT / "hooks.py").is_file() else None
     _mount_accounts(app, hooks)
     _mount_routes(app)
+
+    @app.get("/uploads/{table}/{row_id}/{filename}")
+    def _serve_upload(
+        table: str,
+        row_id: str,
+        filename: str,
+        _user: User = Depends(current_user),
+    ) -> Response:
+        from fastapi.responses import FileResponse
+
+        root = resolve_uploads_root()
+        target = (root / table / row_id / filename).resolve()
+        if not target.is_relative_to(root) or not target.is_file():
+            raise HTTPException(404, "Upload not found")
+        return FileResponse(
+            target,
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'none'; sandbox",
+            },
+        )
+
     _add_trailing_slash_aliases(app)
     web = _ROOT / "web"
     if web.is_dir():

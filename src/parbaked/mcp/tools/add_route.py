@@ -634,17 +634,23 @@ def tool_add_route(
         use_auth = requires_auth or has_user_id
         effective_requires_auth = use_auth
         param_name_set = set(param_names)
+        other_type_map = {fname: ftype for fname, ftype, _ in other_fields}
+        file_name_set = {fname for fname, _ in file_fields}
         sig_parts: list[str] = ["_pb_request: Request"]
-        if param_sig:
-            sig_parts.append(param_sig)
+        needs_path_import = False
+        for pname in param_names:
+            if pname in file_name_set:
+                needs_path_import = True
+                sig_parts.append(f'{pname}_path: str = Path(..., alias="{pname}")')
+            else:
+                ptype = other_type_map.get(pname, "str")
+                sig_parts.append(f"{pname}: {ptype}")
         for fname, ftype, is_opt in other_fields:
             if fname in param_name_set:
                 continue
             default_expr = "Form(default=None)" if is_opt else "Form(...)"
             sig_parts.append(f"{fname}: {ftype} = {default_expr}")
         for fname, is_optional in file_fields:
-            if fname in param_name_set:
-                continue
             if is_optional:
                 sig_parts.append(f"{fname}: UploadFile | None = File(default=None)")
             else:
@@ -670,11 +676,14 @@ def tool_add_route(
             init_args.append(f"{fname}=None" if is_optional else f'{fname}=""')
         init_str = ", ".join(init_args)
         has_form_fields = any(fname not in param_name_set for fname, _, _ in other_fields)
-        fastapi_imports = (
-            "APIRouter, Depends, File, Form, HTTPException, Request, UploadFile"
-            if has_form_fields
-            else "APIRouter, Depends, File, HTTPException, Request, UploadFile"
-        )
+        fi_list = ["APIRouter", "Depends", "File"]
+        if has_form_fields:
+            fi_list.append("Form")
+        fi_list.append("HTTPException")
+        if needs_path_import:
+            fi_list.append("Path")
+        fi_list.extend(["Request", "UploadFile"])
+        fastapi_imports = ", ".join(fi_list)
         save_lines: list[str] = []
         for fname, is_optional in file_fields:
             if is_optional:
@@ -710,8 +719,8 @@ def tool_add_route(
             "router = APIRouter()\n\n\n"
             f'@router.post("{decorator_path}")\n'
             f"def handler({sig}):\n"
-            "    _pb = _pb_request.app.state.parbaked\n"
-            "    _pb_uploads_cfg = _pb.config.uploads\n"
+            "    _pb = getattr(_pb_request.app.state, 'parbaked', None)\n"
+            "    _pb_uploads_cfg = getattr(getattr(_pb, 'config', None), 'uploads', None)\n"
             "    _pb_uploads_root = resolve_uploads_root(\n"
             "        _pb_uploads_cfg, project_root=getattr(_pb, 'project_root', None)\n"
             "    )\n"

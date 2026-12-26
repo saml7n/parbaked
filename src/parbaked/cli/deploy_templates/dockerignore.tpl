@@ -37,6 +37,7 @@ __pycache__/
 *.db-journal
 *.db-shm
 *.db-wal
+uploads/
 
 # Git metadata — large, never read at runtime.
 .git/
