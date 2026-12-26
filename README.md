@@ -183,7 +183,7 @@ from parbaked.runtime import create_app
 app = create_app()
 ```
 
-Then `gunicorn -k uvicorn.workers.UvicornWorker wsgi:app --workers 4`. See [AGENTS.md](https://github.com/saml7n/parbaked/blob/main/AGENTS.md) for the full advanced section.
+Then `gunicorn -k uvicorn.workers.UvicornWorker wsgi:app --workers 1` (parbaked is single-process: extra workers refuse to boot while the first holds the database lock). See [AGENTS.md](https://github.com/saml7n/parbaked/blob/main/AGENTS.md) for the full advanced section.
 
 ## Install
 
