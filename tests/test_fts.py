@@ -6,6 +6,7 @@ from contextlib import closing
 import pytest
 from fastapi import Depends
 from fastapi.testclient import TestClient
+from sqlalchemy import Index, UniqueConstraint, text
 from sqlalchemy.engine import Engine
 from sqlmodel import Field, Session, SQLModel, create_engine
 
@@ -248,6 +249,31 @@ def test_lifecycle_respects_session_rollback(notes_db, note_model, index):
         assert index.search(session, "transaction") == []
 
 
+def test_drop_stale_index_after_column_rename(notes_db, note_model, index):
+    index.ensure(notes_db)
+    with notes_db.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO fts_test_note (title, body) VALUES ('fresh', 'stale')")
+        conn.exec_driver_sql("ALTER TABLE fts_test_note RENAME COLUMN body TO old_body")
+        conn.exec_driver_sql("ALTER TABLE fts_test_note ADD COLUMN body TEXT")
+
+    replacement = FTSIndex(note_model, ["title"])
+    with pytest.raises(FTSError, match="does not match"):
+        replacement.ensure(notes_db)
+    replacement.drop(notes_db)
+    with notes_db.connect() as conn:
+        assert (
+            conn.exec_driver_sql(
+                "SELECT name FROM sqlite_schema WHERE name GLOB 'fts_test_note_fts*'"
+            ).all()
+            == []
+        )
+        assert conn.exec_driver_sql("SELECT old_body FROM fts_test_note").scalar_one() == "stale"
+    replacement.ensure(notes_db)
+    with Session(notes_db) as session:
+        assert [item.title for item in replacement.search(session, "fresh")] == ["fresh"]
+        assert replacement.search(session, "stale") == []
+
+
 @pytest.mark.skipif(not hasattr(sqlite3.Connection, "autocommit"), reason="requires Python 3.12")
 def test_engine_lifecycle_ends_explicit_transactions_in_autocommit(tmp_path, note_model, index):
     path = tmp_path / "notes.db"
@@ -331,6 +357,64 @@ def test_requires_table_model():
 
     with pytest.raises(FTSError, match="table=True"):
         FTSIndex(RequestModel, ["value"])
+
+
+@pytest.fixture(scope="module")
+def rowid_model():
+    class SearchKeys(SQLModel, table=True):
+        __table_args__ = (
+            UniqueConstraint("constrained"),
+            Index("ix_search_keys_indexed", "indexed", unique=True),
+            Index(
+                "ix_search_keys_partial", "partial", unique=True, sqlite_where=text("partial > 0")
+            ),
+            Index("ix_search_keys_composite", "composite", "title", unique=True),
+        )
+
+        primary_a: int = Field(primary_key=True)
+        primary_b: int = Field(primary_key=True)
+        flagged: int = Field(unique=True)
+        constrained: int
+        indexed: int
+        partial: int
+        composite: int
+        string_key: str = Field(unique=True)
+        title: str
+
+    yield SearchKeys
+    SQLModel.metadata.remove(SearchKeys.__table__)
+
+
+@pytest.mark.parametrize("rowid_column", ["flagged", "constrained", "indexed"])
+def test_accepts_single_column_integer_unique_keys(rowid_model, rowid_column):
+    engine = create_engine("sqlite://")
+    try:
+        rowid_model.__table__.create(engine)
+        index = FTSIndex(rowid_model, ["title"], rowid_column=rowid_column)
+        index.ensure(engine)
+        with Session(engine) as session:
+            session.add(
+                rowid_model(
+                    primary_a=1,
+                    primary_b=1,
+                    flagged=2,
+                    constrained=3,
+                    indexed=4,
+                    partial=5,
+                    composite=6,
+                    string_key="unique",
+                    title="searchable",
+                )
+            )
+            assert [item.title for item in index.search(session, "searchable")] == ["searchable"]
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("rowid_column", ["primary_a", "partial", "composite", "string_key"])
+def test_rejects_keys_that_are_not_globally_unique_integers(rowid_model, rowid_column):
+    with pytest.raises(FTSError, match="uniquely constrained integer"):
+        FTSIndex(rowid_model, ["title"], rowid_column=rowid_column)
 
 
 @pytest.mark.parametrize(

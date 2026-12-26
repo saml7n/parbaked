@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from itertools import groupby
 from typing import Generic, TypeVar
 
-from sqlalchemy import Column, column, func, literal_column, table
+from sqlalchemy import Column, Integer, UniqueConstraint, column, func, literal_column, table
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.sql import quoted_name
@@ -38,6 +38,27 @@ def _identifier(value: str) -> str:
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", value):
         raise FTSError(f"Invalid FTS5 SQL identifier: {value!r}")
     return f'"{value}"'
+
+
+def _unique_column(col: Column) -> bool:
+    source = col.table
+    return bool(
+        (col.primary_key and len(source.primary_key.columns) == 1)
+        or col.unique
+        or any(
+            isinstance(constraint, UniqueConstraint)
+            and len(constraint.columns) == 1
+            and constraint.columns.contains_column(col)
+            for constraint in source.constraints
+        )
+        or any(
+            index.unique
+            and len(index.expressions) == 1
+            and index.expressions[0] is col
+            and index.dialect_options["sqlite"].get("where") is None
+            for index in source.indexes
+        )
+    )
 
 
 def _dialect(bind: Engine | Session):
@@ -134,6 +155,10 @@ class FTSIndex(Generic[T]):
         self._rowid_column: Column = by_name[rowid_column]
         if self._rowid_column.nullable and not self._rowid_column.primary_key:
             raise FTSError("FTS5 row ID column must not be nullable")
+        if not isinstance(self._rowid_column.type, Integer) or not _unique_column(
+            self._rowid_column
+        ):
+            raise FTSError("FTS5 row ID column must be a uniquely constrained integer")
         if not isinstance(tokenizer, str) or not re.fullmatch(r"\w+(?: \w+)*", tokenizer, re.ASCII):
             raise FTSError(f"Invalid FTS5 tokenizer: {tokenizer!r}")
         self._tokenizer = tokenizer
@@ -196,11 +221,15 @@ class FTSIndex(Generic[T]):
             )
 
     @staticmethod
-    def _exists(conn: Connection, kind: str, name: str, ddl: str) -> bool:
-        row = conn.exec_driver_sql(
-            "SELECT sql FROM main.sqlite_schema WHERE type = ? AND name = ? COLLATE NOCASE",
+    def _schema_entry(conn: Connection, kind: str, name: str):
+        return conn.exec_driver_sql(
+            "SELECT sql, tbl_name FROM main.sqlite_schema "
+            "WHERE type = ? AND name = ? COLLATE NOCASE",
             (kind.lower(), name),
         ).one_or_none()
+
+    def _exists(self, conn: Connection, kind: str, name: str, ddl: str) -> bool:
+        row = self._schema_entry(conn, kind, name)
         if row is not None and row.sql != ddl:
             raise FTSError(
                 f"Existing SQLite {kind.lower()} {name!r} does not match this FTS5 index"
@@ -231,9 +260,27 @@ class FTSIndex(Generic[T]):
     def drop(self, engine_or_session: Engine | Session) -> None:
         """Remove the index and its triggers, leaving source rows untouched."""
         with self._write(engine_or_session) as conn:
+            existing = self._schema_entry(conn, "TABLE", self.table_name)
+            name = re.escape(self.table_name)
+            ddl_prefix = (
+                rf"""CREATE\s+VIRTUAL\s+TABLE\s+(?:"{name}"|'{name}'|`{name}`|\[{name}\]|{name})"""
+                r"""\s+USING\s+(?:"fts5"|'fts5'|`fts5`|\[fts5\]|fts5)\s*\("""
+            )
+            if existing is not None and not re.match(ddl_prefix, existing.sql, re.IGNORECASE):
+                raise FTSError(
+                    f"Existing SQLite table {self.table_name!r} does not match an FTS5 index"
+                )
+            source_name = self._rowid_column.table.name.lower()
             for kind, name, ddl in reversed(tuple(self._definitions())):
-                if self._exists(conn, kind, name, ddl):
-                    conn.exec_driver_sql(f"DROP {kind} main.{_identifier(name)}")
+                if kind == "TRIGGER":
+                    trigger = self._schema_entry(conn, kind, name)
+                    if trigger is None or trigger.tbl_name.lower() != source_name:
+                        continue
+                    if existing is None and trigger.sql != ddl:
+                        continue
+                    conn.exec_driver_sql(f"DROP TRIGGER main.{_identifier(name)}")
+            if existing is not None:
+                conn.exec_driver_sql(f"DROP TABLE main.{self._fts}")
 
     def _search(
         self,
