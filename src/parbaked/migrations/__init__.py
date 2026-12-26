@@ -34,7 +34,8 @@ from parbaked.migrations._010_email_change_nonce import up as _010
 from parbaked.migrations._011_approval_decision_nonce import up as _011
 from parbaked.migrations._012_invites_and_magic_link import up as _012
 from parbaked.migrations._013_lockout_and_pwd_iat import up as _013
-from parbaked.migrations._014_api_keys import up as _014
+from parbaked.migrations._014_jobs_recurring import up as _014
+from parbaked.migrations._015_api_keys import up as _015
 from parbaked.migrations._runner import (
     LATEST_VERSION,
     MigrationResult,
@@ -129,7 +130,23 @@ from parbaked.migrations._runner import (
 # PRAGMA-guarded ``ALTER TABLE ADD COLUMN`` so the migration is a no-op
 # on fresh DBs where ``create_all`` already planted the column from the
 # updated :class:`User` model.
-MIGRATIONS = [_001, _002, _003, _004, _005, _006, _007, _008, _009, _010, _011, _012, _013, _014]
+MIGRATIONS = [
+    _001,
+    _002,
+    _003,
+    _004,
+    _005,
+    _006,
+    _007,
+    _008,
+    _009,
+    _010,
+    _011,
+    _012,
+    _013,
+    _014,
+    _015,
+]
 
 __all__ = [
     "MIGRATIONS",

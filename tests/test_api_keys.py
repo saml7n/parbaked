@@ -543,11 +543,11 @@ def test_cli_api_keys_subprocess_json_and_human(tmp_path: Path) -> None:
     assert json.loads(rev_all.stdout)["revoked_count"] == 2
 
 
-def test_migration_014_and_eject_and_log_redaction(
+def test_migration_015_and_eject_and_log_redaction(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    # Migration 014 creates _parbaked_api_keys on an existing DB.
+    # Migration 015 creates _parbaked_api_keys on an existing DB.
     db_path = tmp_path / "mig.db"
     engine = create_engine(f"sqlite:///{db_path}")
     SQLModel.metadata.create_all(engine)

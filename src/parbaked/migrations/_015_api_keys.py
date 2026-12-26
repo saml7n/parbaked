@@ -1,4 +1,4 @@
-"""Migration 0014: add ``_parbaked_api_keys`` table for per-user API keys (#1028)."""
+"""Migration 0015: add ``_parbaked_api_keys`` table for per-user API keys (#1028)."""
 
 from sqlalchemy.engine import Connection
 

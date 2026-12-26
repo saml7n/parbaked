@@ -249,7 +249,10 @@ from parbaked.mcp.tools.jobs import (  # noqa: E402
     _VALID_JOBS_LIST_STATUSES,  # noqa: F401
     tool_jobs_cancel,
     tool_jobs_list,
+    tool_jobs_pause,
     tool_jobs_purge,
+    tool_jobs_recurring,
+    tool_jobs_resume,
     tool_jobs_retry,
 )
 from parbaked.mcp.tools.scaffold import tool_eject, tool_scaffold  # noqa: E402
@@ -426,6 +429,18 @@ TOOLS: dict[str, tuple[str, Callable[..., dict[str, Any]]]] = {
         "wiped). `older_than` accepts 'Nd' or 'Nh' (default: '7d'). "
         "Returns the deleted-row count. Mirrors `parbaked jobs purge` (#446).",
         tool_jobs_purge,
+    ),
+    "jobs_recurring": (
+        "List recurring job schedules, pause state, and next/last run times (UTC).",
+        tool_jobs_recurring,
+    ),
+    "jobs_pause": (
+        "Pause a recurring schedule by key and cancel its pending run; running jobs finish.",
+        tool_jobs_pause,
+    ),
+    "jobs_resume": (
+        "Resume a recurring schedule by key at its next future run.",
+        tool_jobs_resume,
     ),
 }
 
