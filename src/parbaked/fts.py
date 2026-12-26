@@ -20,6 +20,10 @@ from sqlmodel import Session, SQLModel, select
 from parbaked.exceptions import ParbakedError
 
 T = TypeVar("T", bound=SQLModel)
+_SQL_TOKENS = re.compile(
+    r"""--[^\n]*|/\*.*?\*/|"(?:[^"]|"")*"|'(?:[^']|'')*'|`(?:[^`]|``)*`|\[[^\]]*\]|[\w$]+|\S""",
+    re.DOTALL,
+)
 
 
 class FTSError(ParbakedError):
@@ -39,6 +43,57 @@ def _identifier(value: str) -> str:
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", value):
         raise FTSError(f"Invalid FTS5 SQL identifier: {value!r}")
     return f'"{value}"'
+
+
+def _references_table(ddl: str, table_name: str) -> bool:
+    tokens = [t.lower() for t in _SQL_TOKENS.findall(ddl) if not t.startswith(("--", "/*"))]
+    start = next((i for i, t in enumerate(tokens) if t in {"when", "begin"}), len(tokens))
+    from_levels: set[int] = set()
+    depth = 0
+    for pos in range(start, len(tokens)):
+        token = tokens[pos]
+        if token == "(":
+            depth += 1
+        elif token == ")":
+            from_levels.discard(depth)
+            depth -= 1
+        elif token in {
+            "where",
+            "group",
+            "order",
+            "having",
+            "limit",
+            "window",
+            "returning",
+            "union",
+            "except",
+            "intersect",
+            ";",
+        }:
+            from_levels.discard(depth)
+        elif token == "from":
+            from_levels.add(depth)
+        if token not in {"into", "update", "from", "join"} and not (
+            token == "," and depth in from_levels
+        ):
+            continue
+
+        name_pos = pos + 1
+        if token == "update" and tokens[name_pos : name_pos + 1] == ["or"]:
+            name_pos += 2
+        while name_pos < len(tokens) and tokens[name_pos] == "(":
+            if token in {"from", "join"}:
+                from_levels.add(depth + name_pos - pos)
+            name_pos += 1
+        if name_pos + 2 < len(tokens) and tokens[name_pos + 1] == ".":
+            name_pos += 2
+        if name_pos < len(tokens):
+            name = tokens[name_pos]
+            if name[0] in "\"'`[":
+                name = name[1:-1]
+            if name == table_name.lower():
+                return True
+    return False
 
 
 def _unique_column(col: Column) -> bool:
@@ -289,7 +344,7 @@ class FTSIndex(Generic[T]):
         return any(option[0].strip().lower() == source_option for option in options)
 
     def drop(self, engine_or_session: Engine | Session) -> None:
-        """Remove the index and its triggers, leaving source rows untouched."""
+        """Remove the index and its triggers unless a custom trigger uses it."""
         with self._write(engine_or_session) as conn:
             existing = self._schema_entry(conn, "TABLE", self.table_name)
             if existing is not None and not self._owns_virtual_table(existing.sql):
@@ -297,6 +352,7 @@ class FTSIndex(Generic[T]):
                     f"Existing SQLite table {self.table_name!r} does not match an FTS5 index"
                 )
             target = _identifier(existing.name) if existing is not None else self._fts
+            owned_triggers: set[str] = set()
             for event in ("INSERT", "UPDATE", "DELETE"):
                 trigger = self._schema_entry(conn, "TRIGGER", f"{self.table_name}_{event.lower()}")
                 if trigger is None:
@@ -314,7 +370,21 @@ class FTSIndex(Generic[T]):
                     f"({columns},"
                 )
                 if trigger.sql.lower().startswith(prefix.lower()):
-                    conn.exec_driver_sql(f"DROP TRIGGER main.{name}")
+                    owned_triggers.add(trigger.name)
+            if existing is not None:
+                triggers = conn.exec_driver_sql(
+                    "SELECT name, sql FROM main.sqlite_schema WHERE type = 'trigger' ORDER BY name"
+                )
+                for trigger in triggers:
+                    if trigger.name not in owned_triggers and _references_table(
+                        trigger.sql, existing.name
+                    ):
+                        raise FTSError(
+                            f"Cannot drop FTS5 index {existing.name!r}: "
+                            f"custom trigger {trigger.name!r} still references it"
+                        )
+            for name in sorted(owned_triggers):
+                conn.exec_driver_sql(f"DROP TRIGGER main.{_identifier(name)}")
             if existing is not None:
                 conn.exec_driver_sql(f"DROP TABLE main.{target}")
 

@@ -336,19 +336,51 @@ def test_drop_preserves_unrelated_trigger_with_reserved_trigger_name(notes_db, i
         assert conn.exec_driver_sql("SELECT count(*) FROM update_log").scalar_one() == 1
 
 
-def test_drop_preserves_trigger_that_writes_to_index_without_rowid(notes_db, index):
+@pytest.mark.parametrize("target", ['"FTS_TEST_NOTE_FTS"', "fts_test_note_fts"])
+def test_drop_refuses_to_strand_custom_trigger_that_writes_without_rowid(notes_db, index, target):
     index.ensure(notes_db)
     with notes_db.begin() as conn:
         conn.exec_driver_sql("DROP TRIGGER fts_test_note_fts_insert")
         conn.exec_driver_sql(
             'CREATE TRIGGER "fts_test_note_fts_insert" AFTER INSERT ON "fts_test_note" '
-            'BEGIN INSERT INTO "fts_test_note_fts" ("title") VALUES (new."title"); END'
+            f'BEGIN INSERT INTO {target} ("title") VALUES (new."title"); END'
         )
-    index.drop(notes_db)
-    with notes_db.connect() as conn:
+    with pytest.raises(FTSError, match="custom trigger 'fts_test_note_fts_insert'"):
+        index.drop(notes_db)
+    with notes_db.begin() as conn:
         assert conn.exec_driver_sql(
-            "SELECT name FROM sqlite_schema WHERE name GLOB 'fts_test_note_fts*'"
-        ).scalars().all() == ["fts_test_note_fts_insert"]
+            "SELECT name FROM sqlite_schema WHERE name IN "
+            "('fts_test_note_fts', 'fts_test_note_fts_insert', "
+            "'fts_test_note_fts_update', 'fts_test_note_fts_delete') ORDER BY name"
+        ).scalars().all() == [
+            "fts_test_note_fts",
+            "fts_test_note_fts_delete",
+            "fts_test_note_fts_insert",
+            "fts_test_note_fts_update",
+        ]
+        conn.exec_driver_sql("INSERT INTO fts_test_note (title) VALUES ('still searchable')")
+        assert (
+            conn.exec_driver_sql(
+                "SELECT rowid FROM fts_test_note_fts WHERE fts_test_note_fts MATCH 'searchable'"
+            ).scalar_one()
+            == 1
+        )
+
+
+def test_drop_refuses_to_strand_trigger_on_another_table_that_reads_index(notes_db, index):
+    index.ensure(notes_db)
+    with notes_db.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE report_request (id INTEGER)")
+        conn.exec_driver_sql(
+            "CREATE TRIGGER prepare_report AFTER INSERT ON report_request BEGIN "
+            "SELECT count(*) FROM main./* table */[FTS_TEST_NOTE_FTS]; END"
+        )
+    with pytest.raises(FTSError, match="custom trigger 'prepare_report'"):
+        index.drop(notes_db)
+    with notes_db.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO report_request (id) VALUES (1)")
+        conn.exec_driver_sql("DROP TRIGGER prepare_report")
+    index.drop(notes_db)
 
 
 def test_drop_without_index_only_cleans_up_triggers_on_source_table(notes_db, index):
