@@ -10,10 +10,13 @@ from importlib.abc import MetaPathFinder
 from importlib.machinery import ModuleSpec, PathFinder, SourceFileLoader
 from pathlib import Path
 from types import CodeType, ModuleType
+from weakref import WeakKeyDictionary
 
 from sqlmodel import SQLModel
 
 from parbaked._path_utils import ensure_project_root_importable
+
+_MODEL_IMPORTS: WeakKeyDictionary[ModuleType, set[str]] = WeakKeyDictionary()
 
 
 class _FreshSourceLoader(SourceFileLoader):
@@ -56,17 +59,37 @@ def _mapped_modules() -> set[str]:
     return {mapper.class_.__module__ for mapper in SQLModel._sa_registry.mappers}
 
 
-def _keep_module(name: str, mapped: set[str]) -> bool:
-    return name in mapped or name.split(".", 1)[0] in {"models", "parbaked"}
+def _model_dependencies(sources: dict[str, ModuleType], loaded: set[str]) -> set[str]:
+    pending = list(loaded | _mapped_modules())
+    pending.extend(name for name in sources if name.split(".", 1)[0] == "models")
+    dependencies = set()
+    while pending:
+        name = pending.pop()
+        if name in dependencies or name not in sources:
+            continue
+        dependencies.add(name)
+        for value in tuple(vars(sources[name]).values()):
+            if isinstance(value, ModuleType):
+                pending.append(value.__name__)
+            elif isinstance(value, type):
+                pending.append(value.__module__)
+    return dependencies
+
+
+def _keep_module(name: str, models: set[str]) -> bool:
+    return name in models or name.split(".", 1)[0] in {"models", "parbaked"}
 
 
 @contextmanager
 def project_seed_imports(root: Path) -> Iterator[None]:
     """Make the project and its dependencies importable without stale helper bytecode."""
+    from parbaked.runtime import _autoload_consumer_models
+
     finder = _ProjectSourceFinder(root)
     added = [str(root)] if ensure_project_root_importable(root) else []
     displaced: dict[str, ModuleType] = {}
     before = set(sys.modules)
+    models: set[str] = set()
     try:
         for path in (
             *sorted(finder.venv.glob("lib/python*/site-packages")),
@@ -76,24 +99,33 @@ def project_seed_imports(root: Path) -> Iterator[None]:
                 sys.path.append(str(path))
                 added.append(str(path))
 
-        mapped = _mapped_modules()
-        for name, module in tuple(sys.modules.items()):
-            if not _keep_module(name, mapped) and finder.is_project_source(
-                getattr(module, "__file__", None)
-            ):
-                displaced[name] = sys.modules.pop(name)
-
         importlib.invalidate_caches()
         sys.meta_path.insert(0, finder)
+        _autoload_consumer_models(root)
+        sources = {
+            name: module
+            for name, module in tuple(sys.modules.items())
+            if finder.is_project_source(getattr(module, "__file__", None))
+        }
+        loaded = sources.keys() - before
+        consumer_models = sources.get("models")
+        if consumer_models is not None:
+            loaded.update(_MODEL_IMPORTS.get(consumer_models, ()))
+        models = _model_dependencies(sources, loaded)
+        if consumer_models is not None:
+            _MODEL_IMPORTS[consumer_models] = models
+        for name in sources:
+            if not _keep_module(name, models):
+                displaced[name] = sys.modules.pop(name)
         yield
     finally:
         with suppress(ValueError):
             sys.meta_path.remove(finder)
-        mapped = _mapped_modules()
+        models.update(_mapped_modules())
         for name, module in tuple(sys.modules.items()):
             if (
                 (name not in before or name in displaced)
-                and not _keep_module(name, mapped)
+                and not _keep_module(name, models)
                 and finder.is_project_source(getattr(module, "__file__", None))
             ):
                 sys.modules.pop(name, None)

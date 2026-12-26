@@ -71,6 +71,8 @@ def test_idempotent_seed_creates_and_preserves_fixtures(project: Path) -> None:
         "def seed(session):\n"
         "    from models import SeedNote\n"
         "    user, user_created = ensure_user(session, ' Demo@Example.test ', name='Demo')\n"
+        "    assert user.approved_at >= user.created_at\n"
+        "    assert user.email_verified_at >= user.created_at\n"
         "    _, note_created = get_or_create(session, SeedNote, owner_id=user.id, "
         "defaults={'title': 'Welcome'})\n"
         "    ensure_user(session, 'pending@example.test', status='pending', verified=False)\n"
@@ -358,6 +360,44 @@ def test_mcp_reloads_cached_helper_even_after_same_size_edit(
         assert sys.modules[helper.stem] is previously_loaded
     finally:
         sys.modules.pop(helper.stem, None)
+
+
+def test_mcp_keeps_model_enum_identity_across_seeds(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (project / "seed_test_enums.py").write_text(
+        "from enum import Enum\nclass FixtureState(Enum):\n    READY = 'ready'\n",
+        encoding="utf-8",
+    )
+    (project / "models.py").write_text(
+        "from sqlmodel import Field, SQLModel\n"
+        "from seed_test_enums import FixtureState\n"
+        "class SeedEnumNote(SQLModel, table=True):\n"
+        "    id: int = Field(primary_key=True)\n"
+        "    state: FixtureState\n",
+        encoding="utf-8",
+    )
+    (project / "seed.py").write_text(
+        "from models import SeedEnumNote\n"
+        "from parbaked.seed import get_or_create\n"
+        "from seed_test_enums import FixtureState\n"
+        "def seed(session):\n"
+        "    note, created = get_or_create(session, SeedEnumNote, id=1, "
+        "defaults={'state': FixtureState.READY})\n"
+        "    session.refresh(note)\n"
+        "    return {'created': created, 'same_enum': note.state is FixtureState.READY}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delitem(sys.modules, "models", raising=False)
+    monkeypatch.delitem(sys.modules, "seed_test_enums", raising=False)
+    try:
+        assert mcp.tool_seed()["result"] == {"created": True, "same_enum": True}
+        assert mcp.tool_seed()["result"] == {"created": False, "same_enum": True}
+    finally:
+        sys.modules.pop("models", None)
+        sys.modules.pop("seed_test_enums", None)
+        if (table := SQLModel.metadata.tables.get("seedenumnote")) is not None:
+            SQLModel.metadata.remove(table)
 
 
 @pytest.mark.parametrize("windows_layout", [False, True])

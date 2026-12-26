@@ -49,12 +49,14 @@ def ensure_user(
     if user is not None:
         return user, False
     resolved_status = UserStatus(status)
+    password_hash = hash_password(password)
     now = datetime.now(UTC)
     user = User(
         email=email,
         name=name,
-        password_hash=hash_password(password),
+        password_hash=password_hash,
         status=resolved_status,
+        created_at=now,
         email_verified_at=now if verified else None,
         approved_at=now if resolved_status == UserStatus.active else None,
     )
@@ -132,7 +134,6 @@ def run_seed(
     from parbaked.app import _install_sqlite_fk_pragma, _resolve_relative_sqlite_url
     from parbaked.cli._db import create_project_engine, hold_restore_lock
     from parbaked.migrations import LATEST_VERSION, apply_migrations, current_version
-    from parbaked.runtime import _autoload_consumer_models
 
     imports = ExitStack()
     try:
@@ -158,7 +159,6 @@ def run_seed(
                 f"No seed file at {target}. Define `def seed(session): ...` in seed.py."
             )
         imports.enter_context(project_seed_imports(project_root))
-        _autoload_consumer_models(project_root)
         seed = getattr(_import_seed(target), "seed", None)
         if (
             not callable(seed)
