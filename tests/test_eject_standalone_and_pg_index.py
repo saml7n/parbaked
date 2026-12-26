@@ -150,6 +150,44 @@ def test_sqlite_eject_round_trip_preserves_consumer_constraints(
         assert restored.execute("SELECT id FROM stock").fetchall() == []
 
 
+@pytest.mark.parametrize("standalone", [False, True], ids=["default", "standalone"])
+def test_sqlite_eject_preserves_conditional_checks_on_enum_tables(
+    project: Path, standalone: bool
+) -> None:
+    Table(
+        "rating",
+        SQLModel.metadata,
+        Column("id", Integer, primary_key=True),
+        Column("score", Integer, nullable=False),
+        Column("state", Enum("ready", "held", native_enum=False), nullable=False),
+        CheckConstraint("score > 0", name="postgres_score").ddl_if(dialect="postgresql"),
+        CheckConstraint("score < -1", name="disabled_score").ddl_if(
+            callable_=lambda ddl, target, bind, *, state, **kw: state, state=False
+        ),
+    )
+    eject(project / "bootstrap")
+    with sqlite3.connect(project / "source.db") as source:
+        source.execute("INSERT INTO rating VALUES (1, -1, 'ready')")
+
+    out = eject(project / "export", standalone=standalone)
+    assert (
+        "CONSTRAINT postgres_score CHECK (score > 0)" in (out / "schema.postgres.sql").read_text()
+    )
+    ddl = (out / "schema.sqlite.sql").read_text()
+    assert (out / "schema.sql").read_text() == ddl
+    assert "postgres_score" not in ddl
+    assert "disabled_score" not in ddl
+    with sqlite3.connect(project / "restored.db") as restored:
+        restored.executescript(ddl)
+        with (out / "data/rating.csv").open(newline="") as rows:
+            reader = csv.reader(rows)
+            next(reader)
+            restored.executemany("INSERT INTO rating VALUES (?, ?, ?)", reader)
+        assert restored.execute("SELECT * FROM rating").fetchall() == [(1, -1, "ready")]
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+            restored.execute("UPDATE rating SET state = 'unknown'")
+
+
 def test_postgres_export_omits_unique_job_index_after_sqlite_migration_conflict(project: Path):
     eject(project / "bootstrap")
     engine = create_engine(f"sqlite:///{project / 'source.db'}")
