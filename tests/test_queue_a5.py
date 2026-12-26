@@ -786,10 +786,32 @@ def test_worker_stop_before_launch_preserves_retry_budget(
         assert (row.status, row.attempts) == ("done", attempts)
 
 
+def _unavailable_shared_memory(*args, **kwargs) -> None:
+    raise OSError("Shared memory is unavailable")
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+def test_timed_job_runs_without_shared_memory(
+    patched_active_file, file_engine, monkeypatch, tmp_path
+) -> None:
+    ctx = multiprocessing.get_context("spawn")
+    monkeypatch.setattr(ctx, "RawValue", _unavailable_shared_memory)
+    ran = tmp_path / "ran"
+    fn = pq.register(timeout=10, max_attempts=1)(_touch_job_marker)
+    job = pq.enqueue(fn, path=str(ran))
+
+    assert JobWorker(file_engine)._tick()
+    assert ran.exists()
+    with Session(file_engine) as session:
+        row = session.get(JobRecord, job.id)
+        assert (row.status, row.attempts) == ("done", 0)
+
+
 @pytest.mark.usefixtures("hermetic_parbaked_env")
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires fork")
+@pytest.mark.parametrize("shared_memory_available", [True, False])
 def test_worker_stop_during_child_setup_preserves_retry_budget(
-    patched_active_file, file_engine, monkeypatch, tmp_path
+    patched_active_file, file_engine, monkeypatch, tmp_path, shared_memory_available
 ) -> None:
     from parbaked import app as app_module
 
@@ -810,6 +832,10 @@ def test_worker_stop_during_child_setup_preserves_retry_budget(
     job = pq.enqueue(run)
     worker = JobWorker(file_engine, poll_interval_seconds=0.01)
     with monkeypatch.context() as patch:
+        if not shared_memory_available:
+            patch.setattr(
+                multiprocessing.get_context("fork"), "RawValue", _unavailable_shared_memory
+            )
         patch.setattr(app_module, "_install_sqlite_fk_pragma", block_child_setup)
         worker.start()
         try:
@@ -824,10 +850,21 @@ def test_worker_stop_during_child_setup_preserves_retry_budget(
     assert not job_ran.exists()
     with Session(file_engine) as session:
         row = session.get(JobRecord, job.id)
-        assert (row.status, row.attempts, row.started_at) == ("pending", 0, None)
+        if shared_memory_available:
+            assert (row.status, row.attempts, row.started_at) == ("pending", 0, None)
+        else:
+            assert (row.status, row.attempts) == ("running", 0)
 
     restarted = JobWorker(file_engine)
     restarted._recover_orphan_running()
+    if not shared_memory_available:
+        assert not restarted._tick()
+        assert not job_ran.exists()
+        with Session(file_engine) as session:
+            row = session.get(JobRecord, job.id)
+            assert (row.status, row.attempts) == ("failed", 1)
+        return
+
     assert restarted._tick()
     assert job_ran.exists()
     with Session(file_engine) as session:

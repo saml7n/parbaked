@@ -1097,8 +1097,11 @@ class _JobProcessError(Exception):
 class _JobInterruptedError(Exception):
     """Report whether a shutdown-interrupted job may have run."""
 
-    def __init__(self, function_started: c_ubyte | None = None) -> None:
+    def __init__(
+        self, function_started: c_ubyte | None = None, *, before_launch: bool = False
+    ) -> None:
         self.function_started = function_started
+        self.before_launch = before_launch
 
 
 def _run_job_process(
@@ -2045,10 +2048,10 @@ class JobWorker:
 
         ``timeout`` bounds the join so a worker stuck inside a
         consumer's function body can't hang FastAPI's shutdown
-        forever. Shutdown releases a claim if the job function has
-        not started. An interrupted child that may have run leaves its
-        row for startup recovery. An inline or fallback thread cannot
-        be killed.
+        forever. Shutdown releases a claim if it can tell that the job
+        function has not started. An interrupted child that may have run
+        leaves its row for startup recovery. An inline or fallback thread
+        cannot be killed.
 
         Safe to call repeatedly: if the thread already exited the
         second call is a no-op.
@@ -2532,10 +2535,12 @@ class JobWorker:
                 self._run_with_timeout(fn, kwargs, policy.timeout, function_ref, recurring_key)
             else:
                 if self._stop_event.is_set():
-                    raise _JobInterruptedError
+                    raise _JobInterruptedError(before_launch=True)
                 fn(**kwargs)
         except _JobInterruptedError as exc:
-            if exc.function_started is None or not exc.function_started.value:
+            if exc.before_launch or (
+                exc.function_started is not None and not exc.function_started.value
+            ):
                 self._release_claim(job_id, previous_started_at, recurring_key)
             return
         except Exception as exc:  # noqa: BLE001 — consumer code, must not crash worker
@@ -2591,8 +2596,11 @@ class JobWorker:
             return
 
         ctx = multiprocessing.get_context(method)
+        try:
+            function_started = ctx.RawValue(c_ubyte)
+        except OSError:
+            function_started = None
         receiver, sender = ctx.Pipe(duplex=False)
-        function_started = ctx.RawValue(c_ubyte)
         database_url = url.render_as_string(hide_password=False)
         with receiver, sender:
             deadline = time.monotonic() + timeout
@@ -2604,7 +2612,7 @@ class JobWorker:
             try:
                 with self._process_lock:
                     if self._stop_event.is_set():
-                        raise _JobInterruptedError
+                        raise _JobInterruptedError(before_launch=True)
                     proc.start()
                     self._active_process = proc
                 sender.close()
@@ -2663,7 +2671,7 @@ class JobWorker:
         )
         with self._process_lock:
             if self._stop_event.is_set():
-                raise _JobInterruptedError
+                raise _JobInterruptedError(before_launch=True)
             thread.start()
         thread.join(timeout)
         if thread.is_alive():
