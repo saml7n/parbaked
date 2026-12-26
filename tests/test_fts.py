@@ -1,0 +1,361 @@
+from __future__ import annotations
+
+import sqlite3
+from contextlib import closing
+
+import pytest
+from fastapi import Depends
+from fastapi.testclient import TestClient
+from sqlalchemy.engine import Engine
+from sqlmodel import Field, Session, SQLModel, create_engine
+
+import parbaked
+import parbaked.fts
+from parbaked import FTSError, FTSHit, FTSIndex, ParbakedError, create_app, get_session
+from parbaked.eject import eject
+from parbaked.fts import escape_fts_query, fts5_available
+
+pytestmark = pytest.mark.usefixtures("hermetic_parbaked_env")
+
+
+@pytest.fixture(scope="module")
+def note_model():
+    class SearchNote(SQLModel, table=True):
+        __tablename__ = "fts_test_note"
+
+        id: int | None = Field(default=None, primary_key=True)
+        title: str
+        body: str | None = None
+
+    yield SearchNote
+    SQLModel.metadata.remove(SearchNote.__table__)
+
+
+@pytest.fixture
+def notes_db(note_model):
+    engine = create_engine("sqlite://")
+    note_model.__table__.create(engine)
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def index(note_model):
+    return FTSIndex(note_model, ["title", "body"])
+
+
+def test_public_api():
+    assert {"FTSIndex", "FTSHit", "FTSError"} <= set(parbaked.__all__)
+    assert issubclass(FTSError, ParbakedError)
+
+
+def test_availability_checks_engine_and_session(notes_db):
+    assert fts5_available(notes_db)
+    with Session(notes_db) as session:
+        assert fts5_available(session)
+
+
+def test_no_fts5(notes_db, index, monkeypatch):
+    monkeypatch.setattr(parbaked.fts, "_fts5_available", lambda _: False)
+    assert not fts5_available(notes_db)
+    with pytest.raises(FTSError, match="not available"):
+        index.ensure(notes_db)
+
+
+def test_non_sqlite(index, monkeypatch):
+    engine = create_engine("sqlite://")
+    monkeypatch.setattr(engine.dialect, "name", "postgresql")
+    assert not fts5_available(engine)
+    with pytest.raises(FTSError, match="SQLite"):
+        index.ensure(engine)
+    with Session(engine) as session, pytest.raises(FTSError, match="SQLite"):
+        index.search(session, "notes")
+
+
+@pytest.mark.parametrize(
+    ("query", "escaped"),
+    [
+        ("", ""),
+        (" \n\t", ""),
+        (' - "* () :', ""),
+        ('C++, "rock-n-roll" OR dogs*', '"C" "rock" "n" "roll" "OR" "dogs"'),
+        ("Cafe\u0301 naïve 東京", '"Café" "naïve" "東京"'),
+    ],
+)
+def test_escape_fts_query(query, escaped):
+    assert escape_fts_query(query) == escaped
+
+
+def test_escape_prefix_query():
+    assert escape_fts_query("win* OR café", prefix=True) == '"win"* "OR"* "café"*'
+
+
+def test_ensure_backfills_and_triggers_sync(notes_db, note_model, index):
+    with Session(notes_db) as session:
+        session.add(note_model(id=1, title="Before", body="seed"))
+        session.commit()
+    index.ensure(notes_db)
+    with Session(notes_db) as session:
+        assert [item.id for item in index.search(session, "seed")] == [1]
+        index.ensure(session)
+        session.commit()
+        session.add(note_model(id=2, title="Added", body="created"))
+        assert [item.id for item in index.search(session, "created")] == [2]
+        session.commit()
+    with notes_db.begin() as conn:
+        conn.exec_driver_sql("UPDATE fts_test_note SET id=3, body='updated' WHERE id=2")
+    with Session(notes_db) as session:
+        assert index.search(session, "created") == []
+        assert [item.id for item in index.search(session, "updated")] == [3]
+        session.delete(session.get(note_model, 3))
+        session.commit()
+        assert index.search(session, "updated") == []
+        assert [item.id for item in index.search(session, "seed")] == [1]
+
+
+def test_search_rank_pagination_and_snippets(notes_db, note_model, index):
+    index.ensure(notes_db)
+    with Session(notes_db) as session:
+        session.add_all(
+            [
+                note_model(id=10, title="apple", body="apple apple apple"),
+                note_model(id=3, title="Stem", body="an apple in a tree"),
+                note_model(id=2, title="Twig", body="an apple in a tree"),
+                note_model(id=20, title="grape"),
+            ]
+        )
+        hits = index.search_hits(session, "apple")
+        assert all(isinstance(hit, FTSHit) for hit in hits)
+        assert [hit.item.id for hit in hits] == [10, 2, 3]
+        assert hits[0].rank < hits[1].rank == hits[2].rank
+        assert hits[0].snippets == {
+            "title": "<mark>apple</mark>",
+            "body": "<mark>apple</mark> <mark>apple</mark> <mark>apple</mark>",
+        }
+        assert index.search_hits(session, "grape")[0].snippets["body"] == ""
+        page = index.search_hits(
+            session,
+            "apple",
+            limit=1,
+            offset=1,
+            snippet_tokens=1,
+            highlight_start="[",
+            highlight_end="]",
+            ellipsis="..",
+        )
+        assert [hit.item.id for hit in page] == [2]
+        assert page[0].snippets["body"] == "..[apple].."
+        assert [item.id for item in index.search(session, "apple", limit=1, offset=2)] == [3]
+
+
+def test_search_user_queries_and_raw_syntax(notes_db, note_model, index):
+    index.ensure(notes_db)
+    with Session(notes_db) as session:
+        session.add_all(
+            [
+                note_model(id=1, title="C++ OR Rust", body="café with lemon"),
+                note_model(id=2, title="C++", body="lemon with café"),
+                note_model(id=3, title="Rust"),
+            ]
+        )
+        assert [item.id for item in index.search(session, 'C++ "OR" -Rust*')] == [1]
+        assert {item.id for item in index.search(session, "Cafe\u0301 lemon")} == {1, 2}
+        assert index.search(session, "Rus") == []
+        assert {item.id for item in index.search(session, "Rus", prefix=True)} == {1, 3}
+        assert {
+            item.id for item in index.search(session, 'body:"café with" OR title:Rust', raw=True)
+        } == {1, 3}
+        for blank in ("", " \t\n"):
+            assert index.search(session, blank, raw=True) == []
+            assert index.search_hits(session, blank) == []
+        assert index.search(session, '!"-*') == []
+        for search in (index.search, index.search_hits):
+            with pytest.raises(FTSError, match="FTS5 search failed"):
+                search(session, '"unclosed', raw=True)
+
+
+def test_rebuild_and_drop(notes_db, note_model, index):
+    index.ensure(notes_db)
+    with notes_db.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO fts_test_note (title) VALUES ('pineapple')")
+        conn.exec_driver_sql(
+            "INSERT INTO fts_test_note_fts (\"fts_test_note_fts\") VALUES ('delete-all')"
+        )
+    with Session(notes_db) as session:
+        assert index.search(session, "pineapple") == []
+    index.rebuild(notes_db)
+    with Session(notes_db) as session:
+        assert [item.title for item in index.search(session, "pineapple")] == ["pineapple"]
+    index.drop(notes_db)
+    index.drop(notes_db)
+    with notes_db.connect() as conn:
+        assert (
+            conn.exec_driver_sql(
+                "SELECT name FROM sqlite_schema WHERE name GLOB 'fts_test_note_fts*'"
+            ).all()
+            == []
+        )
+    with Session(notes_db) as session:
+        assert session.get(note_model, 1).title == "pineapple"
+        session.add(note_model(title="pear"))
+        session.commit()
+        with pytest.raises(FTSError, match="search failed"):
+            index.search(session, "pear")
+    with pytest.raises(FTSError, match="has not been created"):
+        index.rebuild(notes_db)
+
+
+def test_lifecycle_respects_session_rollback(notes_db, note_model, index):
+    with Session(notes_db) as session:
+        index.ensure(session)
+        session.add(note_model(title="transaction"))
+        assert len(index.search(session, "transaction")) == 1
+        session.rollback()
+    with Session(notes_db) as session, pytest.raises(FTSError, match="search failed"):
+        index.search(session, "transaction")
+
+    index.ensure(notes_db)
+    with Session(notes_db) as session:
+        index.drop(session)
+        session.rollback()
+        assert index.search(session, "transaction") == []
+
+
+def test_ensure_does_not_take_over_existing_table(notes_db, index):
+    with notes_db.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE fts_test_note_fts (value TEXT)")
+        conn.exec_driver_sql("INSERT INTO fts_test_note_fts VALUES ('kept')")
+    for change in (index.ensure, index.rebuild, index.drop):
+        with pytest.raises(FTSError, match="does not match"):
+            change(notes_db)
+    with notes_db.connect() as conn:
+        assert conn.exec_driver_sql("SELECT value FROM fts_test_note_fts").scalar() == "kept"
+
+
+def test_ensure_rolls_back_partial_schema_on_trigger_conflict(notes_db, index):
+    with notes_db.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TRIGGER fts_test_note_fts_update AFTER UPDATE ON fts_test_note "
+            "BEGIN SELECT 1; END"
+        )
+    with pytest.raises(FTSError, match="trigger.*does not match"):
+        index.ensure(notes_db)
+    with notes_db.connect() as conn:
+        assert conn.exec_driver_sql(
+            "SELECT name FROM sqlite_schema WHERE name GLOB 'fts_test_note_fts*'"
+        ).scalars().all() == ["fts_test_note_fts_update"]
+
+
+def test_custom_names_and_tokenizer():
+    class SearchArticle(SQLModel, table=True):
+        key: int = Field(primary_key=True, sa_column_kwargs={"name": "order"})
+        summary: str = Field(sa_column_kwargs={"name": "group"})
+
+    engine = create_engine("sqlite://")
+    try:
+        SearchArticle.__table__.create(engine)
+        index = FTSIndex(
+            SearchArticle, ["group"], table_name="select", rowid_column="order", tokenizer="porter"
+        )
+        index.ensure(engine)
+        with Session(engine) as session:
+            session.add(SearchArticle(key=42, summary="running"))
+            assert [item.key for item in index.search(session, "run")] == [42]
+    finally:
+        engine.dispose()
+        SQLModel.metadata.remove(SearchArticle.__table__)
+
+
+def test_requires_table_model():
+    class RequestModel(SQLModel):
+        value: str
+
+    with pytest.raises(FTSError, match="table=True"):
+        FTSIndex(RequestModel, ["value"])
+
+
+@pytest.mark.parametrize(
+    ("columns", "kwargs", "message"),
+    [
+        ([], {}, "non-empty"),
+        (["body", "body"], {}, "distinct"),
+        (["missing"], {}, "Unknown FTS5 source column"),
+        (["title"], {"rowid_column": "missing"}, "Unknown FTS5 source column"),
+        (["bad name"], {}, "identifier"),
+        (["body"], {"rowid_column": "ID)"}, "identifier"),
+        (["title"], {"table_name": "bad;name"}, "identifier"),
+        (["title"], {"table_name": "FTS_TEST_NOTE"}, "source table name"),
+        (["title"], {"tokenizer": "unicode61'"}, "tokenizer"),
+    ],
+)
+def test_configuration_validation(note_model, columns, kwargs, message):
+    with pytest.raises(FTSError, match=message):
+        FTSIndex(note_model, columns, **kwargs)
+
+
+def test_unknown_tokenizer_reports_fts_error_without_partial_schema(notes_db, note_model):
+    index = FTSIndex(note_model, ["title"], tokenizer="not_a_real_tokenizer")
+    with pytest.raises(FTSError, match="no such tokenizer"):
+        index.ensure(notes_db)
+    with notes_db.connect() as conn:
+        assert (
+            conn.exec_driver_sql(
+                "SELECT name FROM sqlite_schema WHERE name GLOB 'fts_test_note_fts*'"
+            ).all()
+            == []
+        )
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"limit": 0}, "limit"),
+        ({"offset": -1}, "offset"),
+        ({"snippet_tokens": 65}, "snippet_tokens"),
+    ],
+)
+def test_invalid_search_options(notes_db, index, kwargs, message):
+    with Session(notes_db) as session, pytest.raises(FTSError, match=message):
+        index.search_hits(session, "query", **kwargs)
+
+
+def test_runtime_search_and_eject(tmp_path, monkeypatch, config, note_model, index):
+    monkeypatch.chdir(tmp_path)
+    config.database_url = f"sqlite:///{tmp_path / 'runtime.db'}"
+    app = create_app(
+        config=config,
+        admin_password="test-admin-password",
+        secrets_file=tmp_path / ".parbaked.json",
+        banner=False,
+    )
+    engine: Engine = app.state.parbaked.engine
+    index.ensure(engine)
+
+    @app.get("/find")
+    def find(q: str, session: Session = Depends(get_session)):
+        return [item.title for item in index.search(session, q)]
+
+    with Session(engine) as session:
+        session.add(note_model(title="Portable note", body="A searchable record"))
+        session.commit()
+    with TestClient(app) as client:
+        response = client.get("/find", params={"q": "searchable"})
+        assert response.status_code == 200
+        assert response.json() == ["Portable note"]
+
+    output = eject(tmp_path / "export", config=config)
+    assert "Portable note" in (output / "data" / "fts_test_note.csv").read_text()
+    assert sorted((output / "data").glob("fts_test_note*.csv")) == [
+        output / "data" / "fts_test_note.csv"
+    ]
+    for schema in output.glob("schema*.sql"):
+        assert "fts_test_note" in schema.read_text()
+        assert index.table_name not in schema.read_text()
+    with closing(sqlite3.connect(output / "data" / "restore.sqlite3")) as payload:
+        assert payload.execute("SELECT title FROM fts_test_note").fetchall() == [("Portable note",)]
+        assert (
+            payload.execute(
+                "SELECT name FROM sqlite_schema WHERE name GLOB 'fts_test_note_fts*'"
+            ).fetchall()
+            == []
+        )
