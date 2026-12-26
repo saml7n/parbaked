@@ -1539,6 +1539,7 @@ def build_auth_router(
                 "Request a different new email.",
                 status_code=409,
             )
+        close_realtime_owner(request.app, str(user.id))
         return _ok_page(
             "Email updated",
             f"Your account email is now {user.email}. Sign in again to "

@@ -980,7 +980,18 @@ def dev(
     # ``trust_proxy_headers=True``, so uvicorn's rewrite is redundant in
     # the trusted-proxy case and unsafe in the default case. Disable it
     # unconditionally and let parbaked own the trust decision end-to-end.
-    cmd = ["uvicorn", app, "--port", str(port), "--host", host, "--factory", "--no-proxy-headers"]
+    cmd = [
+        "uvicorn",
+        app,
+        "--port",
+        str(port),
+        "--host",
+        host,
+        "--factory",
+        "--no-proxy-headers",
+        "--timeout-graceful-shutdown",
+        "5",
+    ]
     # Mirror the verbosity flag onto uvicorn's own log level so the
     # child's INFO stream (``INFO: Uvicorn running on …``, the access
     # log, the reloader chatter) follows the operator's intent (#387,

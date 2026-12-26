@@ -1,18 +1,22 @@
 import asyncio
 import json
 import os
+import signal
+import socket
 import subprocess
 import sys
 from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from textwrap import dedent
 
 import httpx
 import pytest
+import uvicorn
 from fastapi import Depends, Request
+from mcp.server.fastmcp.exceptions import ToolError
 from pydantic import BaseModel
 from sqlmodel import Session, SQLModel, select
 from starlette.types import ASGIApp, Message
@@ -28,10 +32,12 @@ from parbaked import (
     sse_response,
 )
 from parbaked.auth.jwt import create_jwt, decode_jwt
-from parbaked.auth.tokens import create_password_reset_token
+from parbaked.auth.tokens import create_email_change_token, create_password_reset_token
 from parbaked.eject import eject
+from parbaked.mcp.server import build_server
 from parbaked.mcp.tools.add_model import tool_add_model
 from parbaked.mcp.tools.add_route import tool_add_route
+from parbaked.operations.api_keys import create_api_key
 from parbaked.realtime import format_sse_event, get_realtime_broker
 
 pytestmark = pytest.mark.usefixtures("hermetic_parbaked_env")
@@ -295,6 +301,126 @@ async def test_password_reset_closes_only_the_revoked_owners_open_stream(project
 
 
 @pytest.mark.asyncio
+async def test_email_confirmation_closes_the_owners_idle_stream(project):
+    app = boot(project)
+    alice = bearer(app, "alice")
+    pb = app.state.parbaked
+    with Session(pb.engine) as session:
+        user = session.exec(select(User).where(User.email == "alice@example.com")).one()
+        user.email_change_nonce = "pending-email-change"
+        session.add(user)
+        session.commit()
+        token = create_email_change_token(
+            user.id, "new@example.com", user.password_hash, user.email_change_nonce, pb.config
+        )
+
+    @app.get("/private")
+    async def stream(request: Request, user: User = Depends(current_user)):
+        return sse_response(request, "private", owner_id=str(user.id))
+
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client,
+        open_stream(app, "/private", alice) as messages,
+    ):
+        await start(messages)
+        assert (await client.get("/auth/me/email/verify/invalid")).status_code == 400
+        response = await client.get(f"/auth/me/email/verify/{token}")
+        assert response.status_code == 200, response.text
+        assert "Email updated" in response.text
+        await finished(messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["cli", "mcp"])
+async def test_separate_process_rejection_closes_private_stream(project, surface):
+    app = boot(project)
+    headers = bearer(app, "alice")
+    pb = app.state.parbaked
+    with Session(pb.engine) as session:
+        user = session.exec(select(User).where(User.email == "alice@example.com")).one()
+        owner_id = str(user.id)
+        if surface == "mcp":
+            _, key = create_api_key(session, user, name="realtime", config=pb.config)
+            headers = {"X-API-Key": key}
+
+    @app.get("/private")
+    async def stream(request: Request, user: User = Depends(current_user)):
+        return sse_response(
+            request,
+            "private",
+            owner_id=str(user.id),
+            heartbeat_seconds=15 if surface == "cli" else 0.02,
+        )
+
+    if surface == "cli":
+        command = [
+            sys.executable,
+            "-c",
+            "from parbaked.cli.main import cli_entry; cli_entry()",
+            "users",
+            "reject",
+            "alice@example.com",
+            "--no-email",
+            "--json",
+        ]
+    else:
+        command = [
+            sys.executable,
+            "-c",
+            "import json; from parbaked.mcp.server import tool_users_reject; "
+            "print(json.dumps(tool_users_reject('alice@example.com', no_email=True)))",
+        ]
+    broker = get_realtime_broker(Request({"type": "http", "app": app}))
+    broker.publish("private", "created", {"id": 1}, owner_id=owner_id)
+    async with open_stream(app, "/private", {**headers, "Last-Event-ID": "0"}) as messages:
+        await start(messages)
+        assert await frame(messages) == (1, "created", {"id": 1})
+        result = await asyncio.to_thread(
+            subprocess.run, command, capture_output=True, text=True, timeout=15
+        )
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)["changed"]
+        if surface == "cli":
+            broker.publish("private", "created", {"id": 2}, owner_id=owner_id)
+        await finished(messages)
+        assert broker.close_owner(owner_id) == 0
+
+
+@pytest.mark.asyncio
+async def test_uvicorn_sigterm_drains_an_open_sse_connection(project, monkeypatch):
+    app = boot(project)
+
+    @app.get("/events")
+    async def stream(request: Request):
+        return sse_response(request, "events", heartbeat_seconds=0.02)
+
+    server = uvicorn.Server(uvicorn.Config(app, timeout_graceful_shutdown=1))
+    monkeypatch.setattr(server, "capture_signals", nullcontext)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        server_task = asyncio.create_task(server.serve(sockets=[listener]))
+        try:
+            async with asyncio.timeout(5):
+                while not server.started:
+                    await asyncio.sleep(0.01)
+            async with httpx.AsyncClient() as client:
+                url = f"http://127.0.0.1:{listener.getsockname()[1]}/events"
+                async with client.stream("GET", url) as response:
+                    assert response.status_code == 200
+                    assert await anext(response.aiter_bytes()) == b": keepalive\n\n"
+                    server.handle_exit(signal.SIGTERM, None)
+                    await asyncio.wait_for(asyncio.shield(server_task), timeout=4)
+            assert server.lifespan.shutdown_event.is_set()
+            assert app.state._parbaked_realtime.close_all() == 0
+        finally:
+            if not server_task.done():
+                server_task.cancel()
+                await asyncio.gather(server_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_close_all_and_kernel_shutdown_finish_streams(project):
     app = boot(project)
     broker = get_realtime_broker(Request({"type": "http", "app": app}))
@@ -330,6 +456,46 @@ def test_generator_rejects_non_boolean_without_writes(project, value):
         "error": f"stream must be a bool, got {type(value).__name__}",
     }
     assert list((project / "routes").iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_registered_mcp_tool_requires_a_boolean_stream_flag(project):
+    server = build_server()
+    target = project / "routes" / "notes.py"
+    for value in ("true", 1):
+        with pytest.raises(ToolError, match="valid boolean"):
+            await server.call_tool("add_route", {"path": "/notes", "stream": value})
+        assert not target.exists()
+    await server.call_tool("add_route", {"path": "/notes", "stream": True})
+    assert target.exists()
+
+
+@pytest.mark.parametrize(
+    ("route_source", "blocked"),
+    [
+        ('router = APIRouter()\n@router.get("/notes/_stream")', True),
+        (
+            'router = APIRouter(prefix="/notes")\n@router.api_route("/_stream", methods=["GET"])',
+            True,
+        ),
+        ('router = APIRouter()\n@router.post("/notes/_stream")', False),
+    ],
+)
+def test_generated_stream_does_not_collide_with_existing_get(project, route_source, blocked):
+    api = project / "routes" / "api"
+    api.mkdir()
+    source = api / "index.py"
+    text = f"from fastapi import APIRouter\n{route_source}\ndef existing(): return {{}}\n"
+    source.write_text(text)
+
+    result = tool_add_route("/api/notes", stream=True)
+
+    assert result["ok"] is not blocked
+    assert (api / "notes.py").exists() is not blocked
+    assert source.read_text() == text
+    if blocked:
+        assert "GET /api/notes/_stream is already registered" in result["error"]
+        assert "index.py" in result["error"]
 
 
 @pytest.mark.asyncio

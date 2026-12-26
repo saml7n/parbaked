@@ -55,6 +55,8 @@ import textwrap
 from pathlib import Path
 from typing import Any
 
+from pydantic import StrictBool
+
 from parbaked._kernel_routes import (
     ClaimKind,
     ClaimResult,
@@ -63,6 +65,7 @@ from parbaked._kernel_routes import (
 )
 from parbaked.cli._paths import validate_path_arg
 from parbaked.mcp._shared import load_config, with_config_error_envelope
+from parbaked.runtime import _path_to_prefix
 
 #: Back-compat re-export — pre-#929 :mod:`parbaked.mcp.server`
 #: re-exports this name for tests that asserted the FastAPI-owned
@@ -157,6 +160,69 @@ def _file_dir_collision_offender(path: str, routes_dir: Path) -> str | None:
     return None
 
 
+def _stream_collision(routes_dir: Path, stream_at: str) -> Path | None:
+    for source in sorted(routes_dir.rglob("*.py")):
+        if source.name.startswith("_"):
+            continue
+        try:
+            tree = ast.parse(source.read_bytes(), filename=str(source))
+        except (OSError, SyntaxError):
+            continue
+        prefix = _path_to_prefix(source.relative_to(routes_dir))
+        router_prefix = ""
+        for statement in tree.body:
+            if not isinstance(statement, ast.Assign) or not any(
+                isinstance(target, ast.Name) and target.id == "router"
+                for target in statement.targets
+            ):
+                continue
+            if isinstance(statement.value, ast.Call):
+                for argument in statement.value.keywords:
+                    if (
+                        argument.arg == "prefix"
+                        and isinstance(argument.value, ast.Constant)
+                        and isinstance(argument.value.value, str)
+                    ):
+                        router_prefix = argument.value.value
+        for statement in tree.body:
+            if not isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for decorator in statement.decorator_list:
+                if not isinstance(decorator, ast.Call):
+                    continue
+                func = decorator.func
+                if not (
+                    isinstance(func, ast.Attribute)
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id == "router"
+                ):
+                    continue
+                keywords = {kw.arg: kw.value for kw in decorator.keywords}
+                methods = keywords.get("methods")
+                if func.attr != "get" and not (
+                    func.attr == "api_route"
+                    and (
+                        methods is None
+                        or isinstance(methods, (ast.List, ast.Tuple, ast.Set))
+                        and any(
+                            isinstance(item, ast.Constant)
+                            and isinstance(item.value, str)
+                            and item.value.upper() == "GET"
+                            for item in methods.elts
+                        )
+                    )
+                ):
+                    continue
+                path = decorator.args[0] if decorator.args else keywords.get("path")
+                if (
+                    isinstance(path, ast.Constant)
+                    and isinstance(path.value, str)
+                    and (prefix + router_prefix + path.value).rstrip("/") == stream_at
+                ):
+                    return source.relative_to(routes_dir)
+    return None
+
+
 def _detect_file_model(
     models_py: Path,
     *,
@@ -237,7 +303,7 @@ def tool_add_route(
     requires_auth: bool = False,
     http_method: str = "get",
     model: str | None = None,
-    stream: bool = False,
+    stream: StrictBool = False,
 ) -> dict[str, Any]:
     """Create a routes/*.py file from ``path``. The handler body is a
     placeholder the agent fills in by editing the file.
@@ -613,6 +679,14 @@ def tool_add_route(
     if rel.exists():
         return {"ok": False, "error": f"a route already exists at {path!r}"}
 
+    channel = "/" + "/".join(static_parts)
+    stream_at = f"{channel}/_stream"
+    if stream and (offender := _stream_collision(routes_dir, stream_at)) is not None:
+        return {
+            "ok": False,
+            "error": f"GET {stream_at} is already registered in {Path('routes') / offender}",
+        }
+
     rel.parent.mkdir(parents=True, exist_ok=True)
 
     # Decorator path = ``param_parts`` joined with ``/`` and a leading
@@ -623,7 +697,6 @@ def tool_add_route(
     # ``runtime._path_to_prefix`` + FastAPI's ``include_router`` mount
     # a hand-written route file.
     decorator_path = "/" + "/".join(param_parts) if param_parts else ""
-    channel = "/" + "/".join(static_parts)
     # Handler signature: ``str`` defaults for every path-param, in the
     # order they appear in the URL. Sam's ruling: "default the type to
     # str, pass through to FastAPI as the path-param." Agents can edit
@@ -858,7 +931,7 @@ def tool_add_route(
         result["multipart"] = True
         result["file_fields"] = [fname for fname, _ in file_model_info[2]]
     if stream:
-        result.update(stream=True, stream_at=f"{channel}/_stream")
+        result.update(stream=True, stream_at=stream_at)
     if param_names:
         # Surface the parsed param names so callers can confirm the
         # ``str``-typed signature lines up with what they expect, and

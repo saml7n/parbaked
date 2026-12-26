@@ -9,12 +9,15 @@ from dataclasses import dataclass, field
 from threading import Lock
 from typing import Any
 
-from fastapi import Request
+from fastapi import HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
+from fastapi.security import HTTPBearer
 from starlette.applications import Starlette
 from starlette.types import Send
 
 _CLOSE = object()
+_bearer = HTTPBearer(auto_error=False)
 
 
 @dataclass(frozen=True)
@@ -234,22 +237,38 @@ def sse_response(
     except ValueError:
         after = None
     broker = get_realtime_broker(request)
+    resolve_user = getattr(request.app.state, "_parbaked_realtime_user", None)
+    revalidate = (
+        owner_id is not None
+        and resolve_user is not None
+        and ("authorization" in request.headers or "x-api-key" in request.headers)
+    )
+
+    async def owner_is_authorized() -> bool:
+        if not revalidate:
+            return True
+        try:
+            user = await run_in_threadpool(resolve_user, request, await _bearer(request))
+        except HTTPException:
+            return False
+        return str(user.id) == owner_id
 
     async def stream() -> AsyncIterator[str]:
         subscriber, replay = broker._subscribe(channel, after, owner_id)
         try:
             for ev in replay:
-                if subscriber.closed:
+                if not await owner_is_authorized() or subscriber.closed:
                     return
                 yield format_sse_event(ev)
             while not subscriber.closed:
                 try:
                     ev = await asyncio.wait_for(subscriber.queue.get(), heartbeat_seconds)
                 except TimeoutError:
-                    if not subscriber.closed:
-                        yield ": keepalive\n\n"
+                    if not await owner_is_authorized() or subscriber.closed:
+                        break
+                    yield ": keepalive\n\n"
                 else:
-                    if ev is _CLOSE or subscriber.closed:
+                    if ev is _CLOSE or not await owner_is_authorized() or subscriber.closed:
                         break
                     yield format_sse_event(ev)
         finally:
