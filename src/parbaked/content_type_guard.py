@@ -42,6 +42,7 @@ intentionally form-based — see :data:`_FORM_BASED_PATH_PATTERNS`:
   * ``POST /auth/admin/logout`` — admin logout (CSRF-only form)
   * ``POST /auth/admin/maintenance`` — maintenance mode form
   * ``POST /auth/admin/jobs/recurring/{pause,resume}`` — recurring schedule form
+  * ``POST /auth/admin/api/jobs/{job_id}/{retry,cancel,purge}`` — job actions
   * ``POST /auth/admin/{user_id}/approve`` — admin action form
   * ``POST /auth/admin/{user_id}/reject`` — admin action form
   * ``POST /auth/reset/{token}`` — password reset form
@@ -125,6 +126,7 @@ _FORM_BASED_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^/auth/admin/logout/?$"),
     re.compile(r"^/auth/admin/maintenance/?$"),
     re.compile(r"^/auth/admin/jobs/recurring/(?:pause|resume)/?$"),
+    re.compile(r"^/auth/admin/api/jobs/-?[0-9]+/(?:retry|cancel|purge)/?$"),
     # POST /auth/admin/{user_id}/approve — admin action form. UUID match
     # is intentionally generous (8-4-4-4-12 hex) so any well-formed UUID
     # path landing on the route is exempted; the FastAPI router still

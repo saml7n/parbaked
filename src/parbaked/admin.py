@@ -41,6 +41,7 @@ from sqlmodel import Session, select
 
 from parbaked._clientip import client_ip
 from parbaked._form_css import _FORM_CSS
+from parbaked._time import as_utc
 from parbaked.auth.models import User, UserStatus
 from parbaked.auth.tokens import (
     InvalidAdminSession,
@@ -196,7 +197,14 @@ def _mint_csrf() -> str:
     return _secrets.token_urlsafe(32)
 
 
-_DASHBOARD_HTML = """\
+_ADMIN_BUTTON_CSS = """\
+  button {{ font: inherit; padding: 0.35rem 0.75rem; border-radius: 4px; border: 1px solid #ccc;
+           background: white; cursor: pointer; margin-left: 0.5rem; }}
+"""
+
+
+_DASHBOARD_HTML = (
+    """\
 <!doctype html>
 <html lang="en">
 <head>
@@ -212,8 +220,9 @@ _DASHBOARD_HTML = """\
   th, td {{ text-align: left; padding: 0.5rem 0.75rem; border-bottom: 1px solid #eee; }}
   th {{ font-weight: 600; color: #555; background: #fafafa; }}
   td.actions {{ text-align: right; }}
-  button {{ font: inherit; padding: 0.35rem 0.75rem; border-radius: 4px; border: 1px solid #ccc;
-           background: white; cursor: pointer; margin-left: 0.5rem; }}
+"""
+    + _ADMIN_BUTTON_CSS
+    + """
   button.approve {{ background: #15803d; color: white; border-color: #15803d; }}
   button.reject {{ background: #b91c1c; color: white; border-color: #b91c1c; }}
   .empty {{ color: #888; font-style: italic; padding: 0.5rem 0.75rem; }}
@@ -265,6 +274,7 @@ _DASHBOARD_HTML = """\
 </body>
 </html>
 """
+)
 
 
 _LOGIN_FORM_HTML = (
@@ -411,12 +421,10 @@ def _table(rows: list[str], headers: list[str]) -> str:
 #   fine at the scale of one SQLite instance; cursor paging would be
 #   over-engineering for a queue that's pruned via ``jobs purge``).
 # - Per-row View details disclosure (``<details>``): the full
-#   ``args_json`` + ``last_error``. No JS — matches the rest of the
-#   admin tree which is server-rendered HTML.
-# - No action buttons. Retry / cancel / purge buttons are explicitly
-#   scoped to a5 (#447) per the task spec.
+#   ``args_json`` + ``last_error``.
 
-_JOBS_DASHBOARD_HTML = """\
+_JOBS_DASHBOARD_HTML = (
+    """\
 <!doctype html>
 <html lang="en">
 <head>
@@ -458,6 +466,9 @@ _JOBS_DASHBOARD_HTML = """\
             font-size: 0.85rem; color: #6b7280; }}
   .pager a {{ color: #2563eb; text-decoration: none; }}
   .pager .stale {{ color: #d1d5db; pointer-events: none; }}
+"""
+    + _ADMIN_BUTTON_CSS
+    + """
 </style>
 </head>
 <body>
@@ -479,9 +490,92 @@ _JOBS_DASHBOARD_HTML = """\
   <div class="pager">
     {pager_html}
   </div>
+  {actions_script}
 </body>
 </html>
 """
+)
+
+_JOB_ACTIONS_SCRIPT = """\
+<script nonce="{nonce}">
+(() => {{
+  const table = document.querySelector("table[data-job-actions]");
+  const error = document.getElementById("job-action-error");
+  let busy = false;
+  table.addEventListener("click", async event => {{
+    const button = event.target.closest("button[data-job-action]");
+    if (!button || busy) return;
+    busy = true;
+    const row = button.closest("tr");
+    const badge = row.querySelector(".badge");
+    const previous = badge.textContent;
+    const action = button.dataset.jobAction;
+    const buttons = table.querySelectorAll("button[data-job-action]");
+    for (const control of buttons) control.disabled = true;
+    error.textContent = "";
+    if (action === "purge") {{
+      row.hidden = true;
+    }} else {{
+      const next = action === "retry" ? "pending" : "cancelled";
+      badge.textContent = next;
+      badge.className = "badge " + next;
+    }}
+    let message = "Could not update the job. Refresh the page to check its status.";
+    try {{
+      const response = await fetch(button.dataset.url, {{
+        method: "POST",
+        headers: {{"X-CSRF-Token": table.dataset.csrf}},
+      }});
+      const body = await response.json();
+      if (response.ok) {{
+        const filter = table.dataset.statusFilter;
+        const leavesPage = action === "purge" || (filter !== "all" && body.status !== filter);
+        const url = new URL(location.href);
+        const page = Number(url.searchParams.get("page"));
+        if (leavesPage && table.tBodies[0].rows.length === 1 && page > 1) {{
+          url.searchParams.set("page", String(page - 1));
+          location.assign(url.href);
+        }} else {{
+          location.reload();
+        }}
+        return;
+      }}
+      if (typeof body.detail === "string") message = body.detail;
+    }} catch {{
+      // The request may have reached the server even if no response arrived.
+    }}
+    row.hidden = false;
+    badge.textContent = previous;
+    badge.className = "badge " + previous;
+    for (const control of buttons) control.disabled = false;
+    button.focus();
+    error.textContent = message;
+    busy = false;
+  }});
+}})();
+</script>
+"""
+
+_JOBS_ONBOARDING_HTML = """\
+<h2>No jobs yet.</h2>
+<p>parbaked includes a durable background-job queue. To use it:</p>
+<pre><code>from parbaked import queue as q
+
+@q.register
+def send_welcome_email(user_id: str) -&gt; None:
+    ...
+
+q.enqueue(send_welcome_email, user_id="...")</code></pre>
+<p>See <a href="https://github.com/saml7n/parbaked/blob/main/docs/queue.md">docs/queue.md</a>
+for retries, scheduling, and idempotency.</p>
+"""
+
+_JOB_ROW_ACTIONS = {
+    "pending": ("cancel", "purge"),
+    "done": ("purge",),
+    "failed": ("retry", "purge"),
+    "cancelled": ("purge",),
+}
 
 
 # Status filter is locked to this whitelist; ``all`` means no filter.
@@ -508,6 +602,8 @@ def _render_jobs_dashboard(
     page: int,
     config: ParbakedConfig,
     prefix: str,
+    csrf: str,
+    nonce: str,
 ) -> HTMLResponse:
     """Render the ``/auth/admin/jobs`` page.
 
@@ -538,7 +634,7 @@ def _render_jobs_dashboard(
     from pydantic import ValidationError as _PydValidationError
     from sqlalchemy.exc import InvalidRequestError as _InvalidRequestError
 
-    from parbaked.queue import JobRecord, _load_job_records
+    from parbaked.queue import _REGISTRY, JobRecord, _load_job_records
 
     if status_filter not in _JOBS_DASHBOARD_FILTERS:
         # Silently coerce — see docstring. An invalid filter shows the
@@ -555,7 +651,8 @@ def _render_jobs_dashboard(
 
     from sqlalchemy import func
 
-    count_query = select(func.count()).select_from(JobRecord)
+    all_jobs_count = select(func.count()).select_from(JobRecord)
+    count_query = all_jobs_count
     if status_filter != "all":
         count_query = count_query.where(JobRecord.status == status_filter)
     total = session.exec(count_query).one()
@@ -598,6 +695,7 @@ def _render_jobs_dashboard(
                 "_parbaked_jobs&quot;</code>.</p>"
             ),
             pager_html="",
+            actions_script="",
         )
         return HTMLResponse(body, status_code=500)
 
@@ -611,19 +709,29 @@ def _render_jobs_dashboard(
     filter_chips_html = "\n    ".join(chip_links)
 
     # ---- table ------------------------------------------------------
+    actions_script = ""
     if not rows:
         table_html = '<p class="empty">No jobs match this filter.</p>'
+        if (
+            not _REGISTRY
+            and total == 0
+            and (status_filter == "all" or session.exec(all_jobs_count).one() == 0)
+        ):
+            table_html = _JOBS_ONBOARDING_HTML
     else:
-        body_rows = "\n".join(_render_job_row(row) for row in rows)
+        body_rows = "\n".join(_render_job_row(row, prefix) for row in rows)
         table_html = (
-            "<table>\n"
+            '<p id="job-action-error" role="alert"></p>'
+            f'<table data-job-actions data-csrf="{escape(csrf, quote=True)}" '
+            f'data-status-filter="{status_filter}">\n'
             "<thead><tr>"
             "<th>id</th><th>function</th><th>status</th>"
-            "<th>attempts</th><th>enqueued</th><th>last activity</th>"
+            "<th>attempts</th><th>enqueued</th><th>last activity</th><th>actions</th>"
             "</tr></thead>\n"
             f"<tbody>\n{body_rows}\n</tbody>"
             "</table>"
         )
+        actions_script = _JOB_ACTIONS_SCRIPT.format(nonce=escape(nonce, quote=True))
 
     # ---- pager ------------------------------------------------------
     last_page = max(1, (total + _JOBS_DASHBOARD_PAGE_SIZE - 1) // _JOBS_DASHBOARD_PAGE_SIZE)
@@ -657,6 +765,7 @@ def _render_jobs_dashboard(
         filter_chips=filter_chips_html,
         table_html=table_html,
         pager_html=pager_html,
+        actions_script=actions_script,
     )
     return HTMLResponse(body)
 
@@ -699,11 +808,12 @@ def _render_recurring_dashboard(session: Session, config, prefix: str, csrf: str
             filter_chips="",
             table_html=table,
             pager_html="",
+            actions_script="",
         )
     )
 
 
-def _render_job_row(row) -> str:
+def _render_job_row(row, prefix: str) -> str:
     """Render one row of the jobs table.
 
     Pulled out of :func:`_render_jobs_dashboard` so the row-format
@@ -739,12 +849,21 @@ def _render_job_row(row) -> str:
     if row.last_error:
         detail_lines.append(f"last_error: {row.last_error}")
     if row.run_after:
-        detail_lines.append(f"run_after: {row.run_after.isoformat()}")
+        detail_lines.append(f"run_after: {as_utc(row.run_after).isoformat()}")
     details_block = (
         "<details>"
         "<summary>View details</summary>"
         f"<pre>{escape(chr(10).join(detail_lines))}</pre>"
         "</details>"
+    )
+    actions = _JOB_ROW_ACTIONS.get(row.status, ())
+    if row.recurring_key is not None:
+        actions = ("purge",) if row.status in {"done", "failed", "cancelled"} else ()
+    action_base = escape(f"{prefix}/api/jobs/{row.id}", quote=True)
+    buttons = " ".join(
+        f'<button type="button" data-job-action="{action}" data-url="{action_base}/{action}">'
+        f"{action.title()}</button>"
+        for action in actions
     )
     return (
         "<tr>"
@@ -754,6 +873,7 @@ def _render_job_row(row) -> str:
         f"<td>{row.attempts}</td>"
         f"<td>{enqueued}</td>"
         f'<td class="error">{last_activity}</td>'
+        f'<td class="actions">{buttons}</td>'
         "</tr>"
     )
 
@@ -897,7 +1017,13 @@ def build_admin_router(
         doesn't (older browsers, top-level form navigation, etc.).
         """
         cookie = request.cookies.get(_CSRF_COOKIE)
-        if not cookie or not form_csrf or not _secrets.compare_digest(cookie, form_csrf):
+        if (
+            not cookie
+            or not cookie.isascii()
+            or not form_csrf
+            or not form_csrf.isascii()
+            or not _secrets.compare_digest(cookie, form_csrf)
+        ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="CSRF token missing or invalid — refresh the page and retry.",
@@ -932,7 +1058,7 @@ def build_admin_router(
         request: Request,
         session_cookie: str | None = Cookie(default=None, alias=_COOKIE_NAME),
         session: Session = Depends(get_session),
-    ) -> None:
+    ) -> str:
         """Check the admin session cookie. Redirect to login if missing/invalid.
 
         Tokens whose ``jti`` is in the persistent ``_parbaked_admin_revocations``
@@ -946,7 +1072,7 @@ def build_admin_router(
                 payload = verify_admin_session_token(session_cookie, config)
                 jti = payload.get("jti")
                 if not jti or not _is_revoked(session, str(jti)):
-                    return
+                    return payload["sub"]
             except InvalidAdminSession:
                 pass
 
@@ -1325,15 +1451,7 @@ def build_admin_router(
         )
         return RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
 
-    # ----- jobs dashboard (#446) -----------------------------------
-    #
-    # Display-only at a4 — action buttons (retry / cancel / purge from
-    # the browser) land in a5 (#447). The page renders the durable
-    # queue's ``_parbaked_jobs`` table with status filter chips and
-    # offset pagination so an operator can scan the queue without
-    # shelling into the box for ``parbaked jobs list``. The dashboard
-    # is CSRF-gated like every other admin page; the same session
-    # cookie sign-in flow gates it.
+    # ----- jobs dashboard -----------------------------------------
     @router.get(
         "/jobs",
         response_class=HTMLResponse,
@@ -1351,20 +1469,22 @@ def build_admin_router(
         page: int = Query(1, ge=1),
         job_type: str = Query("all", alias="type"),
     ) -> HTMLResponse:
+        csrf = request.cookies.get(_CSRF_COOKIE)
+        response_csrf = csrf or _mint_csrf()
         if job_type == "recurring":
-            csrf = request.cookies.get(_CSRF_COOKIE)
-            response_csrf = csrf or _mint_csrf()
             response = _render_recurring_dashboard(session, config, prefix, response_csrf)
-            if not csrf:
-                _set_csrf_cookie(response, response_csrf)
-            return response
-        response = _render_jobs_dashboard(
-            session,
-            status_filter=status_filter,
-            page=page,
-            config=config,
-            prefix=prefix,
-        )
+        else:
+            response = _render_jobs_dashboard(
+                session,
+                status_filter=status_filter,
+                page=page,
+                config=config,
+                prefix=prefix,
+                csrf=response_csrf,
+                nonce=getattr(request.state, "csp_nonce", ""),
+            )
+        if not csrf:
+            _set_csrf_cookie(response, response_csrf)
         return response
 
     @router.get(
@@ -1402,6 +1522,63 @@ def build_admin_router(
             filename=match.name,
             headers={"Cache-Control": "no-store"},
         )
+
+    async def _check_job_csrf(request: Request) -> None:
+        token = request.headers.get("X-CSRF-Token")
+        content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if token is None and content_type == "application/json":
+            try:
+                body = await request.json()
+            except ValueError:
+                body = None
+            if isinstance(body, dict):
+                token = body.get("_csrf")
+        elif token is None and content_type in {
+            "application/x-www-form-urlencoded",
+            "multipart/form-data",
+        }:
+            async with request.form() as form:
+                token = form.get("_csrf")
+        _check_csrf(request, token if isinstance(token, str) else None)
+
+    @router.post("/api/jobs/{job_id}/{action}")
+    def change_job(
+        request: Request,
+        job_id: int,
+        action: str,
+        subject: str = Depends(_require_admin),
+        _csrf: None = Depends(_check_job_csrf),
+        session: Session = Depends(get_session),
+    ) -> dict:
+        from parbaked.queue import _CORRUPT_ROW_EXC, cancel_job, purge_job, retry_job
+
+        operation = {"retry": retry_job, "cancel": cancel_job, "purge": purge_job}.get(action)
+        if operation is None:
+            raise HTTPException(status_code=404, detail="Unknown job action")
+        if not -(2**63) <= job_id < 2**63:
+            raise HTTPException(status_code=404, detail=f"no job with id {job_id}")
+
+        try:
+            result = operation(job_id, session.get_bind())
+        except _CORRUPT_ROW_EXC as exc:
+            logger.error("Admin job action could not load job row (%s)", type(exc).__name__)
+            raise HTTPException(
+                status_code=500,
+                detail="Job row failed to deserialise (possible database corruption)",
+            ) from None
+        log_event(
+            f"admin.jobs.{action}",
+            user_id=subject,
+            redact_pii=config.log_redact_pii,
+            ip=client_ip(request, config),
+            success=result["ok"],
+            extra={"job_id": job_id, "action": action, "via": "dashboard"},
+        )
+        if not result["ok"]:
+            detail = result["error"]
+            code = 404 if detail == f"no job with id {job_id}" else 409
+            raise HTTPException(status_code=code, detail=detail)
+        return result
 
     @router.post("/jobs/recurring/{action}", dependencies=[Depends(_require_admin)])
     def change_recurring_job(

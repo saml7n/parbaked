@@ -2853,6 +2853,30 @@ def cancel_job(job_id: int, engine: Engine) -> dict[str, Any]:
     }
 
 
+def purge_job(job_id: int, engine: Engine) -> dict[str, Any]:
+    """Delete one non-running job, keeping pending recurring runs managed by their schedule."""
+    with Session(engine) as session:
+        statement = delete(JobRecord).where(
+            JobRecord.id == job_id, JobRecord.status.in_(TERMINAL_STATUSES | {"pending"})
+        )
+        if not _job_record_options(session):
+            statement = statement.where(
+                (JobRecord.status != "pending") | JobRecord.recurring_key.is_(None)
+            )
+        if session.execute(statement).rowcount:
+            session.commit()
+            return {"ok": True, "id": job_id, "deleted": 1}
+
+        row = session.exec(select(JobRecord.status).where(JobRecord.id == job_id)).first()
+        if row is None:
+            return {"ok": False, "error": f"no job with id {job_id}"}
+        if row == "pending":
+            error = "pause the recurring job to cancel its pending run before purging it"
+        else:
+            error = f"job {job_id} is in status {row!r} and cannot be purged"
+        return {"ok": False, "error": error, "id": job_id, "status": row}
+
+
 def purge_jobs(
     engine: Engine,
     *,

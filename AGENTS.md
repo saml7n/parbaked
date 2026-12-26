@@ -169,7 +169,7 @@ Mechanics:
 - On exception: `attempts++`, exception `repr` saved as `last_error` (truncated to 500 chars), row back to `pending` so the backoff filter (`started_at + 2**attempts seconds`) holds it out of contention until the cooldown elapses. After 3 failures the row flips to `failed` and the worker stops touching it.
 - After a process restart, pending rows are picked up automatically — the whole point of writing to disk instead of `BackgroundTasks`.
 
-Inspect the queue with `parbaked jobs list` (human table) or `parbaked jobs list --json` (MCP-shaped envelope, pipe through `jq`). The MCP tool `jobs_list` returns the same envelope so an agent can read the queue state structurally. The admin dashboard has a **Jobs page** at `/auth/admin/jobs` — same CSRF-gated session that protects the user dashboard, with status-filter chips and offset pagination.
+Inspect the queue with `parbaked jobs list` (human table) or `parbaked jobs list --json` (MCP-shaped envelope, pipe through `jq`). The MCP tool `jobs_list` returns the same envelope so an agent can read the queue state structurally. The **Jobs page** at `/auth/admin/jobs` uses the admin session cookie and offers status filters, pagination, and CSRF-protected per-job actions.
 
 ### Scheduling — `run_after=`
 
