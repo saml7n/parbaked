@@ -1199,6 +1199,9 @@ def _copy_uploads_dir(
         return False, 0
 
     dest_root = output_dir / "uploads"
+    resolved_dest = dest_root.resolve()
+    if src_root == resolved_dest or src_root.is_relative_to(resolved_dest):
+        return False, 0
     if dest_root.exists():
         shutil.rmtree(dest_root)
     file_count = 0

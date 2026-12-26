@@ -195,7 +195,9 @@ def save_upload(
         suffix = f".{ext}" if dot and stem else ""
         counter = 1
         while dest.exists():
-            safe_name = f"{base_stem}_{counter}{suffix}"
+            tag = f"_{counter}"
+            max_stem = max(1, _MAX_FILENAME_LEN - len(suffix) - len(tag))
+            safe_name = f"{base_stem[:max_stem]}{tag}{suffix}"
             dest = resolve_upload_path(root, safe_table, safe_row_id, safe_name)
             counter += 1
     # Re-verify containment after directory creation (symlink defence).
@@ -375,7 +377,9 @@ def build_uploads_router(pb: Parbaked) -> APIRouter:
             if not is_admin:
                 try:
                     user = current_user(request, creds=creds)
-                except HTTPException:
+                except HTTPException as exc:
+                    if exc.status_code == 403:
+                        raise
                     raise HTTPException(status_code=401, detail="Authentication required") from None
                 user_id = str(user.id)
 
