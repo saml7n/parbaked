@@ -1141,7 +1141,9 @@ def _create_app_inner(
     sqlite_database = (
         pb.engine.url.database if pb.engine.url.get_backend_name() == "sqlite" else None
     )
-    _start_backup_services(app, pb.config, sqlite_database, project_root)
+    _start_backup_services(
+        app, pb.config, sqlite_database, Path(merged_kwargs["project_root"]).resolve()
+    )
 
     if show_banner:
         # Stash the discovery snapshot on the instance so the banner
