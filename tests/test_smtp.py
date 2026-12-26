@@ -565,6 +565,53 @@ def test_smtp_requires_sender_for_delivery_and_preflight(
     assert smtp.mock_calls == []
 
 
+@pytest.mark.parametrize("source", ["PARBAKED_MAIL_FROM", "PARBAKED_FROM_EMAIL", "toml"])
+def test_invalid_sender_is_rejected_by_config_status_and_doctor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PARBAKED_SMTP_HOST", HOST)
+    non_bare_sender = "Display Name <sender@example.com>"
+    project = tmp_path / "parbaked.toml"
+    project.write_text('app_name = "Example"\n', encoding="utf-8")
+    if source == "toml":
+        project.write_text(f'app_name = "Example"\nmail_from = "{non_bare_sender}"\n')
+    else:
+        monkeypatch.setenv(source, non_bare_sender)
+    field = "from_email" if source == "PARBAKED_FROM_EMAIL" else "mail_from"
+
+    with pytest.raises(ValidationError, match="bare email address") as error:
+        ParbakedConfig()
+    assert error.value.errors()[0]["loc"] == (field,)
+
+    for command in (["email", "status"], ["doctor"]):
+        human = CliRunner().invoke(cli_app, command)
+        structured = CliRunner().invoke(cli_app, [*command, "--json"])
+        assert human.exit_code == structured.exit_code == 1
+        assert "bare email address" in human.output
+        payload = json.loads(structured.stdout)
+        assert payload["ok"] is False
+        assert f"PARBAKED_{field.upper()}" in payload["error"]
+        assert "bare email address" in payload["error"]
+
+
+@pytest.mark.parametrize("field", ["mail_from", "from_email"])
+@pytest.mark.parametrize(
+    "sender", ["Display Name <sender@example.com>", "<sender@example.com>", "not-an-email"]
+)
+def test_sender_is_validated_at_header_and_smtp_boundaries(
+    smtp: MagicMock, field: str, sender: str
+) -> None:
+    config = ParbakedConfig(smtp_host=HOST, from_email=SENDER)
+    assert config.effective_mail_from_header() == f"{config.app_name} <{SENDER}>"
+    config = config.model_copy(update={field: sender})
+    with pytest.raises(ParbakedConfigError, match="bare email address"):
+        config.effective_mail_from_header()
+    with pytest.raises(ParbakedConfigError, match="bare email address"):
+        SmtpEmail(config).send(MESSAGE)
+    assert smtp.mock_calls == []
+
+
 @pytest.mark.parametrize("source", ["environment", ".env", "custom.env", None])
 def test_resend_setup_reports_configured_sender(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str | None

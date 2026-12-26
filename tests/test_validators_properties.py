@@ -11,6 +11,7 @@ import ast
 import ipaddress
 import unicodedata
 
+import pytest
 import typer
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -21,6 +22,7 @@ from parbaked.cli._hosts import validate_host
 from parbaked.cli._paths import validate_path_arg
 from parbaked.cli.cmd_new import _validate_app_name as validate_project_name
 from parbaked.config import ParbakedConfig
+from parbaked.exceptions import ParbakedConfigError
 from parbaked.mcp.tools.add_model import (
     _is_safe_annotation,
     _top_level_unsupported_annotation,
@@ -194,3 +196,15 @@ def test_email_shape_validator_properties(email: str) -> None:
     assert not _has_ascii_control(stripped)
     local, domain = stripped.split("@")
     assert len(local) >= 1 and len(domain) >= 1
+
+
+@settings(deadline=_DEADLINE_MS, derandomize=False)
+@given(
+    local=st.from_regex(r"[A-Za-z0-9]{1,24}", fullmatch=True),
+    name=st.from_regex(r"[A-Za-z ]{0,24}", fullmatch=True),
+)
+def test_mail_sender_rejects_address_wrapped_in_angle_brackets(local: str, name: str) -> None:
+    bare = f"{local}@example.com"
+    assert ParbakedConfig._validate_mail_sender(bare) == bare
+    with pytest.raises(ParbakedConfigError, match="bare email address"):
+        ParbakedConfig._validate_mail_sender(f"{name} <{bare}>")

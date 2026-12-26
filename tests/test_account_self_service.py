@@ -442,6 +442,51 @@ def test_change_email_full_happy_path(setup) -> None:
     assert r.status_code == 200
 
 
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+def test_verified_email_change_revokes_outstanding_password_reset(setup) -> None:
+    client, buf, pb, _ = setup
+    old_email = "alice@example.com"
+    new_email = "alice.new@example.com"
+    password = "originalpassword"
+    _sign_up_and_get_token(client, buf, pb, old_email, password)
+
+    def request_reset(email: str) -> str:
+        response = client.post("/auth/forgot-password", json={"email": email})
+        assert response.status_code == 202
+        links = re.findall(r"http://[^/]+(/auth/reset/[A-Za-z0-9._-]+)", buf.getvalue())
+        assert links
+        return links[-1]
+
+    old_reset_url = request_reset(old_email)
+    assert client.get(old_reset_url).status_code == 200
+    login = client.post("/auth/login", json={"email": old_email, "password": password})
+    assert login.status_code == 200
+    change = client.post(
+        "/auth/me/email",
+        json={"new_email": new_email},
+        headers={"Authorization": f"Bearer {login.json()['access_token']}"},
+    )
+    assert change.status_code == 202
+    assert client.get(_verify_email_change_url(buf)).status_code == 200
+
+    form = client.get(old_reset_url)
+    assert form.status_code == 400
+    assert new_email not in form.text
+    reset = client.post(
+        old_reset_url,
+        data={"password": "replacementpassword", "confirm": "replacementpassword"},
+    )
+    assert reset.status_code == 400
+    assert (
+        client.post("/auth/login", json={"email": new_email, "password": password}).status_code
+        == 200
+    )
+
+    new_reset_url = request_reset(new_email)
+    assert new_reset_url != old_reset_url
+    assert client.get(new_reset_url).status_code == 200
+
+
 def test_change_email_revokes_existing_sessions(setup) -> None:
     client, buf, pb, _ = setup
     _, jwt = _sign_up_and_get_token(client, buf, pb, "alice@example.com", "originalpassword")

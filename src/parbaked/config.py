@@ -24,6 +24,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Literal
 
+from email_validator import EmailNotValidError, validate_email
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -38,6 +39,8 @@ from pydantic_settings import (
     SettingsConfigDict,
     TomlConfigSettingsSource,
 )
+
+from parbaked.exceptions import ParbakedConfigError
 
 logger = logging.getLogger("parbaked.config")
 
@@ -713,6 +716,25 @@ class ParbakedConfig(BaseSettings):
         default="", description="From address for outbound emails when PARBAKED_MAIL_FROM is unset."
     )
 
+    @field_validator("mail_from", "from_email")
+    @classmethod
+    def _validate_mail_sender(cls, value: str) -> str:
+        message = "mail sender must be a bare email address (no display name or angle brackets)"
+        if "\r" in value or "\n" in value:
+            raise ParbakedConfigError(message)
+        sender = value.strip()
+        if sender:
+            try:
+                validate_email(
+                    sender,
+                    allow_display_name=False,
+                    allow_quoted_local=True,
+                    check_deliverability=False,
+                )
+            except EmailNotValidError as exc:
+                raise ParbakedConfigError(message) from exc
+        return sender
+
     @field_validator("smtp_port", mode="before")
     @classmethod
     def _default_blank_smtp_port(cls, value: Any) -> Any:
@@ -1250,13 +1272,18 @@ class ParbakedConfig(BaseSettings):
             return self.log_format
         return "json" if self.env == "production" else "text"
 
+    def _configured_mail_from(self) -> str:
+        sender = self._validate_mail_sender(self.mail_from)
+        fallback = self._validate_mail_sender(self.from_email)
+        return sender or fallback
+
     def effective_mail_from(self) -> str:
         """From address — falls back to Resend's sandbox if unset."""
-        return self.mail_from or self.from_email or "onboarding@resend.dev"
+        return self._configured_mail_from() or "onboarding@resend.dev"
 
     def effective_smtp_from(self) -> str | None:
         """Configured SMTP sender; there is no SMTP sandbox fallback."""
-        sender = self.mail_from.strip() or self.from_email.strip()
+        sender = self._configured_mail_from()
         return sender if sender and sender.lower() != "onboarding@resend.dev" else None
 
     def effective_mail_from_header(self) -> str:

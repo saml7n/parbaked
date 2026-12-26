@@ -40,7 +40,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import secrets as _secrets
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -48,6 +48,7 @@ import jwt
 from sqlalchemy import text
 from sqlmodel import Session
 
+from parbaked._time import as_utc
 from parbaked.auth._tokens_core import mint, verify
 from parbaked.config import ParbakedConfig
 
@@ -474,12 +475,18 @@ def _hash_fingerprint(password_hash: str, secret: str) -> str:
     ).hexdigest()[:32]
 
 
-def create_password_reset_token(user_id: UUID, password_hash: str, config: ParbakedConfig) -> str:
+def create_password_reset_token(
+    user_id: UUID,
+    password_hash: str,
+    config: ParbakedConfig,
+    *,
+    revoked_at: datetime | None = None,
+) -> str:
     """Mint a one-shot reset link for the user.
 
     Binding the token to ``_hash_fingerprint(password_hash)`` means the link
-    can only be used while the password hasn't changed — a successful reset
-    rotates the hash and invalidates every outstanding reset email.
+    can only be used while the password hasn't changed. The revocation
+    snapshot also invalidates links when the user verifies a new email.
     """
     secret = config.effective_approval_secret()
     if not secret:
@@ -491,6 +498,7 @@ def create_password_reset_token(user_id: UUID, password_hash: str, config: Parba
         {
             "sub": str(user_id),
             "fp": _hash_fingerprint(password_hash, secret),
+            "rev": as_utc(revoked_at).isoformat() if revoked_at is not None else None,
         },
         secret=secret,
         audience=_PASSWORD_RESET_AUDIENCE,
@@ -499,11 +507,17 @@ def create_password_reset_token(user_id: UUID, password_hash: str, config: Parba
     )
 
 
-def verify_password_reset_token(token: str, password_hash: str, config: ParbakedConfig) -> UUID:
-    """Validate a reset link against the user's *current* password_hash.
+def verify_password_reset_token(
+    token: str,
+    password_hash: str,
+    config: ParbakedConfig,
+    *,
+    revoked_at: datetime | None = None,
+) -> UUID:
+    """Validate a reset link against the user's current account state.
 
     Raises :class:`InvalidPasswordResetToken` if the signature is bad, the
-    token is expired, or the user's password has rotated since it was minted.
+    token is expired, or the user's password or revocation state has changed.
     """
     secret = config.effective_approval_secret()
     try:
@@ -512,6 +526,16 @@ def verify_password_reset_token(token: str, password_hash: str, config: Parbaked
         raise InvalidPasswordResetToken(str(exc)) from exc
     if not hmac.compare_digest(payload.get("fp", ""), _hash_fingerprint(password_hash, secret)):
         raise InvalidPasswordResetToken("Token already used or password changed.")
+    if "rev" in payload:
+        expected = as_utc(revoked_at).isoformat() if revoked_at is not None else None
+        if payload["rev"] != expected:
+            raise InvalidPasswordResetToken("Password reset link revoked.")
+    elif revoked_at is not None:
+        # Legacy links recorded issuance in whole seconds. Reject the
+        # revocation second too because their exact ordering is unknown.
+        issued_at = payload.get("iat")
+        if type(issued_at) is not int or issued_at <= as_utc(revoked_at).timestamp():
+            raise InvalidPasswordResetToken("Password reset link revoked.")
     try:
         return UUID(payload["sub"])
     except (KeyError, ValueError) as exc:
