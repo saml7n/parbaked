@@ -467,6 +467,32 @@ def test_catch_up_and_advance_after_restart(database):
     assert jobs(database)[1].id == second.id
 
 
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+def test_exhausted_recurring_orphan_advances_schedule_on_restart(database):
+    @queue.register(every="5s", max_attempts=1)
+    def job():
+        pass
+
+    clock = Clock()
+    worker = queue.JobWorker(database, clock=clock)
+    worker.sync_recurring_jobs()
+    first = jobs(database)[0]
+    clock.advance(5)
+    assert worker._claim(first.id)
+
+    clock.advance(30)
+    restarted = queue.JobWorker(database, clock=clock)
+    restarted._recover_orphan_running()
+    restarted.sync_recurring_jobs()
+
+    failed, successor = jobs(database)
+    assert (failed.id, failed.status, failed.attempts) == (first.id, "failed", 1)
+    assert as_utc(failed.completed_at) == clock.now()
+    assert recurring(database)["last_run_at"] == clock.now().isoformat()
+    assert (successor.status, successor.attempts) == ("pending", 0)
+    assert as_utc(successor.run_after) == clock.now() + timedelta(seconds=5)
+
+
 def test_kernel_worker_syncs_recurring_decorators_at_boot(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     routes = tmp_path / "routes"
