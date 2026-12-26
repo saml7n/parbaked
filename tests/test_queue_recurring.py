@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from json import loads
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -134,6 +135,21 @@ def test_recurring_signature_must_accept_no_arguments():
         pass
 
     assert optional() is None
+
+
+@pytest.mark.parametrize("schedule", [{"every": "1s"}, {"cron": "* * * * *"}])
+def test_async_recurring_jobs_are_rejected(schedule: dict[str, str]) -> None:
+    async def coroutine_job() -> None:
+        pass
+
+    async def generator_job():
+        yield
+
+    for job in (coroutine_job, generator_job):
+        with pytest.raises(ValueError, match="recurring jobs must be synchronous functions"):
+            queue.register(**schedule)(job)
+    assert not queue._REGISTRY
+    assert not queue._RECURRING_REGISTRY
 
 
 def test_future_recurring_runs_do_not_hide_ready_jobs(database):
@@ -308,6 +324,62 @@ def test_recurring_capacity_at_boot_resume_and_completion(database, tmp_path, mo
     assert worker._tick()  # the deferred first job gets its turn
     assert calls == ["once", "first", "once", "second", "first"]
     assert len(pending()) == 1
+
+
+@pytest.mark.parametrize("monthly_already_pending", [False, True])
+def test_future_reservations_yield_to_due_runs_and_enqueue(
+    database, monkeypatch, monthly_already_pending: bool
+) -> None:
+    clock = Clock()
+    calls: list[str] = []
+    monkeypatch.setattr(queue, "_utcnow", clock.now)
+    config = ParbakedConfig(queue_max_pending=1)
+    monkeypatch.setattr(runtime, "_active", SimpleNamespace(engine=database, config=config))
+
+    @queue.register(every="monthly")
+    def monthly() -> None:
+        calls.append("monthly")
+
+    worker = queue.JobWorker(database, clock=clock, max_pending=config.queue_max_pending)
+    if monthly_already_pending:
+        worker.sync_recurring_jobs()
+
+    @queue.register(every="1s")
+    def fast() -> None:
+        calls.append("fast")
+
+    @queue.register
+    def one_off() -> None:
+        calls.append("one-off")
+
+    worker.sync_recurring_jobs()
+    monthly_key = queue._dotted_path(monthly)
+    fast_key = queue._dotted_path(fast)
+
+    def pending_keys() -> list[str | None]:
+        return [row.recurring_key for row in jobs(database) if row.status == "pending"]
+
+    assert pending_keys() == [monthly_key if monthly_already_pending else fast_key]
+    with Session(database) as session:
+        monthly_due = session.get(RecurringJobRecord, monthly_key).next_run_at
+    clock.advance(1)
+    assert worker._tick()
+    assert calls == ["fast"]
+    assert not worker._tick()
+    assert len(pending_keys()) == 1
+    queue.enqueue(one_off)
+    assert pending_keys() == [None]
+    with pytest.raises(queue.QueueFullError, match="limit: 1"):
+        queue.enqueue(one_off)
+    assert worker._tick()
+    assert calls == ["fast", "one-off"]
+    with Session(database) as session:
+        assert session.get(RecurringJobRecord, monthly_key).next_run_at == monthly_due
+        assert queue.pause_recurring_job(session, fast_key)["ok"]
+    clock.time = as_utc(monthly_due)
+    assert worker._tick()
+    assert calls == ["fast", "one-off", "monthly"]
+    assert len(pending_keys()) <= 1
 
 
 @pytest.mark.parametrize("migrated", [False, True])

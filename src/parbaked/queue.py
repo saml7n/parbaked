@@ -158,7 +158,7 @@ from multiprocessing.process import BaseProcess
 from typing import Any, Literal, Protocol
 
 from pydantic import ValidationError as _PydValidationError
-from sqlalchemy import Index, create_engine, func, text, update
+from sqlalchemy import Index, create_engine, delete, func, text, update
 from sqlalchemy import inspect as inspect_db
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
@@ -959,6 +959,8 @@ def register(
             raise TypeError(f"register() requires a callable; got {type(target).__name__}.")
         path = _dotted_path(target)
         if schedule is not None:
+            if inspect.iscoroutinefunction(target) or inspect.isasyncgenfunction(target):
+                raise ValueError("recurring jobs must be synchronous functions")
             try:
                 inspect.signature(target).bind()
             except (TypeError, ValueError) as exc:
@@ -1317,7 +1319,7 @@ def enqueue(
                 )
                 return existing
 
-        _check_pending_capacity(session, max_pending)
+        _check_pending_capacity(session, max_pending, replace_future_at=_utcnow())
 
         job = JobRecord(
             function_ref=path,
@@ -1536,13 +1538,34 @@ def _active_recurring_run(session: Session, key: str) -> bool:
     return session.exec(query).first() is not None
 
 
-def _check_pending_capacity(session: Session, max_pending: int) -> None:
-    if max_pending:
-        pending = session.exec(
-            select(func.count()).select_from(JobRecord).where(JobRecord.status == "pending")
-        ).one()
-        if pending >= max_pending:
-            raise QueueFullError(f"Queue has {pending} pending jobs (limit: {max_pending})")
+def _check_pending_capacity(
+    session: Session, max_pending: int, *, replace_future_at: datetime | None = None
+) -> None:
+    if not max_pending:
+        return
+    pending = session.exec(
+        select(func.count()).select_from(JobRecord).where(JobRecord.status == "pending")
+    ).one()
+    if pending < max_pending:
+        return
+    if pending == max_pending and replace_future_at is not None:
+        reservations = session.exec(
+            select(JobRecord.id, JobRecord.run_after).where(
+                JobRecord.status == "pending",
+                JobRecord.recurring_key.is_not(None),
+                JobRecord.run_after.is_not(None),
+            )
+        )
+        latest = _as_utc(replace_future_at)
+        replacement_id = None
+        for job_id, run_after in reservations:
+            run_at = _as_utc(run_after)
+            if run_at > latest:
+                latest, replacement_id = run_at, job_id
+        if replacement_id is not None:
+            session.execute(delete(JobRecord).where(JobRecord.id == replacement_id))
+            return
+    raise QueueFullError(f"Queue has {pending} pending jobs (limit: {max_pending})")
 
 
 def _schedule_recurring(
@@ -1557,7 +1580,11 @@ def _schedule_recurring(
         return
     if not keep_next or record.next_run_at is None:
         record.next_run_at = next_run(record.schedule, now)
-    _check_pending_capacity(session, max_pending)
+    _check_pending_capacity(
+        session,
+        max_pending,
+        replace_future_at=now if _as_utc(record.next_run_at) <= _as_utc(now) else None,
+    )
     session.add(
         JobRecord(
             function_ref=record.function_ref,
@@ -1821,13 +1848,9 @@ class JobWorker:
                 record.updated_at = now
                 if record.paused:
                     _cancel_pending_recurring(session, key, now)
-                else:
-                    try:
-                        _schedule_recurring(
-                            session, record, now, max_pending=self._max_pending, keep_next=True
-                        )
-                    except QueueFullError:
-                        continue
+                elif record.next_run_at is None:
+                    record.next_run_at = next_run(record.schedule, now)
+            self._materialize_deferred(session, now)
             session.commit()
 
     def _deferred_recurring(self):
@@ -1847,7 +1870,7 @@ class JobWorker:
                 RecurringJobRecord.next_run_at.is_not(None),
                 ~active,
             )
-            .order_by(RecurringJobRecord.next_run_at, RecurringJobRecord.recurring_key)
+            .order_by(RecurringJobRecord.recurring_key)
         )
 
     def _refill_recurring(self) -> None:
@@ -1861,15 +1884,18 @@ class JobWorker:
             session.connection().exec_driver_sql(
                 "UPDATE _parbaked_jobs_recurring SET paused = paused WHERE 0"
             )
-            now = self.clock.now()
-            for record in session.exec(query).all():
-                try:
-                    _schedule_recurring(
-                        session, record, now, max_pending=self._max_pending, keep_next=True
-                    )
-                except QueueFullError:
-                    break
+            self._materialize_deferred(session, self.clock.now())
             session.commit()
+
+    def _materialize_deferred(self, session: Session, now: datetime) -> None:
+        records = session.exec(self._deferred_recurring()).all()
+        for record in sorted(records, key=lambda item: _as_utc(item.next_run_at)):
+            try:
+                _schedule_recurring(
+                    session, record, now, max_pending=self._max_pending, keep_next=True
+                )
+            except QueueFullError:
+                break
 
     def _recover_orphan_running(self) -> None:
         """Reset stuck ``status='running'`` rows to ``pending`` at boot.
