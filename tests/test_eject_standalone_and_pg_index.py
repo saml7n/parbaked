@@ -1312,6 +1312,84 @@ with TestClient(app) as client:
     )
 
 
+@pytest.mark.parametrize("first_import", ["models", "seed"])
+def test_standalone_fts_models_import_before_main(project: Path, first_import: str) -> None:
+    (project / "models.py").write_text(
+        """\
+from typing import TYPE_CHECKING
+
+from parbaked import FTSError, FTSHit, FTSIndex as SearchIndex
+from sqlmodel import Field, SQLModel
+
+if TYPE_CHECKING:
+    from parbaked import BaseModel, FTSIndex as TypedIndex
+
+class IndexedNote(SQLModel, table=True):
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+
+index = SearchIndex(IndexedNote, ["title"])
+"""
+    )
+    (project / "seed.py").write_text(
+        "from models import IndexedNote\nfrom parbaked.seed import ensure_user\n"
+    )
+    (project / "routes").mkdir()
+    (project / "routes/search.py").write_text(
+        """\
+from fastapi import APIRouter
+from parbaked import (
+    BackgroundTasks as Tasks,
+    FTSIndex as SearchIndex,
+)
+if True: from parbaked import BackgroundTasks as InlineTasks, FTSError as SearchError
+from models import IndexedNote, index
+
+router = APIRouter()
+
+@router.get("/")
+def search(tasks: Tasks):
+    assert Tasks is InlineTasks
+    assert issubclass(SearchError, Exception)
+    assert isinstance(index, SearchIndex)
+    return {"table": IndexedNote.__tablename__}
+"""
+    )
+    out = _run_standalone(
+        project,
+        f"""\
+import os
+from typing import get_type_hints
+from fastapi.testclient import TestClient
+from sqlmodel import SQLModel
+
+os.environ["ENV"] = "production"
+for name in ("JWT_SECRET", "ADMIN_PASSWORD", "PARBAKED_JWT_SECRET", "PARBAKED_ADMIN_PASSWORD"):
+    os.environ.pop(name, None)
+
+import {first_import}
+from models import FTSError, FTSHit, SearchIndex, IndexedNote
+from seed import IndexedNote as SeedNote, ensure_user
+from _standalone_fts import FTSError as DirectError, FTSHit as DirectHit, FTSIndex
+
+assert (FTSError, FTSHit, SearchIndex) == (DirectError, DirectHit, FTSIndex)
+assert IndexedNote is SeedNote
+assert get_type_hints(ensure_user)["return"] == tuple[SQLModel, bool]
+assert "main" not in sys.modules
+
+os.environ["JWT_SECRET"] = "test-secret-only-at-least-32-bytes"
+os.environ["ADMIN_PASSWORD"] = "test-admin-only"
+from main import app
+
+with TestClient(app) as client:
+    assert client.get("/search/").json() == {{"table": "indexednote"}}
+""",
+    )
+    models = (out / "models.py").read_text()
+    assert "    from parbaked import BaseModel\n" in models
+    assert "    from _standalone_fts import FTSIndex as TypedIndex\n" in models
+
+
 def test_standalone_eject_ports_realtime_submodule(project: Path) -> None:
     (project / "routes").mkdir()
     (project / "routes/events.py").write_text(

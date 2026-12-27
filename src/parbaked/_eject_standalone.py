@@ -6,6 +6,7 @@ import re
 import tokenize
 import tomllib
 from datetime import date, time
+from itertools import groupby
 from pathlib import Path
 
 from parbaked.exceptions import EjectError
@@ -23,9 +24,6 @@ _DEPENDENCIES = (
 )
 _HELPERS = {
     "BackgroundTasks",
-    "FTSError",
-    "FTSHit",
-    "FTSIndex",
     "RealtimeBroker",
     "RealtimeEvent",
     "current_user",
@@ -36,6 +34,7 @@ _HELPERS = {
     "require_scopes",
     "sse_response",
 }
+_FTS_HELPERS = {"FTSError", "FTSHit", "FTSIndex"}
 _UPLOAD_HELPERS = {
     "UploadError",
     "delete_upload",
@@ -145,6 +144,14 @@ def standalone_project(project_root: Path, app_name: str) -> tuple[str, list[str
         raise EjectError(f"Cannot convert {path.name} for standalone export: {exc}") from exc
 
 
+def _fts_import_target(alias: ast.alias) -> str:
+    if alias.name in _FTS_HELPERS:
+        return "_standalone_fts"
+    if alias.name in _HELPERS:
+        return "main"
+    return "parbaked"
+
+
 def _port_helpers(source_file: Path) -> None:
     with source_file.open("rb") as source:
         encoding, _ = tokenize.detect_encoding(source.readline)
@@ -166,10 +173,26 @@ def _port_helpers(source_file: Path) -> None:
         if node.level or node.module not in _PORTED_IMPORTS:
             continue
         target, allowed = _PORTED_IMPORTS[node.module]
+        line_start = offsets[node.lineno - 1]
+        start = line_start + node.col_offset
+        end = offsets[node.end_lineno - 1] + node.end_col_offset
+        if node.module == "parbaked" and any(alias.name in _FTS_HELPERS for alias in node.names):
+            if all(alias.name in _FTS_HELPERS for alias in node.names):
+                target, allowed = "_standalone_fts", None
+            else:
+                prefix = contents[line_start:start]
+                separator = b"; " if prefix.strip() else b"\n" + prefix
+                replacement = separator.join(
+                    ast.unparse(ast.ImportFrom(module=module, names=list(aliases), level=0)).encode(
+                        "utf-8"
+                    )
+                    for module, aliases in groupby(node.names, key=_fts_import_target)
+                )
+                contents = contents[:start] + replacement + contents[end:]
+                changed = True
+                continue
         if allowed is not None and any(alias.name not in allowed for alias in node.names):
             continue
-        start = offsets[node.lineno - 1] + node.col_offset
-        end = offsets[node.end_lineno - 1] + node.end_col_offset
         module_pattern = rb"[\s\\]*\.[\s\\]*".join(
             re.escape(part.encode("ascii")) for part in node.module.split(".")
         )
@@ -251,7 +274,7 @@ def _write_standalone_files(
         )
         .replace(
             "from parbaked.auth.models import User\n",
-            "if TYPE_CHECKING:\n    from main import User\n",
+            "if TYPE_CHECKING:\n    from main import User\nelse:\n    User = SQLModel\n",
         )
         .replace(
             "from parbaked.auth.models import User, UserStatus\n"

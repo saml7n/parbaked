@@ -1722,10 +1722,11 @@ not accepted. Signup goes straight to manual approval without email.
 There is no bundled password reset, admin dashboard, mail transport,
 or queue worker.
 
-Supported ``from parbaked import ...`` imports (including ``FTSIndex``,
-``current_user``, ``require_admin``, ``ratelimit``, and ``BackgroundTasks``)
-are ported to ``main``. Imports from ``parbaked.fts`` and ``parbaked.realtime``
-are ported to their standalone modules. Rebuild derived FTS5 indexes with
+Supported ``from parbaked import ...`` imports of ``current_user``,
+``require_admin``, ``ratelimit``, and ``BackgroundTasks`` are ported to ``main``.
+Imports of ``FTSIndex``, ``FTSError``, and ``FTSHit`` from ``parbaked`` and
+imports from ``parbaked.fts`` or ``parbaked.realtime`` are ported to their
+standalone modules. Rebuild derived FTS5 indexes with
 ``FTSIndex.ensure(...)`` after restoring SQLite data.
 Imports of ``ensure_user`` and ``get_or_create`` from ``parbaked.seed`` are
 also ported. Call your ``seed.py`` hook with a session on the standalone

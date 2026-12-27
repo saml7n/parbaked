@@ -19,9 +19,6 @@ from uuid import UUID, uuid4
 
 import bcrypt
 import jwt
-from _standalone_fts import FTSError as FTSError
-from _standalone_fts import FTSHit as FTSHit
-from _standalone_fts import FTSIndex as FTSIndex
 from _standalone_realtime import RealtimeBroker as RealtimeBroker
 from _standalone_realtime import RealtimeEvent as RealtimeEvent
 from _standalone_realtime import close_realtime, close_realtime_owner
