@@ -15,7 +15,6 @@ from __future__ import annotations
 import typer
 
 from parbaked import __version__
-from parbaked.cli._console import console
 
 
 def _version_callback(value: bool) -> None:
@@ -90,8 +89,4 @@ def version(
         print(_json.dumps(payload, indent=2))
         return
 
-    # ``markup=False`` so any future version string containing brackets
-    # round-trips verbatim. Output is ``parbaked <v>`` (with prefix) to
-    # match ``--version`` / ``-V`` — agents parsing both surfaces get
-    # the same string (#967).
-    console.print(f"parbaked {__version__}", markup=False, highlight=False)
+    typer.echo(f"parbaked {__version__}")

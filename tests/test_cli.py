@@ -881,6 +881,36 @@ def test_users_missing_user_exits_nonzero(project_dir: Path, argv: list[str]) ->
 # -------------------- users approve --------------------
 
 
+@pytest.mark.parametrize(
+    ("flag", "verb", "status"),
+    [
+        ("--quiet", "approve", "active"),
+        ("-q", "reject", "rejected"),
+    ],
+)
+def test_users_mutation_quiet_preserves_json_and_errors(
+    project_dir: Path, flag: str, verb: str, status: str
+) -> None:
+    args = [flag, "users", verb, "alice@example.com", "--no-email"]
+    result = runner.invoke(cli_app, args)
+    assert result.exit_code == 0, result.output
+    assert result.stdout == ""
+
+    result = runner.invoke(cli_app, [*args, "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {
+        "ok": True,
+        "email": "alice@example.com",
+        "status": status,
+        "changed": False,
+    }
+
+    result = runner.invoke(cli_app, [*args[:3], "missing@example.com", "--no-email"])
+    assert result.exit_code == 1, result.output
+    assert result.stdout == ""
+    assert "no user with email" in result.stderr
+
+
 def test_users_approve_flips_to_active(project_dir: Path) -> None:
     result = runner.invoke(cli_app, ["users", "approve", "alice@example.com", "--no-email"])
     assert result.exit_code == 0, result.output

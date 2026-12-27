@@ -89,6 +89,7 @@ def generate_deploy_files(
     config: ParbakedConfig,
     *,
     build_dir: Path = BUILD_DIR,
+    stdout: int | None = None,
 ) -> DeployFiles:
     """Render ``Dockerfile`` + ``fly.toml`` into ``build_dir`` and ensure
     the SQLite-persistence fly volume exists.
@@ -123,7 +124,7 @@ def generate_deploy_files(
     # itself will surface a clearer error when the deploy hits the
     # missing volume, so we capture the boolean and let the caller
     # decide whether to surface it.
-    volume_ready = ensure_volume(config)
+    volume_ready = ensure_volume(config) if stdout is None else ensure_volume(config, stdout=stdout)
     return DeployFiles(
         dockerfile=dockerfile,
         fly_toml=fly_toml,
@@ -189,6 +190,7 @@ def frontend_preflight(
     config: ParbakedConfig,
     *,
     on_message: PreflightMessageCallback | None = None,
+    stdout: int | None = None,
 ) -> None:
     """Run the consumer's frontend build locally before ``fly deploy`` (#407).
 
@@ -311,6 +313,7 @@ def frontend_preflight(
     rc = subprocess.run(
         ["npm", "run", "build"],
         cwd=str(source_dir),
+        stdout=stdout,
         check=False,
     ).returncode
     if rc != 0:

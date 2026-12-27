@@ -23,7 +23,7 @@ from pathlib import Path
 
 import typer
 
-from parbaked.cli._console import error, info, success, warn
+from parbaked.cli._console import child_stdout, error, info, success, warn
 from parbaked.cli._paths import validate_path_arg
 from parbaked.operations.scaffold import (
     _starter_templates_dir,
@@ -118,7 +118,8 @@ def _bootstrap_project_venv(target: Path) -> None:
         )
         return
     info("Installing project dependencies (uv sync)…")
-    rc = _sp.run(["uv", "sync"], cwd=target, check=False).returncode
+    stdout = child_stdout()
+    rc = _sp.run(["uv", "sync"], cwd=target, stdout=stdout, check=False).returncode
     if rc != 0:
         # Non-fatal — the scaffold is still on disk, the user can rerun.
         warn(
@@ -131,7 +132,7 @@ def _bootstrap_project_venv(target: Path) -> None:
     # is a no-op when the lock is already in sync. Failure here is
     # non-fatal — the project still works, just without a pinned lock.
     if not (target / "uv.lock").exists():
-        _sp.run(["uv", "lock"], cwd=target, check=False)
+        _sp.run(["uv", "lock"], cwd=target, stdout=stdout, check=False)
     success("dependencies installed")
 
 

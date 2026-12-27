@@ -7,8 +7,11 @@ binary is missing, ``--env-file`` plumbed through to ``fly secrets import``.
 
 from __future__ import annotations
 
+import json
 import re
 import socket as _stdlib_socket
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -2051,6 +2054,68 @@ def test_deploy_json_trailing_envelope_propagates_fly_exit_code(tmp_path, monkey
     assert payload["ok"] is False
     assert payload["exit_code"] == 7
     assert "error" in payload
+
+
+@pytest.mark.parametrize(
+    ("generated", "flags", "deploy_rc"),
+    [(True, ["--json"], 0), (False, ["--json"], 7), (True, [], 0)],
+)
+def test_deploy_subprocess_output_respects_json_and_quiet(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    generated: bool,
+    flags: list[str],
+    deploy_rc: int,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("shutil.which", lambda name: name)
+    if generated:
+        _onboard(tmp_path)
+        (tmp_path / "parbaked.toml").write_text(
+            'app_name = "myapp"\n[frontend]\nsource_dir = "web"\n'
+        )
+        (tmp_path / "web").mkdir()
+        (tmp_path / "web" / "package.json").write_text("{}")
+    else:
+        (tmp_path / "Dockerfile").touch()
+
+    real_run = subprocess.run
+    calls: list[list[str]] = []
+
+    def stub_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+        calls.append(cmd)
+        if cmd[:3] == ["fly", "volumes", "list"]:
+            script = 'print("[]")'
+        else:
+            rc = deploy_rc if cmd[:2] == ["fly", "deploy"] else 0
+            script = (
+                f"print({'stub stdout: ' + ' '.join(cmd[:3])!r}); "
+                f"import sys; print('stub stderr', file=sys.stderr); sys.exit({rc})"
+            )
+        return real_run([sys.executable, "-c", script], **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", stub_run)
+    argv = ["deploy", *flags] if flags else ["--quiet", "deploy"]
+    result = CliRunner().invoke(app, argv)
+    child = capfd.readouterr()
+    assert result.exit_code == deploy_rc, result.output
+    assert child.out == ""
+    assert "stub stderr" in child.err
+    assert any(call[:2] == ["fly", "deploy"] for call in calls)
+    if generated:
+        assert ["npm", "run", "build"] in calls
+        assert any(call[:3] == ["fly", "volumes", "create"] for call in calls)
+    if flags:
+        payload = json.loads(result.stdout)
+        assert (payload["ok"], payload["exit_code"]) == (deploy_rc == 0, deploy_rc)
+        assert "stub stdout: fly deploy" in child.err
+        if generated:
+            assert "stub stdout: npm run build" in child.err
+            assert "stub stdout: fly volumes create" in child.err
+    else:
+        assert result.stdout == ""
+        assert "stub stdout" not in child.err
 
 
 # -------------------- deploy: requires `parbaked init` first (#153) --------------------

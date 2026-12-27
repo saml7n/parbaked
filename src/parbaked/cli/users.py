@@ -22,7 +22,7 @@ from sqlmodel import select
 
 from parbaked.auth.models import User
 from parbaked.auth.service import revoke_user_sessions
-from parbaked.cli._console import console, error, info, stderr_console
+from parbaked.cli._console import console, error, get_verbosity, info, stderr_console
 from parbaked.cli._db import load_config, make_email_transport, open_session
 
 # #998: the guard body moved to ``parbaked.cli._email_guard`` so the
@@ -412,7 +412,9 @@ def approve(
     # polluting the JSON channel. Same ``--json`` discipline as
     # #514 / #515 / #555.
     _stdout_guard: _contextlib.AbstractContextManager = (
-        _contextlib.redirect_stdout(_sys.stderr) if as_json else _contextlib.nullcontext()
+        _contextlib.redirect_stdout(_sys.stderr)
+        if as_json or get_verbosity() == "quiet"
+        else _contextlib.nullcontext()
     )
     # Install the CLI engine as the active Parbaked surface so a
     # consumer ``on_approve`` hook that reaches for ``session_scope()``
@@ -756,7 +758,9 @@ def reject(
     # email body to stdout BEFORE the JSON envelope and break
     # ``parbaked users reject ... --json | jq``.
     _stdout_guard: _contextlib.AbstractContextManager = (
-        _contextlib.redirect_stdout(_sys.stderr) if as_json else _contextlib.nullcontext()
+        _contextlib.redirect_stdout(_sys.stderr)
+        if as_json or get_verbosity() == "quiet"
+        else _contextlib.nullcontext()
     )
     # Same #663 scope as ``approve`` — without it a consumer
     # ``on_reject`` hook calling ``session_scope()`` would hit

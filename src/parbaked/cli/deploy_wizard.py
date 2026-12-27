@@ -31,7 +31,16 @@ from pathlib import Path
 
 import typer
 
-from parbaked.cli._console import console, error, info, stderr_console, success, warn
+from parbaked.cli._console import (
+    child_stdout,
+    console,
+    error,
+    get_verbosity,
+    info,
+    stderr_console,
+    success,
+    warn,
+)
 from parbaked.exceptions import ParbakedConfigError
 
 STATE_DIR = Path(".parbaked")
@@ -230,7 +239,7 @@ def _step_login() -> None:
     info("Not signed in to fly.io. Opening the browser for `fly auth signup`…")
     # Try signup first; fly.io routes existing users into login from the same
     # URL, so this works whether the user has an account or not.
-    rc = subprocess.run(["fly", "auth", "signup"], check=False).returncode
+    rc = subprocess.run(["fly", "auth", "signup"], stdout=child_stdout(), check=False).returncode
     if rc != 0 or not _logged_in():
         error("fly auth didn't complete. Re-run when you're signed in.")
         raise typer.Exit(1)
@@ -271,6 +280,7 @@ def _confirm_create(app_name: str, *, yes: bool) -> bool:
         "This claims the name on your fly.io account and pushes "
         "parbaked secrets to it.",
         default=False,
+        err=get_verbosity() == "quiet",
     )
 
 
@@ -317,6 +327,7 @@ def _step_launch(app_name: str, *, yes: bool = False) -> None:
     info(f"Claiming fly app `{app_name}`…")
     rc = subprocess.run(
         ["fly", "apps", "create", "--name", app_name],
+        stdout=child_stdout(),
         check=False,
     ).returncode
     if rc != 0:
@@ -395,6 +406,7 @@ def _push_secrets_via_stdin(app_name: str, pair_tuples: list[tuple[str, str]]) -
             rc = subprocess.run(
                 ["fly", "secrets", "import", "--app", app_name],
                 stdin=fh,
+                stdout=child_stdout(),
                 check=False,
             ).returncode
     except KeyboardInterrupt:
@@ -526,6 +538,7 @@ def _step_push_secrets(app_name: str) -> None:
                 rc = subprocess.run(
                     ["fly", "secrets", "import", "--app", app_name],
                     stdin=fh,
+                    stdout=child_stdout(),
                     check=False,
                 ).returncode
         except KeyboardInterrupt:
@@ -628,6 +641,7 @@ def _confirm_deploy(app_name: str, *, yes: bool) -> bool:
     return typer.confirm(
         "Deploy to fly.io now? This will create a paid volume and launch the app.",
         default=False,
+        err=get_verbosity() == "quiet",
     )
 
 
