@@ -935,6 +935,24 @@ def test_standalone_re_eject_protects_helpers_missing_from_prior_manifest(projec
     assert eject(out, standalone=True) == out
 
 
+def test_standalone_re_eject_after_default_refresh_retains_helper_ownership(project: Path) -> None:
+    out = eject(project / "export", standalone=True)
+    (out / "_standalone_fts.py").write_text("# replace on standalone refresh\n")
+    (out / "_standalone_seed.py").unlink()
+
+    for _ in range(2):
+        assert eject(out) == out
+        manifest = (out / "MANIFEST.md").read_text()
+        assert "## Retained standalone helpers" in manifest
+        assert "- ``_standalone_fts.py``" in manifest
+        assert "- ``_standalone_seed.py``" not in manifest
+    assert (out / "_standalone_fts.py").read_text() == "# replace on standalone refresh\n"
+
+    assert eject(out, standalone=True) == out
+    assert (out / "_standalone_seed.py").is_file()
+    assert (out / "_standalone_fts.py").read_text().startswith('"""Opt-in SQLite FTS5')
+
+
 def test_standalone_retains_consumer_dependencies_and_metadata(project: Path) -> None:
     (project / "pyproject.toml").write_text(
         """\

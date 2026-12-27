@@ -83,6 +83,8 @@ DEFAULT_OUTPUT = Path("parbaked-export")
 # the export layout bumps this to ``(v2)`` so callers parsing the manifest
 # can branch deliberately.
 MANIFEST_SENTINEL = "# parbaked-export (v1)"
+_STANDALONE_HELPERS = ("_standalone_fts.py", "_standalone_realtime.py", "_standalone_seed.py")
+_RETAINED_HELPERS_HEADING = "Retained standalone helpers"
 
 # The parbaked-owned tables — the off-boarding archive's stability contract
 # is scoped to exactly these. Eject also walks ``SQLModel.metadata.tables``
@@ -1634,6 +1636,7 @@ def _render_manifest(
     consumer_code_files: list[str] | None = None,
     *,
     standalone: bool = False,
+    retained_standalone_helpers: tuple[str, ...] = (),
     uploads_exported: bool = False,
     uploads_file_count: int = 0,
 ) -> str:
@@ -1743,6 +1746,9 @@ This archive uses the parbaked runtime. ``.dockerignore`` keeps ``data/``
 out of the image. To export a standalone FastAPI
 entrypoint and Dockerfile instead, run ``parbaked eject --standalone``.
 """
+        if retained_standalone_helpers:
+            retained = "\n".join(f"- ``{name}``" for name in retained_standalone_helpers)
+            runtime_block += f"\n## {_RETAINED_HELPERS_HEADING}\n\n{retained}\n"
 
     portability_code = (
         "are copied with the standalone adjustments described below."
@@ -1962,27 +1968,23 @@ def _gate_output_dir(output_dir: Path, *, force: bool) -> None:
     )
 
 
-def _gate_standalone_helpers(output_dir: Path) -> None:
-    names = ("_standalone_fts.py", "_standalone_realtime.py", "_standalone_seed.py")
-    existing = [
-        name for name in names if (output_dir / name).exists() or (output_dir / name).is_symlink()
-    ]
-    if not existing:
-        return
-
+def _prior_standalone_helpers(output_dir: Path) -> set[str]:
     manifest = output_dir / "MANIFEST.md"
-    managed: set[str] = set()
-    if not manifest.is_symlink():
-        try:
-            body = manifest.read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
-            pass
-        else:
-            runtime = re.search(r"(?ms)^## Standalone runtime\n(.*?)(?=^## |\Z)", body)
-            if runtime is not None:
-                managed.update(re.findall(r"(?m)^- ``([^`]+)``", runtime[1]))
+    if manifest.is_symlink():
+        return set()
+    try:
+        body = manifest.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return set()
+    headings = f"Standalone runtime|{re.escape(_RETAINED_HELPERS_HEADING)}"
+    runtime = re.search(rf"(?ms)^## (?:{headings})\n(.*?)(?=^## |\Z)", body)
+    if runtime is None:
+        return set()
+    return set(re.findall(r"(?m)^- ``([^`]+)``", runtime[1])).intersection(_STANDALONE_HELPERS)
 
-    conflicts = [name for name in existing if name not in managed]
+
+def _gate_standalone_helpers(existing: tuple[str, ...], prior_helpers: set[str]) -> None:
+    conflicts = [name for name in existing if name not in prior_helpers]
     if conflicts:
         raise EjectError(
             "Refusing to overwrite files not listed in the prior standalone export manifest: "
@@ -2116,13 +2118,21 @@ def eject(
             f"({cwd})."
         )
     _gate_output_dir(output_dir, force=force)
+    prior_export = _looks_like_prior_eject(output_dir)
+    existing_helpers = tuple(
+        name
+        for name in _STANDALONE_HELPERS
+        if (output_dir / name).exists() or (output_dir / name).is_symlink()
+    )
+    prior_helpers = (
+        _prior_standalone_helpers(output_dir) if prior_export and existing_helpers else set()
+    )
     if standalone and not force:
-        _gate_standalone_helpers(output_dir)
+        _gate_standalone_helpers(existing_helpers, prior_helpers)
     standalone_metadata = standalone_project(cwd, config.app_name) if standalone else None
 
     # Capture the prior export's table list BEFORE we overwrite the
     # manifest — needed for the bounded stale-CSV sweep below.
-    prior_export = _looks_like_prior_eject(output_dir)
     prior_tables = _prior_table_names(output_dir) if prior_export else []
     payload_path = output_dir / SQLITE_PAYLOAD
     if payload_path.parent.resolve() != payload_path.parent:
@@ -2387,6 +2397,9 @@ def eject(
             live_dialect=manifest_dialect,
             consumer_code_files=consumer_code_files,
             standalone=standalone,
+            retained_standalone_helpers=tuple(
+                name for name in existing_helpers if name in prior_helpers
+            ),
             uploads_exported=uploads_exported,
             uploads_file_count=uploads_file_count,
         )
