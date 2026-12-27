@@ -176,7 +176,7 @@ def test_csv_round_trip_byte_identical_for_empty_datetime(tmp_path: Path) -> Non
 
     # Round-trip each cell through the deserialize → re-serialize cycle.
     # ``_deserialize_cell`` is the public reader contract.
-    from parbaked.eject import _serialize_cell
+    from parbaked.eject import _write_csv
 
     header = rows[0]
     rebuilt = [header]
@@ -188,16 +188,13 @@ def test_csv_round_trip_byte_identical_for_empty_datetime(tmp_path: Path) -> Non
             # as a typed import would before writing with QUOTE_NONNUMERIC.
             if column == "failed_login_attempts":
                 decoded = int(decoded)
-            rebuilt_row.append(_serialize_cell(decoded))
+            rebuilt_row.append(decoded)
         rebuilt.append(rebuilt_row)
 
-    # Write the rebuilt rows out with the exact same csv settings the
-    # eject writer uses (QUOTE_NONNUMERIC, default dialect, UTF-8).
-    sink = StringIO()
-    writer = csv.writer(sink, quoting=csv.QUOTE_NONNUMERIC)
-    for row in rebuilt:
-        writer.writerow(row)
-    csv_bytes_after = sink.getvalue().encode("utf-8")
+    # Write the rebuilt rows out with the eject writer.
+    sink = tmp_path / "rebuilt.csv"
+    _write_csv(sink, rebuilt[0], rebuilt[1:])
+    csv_bytes_after = sink.read_bytes()
 
     assert csv_bytes_before == csv_bytes_after, (
         "CSV round-trip is not byte-identical for empty-datetime rows. "
@@ -471,7 +468,7 @@ def test_whitelist_constants_are_intentionally_narrow() -> None:
     explicit assertion makes "we accidentally widened the surface"
     a loud test failure.
     """
-    assert _CONSUMER_CODE_FILES == ("hooks.py", "models.py", "pyproject.toml")
+    assert _CONSUMER_CODE_FILES == ("hooks.py", "models.py", "parbaked.toml", "pyproject.toml")
     assert _CONSUMER_CODE_DIRS == ("routes", "models", "web")
 
 
