@@ -1,0 +1,1 @@
+- New projects and the Claude plugin's MCP server now pin parbaked 1.6.0 from PyPI (#980).

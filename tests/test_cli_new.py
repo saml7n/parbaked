@@ -205,7 +205,7 @@ def test_new_pyproject_pins_parbaked_to_cli_version(tmp_path: Path) -> None:
     on ``cannot import name 'get_session'``).
 
     #980: the pin is the last *PyPI-published* version (``_SCAFFOLD_PARBAKED_PIN``,
-    1.5.0), NOT the live ``__version__`` (which may be tag-only and which
+    1.6.0), NOT the live ``__version__`` (which may be tag-only and which
     ``uv``/``parbaked dev`` can't resolve from PyPI). This is the CLI-surface
     sibling of ``test_operations_scaffold``'s decoupling check.
     """
