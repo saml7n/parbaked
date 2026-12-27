@@ -436,6 +436,58 @@ def test_removing_schedule_cancels_pending_run(database, keep_as_plain_job):
         assert not queue.resume_recurring_job(session, key)["ok"]
 
 
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+def test_stopping_before_launch_cancels_claimed_run_if_paused(database, monkeypatch):
+    calls = []
+
+    @queue.register(every="5s", max_attempts=1)
+    def job():
+        calls.append(clock.now())
+
+    clock = Clock()
+    worker = queue.JobWorker(database, clock=clock)
+    worker.sync_recurring_jobs()
+    key = recurring(database)["recurring_key"]
+    clock.advance(5)
+    claimed = Event()
+    original_claim = worker._claim
+
+    def claim(job_id):
+        won = original_claim(job_id)
+        claimed.set()
+        worker._stop_event.wait(10)
+        return won
+
+    monkeypatch.setattr(worker, "_claim", claim)
+    worker.start()
+    try:
+        assert claimed.wait(10)
+        assert jobs(database)[0].status == "running"
+        with Session(database) as session:
+            assert queue.pause_recurring_job(session, key)["ok"]
+    finally:
+        worker.stop(timeout=10)
+
+    assert worker._thread is None
+    assert not calls
+    (cancelled,) = jobs(database)
+    assert (cancelled.status, cancelled.attempts, cancelled.started_at) == ("cancelled", 0, None)
+    assert as_utc(cancelled.completed_at) == clock.now()
+
+    with Session(database) as session:
+        assert queue.resume_recurring_job(session, key, clock=clock)["ok"]
+    cancelled, successor = jobs(database)
+    assert cancelled.status == "cancelled"
+    assert successor.status == "pending"
+    assert as_utc(successor.run_after) == clock.now() + timedelta(seconds=5)
+    restarted = queue.JobWorker(database, clock=clock)
+    restarted.sync_recurring_jobs()
+    assert not restarted._tick()
+    clock.advance(5)
+    assert restarted._tick()
+    assert calls == [clock.now()]
+
+
 def test_catch_up_and_advance_after_restart(database):
     calls = []
 
@@ -465,6 +517,114 @@ def test_catch_up_and_advance_after_restart(database):
     assert len(jobs(database)) == 2
     restarted.sync_recurring_jobs()
     assert jobs(database)[1].id == second.id
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+@pytest.mark.parametrize("interrupted_before_sync", [False, True])
+def test_exhausted_recurring_orphan_advances_schedule_on_restart(database, interrupted_before_sync):
+    @queue.register(every="5s", max_attempts=1)
+    def job():
+        pass
+
+    clock = Clock()
+    worker = queue.JobWorker(database, clock=clock)
+    worker.sync_recurring_jobs()
+    first = jobs(database)[0]
+    clock.advance(5)
+    assert worker._claim(first.id)
+
+    clock.advance(30)
+    restarted = queue.JobWorker(database, clock=clock)
+    restarted._recover_orphan_running()
+    recovered_at = clock.now()
+    if interrupted_before_sync:
+        clock.advance(30)
+        restarted = queue.JobWorker(database, clock=clock)
+        restarted._recover_orphan_running()
+    restarted.sync_recurring_jobs()
+
+    failed, successor = jobs(database)
+    assert (failed.id, failed.status, failed.attempts) == (first.id, "failed", 1)
+    assert as_utc(failed.completed_at) == recovered_at
+    assert recurring(database)["last_run_at"] == recovered_at.isoformat()
+    assert (successor.status, successor.attempts) == ("pending", 0)
+    assert as_utc(successor.run_after) == recovered_at + timedelta(seconds=5)
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+@pytest.mark.parametrize("paused", [False, True])
+@pytest.mark.parametrize(
+    ("attempts", "policy"),
+    [("NOT-A-NUMBER", None), (0, b"\xff")],
+    ids=["attempts", "policy"],
+)
+def test_corrupt_recurring_orphan_does_not_block_successor(database, paused, attempts, policy):
+    calls = []
+
+    @queue.register(every="5s", max_attempts=1)
+    def job():
+        calls.append(clock.now())
+
+    clock = Clock()
+    worker = queue.JobWorker(database, clock=clock)
+    worker.sync_recurring_jobs()
+    (first,) = jobs(database)
+    clock.advance(5)
+    assert worker._claim(first.id)
+    with database.begin() as conn:
+        conn.exec_driver_sql(
+            "UPDATE _parbaked_jobs SET attempts = ?, policy_json = ? WHERE id = ?",
+            (attempts, policy if policy is not None else first.policy_json, first.id),
+        )
+    if paused:
+        with Session(database) as session:
+            assert queue.pause_recurring_job(session, first.recurring_key)["ok"]
+
+    restarted = queue.JobWorker(database, clock=clock)
+    restarted.start()
+    restarted.stop()
+    assert not calls
+    rows = jobs(database)
+    failed = rows[0]
+    assert (failed.id, failed.status, failed.attempts) == (first.id, "failed", attempts)
+    assert as_utc(failed.completed_at) == clock.now()
+    assert failed.last_error == "Corrupt orphaned job: invalid attempts or retry policy"
+    if paused:
+        assert [row.status for row in rows] == ["failed"]
+        with Session(database) as session:
+            assert queue.resume_recurring_job(session, first.recurring_key, clock=clock)["ok"]
+        rows = jobs(database)
+
+    failed, successor = rows
+    assert (successor.status, successor.attempts) == ("pending", 0)
+    assert successor.policy_json == first.policy_json
+    assert as_utc(successor.run_after) == clock.now() + timedelta(seconds=5)
+    clock.advance(5)
+    assert queue.JobWorker(database, clock=clock)._tick()
+    assert calls == [clock.now()]
+
+
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+def test_pending_recurring_run_with_unreadable_policy_gets_successor(database):
+    @queue.register(every="5s")
+    def job():
+        pytest.fail("job ran with an unreadable policy")
+
+    clock = Clock()
+    worker = queue.JobWorker(database, clock=clock)
+    worker.sync_recurring_jobs()
+    (first,) = jobs(database)
+    with database.begin() as conn:
+        conn.exec_driver_sql(
+            "UPDATE _parbaked_jobs SET policy_json = X'FF' WHERE id = ?", (first.id,)
+        )
+
+    clock.advance(5)
+    assert not worker._tick()
+    failed, successor = jobs(database)
+    assert (failed.id, failed.status, failed.attempts) == (first.id, "failed", 0)
+    assert (successor.status, successor.policy_json) == ("pending", first.policy_json)
+    assert as_utc(successor.run_after) == clock.now() + timedelta(seconds=5)
 
 
 def test_kernel_worker_syncs_recurring_decorators_at_boot(tmp_path, monkeypatch):
