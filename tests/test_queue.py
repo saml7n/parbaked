@@ -1097,6 +1097,42 @@ def test_retry_job_resets_failed_row_to_pending(engine) -> None:
         assert row.completed_at is None
 
 
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+def test_retried_job_with_unreadable_policy_does_not_block_queue(engine) -> None:
+    calls = []
+
+    @pq.register
+    def run(name: str) -> None:
+        calls.append(name)
+
+    path = f"{run.__module__}.{run.__qualname__}"
+    with engine.begin() as conn:
+        conn.exec_driver_sql(
+            "INSERT INTO _parbaked_jobs "
+            "(function_ref, args_json, enqueued_at, attempts, status, policy_json) "
+            "VALUES (?, ?, '2020-01-01', 0, 'running', X'FF'), "
+            "(?, ?, '2020-01-02', 0, 'pending', NULL)",
+            (path, '{"name":"corrupt"}', path, '{"name":"healthy"}'),
+        )
+    worker = JobWorker(engine, clock=FakeClock())
+    worker._recover_orphan_running()
+    with Session(engine) as session:
+        corrupt, healthy = session.exec(select(JobRecord).order_by(JobRecord.id)).all()
+        assert corrupt.status == "failed"
+
+    out = pq.retry_job(corrupt.id, engine)
+    assert out["ok"] and out["changed"] and out["status"] == "pending"
+
+    assert worker._tick()
+    assert calls == ["healthy"]
+    with Session(engine) as session:
+        row = session.get(JobRecord, corrupt.id)
+        assert (row.status, row.attempts, row.policy_json) == ("failed", 0, b"\xff")
+        assert row.last_error == "Job retry policy could not be decoded"
+        assert row.completed_at is not None
+        assert session.get(JobRecord, healthy.id).status == "done"
+
+
 def test_retry_job_rejects_running_row(engine) -> None:
     """Retrying a ``running`` row would race the worker — reject with
     a clear error rather than corrupting in-flight state."""

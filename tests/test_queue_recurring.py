@@ -604,6 +604,29 @@ def test_corrupt_recurring_orphan_does_not_block_successor(database, paused, att
     assert calls == [clock.now()]
 
 
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+def test_pending_recurring_run_with_unreadable_policy_gets_successor(database):
+    @queue.register(every="5s")
+    def job():
+        pytest.fail("job ran with an unreadable policy")
+
+    clock = Clock()
+    worker = queue.JobWorker(database, clock=clock)
+    worker.sync_recurring_jobs()
+    (first,) = jobs(database)
+    with database.begin() as conn:
+        conn.exec_driver_sql(
+            "UPDATE _parbaked_jobs SET policy_json = X'FF' WHERE id = ?", (first.id,)
+        )
+
+    clock.advance(5)
+    assert not worker._tick()
+    failed, successor = jobs(database)
+    assert (failed.id, failed.status, failed.attempts) == (first.id, "failed", 0)
+    assert (successor.status, successor.policy_json) == ("pending", first.policy_json)
+    assert as_utc(successor.run_after) == clock.now() + timedelta(seconds=5)
+
+
 def test_kernel_worker_syncs_recurring_decorators_at_boot(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     routes = tmp_path / "routes"

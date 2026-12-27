@@ -2319,7 +2319,29 @@ class JobWorker:
                 # let it wedge the batch.
                 self._warn_corrupt_row(exc)
                 continue
-            policy = JobPolicy.from_json(row.policy_json)
+            try:
+                policy = JobPolicy.from_json(row.policy_json)
+            except (ValueError, RecursionError) as exc:
+                self._warn_corrupt_row(exc)
+                with Session(self.engine) as session:
+                    result = session.execute(
+                        update(JobRecord)
+                        .where(
+                            JobRecord.id == row_id,
+                            JobRecord.status == "pending",
+                            JobRecord.policy_json == row.policy_json,
+                        )
+                        .values(
+                            status="failed",
+                            completed_at=now,
+                            last_error="Job retry policy could not be decoded",
+                        )
+                    )
+                    if result.rowcount and row.recurring_key is not None:
+                        row.completed_at = now
+                        self._advance_recurring(session, row)
+                    session.commit()
+                continue
             if row.attempts >= policy.max_attempts:
                 # Defence-in-depth — shouldn't normally happen because
                 # the failure path flips ``status`` to ``failed`` once
