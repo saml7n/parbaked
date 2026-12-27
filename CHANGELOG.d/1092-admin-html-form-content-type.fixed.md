@@ -1,0 +1,1 @@
+- Accept URL-encoded admin dashboard approve and reject forms for all supported user UUID formats, with or without a trailing slash. CSRF validation and the JSON API's Content-Type requirement are unchanged.

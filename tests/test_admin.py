@@ -9,6 +9,7 @@ import subprocess
 from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 from fastapi import FastAPI
@@ -18,7 +19,7 @@ from sqlmodel import Session, select
 from parbaked import queue
 from parbaked.admin import _render_job_row
 from parbaked.app import Parbaked
-from parbaked.auth.models import User
+from parbaked.auth.models import User, UserStatus
 from parbaked.email import ConsoleEmail
 from parbaked.logging import audit_logger
 from parbaked.queue import JobRecord
@@ -259,6 +260,53 @@ def test_admin_can_reject_pending_user(setup) -> None:
         json={"email": "u@example.com", "password": "longenoughpassword"},
     )
     assert login.status_code == 403
+
+
+@pytest.mark.parametrize(
+    ("action", "expected"), [("approve", UserStatus.active), ("reject", UserStatus.rejected)]
+)
+@pytest.mark.parametrize("suffix", ["", "/"])
+@pytest.mark.parametrize("id_format", ["{0}", "{0.hex}", "{{{0}}}", "{0.urn}"])
+def test_admin_user_action_form_content_type(setup, action, expected, suffix, id_format) -> None:
+    client, pb = setup
+    _sign_in(client)
+    signup = client.post(
+        "/auth/signup",
+        json={"email": "u@example.com", "name": "U", "password": "longenoughpassword"},
+    )
+    assert signup.status_code == 201
+    user_id = UUID(signup.json()["user_id"])
+    path = f"/auth/admin/{id_format.format(user_id)}/{action}{suffix}"
+
+    dashboard = client.get("/auth/admin")
+    assert dashboard.status_code == 200
+    csrf = client.cookies["parbaked_admin_csrf"]
+    assert f'name="_csrf" value="{csrf}"' in dashboard.text
+
+    missing = client.post(path, data={"unused": "value"})
+    assert missing.status_code == 422, missing.text
+    assert missing.json()["detail"][0]["loc"] == ["body", "_csrf"]
+    bad = client.post(path, data={"_csrf": "invalid"})
+    assert bad.status_code == 403, bad.text
+    with Session(pb.engine) as session:
+        assert session.get(User, user_id).status == UserStatus.pending
+
+    response = client.post(path, data={"_csrf": csrf})
+    assert response.status_code == 200, response.text
+    assert [r.status_code for r in response.history] == ([307, 303] if suffix else [303])
+    with Session(pb.engine) as session:
+        assert session.get(User, user_id).status == expected
+
+
+@pytest.mark.parametrize("action", ["approve", "reject"])
+@pytest.mark.parametrize("suffix", ["", "/"])
+def test_admin_user_api_still_rejects_form_content_type(setup, action, suffix) -> None:
+    client, _ = setup
+    response = client.post(
+        f"/admin/api/users/u@example.com/{action}{suffix}", data={"email_user": "false"}
+    )
+    assert response.status_code == 415
+    assert response.json() == {"detail": "Content-Type must be application/json."}
 
 
 def test_admin_dashboard_hides_unverified_users(setup_email_mode) -> None:
