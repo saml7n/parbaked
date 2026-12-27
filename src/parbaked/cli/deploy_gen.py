@@ -153,7 +153,7 @@ EXPOSE 8000
 # pre-mutate ``request.client.host`` — uvicorn's loopback-peer default
 # otherwise lets a request-supplied XFF buy a fresh rate-limit bucket.
 ENTRYPOINT ["/usr/local/bin/parbaked-entrypoint"]
-CMD [".venv/bin/uvicorn", "parbaked.runtime:create_app", "--factory", "--no-proxy-headers", "--host", "0.0.0.0", "--port", "8000"]
+CMD [".venv/bin/uvicorn", "parbaked.runtime:create_app", "--factory", "--no-proxy-headers", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "5"]
 """
 
 

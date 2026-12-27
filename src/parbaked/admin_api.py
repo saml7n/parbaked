@@ -112,6 +112,7 @@ from parbaked.operations.users import (
 from parbaked.operations.users import (
     user_view_dict as _user_view_dict,
 )
+from parbaked.realtime import close_realtime_owner
 
 # Bearer credential extractor. ``auto_error=False`` so we can produce
 # the parbaked-standard 401 detail string instead of FastAPI's default
@@ -611,6 +612,7 @@ def build_admin_api_router(
         """
         body = body or _ApproveRejectBody()
         user = _find_user_by_email(session, email)
+        owner_id = str(user.id)
         outcome = reject_user(
             user,
             session,
@@ -620,6 +622,7 @@ def build_admin_api_router(
             hooks=hooks,
             via="api",
             ip=client_ip(request, config),
+            on_revoked=lambda: close_realtime_owner(request.app, owner_id),
         )
         changed = outcome is RejectOutcome.rejected
         return {

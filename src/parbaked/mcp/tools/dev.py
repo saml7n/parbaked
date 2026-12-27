@@ -110,6 +110,8 @@ def tool_dev(port: Annotated[int, Field(strict=True)] = 8000) -> dict[str, Any]:
         "--host",
         "127.0.0.1",
         "--reload",
+        "--timeout-graceful-shutdown",
+        "5",
     ]
     # Mirror `parbaked dev` (cli/ops.py): prefer `uv run uvicorn` so we
     # pin to the project pyproject + auto-recover from "no .venv yet"

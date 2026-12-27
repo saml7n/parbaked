@@ -61,6 +61,7 @@ from parbaked.logging import log_event
 from parbaked.maintenance import MaintenanceMode, MaintenanceOptions
 from parbaked.operations.admin import admin_signin_request
 from parbaked.operations.users import ApproveOutcome, approve_user, is_erased_user, reject_user
+from parbaked.realtime import close_realtime_owner
 
 logger = logging.getLogger(__name__)
 
@@ -1714,6 +1715,7 @@ def build_admin_router(
             hooks=hooks,
             via="dashboard",
             ip=client_ip(request, config),
+            on_revoked=lambda: close_realtime_owner(request.app, str(user_id)),
         )
         return RedirectResponse(url=prefix, status_code=status.HTTP_303_SEE_OTHER)
 

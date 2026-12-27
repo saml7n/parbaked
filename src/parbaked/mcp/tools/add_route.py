@@ -55,6 +55,9 @@ import textwrap
 from pathlib import Path
 from typing import Any
 
+from pydantic import StrictBool
+from starlette.routing import compile_path
+
 from parbaked._kernel_routes import (
     ClaimKind,
     ClaimResult,
@@ -63,6 +66,7 @@ from parbaked._kernel_routes import (
 )
 from parbaked.cli._paths import validate_path_arg
 from parbaked.mcp._shared import load_config, with_config_error_envelope
+from parbaked.runtime import _path_to_prefix
 
 #: Back-compat re-export — pre-#929 :mod:`parbaked.mcp.server`
 #: re-exports this name for tests that asserted the FastAPI-owned
@@ -157,6 +161,87 @@ def _file_dir_collision_offender(path: str, routes_dir: Path) -> str | None:
     return None
 
 
+def _registered_get_path(node: ast.expr) -> str | None:
+    if not isinstance(node, ast.Call):
+        return None
+    func = node.func
+    if not (
+        isinstance(func, ast.Attribute)
+        and isinstance(func.value, ast.Name)
+        and func.value.id == "router"
+        and func.attr in {"get", "api_route", "add_api_route"}
+    ):
+        return None
+    keywords = {kw.arg: kw.value for kw in node.keywords}
+    methods = keywords.get("methods")
+    if (
+        func.attr != "get"
+        and methods is not None
+        and not (isinstance(methods, ast.Constant) and methods.value is None)
+        and not (
+            isinstance(methods, (ast.List, ast.Tuple, ast.Set))
+            and any(
+                isinstance(item, ast.Constant)
+                and isinstance(item.value, str)
+                and item.value.upper() == "GET"
+                for item in methods.elts
+            )
+        )
+    ):
+        return None
+    path = node.args[0] if node.args else keywords.get("path")
+    return path.value if isinstance(path, ast.Constant) and isinstance(path.value, str) else None
+
+
+def _stream_collision(routes_dir: Path, stream_at: str) -> Path | None:
+    stream_at = stream_at.rstrip("/")
+    for source in sorted(routes_dir.rglob("*.py")):
+        if source.name.startswith("_"):
+            continue
+        try:
+            tree = ast.parse(source.read_bytes(), filename=str(source))
+        except (OSError, SyntaxError):
+            continue
+        prefix = _path_to_prefix(source.relative_to(routes_dir))
+        router_prefix = ""
+        for statement in tree.body:
+            if not isinstance(statement, ast.Assign) or not any(
+                isinstance(target, ast.Name) and target.id == "router"
+                for target in statement.targets
+            ):
+                continue
+            if isinstance(statement.value, ast.Call):
+                for argument in statement.value.keywords:
+                    if (
+                        argument.arg == "prefix"
+                        and isinstance(argument.value, ast.Constant)
+                        and isinstance(argument.value.value, str)
+                    ):
+                        router_prefix = argument.value.value
+        for statement in tree.body:
+            if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                calls = statement.decorator_list
+            elif isinstance(statement, ast.Expr):
+                calls = [statement.value]
+            else:
+                continue
+            for call in calls:
+                path = _registered_get_path(call)
+                if path is None:
+                    continue
+                mounted_path = prefix + router_prefix + path
+                if mounted_path.rstrip("/") == stream_at:
+                    return source.relative_to(routes_dir)
+                if "{" in mounted_path:
+                    try:
+                        pattern, _, _ = compile_path(mounted_path)
+                    except (AssertionError, ValueError):
+                        continue
+                    if pattern.match(stream_at) or pattern.match(f"{stream_at}/"):
+                        return source.relative_to(routes_dir)
+    return None
+
+
 def _detect_file_model(
     models_py: Path,
     *,
@@ -237,12 +322,16 @@ def tool_add_route(
     requires_auth: bool = False,
     http_method: str = "get",
     model: str | None = None,
+    stream: StrictBool = False,
 ) -> dict[str, Any]:
     """Create a routes/*.py file from ``path``. The handler body is a
     placeholder the agent fills in by editing the file.
 
     Supported methods: GET, POST, PUT, PATCH, DELETE (OPTIONS / HEAD are
     derived automatically by FastAPI).
+
+    With ``stream=True``, also generate a GET /_stream endpoint at the
+    same route prefix. The stream follows the handler's authentication.
     """
     from parbaked.mcp import server as _srv
 
@@ -287,6 +376,8 @@ def tool_add_route(
             "ok": False,
             "error": (f"requires_auth must be a bool, got {type(requires_auth).__name__}"),
         }
+    if not isinstance(stream, bool):
+        return {"ok": False, "error": f"stream must be a bool, got {type(stream).__name__}"}
     # #755 Lift 1: shared path-arg guards (NUL / control chars,
     # surrogate codepoints, Unicode Cf/Cc) BEFORE the structural
     # checks below. Pre-#755 ``tool_add_route`` had no NUL / surrogate
@@ -607,6 +698,14 @@ def tool_add_route(
     if rel.exists():
         return {"ok": False, "error": f"a route already exists at {path!r}"}
 
+    channel = "/" + "/".join(static_parts)
+    stream_at = f"{channel}/_stream"
+    if stream and (offender := _stream_collision(routes_dir, stream_at)) is not None:
+        return {
+            "ok": False,
+            "error": f"GET {stream_at} is already registered in {Path('routes') / offender}",
+        }
+
     rel.parent.mkdir(parents=True, exist_ok=True)
 
     # Decorator path = ``param_parts`` joined with ``/`` and a leading
@@ -623,6 +722,24 @@ def tool_add_route(
     # the generated file to widen to ``int`` / ``UUID`` / a Pydantic
     # model if they want stricter coercion.
     param_sig = ", ".join(f"{name}: str" for name in param_names)
+    request_name = "_pb_request"
+    while request_name in param_names:
+        request_name += "_"
+    if stream:
+        param_sig = ", ".join(filter(None, (f"{request_name}: Request", param_sig)))
+    stream_import = ", sse_response" if stream else ""
+    request_import = ", Request" if stream else ""
+    response_import = "from fastapi.responses import StreamingResponse\n" if stream else ""
+    response_import_inline = f"\n            {response_import.rstrip()}" if stream else ""
+    event_name = {"put": "updated", "patch": "updated", "delete": "deleted"}.get(method, "created")
+    placeholder = "# TODO: fill in the handler body"
+    if stream:
+        owner = ", owner_id=str(user.id)" if requires_auth else ""
+        placeholder += (
+            "\n                # Import publish_event from parbaked and call after commit:"
+            f"\n                # publish_event({request_name}, {channel!r}, "
+            f"{event_name!r}, row{owner})"
+        )
     file_model_info = (
         _detect_file_model(Path("models.py"), model=model, parts=static_parts)
         if method == "post"
@@ -666,6 +783,13 @@ def tool_add_route(
         extra_import_block = ("\n".join(extra_imports) + "\n") if extra_imports else ""
 
         pb_imports = "current_user, get_session" if use_auth else "get_session"
+        publish_line = ""
+        if stream:
+            pb_imports += ", publish_event, sse_response"
+            owner = ", owner_id=str(_pb_user.id)" if use_auth else ""
+            publish_line = (
+                f"    publish_event(_pb_request, {channel!r}, 'created', _pb_row{owner})\n"
+            )
         init_args = [f"{fname}={fname}" for fname, _, _ in other_fields]
         if has_user_id:
             init_args.append("user_id=_pb_user.id")
@@ -703,6 +827,7 @@ def tool_add_route(
             '"""Generated by parbaked MCP server."""\n\n'
             f"{extra_import_block}"
             f"from fastapi import {fastapi_imports}\n"
+            f"{response_import}"
             f"from models import {model_name}\n"
             f"from parbaked import {pb_imports}\n"
             "from parbaked.uploads import (\n"
@@ -738,6 +863,7 @@ def tool_add_route(
             "            delete_upload(_p, config=_pb_uploads_cfg, base_dir=_pb_uploads_root)\n"
             "        raise\n"
             "    _pb_session.refresh(_pb_row)\n"
+            f"{publish_line}"
             "    return _pb_row\n"
         )
     elif requires_auth:
@@ -752,32 +878,50 @@ def tool_add_route(
         body = textwrap.dedent(f'''\
             """Generated by parbaked MCP server."""
 
-            from fastapi import APIRouter, Depends
-            from parbaked import current_user
+            from fastapi import APIRouter, Depends{request_import}{response_import_inline}
+            from parbaked import current_user{stream_import}
 
             router = APIRouter()
 
 
             @router.{method}("{decorator_path}")
             def handler({sig}):
-                # TODO: fill in the handler body
+                {placeholder}
                 return {{"email": user.email}}
             ''')
     else:
+        pb_import = "\n            from parbaked import sse_response" if stream else ""
         body = textwrap.dedent(f'''\
             """Generated by parbaked MCP server."""
 
-            from fastapi import APIRouter
+            from fastapi import APIRouter{request_import}{response_import_inline}{pb_import}
 
             router = APIRouter()
 
 
             @router.{method}("{decorator_path}")
             def handler({param_sig}):
-                # TODO: fill in the handler body
+                {placeholder}
                 return {{"ok": True}}
             ''')
 
+    if stream:
+        user_dep = ", user = Depends(current_user)" if effective_requires_auth else ""
+        owner = ", owner_id=str(user.id)" if effective_requires_auth else ""
+        stream_route = (
+            "@router.get(\n"
+            '    "/_stream",\n'
+            "    response_class=StreamingResponse,\n"
+            "    responses={\n"
+            '        200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}},\n'
+            "    },\n"
+            ")\n"
+            f"async def stream_events(request: Request{user_dep}):\n"
+            f"    return sse_response(request, {channel!r}{owner})\n\n\n"
+        )
+        # Register the literal path before a REST handler such as GET /{id}.
+        router_line = "router = APIRouter()\n\n\n"
+        body = body.replace(router_line, router_line + stream_route, 1)
     rel.write_text(body)
     # Compute ``mounted_at`` from the parsed segments — mirrors
     # ``runtime._path_to_prefix`` — instead of echoing ``path``. Pre-fix
@@ -805,6 +949,8 @@ def tool_add_route(
     if file_model_info is not None:
         result["multipart"] = True
         result["file_fields"] = [fname for fname, _ in file_model_info[2]]
+    if stream:
+        result.update(stream=True, stream_at=stream_at)
     if param_names:
         # Surface the parsed param names so callers can confirm the
         # ``str``-typed signature lines up with what they expect, and
