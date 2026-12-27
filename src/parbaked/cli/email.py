@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import json as _json
 import sys as _sys
-from contextlib import suppress
 from pathlib import Path
 
 import typer
-from pydantic import ValidationError
 
 from parbaked.cli._console import console, error, info, success
 from parbaked.cli._project import NoDoubleSuggestionGroup, require_in_project
@@ -163,6 +161,17 @@ def setup(
         error(msg)
         raise typer.Exit(1)
 
+    sender = mail_from
+    if not sender:
+        try:
+            sender = ParbakedConfig.read_configured_mail_sender(env_file) or SANDBOX_SENDER
+        except ParbakedConfigError as exc:
+            if as_json:
+                print(_json.dumps({"ok": False, "error": str(exc)}), file=_sys.stderr)
+            else:
+                error(str(exc))
+            raise typer.Exit(1) from exc
+
     _write_env(env_file, key, mail_from)
     if as_json:
         # Envelope payload: path + optional sender, never the key.
@@ -181,14 +190,11 @@ def setup(
     success(f"wrote PARBAKED_RESEND_KEY to {env_file.resolve()}")
     if mail_from:
         success(f"wrote PARBAKED_MAIL_FROM={mail_from}")
+    elif sender == SANDBOX_SENDER:
+        info(f"  (using Resend's sandbox sender: {SANDBOX_SENDER})")
+        info("  Set PARBAKED_MAIL_FROM for your own domain later.")
     else:
-        with suppress(ValidationError, ParbakedConfigError):
-            sender = ParbakedConfig(_env_file=env_file).effective_mail_from()
-            if sender == SANDBOX_SENDER:
-                info(f"  (using Resend's sandbox sender: {SANDBOX_SENDER})")
-                info("  Set PARBAKED_MAIL_FROM for your own domain later.")
-            else:
-                console.print(f"  Using configured sender: {sender}", markup=False)
+        console.print(f"  Using configured sender: {sender}", markup=False)
     info("")
     info("To send a test email and confirm it works:")
     info("  parbaked email test you@example.com")
@@ -245,13 +251,7 @@ def test(
     from parbaked.cli._email_guard import reject_invalid_email_shape
 
     recipient = reject_invalid_email_shape(recipient, as_json=as_json)
-    # #1004: an explicit ``--from`` is caller argv — validate it the
-    # same way (bare address only; see the ``setup`` twin above for
-    # the full reasoning). A CONFIG-sourced ``mail_from`` (the .env
-    # backfill below) is deliberately NOT re-validated here: it's
-    # operator-owned config — ``email setup`` is now the guarded write
-    # path, and a hand-edited bad value surfaces as Resend's rejection
-    # envelope at send time, not a crash.
+    # #1004: validate an explicit ``--from`` before loading config.
     if mail_from:
         mail_from = reject_invalid_email_shape(mail_from, as_json=as_json)
     # #782: pre-flight ``_load_config_or_envelope`` so a bad ``PARBAKED_*``
@@ -268,14 +268,12 @@ def test(
     # other CLI verb (``dev``, ``admin signin``, ``users *``) inherits
     # ``.env`` via ``load_config()``; ``email test`` was the asymmetric
     # site that only honoured explicit ``--key`` / ``PARBAKED_*`` already
-    # in ``os.environ``. ``--key`` / ``--from`` still win over .env when
-    # explicitly passed (env > .env precedence preserved by checking
-    # truthiness before backfilling).
-    config = _load_config_or_envelope(as_json=as_json)
+    # in ``os.environ``. Apply ``--from`` before config validates the sender
+    # so an unused configured address cannot block a valid override.
+    config = _load_config_or_envelope(as_json=as_json, mail_from=mail_from or None)
     if not key:
         key = config.resend_key or None
-    if not mail_from:
-        mail_from = config.effective_mail_from()
+    mail_from = config.effective_mail_from()
     if not key:
         msg = (
             "no API key. Set PARBAKED_RESEND_KEY or pass --key. "
