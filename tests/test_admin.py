@@ -1024,3 +1024,57 @@ def test_admin_job_action_corrupt_row_returns_friendly_error(setup, caplog, acti
     }
     assert "Admin job action could not load job row (ValueError)" in caplog.text
     assert "NOT-A-TIMESTAMP" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/auth/admin",
+        "/auth/admin/jobs",
+        "/auth/admin/jobs?type=recurring",
+        "/auth/admin/backups",
+    ],
+)
+def test_authenticated_admin_html_pages_set_no_store_headers(setup, path: str) -> None:
+    client, _ = setup
+    _sign_in(client)
+
+    response = client.get(path)
+    assert response.status_code == 200
+    assert "text/html" in response.headers["content-type"]
+    assert response.headers.get("cache-control") == "no-store"
+    assert response.headers.get("pragma") == "no-cache"
+
+
+def test_authenticated_admin_html_error_responses_set_no_store_headers(setup, monkeypatch) -> None:
+    import sqlite3
+
+    client, pb = setup
+    _sign_in(client)
+
+    def _boom(_options):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(client.app.state.maintenance, "update", _boom)
+    csrf = client.cookies["parbaked_admin_csrf"]
+    maint_response = client.post(
+        "/auth/admin/maintenance",
+        data={"mode": "full", "_csrf": csrf},
+    )
+    assert maint_response.status_code == 500
+    assert maint_response.headers.get("cache-control") == "no-store"
+    assert maint_response.headers.get("pragma") == "no-cache"
+
+    con = sqlite3.connect(str(pb.engine.url.database))
+    con.execute(
+        "INSERT INTO _parbaked_jobs "
+        "(function_ref, args_json, enqueued_at, attempts, status) "
+        "VALUES ('m.fn', '{}', 'NOT-A-TIMESTAMP', 0, 'pending')"
+    )
+    con.commit()
+    con.close()
+
+    jobs_response = client.get("/auth/admin/jobs")
+    assert jobs_response.status_code == 500
+    assert jobs_response.headers.get("cache-control") == "no-store"
+    assert jobs_response.headers.get("pragma") == "no-cache"
