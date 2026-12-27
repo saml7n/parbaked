@@ -1366,6 +1366,55 @@ with TestClient(app) as client:
     assert (project / "seed.py").read_text() == seed
 
 
+def test_standalone_seed_import_does_not_require_production_credentials(project: Path) -> None:
+    (project / "seed.py").write_text("from parbaked.seed import get_or_create\n")
+    _run_standalone(
+        project,
+        """\
+import os
+
+os.environ["ENV"] = "production"
+for name in ("JWT_SECRET", "ADMIN_PASSWORD", "PARBAKED_JWT_SECRET", "PARBAKED_ADMIN_PASSWORD"):
+    os.environ.pop(name, None)
+
+from seed import get_or_create
+
+assert callable(get_or_create)
+assert "main" not in sys.modules
+""",
+    )
+
+
+def test_standalone_seed_can_be_imported_before_routes_that_use_it(project: Path) -> None:
+    (project / "seed.py").write_text(
+        'from parbaked.seed import ensure_user\nFIXTURE_NAME = "Reader"\n'
+    )
+    (project / "routes").mkdir()
+    (project / "routes/fixture.py").write_text(
+        """\
+from fastapi import APIRouter
+from seed import FIXTURE_NAME
+
+router = APIRouter()
+
+@router.get("/")
+def fixture():
+    return {"name": FIXTURE_NAME}
+"""
+    )
+    _run_standalone(
+        project,
+        """\
+from seed import FIXTURE_NAME
+from fastapi.testclient import TestClient
+from main import app
+
+with TestClient(app) as client:
+    assert client.get("/fixture/").json() == {"name": FIXTURE_NAME}
+""",
+    )
+
+
 @pytest.mark.parametrize("environment", ["production", "development", "test"])
 def test_standalone_hsts_only_in_production(project: Path, environment: str) -> None:
     out = eject(project / "export", standalone=True)

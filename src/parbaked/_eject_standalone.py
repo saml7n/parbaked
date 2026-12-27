@@ -246,9 +246,10 @@ def _write_standalone_files(
         "_standalone_realtime.py": (source_dir / "realtime.py").read_text(encoding="utf-8"),
         "_standalone_seed.py": (source_dir / "_seed_helpers.py")
         .read_text(encoding="utf-8")
+        .replace("from parbaked.auth.models import User\n", "from main import User\n")
         .replace(
             "from parbaked.auth.models import User, UserStatus\n"
-            "from parbaked.auth.passwords import hash_password",
+            "    from parbaked.auth.passwords import hash_password",
             "from main import User, UserStatus, _hash_password as hash_password",
         ),
         "requirements.txt": "\n".join(dependencies) + "\n",
