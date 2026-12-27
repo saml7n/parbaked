@@ -251,3 +251,56 @@ def test_docs_document_both_mcp_invocation_styles() -> None:
     assert "parbaked-mcp" in readme
     assert "parbaked mcp" in agents
     assert "parbaked-mcp" in agents
+
+
+@pytest.mark.parametrize("flag", ["--help", "-h"])
+def test_parbaked_mcp_help_flag_prints_usage_and_exits_zero(tmp_path: Path, flag: str) -> None:
+    """``parbaked-mcp --help`` / ``-h`` must print usage and exit 0 like ``parbaked mcp``."""
+    script = _venv_script("parbaked-mcp")
+    result = subprocess.run(
+        [str(script), flag],
+        cwd=tmp_path,
+        input="",
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0
+    assert "parbaked-mcp" in result.stdout
+    assert "usage:" in result.stdout.lower()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [["--bogus"], ["--version"], ["unexpected-arg"], ["--hel"], ["--bogus", "--help"]],
+)
+def test_parbaked_mcp_unknown_args_exit_two_matching_parbaked_mcp(
+    tmp_path: Path, args: list[str]
+) -> None:
+    """``parbaked-mcp`` must reject unknown flags/args with exit code 2 like ``parbaked mcp``."""
+    alias_script = _venv_script("parbaked-mcp")
+    cli_script = _venv_script("parbaked")
+
+    alias_res = subprocess.run(
+        [str(alias_script), *args],
+        cwd=tmp_path,
+        input="",
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    cli_res = subprocess.run(
+        [str(cli_script), "mcp", *args],
+        cwd=tmp_path,
+        input="",
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert alias_res.returncode == 2
+    assert cli_res.returncode == 2
+    assert alias_res.stderr.strip() != ""
+    assert alias_res.stdout == ""

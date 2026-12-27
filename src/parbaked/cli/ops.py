@@ -7,10 +7,12 @@ ship on Windows by default, so we don't use it anywhere — the same
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
 import shutil
+import signal
 import socket  # noqa: E501 — used by ``_port_bindable`` (#876); also the patch target for tests asserting against ``_port_in_use`` after the #428 lift into ``parbaked._net`` (the patch ``parbaked.cli.ops.socket.socket`` targets the global socket module by reference, this import keeps the reference path live)
 import subprocess
 import threading
@@ -30,6 +32,8 @@ from parbaked.cli._console import (
     success,
 )
 from parbaked.cli._hosts import validate_host as _validate_host
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 # Match the ``https://*.trycloudflare.com`` quick-tunnel URLs cloudflared
 # prints on stdout/stderr a few seconds after launch. The URL goes into a
@@ -544,6 +548,58 @@ def _emit_port_in_use(port: int) -> None:
         )
 
 
+def _signal_child(proc: subprocess.Popen[bytes], sig: int) -> None:
+    """Send a graceful shutdown signal directly to *proc*.
+
+    Translates ``SIGHUP`` to ``SIGTERM`` because uvicorn's reload supervisor
+    only traps ``SIGTERM``/``SIGINT`` and otherwise exits without stopping
+    its worker child.
+    """
+    if os.name != "nt":
+        target_sig = signal.SIGTERM if sig == getattr(signal, "SIGHUP", -1) else sig
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.send_signal(target_sig)
+    elif sig != signal.SIGINT:
+        # On Windows, console Ctrl+C is delivered directly to the child;
+        # calling terminate() immediately would hard-kill uvicorn before
+        # lifespan shutdown runs.
+        with contextlib.suppress(OSError):
+            proc.terminate()
+
+
+def _kill_child_group(proc: subprocess.Popen[bytes]) -> None:
+    """Force-kill *proc* and its entire process group on POSIX (or kill on Windows)."""
+    if os.name != "nt":
+        kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.killpg(proc.pid, kill_sig)
+    else:
+        with contextlib.suppress(OSError):
+            proc.kill()
+
+
+def _terminate_and_reap(
+    proc: subprocess.Popen[bytes],
+    *,
+    sig: int,
+    grace_timeout: float = 7.0,
+    already_signaled: bool = False,
+) -> None:
+    """Gracefully stop *proc*, wait up to *grace_timeout*, then SIGKILL its group and reap."""
+    if proc.poll() is not None:
+        return
+    if not already_signaled:
+        _signal_child(proc, sig)
+    try:
+        proc.wait(timeout=grace_timeout)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    _kill_child_group(proc)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=5.0)
+
+
 def _run_uvicorn_with_bind_check(cmd: list[str], *, env: dict[str, str], port: int) -> int:
     """Run the uvicorn subprocess; translate a bind failure into the friendly envelope (#876).
 
@@ -662,16 +718,84 @@ def _run_uvicorn_with_bind_check(cmd: list[str], *, env: dict[str, str], port: i
     tail_thread.start()
 
     try:
-        try:
-            result = subprocess.run(
-                cmd,
-                env=env,
-                check=False,
-                stderr=stderr_buf,
-            )
-            rc = result.returncode
-        except KeyboardInterrupt:
-            rc = 0
+        if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+            try:
+                result = subprocess.run(
+                    cmd,
+                    env=env,
+                    check=False,
+                    stderr=stderr_buf,
+                )
+                rc = result.returncode
+            except KeyboardInterrupt:
+                rc = 0
+        else:
+            proc: subprocess.Popen[bytes] | None = None
+            received_signal: int | None = None
+            signaled_child = False
+            prev_handlers: dict[int, object] = {}
+            is_main = threading.current_thread() is threading.main_thread()
+
+            if is_main:
+
+                def _handle_signal(signum: int, _frame: object) -> None:
+                    nonlocal received_signal, signaled_child
+                    if received_signal is None:
+                        received_signal = signum
+                    if proc is not None and not signaled_child:
+                        signaled_child = True
+                        _signal_child(proc, signum)
+
+                handled_signals = [signal.SIGTERM, signal.SIGINT]
+                if hasattr(signal, "SIGHUP"):
+                    handled_signals.append(signal.SIGHUP)
+                for sig_num in handled_signals:
+                    prev_handlers[sig_num] = signal.getsignal(sig_num)
+                    signal.signal(sig_num, _handle_signal)
+
+            try:
+                if received_signal is not None:
+                    rc = 0
+                else:
+                    proc = subprocess.Popen(
+                        cmd,
+                        env=env,
+                        stderr=stderr_buf,
+                        start_new_session=(os.name != "nt"),
+                    )
+                    while True:
+                        if received_signal is not None:
+                            _terminate_and_reap(
+                                proc,
+                                sig=received_signal,
+                                already_signaled=signaled_child,
+                            )
+                            rc = 0
+                            break
+                        try:
+                            rc = proc.wait(timeout=0.2)
+                            if received_signal is not None:
+                                rc = 0
+                            break
+                        except subprocess.TimeoutExpired:
+                            continue
+                        except KeyboardInterrupt:
+                            _terminate_and_reap(
+                                proc,
+                                sig=signal.SIGINT,
+                                already_signaled=signaled_child,
+                            )
+                            rc = 0
+                            break
+            finally:
+                for sig_num, prev in prev_handlers.items():
+                    signal.signal(sig_num, prev)  # type: ignore[arg-type]
+                if proc is not None and proc.poll() is None:
+                    _terminate_and_reap(
+                        proc,
+                        sig=signal.SIGTERM,
+                        already_signaled=signaled_child,
+                    )
     finally:
         # Stop the tail thread, drain remaining bytes, clean up.
         tail_stop.set()

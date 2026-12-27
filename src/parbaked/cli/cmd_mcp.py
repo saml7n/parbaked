@@ -32,7 +32,7 @@ def mcp() -> None:
         )
         raise typer.Exit(1) from None
     try:
-        _run()
+        _run([])
     except ImportError:
         # build_server() raises ImportError when ``mcp`` isn't installed
         # — same friendly hint as the top-level import failure.
