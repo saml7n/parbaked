@@ -8,75 +8,28 @@ import json
 import os
 import subprocess
 import sys
-from datetime import UTC, datetime
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType
-from typing import Any, TypeVar
-from unicodedata import normalize
+from typing import Any
 from urllib.parse import unquote
 
-from sqlalchemy import func
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.engine import make_url
-from sqlmodel import Session, SQLModel, select
+from sqlmodel import Session, SQLModel
 
-from parbaked.auth.models import SchemaVersion, User, UserStatus
-from parbaked.auth.passwords import hash_password
+from parbaked._seed_helpers import ensure_user as ensure_user
+from parbaked._seed_helpers import get_or_create as get_or_create
+from parbaked.auth.models import SchemaVersion
 from parbaked.config import ParbakedConfig
 
-T = TypeVar("T", bound=SQLModel)
 _SEED_MODULE = "parbaked_consumer_seed"
 _WORKER_IMPORT = "from parbaked._seed_worker import run_request"
 
 
 class SeedError(RuntimeError):
     """A seed script could not be loaded or run."""
-
-
-def ensure_user(
-    session: Session,
-    email: str,
-    *,
-    name: str = "",
-    password: str = "password123",
-    status: str = "active",
-    verified: bool = True,
-) -> tuple[User, bool]:
-    """Find or create a fixture user by email without changing existing users."""
-    email = normalize("NFC", email.strip()).lower()
-    user = session.exec(select(User).where(func.lower(User.email) == email)).one_or_none()
-    if user is not None:
-        return user, False
-    resolved_status = UserStatus(status)
-    password_hash = hash_password(password)
-    now = datetime.now(UTC)
-    user = User(
-        email=email,
-        name=name,
-        password_hash=password_hash,
-        status=resolved_status,
-        created_at=now,
-        email_verified_at=now if verified else None,
-        approved_at=now if resolved_status == UserStatus.active else None,
-    )
-    session.add(user)
-    session.flush()
-    return user, True
-
-
-def get_or_create(
-    session: Session, model: type[T], *, defaults: dict[str, Any] | None = None, **lookup: Any
-) -> tuple[T, bool]:
-    """Find a row by its lookup fields, or create it with the supplied defaults."""
-    instance = session.exec(select(model).filter_by(**lookup)).one_or_none()
-    if instance is not None:
-        return instance, False
-    instance = model(**{**(defaults or {}), **lookup})
-    session.add(instance)
-    session.flush()
-    return instance, True
 
 
 def _import_seed(target: Path) -> ModuleType:

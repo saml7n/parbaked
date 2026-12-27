@@ -6,6 +6,7 @@ import re
 import tokenize
 import tomllib
 from datetime import date, time
+from itertools import groupby
 from pathlib import Path
 
 from parbaked.exceptions import EjectError
@@ -33,6 +34,7 @@ _HELPERS = {
     "require_scopes",
     "sse_response",
 }
+_FTS_HELPERS = {"FTSError", "FTSHit", "FTSIndex"}
 _UPLOAD_HELPERS = {
     "UploadError",
     "delete_upload",
@@ -40,6 +42,13 @@ _UPLOAD_HELPERS = {
     "save_upload",
     "sign_upload_url",
     "verify_upload_signature",
+}
+_PORTED_IMPORTS = {
+    "parbaked": ("main", _HELPERS),
+    "parbaked.fts": ("_standalone_fts", None),
+    "parbaked.realtime": ("_standalone_realtime", None),
+    "parbaked.seed": ("_standalone_seed", {"ensure_user", "get_or_create"}),
+    "parbaked.uploads": ("main", _UPLOAD_HELPERS),
 }
 _DOCKERFILE = """\
 FROM python:3.12-slim
@@ -135,6 +144,14 @@ def standalone_project(project_root: Path, app_name: str) -> tuple[str, list[str
         raise EjectError(f"Cannot convert {path.name} for standalone export: {exc}") from exc
 
 
+def _fts_import_target(alias: ast.alias) -> str:
+    if alias.name in _FTS_HELPERS:
+        return "_standalone_fts"
+    if alias.name in _HELPERS:
+        return "main"
+    return "parbaked"
+
+
 def _port_helpers(source_file: Path) -> None:
     with source_file.open("rb") as source:
         encoding, _ = tokenize.detect_encoding(source.readline)
@@ -153,16 +170,39 @@ def _port_helpers(source_file: Path) -> None:
         key=lambda node: (node.lineno, node.col_offset),
         reverse=True,
     ):
-        if node.level or node.module not in {"parbaked", "parbaked.uploads"}:
+        if node.level or node.module not in _PORTED_IMPORTS:
             continue
-        allowed = _HELPERS if node.module == "parbaked" else _UPLOAD_HELPERS
-        if any(alias.name not in allowed for alias in node.names):
-            continue
-        start = offsets[node.lineno - 1] + node.col_offset
+        target, allowed = _PORTED_IMPORTS[node.module]
+        line_start = offsets[node.lineno - 1]
+        start = line_start + node.col_offset
         end = offsets[node.end_lineno - 1] + node.end_col_offset
-        replacement = re.sub(
-            rb"^(from[\s\\]+)parbaked(?:\.uploads)?\b", rb"\g<1>main", contents[start:end]
+        if node.module == "parbaked" and any(alias.name in _FTS_HELPERS for alias in node.names):
+            if all(alias.name in _FTS_HELPERS for alias in node.names):
+                target, allowed = "_standalone_fts", None
+            else:
+                prefix = contents[line_start:start]
+                separator = b"; " if prefix.strip() else b"\n" + prefix
+                replacement = separator.join(
+                    ast.unparse(ast.ImportFrom(module=module, names=list(aliases), level=0)).encode(
+                        "utf-8"
+                    )
+                    for module, aliases in groupby(node.names, key=_fts_import_target)
+                )
+                contents = contents[:start] + replacement + contents[end:]
+                changed = True
+                continue
+        if allowed is not None and any(alias.name not in allowed for alias in node.names):
+            continue
+        module_pattern = rb"[\s\\]*\.[\s\\]*".join(
+            re.escape(part.encode("ascii")) for part in node.module.split(".")
         )
+        replacement = re.sub(
+            rb"^(from[\s\\]+)" + module_pattern + rb"\b",
+            rb"\g<1>" + target.encode("ascii"),
+            contents[start:end],
+        )
+        if replacement == contents[start:end]:
+            continue
         contents = contents[:start] + replacement + contents[end:]
         changed = True
     if changed:
@@ -194,7 +234,8 @@ def _write_standalone_files(
     *,
     project_root: Path | None = None,
 ) -> None:
-    main_source = Path(__file__).with_name("_eject_runtime.py").read_text(encoding="utf-8")
+    source_dir = Path(__file__).parent
+    main_source = (source_dir / "_eject_runtime.py").read_text(encoding="utf-8")
     pb_toml = (
         (project_root / "parbaked.toml")
         if project_root is not None
@@ -221,9 +262,25 @@ def _write_standalone_files(
             pass
     paths = {
         "main.py": main_source,
-        "_standalone_realtime.py": Path(__file__)
-        .with_name("realtime.py")
-        .read_text(encoding="utf-8"),
+        "_standalone_fts.py": (source_dir / "fts.py")
+        .read_text(encoding="utf-8")
+        .replace("from parbaked.exceptions import ParbakedError\n\n", "")
+        .replace("class FTSError(ParbakedError):", "class FTSError(RuntimeError):"),
+        "_standalone_realtime.py": (source_dir / "realtime.py").read_text(encoding="utf-8"),
+        "_standalone_seed.py": (source_dir / "_seed_helpers.py")
+        .read_text(encoding="utf-8")
+        .replace(
+            "from typing import Any, TypeVar", "from typing import TYPE_CHECKING, Any, TypeVar"
+        )
+        .replace(
+            "from parbaked.auth.models import User\n",
+            "if TYPE_CHECKING:\n    from main import User\nelse:\n    User = SQLModel\n",
+        )
+        .replace(
+            "from parbaked.auth.models import User, UserStatus\n"
+            "    from parbaked.auth.passwords import hash_password",
+            "from main import User, UserStatus, _hash_password as hash_password",
+        ),
         "requirements.txt": "\n".join(dependencies) + "\n",
         "pyproject.toml": project_toml,
         "Dockerfile": _DOCKERFILE,
@@ -238,7 +295,7 @@ def _write_standalone_files(
     fly.write_text(fly.read_text().replace("internal_port = 8000", "internal_port = 8080"))
     for name in copied:
         relative = Path(name)
-        is_consumer_python = name in {"models.py", "hooks.py"} or (
+        is_consumer_python = name in {"models.py", "hooks.py", "seed.py"} or (
             relative.parts[0] in {"routes", "models"} and relative.suffix == ".py"
         )
         source_file = output_dir / relative

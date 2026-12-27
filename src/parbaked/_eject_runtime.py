@@ -72,6 +72,10 @@ _limiter = Limiter(key_func=get_remote_address, key_style="endpoint")
 ratelimit = _limiter.limit
 
 
+def _hash_password(password: str) -> str:
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+
+
 class UserStatus(StrEnum):
     pending = "pending"
     active = "active"

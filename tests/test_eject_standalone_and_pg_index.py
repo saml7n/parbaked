@@ -908,6 +908,51 @@ def test_standalone_artifact_collision_has_error_envelope(project: Path, surface
     assert "main.py" in payload["error"]
 
 
+def test_standalone_re_eject_protects_helpers_missing_from_prior_manifest(project: Path) -> None:
+    out = eject(project / "export", standalone=True)
+    manifest = out / "MANIFEST.md"
+    helpers = ("_standalone_fts.py", "_standalone_seed.py")
+    new_entries = tuple(f"- ``{name}``" for name in helpers)
+    older_manifest = "".join(
+        line
+        for line in manifest.read_text().splitlines(keepends=True)
+        if not line.startswith(new_entries)
+    )
+    manifest.write_text(older_manifest)
+    for name in helpers:
+        (out / name).write_text(f"# custom {name}\n")
+
+    with pytest.raises(EjectError, match=r"_standalone_fts\.py, _standalone_seed\.py.*--force"):
+        eject(out, standalone=True)
+    assert manifest.read_text() == older_manifest
+    for name in helpers:
+        assert (out / name).read_text() == f"# custom {name}\n"
+
+    eject(out, standalone=True, force=True)
+    for name in helpers:
+        assert (out / name).read_text() != f"# custom {name}\n"
+        assert f"``{name}``" in manifest.read_text()
+    assert eject(out, standalone=True) == out
+
+
+def test_standalone_re_eject_after_default_refresh_retains_helper_ownership(project: Path) -> None:
+    out = eject(project / "export", standalone=True)
+    (out / "_standalone_fts.py").write_text("# replace on standalone refresh\n")
+    (out / "_standalone_seed.py").unlink()
+
+    for _ in range(2):
+        assert eject(out) == out
+        manifest = (out / "MANIFEST.md").read_text()
+        assert "## Retained standalone helpers" in manifest
+        assert "- ``_standalone_fts.py``" in manifest
+        assert "- ``_standalone_seed.py``" not in manifest
+    assert (out / "_standalone_fts.py").read_text() == "# replace on standalone refresh\n"
+
+    assert eject(out, standalone=True) == out
+    assert (out / "_standalone_seed.py").is_file()
+    assert (out / "_standalone_fts.py").read_text().startswith('"""Opt-in SQLite FTS5')
+
+
 def test_standalone_retains_consumer_dependencies_and_metadata(project: Path) -> None:
     (project / "pyproject.toml").write_text(
         """\
@@ -947,12 +992,9 @@ parbaked = {path = "../kernel"}
     assert "ParBaked[mcp]" in (project / "pyproject.toml").read_text()
 
 
-_RUNTIME_CHECK = """\
-import asyncio
+_BLOCK_KERNEL_IMPORTS = """\
 import importlib.abc
-import sqlite3
 import sys
-from pathlib import Path
 
 class NoKernel(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
@@ -960,6 +1002,15 @@ class NoKernel(importlib.abc.MetaPathFinder):
             raise AssertionError(f"kernel import: {fullname}")
 
 sys.meta_path.insert(0, NoKernel())
+"""
+
+_RUNTIME_CHECK = (
+    _BLOCK_KERNEL_IMPORTS
+    + """\
+import asyncio
+import sqlite3
+from pathlib import Path
+
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.exc import OperationalError
@@ -1106,6 +1157,7 @@ with TestClient(app) as client:
     assert client.post("/auth/signup", json=account).status_code == 429
 assert not any(name == "parbaked" or name.startswith("parbaked.") for name in sys.modules)
 """
+)
 
 
 @pytest.mark.parametrize("package_models", [False, True])
@@ -1184,6 +1236,306 @@ def test_ejected_runtime_boots_with_kernel_imports_blocked(
         [sys.executable, "-c", _RUNTIME_CHECK], cwd=out, env=env, capture_output=True, text=True
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def _run_standalone(project: Path, script: str) -> Path:
+    out = eject(project / "export", standalone=True)
+    env = {
+        **os.environ,
+        "DATABASE_URL": "sqlite:///./standalone.db",
+        "ENV": "test",
+    }
+    proc = subprocess.run(
+        [sys.executable, "-E", "-c", _BLOCK_KERNEL_IMPORTS + script],
+        cwd=out,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    return out
+
+
+@pytest.mark.parametrize("fts_import", ["parbaked", "parbaked.fts"])
+def test_standalone_eject_ports_fts5(project: Path, fts_import: str) -> None:
+    (project / "models.py").write_text(
+        """\
+from sqlmodel import Field, SQLModel
+
+class Note(SQLModel, table=True):
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+"""
+    )
+    (project / "routes").mkdir()
+    (project / "routes/search.py").write_text(
+        f"""\
+from fastapi import APIRouter, Depends, HTTPException, Request
+from parbaked import get_session
+from {fts_import} import FTSError, FTSIndex as SearchIndex
+from parbaked.fts import fts5_available
+from sqlmodel import Session
+
+from models import Note
+
+router = APIRouter()
+index = SearchIndex(Note, ["title"])
+
+@router.get("/")
+def search(request: Request, q: str, limit: int = 20, session: Session = Depends(get_session)):
+    assert fts5_available(request.app.state.engine)
+    index.ensure(request.app.state.engine)
+    try:
+        return [note.title for note in index.search(session, q, limit=limit)]
+    except FTSError as exc:
+        raise HTTPException(400, str(exc)) from exc
+"""
+    )
+    _run_standalone(
+        project,
+        """\
+from fastapi.testclient import TestClient
+from sqlmodel import Session
+from main import app
+from models import Note
+
+with TestClient(app) as client:
+    with Session(app.state.engine) as session:
+        session.add_all([Note(title="Searchable SQLite"), Note(title="Other note")])
+        session.commit()
+    assert client.get("/search/", params={"q": "sqlite"}).json() == ["Searchable SQLite"]
+    assert client.get("/search/", params={"q": ""}).json() == []
+    invalid = client.get("/search/", params={"q": "sqlite", "limit": 0})
+    assert invalid.status_code == 400, invalid.text
+""",
+    )
+
+
+@pytest.mark.parametrize("first_import", ["models", "seed"])
+def test_standalone_fts_models_import_before_main(project: Path, first_import: str) -> None:
+    (project / "models.py").write_text(
+        """\
+from typing import TYPE_CHECKING
+
+from parbaked import FTSError, FTSHit, FTSIndex as SearchIndex
+from sqlmodel import Field, SQLModel
+
+if TYPE_CHECKING:
+    from parbaked import BaseModel, FTSIndex as TypedIndex
+
+class IndexedNote(SQLModel, table=True):
+    id: int | None = Field(default=None, primary_key=True)
+    title: str
+
+index = SearchIndex(IndexedNote, ["title"])
+"""
+    )
+    (project / "seed.py").write_text(
+        "from models import IndexedNote\nfrom parbaked.seed import ensure_user\n"
+    )
+    (project / "routes").mkdir()
+    (project / "routes/search.py").write_text(
+        """\
+from fastapi import APIRouter
+from parbaked import (
+    BackgroundTasks as Tasks,
+    FTSIndex as SearchIndex,
+)
+if True: from parbaked import BackgroundTasks as InlineTasks, FTSError as SearchError
+from models import IndexedNote, index
+
+router = APIRouter()
+
+@router.get("/")
+def search(tasks: Tasks):
+    assert Tasks is InlineTasks
+    assert issubclass(SearchError, Exception)
+    assert isinstance(index, SearchIndex)
+    return {"table": IndexedNote.__tablename__}
+"""
+    )
+    out = _run_standalone(
+        project,
+        f"""\
+import os
+from typing import get_type_hints
+from fastapi.testclient import TestClient
+from sqlmodel import SQLModel
+
+os.environ["ENV"] = "production"
+for name in ("JWT_SECRET", "ADMIN_PASSWORD", "PARBAKED_JWT_SECRET", "PARBAKED_ADMIN_PASSWORD"):
+    os.environ.pop(name, None)
+
+import {first_import}
+from models import FTSError, FTSHit, SearchIndex, IndexedNote
+from seed import IndexedNote as SeedNote, ensure_user
+from _standalone_fts import FTSError as DirectError, FTSHit as DirectHit, FTSIndex
+
+assert (FTSError, FTSHit, SearchIndex) == (DirectError, DirectHit, FTSIndex)
+assert IndexedNote is SeedNote
+assert get_type_hints(ensure_user)["return"] == tuple[SQLModel, bool]
+assert "main" not in sys.modules
+
+os.environ["JWT_SECRET"] = "test-secret-only-at-least-32-bytes"
+os.environ["ADMIN_PASSWORD"] = "test-admin-only"
+from main import app
+
+with TestClient(app) as client:
+    assert client.get("/search/").json() == {{"table": "indexednote"}}
+""",
+    )
+    models = (out / "models.py").read_text()
+    assert "    from parbaked import BaseModel\n" in models
+    assert "    from _standalone_fts import FTSIndex as TypedIndex\n" in models
+
+
+def test_standalone_eject_ports_realtime_submodule(project: Path) -> None:
+    (project / "routes").mkdir()
+    (project / "routes/events.py").write_text(
+        """\
+from fastapi import APIRouter, Request
+from parbaked import RealtimeEvent
+from parbaked.realtime import (
+    format_sse_event,
+    get_realtime_broker,
+    publish_event as publish,
+)
+
+router = APIRouter()
+
+@router.post("/")
+def emit(request: Request, payload: dict):
+    event = publish(request, "notes", "changed", payload)
+    assert isinstance(event, RealtimeEvent)
+    broker = get_realtime_broker(request)
+    return {"id": event.id, "frame": format_sse_event(event, boot_nonce=broker.boot_nonce)}
+"""
+    )
+    _run_standalone(
+        project,
+        """\
+from fastapi.testclient import TestClient
+from main import app
+
+with TestClient(app) as client:
+    assert not hasattr(app.state, "_parbaked_realtime")
+    response = client.post("/events/", json={"note": 1})
+    assert response.status_code == 200, response.text
+    event = response.json()
+    nonce = app.state._parbaked_realtime.boot_nonce
+    assert event["id"] == 1
+    assert event["frame"] == f'id: {nonce}:1\\nevent: changed\\ndata: {{"note": 1}}\\n\\n'
+    assert client.post("/events/", json={}).json()["id"] == 2
+    assert client.post("/events/", json=[]).status_code == 422
+""",
+    )
+
+
+def test_standalone_eject_ports_seed_helpers(project: Path) -> None:
+    (project / "models.py").write_text(
+        """\
+from sqlmodel import Field, SQLModel
+
+class Note(SQLModel, table=True):
+    id: int | None = Field(default=None, primary_key=True)
+    title: str = Field(unique=True)
+    body: str
+"""
+    )
+    seed = """\
+from parbaked.seed import ensure_user, get_or_create
+from models import Note
+
+def seed(session, status="active"):
+    _, user_created = ensure_user(
+        session, " Reader@example.com ", name="Reader", password="fixture-pass", status=status
+    )
+    _, note_created = get_or_create(
+        session, Note, title="Welcome", defaults={"body": "Sample note"}
+    )
+    return user_created, note_created
+"""
+    (project / "seed.py").write_text(seed)
+    _run_standalone(
+        project,
+        """\
+from fastapi.testclient import TestClient
+from sqlmodel import Session, select
+from main import app
+from models import Note
+from seed import seed
+
+with TestClient(app) as client:
+    assert client.get("/health").status_code == 200
+    with Session(app.state.engine) as session:
+        assert session.exec(select(Note)).all() == []
+        try:
+            seed(session, status="invalid")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("invalid seed user status was accepted")
+        assert seed(session) == (True, True)
+        session.commit()
+    with Session(app.state.engine) as session:
+        assert seed(session) == (False, False)
+        assert session.exec(select(Note)).one().body == "Sample note"
+    login = client.post("/auth/login", json={"email": "reader@example.com",
+                                            "password": "fixture-pass"})
+    assert login.status_code == 200, login.text
+""",
+    )
+    assert (project / "seed.py").read_text() == seed
+
+
+def test_standalone_seed_import_does_not_require_production_credentials(project: Path) -> None:
+    (project / "seed.py").write_text("from parbaked.seed import get_or_create\n")
+    _run_standalone(
+        project,
+        """\
+import os
+
+os.environ["ENV"] = "production"
+for name in ("JWT_SECRET", "ADMIN_PASSWORD", "PARBAKED_JWT_SECRET", "PARBAKED_ADMIN_PASSWORD"):
+    os.environ.pop(name, None)
+
+from seed import get_or_create
+
+assert callable(get_or_create)
+assert "main" not in sys.modules
+""",
+    )
+
+
+def test_standalone_seed_can_be_imported_before_routes_that_use_it(project: Path) -> None:
+    (project / "seed.py").write_text(
+        'from parbaked.seed import ensure_user\nFIXTURE_NAME = "Reader"\n'
+    )
+    (project / "routes").mkdir()
+    (project / "routes/fixture.py").write_text(
+        """\
+from fastapi import APIRouter
+from seed import FIXTURE_NAME
+
+router = APIRouter()
+
+@router.get("/")
+def fixture():
+    return {"name": FIXTURE_NAME}
+"""
+    )
+    _run_standalone(
+        project,
+        """\
+from seed import FIXTURE_NAME
+from fastapi.testclient import TestClient
+from main import app
+
+with TestClient(app) as client:
+    assert client.get("/fixture/").json() == {"name": FIXTURE_NAME}
+""",
+    )
 
 
 @pytest.mark.parametrize("environment", ["production", "development", "test"])
