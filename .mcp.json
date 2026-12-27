@@ -3,7 +3,7 @@
     "parbaked": {
       "type": "stdio",
       "command": "uvx",
-      "args": ["parbaked==1.5.0", "mcp"]
+      "args": ["parbaked==1.6.0", "mcp"]
     }
   }
 }

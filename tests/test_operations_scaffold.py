@@ -80,9 +80,9 @@ def test_scaffold_project_pins_resolvable_pypi_version(
     deps = tomllib.loads(pyproject)["project"]["dependencies"]
     # The dependency pin is the resolvable PyPI version…
     assert f"parbaked[mcp]=={_SCAFFOLD_PARBAKED_PIN}" in deps
-    # …and the constant is hard-pinned to the last PyPI release (1.5.0), so a
+    # …and the constant is hard-pinned to the last PyPI release (1.6.0), so a
     # stale or unpublished pin is caught here.
-    assert _SCAFFOLD_PARBAKED_PIN == "1.5.0"
+    assert _SCAFFOLD_PARBAKED_PIN == "1.6.0"
     # Decoupling guard: while the tag-only flow holds, the live dev
     # version must NOT be what gets pinned into the consumer project.
     if __version__ != _SCAFFOLD_PARBAKED_PIN:
