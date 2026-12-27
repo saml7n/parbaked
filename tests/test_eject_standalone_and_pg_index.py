@@ -908,6 +908,33 @@ def test_standalone_artifact_collision_has_error_envelope(project: Path, surface
     assert "main.py" in payload["error"]
 
 
+def test_standalone_re_eject_protects_helpers_missing_from_prior_manifest(project: Path) -> None:
+    out = eject(project / "export", standalone=True)
+    manifest = out / "MANIFEST.md"
+    helpers = ("_standalone_fts.py", "_standalone_seed.py")
+    new_entries = tuple(f"- ``{name}``" for name in helpers)
+    older_manifest = "".join(
+        line
+        for line in manifest.read_text().splitlines(keepends=True)
+        if not line.startswith(new_entries)
+    )
+    manifest.write_text(older_manifest)
+    for name in helpers:
+        (out / name).write_text(f"# custom {name}\n")
+
+    with pytest.raises(EjectError, match=r"_standalone_fts\.py, _standalone_seed\.py.*--force"):
+        eject(out, standalone=True)
+    assert manifest.read_text() == older_manifest
+    for name in helpers:
+        assert (out / name).read_text() == f"# custom {name}\n"
+
+    eject(out, standalone=True, force=True)
+    for name in helpers:
+        assert (out / name).read_text() != f"# custom {name}\n"
+        assert f"``{name}``" in manifest.read_text()
+    assert eject(out, standalone=True) == out
+
+
 def test_standalone_retains_consumer_dependencies_and_metadata(project: Path) -> None:
     (project / "pyproject.toml").write_text(
         """\

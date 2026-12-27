@@ -1962,6 +1962,35 @@ def _gate_output_dir(output_dir: Path, *, force: bool) -> None:
     )
 
 
+def _gate_standalone_helpers(output_dir: Path) -> None:
+    names = ("_standalone_fts.py", "_standalone_realtime.py", "_standalone_seed.py")
+    existing = [
+        name for name in names if (output_dir / name).exists() or (output_dir / name).is_symlink()
+    ]
+    if not existing:
+        return
+
+    manifest = output_dir / "MANIFEST.md"
+    managed: set[str] = set()
+    if not manifest.is_symlink():
+        try:
+            body = manifest.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            pass
+        else:
+            runtime = re.search(r"(?ms)^## Standalone runtime\n(.*?)(?=^## |\Z)", body)
+            if runtime is not None:
+                managed.update(re.findall(r"(?m)^- ``([^`]+)``", runtime[1]))
+
+    conflicts = [name for name in existing if name not in managed]
+    if conflicts:
+        raise EjectError(
+            "Refusing to overwrite files not listed in the prior standalone export manifest: "
+            f"{', '.join(conflicts)}. Move them aside or pass --force to overwrite "
+            "(or `force=True` from the Python API)."
+        )
+
+
 def eject(
     output_dir: Path = DEFAULT_OUTPUT,
     *,
@@ -2087,6 +2116,8 @@ def eject(
             f"({cwd})."
         )
     _gate_output_dir(output_dir, force=force)
+    if standalone and not force:
+        _gate_standalone_helpers(output_dir)
     standalone_metadata = standalone_project(cwd, config.app_name) if standalone else None
 
     # Capture the prior export's table list BEFORE we overwrite the
