@@ -83,7 +83,14 @@ def _minimal_project(tmp_path: Path, *, with_sse: bool = False) -> Path:
     return tmp_path
 
 
-@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
+_POSIX_SIGNALS = [
+    sig
+    for sig in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None))
+    if sig is not None
+]
+
+
+@pytest.mark.parametrize("sig", _POSIX_SIGNALS)
 def test_dev_signal_terminates_and_reaps_child_server(tmp_path: Path, sig: int) -> None:
     """Sending SIGTERM, SIGINT, or SIGHUP to ``parbaked dev`` must stop its child uvicorn server."""
     project = _minimal_project(tmp_path)

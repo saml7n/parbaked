@@ -271,7 +271,10 @@ def test_parbaked_mcp_help_flag_prints_usage_and_exits_zero(tmp_path: Path, flag
     assert "usage:" in result.stdout.lower()
 
 
-@pytest.mark.parametrize("args", [["--bogus"], ["--version"], ["unexpected-arg"]])
+@pytest.mark.parametrize(
+    "args",
+    [["--bogus"], ["--version"], ["unexpected-arg"], ["--hel"], ["--bogus", "--help"]],
+)
 def test_parbaked_mcp_unknown_args_exit_two_matching_parbaked_mcp(
     tmp_path: Path, args: list[str]
 ) -> None:

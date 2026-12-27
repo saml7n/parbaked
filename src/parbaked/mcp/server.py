@@ -338,8 +338,15 @@ def _parse_cli_args(argv: list[str] | None = None) -> None:
             "Run the parbaked MCP server (AI tool surface) over stdio. "
             "Equivalent to `parbaked mcp`."
         ),
+        allow_abbrev=False,
     )
-    parser.parse_args(argv)
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args:
+        return
+    if args in (["-h"], ["--help"]):
+        parser.print_help()
+        raise SystemExit(0)
+    parser.error(f"unrecognized arguments: {' '.join(args)}")
 
 
 def run(argv: list[str] | None = None) -> None:
