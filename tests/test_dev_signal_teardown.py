@@ -83,9 +83,9 @@ def _minimal_project(tmp_path: Path, *, with_sse: bool = False) -> Path:
     return tmp_path
 
 
-@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
 def test_dev_signal_terminates_and_reaps_child_server(tmp_path: Path, sig: int) -> None:
-    """Sending SIGTERM or SIGINT to ``parbaked dev`` must stop its child uvicorn server."""
+    """Sending SIGTERM, SIGINT, or SIGHUP to ``parbaked dev`` must stop its child uvicorn server."""
     project = _minimal_project(tmp_path)
     port = _free_port()
     script = _venv_script("parbaked")
