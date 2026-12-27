@@ -105,7 +105,7 @@ def _emit_load_error(message: str, *, as_json: bool) -> None:
     raise typer.Exit(1)
 
 
-def _load_config_or_envelope(as_json: bool) -> ParbakedConfig:
+def _load_config_or_envelope(as_json: bool, *, mail_from: str | None = None) -> ParbakedConfig:
     """Canonical CLI pre-flight: load ``ParbakedConfig`` or surface envelope (#755 Lift 2).
 
     Single source of truth for "validate ``PARBAKED_*`` env vars / parbaked.toml
@@ -136,10 +136,10 @@ def _load_config_or_envelope(as_json: bool) -> ParbakedConfig:
     MCP-side equivalent helper lives in :mod:`parbaked.mcp._shared` so the
     #760 per-tool split has a stable landing point.
     """
-    return load_config(as_json=as_json)
+    return load_config(as_json=as_json, mail_from=mail_from)
 
 
-def load_config(*, as_json: bool | None = None) -> ParbakedConfig:
+def load_config(*, as_json: bool | None = None, mail_from: str | None = None) -> ParbakedConfig:
     """Load the JWT / approval-token secrets the running app uses.
 
     Reads ``.env`` + env vars (via pydantic-settings) and, for any
@@ -186,7 +186,7 @@ def load_config(*, as_json: bool | None = None) -> ParbakedConfig:
     layer up.
     """
     try:
-        config = ParbakedConfig()
+        config = ParbakedConfig(mail_from=mail_from) if mail_from is not None else ParbakedConfig()
     except ValidationError as exc:
         message = _format_validation_error(exc)
         if as_json is None:

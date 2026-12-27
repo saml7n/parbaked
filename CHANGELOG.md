@@ -7,6 +7,95 @@ release tag must add a section here — the
 [stability contract](docs/data-format-guarantees.md#versioning-policy)
 promises a CHANGELOG migration recipe for every breaking change.
 
+## [1.6.0] — 2026-12-27
+
+### Security
+
+- Revoke outstanding password-reset links when a user verifies a change to their email address.
+
+### Added
+
+- Pause signups or serve a maintenance page without redeploying via
+  `parbaked maintenance`, the admin dashboard, or `/admin/api/maintenance`.
+  File-backed SQLite apps retain the mode across restarts, and health and
+  admin routes remain reachable during full maintenance (#1027).
+- Add per-user scoped API keys for scripts, CLIs, and internal ops dashboards (#1028). Active users can create, list, and revoke keys via `POST /auth/me/api-keys`, `GET /auth/me/api-keys`, and `DELETE /auth/me/api-keys/{key_id}` (session JWT required). Operators can manage keys via `/admin/api/users/{email}/api-keys` or `parbaked users api-keys create|list|revoke`.
+- Authenticate requests with `Authorization: Bearer pbk_...` or `X-API-Key: pbk_...` on `current_user` routes, and gate consumer routes on required scopes with `Depends(require_scopes(...))`. Only SHA-256 key digests are stored; raw keys are returned once at creation and redacted from access logs.
+- Configure an SMTP server with `PARBAKED_SMTP_HOST` (port 587 by default),
+  optional credentials, and `PARBAKED_FROM_EMAIL` to send outbound email
+  without a Resend account or extra dependencies. Resend still takes
+  precedence when configured (#1034).
+- Add a short v1.5.0 demo of scaffolding an invite-only app, running its admin
+  dashboard locally, and exporting to standalone FastAPI.
+- Add a release version bump helper that keeps package, example and MCP metadata in sync, previews edits, optionally assembles changelog fragments, and validates release consistency.
+- Add an `llms.txt` quick reference and an agent skill for building Parbaked apps, plus a Claude Code plugin that bundles the skill and MCP server.
+- Publish stable releases to the Official MCP Registry via GitHub OIDC after PyPI publishing succeeds.
+- Added two Fly.io-ready hobby apps: an invite-only bookmark board and a club RSVP tracker with admin-managed events.
+- Retry, cancel, and purge individual jobs from the admin Jobs dashboard with
+  CSRF protection and audit logging (#700).
+- Show queue setup guidance when no job functions are registered and the queue
+  is empty (#754).
+- Show a colour-coded worker heartbeat indicator (green / amber / red stale)
+  with poll interval and PID in the admin Jobs dashboard, backed by a
+  SQLite-persisted heartbeat updated on each worker poll (#701).
+- Show a clickable queue health summary strip (pending, running, rolling-24h
+  done/failed counts, and oldest pending age) above the admin Jobs table,
+  computed in a single SQL aggregate query and supporting `?since=24h` (#702).
+- Add a server-side function-name filter dropdown (`?function=<ref>`) to the
+  admin Jobs dashboard that combines with status and `since` filters (#703).
+- `parbaked backup [--out PATH]` writes a consistent copy of the SQLite database using SQLite's online backup API (default `.parbaked/backups/parbaked-YYYY-MM-DD.db`), with `--json` output (#704).
+- `parbaked restore PATH --yes` restores a backup after checking it is a parbaked SQLite database whose schema version is not newer than the installed parbaked; it refuses without `--yes` or while a server holds the database's `<db>.server.lock`, and saves a `pre-restore-*.db` copy first (#704).
+- The app takes a scheduled backup on boot (`parbaked dev` and production) and every 24 hours, keeping the last 7 daily and 4 weekly backups; `--out` backups are never pruned, even when named like a scheduled one. Configure with the `[backups]` block in `parbaked.toml` (`enabled`, `dir`, `daily`, `weekly`, `hours`) or `PARBAKED_BACKUPS_*` env vars (#704).
+- `/auth/admin/backups` lists backups with size and timestamp and serves downloads to signed-in admins; only files from the listing can be downloaded (#704).
+- Add local-disk, eject-friendly file uploads (`parbaked.uploads`), `[uploads]` config in `parbaked.toml`, `GET /uploads/{table}/{row_id}/{filename}` with auth gating and optional signed URLs, MCP `file` field + multipart POST generation, and `uploads/` export in `parbaked eject` (#705).
+- Register recurring queue jobs with UTC cron or `every` schedules, with restart catch-up
+  limited to one run. View and pause or resume schedules from Admin, the CLI, or MCP (#708).
+
+### Changed
+
+- Focus PyPI metadata on Python hobby app backends, FastAPI, SQLite, invite-only auth, MCP, and standalone eject.
+- Generated `fly.toml` sets `PARBAKED_BACKUPS_DIR=/data/backups` so backups persist on the existing `parbaked_data` volume. A second `[[mounts]]` entry is not used because a Fly Machine can mount only one volume (#704).
+- The scaffolded `.gitignore` ignores `*.server.lock` and `*.restore.lock` (#704).
+- The server refuses to boot while another server or `parbaked restore` holds the database lock, so a second worker on the same SQLite file (e.g. `--workers 4`) no longer starts; the README and AGENTS.md examples now use one worker (#704).
+- The admin Backups page hides pre-restore copies that kept a WAL or journal file, since a single-file download would miss committed data; the copy and its sidecars stay on disk for recovery (#704).
+- Backups are written in rollback-journal mode, and restore validates backups without creating `-wal`/`-shm` files (#704).
+- Restore keeps unexpired admin-session revocations from the live database, so restoring an older snapshot cannot revive a logged-out admin session (#704).
+- Offline CLI and MCP database writes (e.g. `parbaked users approve` / `reject`) hold `<db>.restore.lock` for each transaction and fail with an `ok: false` error while `parbaked restore` runs, instead of committing a write the restore would then overwrite (#704).
+- `parbaked new` now pins scaffolded apps to `parbaked[mcp]==1.5.0` from PyPI instead of `1.4.1a5` (#980).
+
+### Fixed
+
+- Check MCP registry compatibility against the latest available prior stable release when starting a new minor release line.
+- Keep `parbaked-export/` out of deploy images and git in the `.dockerignore`
+  and scaffold `.gitignore` templates.
+- `parbaked eject` now includes `parbaked.toml` and `uv.lock`, so `docker build .`
+  works in the export. The export's `.dockerignore` keeps `data/` out of the image.
+- Declare consumer enum types in `schema.postgres.sql`.
+- Write SQL NULL as unquoted `\\N` in eject CSVs, and export JSON as JSON text,
+  binary data as hex and enums as their stored labels.
+- `restore_sqlite.py` keeps literal `\\N` strings when loading from CSV and
+  restores API key IDs in SQLite's UUID format.
+- Keep full precision for JSON floats in eject CSVs, and stop formula-escaping
+  negative numbers, so negative enum labels restore from CSV.
+- Remove a `database_url` that points outside the export from the exported
+  `parbaked.toml`, and keep a `uv.lock` created inside the export on re-eject.
+- Count a job left running when a worker stops against its retry budget. Jobs
+  with no attempts left are marked failed on restart instead of running again.
+- Clarify queue retry delays and the restriction against purging pending jobs
+  in the agent guide.
+- Preserve consumer foreign keys, their update and delete actions, and check
+  constraints from the live SQLite database in default and standalone eject.
+  Restore with the bundled `restore_sqlite.py` script and native row payload
+  for lossless SQLite-to-SQLite restores into an owner-only database.
+- Display scheduled jobs' `run_after` timestamps with the UTC offset (#471).
+- Require a bare email address for the configured mail sender; Parbaked adds the display name.
+- Document standalone eject in the README and agent guide, and make the
+  generated manifest describe the runtime used by each export mode (#972).
+
+### Tests
+
+- Add `tests/test_backup_restore.py` covering online backup, retention, scheduling, restore guards, CLI JSON/exit codes in a real subprocess, admin listing/download auth and path safety, and the Fly template (#704).
+
 ## [1.5.0] — 2026-12-26
 
 ### Security

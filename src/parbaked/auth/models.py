@@ -66,6 +66,7 @@ class User(SQLModel, table=True):
             "*new* logins; this kills *existing* sessions immediately."
         ),
     )
+    email_changed_at: datetime | None = Field(default=None)
     email_change_nonce: str = Field(
         default="",
         max_length=64,
