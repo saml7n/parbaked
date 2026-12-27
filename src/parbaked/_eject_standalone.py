@@ -23,6 +23,9 @@ _DEPENDENCIES = (
 )
 _HELPERS = {
     "BackgroundTasks",
+    "FTSError",
+    "FTSHit",
+    "FTSIndex",
     "RealtimeBroker",
     "RealtimeEvent",
     "current_user",
@@ -40,6 +43,13 @@ _UPLOAD_HELPERS = {
     "save_upload",
     "sign_upload_url",
     "verify_upload_signature",
+}
+_PORTED_IMPORTS = {
+    "parbaked": ("main", _HELPERS),
+    "parbaked.fts": ("_standalone_fts", None),
+    "parbaked.realtime": ("_standalone_realtime", None),
+    "parbaked.seed": ("_standalone_seed", {"ensure_user", "get_or_create"}),
+    "parbaked.uploads": ("main", _UPLOAD_HELPERS),
 }
 _DOCKERFILE = """\
 FROM python:3.12-slim
@@ -153,16 +163,23 @@ def _port_helpers(source_file: Path) -> None:
         key=lambda node: (node.lineno, node.col_offset),
         reverse=True,
     ):
-        if node.level or node.module not in {"parbaked", "parbaked.uploads"}:
+        if node.level or node.module not in _PORTED_IMPORTS:
             continue
-        allowed = _HELPERS if node.module == "parbaked" else _UPLOAD_HELPERS
-        if any(alias.name not in allowed for alias in node.names):
+        target, allowed = _PORTED_IMPORTS[node.module]
+        if allowed is not None and any(alias.name not in allowed for alias in node.names):
             continue
         start = offsets[node.lineno - 1] + node.col_offset
         end = offsets[node.end_lineno - 1] + node.end_col_offset
-        replacement = re.sub(
-            rb"^(from[\s\\]+)parbaked(?:\.uploads)?\b", rb"\g<1>main", contents[start:end]
+        module_pattern = rb"[\s\\]*\.[\s\\]*".join(
+            re.escape(part.encode("ascii")) for part in node.module.split(".")
         )
+        replacement = re.sub(
+            rb"^(from[\s\\]+)" + module_pattern + rb"\b",
+            rb"\g<1>" + target.encode("ascii"),
+            contents[start:end],
+        )
+        if replacement == contents[start:end]:
+            continue
         contents = contents[:start] + replacement + contents[end:]
         changed = True
     if changed:
@@ -194,7 +211,8 @@ def _write_standalone_files(
     *,
     project_root: Path | None = None,
 ) -> None:
-    main_source = Path(__file__).with_name("_eject_runtime.py").read_text(encoding="utf-8")
+    source_dir = Path(__file__).parent
+    main_source = (source_dir / "_eject_runtime.py").read_text(encoding="utf-8")
     pb_toml = (
         (project_root / "parbaked.toml")
         if project_root is not None
@@ -221,9 +239,18 @@ def _write_standalone_files(
             pass
     paths = {
         "main.py": main_source,
-        "_standalone_realtime.py": Path(__file__)
-        .with_name("realtime.py")
-        .read_text(encoding="utf-8"),
+        "_standalone_fts.py": (source_dir / "fts.py")
+        .read_text(encoding="utf-8")
+        .replace("from parbaked.exceptions import ParbakedError\n\n", "")
+        .replace("class FTSError(ParbakedError):", "class FTSError(RuntimeError):"),
+        "_standalone_realtime.py": (source_dir / "realtime.py").read_text(encoding="utf-8"),
+        "_standalone_seed.py": (source_dir / "_seed_helpers.py")
+        .read_text(encoding="utf-8")
+        .replace(
+            "from parbaked.auth.models import User, UserStatus\n"
+            "from parbaked.auth.passwords import hash_password",
+            "from main import User, UserStatus, _hash_password as hash_password",
+        ),
         "requirements.txt": "\n".join(dependencies) + "\n",
         "pyproject.toml": project_toml,
         "Dockerfile": _DOCKERFILE,
@@ -238,7 +265,7 @@ def _write_standalone_files(
     fly.write_text(fly.read_text().replace("internal_port = 8000", "internal_port = 8080"))
     for name in copied:
         relative = Path(name)
-        is_consumer_python = name in {"models.py", "hooks.py"} or (
+        is_consumer_python = name in {"models.py", "hooks.py", "seed.py"} or (
             relative.parts[0] in {"routes", "models"} and relative.suffix == ".py"
         )
         source_file = output_dir / relative

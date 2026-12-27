@@ -750,5 +750,6 @@ def test_eject_preserves_seed_file_and_lists_it(project: Path, flags: list[str])
     result = runner.invoke(app, ["eject", *flags, "--json"])
     assert result.exit_code == 0, result.output
     export = project / "parbaked-export"
-    assert (export / "seed.py").read_text(encoding="utf-8") == script
+    expected = script.replace("parbaked.seed", "_standalone_seed") if flags else script
+    assert (export / "seed.py").read_text(encoding="utf-8") == expected
     assert "- ``seed.py``" in (export / "MANIFEST.md").read_text(encoding="utf-8")

@@ -1697,7 +1697,9 @@ A ``database_url`` pointing outside the export is removed from ``parbaked.toml``
 
 - ``main.py`` — independent FastAPI entrypoint. Install dependencies
   with ``pip install -r requirements.txt``, then run ``{launch_command}``.
+- ``_standalone_fts.py`` — SQLite FTS5 search helpers.
 - ``_standalone_realtime.py`` — in-process SSE helpers used by the entrypoint.
+- ``_standalone_seed.py`` — helpers for consumer fixtures in ``seed.py``.
 - ``requirements.txt`` — runtime and consumer dependencies.
 - ``pyproject.toml`` — de-parbaked project metadata and dependencies.
 - ``Dockerfile`` — installs from ``requirements.txt`` and runs on port 8080.
@@ -1717,11 +1719,18 @@ not accepted. Signup goes straight to manual approval without email.
 There is no bundled password reset, admin dashboard, mail transport,
 or queue worker.
 
-Supported ``from parbaked import ...`` imports of ``current_user``,
-``require_admin``, ``ratelimit``, and ``BackgroundTasks`` are ported
-to ``main``. Adapt other framework-specific consumer code before running
-it. The runner serves ``web/`` directly; build a custom frontend into
-that directory before packaging it.
+Supported ``from parbaked import ...`` imports (including ``FTSIndex``,
+``current_user``, ``require_admin``, ``ratelimit``, and ``BackgroundTasks``)
+are ported to ``main``. Imports from ``parbaked.fts`` and ``parbaked.realtime``
+are ported to their standalone modules. Rebuild derived FTS5 indexes with
+``FTSIndex.ensure(...)`` after restoring SQLite data.
+Imports of ``ensure_user`` and ``get_or_create`` from ``parbaked.seed`` are
+also ported. Call your ``seed.py`` hook with a session on the standalone
+database after creating its tables; the export does not bundle the
+``parbaked seed`` command.
+Adapt other framework-specific consumer code before running it. The runner
+serves ``web/`` directly; build a custom frontend into that directory before
+packaging it.
 """
     else:
         dockerfile_description = (
