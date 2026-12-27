@@ -1,2 +1,2 @@
-- Forward `SIGTERM`/`SIGINT` in `parbaked dev` to the child uvicorn process group and reap it before exiting, preventing orphaned dev servers when stopped with active SSE streams or jobs.
+- Forward `SIGTERM`/`SIGINT`/`SIGHUP` (translating `SIGHUP` to `SIGTERM`) in `parbaked dev` directly to the child server process, escalating to a process-group `SIGKILL` on timeout and reaping it before exiting, preventing orphaned dev servers when stopped with active SSE streams, reload mode, or jobs.
 - Parse CLI arguments in the standalone `parbaked-mcp` console script (`--help`/`-h` prints usage and exits 0; unknown options/arguments exit 2) to match `parbaked mcp`.

@@ -549,10 +549,16 @@ def _emit_port_in_use(port: int) -> None:
 
 
 def _signal_child(proc: subprocess.Popen[bytes], sig: int) -> None:
-    """Send *sig* directly to *proc* so it can run graceful shutdown."""
+    """Send a graceful shutdown signal directly to *proc*.
+
+    Translates ``SIGHUP`` to ``SIGTERM`` because uvicorn's reload supervisor
+    only traps ``SIGTERM``/``SIGINT`` and otherwise exits without stopping
+    its worker child.
+    """
     if os.name != "nt":
+        target_sig = signal.SIGTERM if sig == getattr(signal, "SIGHUP", -1) else sig
         with contextlib.suppress(ProcessLookupError, OSError):
-            proc.send_signal(sig)
+            proc.send_signal(target_sig)
     elif sig != signal.SIGINT:
         # On Windows, console Ctrl+C is delivered directly to the child;
         # calling terminate() immediately would hard-kill uvicorn before

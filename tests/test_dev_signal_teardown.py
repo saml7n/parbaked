@@ -172,6 +172,36 @@ def test_dev_sigterm_with_open_sse_stream_cleans_up_child(tmp_path: Path) -> Non
             proc.wait(timeout=5)
 
 
+@pytest.mark.skipif(not hasattr(signal, "SIGHUP"), reason="SIGHUP is POSIX-only")
+def test_dev_reload_mode_sighup_stops_worker_server(tmp_path: Path) -> None:
+    """SIGHUP on default reload-mode ``parbaked dev`` must also stop the uvicorn worker."""
+    project = _minimal_project(tmp_path)
+    port = _free_port()
+    script = _venv_script("parbaked")
+    proc = subprocess.Popen(
+        [str(script), "dev", "--port", str(port)],
+        cwd=project,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        _wait_for_health(port, proc)
+        proc.send_signal(signal.SIGHUP)
+        rc = proc.wait(timeout=12)
+        assert rc == 0
+        deadline = time.monotonic() + 3.0
+        while _port_accepts_connection(port) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not _port_accepts_connection(port), (
+            f"Orphaned reload-mode uvicorn worker still listening on port {port} after SIGHUP"
+        )
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
 def test_terminate_and_reap_escalates_to_sigkill_on_stubborn_child() -> None:
     """``_terminate_and_reap`` must escalate to SIGKILL and reap a child ignoring SIGTERM."""
     proc = subprocess.Popen(
