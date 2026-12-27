@@ -1,6 +1,6 @@
 [project]
 name = "parbaked"
-version = "1.5.0"
+version = "1.6.0a1"
 description = "Python hobby app backend with FastAPI, SQLite, invite-only auth, an admin UI, an MCP server, and a standalone FastAPI eject path."
 readme = "README.md"
 license = { text = "MIT" }

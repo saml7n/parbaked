@@ -152,6 +152,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from ctypes import c_ubyte
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from multiprocessing.connection import Connection, wait
@@ -1094,7 +1095,13 @@ class _JobProcessError(Exception):
 
 
 class _JobInterruptedError(Exception):
-    """Leave an interrupted job for startup recovery."""
+    """Report whether a shutdown-interrupted job may have run."""
+
+    def __init__(
+        self, function_started: c_ubyte | None = None, *, before_launch: bool = False
+    ) -> None:
+        self.function_started = function_started
+        self.before_launch = before_launch
 
 
 def _run_job_process(
@@ -1104,6 +1111,7 @@ def _run_job_process(
     database_url: str | None,
     deadline: float,
     job_services: bytes | None = None,
+    function_started: c_ubyte | None = None,
 ) -> None:
     from parbaked.app import _install_sqlite_fk_pragma
     from parbaked.runtime import _cli_active_scope
@@ -1117,18 +1125,23 @@ def _run_job_process(
             parent.join(remaining)
         os._exit(1)
 
+    def invoke() -> None:
+        if function_started is not None:
+            function_started.value = 1
+        fn(**kwargs)
+
     threading.Thread(target=watch_parent, daemon=True).start()
     with sender:
         engine = None
         try:
             if database_url is None:
-                fn(**kwargs)
+                invoke()
             else:
                 engine = create_engine(database_url)
                 _install_sqlite_fk_pragma(engine)
                 services = pickle.loads(job_services) if job_services is not None else None
                 with _cli_active_scope(engine, replace_engine=True, job_services=services):
-                    fn(**kwargs)
+                    invoke()
         except BaseException as exc:  # noqa: BLE001 — report consumer failures to the worker
             # Keep the payload within pipe capacity while the parent joins.
             sender.send_bytes(b"!" + repr(exc)[:500].encode("utf-8", errors="replace"))
@@ -1960,28 +1973,13 @@ class JobWorker:
                 break
 
     def _recover_orphan_running(self) -> None:
-        """Reset stuck ``status='running'`` rows to ``pending`` at boot.
-
-        The module docstring promises *"I crashed mid-task should
-        resume on the next boot"* — but the poll loop filters on
-        ``status='pending'``, so a row left at ``running`` by a
-        crashed prior worker (SIGKILL, OOM, fly machine cycle, a
-        ``parbaked dev --reload`` SIGTERM that beats the FastAPI
-        shutdown event) is invisible to every future pickup AND
-        never increments ``attempts``. Without this recovery, the
-        durability claim isn't kept — caught in #465 tester review.
+        """Account for attempts left running by a previous worker.
 
         Safe because parbaked is single-instance: at startup, any
-        ``running`` row by definition belongs to a dead worker.
-        ``attempts`` was already incremented (or not, if the prior
-        process died before reaching ``_record_failure``); resetting
-        ``status`` alone is the right semantic — the row gets one
-        more eligibility check and either retries or hits
-        ``max_attempts`` and goes to ``failed``.
-
-        Logs the count so an operator who restarts after a crash can
-        see the recovery happening rather than wondering why jobs
-        "magically" came back to life.
+        ``running`` row belongs to a previous worker that stopped
+        without recording the attempt's outcome. Recovery consumes
+        that attempt and applies the row's snapshotted retry budget.
+        An unreadable budget or unusable attempt counter ends the run.
         """
         with Session(self.engine) as session:
             session.connection().exec_driver_sql("UPDATE _parbaked_jobs SET id = id WHERE 0")
@@ -2001,32 +1999,58 @@ class JobWorker:
                 return
             if not stuck:
                 return
+            recovered = 0
             for row in stuck:
+                try:
+                    if not isinstance(row.attempts, int):
+                        raise ValueError("orphaned job attempts must be an integer")
+                    if row.attempts >= 2**63 - 1:
+                        raise ValueError("orphaned job attempts cannot be incremented")
+                    policy = JobPolicy.from_json(row.policy_json)
+                except (ValueError, RecursionError) as exc:
+                    self._warn_corrupt_row(exc)
+                    policy = None
+                    row.last_error = "Corrupt orphaned job: invalid attempts or retry policy"
+                else:
+                    row.attempts += 1
+                    row.last_error = "Worker stopped before recording the attempt outcome"
                 record = (
                     session.get(RecurringJobRecord, row.recurring_key)
                     if row.recurring_key is not None
                     else None
                 )
-                if record is not None and record.paused:
+                if policy is None or row.attempts >= policy.max_attempts:
+                    row.status = "failed"
+                    row.completed_at = self.clock.now()
+                    if record is not None:
+                        record.last_run_at = record.updated_at = row.completed_at
+                        record.next_run_at = None
+                        if record.function_ref and not record.paused:
+                            with contextlib.suppress(ValueError, OverflowError):
+                                record.next_run_at = next_run(record.schedule, row.completed_at)
+                elif record is not None and record.paused:
                     row.status = "cancelled"
                     row.completed_at = self.clock.now()
                 else:
                     row.status = "pending"
                 session.add(row)
+                recovered += 1
             session.commit()
-            logger.warning(
-                "Recovered %d orphaned 'running' job(s) from a previous "
-                "worker death; unpaused rows reset to 'pending'.",
-                len(stuck),
-            )
+            if recovered:
+                logger.warning(
+                    "Recovered %d orphaned 'running' job(s) from a previous worker death.",
+                    recovered,
+                )
 
     def stop(self, timeout: float = 5.0) -> None:
         """Signal the worker to exit, interrupt its child process, and join.
 
         ``timeout`` bounds the join so a worker stuck inside a
         consumer's function body can't hang FastAPI's shutdown
-        forever. An interrupted child leaves its row for startup
-        recovery. An inline or fallback thread cannot be killed.
+        forever. Shutdown releases a claim if it can tell that the job
+        function has not started. An interrupted child that may have run
+        leaves its row for startup recovery. An inline or fallback thread
+        cannot be killed.
 
         Safe to call repeatedly: if the thread already exited the
         second call is a no-op.
@@ -2170,7 +2194,7 @@ class JobWorker:
             # different row (or the same row again if the peer's
             # work eventually fails).
             return True
-        self._execute(candidate.id)
+        self._execute(candidate.id, previous_started_at=candidate.started_at)
         return True
 
     def _pick_eligible_job(self) -> JobRecord | None:
@@ -2295,7 +2319,29 @@ class JobWorker:
                 # let it wedge the batch.
                 self._warn_corrupt_row(exc)
                 continue
-            policy = JobPolicy.from_json(row.policy_json)
+            try:
+                policy = JobPolicy.from_json(row.policy_json)
+            except (ValueError, RecursionError) as exc:
+                self._warn_corrupt_row(exc)
+                with Session(self.engine) as session:
+                    result = session.execute(
+                        update(JobRecord)
+                        .where(
+                            JobRecord.id == row_id,
+                            JobRecord.status == "pending",
+                            JobRecord.policy_json == row.policy_json,
+                        )
+                        .values(
+                            status="failed",
+                            completed_at=now,
+                            last_error="Job retry policy could not be decoded",
+                        )
+                    )
+                    if result.rowcount and row.recurring_key is not None:
+                        row.completed_at = now
+                        self._advance_recurring(session, row)
+                    session.commit()
+                continue
             if row.attempts >= policy.max_attempts:
                 # Defence-in-depth — shouldn't normally happen because
                 # the failure path flips ``status`` to ``failed`` once
@@ -2403,7 +2449,22 @@ class JobWorker:
             )
         return result.rowcount == 1
 
-    def _execute(self, job_id: int) -> None:
+    def _release_claim(
+        self, job_id: int, previous_started_at: datetime | None, recurring_key: str | None
+    ) -> None:
+        with Session(self.engine) as session:
+            result = session.execute(
+                update(JobRecord)
+                .where(JobRecord.id == job_id, JobRecord.status == "running")
+                .values(status="pending", started_at=previous_started_at)
+            )
+            if result.rowcount and recurring_key is not None:
+                record = session.get(RecurringJobRecord, recurring_key)
+                if record is not None and record.paused:
+                    _cancel_pending_recurring(session, recurring_key, self.clock.now())
+            session.commit()
+
+    def _execute(self, job_id: int, *, previous_started_at: datetime | None) -> None:
         """Run the registered function for ``job_id`` and record the outcome.
 
         Two failure modes are handled differently:
@@ -2494,8 +2555,14 @@ class JobWorker:
             if policy.timeout is not None:
                 self._run_with_timeout(fn, kwargs, policy.timeout, function_ref, recurring_key)
             else:
+                if self._stop_event.is_set():
+                    raise _JobInterruptedError(before_launch=True)
                 fn(**kwargs)
-        except _JobInterruptedError:
+        except _JobInterruptedError as exc:
+            if exc.before_launch or (
+                exc.function_started is not None and not exc.function_started.value
+            ):
+                self._release_claim(job_id, previous_started_at, recurring_key)
             return
         except Exception as exc:  # noqa: BLE001 — consumer code, must not crash worker
             self._record_failure(job_id, exc, policy)
@@ -2550,19 +2617,23 @@ class JobWorker:
             return
 
         ctx = multiprocessing.get_context(method)
+        try:
+            function_started = ctx.RawValue(c_ubyte)
+        except OSError:
+            function_started = None
         receiver, sender = ctx.Pipe(duplex=False)
         database_url = url.render_as_string(hide_password=False)
         with receiver, sender:
             deadline = time.monotonic() + timeout
             proc = ctx.Process(
                 target=_run_job_process,
-                args=(fn, kwargs, sender, database_url, deadline, job_services),
+                args=(fn, kwargs, sender, database_url, deadline, job_services, function_started),
                 daemon=True,
             )
             try:
                 with self._process_lock:
                     if self._stop_event.is_set():
-                        raise _JobInterruptedError
+                        raise _JobInterruptedError(before_launch=True)
                     proc.start()
                     self._active_process = proc
                 sender.close()
@@ -2571,13 +2642,13 @@ class JobWorker:
                     if wait([proc.sentinel], timeout=min(0.05, remaining)):
                         break
                     if self._stop_event.is_set():
-                        raise _JobInterruptedError
+                        raise _JobInterruptedError(function_started)
                     if not remaining:
                         raise _JobTimeoutError(function_ref, timeout)
                 proc.join()
                 if proc.exitcode != 0:
                     if self._stop_event.is_set():
-                        raise _JobInterruptedError
+                        raise _JobInterruptedError(function_started)
                     if time.monotonic() >= deadline:
                         raise _JobTimeoutError(function_ref, timeout)
                     raise _JobProcessError(f"Job process exited with status {proc.exitcode}")
@@ -2619,7 +2690,10 @@ class JobWorker:
         thread = threading.Thread(
             target=run, name=f"parbaked-job-runner-{function_ref}", daemon=True
         )
-        thread.start()
+        with self._process_lock:
+            if self._stop_event.is_set():
+                raise _JobInterruptedError(before_launch=True)
+            thread.start()
         thread.join(timeout)
         if thread.is_alive():
             if recurring_key is not None:

@@ -48,7 +48,7 @@ and "Testing-only surface", and ``docs/data-format-guarantees.md``):
 3. **Internal** — every other module. May change without notice.
 """
 
-__version__ = "1.5.0"
+__version__ = "1.6.0a1"
 
 # isort: off
 # Ordering is load-bearing in this module — the public ``ratelimit``
