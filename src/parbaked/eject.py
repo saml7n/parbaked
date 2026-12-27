@@ -11,7 +11,6 @@ because you can walk away.
 
 from __future__ import annotations
 
-import csv
 import json
 import logging
 import os
@@ -19,27 +18,45 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import tomllib
 from contextlib import closing
 from datetime import UTC, datetime
 from decimal import Decimal
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from urllib.parse import unquote
 from uuid import UUID
 
 from pydantic import ValidationError as _PydValidationError
-from sqlalchemy import CheckConstraint, Table, Text, Uuid, cast, inspect, text, type_coerce
+from sqlalchemy import (
+    ARRAY,
+    JSON,
+    CheckConstraint,
+    Table,
+    Text,
+    TypeDecorator,
+    Uuid,
+    case,
+    cast,
+    func,
+    inspect,
+    text,
+    type_coerce,
+)
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy import column as sa_column
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.dialects.postgresql import CreateEnumType
 from sqlalchemy.dialects.sqlite.base import SQLiteDDLCompiler
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 from sqlalchemy.exc import InvalidRequestError as _InvalidRequestError
 from sqlalchemy.schema import CreateIndex, CreateTable
-from sqlalchemy.types import NullType
+from sqlalchemy.types import NullType, _Binary
 from sqlmodel import Session, SQLModel, create_engine, select
 
 from parbaked import __version__
 from parbaked._eject_restore_sqlite import SQLITE_PAYLOAD, SQLITE_PAYLOAD_ID, _identifier
-from parbaked._eject_standalone import standalone_project, write_standalone
+from parbaked._eject_standalone import _toml_document, standalone_project, write_standalone
 from parbaked.auth.models import (
     AdminRevocation,
     AdminSigninNonce,
@@ -48,6 +65,7 @@ from parbaked.auth.models import (
     SchemaVersion,
     User,
 )
+from parbaked.cli.deploy_gen import _read_template
 from parbaked.cli.deploy_gen import generate as generate_deploy_files
 from parbaked.config import ParbakedConfig
 from parbaked.exceptions import EjectError
@@ -143,8 +161,8 @@ if _MISSING_EXPORTS:  # pragma: no cover — invariant violation, not a runtime 
     )
 
 
-def _collect_enum_types() -> list[SAEnum]:
-    """Walk the exported tables and return each distinct SQLAlchemy
+def _collect_enum_types(consumer_tables: list | None = None) -> list[SAEnum]:
+    """Walk the exported tables and return each distinct native Postgres
     ``Enum`` column type, in declaration order.
 
     Postgres needs a ``CREATE TYPE ... AS ENUM`` statement *before* any
@@ -153,14 +171,26 @@ def _collect_enum_types() -> list[SAEnum]:
     declaration, so eject would otherwise produce a schema.sql that
     fails to load with ``ERROR: type "..." does not exist``.
     """
-    seen: set[str] = set()
+    dialect = postgresql.dialect()
+    found: dict[tuple[str | None, str], list[SAEnum]] = {}
+    tables = [model.__table__ for model in _EXPORTED_TABLES] + list(consumer_tables or [])
+    for table in tables:
+        for column in table.columns:
+            col_type = column.type.dialect_impl(dialect)
+            if isinstance(col_type, TypeDecorator):
+                col_type = col_type.impl_instance
+            if isinstance(col_type, ARRAY):
+                col_type = col_type.item_type.dialect_impl(dialect)
+            if not isinstance(col_type, SAEnum) or not col_type.native_enum:
+                continue
+            found.setdefault((col_type.schema, col_type.name), []).append(col_type)
     enums: list[SAEnum] = []
-    for model in _EXPORTED_TABLES:
-        for column in model.__table__.columns:
-            col_type = column.type
-            if isinstance(col_type, SAEnum) and col_type.name not in seen:
-                seen.add(col_type.name)
-                enums.append(col_type)
+    for (schema, name), col_types in found.items():
+        # ``create_type=False`` marks a type managed outside the table DDL.
+        if not any(getattr(col_type, "create_type", True) for col_type in col_types):
+            continue
+        labels = dict.fromkeys(label for col_type in col_types for label in col_type.enums)
+        enums.append(postgresql.ENUM(*labels, name=name, schema=schema))
     return enums
 
 
@@ -456,7 +486,7 @@ def _render_postgres_schema_sql(
     chunks.append("")
 
     # Enum types first — must precede any CREATE TABLE that references them.
-    enum_types = _collect_enum_types()
+    enum_types = _collect_enum_types(consumer_tables)
     if enum_types:
         for enum_type in enum_types:
             ddl = str(CreateEnumType(enum_type).compile(dialect=postgresql.dialect())).strip()
@@ -595,6 +625,7 @@ def _render_schema_sql(consumer_tables: list | None = None) -> str:
 # OWASP's recommended mitigation; the apostrophe is consumed by the
 # spreadsheet app and renders as text-only.
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_NEGATIVE_NUMBER = re.compile(r"-([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?")
 
 
 def _safe_csv_cell(value: str) -> str:
@@ -611,11 +642,31 @@ def _safe_csv_cell(value: str) -> str:
     user-controlled ``name`` field — for defence in depth. Other
     fields (``email`` validated against RFC, role/status enums,
     timestamps) shouldn't have formula prefixes in practice, but
-    a per-cell call costs nothing.
+    a per-cell call costs nothing. Negative numeric literals such as
+    ``-1`` are not formulas and stay verbatim, so they restore unchanged.
     """
-    if value and value[0] in _CSV_FORMULA_PREFIXES:
+    if value and value[0] in _CSV_FORMULA_PREFIXES and not _NEGATIVE_NUMBER.fullmatch(value):
         return "'" + value
     return value
+
+
+def _csv_field(value) -> str:
+    """Render one CSV field. SQL NULL is the only unquoted string, so a
+    literal ``\\N`` value stays distinct from it under Postgres ``COPY``.
+    """
+    if value is None:
+        return _NULL_MARKER
+    cell = _serialize_cell(value)
+    if isinstance(cell, str):
+        return '"' + cell.replace('"', '""') + '"'
+    return str(cell)
+
+
+def _write_csv(csv_path: Path, header: list[str], rows) -> None:
+    with csv_path.open("w", newline="", encoding="utf-8") as fh:
+        fh.write(",".join(map(_csv_field, header)) + "\r\n")
+        for row in rows:
+            fh.write(",".join(map(_csv_field, row)) + "\r\n")
 
 
 def _dump_table_csv(engine, model, csv_path: Path) -> int:
@@ -648,9 +699,7 @@ def _dump_table_csv(engine, model, csv_path: Path) -> int:
     column_names = [c.name for c in inspect(model.__table__).columns]
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     if model is ApiKey and not inspect(engine).has_table(model.__tablename__):
-        with csv_path.open("w", newline="", encoding="utf-8") as fh:
-            writer = csv.writer(fh, quoting=csv.QUOTE_NONNUMERIC)
-            writer.writerow(column_names)
+        _write_csv(csv_path, column_names, [])
         return 0
     with Session(engine) as session:
         try:
@@ -679,11 +728,9 @@ def _dump_table_csv(engine, model, csv_path: Path) -> int:
                 f'{model.__tablename__}"`. Underlying error: '
                 f"{type(exc).__name__}: {exc}"
             ) from exc
-        with csv_path.open("w", newline="", encoding="utf-8") as fh:
-            writer = csv.writer(fh, quoting=csv.QUOTE_NONNUMERIC)
-            writer.writerow(column_names)
-            for row in rows:
-                writer.writerow([_serialize_cell(getattr(row, name)) for name in column_names])
+        _write_csv(
+            csv_path, column_names, ([getattr(row, name) for name in column_names] for row in rows)
+        )
     return len(rows)
 
 
@@ -728,6 +775,43 @@ def _uuid_column_formats(conn, table, rows):
     return compact, use_source
 
 
+def _storage_type(column, dialect):
+    col_type = column.type.dialect_impl(dialect)
+    return col_type.impl_instance if isinstance(col_type, TypeDecorator) else col_type
+
+
+def _export_columns(table, dialect) -> list:
+    """Select JSON, enum and binary columns as stored, skipping Python decoding."""
+    selected = []
+    for column in table.columns:
+        col_type = _storage_type(column, dialect)
+        if isinstance(col_type, JSON) and dialect.name == "sqlite":
+            # ``JSON`` has numeric affinity, and casting a REAL to TEXT rounds it.
+            selected.append(
+                case(
+                    (func.typeof(column) == "real", type_coerce(column, NullType)),
+                    else_=cast(column, Text),
+                ).label(column.name)
+            )
+        elif isinstance(col_type, (JSON, SAEnum)):
+            selected.append(cast(column, Text).label(column.name))
+        elif isinstance(col_type, _Binary):
+            selected.append(type_coerce(column, NullType).label(column.name))
+        else:
+            selected.append(column)
+    return selected
+
+
+def _safe_json_cell(value):
+    """Keep valid JSON verbatim: a negative number is not a formula."""
+    if isinstance(value, str):
+        try:
+            json.loads(value)
+        except ValueError:
+            return _safe_csv_cell(value)
+    return value
+
+
 def _source_uuid_formats(conn, table, columns):
     column_count = len(table.columns)
     # Read typed CSV values and their storage spellings from the same rows.
@@ -736,7 +820,7 @@ def _source_uuid_formats(conn, table, columns):
         if conn.dialect.name == "sqlite"
         else [cast(col, Text) for col in columns]
     )
-    statement = select(*table.columns, *raw_columns)
+    statement = select(*_export_columns(table, conn.dialect), *raw_columns)
     result = conn.execute(statement).all()
     compact = []
     overrides = {}
@@ -777,7 +861,7 @@ def _dump_consumer_table_csv(engine, table, csv_path: Path):
     """
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     with engine.connect() as conn:
-        result = conn.execute(table.select()).all()
+        result = conn.execute(select(*_export_columns(table, conn.dialect))).all()
         uuid_columns, use_source = _uuid_column_formats(
             conn, table, (row._mapping for row in result)
         )
@@ -787,12 +871,26 @@ def _dump_consumer_table_csv(engine, table, csv_path: Path):
             uuid_columns.extend(source_columns)
         else:
             rows = result
-    with csv_path.open("w", newline="", encoding="utf-8") as fh:
-        writer = csv.writer(fh, quoting=csv.QUOTE_NONNUMERIC)
-        writer.writerow([column.name for column in table.columns])
-        for row in rows:
-            writer.writerow([_serialize_cell(value) for value in row])
-    return len(rows), uuid_columns, overrides
+    storage_types = [_storage_type(column, engine.dialect) for column in table.columns]
+    json_positions = {i for i, col_type in enumerate(storage_types) if isinstance(col_type, JSON)}
+    cells = (
+        [
+            _JsonText(json.dumps(value))
+            if i in json_positions and isinstance(value, float)
+            else _JsonText(value)
+            if i in json_positions and isinstance(value, str)
+            else value
+            for i, value in enumerate(row)
+        ]
+        for row in rows
+    )
+    _write_csv(csv_path, [column.name for column in table.columns], cells)
+    blob_columns = [
+        column.name
+        for column, col_type in zip(table.columns, storage_types, strict=True)
+        if isinstance(col_type, _Binary)
+    ]
+    return len(rows), uuid_columns, overrides, blob_columns
 
 
 # Canonical NULL marker for the eject CSV format (#811).
@@ -814,6 +912,10 @@ def _dump_consumer_table_csv(engine, table, csv_path: Path):
 _NULL_MARKER = "\\N"
 
 
+class _JsonText(str):
+    """Stored text of a JSON column."""
+
+
 def _serialize_cell(value):
     """Turn a Python value into something the csv module accepts.
 
@@ -822,6 +924,7 @@ def _serialize_cell(value):
     "empty string" (#811). datetimes go to ISO 8601 UTC strings (Postgres
     / SQLite both parse them on import). UUIDs go to canonical string
     form. Booleans stay as 0/1 so the column-type stays integer-importable.
+    Binary values use Postgres' ``bytea`` hex form (``\\x0aff``).
     String-shaped cells (everything else) go through :func:`_safe_csv_cell`
     so any formula-trigger leading character (``=``, ``+``, ``-``, ``@``,
     ``\\t``, ``\\r``) is neutralised before the spreadsheet app sees it
@@ -844,6 +947,10 @@ def _serialize_cell(value):
     # explicit branch.
     if isinstance(value, (int, float, Decimal)):
         return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return "\\x" + bytes(value).hex()
+    if isinstance(value, _JsonText):
+        return _safe_json_cell(str(value))
     return _safe_csv_cell(str(value))
 
 
@@ -884,9 +991,8 @@ def _deserialize_cell(value: str):
 # defence-in-depth for the recursive directory walks.
 #
 # - Top-level FILES: ``hooks.py`` (auth lifecycle hooks; #288),
-#   ``models.py`` (consumer SQLModel tables; #302), ``pyproject.toml``
-#   (Python project metadata + dependencies; needed to install the
-#   ejected project anywhere).
+#   ``models.py`` (consumer SQLModel tables; #302), ``seed.py`` (fixtures; #1029),
+#   ``pyproject.toml`` (project metadata and dependencies).
 # - Top-level DIRECTORIES (recursive): ``routes/`` (FastAPI route
 #   modules auto-discovered at boot; #181), ``models/`` (the package
 #   form of ``models.py`` — ``_autoload_consumer_models`` accepts
@@ -900,7 +1006,9 @@ def _deserialize_cell(value: str):
 _CONSUMER_CODE_FILES = (
     "hooks.py",
     "models.py",
+    "parbaked.toml",
     "pyproject.toml",
+    "seed.py",
 )
 _CONSUMER_CODE_DIRS = (
     "routes",
@@ -965,6 +1073,65 @@ def _is_excluded_consumer_path(name: str) -> bool:
     import fnmatch
 
     return any(fnmatch.fnmatch(name, pat) for pat in _CONSUMER_CODE_EXCLUDE_GLOBS)
+
+
+def _is_export_local_database(url: object) -> bool:
+    """Whether ``url`` is a SQLite database that stays inside the export."""
+    if not isinstance(url, str):
+        return False
+    try:
+        parsed = make_url(url)
+    except (ArgumentError, ValueError):
+        return False
+    if parsed.get_backend_name() != "sqlite":
+        return False
+    database = parsed.database or ""
+    if database.startswith("file:"):
+        database = unquote(database.removeprefix("file:"))
+    # ``PureWindowsPath`` sees POSIX roots, drive letters and both separators.
+    path = PureWindowsPath(database)
+    return not (path.drive or path.root) and ".." not in path.parts
+
+
+def _detach_source_database(toml_path: Path, *, warnings_out: list[str] | None = None) -> bool:
+    """Drop a ``database_url`` that would point the export at the source database.
+
+    Returns False if the file could not be checked and was removed.
+    """
+
+    def _warn(msg: str) -> None:
+        logger.warning(msg)
+        if warnings_out is not None:
+            warnings_out.append(msg)
+
+    try:
+        source = toml_path.read_text(encoding="utf-8")
+        data = tomllib.loads(source)
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        toml_path.unlink()
+        _warn("parbaked.toml was not exported: it could not be parsed.")
+        return False
+    if "database_url" not in data or _is_export_local_database(data.pop("database_url")):
+        return True
+    rewritten = re.sub(
+        r"""(?m)^[ \t]*(["']?)database_url\1[ \t]*=.*$""",
+        "# database_url was removed by parbaked eject.",
+        source,
+        count=1,
+    )
+    try:
+        removed_cleanly = tomllib.loads(rewritten) == data
+    except tomllib.TOMLDecodeError:
+        removed_cleanly = False
+    toml_path.write_text(
+        rewritten if removed_cleanly else _toml_document(data) + "\n", encoding="utf-8"
+    )
+    _warn(
+        "Removed database_url from the exported parbaked.toml: it pointed outside "
+        "the export. The ejected app uses its own default database unless you set "
+        "PARBAKED_DATABASE_URL (DATABASE_URL with --standalone)."
+    )
+    return True
 
 
 def _copy_consumer_code(
@@ -1046,6 +1213,10 @@ def _copy_consumer_code(
             continue
         dest = output_dir / filename
         shutil.copy2(src, dest)
+        if filename == "parbaked.toml" and not _detach_source_database(
+            dest, warnings_out=warnings_out
+        ):
+            continue
         copied.append(filename)
 
     for dirname in _CONSUMER_CODE_DIRS:
@@ -1081,6 +1252,57 @@ def _copy_consumer_code(
                 copied.append(str(path.relative_to(output_dir)))
 
     return sorted(copied)
+
+
+def _prepare_runtime_image(
+    project_root: Path,
+    output_dir: Path,
+    copied: list[str],
+    *,
+    standalone: bool = False,
+    warnings_out: list[str] | None = None,
+) -> None:
+    """Make ``docker build`` work in a kernel-runtime export without baking in its data."""
+    for name in ("uv.lock", ".dockerignore"):
+        if (output_dir / name).is_symlink():
+            raise EjectError(f"Refusing to overwrite symlink {output_dir / name}")
+    try:
+        lock = project_root / "uv.lock"
+        exported_lock = output_dir / "uv.lock"
+        # ``copy2`` would silently copy *into* a directory.
+        if exported_lock.is_dir():
+            raise EjectError(f"Refusing to overwrite directory {exported_lock}")
+        manifest = output_dir / "MANIFEST.md"
+        if not standalone and lock.is_file() and not lock.is_symlink():
+            shutil.copy2(lock, exported_lock)
+            copied.append("uv.lock")
+            copied.sort()
+        # Only a lock an earlier eject copied is stale; keep one made in the export.
+        elif manifest.is_file() and "- ``uv.lock``" in manifest.read_text(errors="ignore").split(
+            "\n"
+        ):
+            exported_lock.unlink(missing_ok=True)
+        has_lock = exported_lock.is_file()
+        if standalone:
+            return
+        if not has_lock and (project_root / "pyproject.toml").is_file():
+            dockerfile = output_dir / "Dockerfile"
+            dockerfile.write_text(
+                dockerfile.read_text().replace(
+                    "RUN uv sync --frozen ",
+                    "# No uv.lock was exported: dependencies resolve at build time.\nRUN uv sync ",
+                )
+            )
+            msg = (
+                "No uv.lock in the project: the exported Dockerfile resolves dependencies "
+                "at build time. Run `uv lock` and re-eject to pin them."
+            )
+            logger.warning(msg)
+            if warnings_out is not None:
+                warnings_out.append(msg)
+        (output_dir / ".dockerignore").write_text(_read_template("dockerignore.tpl") + "\ndata/\n")
+    except OSError as exc:
+        raise EjectError(f"Could not write the export's deploy files: {exc}") from exc
 
 
 class _EnvFieldMeta:
@@ -1454,12 +1676,14 @@ column-by-column stability contract. Per-dialect DDL is in
 
 {copy_description} The export is a
 self-contained project layout (#812). The whitelist is
-intentional and conservative: ``hooks.py`` / ``models.py`` /
-``pyproject.toml`` + ``routes/`` / ``models/`` / ``web/``. The
+intentional and conservative: ``hooks.py`` / ``models.py`` / ``seed.py`` /
+``parbaked.toml`` / ``pyproject.toml`` (plus ``uv.lock`` without
+``--standalone``) + ``routes/`` / ``models/`` / ``web/``. The
 following are **never** copied (security): ``.env`` / ``.env.*`` /
 ``.parbaked/`` / ``.venv/`` / ``.git/`` / ``__pycache__/`` /
 ``*.db`` / ``*.sqlite*``. Audit before redistributing if you
-added secrets to ``pyproject.toml`` or to a route module.
+added secrets to ``parbaked.toml``, ``pyproject.toml`` or a route module.
+A ``database_url`` pointing outside the export is removed from ``parbaked.toml``.
 
 {consumer_code_rows}"""
     else:
@@ -1506,7 +1730,8 @@ that directory before packaging it.
         runtime_block = """\
 ## Parbaked runtime
 
-This archive uses the parbaked runtime. To export a standalone FastAPI
+This archive uses the parbaked runtime. ``.dockerignore`` keeps ``data/``
+out of the image. To export a standalone FastAPI
 entrypoint and Dockerfile instead, run ``parbaked eject --standalone``.
 """
 
@@ -1559,8 +1784,9 @@ from parbaked **v{__version__}**.
   like the source database. It is not a runnable application database.
 - ``data/`` — one CSV per table, parbaked-owned and consumer-defined,
   UTF-8, quoted strings. **NULL marker:** SQL NULL cells are written
-  as ``\\N`` (the PostgreSQL ``COPY`` default) so the empty-string
-  value and the NULL value can be told apart on re-import. Load with
+  as an unquoted ``\\N``; a quoted ``"\\N"`` or ``""`` is a literal
+  string. JSON columns hold JSON text and binary columns ``\\x``-prefixed
+  hex. Load with
   ``\\copy <table> FROM '<table>.csv' WITH (FORMAT csv, HEADER, NULL
   '\\N')`` for native Postgres semantics. When the native payload is absent,
   ``restore_sqlite.py`` falls back to CSV and binds NULL markers before insert.
@@ -1603,8 +1829,8 @@ from parbaked **v{__version__}**.
 - **Data.** Parbaked-owned tables AND your ``models.py`` tables ship
   as CSVs (per-dialect DDL in ``schema.postgres.sql`` /
   ``schema.sqlite.sql``). No parbaked-specific decoder needed.
-- **Consumer code.** ``hooks.py`` / ``models.py`` / ``routes/`` /
-  ``web/`` / ``pyproject.toml`` (plus the package-form ``models/``
+- **Consumer code.** ``hooks.py`` / ``models.py`` / ``seed.py`` / ``routes/`` /
+  ``web/`` / ``parbaked.toml`` / ``pyproject.toml`` (plus the package-form ``models/``
   directory) {portability_code}
 - **Deploy files.** ``Dockerfile`` + ``fly.toml`` {portability_deploy}
   Edit them freely.
@@ -1988,9 +2214,14 @@ def eject(
     consumer_table_names: list[str] = []
     uuid_columns = {}
     uuid_overrides = {}
+    blob_columns = {}
     for table in consumer_tables:
         csv_path = output_dir / "data" / f"{table.name}.csv"
-        row_counts[table.name], names, overrides = _dump_consumer_table_csv(engine, table, csv_path)
+        row_counts[table.name], names, overrides, blobs = _dump_consumer_table_csv(
+            engine, table, csv_path
+        )
+        if blobs:
+            blob_columns[table.name] = blobs
         if names:
             uuid_columns[table.name] = sorted(names)
         if overrides:
@@ -2009,6 +2240,11 @@ def eject(
         .replace(
             "_EXPORTED_UUID_OVERRIDES: dict[str, dict[int, dict[str, str]]] = {}",
             f"_EXPORTED_UUID_OVERRIDES: dict[str, dict[int, dict[str, str]]] = {uuid_overrides!r}",
+            1,
+        )
+        .replace(
+            "_EXPORTED_BLOB_COLUMNS: dict[str, list[str]] = {}",
+            f"_EXPORTED_BLOB_COLUMNS: dict[str, list[str]] = {blob_columns!r}",
             1,
         )
         .encode("utf-8")
@@ -2062,7 +2298,7 @@ def eject(
     # Env-var contract.
     (output_dir / ".env.example").write_text(_render_env_example(config))
 
-    # Consumer code (#812). Copy hooks.py / models.py / routes/ /
+    # Consumer code (#812). Copy hooks.py / models.py / seed.py / routes/ /
     # pyproject.toml from the project root so the operator gets a
     # self-contained project layout — not just the kernel runtime +
     # DB. Whitelist of explicit names sidesteps secret bleed
@@ -2091,6 +2327,13 @@ def eject(
             consumer_code_files,
             project_root=project_root,
         )
+    _prepare_runtime_image(
+        project_root,
+        output_dir,
+        consumer_code_files,
+        standalone=standalone,
+        warnings_out=warnings_out,
+    )
 
     # Manifest pointing at the public Data Format Guarantees doc.
     # ``live_dialect`` lets the manifest tell the operator which of the

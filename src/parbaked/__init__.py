@@ -16,7 +16,7 @@ custom messages through the app's configured email transport. ``ParbakedConfig``
 the pydantic-settings object that reads ``parbaked.toml`` +
 ``PARBAKED_*`` env vars.
 
-Two submodules document an importable surface alongside the top-level
+These submodules document an importable surface alongside the top-level
 re-exports:
 
 - ``parbaked.eject`` — off-boarding archive producer. ``parbaked
@@ -26,6 +26,8 @@ re-exports:
   (#308 part 1 / #445). ``from parbaked.queue import register,
   enqueue`` is the consumer surface; the worker is started by
   ``create_app()`` when any function has been registered.
+- ``parbaked.fts`` — opt-in SQLite FTS5 search, with ``fts5_available``
+  and ``escape_fts_query`` alongside ``FTSIndex``.
 
 There is no embed mode. Existing FastAPI apps adopt the parbaked
 shape (routes in ``routes/``, models in ``models.py``, config in
@@ -48,7 +50,7 @@ and "Testing-only surface", and ``docs/data-format-guarantees.md``):
 3. **Internal** — every other module. May change without notice.
 """
 
-__version__ = "1.6.0a1"
+__version__ = "1.6.0"
 
 # isort: off
 # Ordering is load-bearing in this module — the public ``ratelimit``
@@ -69,6 +71,7 @@ from parbaked.exceptions import (
     ParbakedDeployError,
     ParbakedError,
 )
+from parbaked.fts import FTSError, FTSHit, FTSIndex
 from parbaked.queue import JobPolicy
 from parbaked.realtime import RealtimeBroker, RealtimeEvent, publish_event, sse_response
 from parbaked.runtime import create_app, current_user, get_session, send_email, session_scope
@@ -92,6 +95,9 @@ from parbaked.auth.ratelimit import ratelimit
 
 __all__ = [
     "BackgroundTasks",
+    "FTSError",
+    "FTSHit",
+    "FTSIndex",
     "JobPolicy",
     "ParbakedConfig",
     "ParbakedConfigError",

@@ -39,6 +39,9 @@ __pycache__/
 *.db-wal
 uploads/
 
+# `parbaked eject` output holds password hashes.
+parbaked-export/
+
 # Git metadata — large, never read at runtime.
 .git/
 .gitignore

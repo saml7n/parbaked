@@ -105,7 +105,7 @@ def _emit_load_error(message: str, *, as_json: bool) -> None:
     raise typer.Exit(1)
 
 
-def _load_config_or_envelope(as_json: bool) -> ParbakedConfig:
+def _load_config_or_envelope(as_json: bool, *, mail_from: str | None = None) -> ParbakedConfig:
     """Canonical CLI pre-flight: load ``ParbakedConfig`` or surface envelope (#755 Lift 2).
 
     Single source of truth for "validate ``PARBAKED_*`` env vars / parbaked.toml
@@ -136,10 +136,10 @@ def _load_config_or_envelope(as_json: bool) -> ParbakedConfig:
     MCP-side equivalent helper lives in :mod:`parbaked.mcp._shared` so the
     #760 per-tool split has a stable landing point.
     """
-    return load_config(as_json=as_json)
+    return load_config(as_json=as_json, mail_from=mail_from)
 
 
-def load_config(*, as_json: bool | None = None) -> ParbakedConfig:
+def load_config(*, as_json: bool | None = None, mail_from: str | None = None) -> ParbakedConfig:
     """Load the JWT / approval-token secrets the running app uses.
 
     Reads ``.env`` + env vars (via pydantic-settings) and, for any
@@ -186,7 +186,7 @@ def load_config(*, as_json: bool | None = None) -> ParbakedConfig:
     layer up.
     """
     try:
-        config = ParbakedConfig()
+        config = ParbakedConfig(mail_from=mail_from) if mail_from is not None else ParbakedConfig()
     except ValidationError as exc:
         message = _format_validation_error(exc)
         if as_json is None:
@@ -242,10 +242,8 @@ def open_engine(*, as_json: bool | None = None) -> Engine:
     without ever touching ``load_config`` directly (#734). See
     :func:`load_config` for the three-mode contract on ``as_json``.
     """
-    url = load_config(as_json=as_json).database_url
     try:
-        connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
-        engine = create_engine(url, connect_args=connect_args)
+        return create_project_engine(load_config(as_json=as_json).database_url)
     except NoSuchModuleError as exc:
         # Belt-and-braces: pydantic-settings may not eagerly parse the URL
         # on every version path — catch the same error one layer down if
@@ -255,13 +253,20 @@ def open_engine(*, as_json: bool | None = None) -> Engine:
             raise ParbakedConfigError(message) from exc
         _emit_load_error(message, as_json=as_json)
         raise ParbakedConfigError(message) from exc
-    database = engine.url.database if engine.url.get_backend_name() == "sqlite" else None
-    if database and database != ":memory:" and not database.startswith("file:"):
+
+
+def create_project_engine(url: str) -> Engine:
+    from parbaked.maintenance import _database_path
+
+    connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
+    engine = create_engine(url, connect_args=connect_args)
+    db_path = _database_path(engine.url)
+    if db_path is not None:
         from parbaked.backup import guard_offline_writes
 
         # A write mid-restore would be overwritten by the swap (#704).
-        guard_offline_writes(engine, Path(database))
-        _GUARDED_DBS[engine] = Path(database)
+        guard_offline_writes(engine, db_path)
+        _GUARDED_DBS[engine] = db_path
     return engine
 
 

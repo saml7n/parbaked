@@ -31,6 +31,31 @@ That scaffolds a kernel project — `parbaked.toml`, `routes/`, `models.py`, `py
 
 If you're tempted to write `app = FastAPI(); parbaked = Parbaked(app)`, stop — that pattern was the v0.7/v0.8 path and is no longer the supported entry. Tests and internals still use the `Parbaked` class at `parbaked.app.Parbaked`, but you should be using `parbaked new` to scaffold and the kernel runtime to wire things up.
 
+## Seeding local fixtures
+
+Add an optional `seed.py` at the project root and run `parbaked seed` before starting local development or browser tests. For example:
+
+```python
+from parbaked.seed import ensure_user, get_or_create
+from models import Note
+
+
+def seed(session):
+    user, _ = ensure_user(session, "demo@example.com", name="Demo")
+    _, created = get_or_create(
+        session,
+        Note,
+        user_id=user.id,
+        title="Welcome",
+        defaults={"body": "Sample note"},
+    )
+    return {"note_created": created}
+```
+
+Both helpers return `(row, created)` without changing an existing row. Use stable lookup fields, ideally with a uniqueness constraint. The command requires a persistent database file and creates missing tables. It commits fixture changes only on success, even if the hook calls `session.commit()`. With `PARBAKED_AUTO_MIGRATE=false`, run `parbaked admin migrate` first if migrations are pending. `seed()` with no arguments is also supported.
+
+Use `--file PATH` for an alternate fixture file and `--json` for an envelope. Each run uses a fresh Python process and prefers the project's `.venv` interpreter when it can load Parbaked. JSON and MCP runs suppress fixture output; return a value from the hook to include it in the result. The MCP `seed` tool supports project-local files. Production requires an explicit `--force` (MCP: `force=true`); don't use fixture credentials for real accounts.
+
 ## Wiring a route
 
 Drop a `.py` file in `routes/` with a module-level `router`:
@@ -108,8 +133,8 @@ parbaked ships two background-work primitives. Pick by the question
 | | `BackgroundTasks` (FastAPI) | `parbaked.queue` (durable) |
 |---|---|---|
 | **Backed by** | In-process memory | SQLite (`_parbaked_jobs`) |
-| **Survives crash?** | No — lost on next request | Yes — picked up after restart |
-| **Retries** | None | 3, exponential backoff (2/4/8s) |
+| **Survives crash?** | No — lost on next request | Yes — retried after restart if attempts remain |
+| **Retries** | None | 3 total attempts by default, with 2s and 4s retry waits |
 | **Latency target** | Sub-second | Multi-second OK |
 | **Use for** | Analytics ping, audit-log tail, post-response email when transient loss is acceptable | Webhooks to third-party APIs, multi-second work, anything that *must* complete |
 | **Best signal you picked wrong** | Loss-on-crash matters and you used `BackgroundTasks` | You used `parbaked.queue` for a sub-second housekeeping job |
@@ -148,7 +173,7 @@ from parbaked.queue import register, enqueue
 @register
 def send_followup(email: str, subject: str) -> None:
     # Runs on a background worker thread. May raise — the worker
-    # retries up to 3 times with exponential backoff before
+    # makes up to 3 total attempts with exponential backoff before
     # marking the job ``failed``.
     httpx.post("https://api.example.com/notify", json={
         "to": email, "subject": subject,
@@ -167,7 +192,7 @@ Mechanics:
 - The worker polls `_parbaked_jobs` every 2 seconds, claims one pending row at a time via an atomic `UPDATE ... WHERE status='pending'`, runs the registered function with `json.loads(args_json)` as kwargs.
 - On success: row flips to `done`, `completed_at` stamped.
 - On exception: `attempts++`, exception `repr` saved as `last_error` (truncated to 500 chars), row back to `pending` so the backoff filter (`started_at + 2**attempts seconds`) holds it out of contention until the cooldown elapses. After 3 failures the row flips to `failed` and the worker stops touching it.
-- After a process restart, pending rows are picked up automatically — the whole point of writing to disk instead of `BackgroundTasks`.
+- After a process restart, pending rows are picked up automatically. A job left `running` consumes one attempt; if its budget is exhausted it becomes `failed`, otherwise it can retry with the normal backoff (unless its recurring schedule is paused).
 
 Inspect the queue with `parbaked jobs list` (human table) or `parbaked jobs list --json` (MCP-shaped envelope, pipe through `jq`). The MCP tool `jobs_list` returns the same envelope so an agent can read the queue state structurally. The **Jobs page** at `/auth/admin/jobs` uses the admin session cookie and offers status filters, pagination, and CSRF-protected per-job actions.
 
@@ -225,7 +250,7 @@ Semantics worth knowing:
 
 - **`retry`** works for `done` / `failed` / `cancelled`. A `running` row is **rejected** — the worker is holding it and a reset would race the in-flight execution. A `pending` row is an idempotent no-op (`changed: false`).
 - **`cancel`** only flips `pending` → `cancelled`. Anything else is rejected. Cancelled is a new **terminal** status; the worker's pickup query filters `status='pending'` so cancelled rows are invisible to every future tick.
-- **`purge`** defaults to `done,failed` and 7 days. `cancelled` rows are excluded by default — opt in with `--status cancelled` so a forgetful purge doesn't silently wipe your audit trail of "things I asked to stop". Anchored on `completed_at`, not `enqueued_at`.
+- **`purge`** defaults to `done,failed` and 7 days. It refuses `pending` and `running` rows. `cancelled` rows are excluded by default — opt in with `--status cancelled` so a forgetful purge doesn't silently wipe your audit trail of "things I asked to stop". Anchored on `completed_at`, not `enqueued_at`.
 
 For agent-driven operators the MCP tools are `jobs_list` / `jobs_retry` / `jobs_cancel` / `jobs_purge`, registered alongside the user-management tools. Same envelopes as the CLI's `--json` mode.
 
@@ -252,11 +277,11 @@ The four knobs:
 
 When to use each backoff mode:
 
-- **`exponential`** (default) — third-party API rate limits. A flaky `httpx.post` to a payment provider that's hot benefits from `1s / 2s / 4s / 8s / 16s` waits between retries so the upstream gets time to recover and you stop hammering it.
+- **`exponential`** (default) — third-party API rate limits. The cooldown in seconds is `base**attempts`: with base 2, retries wait 2s, 4s, 8s, and so on if the attempt budget allows. The default budget of 3 total attempts allows only the 2s and 4s waits.
 - **`linear`** — transient failures where the cooldown should grow predictably. Use when "the upstream came back" is more likely than "the upstream is exponentially worse." A `linear` schedule with `backoff_base=10` waits `10s / 20s / 30s`, no surprising 1024-second wait on attempt 10.
 - **`fixed`** — periodic re-checks. "Is the order shipped yet?" / "Is the report generated?" — every retry is the same kind of probe, so every retry waits the same constant interval (e.g. `backoff_base=300` → 5 minutes).
 
-**Snapshot semantic — the load-bearing detail.** The policy is captured at `enqueue` time into `JobRecord.policy_json`. Changing `@register(max_attempts=...)` between enqueue and the worker's pickup does NOT retroactively re-tune in-flight rows. The worker reads from the row, not from the live decoration. If you need to re-tune already-enqueued work, `parbaked jobs purge` the rows and re-enqueue under the new decoration.
+**Snapshot semantic — the load-bearing detail.** The policy is captured at `enqueue` time into `JobRecord.policy_json`. Changing `@register(max_attempts=...)` between enqueue and the worker's pickup does NOT retroactively re-tune in-flight rows. The worker reads from the row, not from the live decoration. To re-tune a pending one-off job, cancel it with `parbaked jobs cancel <id>` and enqueue a new job under the updated decoration.
 
 ### Idempotency keys — `enqueue(..., idempotency_key=...)`
 
@@ -776,8 +801,12 @@ parbaked-export/
 ├── Dockerfile              # parbaked-generated, edit freely
 ├── fly.toml                # parbaked-generated, edit freely
 ├── .env.example
+├── .dockerignore           # keeps data/ out of the image
+├── parbaked.toml
+├── uv.lock                 # not with --standalone
 ├── hooks.py                # your consumer code, copied verbatim (#812)
 ├── models.py
+├── seed.py                 # optional fixture hook, copied verbatim
 ├── routes/
 ├── web/
 ├── pyproject.toml
@@ -791,7 +820,7 @@ Every byte is in a public format — bcrypt 2b hashes, RFC 7519 JWTs, documented
 Plain `parbaked eject` exports your data, code, and deploy files:
 
 - **Data.** Parbaked-owned tables AND your `models.py` tables ship as CSVs with per-dialect DDL. Restore with `psql \copy` or `python restore_sqlite.py restored.db` from the export directory.
-- **Consumer code.** Per #812 the eject walks `hooks.py` / `models.py` / `routes/` / `web/` / `pyproject.toml` (plus the package-form `models/` directory) from your project root into the export, so the archive carries the same FastAPI route handlers + SQLModel definitions your live app was running.
+- **Consumer code.** Per #812 the eject walks `hooks.py` / `models.py` / `seed.py` / `routes/` / `web/` / `parbaked.toml` / `pyproject.toml` (plus the package-form `models/` directory and, without `--standalone`, `uv.lock`) from your project root into the export, so the archive carries your FastAPI route handlers, SQLModel definitions, and fixtures.
 - **Deploy files.** `Dockerfile` + `fly.toml` are parbaked-generated from `parbaked.toml` (the canonical "don't check these into your repo" pair — `parbaked deploy` regenerates them on demand). The eject copy is the same file the running deploy was built from; edit it freely post-eject.
 
 The net is concrete: at any point you can take your data + the eject archive + your cloud account and walk away. No parbaked-side cooperation, no per-deployment vendor blessing, no proprietary file format the OSS package wouldn't read.
@@ -943,6 +972,8 @@ The `Parbaked` class at `parbaked.app.Parbaked` still exists but is no longer pa
 
 ## MCP tool surface
 
+Start the stdio MCP server with either `parbaked mcp` (in-CLI subcommand for local use) or `parbaked-mcp` (standalone console script alias for MCP registries and auto-discovery; both invoke `parbaked.mcp.server:run` with no arguments).
+
 The canonical list of MCP tools the `parbaked mcp` server registers. Names here are the registered tool names (no `tool_` prefix — that prefix is internal to the Python function names in `src/parbaked/mcp/server.py`). This table is the **authoritative spec**: an agent reading this list can rely on every name being callable on a running `parbaked mcp` server. Drift between this table and the registered surface fails [`tests/test_mcp_tool_spec.py`](tests/test_mcp_tool_spec.py).
 
 | Tool | Purpose |
@@ -953,6 +984,7 @@ The canonical list of MCP tools the `parbaked mcp` server registers. Names here 
 | `dev` | Start the local dev server in the background; returns the URL |
 | `status` | Single-screen project state — app config, email mode, deploy status, migration version, secret names (never values) |
 | `doctor` | Preflight health check — SQLite integrity, model-vs-DB schema drift, disk headroom, secrets, pending migrations, email config, and Fly readiness |
+| `seed` | Load idempotent fixtures from the project's `seed.py` into its configured database |
 | `users_list` | Every parbaked user as structured JSON |
 | `users_show` | Look up a single user by email |
 | `users_approve` | Approve a pending user by email |
