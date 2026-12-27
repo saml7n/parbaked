@@ -1216,7 +1216,13 @@ def build_auth_router(
                 status_code=400,
             )
         try:
-            verify_password_reset_token(token, user.password_hash, config)
+            verify_password_reset_token(
+                token,
+                user.password_hash,
+                config,
+                email=user.email,
+                email_changed_at=user.email_changed_at,
+            )
         except InvalidPasswordResetToken as exc:
             logger.info("password reset rejected: %s", exc)
             return _err_page(

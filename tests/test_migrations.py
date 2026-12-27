@@ -64,6 +64,7 @@ def test_virgin_db_gets_latest_schema_and_version_stamp(tmp_path: Path) -> None:
     pb = _build(tmp_path)
     cols = _columns(pb.engine, "users")
     assert "revoked_at" in cols
+    assert "email_changed_at" in cols
     with Session(pb.engine) as s:
         row = s.exec(select(SchemaVersion)).first()
         assert row is not None
@@ -115,6 +116,7 @@ def test_v07_db_upgrade_adds_missing_columns(tmp_path: Path) -> None:
     with engine.connect() as conn:
         n = conn.execute(text("SELECT COUNT(*) FROM users")).scalar()
         assert n == 1
+        assert conn.execute(text("SELECT id, email_changed_at FROM users")).one() == ("u1", None)
 
 
 # -------------------- v0.8-shaped DB (columns exist, no version row) --------------------
