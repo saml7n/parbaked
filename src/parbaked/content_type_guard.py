@@ -110,7 +110,7 @@ _PARBAKED_OWNED_PREFIXES: tuple[str, ...] = get_reserved_route_prefixes()
 #:
 #: Patterns are anchored regexes so a partial match (e.g. a consumer
 #: route at ``/auth/admin/login/extra``) can't accidentally inherit the
-#: exemption. ``{user_id}`` is matched as a UUID-shaped segment;
+#: exemption. ``{user_id}`` is matched in the UUID spellings Pydantic accepts;
 #: ``{token}`` is matched as any non-slash segment (tokens are
 #: opaque URL-safe base64 strings, not constrained to UUID shape).
 #:
@@ -119,6 +119,8 @@ _PARBAKED_OWNED_PREFIXES: tuple[str, ...] = get_reserved_route_prefixes()
 #: :func:`parbaked.auth.router.build_auth_router`. If another
 #: form-based parbaked route is ever added, append it here and add a
 #: ``test_<route>_form_post_still_works`` regression test.
+_HYPHENATED_UUID = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+
 _FORM_BASED_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
     # POST /auth/admin/login — admin password / email login form
     re.compile(r"^/auth/admin/login/?$"),
@@ -127,18 +129,10 @@ _FORM_BASED_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^/auth/admin/maintenance/?$"),
     re.compile(r"^/auth/admin/jobs/recurring/(?:pause|resume)/?$"),
     re.compile(r"^/auth/admin/api/jobs/-?[0-9]+/(?:retry|cancel|purge)/?$"),
-    # POST /auth/admin/{user_id}/approve — admin action form. UUID match
-    # is intentionally generous (8-4-4-4-12 hex) so any well-formed UUID
-    # path landing on the route is exempted; the FastAPI router still
-    # enforces the actual UUID type at param-parse time.
+    # POST /auth/admin/{user_id}/{approve,reject} — admin action forms
     re.compile(
-        r"^/auth/admin/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
-        r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/approve/?$"
-    ),
-    # POST /auth/admin/{user_id}/reject — admin action form
-    re.compile(
-        r"^/auth/admin/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
-        r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/reject/?$"
+        rf"^/auth/admin/(?:{_HYPHENATED_UUID}|[0-9a-fA-F]{{32}}|"
+        rf"\{{{_HYPHENATED_UUID}\}}|urn:uuid:{_HYPHENATED_UUID})/(?:approve|reject)/?\Z"
     ),
     # POST /auth/reset/{token} — password reset form. Token is opaque
     # URL-safe text (alphanumerics + ``-`` + ``_`` + ``.`` for JWT-shape
