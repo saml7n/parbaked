@@ -141,6 +141,7 @@ from parbaked.cli.cmd_new import (  # noqa: E402
     new,
 )
 from parbaked.cli.cmd_secrets_alias import secrets_alias  # noqa: E402
+from parbaked.cli.cmd_seed import seed  # noqa: E402
 from parbaked.cli.cmd_status import status  # noqa: E402
 from parbaked.cli.cmd_version import _version_callback, version  # noqa: E402
 
@@ -267,6 +268,7 @@ app.command()(status)
 app.command()(doctor)
 app.command()(backup)
 app.command()(restore)
+app.command()(seed)
 
 # Subcommand groups: scoped by domain, ordered after the top-level
 # verbs so users see the journey commands first.

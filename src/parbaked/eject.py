@@ -991,9 +991,8 @@ def _deserialize_cell(value: str):
 # defence-in-depth for the recursive directory walks.
 #
 # - Top-level FILES: ``hooks.py`` (auth lifecycle hooks; #288),
-#   ``models.py`` (consumer SQLModel tables; #302), ``pyproject.toml``
-#   (Python project metadata + dependencies; needed to install the
-#   ejected project anywhere).
+#   ``models.py`` (consumer SQLModel tables; #302), ``seed.py`` (fixtures; #1029),
+#   ``pyproject.toml`` (project metadata and dependencies).
 # - Top-level DIRECTORIES (recursive): ``routes/`` (FastAPI route
 #   modules auto-discovered at boot; #181), ``models/`` (the package
 #   form of ``models.py`` — ``_autoload_consumer_models`` accepts
@@ -1009,6 +1008,7 @@ _CONSUMER_CODE_FILES = (
     "models.py",
     "parbaked.toml",
     "pyproject.toml",
+    "seed.py",
 )
 _CONSUMER_CODE_DIRS = (
     "routes",
@@ -1676,7 +1676,7 @@ column-by-column stability contract. Per-dialect DDL is in
 
 {copy_description} The export is a
 self-contained project layout (#812). The whitelist is
-intentional and conservative: ``hooks.py`` / ``models.py`` /
+intentional and conservative: ``hooks.py`` / ``models.py`` / ``seed.py`` /
 ``parbaked.toml`` / ``pyproject.toml`` (plus ``uv.lock`` without
 ``--standalone``) + ``routes/`` / ``models/`` / ``web/``. The
 following are **never** copied (security): ``.env`` / ``.env.*`` /
@@ -1827,7 +1827,7 @@ from parbaked **v{__version__}**.
 - **Data.** Parbaked-owned tables AND your ``models.py`` tables ship
   as CSVs (per-dialect DDL in ``schema.postgres.sql`` /
   ``schema.sqlite.sql``). No parbaked-specific decoder needed.
-- **Consumer code.** ``hooks.py`` / ``models.py`` / ``routes/`` /
+- **Consumer code.** ``hooks.py`` / ``models.py`` / ``seed.py`` / ``routes/`` /
   ``web/`` / ``parbaked.toml`` / ``pyproject.toml`` (plus the package-form ``models/``
   directory) {portability_code}
 - **Deploy files.** ``Dockerfile`` + ``fly.toml`` {portability_deploy}
@@ -2296,7 +2296,7 @@ def eject(
     # Env-var contract.
     (output_dir / ".env.example").write_text(_render_env_example(config))
 
-    # Consumer code (#812). Copy hooks.py / models.py / routes/ /
+    # Consumer code (#812). Copy hooks.py / models.py / seed.py / routes/ /
     # pyproject.toml from the project root so the operator gets a
     # self-contained project layout — not just the kernel runtime +
     # DB. Whitelist of explicit names sidesteps secret bleed
