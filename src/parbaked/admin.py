@@ -111,6 +111,20 @@ _ADMIN_SIGNIN_OPAQUE_BODY = """\
 """
 
 
+_ADMIN_NO_STORE_HEADERS = {
+    "Cache-Control": "no-store",
+    "Pragma": "no-cache",
+}
+
+
+def _admin_html_response(content: str, *, status_code: int = 200) -> HTMLResponse:
+    return HTMLResponse(
+        content,
+        status_code=status_code,
+        headers=_ADMIN_NO_STORE_HEADERS,
+    )
+
+
 def _admin_signin_opaque_page() -> HTMLResponse:
     """Byte-identical opaque 400 for every admin-signin bad-token branch.
 
@@ -919,7 +933,7 @@ def _render_jobs_dashboard(
             pager_html="",
             actions_script="",
         )
-        return HTMLResponse(body, status_code=500)
+        return _admin_html_response(body, status_code=500)
 
     # ---- health strip & function filter -----------------------------
     health_strip_html = _render_health_strip(session, base_href=base_href, now=now)
@@ -1032,7 +1046,7 @@ def _render_jobs_dashboard(
         pager_html=pager_html,
         actions_script=actions_script,
     )
-    return HTMLResponse(body)
+    return _admin_html_response(body)
 
 
 def _render_recurring_dashboard(session: Session, config, prefix: str, csrf: str) -> HTMLResponse:
@@ -1063,7 +1077,7 @@ def _render_recurring_dashboard(session: Session, config, prefix: str, csrf: str
             "<th>Next run (UTC)</th><th>Last run (UTC)</th><th>Action</th></tr></thead>"
             f"<tbody>{''.join(rows)}</tbody></table>"
         )
-    return HTMLResponse(
+    return _admin_html_response(
         _JOBS_DASHBOARD_HTML.format(
             app_name=escape(config.app_name),
             summary="Recurring jobs",
@@ -1231,7 +1245,7 @@ def _render_backups_dashboard(
         backups_href=escape(f"{prefix}/backups", quote=True),
         table_html=table_html,
     )
-    return HTMLResponse(body)
+    return _admin_html_response(body)
 
 
 def build_admin_router(
@@ -1602,7 +1616,7 @@ def build_admin_router(
         )
 
         unverified_note = f" · {unverified_count} unverified (hidden)" if unverified_count else ""
-        response = HTMLResponse(
+        response = _admin_html_response(
             _DASHBOARD_HTML.format(
                 app_name=escape(config.app_name),
                 pending_summary=f"{len(verified_pending)} pending{unverified_note}",
@@ -1652,7 +1666,7 @@ def build_admin_router(
                 )
             )
         except OSError:
-            return HTMLResponse(
+            return _admin_html_response(
                 "<!doctype html><html lang='en'><title>Maintenance update failed</title>"
                 "<h1>Could not update maintenance mode.</h1>"
                 f'<p><a href="{escape(prefix, quote=True)}">Return to admin dashboard</a></p>'
