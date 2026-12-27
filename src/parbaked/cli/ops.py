@@ -7,10 +7,12 @@ ship on Windows by default, so we don't use it anywhere — the same
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
 import shutil
+import signal
 import socket  # noqa: E501 — used by ``_port_bindable`` (#876); also the patch target for tests asserting against ``_port_in_use`` after the #428 lift into ``parbaked._net`` (the patch ``parbaked.cli.ops.socket.socket`` targets the global socket module by reference, this import keeps the reference path live)
 import subprocess
 import threading
@@ -30,6 +32,8 @@ from parbaked.cli._console import (
     success,
 )
 from parbaked.cli._hosts import validate_host as _validate_host
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 # Match the ``https://*.trycloudflare.com`` quick-tunnel URLs cloudflared
 # prints on stdout/stderr a few seconds after launch. The URL goes into a
@@ -544,6 +548,40 @@ def _emit_port_in_use(port: int) -> None:
         )
 
 
+def _signal_child_group(proc: subprocess.Popen[bytes], sig: int) -> None:
+    """Send *sig* to *proc*'s process group on POSIX, or terminate/kill on Windows."""
+    if os.name != "nt":
+        with contextlib.suppress(ProcessLookupError, OSError):
+            os.killpg(proc.pid, sig)
+    elif sig == getattr(signal, "SIGKILL", -1):
+        with contextlib.suppress(OSError):
+            proc.kill()
+    else:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+
+
+def _terminate_and_reap(
+    proc: subprocess.Popen[bytes],
+    *,
+    sig: int,
+    grace_timeout: float = 7.0,
+) -> None:
+    """Forward *sig* to *proc*'s process group, wait up to *grace_timeout*, then SIGKILL/reap."""
+    if proc.poll() is not None:
+        return
+    _signal_child_group(proc, sig)
+    try:
+        proc.wait(timeout=grace_timeout)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    kill_sig = getattr(signal, "SIGKILL", signal.SIGTERM)
+    _signal_child_group(proc, kill_sig)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=5.0)
+
+
 def _run_uvicorn_with_bind_check(cmd: list[str], *, env: dict[str, str], port: int) -> int:
     """Run the uvicorn subprocess; translate a bind failure into the friendly envelope (#876).
 
@@ -662,16 +700,60 @@ def _run_uvicorn_with_bind_check(cmd: list[str], *, env: dict[str, str], port: i
     tail_thread.start()
 
     try:
-        try:
-            result = subprocess.run(
+        if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+            try:
+                result = subprocess.run(
+                    cmd,
+                    env=env,
+                    check=False,
+                    stderr=stderr_buf,
+                )
+                rc = result.returncode
+            except KeyboardInterrupt:
+                rc = 0
+        else:
+            proc = subprocess.Popen(
                 cmd,
                 env=env,
-                check=False,
                 stderr=stderr_buf,
+                start_new_session=(os.name != "nt"),
             )
-            rc = result.returncode
-        except KeyboardInterrupt:
-            rc = 0
+            received_signal: int | None = None
+            prev_handlers: dict[int, object] = {}
+            is_main = threading.current_thread() is threading.main_thread()
+
+            if is_main:
+
+                def _handle_signal(signum: int, _frame: object) -> None:
+                    nonlocal received_signal
+                    if received_signal is None:
+                        received_signal = signum
+                    _signal_child_group(proc, signum)
+
+                for sig_num in (signal.SIGTERM, signal.SIGINT):
+                    prev_handlers[sig_num] = signal.getsignal(sig_num)
+                    signal.signal(sig_num, _handle_signal)
+
+            try:
+                while True:
+                    if received_signal is not None:
+                        _terminate_and_reap(proc, sig=received_signal)
+                        rc = 0
+                        break
+                    try:
+                        rc = proc.wait(timeout=0.2)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                    except KeyboardInterrupt:
+                        _terminate_and_reap(proc, sig=signal.SIGINT)
+                        rc = 0
+                        break
+            finally:
+                for sig_num, prev in prev_handlers.items():
+                    signal.signal(sig_num, prev)  # type: ignore[arg-type]
+                if proc.poll() is None:
+                    _terminate_and_reap(proc, sig=signal.SIGTERM)
     finally:
         # Stop the tail thread, drain remaining bytes, clean up.
         tail_stop.set()

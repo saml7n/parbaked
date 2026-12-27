@@ -328,8 +328,23 @@ def _ensure_utf8_stdio() -> None:
             reconfigure(encoding="utf-8", errors="replace")
 
 
-def run() -> None:
+def _parse_cli_args(argv: list[str] | None = None) -> None:
+    """Parse CLI arguments for standalone ``parbaked-mcp`` to match ``parbaked mcp``."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="parbaked-mcp",
+        description=(
+            "Run the parbaked MCP server (AI tool surface) over stdio. "
+            "Equivalent to `parbaked mcp`."
+        ),
+    )
+    parser.parse_args(argv)
+
+
+def run(argv: list[str] | None = None) -> None:
     """Entry point for ``parbaked-mcp`` and ``parbaked mcp``. Blocks on stdio."""
+    _parse_cli_args(argv)
     _ensure_utf8_stdio()
     server = build_server()
     server.run()
