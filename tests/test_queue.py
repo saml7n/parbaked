@@ -2310,7 +2310,7 @@ def test_worker_recovers_valid_orphan_past_nonnumeric_attempts(engine, caplog) -
         rows = {
             row.function_ref: (row.status, row.attempts) for row in session.exec(select(JobRecord))
         }
-    assert rows == {"m.bad": ("running", "NOT-A-NUMBER"), "m.good": ("pending", 1)}
+    assert rows == {"m.bad": ("failed", "NOT-A-NUMBER"), "m.good": ("pending", 1)}
     assert "skipping corrupt _parbaked_jobs row(s)" in caplog.text
 
 
@@ -2330,12 +2330,12 @@ def test_worker_recovers_valid_orphan_past_attempt_counter_overflow(engine, capl
         rows = {
             row.function_ref: (row.status, row.attempts) for row in session.exec(select(JobRecord))
         }
-    assert rows == {"m.overflow": ("running", 2**63 - 1), "m.good": ("pending", 1)}
+    assert rows == {"m.overflow": ("failed", 2**63 - 1), "m.good": ("pending", 1)}
     assert "skipping corrupt _parbaked_jobs row(s)" in caplog.text
 
 
 @pytest.mark.usefixtures("hermetic_parbaked_env")
-def test_create_app_skips_orphan_with_undecodable_policy(tmp_path, caplog) -> None:
+def test_create_app_fails_orphan_with_undecodable_policy(tmp_path, caplog) -> None:
     from io import StringIO
 
     from parbaked import runtime
@@ -2381,7 +2381,7 @@ def test_create_app_skips_orphan_with_undecodable_policy(tmp_path, caplog) -> No
         with Session(engine) as session:
             rows = session.exec(select(JobRecord).order_by(JobRecord.id)).all()
             assert [(row.status, row.attempts, row.policy_json) for row in rows] == [
-                ("running", 0, payload) for payload in payloads
+                ("failed", 0, payload) for payload in payloads
             ]
         assert caplog.text.count("skipping corrupt _parbaked_jobs row(s)") == len(payloads)
         for error in ("UnicodeDecodeError", "ValueError", "RecursionError"):

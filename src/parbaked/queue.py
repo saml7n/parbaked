@@ -1979,6 +1979,7 @@ class JobWorker:
         ``running`` row belongs to a previous worker that stopped
         without recording the attempt's outcome. Recovery consumes
         that attempt and applies the row's snapshotted retry budget.
+        An unreadable budget or unusable attempt counter ends the run.
         """
         with Session(self.engine) as session:
             session.connection().exec_driver_sql("UPDATE _parbaked_jobs SET id = id WHERE 0")
@@ -2000,27 +2001,25 @@ class JobWorker:
                 return
             recovered = 0
             for row in stuck:
-                if not isinstance(row.attempts, int):
-                    self._warn_corrupt_row(ValueError("orphaned job attempts must be an integer"))
-                    continue
-                if row.attempts >= 2**63 - 1:
-                    self._warn_corrupt_row(
-                        ValueError("orphaned job attempts cannot be incremented")
-                    )
-                    continue
                 try:
+                    if not isinstance(row.attempts, int):
+                        raise ValueError("orphaned job attempts must be an integer")
+                    if row.attempts >= 2**63 - 1:
+                        raise ValueError("orphaned job attempts cannot be incremented")
                     policy = JobPolicy.from_json(row.policy_json)
                 except (ValueError, RecursionError) as exc:
                     self._warn_corrupt_row(exc)
-                    continue
+                    policy = None
+                    row.last_error = "Corrupt orphaned job: invalid attempts or retry policy"
+                else:
+                    row.attempts += 1
+                    row.last_error = "Worker stopped before recording the attempt outcome"
                 record = (
                     session.get(RecurringJobRecord, row.recurring_key)
                     if row.recurring_key is not None
                     else None
                 )
-                row.attempts += 1
-                row.last_error = "Worker stopped before recording the attempt outcome"
-                if row.attempts >= policy.max_attempts:
+                if policy is None or row.attempts >= policy.max_attempts:
                     row.status = "failed"
                     row.completed_at = self.clock.now()
                     if record is not None:

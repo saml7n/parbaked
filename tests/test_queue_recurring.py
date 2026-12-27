@@ -551,6 +551,59 @@ def test_exhausted_recurring_orphan_advances_schedule_on_restart(database, inter
     assert as_utc(successor.run_after) == recovered_at + timedelta(seconds=5)
 
 
+@pytest.mark.usefixtures("hermetic_parbaked_env")
+@pytest.mark.parametrize("paused", [False, True])
+@pytest.mark.parametrize(
+    ("attempts", "policy"),
+    [("NOT-A-NUMBER", None), (0, b"\xff")],
+    ids=["attempts", "policy"],
+)
+def test_corrupt_recurring_orphan_does_not_block_successor(database, paused, attempts, policy):
+    calls = []
+
+    @queue.register(every="5s", max_attempts=1)
+    def job():
+        calls.append(clock.now())
+
+    clock = Clock()
+    worker = queue.JobWorker(database, clock=clock)
+    worker.sync_recurring_jobs()
+    (first,) = jobs(database)
+    clock.advance(5)
+    assert worker._claim(first.id)
+    with database.begin() as conn:
+        conn.exec_driver_sql(
+            "UPDATE _parbaked_jobs SET attempts = ?, policy_json = ? WHERE id = ?",
+            (attempts, policy if policy is not None else first.policy_json, first.id),
+        )
+    if paused:
+        with Session(database) as session:
+            assert queue.pause_recurring_job(session, first.recurring_key)["ok"]
+
+    restarted = queue.JobWorker(database, clock=clock)
+    restarted.start()
+    restarted.stop()
+    assert not calls
+    rows = jobs(database)
+    failed = rows[0]
+    assert (failed.id, failed.status, failed.attempts) == (first.id, "failed", attempts)
+    assert as_utc(failed.completed_at) == clock.now()
+    assert failed.last_error == "Corrupt orphaned job: invalid attempts or retry policy"
+    if paused:
+        assert [row.status for row in rows] == ["failed"]
+        with Session(database) as session:
+            assert queue.resume_recurring_job(session, first.recurring_key, clock=clock)["ok"]
+        rows = jobs(database)
+
+    failed, successor = rows
+    assert (successor.status, successor.attempts) == ("pending", 0)
+    assert successor.policy_json == first.policy_json
+    assert as_utc(successor.run_after) == clock.now() + timedelta(seconds=5)
+    clock.advance(5)
+    assert queue.JobWorker(database, clock=clock)._tick()
+    assert calls == [clock.now()]
+
+
 def test_kernel_worker_syncs_recurring_decorators_at_boot(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     routes = tmp_path / "routes"
