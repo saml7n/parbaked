@@ -8,7 +8,7 @@
 
 [![PyPI](https://img.shields.io/pypi/v/parbaked?label=parbaked)](https://pypi.org/project/parbaked/) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/saml7n/parbaked/blob/main/LICENSE) [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/downloads/) [![MCP](https://img.shields.io/badge/MCP-server-purple)](https://glama.ai/mcp/servers/saml7n/parbaked)
 
-Signup with admin approval, JWT sessions, rate limiting, magic-link admin login, SQLite-on-fly-volume persistence, and a [published off-boarding contract](https://github.com/saml7n/parbaked/blob/main/docs/data-format-guarantees.md) — set up in two commands. Ships as both a Python package (`pip install parbaked`) and an MCP server (`claude mcp add parbaked -- uvx parbaked mcp`) so the same kernel works whether you're writing code by hand or having an agent build it.
+Signup with admin approval, JWT sessions, rate limiting, magic-link admin login, SQLite-on-fly-volume persistence, and a [published off-boarding contract](https://github.com/saml7n/parbaked/blob/main/docs/data-format-guarantees.md) — set up in two commands. Ships as both a Python package (`pip install parbaked`) and an MCP server (`claude mcp add parbaked -- uvx parbaked mcp` for in-CLI use, or the standalone `parbaked-mcp` console script alias for MCP registries and auto-discovery) so the same kernel works whether you're writing code by hand or having an agent build it.
 
 > Why exists: if you ship PoCs on fly.io, two things bite you — anyone on the internet can spin up accounts in a loop (and run up your bill), and you write the same auth + admin boilerplate every time. parbaked is the slice between "I have an idea" and "this is safe to put online."
 
