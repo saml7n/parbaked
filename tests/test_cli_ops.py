@@ -224,6 +224,7 @@ def test_dev_builds_uvicorn_argv(runner, tmp_path, monkeypatch) -> None:
     assert "0.0.0.0" in captured["cmd"]
     assert "--factory" in captured["cmd"]
     assert "--reload" in captured["cmd"]
+    assert 0 < int(captured["cmd"][captured["cmd"].index("--timeout-graceful-shutdown") + 1]) <= 5
 
 
 def test_dev_passes_no_proxy_headers_to_uvicorn(runner, tmp_path, monkeypatch) -> None:

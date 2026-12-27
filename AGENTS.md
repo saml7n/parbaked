@@ -31,6 +31,31 @@ That scaffolds a kernel project — `parbaked.toml`, `routes/`, `models.py`, `py
 
 If you're tempted to write `app = FastAPI(); parbaked = Parbaked(app)`, stop — that pattern was the v0.7/v0.8 path and is no longer the supported entry. Tests and internals still use the `Parbaked` class at `parbaked.app.Parbaked`, but you should be using `parbaked new` to scaffold and the kernel runtime to wire things up.
 
+## Seeding local fixtures
+
+Add an optional `seed.py` at the project root and run `parbaked seed` before starting local development or browser tests. For example:
+
+```python
+from parbaked.seed import ensure_user, get_or_create
+from models import Note
+
+
+def seed(session):
+    user, _ = ensure_user(session, "demo@example.com", name="Demo")
+    _, created = get_or_create(
+        session,
+        Note,
+        user_id=user.id,
+        title="Welcome",
+        defaults={"body": "Sample note"},
+    )
+    return {"note_created": created}
+```
+
+Both helpers return `(row, created)` without changing an existing row. Use stable lookup fields, ideally with a uniqueness constraint. The command requires a persistent database file and creates missing tables. It commits fixture changes only on success, even if the hook calls `session.commit()`. With `PARBAKED_AUTO_MIGRATE=false`, run `parbaked admin migrate` first if migrations are pending. `seed()` with no arguments is also supported.
+
+Use `--file PATH` for an alternate fixture file and `--json` for an envelope. Each run uses a fresh Python process and prefers the project's `.venv` interpreter when it can load Parbaked. JSON and MCP runs suppress fixture output; return a value from the hook to include it in the result. The MCP `seed` tool supports project-local files. Production requires an explicit `--force` (MCP: `force=true`); don't use fixture credentials for real accounts.
+
 ## Wiring a route
 
 Drop a `.py` file in `routes/` with a module-level `router`:
@@ -351,25 +376,62 @@ If you need the check outside a route (background job, CLI tool), `parbaked.veri
 
 ## Realtime: use Server-Sent Events, not WebSockets
 
-parbaked's auth dependency (`current_user`) reads `Authorization: Bearer <jwt>` from the request headers. That works for any HTTP route — including **Server-Sent Events** (SSE), which is plain HTTP that the server keeps open and streams down. SSE is the supported pattern for "show signups appearing live" style UIs: it inherits `current_user` auth seamlessly and needs no protocol-level workarounds.
+Use Server-Sent Events (SSE) for opt-in, one-way updates. The MCP tool
+`tool_add_route("/api/notes", stream=True, requires_auth=True)` adds
+`GET /api/notes/_stream` to the generated route file and returns its URL
+as `stream_at`. Without `stream=True`, no stream is generated.
 
 ```python
-# routes/live.py
-import asyncio
-from fastapi import APIRouter, Depends
-from sse_starlette.sse import EventSourceResponse
-from parbaked import current_user
+# routes/api/notes.py
+from fastapi import APIRouter, Depends, Request
+from parbaked import current_user, publish_event, sse_response
 
 router = APIRouter()
 
-@router.get("/live")
-async def live(user = Depends(current_user)):
-    async def stream():
-        while True:
-            yield {"event": "ping", "data": user.email}
-            await asyncio.sleep(5)
-    return EventSourceResponse(stream())
+
+@router.get("/_stream")
+async def stream_notes(request: Request, user=Depends(current_user)):
+    return sse_response(request, "/api/notes", owner_id=str(user.id))
+
+
+# Inside an authorized write handler, after the transaction commits:
+# publish_event(request, "/api/notes", "updated", note, owner_id=str(user.id))
 ```
+
+Use the same channel on both sides and the same row-access rule as the
+REST handler. Set `owner_id` on **both** subscription and publication
+for private rows; omitting it on publication broadcasts to every
+subscriber of that channel. Use an event name such as `created`,
+`updated`, or `deleted`, and pass a JSON-serializable row payload (SQLModel
+and Pydantic models also work). Generated placeholder handlers show
+where to publish; generated multipart POST handlers emit `created`
+after committing. Arbitrary database changes are not watched.
+
+Native `EventSource` works for a public stream (generate it without auth)
+or with your own cookie-based authentication. It cannot set a Bearer
+header, so with parbaked's default `current_user` use an SSE client built
+on `fetch` with an `Authorization` header for protected streams. Do not put
+tokens in stream URLs.
+
+```js
+const events = new EventSource("/api/public_notes/_stream");
+for (const type of ["created", "updated", "deleted"]) {
+  events.addEventListener(type, event => {
+    console.log(type, JSON.parse(event.data));
+  });
+}
+// Call events.close() when leaving the page or unmounting the component.
+```
+
+`EventSource` reconnects automatically and supplies `Last-Event-ID` when
+it has received an event. The server replays newer retained events visible
+to that subscriber; without a cursor it streams only new events. Clients
+using `fetch` must resend the opaque cursor unchanged. A cursor from an
+earlier process replays all events still retained by the new broker. Replay and
+live queues are bounded and in memory: a slow client can miss events,
+and a restart clears all history. Re-fetch current state with REST when
+you need to recover from a gap. The broker is per app and process, not
+shared across instances. Standalone eject carries the same SSE helpers.
 
 WebSockets are not supported. The browser's `WebSocket` API can't set arbitrary headers on the upgrade request, so the `Authorization: Bearer <jwt>` pattern `current_user` uses doesn't apply to WS handshakes — and Starlette/FastAPI WebSocket dependencies don't run the same auth code path as HTTP dependencies. Defining a `@router.websocket(...)` route will auto-discover (FastAPI's `APIRouter` accepts it), but `Depends(current_user)` won't work and there's no parbaked-blessed alternative.
 
@@ -744,6 +806,7 @@ parbaked-export/
 ├── uv.lock                 # not with --standalone
 ├── hooks.py                # your consumer code, copied verbatim (#812)
 ├── models.py
+├── seed.py                 # optional fixture hook, copied verbatim
 ├── routes/
 ├── web/
 ├── pyproject.toml
@@ -757,7 +820,7 @@ Every byte is in a public format — bcrypt 2b hashes, RFC 7519 JWTs, documented
 Plain `parbaked eject` exports your data, code, and deploy files:
 
 - **Data.** Parbaked-owned tables AND your `models.py` tables ship as CSVs with per-dialect DDL. Restore with `psql \copy` or `python restore_sqlite.py restored.db` from the export directory.
-- **Consumer code.** Per #812 the eject walks `hooks.py` / `models.py` / `routes/` / `web/` / `parbaked.toml` / `pyproject.toml` / `uv.lock` (plus the package-form `models/` directory) from your project root into the export, so the archive carries the same FastAPI route handlers + SQLModel definitions your live app was running.
+- **Consumer code.** Per #812 the eject walks `hooks.py` / `models.py` / `seed.py` / `routes/` / `web/` / `parbaked.toml` / `pyproject.toml` (plus the package-form `models/` directory and, without `--standalone`, `uv.lock`) from your project root into the export, so the archive carries your FastAPI route handlers, SQLModel definitions, and fixtures.
 - **Deploy files.** `Dockerfile` + `fly.toml` are parbaked-generated from `parbaked.toml` (the canonical "don't check these into your repo" pair — `parbaked deploy` regenerates them on demand). The eject copy is the same file the running deploy was built from; edit it freely post-eject.
 
 The net is concrete: at any point you can take your data + the eject archive + your cloud account and walk away. No parbaked-side cooperation, no per-deployment vendor blessing, no proprietary file format the OSS package wouldn't read.
@@ -889,6 +952,8 @@ This is the **only** thing you should import:
 | `create_app` | `parbaked` | Build the kernel-runtime FastAPI app. Used by `parbaked dev` and by `wsgi.py` files for swapping ASGI servers. |
 | `current_user` | `parbaked` | FastAPI dependency for the authenticated active user. |
 | `get_session` | `parbaked` | FastAPI dependency yielding a SQLModel `Session` against parbaked's DB. Use in consumer routes that read/write tables. |
+| `publish_event`, `sse_response` | `parbaked` | Publish row events and opt an HTTP route into SSE delivery. |
+| `RealtimeBroker`, `RealtimeEvent` | `parbaked` | In-process broker and event record for realtime subscriptions. |
 | `send_email` | `parbaked` | Send custom email through the app's configured transport. |
 | `ParbakedConfig` | `parbaked` | pydantic-settings config object. Reads `parbaked.toml` + `PARBAKED_*` env vars. |
 | `User` | `parbaked` | The SQLModel User class. Use as a type hint on protected routes. |
@@ -907,6 +972,8 @@ The `Parbaked` class at `parbaked.app.Parbaked` still exists but is no longer pa
 
 ## MCP tool surface
 
+Start the stdio MCP server with either `parbaked mcp` (in-CLI subcommand for local use) or `parbaked-mcp` (standalone console script alias for MCP registries and auto-discovery; both invoke `parbaked.mcp.server:run` with no arguments).
+
 The canonical list of MCP tools the `parbaked mcp` server registers. Names here are the registered tool names (no `tool_` prefix — that prefix is internal to the Python function names in `src/parbaked/mcp/server.py`). This table is the **authoritative spec**: an agent reading this list can rely on every name being callable on a running `parbaked mcp` server. Drift between this table and the registered surface fails [`tests/test_mcp_tool_spec.py`](tests/test_mcp_tool_spec.py).
 
 | Tool | Purpose |
@@ -917,6 +984,7 @@ The canonical list of MCP tools the `parbaked mcp` server registers. Names here 
 | `dev` | Start the local dev server in the background; returns the URL |
 | `status` | Single-screen project state — app config, email mode, deploy status, migration version, secret names (never values) |
 | `doctor` | Preflight health check — SQLite integrity, model-vs-DB schema drift, disk headroom, secrets, pending migrations, email config, and Fly readiness |
+| `seed` | Load idempotent fixtures from the project's `seed.py` into its configured database |
 | `users_list` | Every parbaked user as structured JSON |
 | `users_show` | Look up a single user by email |
 | `users_approve` | Approve a pending user by email |

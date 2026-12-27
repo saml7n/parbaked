@@ -59,6 +59,7 @@ from parbaked._reserved_paths import is_reserved_path  # noqa: F401
 from parbaked.app import Parbaked
 from parbaked.config import ParbakedConfig
 from parbaked.email.base import EmailMessage, EmailTransport
+from parbaked.realtime import close_realtime
 
 if TYPE_CHECKING:
     from parbaked.auth.models import User
@@ -1028,6 +1029,7 @@ def _create_app_inner(
         docs_url=None if _is_prod else "/docs",
         redoc_url=None if _is_prod else "/redoc",
     )
+    app.router.add_event_handler("shutdown", lambda: close_realtime(app))
     # ``Parbaked(app, ...)`` runs ``Parbaked.install`` which in turn
     # runs ``apply_migrations`` → ``SQLModel.metadata.create_all`` against
     # whatever's currently registered on metadata. That means: the

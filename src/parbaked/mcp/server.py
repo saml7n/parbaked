@@ -44,6 +44,7 @@ import importlib.util
 import shutil
 import socket
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -256,6 +257,7 @@ from parbaked.mcp.tools.jobs import (  # noqa: E402
     tool_jobs_retry,
 )
 from parbaked.mcp.tools.scaffold import tool_eject, tool_scaffold  # noqa: E402
+from parbaked.mcp.tools.seed import tool_seed  # noqa: E402
 from parbaked.mcp.tools.status import (  # noqa: E402
     tool_admin_bearer,
     tool_email_setup_status,
@@ -313,8 +315,22 @@ def build_server():
     return server
 
 
+def _ensure_utf8_stdio() -> None:
+    """Reconfigure stdio streams to UTF-8 for standalone ``parbaked-mcp`` under ASCII locales."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        encoding = (getattr(stream, "encoding", None) or "").lower()
+        if encoding.replace("-", "") in {"utf8", ""}:
+            continue
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        with contextlib.suppress(OSError, ValueError):
+            reconfigure(encoding="utf-8", errors="replace")
+
+
 def run() -> None:
-    """Entry point for ``parbaked mcp`` CLI command. Blocks on stdio."""
+    """Entry point for ``parbaked-mcp`` and ``parbaked mcp``. Blocks on stdio."""
+    _ensure_utf8_stdio()
     server = build_server()
     server.run()
 
@@ -344,6 +360,10 @@ TOOLS: dict[str, tuple[str, Callable[..., dict[str, Any]]]] = {
         "schema drift, disk headroom, secrets, pending migrations, "
         "email config, and Fly readiness. Mirrors `parbaked doctor --json` (#1026).",
         tool_doctor,
+    ),
+    "seed": (
+        "Run the project's idempotent fixture hook. Mirrors `parbaked seed --json`.",
+        tool_seed,
     ),
     "users_list": ("Every parbaked user as structured JSON", tool_users_list),
     "users_show": (
