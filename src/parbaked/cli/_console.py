@@ -22,8 +22,8 @@ Verbosity (#318 partial)
 ------------------------
 The global ``--quiet`` / ``-q`` and ``--verbose`` / ``-v`` flags on the
 root CLI control the human stdout console. ``error`` / ``warn`` always
-emit to stderr. JSON payloads, completion scripts, and the version
-string bypass the human console.
+emit to stderr. Credentials, JSON payloads, completion scripts, and
+the version string bypass the human console.
 
 The verbosity also drives the ``parbaked`` logger level so
 ``logging.getLogger("parbaked.foo").info(...)`` calls inside subcommands
@@ -42,6 +42,7 @@ from rich.console import Console
 # still picks up the same TTY/non-TTY detection so colour falls off
 # cleanly when the operator pipes the output somewhere.
 console = Console()
+credential_console = Console()
 stderr_console = Console(stderr=True)
 
 

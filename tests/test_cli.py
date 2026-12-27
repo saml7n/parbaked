@@ -920,6 +920,25 @@ def test_users_approve_flips_to_active(project_dir: Path) -> None:
     assert "status:       active" in show.output
 
 
+@pytest.mark.parametrize(
+    ("args", "prefix"),
+    [
+        (["users", "api-keys", "create", "alice@example.com", "--name", "test"], "pbk_"),
+        (["users", "invite"], "http://testserver/auth/invite/"),
+        (["users", "issue-reset", "alice@example.com"], "http://testserver/auth/reset/"),
+        (["admin", "signin"], "http://testserver/auth/admin/signin/"),
+    ],
+)
+def test_quiet_prints_only_the_credential(project_dir: Path, args: list[str], prefix: str) -> None:
+    if prefix == "pbk_":
+        result = runner.invoke(cli_app, ["users", "approve", "alice@example.com", "--no-email"])
+        assert result.exit_code == 0, result.output
+
+    result = runner.invoke(cli_app, ["--quiet", *args])
+    assert result.exit_code == 0, result.stderr
+    assert re.fullmatch(re.escape(prefix) + r"[-\w.]+", result.stdout.strip())
+
+
 def test_users_approve_unverified_also_marks_verified(project_dir: Path) -> None:
     # Bob is unverified. Approving him should also set email_verified_at.
     result = runner.invoke(cli_app, ["users", "approve", "bob@example.com", "--no-email"])

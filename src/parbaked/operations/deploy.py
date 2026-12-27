@@ -32,6 +32,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -310,15 +311,19 @@ def frontend_preflight(
     # ``shell=False`` (default) — argv is fixed, no shell interpolation
     # of the source_dir path. The build script's own internals run
     # under the user's shell as usual via npm's child-process plumbing.
-    rc = subprocess.run(
+    capture_stdout = stdout == subprocess.DEVNULL
+    result = subprocess.run(
         ["npm", "run", "build"],
         cwd=str(source_dir),
-        stdout=stdout,
+        stdout=subprocess.PIPE if capture_stdout else stdout,
+        **({"text": True, "errors": "replace"} if capture_stdout else {}),
         check=False,
-    ).returncode
-    if rc != 0:
+    )
+    if result.returncode != 0:
+        if capture_stdout and result.stdout:
+            sys.stderr.write(result.stdout)
         raise ParbakedDeployError(
-            f"Frontend build failed locally (npm run build exited {rc}). "
+            f"Frontend build failed locally (npm run build exited {result.returncode}). "
             "See the npm output above for the specific error.\n"
             "  Fix the build, or pass --skip-frontend-preflight to bypass "
             "(e.g. if you built on another machine)."

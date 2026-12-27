@@ -22,7 +22,14 @@ from sqlmodel import select
 
 from parbaked.auth.models import User
 from parbaked.auth.service import revoke_user_sessions
-from parbaked.cli._console import console, error, get_verbosity, info, stderr_console
+from parbaked.cli._console import (
+    console,
+    credential_console,
+    error,
+    get_verbosity,
+    info,
+    stderr_console,
+)
 from parbaked.cli._db import load_config, make_email_transport, open_session
 
 # #998: the guard body moved to ``parbaked.cli._email_guard`` so the
@@ -508,7 +515,7 @@ def invite(
         payload = {key: result[key] for key in ("jti", "email", "invite_url", "expires_at")}
         print(_json.dumps({"ok": True, **payload}))
     else:
-        console.print(result["invite_url"], soft_wrap=True, markup=False)
+        credential_console.print(result["invite_url"], soft_wrap=True, markup=False)
         info(f"Invite ID: {result['jti']}")
         info(
             f"Expires at {result['expires_at']}. "
@@ -691,7 +698,7 @@ def issue_reset(
     # ``soft_wrap=True`` so the long token-bearing URL prints on one line
     # even when the captured stream pretends to be 80 cols wide — same
     # CI gotcha as the admin-signin URL above (#221).
-    console.print(f"    [cyan]{reset_url}[/cyan]", soft_wrap=True)
+    credential_console.print(f"    [cyan]{reset_url}[/cyan]", soft_wrap=True)
     info("")
     hour_unit = "hour" if hours == 1 else "hours"
     info(
@@ -882,7 +889,7 @@ def api_keys_create(
     if as_json:
         print(_json.dumps({"ok": True, "email": user_email, "api_key": view}))
         return
-    console.print(raw_key, soft_wrap=True, markup=False)
+    credential_console.print(raw_key, soft_wrap=True, markup=False)
     info(f"Key ID: {view['id']}")
     info(f"Scopes: {', '.join(view['scopes']) if view['scopes'] else '(none)'}")
     if view["expires_at"]:

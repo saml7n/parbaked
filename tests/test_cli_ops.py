@@ -2057,8 +2057,8 @@ def test_deploy_json_trailing_envelope_propagates_fly_exit_code(tmp_path, monkey
 
 
 @pytest.mark.parametrize(
-    ("generated", "flags", "deploy_rc"),
-    [(True, ["--json"], 0), (False, ["--json"], 7), (True, [], 0)],
+    ("generated", "flags", "deploy_rc", "npm_rc"),
+    [(True, ["--json"], 0, 0), (False, ["--json"], 7, 0), (True, [], 0, 0), (True, [], 0, 2)],
 )
 def test_deploy_subprocess_output_respects_json_and_quiet(
     tmp_path: Path,
@@ -2067,6 +2067,7 @@ def test_deploy_subprocess_output_respects_json_and_quiet(
     generated: bool,
     flags: list[str],
     deploy_rc: int,
+    npm_rc: int,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("shutil.which", lambda name: name)
@@ -2088,7 +2089,7 @@ def test_deploy_subprocess_output_respects_json_and_quiet(
         if cmd[:3] == ["fly", "volumes", "list"]:
             script = 'print("[]")'
         else:
-            rc = deploy_rc if cmd[:2] == ["fly", "deploy"] else 0
+            rc = npm_rc if cmd[0] == "npm" else deploy_rc if cmd[:2] == ["fly", "deploy"] else 0
             script = (
                 f"print({'stub stdout: ' + ' '.join(cmd[:3])!r}); "
                 f"import sys; print('stub stderr', file=sys.stderr); sys.exit({rc})"
@@ -2099,9 +2100,16 @@ def test_deploy_subprocess_output_respects_json_and_quiet(
     argv = ["deploy", *flags] if flags else ["--quiet", "deploy"]
     result = CliRunner().invoke(app, argv)
     child = capfd.readouterr()
-    assert result.exit_code == deploy_rc, result.output
+    assert result.exit_code == (1 if npm_rc else deploy_rc), result.output
     assert child.out == ""
     assert "stub stderr" in child.err
+    if npm_rc:
+        assert calls == [["npm", "run", "build"]]
+        assert result.stdout == ""
+        assert "stub stdout: npm run build" in result.stderr
+        assert "Frontend build failed locally (npm run build exited 2)" in result.stderr
+        return
+
     assert any(call[:2] == ["fly", "deploy"] for call in calls)
     if generated:
         assert ["npm", "run", "build"] in calls

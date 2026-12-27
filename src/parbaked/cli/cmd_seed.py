@@ -29,7 +29,8 @@ def seed(
             config=config,
             seed_file=file,
             force=force,
-            suppress_output=as_json or get_verbosity() == "quiet",
+            suppress_output=as_json,
+            suppress_stdout=get_verbosity() == "quiet",
         )
     except SeedError as exc:
         if as_json:

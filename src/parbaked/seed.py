@@ -77,9 +77,14 @@ def run_seed(
     seed_file: Path | None = None,
     force: bool = False,
     suppress_output: bool = False,
+    suppress_stdout: bool = False,
     inherit_stdin: bool = True,
 ) -> dict[str, Any]:
-    """Run a project's seed hook in a fresh interpreter."""
+    """Run a project's seed hook in a fresh interpreter.
+
+    `suppress_output` mutes both worker streams. `suppress_stdout` leaves
+    worker diagnostics on stderr.
+    """
     if config.env == "production" and not force:
         raise SeedError(
             "Refusing to run seed in production (PARBAKED_ENV=production). "
@@ -127,7 +132,7 @@ def run_seed(
                 ],
                 cwd=root,
                 stdin=None if inherit_stdin else subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL if suppress_output else None,
+                stdout=subprocess.DEVNULL if suppress_output or suppress_stdout else None,
                 stderr=subprocess.DEVNULL if suppress_output else None,
                 check=False,
             )
