@@ -1,1 +1,0 @@
-- Added two Fly.io-ready hobby apps: an invite-only bookmark board and a club RSVP tracker with admin-managed events.
