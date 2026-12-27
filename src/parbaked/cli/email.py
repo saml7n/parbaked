@@ -8,7 +8,7 @@ from pathlib import Path
 
 import typer
 
-from parbaked.cli._console import console, error, info, success
+from parbaked.cli._console import console, error, get_verbosity, info, success
 from parbaked.cli._project import NoDoubleSuggestionGroup, require_in_project
 from parbaked.config import ParbakedConfig
 from parbaked.email._http import HTTPEmailError, post_json
@@ -148,7 +148,9 @@ def setup(
         # verbatim so braces / brackets in any future copy don't get
         # accidentally parsed as markup.
         info(_SETUP_BANNER)
-        key = typer.prompt("Resend API key", hide_input=False).strip()
+        key = typer.prompt(
+            "Resend API key", hide_input=False, err=get_verbosity() == "quiet"
+        ).strip()
 
     if not key.startswith("re_"):
         msg = "that doesn't look like a Resend API key (should start with 're_')."

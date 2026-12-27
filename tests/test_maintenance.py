@@ -373,6 +373,31 @@ def test_cli_live_toggle_and_kernel_restart(tmp_path, monkeypatch):
     assert boot().get("/custom").status_code == 200
 
 
+def test_cli_quiet_maintenance_toggle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "parbaked.toml").write_text('app_name = "Test"\n')
+    monkeypatch.setenv("PARBAKED_DATABASE_URL", "sqlite:///test.db")
+
+    result = RUNNER.invoke(
+        cli_app, ["--quiet", "maintenance", "on", "--message", "Backup", "--retry-after", "120"]
+    )
+    assert result.exit_code == 0, result.output
+    assert result.stdout == ""
+
+    result = RUNNER.invoke(cli_app, ["-q", "maintenance", "status", "--json"])
+    assert result.exit_code == 0, result.output
+    state = json.loads(result.stdout)
+    assert (state["mode"], state["message"], state["retry_after"]) == ("full", "Backup", 120)
+
+    result = RUNNER.invoke(cli_app, ["-q", "maintenance", "off"])
+    assert result.exit_code == 0, result.output
+    assert result.stdout == ""
+
+    result = RUNNER.invoke(cli_app, ["maintenance", "status"])
+    assert result.exit_code == 0, result.output
+    assert result.stdout.strip() == "Maintenance mode: off"
+
+
 def test_cli_rejects_invalid_options_and_unsupported_context(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     result = RUNNER.invoke(cli_app, ["maintenance", "status", "--json"])

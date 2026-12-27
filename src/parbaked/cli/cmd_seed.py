@@ -8,7 +8,7 @@ from pathlib import Path
 
 import typer
 
-from parbaked.cli._console import error, success
+from parbaked.cli._console import error, get_verbosity, success
 from parbaked.cli._db import load_config
 from parbaked.cli._project import require_in_project
 
@@ -25,7 +25,12 @@ def seed(
     config = load_config(as_json=as_json)
     try:
         payload = run_seed(
-            Path.cwd(), config=config, seed_file=file, force=force, suppress_output=as_json
+            Path.cwd(),
+            config=config,
+            seed_file=file,
+            force=force,
+            suppress_output=as_json,
+            suppress_stdout=get_verbosity() == "quiet",
         )
     except SeedError as exc:
         if as_json:

@@ -8,6 +8,7 @@ from enum import StrEnum
 import typer
 from sqlalchemy.exc import ArgumentError
 
+from parbaked.cli._console import get_verbosity
 from parbaked.cli._db import _emit_load_error, _load_config_or_envelope
 from parbaked.cli._project import NoDoubleSuggestionGroup, require_in_project
 from parbaked.maintenance import MaintenanceMode, MaintenanceOptions, MaintenanceStore
@@ -41,7 +42,7 @@ def _run(verb: str, as_json: bool, options: MaintenanceOptions | None = None) ->
         return
     if as_json:
         typer.echo(json.dumps({"ok": True, **state.model_dump(mode="json")}))
-    else:
+    elif get_verbosity() != "quiet":
         typer.echo(f"Maintenance mode: {state.mode}")
         if state.message is not None:
             typer.echo(f"Message: {state.message}")

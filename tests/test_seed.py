@@ -218,6 +218,25 @@ def test_seed_human_output(project: Path) -> None:
     assert "Ran seed hook" in result.stdout
 
 
+@pytest.mark.parametrize("raises", [False, True])
+def test_seed_quiet_preserves_worker_stderr(project: Path, raises: bool) -> None:
+    (project / "seed.py").write_text(
+        "import sys\n"
+        "def seed():\n"
+        "    print('fixture progress')\n"
+        "    print('fixture warning', file=sys.stderr)\n"
+        + ("    raise RuntimeError('fixture aborted')\n" if raises else ""),
+        encoding="utf-8",
+    )
+    result = _run_python(
+        project, "-c", "from parbaked.cli.main import cli_entry; cli_entry()", "-q", "seed"
+    )
+    assert result.returncode == int(raises), result
+    assert result.stdout == ""
+    assert "fixture warning" in result.stderr
+    assert ("fixture aborted" in result.stderr) == raises
+
+
 def test_outside_project_error_matches_mcp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     payload = _cli_json(fail=True)

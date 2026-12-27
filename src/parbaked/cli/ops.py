@@ -24,6 +24,7 @@ import typer
 
 from parbaked._net import port_in_use as _port_in_use
 from parbaked.cli._console import (
+    child_stdout,
     console,
     error,
     get_verbosity,
@@ -59,15 +60,17 @@ def _require(binary: str, install_hint: str) -> None:
         raise typer.Exit(1)
 
 
-def _run(cmd: list[str], *, env: dict[str, str] | None = None) -> int:
-    """Run a subprocess inheriting stdio. Returns the exit code.
+def _run(cmd: list[str], *, env: dict[str, str] | None = None, stdout: int | None = None) -> int:
+    """Run a subprocess and return its exit code.
 
     Uses ``shell=False`` everywhere — argument values come from the user's
     own typer args, so we want them treated as a single token, not parsed
     by a shell.
     """
     try:
-        return subprocess.run(cmd, env=env, check=False).returncode
+        return subprocess.run(
+            cmd, env=env, check=False, **({"stdout": stdout} if stdout is not None else {})
+        ).returncode
     except KeyboardInterrupt:
         # Ctrl-C while the subprocess was running. Treat it as a clean exit
         # — the user told the process to stop, no traceback needed.
@@ -1490,12 +1493,9 @@ def deploy(
     (missing flyctl, no parbaked.toml, not onboarded, bad config, bad
     generator output) through the standard ``{"ok": false, "error":
     "..."}`` envelope on stderr + exit 1 — same shape every other
-    ``--json`` verb on this CLI uses. On success the verb still defers
-    to ``fly deploy`` for the actual upload (its output is a live
-    streaming log, not JSON); the trailing envelope on stdout reports
-    ``{"ok": true|false, "exit_code": N, "fly_app_name": "..."}`` so
-    agents can branch on the final outcome without parsing fly's text.
-    #769 sibling carry-over.
+    ``--json`` verb on this CLI uses. Subprocess progress streams to
+    stderr, leaving stdout for a single JSON envelope with the deploy
+    outcome and exit code.
     """
     import json as _json
 
@@ -1513,10 +1513,11 @@ def deploy(
     from parbaked.cli.deploy_gen import user_owns_deploy_files
     from parbaked.operations.deploy import frontend_preflight, generate_deploy_files
 
+    stdout = child_stdout(as_json=as_json)
     if user_owns_deploy_files():
         if not as_json:
             info("Using your Dockerfile / fly.toml at project root.")
-        rc = _run(["fly", "deploy"])
+        rc = _run(["fly", "deploy"], stdout=stdout)
         if as_json:
             print(_json.dumps({"ok": rc == 0, "exit_code": rc}))
         raise typer.Exit(rc)
@@ -1597,7 +1598,7 @@ def deploy(
             # Suppress preflight logger in JSON mode — we want stdout
             # reserved for the trailing envelope.
             logger = None if as_json else _cli_preflight_logger
-            frontend_preflight(config, on_message=logger)
+            frontend_preflight(config, on_message=logger, stdout=stdout)
         except KeyboardInterrupt:
             # Ctrl-C during the npm build: treat as a clean abort, not
             # a preflight failure. The user told the process to stop.
@@ -1609,7 +1610,7 @@ def deploy(
             raise typer.Exit(1) from None
 
     try:
-        files = generate_deploy_files(config)
+        files = generate_deploy_files(config, stdout=stdout)
     except (ParbakedError, ValueError) as exc:
         # ``ValueError`` covers malformed parbaked.toml — pydantic-settings'
         # toml source raises ``tomllib.TOMLDecodeError`` (a ``ValueError``
@@ -1642,14 +1643,10 @@ def deploy(
             str(files.fly_toml),
             "--dockerfile",
             str(files.dockerfile),
-        ]
+        ],
+        stdout=stdout,
     )
     if as_json:
-        # #769: trailing envelope on stdout so agents can branch on the
-        # final outcome. ``fly deploy``'s own output streamed to the
-        # process stdio (rich live banners, image push progress) — not
-        # JSON-friendly to capture per-line. The envelope reports the
-        # exit code so a non-zero fly outcome is still parseable.
         from parbaked.cli.deploy_wizard import load_state
 
         envelope: dict = {"ok": rc == 0, "exit_code": rc}
@@ -1732,6 +1729,7 @@ def secrets(
             rc = subprocess.run(
                 ["fly", "secrets", "import", "-a", fly_app_name],
                 stdin=fh,
+                stdout=child_stdout(),
                 check=False,
             ).returncode
     except KeyboardInterrupt:
@@ -1816,17 +1814,21 @@ def destroy(
         raise typer.Exit(1)
 
     info("")
-    console.print(f"  [yellow]⚠  This will permanently destroy: {target}[/yellow]")
+    notice_console = stderr_console if get_verbosity() == "quiet" else console
+    notice_console.print(f"  [yellow]⚠  This will permanently destroy: {target}[/yellow]")
     info("     All machines, volumes, secrets, and the app will be gone.")
     info("     This cannot be undone. fly does NOT keep backups.")
     info("")
-    confirmation = typer.prompt(f"  Type the app name ({target}) to confirm")
+    confirmation = typer.prompt(
+        f"  Type the app name ({target}) to confirm", err=get_verbosity() == "quiet"
+    )
     if confirmation.strip() != target:
         error("Confirmation didn't match. Nothing destroyed.")
         raise typer.Exit(1)
 
     rc = subprocess.run(
         ["fly", "apps", "destroy", target, "--yes"],
+        stdout=child_stdout(),
         check=False,
     ).returncode
     if rc != 0:

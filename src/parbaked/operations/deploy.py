@@ -32,6 +32,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -89,6 +90,7 @@ def generate_deploy_files(
     config: ParbakedConfig,
     *,
     build_dir: Path = BUILD_DIR,
+    stdout: int | None = None,
 ) -> DeployFiles:
     """Render ``Dockerfile`` + ``fly.toml`` into ``build_dir`` and ensure
     the SQLite-persistence fly volume exists.
@@ -123,7 +125,7 @@ def generate_deploy_files(
     # itself will surface a clearer error when the deploy hits the
     # missing volume, so we capture the boolean and let the caller
     # decide whether to surface it.
-    volume_ready = ensure_volume(config)
+    volume_ready = ensure_volume(config) if stdout is None else ensure_volume(config, stdout=stdout)
     return DeployFiles(
         dockerfile=dockerfile,
         fly_toml=fly_toml,
@@ -189,6 +191,7 @@ def frontend_preflight(
     config: ParbakedConfig,
     *,
     on_message: PreflightMessageCallback | None = None,
+    stdout: int | None = None,
 ) -> None:
     """Run the consumer's frontend build locally before ``fly deploy`` (#407).
 
@@ -308,14 +311,19 @@ def frontend_preflight(
     # ``shell=False`` (default) — argv is fixed, no shell interpolation
     # of the source_dir path. The build script's own internals run
     # under the user's shell as usual via npm's child-process plumbing.
-    rc = subprocess.run(
+    capture_stdout = stdout == subprocess.DEVNULL
+    result = subprocess.run(
         ["npm", "run", "build"],
         cwd=str(source_dir),
+        stdout=subprocess.PIPE if capture_stdout else stdout,
+        **({"text": True, "errors": "replace"} if capture_stdout else {}),
         check=False,
-    ).returncode
-    if rc != 0:
+    )
+    if result.returncode != 0:
+        if capture_stdout and result.stdout:
+            sys.stderr.write(result.stdout)
         raise ParbakedDeployError(
-            f"Frontend build failed locally (npm run build exited {rc}). "
+            f"Frontend build failed locally (npm run build exited {result.returncode}). "
             "See the npm output above for the specific error.\n"
             "  Fix the build, or pass --skip-frontend-preflight to bypass "
             "(e.g. if you built on another machine)."

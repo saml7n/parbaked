@@ -10,7 +10,7 @@ from pathlib import Path
 
 import typer
 
-from parbaked.cli._console import console, error, info, success
+from parbaked.cli._console import credential_console, error, info, success
 from parbaked.cli._project import NoDoubleSuggestionGroup, require_in_project
 
 # ``-h`` mirrors ``--help`` at every subcommand level (#318 partial) —
@@ -269,7 +269,7 @@ def signin(
     # rich line-wraps the URL mid-token and consumers can't copy/paste
     # the link in one go (and regex-extracting it from the captured
     # output breaks). #221 CI gotcha.
-    console.print(f"    [cyan]{url}[/cyan]", soft_wrap=True)
+    credential_console.print(f"    [cyan]{url}[/cyan]", soft_wrap=True)
     info("")
     info("Open it in your browser to land directly in the dashboard.")
 

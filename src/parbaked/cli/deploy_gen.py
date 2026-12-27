@@ -323,7 +323,7 @@ def user_owns_deploy_files() -> bool:
     return Path("Dockerfile").exists() or Path("fly.toml").exists()
 
 
-def ensure_volume(config: ParbakedConfig) -> bool:
+def ensure_volume(config: ParbakedConfig, *, stdout: int | None = None) -> bool:
     """Create the ``parbaked_data`` volume on fly.io if missing.
 
     Returns ``True`` if the volume was created (or already existed and
@@ -383,6 +383,7 @@ def ensure_volume(config: ParbakedConfig) -> bool:
             config.fly_region,
             "--yes",
         ],
+        **({"stdout": stdout} if stdout is not None else {}),
         check=False,
     )
     return create.returncode == 0

@@ -21,13 +21,9 @@ trimmed to match.
 Verbosity (#318 partial)
 ------------------------
 The global ``--quiet`` / ``-q`` and ``--verbose`` / ``-v`` flags on the
-root CLI flip a module-level verbosity sentinel that ``info`` /
-``success`` honour. ``error`` / ``warn`` always emit — they're how the
-operator finds out something went wrong, and silencing them would make
-``-q`` a footgun. ``plain`` / direct ``console.print`` calls are
-considered DATA (e.g. the ``parbaked version`` output, JSON payloads)
-and stay untouched in any mode — ``parbaked -q version`` still prints
-the version string, just not the INFO chatter around it.
+root CLI control the human stdout console. ``error`` / ``warn`` always
+emit to stderr. Credentials, JSON payloads, completion scripts, and
+the version string bypass the human console.
 
 The verbosity also drives the ``parbaked`` logger level so
 ``logging.getLogger("parbaked.foo").info(...)`` calls inside subcommands
@@ -38,6 +34,7 @@ The verbosity also drives the ``parbaked`` logger level so
 from __future__ import annotations
 
 import logging
+import subprocess
 
 from rich.console import Console
 
@@ -45,13 +42,14 @@ from rich.console import Console
 # still picks up the same TTY/non-TTY detection so colour falls off
 # cleanly when the operator pipes the output somewhere.
 console = Console()
+credential_console = Console()
 stderr_console = Console(stderr=True)
 
 
 # --------------------------------------------------------------------- verbosity
 # Three-state singleton driven by the root callback in cli/main.py:
 #
-#   "quiet"   — ``-q`` / ``--quiet``: suppress INFO (info, success);
+#   "quiet"   — ``-q`` / ``--quiet``: suppress human stdout;
 #               WARN/ERROR survive.
 #   "normal"  — default; behaviour unchanged from pre-#318.
 #   "verbose" — ``-v`` / ``--verbose``: bump the ``parbaked`` logger to
@@ -75,6 +73,7 @@ def set_verbosity(level: str) -> None:
     if level not in {"quiet", "normal", "verbose"}:
         raise ValueError(f"unknown verbosity {level!r}")
     _VERBOSITY = level
+    console.quiet = level == "quiet"
 
     # Wire into the standard library logger too. The ``parbaked`` logger
     # is configured by :func:`parbaked.logging.configure_logging` at
@@ -94,6 +93,15 @@ def set_verbosity(level: str) -> None:
 def get_verbosity() -> str:
     """Return the current verbosity. Mostly for tests."""
     return _VERBOSITY
+
+
+def child_stdout(*, as_json: bool = False) -> int | None:
+    """Choose where a subprocess writes its progress output."""
+    if as_json:
+        return 2  # stderr
+    if _VERBOSITY == "quiet":
+        return subprocess.DEVNULL
+    return None
 
 
 def _print_with_glyph(target: Console, glyph: str, style: str, message: str) -> None:
@@ -123,8 +131,6 @@ def success(message: str) -> None:
     the exit code is the contract. The ``✗`` / ``⚠`` paths still emit
     so failures aren't silently swallowed.
     """
-    if _VERBOSITY == "quiet":
-        return
     _print_with_glyph(console, "✓", "green", message)
 
 
@@ -161,13 +167,8 @@ def info(message: str) -> None:
     literal text in their message (rare; e.g. ``parbaked[mcp]``) should
     use ``console.print(..., markup=False)`` directly.
 
-    Suppressed under ``--quiet`` (#318 partial) — that's the whole
-    point of the flag. Pure-data commands (``parbaked version``,
-    ``parbaked users list --json``) print via ``console.print`` and so
-    pass through untouched.
+    Suppressed under ``--quiet``.
     """
-    if _VERBOSITY == "quiet":
-        return
     console.print(message)
 
 

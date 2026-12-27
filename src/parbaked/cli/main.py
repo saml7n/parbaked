@@ -183,7 +183,7 @@ def _root_callback(
         "--quiet",
         "-q",
         help=(
-            "Suppress INFO-level CLI output; only WARN/ERROR survive. "
+            "Suppress human-readable CLI output on stdout. "
             "On long-running commands (`dev`, `tunnel`, `logs`) also "
             "skips the boot banner and passes `--log-level=warning` to "
             "the uvicorn child. Mutually exclusive with --verbose."
