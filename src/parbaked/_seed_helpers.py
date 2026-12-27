@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import Any, TypeVar
 from unicodedata import normalize
 
 from sqlalchemy import func
 from sqlmodel import Session, SQLModel, select
 
-if TYPE_CHECKING:
-    from parbaked.auth.models import User
+from parbaked.auth.models import User
 
 T = TypeVar("T", bound=SQLModel)
 

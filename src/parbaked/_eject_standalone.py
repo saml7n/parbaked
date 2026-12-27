@@ -246,7 +246,13 @@ def _write_standalone_files(
         "_standalone_realtime.py": (source_dir / "realtime.py").read_text(encoding="utf-8"),
         "_standalone_seed.py": (source_dir / "_seed_helpers.py")
         .read_text(encoding="utf-8")
-        .replace("from parbaked.auth.models import User\n", "from main import User\n")
+        .replace(
+            "from typing import Any, TypeVar", "from typing import TYPE_CHECKING, Any, TypeVar"
+        )
+        .replace(
+            "from parbaked.auth.models import User\n",
+            "if TYPE_CHECKING:\n    from main import User\n",
+        )
         .replace(
             "from parbaked.auth.models import User, UserStatus\n"
             "    from parbaked.auth.passwords import hash_password",

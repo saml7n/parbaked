@@ -12,6 +12,7 @@ import sysconfig
 import venv
 from contextlib import closing
 from pathlib import Path
+from typing import get_type_hints
 
 import pytest
 from fastapi.testclient import TestClient
@@ -19,16 +20,21 @@ from sqlmodel import SQLModel
 from typer.testing import CliRunner
 
 from parbaked import backup
+from parbaked.auth.models import User
 from parbaked.auth.passwords import verify_password
 from parbaked.cli.main import app, cli_entry
 from parbaked.config import ParbakedConfig
 from parbaked.mcp import server as mcp
 from parbaked.migrations import LATEST_VERSION
 from parbaked.runtime import create_app
-from parbaked.seed import run_seed
+from parbaked.seed import ensure_user, run_seed
 
 pytestmark = pytest.mark.usefixtures("hermetic_parbaked_env")
 runner = CliRunner()
+
+
+def test_ensure_user_return_type_resolves() -> None:
+    assert get_type_hints(ensure_user)["return"] == tuple[User, bool]
 
 
 @pytest.fixture
