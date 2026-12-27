@@ -1035,7 +1035,10 @@ def test_admin_job_action_corrupt_row_returns_friendly_error(setup, caplog, acti
         "/auth/admin/backups",
     ],
 )
-def test_authenticated_admin_html_pages_set_no_store_headers(setup, path: str) -> None:
+def test_authenticated_admin_html_pages_set_no_store_headers(
+    setup, tmp_path: Path, monkeypatch, path: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
     client, _ = setup
     _sign_in(client)
 
