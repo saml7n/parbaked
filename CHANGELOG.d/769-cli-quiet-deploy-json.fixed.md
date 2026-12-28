@@ -1,2 +1,0 @@
-- Global `--quiet` / `-q` suppresses human-readable CLI stdout without hiding JSON results or stderr diagnostics.
-- `parbaked deploy --json` reserves stdout for a single JSON result and sends subprocess progress to stderr.

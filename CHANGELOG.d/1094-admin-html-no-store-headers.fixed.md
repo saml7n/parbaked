@@ -1,1 +1,0 @@
-- Set `Cache-Control: no-store` and `Pragma: no-cache` on authenticated admin HTML responses (`/auth/admin`, `/auth/admin/jobs`, `/auth/admin/backups`, and authenticated admin HTML error pages) so browsers do not restore cached admin pages via Back navigation after logout.
