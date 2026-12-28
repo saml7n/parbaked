@@ -111,7 +111,7 @@ jobs:
         run: uv python install ${{ matrix.python-version }}
 
       - name: Download wheel artifact outside checkout
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: parbaked-wheel
           path: ${{ runner.temp }}/wheel-dist
