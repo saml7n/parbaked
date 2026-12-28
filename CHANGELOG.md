@@ -7,6 +7,36 @@ release tag must add a section here — the
 [stability contract](docs/data-format-guarantees.md#versioning-policy)
 promises a CHANGELOG migration recipe for every breaking change.
 
+## [1.7.0] — 2026-12-28
+
+### Added
+
+- Run `parbaked seed` or the MCP `seed` tool to load local fixtures from `seed.py`.
+  Use `ensure_user` and `get_or_create` for repeatable inserts without overwriting existing rows.
+  Production requires an explicit override, and `parbaked eject` preserves `seed.py` (#1029).
+- Add `FTSIndex` for full-text search over SQLite-backed SQLModel tables, with
+  automatic index updates, ranked results, and optional snippets. Eject exports
+  the source data without the derived index, which can be rebuilt after restore.
+- Opt routes into single-instance realtime with SSE, bounded reconnect
+  replay, and per-owner delivery. MCP `add_route(stream=True)` scaffolds
+  a stream endpoint, and standalone eject preserves the SSE helpers (#712).
+- Add the `parbaked-mcp` console script alias (`parbaked.mcp.server:run`) alongside `parbaked` so MCP registries that auto-discover entrypoints start the stdio MCP server directly without emitting CLI help text (#962).
+
+### Changed
+
+- New projects and the Claude plugin's MCP server now pin parbaked 1.6.0 from PyPI (#980).
+
+### Fixed
+
+- Standalone eject now ports FTS5 search, realtime submodule imports, and
+  fixture helpers in `seed.py` so exported apps can run without Parbaked.
+- Forward `SIGTERM`/`SIGINT`/`SIGHUP` (translating `SIGHUP` to `SIGTERM`) in `parbaked dev` directly to the child server process, escalating to a process-group `SIGKILL` on timeout and reaping it before exiting, preventing orphaned dev servers when stopped with active SSE streams, reload mode, or jobs.
+- Parse CLI arguments in the standalone `parbaked-mcp` console script (`--help`/`-h` prints usage and exits 0; unknown options/arguments exit 2) to match `parbaked mcp`.
+- Accept URL-encoded admin dashboard approve and reject forms for all supported user UUID formats, with or without a trailing slash. CSRF validation and the JSON API's Content-Type requirement are unchanged.
+- Set `Cache-Control: no-store` and `Pragma: no-cache` on authenticated admin HTML responses (`/auth/admin`, `/auth/admin/jobs`, `/auth/admin/backups`, and authenticated admin HTML error pages) so browsers do not restore cached admin pages via Back navigation after logout.
+- Global `--quiet` / `-q` suppresses human-readable CLI stdout without hiding JSON results or stderr diagnostics.
+- `parbaked deploy --json` reserves stdout for a single JSON result and sends subprocess progress to stderr.
+
 ## [1.6.0] — 2026-12-27
 
 ### Security
