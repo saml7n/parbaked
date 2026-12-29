@@ -23,7 +23,7 @@ Verbosity (#318 partial)
 The global ``--quiet`` / ``-q`` and ``--verbose`` / ``-v`` flags on the
 root CLI control the human stdout console. ``error`` / ``warn`` always
 emit to stderr. Credentials, JSON payloads, completion scripts, and
-the version string bypass the human console.
+the eager root ``--version`` flag bypass the human console.
 
 The verbosity also drives the ``parbaked`` logger level so
 ``logging.getLogger("parbaked.foo").info(...)`` calls inside subcommands
@@ -172,11 +172,11 @@ def info(message: str) -> None:
     console.print(message)
 
 
-def plain(message: str = "") -> None:
+def plain(message: str = "", *, soft_wrap: bool = False) -> None:
     """Print a literal line with rich's markup parsing disabled.
 
     Used for fixed-width banner/divider lines and for any user-supplied
     text that might contain rich markup tokens (``[foo]``) — we want
     them rendered verbatim, not interpreted.
     """
-    console.print(message, markup=False, highlight=False)
+    console.print(message, markup=False, highlight=False, soft_wrap=soft_wrap)

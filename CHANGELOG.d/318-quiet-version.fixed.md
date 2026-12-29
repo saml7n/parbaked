@@ -1,0 +1,1 @@
+- Respect `--quiet` and `-q` in `parbaked version` without suppressing JSON output.
