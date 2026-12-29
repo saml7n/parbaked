@@ -15,6 +15,7 @@ from __future__ import annotations
 import typer
 
 from parbaked import __version__
+from parbaked.cli._console import plain
 
 
 def _version_callback(value: bool) -> None:
@@ -89,4 +90,4 @@ def version(
         print(_json.dumps(payload, indent=2))
         return
 
-    typer.echo(f"parbaked {__version__}")
+    plain(f"parbaked {__version__}", soft_wrap=True)

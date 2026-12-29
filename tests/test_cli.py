@@ -1905,7 +1905,8 @@ def test_version_flag_listed_in_root_help() -> None:
 # ``python_version``, and ``install_path``.
 
 
-def test_version_subcommand_json_emits_envelope() -> None:
+@pytest.mark.parametrize("flags", [[], ["--quiet"]])
+def test_version_subcommand_json_emits_envelope(flags: list[str]) -> None:
     """``parbaked version --json`` exits 0 and emits a parseable JSON
     document with the documented keys (#393 part 2). The CLI surface
     mirrors the MCP-style ``{"ok": true, ...}`` envelope used elsewhere
@@ -1913,7 +1914,7 @@ def test_version_subcommand_json_emits_envelope() -> None:
     """
     from parbaked import __version__
 
-    result = runner.invoke(cli_app, ["version", "--json"])
+    result = runner.invoke(cli_app, [*flags, "version", "--json"])
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
     assert payload["ok"] is True
@@ -2151,17 +2152,20 @@ def test_install_completion_unset_shell_prints_friendly_error(monkeypatch) -> No
 # behavioural wiring lives in ``parbaked.cli._console.set_verbosity``.
 
 
-def test_version_with_quiet_emits_only_version_string() -> None:
-    """``parbaked -q version`` exits 0 and prints just the version —
-    no INFO chatter (#318 partial). The ``version`` subcommand uses
-    ``console.print`` for the data line, so it survives ``-q`` (the flag
-    suppresses INFO/SUCCESS helpers, not raw data output).
-    """
+@pytest.mark.parametrize("flag", ["--quiet", "-q"])
+def test_version_subcommand_with_quiet_suppresses_human_output(flag: str) -> None:
+    result = runner.invoke(cli_app, [flag, "version"])
+    assert result.exit_code == 0, result.output
+    assert result.output == ""
+
+
+def test_eager_version_flag_with_quiet_still_emits_version() -> None:
+    """The eager root version flag is separate from the subcommand."""
     from parbaked import __version__
 
-    result = runner.invoke(cli_app, ["-q", "version"])
+    result = runner.invoke(cli_app, ["--quiet", "--version"])
     assert result.exit_code == 0, result.output
-    assert __version__ in _flatten(result.output)
+    assert result.stdout == f"parbaked {__version__}\n"
 
 
 def test_verbose_dev_help_works() -> None:
@@ -2182,7 +2186,8 @@ def test_quiet_and_verbose_are_mutually_exclusive() -> None:
     """
     result = runner.invoke(cli_app, ["-q", "-v", "version"])
     assert result.exit_code == 2, result.output
-    flat = _flatten(result.output)
+    assert result.stdout == ""
+    flat = _flatten(result.stderr)
     # Error wording mentions both flag pairs so the operator sees what
     # they passed and what's blocked. Substring matches are
     # spelling-tolerant — a future re-word that still names both flags
@@ -2354,16 +2359,20 @@ def test_argv_mutex_caught_through_cli_entry_with_install_completion(monkeypatch
     assert "mutually exclusive" in err
 
 
-def test_version_subcommand_without_verbosity_flags_unchanged() -> None:
+@pytest.mark.parametrize("columns", ["80", "10"])
+def test_version_subcommand_without_verbosity_flags_unchanged(
+    columns: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """``parbaked version`` (no flag) is byte-identical to its pre-#318
     output — the default verbosity branch must not alter behaviour for
     existing scripts / tutorials.
     """
     from parbaked import __version__
 
+    monkeypatch.setenv("COLUMNS", columns)
     result = runner.invoke(cli_app, ["version"])
     assert result.exit_code == 0, result.output
-    assert __version__ in _flatten(result.output)
+    assert result.stdout == f"parbaked {__version__}\n"
 
 
 def test_quiet_and_verbose_flags_listed_in_root_help() -> None:
