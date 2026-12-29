@@ -2184,7 +2184,8 @@ def test_quiet_and_verbose_are_mutually_exclusive() -> None:
     every dev CLI that ships both honours (git, docker, fly, uv) — the
     operator can't simultaneously want less and more output.
     """
-    result = runner.invoke(cli_app, ["-q", "-v", "version"])
+    split_runner = _split_runner()
+    result = split_runner.invoke(cli_app, ["-q", "-v", "version"])
     assert result.exit_code == 2, result.output
     assert result.stdout == ""
     flat = _flatten(result.stderr)
