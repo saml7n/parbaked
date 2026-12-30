@@ -16,7 +16,7 @@ _DEPENDENCIES = (
     "uvicorn[standard]>=0.30",
     "sqlmodel>=0.0.16",
     "bcrypt>=4.1",
-    "pyjwt>=2.8",
+    "pyjwt>=2.15.1",
     "slowapi>=0.1.9",
     "pydantic>=2.5",
     "python-multipart>=0.0.37",
@@ -126,7 +126,10 @@ def standalone_project(project_root: Path, app_name: str) -> tuple[str, list[str
             dep
             for dep in _DEPENDENCIES
             if dep not in dependencies
-            and (_dependency_name(dep) == "fastapi" or _dependency_name(dep) not in supplied)
+            and (
+                _dependency_name(dep) in {"fastapi", "pyjwt"}
+                or _dependency_name(dep) not in supplied
+            )
         )
         project["dependencies"] = dependencies
         for groups in (project.get("optional-dependencies", {}), data.get("dependency-groups", {})):

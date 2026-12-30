@@ -9,10 +9,12 @@ from unittest.mock import Mock
 import pytest
 from packaging.requirements import Requirement
 
+from parbaked import _eject_standalone
 from parbaked.operations.scaffold import scaffold_project
 
 BOUNDS = ("fastapi>=0.110,<0.137", "mcp>=1.0,<2")
-PACKAGE_BOUNDS = (*BOUNDS, "python-multipart>=0.0.37")
+PACKAGE_BOUNDS = (*BOUNDS, "python-multipart>=0.0.37", "pyjwt>=2.15.1")
+EJECT_BOUNDS = ("fastapi>=0.110,<0.137", "python-multipart>=0.0.37", "pyjwt>=2.15.1")
 
 
 def _assert_bounds(dependencies: list[str], bounds: tuple[str, ...]) -> None:
@@ -33,6 +35,11 @@ def test_installed_metadata_has_compatibility_bounds() -> None:
     requirements = metadata.requires("parbaked")
     assert requirements is not None
     _assert_bounds(requirements, PACKAGE_BOUNDS)
+
+
+def test_standalone_eject_has_compatibility_bounds() -> None:
+    """Standalone eject manifests carry the same direct bounds."""
+    _assert_bounds(list(_eject_standalone._DEPENDENCIES), EJECT_BOUNDS)
 
 
 @pytest.mark.parametrize(

@@ -992,6 +992,32 @@ parbaked = {path = "../kernel"}
     assert "ParBaked[mcp]" in (project / "pyproject.toml").read_text()
 
 
+def test_standalone_enforces_pyjwt_floor_with_consumer_range(project: Path) -> None:
+    from packaging.requirements import Requirement
+
+    (project / "pyproject.toml").write_text(
+        """\
+[project]
+name = "custom-project"
+version = "1.2.3"
+dependencies = [
+    "parbaked[mcp]==1.7.0",
+    "PyJWT>=2.8,<3",
+]
+"""
+    )
+    out = eject(project / "export", standalone=True)
+    pyproject_deps = tomllib.loads((out / "pyproject.toml").read_text())["project"]["dependencies"]
+    req_lines = (out / "requirements.txt").read_text().splitlines()
+    for manifest in (pyproject_deps, req_lines):
+        assert "pyjwt>=2.15.1" in manifest
+        pyjwt_reqs = [
+            Requirement(dep) for dep in manifest if Requirement(dep).name.lower() == "pyjwt"
+        ]
+        assert not all(req.specifier.contains("2.8.0") for req in pyjwt_reqs)
+        assert all(req.specifier.contains("2.15.1") for req in pyjwt_reqs)
+
+
 _BLOCK_KERNEL_IMPORTS = """\
 import importlib.abc
 import sys
