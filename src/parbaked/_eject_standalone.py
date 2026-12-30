@@ -126,7 +126,10 @@ def standalone_project(project_root: Path, app_name: str) -> tuple[str, list[str
             dep
             for dep in _DEPENDENCIES
             if dep not in dependencies
-            and (_dependency_name(dep) == "fastapi" or _dependency_name(dep) not in supplied)
+            and (
+                _dependency_name(dep) in {"fastapi", "pyjwt"}
+                or _dependency_name(dep) not in supplied
+            )
         )
         project["dependencies"] = dependencies
         for groups in (project.get("optional-dependencies", {}), data.get("dependency-groups", {})):
