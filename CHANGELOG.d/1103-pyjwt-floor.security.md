@@ -1,0 +1,1 @@
+- Raise the minimum `pyjwt` dependency floor to `>=2.15.1` (in both package metadata and standalone eject manifests) to exclude versions affected by published PyJWT security advisories.
